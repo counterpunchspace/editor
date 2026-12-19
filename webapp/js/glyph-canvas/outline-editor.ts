@@ -33,6 +33,7 @@ import { parseGlyphStackSegment } from '../rename-glyphs-ui-context';
 import { isPointerCommandModifier } from '../keyboard-shortcut-display';
 import { normalizeWorkerReplayTargets } from '../change-log';
 import {
+    computeRustDocDrawingFingerprint,
     getRustDocHandle,
     getRustDocRevision,
     getRustDocTopologyRevision
@@ -1414,6 +1415,25 @@ export type TransientKeyboardCommitState =
 
 const MAX_DRAWING_SELECTION_STATE_CACHE = 512;
 
+export function resolveDrawingStationId(
+    drawing: Drawing | null | undefined
+): string | null {
+    if (!drawing) return null;
+    const stationId =
+        typeof drawing.getStation === 'function'
+            ? drawing.getStation()?.id
+            : undefined;
+    if (typeof stationId === 'string' && stationId.length > 0) {
+        return stationId;
+    }
+    const master = (drawing as unknown as { master?: unknown }).master;
+    if (master && typeof master === 'object' && 'master' in master) {
+        const id = (master as { master?: string | null }).master;
+        return typeof id === 'string' && id.length > 0 ? id : null;
+    }
+    return null;
+}
+
 export class OutlineEditor {
     active: boolean = false;
     isPreviewMode: boolean = false;
@@ -2512,16 +2532,14 @@ export class OutlineEditor {
         this.setPairedDrawingVisible(nextVisible);
         return nextVisible;
     }
+    getCurrentDrawingStationId(): string | null {
+        return resolveDrawingStationId(this.getCurrentDrawingModel());
+    }
     private collectFilteredOutlinePathsForBackground(
         pathData: readonly Babelfont.Path[],
         sourceDrawing: Drawing
     ): Babelfont.Path[] {
-        const stationId =
-            typeof (sourceDrawing as unknown as { master?: unknown }).master ===
-            'string'
-                ? ((sourceDrawing as unknown as { master: string }).master ??
-                  null)
-                : null;
+        const stationId = resolveDrawingStationId(sourceDrawing);
         const inktrapsEnabled = getInktrapConfig().enabled;
 
         type CandidateContour = {
@@ -2669,17 +2687,13 @@ export class OutlineEditor {
                     const path = targetDrawing.addPath(
                         Boolean(copiedPath.closed)
                     );
-                    path.nodes = JSON.parse(
-                        JSON.stringify(copiedPath.nodes || [])
-                    );
+                    path.nodes = cloneJsonValue(copiedPath.nodes || []);
                 });
                 filteredOutlinePaths.forEach((finalPath) => {
                     const path = targetDrawing.addPath(
                         Boolean(finalPath.closed)
                     );
-                    path.nodes = JSON.parse(
-                        JSON.stringify(finalPath.nodes || [])
-                    );
+                    path.nodes = cloneJsonValue(finalPath.nodes || []);
                 });
                 componentShapes.forEach((componentShape) => {
                     const added = targetDrawing.addComponent(
@@ -6621,13 +6635,36 @@ export class OutlineEditor {
      * commit recomposition pass is a no-op for glyphs the live drag already
      * recomposed with the same engine.
      */
-    private captureVisibleRecompositionBaseline(): Map<string, string> {
-        const baseline = new Map<string, string>();
+    private captureVisibleRecompositionBaseline(): Map<
+        string,
+        {
+            rustFp: string | null;
+            width: number;
+            lsb: number | null;
+            rsb: number | null;
+            normalizedJson: string | null;
+        }
+    > {
+        const baseline = new Map<
+            string,
+            {
+                rustFp: string | null;
+                width: number;
+                lsb: number | null;
+                rsb: number | null;
+                normalizedJson: string | null;
+            }
+        >();
         if (!APP_SETTINGS.IN_BROWSER_LIVE_TESTS.ENABLE_WORKER_DRIFT_CHECKS)
             return baseline;
         const fontModel = fontManager.currentFont?.fontModel;
         const drawingId = this.getCurrentDrawingId();
         if (!fontModel || !drawingId) return baseline;
+        const rawGlyphs =
+            (
+                fontModel as unknown as { _doc?: () => { glyphs?: unknown } }
+            )._doc?.()?.glyphs ??
+            (fontModel as unknown as { glyphs?: unknown }).glyphs;
         const visibleGlyphNames = new Set<string>([
             ...(fontManager.getLiveVisibleGlyphNames?.() || []),
             ...(this.glyphCanvas?.textRunEditor?.glyphNameBuffer || [])
@@ -6636,10 +6673,26 @@ export class OutlineEditor {
             const glyph = fontModel.findGlyph?.(glyphName);
             const drawing = glyph?.findDrawingById?.(drawingId);
             if (!drawing || typeof drawing.toJSON !== 'function') continue;
-            baseline.set(
-                `${glyphName}@@${drawingId}`,
-                this.normalizeDrawingDataForDriftCheck(drawing.toJSON())
+            const rustFp = computeRustDocDrawingFingerprint(
+                rawGlyphs,
+                glyphName,
+                drawingId
             );
+            const width = Number(drawing.width ?? 0);
+            const lsb = typeof drawing.lsb === 'number' ? drawing.lsb : null;
+            const rsb = typeof drawing.rsb === 'number' ? drawing.rsb : null;
+            baseline.set(`${glyphName}@@${drawingId}`, {
+                rustFp,
+                width,
+                lsb,
+                rsb,
+                normalizedJson:
+                    rustFp !== null
+                        ? null
+                        : this.normalizeDrawingDataForDriftCheck(
+                              drawing.toJSON()
+                          )
+            });
         }
         return baseline;
     }
@@ -6652,7 +6705,16 @@ export class OutlineEditor {
      * between, and is reported rather than silently corrected.
      */
     private assertCommitRecompositionNoOpForVisibleGlyphs(
-        baseline: Map<string, string>
+        baseline: Map<
+            string,
+            {
+                rustFp: string | null;
+                width: number;
+                lsb: number | null;
+                rsb: number | null;
+                normalizedJson: string | null;
+            }
+        >
     ): void {
         if (!APP_SETTINGS.IN_BROWSER_LIVE_TESTS.ENABLE_WORKER_DRIFT_CHECKS)
             return;
@@ -6660,18 +6722,50 @@ export class OutlineEditor {
         const fontModel = fontManager.currentFont?.fontModel;
         const drawingId = this.getCurrentDrawingId();
         if (!fontModel || !drawingId) return;
+        const rawGlyphs =
+            (
+                fontModel as unknown as { _doc?: () => { glyphs?: unknown } }
+            )._doc?.()?.glyphs ??
+            (fontModel as unknown as { glyphs?: unknown }).glyphs;
         const drifted: string[] = [];
-        for (const [key, expectedFingerprint] of baseline) {
+        for (const [key, expected] of baseline) {
             const glyphName = key.slice(0, key.indexOf('@@'));
             const glyph = fontModel.findGlyph?.(glyphName);
             const drawing = glyph?.findDrawingById?.(drawingId);
             if (!drawing || typeof drawing.toJSON !== 'function') continue;
+            if (expected.rustFp !== null) {
+                const actualRustFp = computeRustDocDrawingFingerprint(
+                    rawGlyphs,
+                    glyphName,
+                    drawingId
+                );
+                const actualWidth = Number(drawing.width ?? 0);
+                const actualLsb =
+                    typeof drawing.lsb === 'number' ? drawing.lsb : null;
+                const actualRsb =
+                    typeof drawing.rsb === 'number' ? drawing.rsb : null;
+                if (
+                    actualRustFp === expected.rustFp &&
+                    actualWidth === expected.width &&
+                    actualLsb === expected.lsb &&
+                    actualRsb === expected.rsb
+                ) {
+                    continue;
+                }
+                const actualNormalized = this.normalizeDrawingDataForDriftCheck(
+                    drawing.toJSON()
+                );
+                drifted.push(
+                    `${glyphName}/${drawingId}: liveFp=${expected.rustFp}(w=${expected.width},lsb=${expected.lsb},rsb=${expected.rsb}) commitFp=${actualRustFp}(w=${actualWidth},lsb=${actualLsb},rsb=${actualRsb}) commit=${actualNormalized}`
+                );
+                continue;
+            }
             const actualFingerprint = this.normalizeDrawingDataForDriftCheck(
                 drawing.toJSON()
             );
-            if (actualFingerprint !== expectedFingerprint) {
+            if (actualFingerprint !== expected.normalizedJson) {
                 drifted.push(
-                    `${glyphName}/${drawingId}: live=${expectedFingerprint} commit=${actualFingerprint}`
+                    `${glyphName}/${drawingId}: live=${expected.normalizedJson} commit=${actualFingerprint}`
                 );
             }
         }

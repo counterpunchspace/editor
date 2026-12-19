@@ -212,6 +212,21 @@ fn clone_font_format_specific_for_compile(
             out.insert(k.clone(), v.clone());
         }
     }
+    // CW-272: Hoist `com.counterpunch.inktraps` from `com.schriftgestalt.Glyphs.userData`
+    // when not already at top level so reopened `.glyphs` files keep inktraps while
+    // still stripping the rest of `Glyphs.userData`.
+    if !out.contains_key(counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY) {
+        if let Some(cfg_val) = fs
+            .get("com.schriftgestalt.Glyphs.userData")
+            .and_then(|v| v.as_object())
+            .and_then(|ud| ud.get(counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY))
+        {
+            out.insert(
+                counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY.to_string(),
+                cfg_val.clone(),
+            );
+        }
+    }
     out
 }
 
@@ -794,6 +809,13 @@ fn prepare_compile_facing_font(
             &target.layer_id,
             overlay_layer,
         )?;
+        // CW-273: Clear any per-glyph inktrap-applied marker on overlaid glyphs so
+        // `apply_inktraps_to_font` always processes newly overlaid raw outlines.
+        if let Some(glyph) = font.glyphs.get_mut(target.glyph_name.as_str()) {
+            glyph
+                .format_specific
+                .remove(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER);
+        }
         skip_layers.insert(target.clone());
     }
     bake_automatic_sidebearing_offsets_in_font(&mut font, &skip_layers);
@@ -6196,6 +6218,9 @@ fn collect_fast_patch_mini_font_from_glyphs<'a>(
     mini_font.version = header.version;
     mini_font.axes = header.axes.clone();
     mini_font.date = header.date;
+    // CW-272: Copy compile-relevant font format_specific (including `com.counterpunch.inktraps`)
+    // so `compile_and_splice_mini_font` applies Automatic Inktraps identically to full compile.
+    mini_font.format_specific = clone_font_format_specific_for_compile(&header.format_specific);
     mini_font.masters = header
         .masters
         .iter()
@@ -13365,7 +13390,16 @@ fn get_or_build_subset_font(
                 closure_subset,
                 strip_dangling_components,
             )?);
-            store_subset_font_cache_arc(prepared_subset_key, Arc::clone(&built))?;
+            // CW-273: Do not cache a subset font whose retained glyphs were already
+            // pre-inktrapped (e.g. non-retained boolean decomposition), so later raw
+            // overlay layers never mix with pre-inktrapped untouched layers.
+            let has_pre_inktrapped_glyph = built.glyphs.iter().any(|g| {
+                g.format_specific
+                    .contains_key(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER)
+            });
+            if !has_pre_inktrapped_glyph {
+                store_subset_font_cache_arc(prepared_subset_key, Arc::clone(&built))?;
+            }
             Ok(built)
         }
     }
@@ -36903,6 +36937,51 @@ mod tests {
                 .as_array()
                 .map(|s| s.len()),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn cw272_fast_patch_mini_font_and_compile_fs_preserve_and_hoist_inktraps() {
+        let mut header = babelfont::Font::new();
+        header.upm = 1000;
+        header.format_specific.insert(
+            "com.schriftgestalt.Glyphs.userData".to_string(),
+            serde_json::json!({
+                "com.counterpunch.inktraps": { "enabled": true, "maxDepth": 42.0 },
+                "editorOnlyKey": "drop"
+            }),
+        );
+        let mut g = babelfont::Glyph::new("a");
+        g.exported = true;
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        g.layers.push(l);
+        header.glyphs.push(g);
+
+        let dirty = vec![SmolStr::new_static("a")];
+        let opts = CompilationOptions::default();
+        let (mini, _) = collect_fast_patch_mini_font_from_source(
+            &header,
+            &dirty,
+            &opts,
+            None,
+            &[],
+        )
+        .expect("mini font built");
+
+        assert!(
+            !mini
+                .format_specific
+                .contains_key("com.schriftgestalt.Glyphs.userData"),
+            "Glyphs.userData must still be stripped"
+        );
+        assert_eq!(
+            mini.format_specific
+                .get(counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY)
+                .and_then(|v| v.get("enabled"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "CW-272: mini_font must carry hoisted com.counterpunch.inktraps"
         );
     }
 }

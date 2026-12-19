@@ -1825,8 +1825,17 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
     const onDepsChanged = (): void => {
         depsDirty = true;
     };
-    const canObserveDeps = typeof depsMap.observeDeep === 'function';
-    if (canObserveDeps) depsMap.observeDeep(onDepsChanged);
+    const depsDoc = (
+        depsMap as unknown as {
+            doc?: {
+                on?: (event: string, cb: () => void) => void;
+                off?: (event: string, cb: () => void) => void;
+            } | null;
+        }
+    ).doc;
+    const canObserveDeps =
+        typeof depsDoc?.on === 'function' && typeof depsDoc?.off === 'function';
+    if (canObserveDeps) depsDoc!.on!('update', onDepsChanged);
 
     const indexLoaded = (glyphs: Record<string, unknown>[]) => {
         for (const g of glyphs) {
@@ -1952,7 +1961,7 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
             plan = planLive();
         }
     } finally {
-        if (canObserveDeps) depsMap.unobserveDeep(onDepsChanged);
+        if (canObserveDeps) depsDoc!.off!('update', onDepsChanged);
     }
     if (plan.missingIds.length && !previewOnly)
         throw new Error(

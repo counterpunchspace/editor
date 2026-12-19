@@ -1,6 +1,7 @@
 import { ensureRustKernelReady } from './rust-kernel';
 import { NON_COMPILING_EDIT_TYPES } from './compiled-edit-funnel';
 import {
+    computeRustDocDrawingFingerprint,
     getRustDocHandle,
     isRustDocReady,
     runRustRecomposeCascadeWithDiff
@@ -1331,7 +1332,26 @@ export function recomposeCollaboratorCascade(
         if (stationId) sourceStationIds.add(stationId);
         else hasUnscopedSource = true;
     }
+    const fontGlyphsSource = (fontModel as { data?: { glyphs?: unknown } })
+        ?.data?.glyphs;
+    const rustDocBacked = getRustDocHandle(fontGlyphsSource) !== null;
     const before = new Map<string, unknown>();
+    const beforeFingerprints = rustDocBacked ? new Map<string, string>() : null;
+    const readDrawingFingerprintWithWidth = (
+        glyphName: string,
+        drawingId: string,
+        drawing: unknown
+    ): string | null => {
+        if (!rustDocBacked) return null;
+        const fp = computeRustDocDrawingFingerprint(
+            fontGlyphsSource,
+            glyphName,
+            drawingId
+        );
+        if (!fp) return null;
+        const width = (drawing as { width?: unknown })?.width;
+        return `${fp}|w:${width === undefined ? '' : String(width)}`;
+    };
     for (const glyphName of candidates) {
         if (
             sourceGlyphNames.has(glyphName) ||
@@ -1348,10 +1368,20 @@ export function recomposeCollaboratorCascade(
                 );
                 if (stationId && !sourceStationIds.has(stationId)) continue;
             }
-            before.set(
-                cascadeTargetKey({ glyphName, layerId: drawingId }),
-                cloneJsonValue(readDrawingData(drawing))
+            const targetKey = cascadeTargetKey({
+                glyphName,
+                layerId: drawingId
+            });
+            const fp = readDrawingFingerprintWithWidth(
+                glyphName,
+                drawingId,
+                drawing
             );
+            if (beforeFingerprints && fp !== null) {
+                beforeFingerprints.set(targetKey, fp);
+            } else {
+                before.set(targetKey, cloneJsonValue(readDrawingData(drawing)));
+            }
         }
     }
     const tracing = isCollabTraceOn();
@@ -1397,6 +1427,14 @@ export function recomposeCollaboratorCascade(
             ?.findDrawingById?.(target.layerId);
         // A drawing the snapshot missed is kept: better a preview that
         // reverts to the documents than a change nobody tracks.
+        if (beforeFingerprints?.has(key)) {
+            const afterFp = readDrawingFingerprintWithWidth(
+                target.glyphName,
+                target.layerId,
+                afterDrawing
+            );
+            return afterFp === null || beforeFingerprints.get(key) !== afterFp;
+        }
         return (
             !before.has(key) ||
             !isDeepEqual(before.get(key), readDrawingData(afterDrawing))
@@ -1961,11 +1999,20 @@ export function createRemoteCascadePreviewHost(
                 glyphNames,
                 stillPending
             );
-            return stale.length
-                ? bridge.writeLivePreviewDrawings(stale, {
-                      knownDiffering: true
-                  })
-                : [];
+            if (!stale.length) return [];
+            const written = bridge.writeLivePreviewDrawings(stale, {
+                knownDiffering: true
+            });
+            const unchanged = stale.filter(
+                (target) =>
+                    !written.some(
+                        (done) =>
+                            done.glyphName === target.glyphName &&
+                            done.layerId === target.layerId
+                    )
+            );
+            if (unchanged.length) revert(unchanged);
+            return written;
         },
         listAutomaticLigatureGlyphNames: () => {
             const fontModel = window.currentFontModel;
@@ -2871,7 +2918,10 @@ export function changesComponentReferences(entry: ChangeLogEntry): boolean {
  */
 export function addsComponentReferences(entry: ChangeLogEntry): boolean {
     const segments = getPathSegments(entry.path);
-    const hasAddedRef = (oldRefs: Set<string>, newRefs: Set<string>): boolean => {
+    const hasAddedRef = (
+        oldRefs: Set<string>,
+        newRefs: Set<string>
+    ): boolean => {
         for (const ref of newRefs) {
             if (!oldRefs.has(ref)) return true;
         }
@@ -3032,15 +3082,13 @@ export async function handleCommittedChangeRefresh(
             changedGlyphNames
         );
         const filterManager = window.glyphOverviewFilterManager;
-        if (
-            typeof filterManager?.handleCommittedChangeEntries === 'function'
-        ) {
+        if (typeof filterManager?.handleCommittedChangeEntries === 'function') {
             const queuedEntries = entries;
             const scheduleFilterRun = () => {
                 const runWhenIdle = () => {
                     if (
-                        window.autoCompileManager?.getStatus?.()?.isCompiling ===
-                        true
+                        window.autoCompileManager?.getStatus?.()
+                            ?.isCompiling === true
                     ) {
                         window.setTimeout(runWhenIdle, 16);
                         return;
@@ -3274,7 +3322,9 @@ export async function handleCommittedChangeRefresh(
                     | undefined
             )?.workerCacheUpdatePromise ?? null;
         const runCanvasRefresh = (
-            extraOpts?: Parameters<typeof refreshCanvasFromCommittedModelSync>[2]
+            extraOpts?: Parameters<
+                typeof refreshCanvasFromCommittedModelSync
+            >[2]
         ): Promise<void> =>
             refreshCanvasFromCommittedModelSync(
                 undefined,
@@ -3287,7 +3337,10 @@ export async function handleCommittedChangeRefresh(
             });
         let settledWorkerCachePromise: Promise<void> | null;
         let pendingCanvasRefresh: Promise<void> | null = null;
-        if (canRefreshBeforeWorkerSync || (canParallelizeNonExact && canPipelineCompile)) {
+        if (
+            canRefreshBeforeWorkerSync ||
+            (canParallelizeNonExact && canPipelineCompile)
+        ) {
             const workerSettledPromise =
                 awaitCommittedWorkerCacheSettled(awaitWorkerSync);
             workerSettledPromise.catch(() => undefined);
@@ -3411,8 +3464,7 @@ export function runBridgeUndoRedo(
         }
         const undoOe = window.glyphCanvas?.outlineEditor;
         const undoOeInternal = undoOe as unknown as
-            | { isDragLifecycleBusy?: () => boolean }
-            | undefined;
+            { isDragLifecycleBusy?: () => boolean } | undefined;
         if (
             typeof undoOe?.prepareForHistoryUndoRedo === 'function' &&
             (typeof undoOeInternal?.isDragLifecycleBusy !== 'function' ||
@@ -3470,7 +3522,8 @@ export function runBridgeUndoRedo(
         }
         // Always undo/redo the glyph currently being edited.
         // This is the last glyph in glyph stack, passed as glyphName.
-        const targetGlyph = unwrapAuthoringGlyphName(step.glyphName) ?? undefined;
+        const targetGlyph =
+            unwrapAuthoringGlyphName(step.glyphName) ?? undefined;
         const editedGlyphName = getActiveEditedGlyphName() ?? targetGlyph;
         const localUndoRedoContext: LocalUndoRedoVisualContext = {
             rootGlyphName: step.refreshRootGlyphName,

@@ -1390,6 +1390,32 @@ fn build_trap_geometry_on_contours(
         }
     }
 
+    // CW-274: For any forced bystander whose pocket key had no pocket emitted in this
+    // station, still emit the span-preserving collapsed bystander slot so VF topology
+    // matches across all stations.
+    for (key, c_idx, s_idx) in forced_bystanders {
+        if pockets.iter().any(|p| &p.key == key) {
+            continue;
+        }
+        let Some(seg) = contours.get(*c_idx).and_then(|c| c.get(*s_idx)) else {
+            continue;
+        };
+        if seg.is_degenerate() {
+            continue;
+        }
+        let t0 = 0.35;
+        let t1 = 0.65;
+        let (_, rem) = seg.split(t0);
+        let (mid, _) = rem.split((t1 - t0) / (1.0 - t0));
+        let q1 = seg.eval(t0);
+        let q2 = seg.eval(t1);
+        edits.entry((*c_idx, *s_idx)).or_default().push((
+            t0,
+            t1,
+            vec![Seg::line(q1, q1), mid, Seg::line(q2, q2)],
+        ));
+    }
+
     // Splice sorted edits into each segment via De Casteljau subdivision
     let mut out_contours: Vec<Vec<Seg>> = Vec::with_capacity(contours.len());
     for (c_idx, contour) in contours.iter().enumerate() {
@@ -1614,39 +1640,40 @@ pub fn apply_inktraps_to_glyph(glyph: &mut Glyph, cfg: &InktrapConfig) {
         });
     }
 
-    if union_active_keys.is_empty() {
-        return;
-    }
+    // CW-274: Wrap ONLY the base interpolating drawings two-pass block in
+    // `!union_active_keys.is_empty()` so non-interpolating foreground drawings
+    // (e.g. feature variations) still get inktraps even when base drawings have none.
+    if !union_active_keys.is_empty() {
+        // First pass: discover union of active bystanders across all stations
+        let empty_byst = HashSet::new();
+        let mut union_bystanders: HashSet<(TrapKey, usize, usize)> = HashSet::new();
+        for item in &prepared {
+            let (_, byst) = build_trap_geometry_on_contours(
+                &item.contours,
+                &item.polys,
+                &item.cands,
+                &union_active_keys,
+                &empty_byst,
+                item.params,
+            );
+            union_bystanders.extend(byst);
+        }
 
-    // First pass: discover union of active bystanders across all stations
-    let empty_byst = HashSet::new();
-    let mut union_bystanders: HashSet<(TrapKey, usize, usize)> = HashSet::new();
-    for item in &prepared {
-        let (_, byst) = build_trap_geometry_on_contours(
-            &item.contours,
-            &item.polys,
-            &item.cands,
-            &union_active_keys,
-            &empty_byst,
-            item.params,
-        );
-        union_bystanders.extend(byst);
-    }
-
-    // Second pass: emit cross-station-synced geometry on every foreground drawing
-    for item in &prepared {
-        let (new_contours, _) = build_trap_geometry_on_contours(
-            &item.contours,
-            &item.polys,
-            &item.cands,
-            &union_active_keys,
-            &union_bystanders,
-            item.params,
-        );
-        let layer = &mut glyph.layers[item.layer_idx];
-        for (ci, &shape_idx) in item.shape_indices.iter().enumerate() {
-            if let Shape::Path(p) = &mut layer.shapes[shape_idx] {
-                *p = segs_to_path(&new_contours[ci], p);
+        // Second pass: emit cross-station-synced geometry on every foreground drawing
+        for item in &prepared {
+            let (new_contours, _) = build_trap_geometry_on_contours(
+                &item.contours,
+                &item.polys,
+                &item.cands,
+                &union_active_keys,
+                &union_bystanders,
+                item.params,
+            );
+            let layer = &mut glyph.layers[item.layer_idx];
+            for (ci, &shape_idx) in item.shape_indices.iter().enumerate() {
+                if let Shape::Path(p) = &mut layer.shapes[shape_idx] {
+                    *p = segs_to_path(&new_contours[ci], p);
+                }
             }
         }
     }
@@ -1675,30 +1702,31 @@ pub fn apply_inktraps_to_glyph(glyph: &mut Glyph, cfg: &InktrapConfig) {
     }
 }
 
-const INKTRAP_APPLIED_MARKER: &str = "__cp_inktraps_applied";
+pub const INKTRAP_APPLIED_MARKER: &str = "__cp_inktraps_applied";
 
 /// Apply automatic inktraps across an entire `babelfont::Font` during compilation.
-/// Idempotent on a single compile clone (marks `__cp_inktraps_applied` so multi-stage
-/// subset/filter pipelines never double-apply inktraps).
+/// CW-273: Idempotent per glyph (marks `glyph.format_specific["__cp_inktraps_applied"]`
+/// instead of a font-wide marker so overlaid/patched raw glyphs in a cached subset font
+/// are never suppressed while already-inktrapped untouched glyphs are never double-applied).
 pub fn apply_inktraps_to_font(font: &mut babelfont::Font) {
-    if font
-        .format_specific
-        .get(INKTRAP_APPLIED_MARKER)
-        .and_then(|v| v.as_bool())
-        == Some(true)
-    {
-        return;
-    }
     let Some(cfg) = inktrap_config_from_format_specific(&font.format_specific) else {
         return;
     };
     for glyph in font.glyphs.iter_mut() {
+        if glyph
+            .format_specific
+            .get(INKTRAP_APPLIED_MARKER)
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            continue;
+        }
         apply_inktraps_to_glyph(glyph, &cfg);
+        glyph.format_specific.insert(
+            INKTRAP_APPLIED_MARKER.to_string(),
+            serde_json::Value::Bool(true),
+        );
     }
-    font.format_specific.insert(
-        INKTRAP_APPLIED_MARKER.to_string(),
-        serde_json::Value::Bool(true),
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2043,5 +2071,59 @@ mod tests {
             0,
             "Bystander orange arm must detour behind lower K flat cap so (152, 256) is white"
         );
+    }
+
+    #[test]
+    fn cw274_feature_variation_gets_inktraps_when_base_drawings_have_none() {
+        let mut g = babelfont::Glyph::new("a");
+        // Base drawing: plain rectangle (90° corners, no acute traps under 70° threshold).
+        let mut base = babelfont::Layer::new(500.0);
+        base.id = Some("M1".to_string());
+        base.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        base.shapes.push(Shape::Path(poly_path(&[
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (400.0, 500.0),
+            (0.0, 500.0),
+        ])));
+        // Feature variation drawing: sharp 30° V-notch that qualifies for an inktrap.
+        let mut fv = babelfont::Layer::new(500.0);
+        fv.id = Some("FV1".to_string());
+        fv.master = babelfont::LayerType::AssociatedWithMaster("M1".to_string());
+        fv.format_specific.insert(
+            "com.schriftgestalt.Glyphs.attributes".to_string(),
+            serde_json::json!({"axisRules": [{"min": 500}]}),
+        );
+        let fv_path = poly_path(&[
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (400.0, 500.0),
+            (250.0, 500.0),
+            (200.0, 200.0),
+            (150.0, 500.0),
+            (0.0, 500.0),
+        ]);
+        let orig_fv_nodes = fv_path.nodes.len();
+        fv.shapes.push(Shape::Path(fv_path));
+        g.layers.push(base);
+        g.layers.push(fv);
+
+        let cfg = InktrapConfig {
+            enabled: true,
+            angle_threshold: 70.0,
+            depth: 40.0,
+            end_cap_width: 15.0,
+            entry_length: Some(50.0),
+            stations: std::collections::BTreeMap::new(),
+        };
+        apply_inktraps_to_glyph(&mut g, &cfg);
+        if let Shape::Path(ref p) = g.layers[1].shapes[0] {
+            assert!(
+                p.nodes.len() > orig_fv_nodes,
+                "CW-274: feature variation drawing must receive inktraps even when base has none"
+            );
+        } else {
+            panic!("expected path");
+        }
     }
 }

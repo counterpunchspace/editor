@@ -3280,8 +3280,45 @@ export class CloudPlugin extends FilesystemPlugin {
             return null;
         }
     }
+    private _shallowMetadataFontJson(): Record<string, unknown> | null {
+        const currentFont = (
+            window as Window & {
+                fontManager?: {
+                    currentFont?: {
+                        fontModel?: {
+                            format_specific?: Record<string, unknown>;
+                            features?: { toJSON?: () => unknown };
+                        };
+                        babelfontData?: Record<string, unknown>;
+                    };
+                };
+            }
+        ).fontManager?.currentFont;
+        const base =
+            currentFont?.babelfontData &&
+            typeof currentFont.babelfontData === 'object'
+                ? currentFont.babelfontData
+                : null;
+        if (!base) return null;
+        const model = currentFont?.fontModel;
+        const formatSpecific =
+            model?.format_specific && typeof model.format_specific === 'object'
+                ? model.format_specific
+                : (base.format_specific as Record<string, unknown> | undefined);
+        const features =
+            model?.features && typeof model.features.toJSON === 'function'
+                ? model.features.toJSON()
+                : base.features;
+        return {
+            ...base,
+            ...(formatSpecific ? { format_specific: formatSpecific } : {}),
+            ...(features !== undefined ? { features } : {}),
+            glyphs: []
+        };
+    }
     private _shallowFontJsonForGlyphs(
-        glyphNames: Iterable<string>
+        glyphNames: Iterable<string>,
+        options?: { allowMissing?: boolean }
     ): Record<string, unknown> | null {
         const currentFont = (
             window as Window & {
@@ -3307,13 +3344,20 @@ export class CloudPlugin extends FilesystemPlugin {
                 : null;
         if (!model || typeof model.resolveGlyphView !== 'function' || !base)
             return null;
+        const allowMissing = options?.allowMissing === true;
         const names = [...new Set(glyphNames)].filter(Boolean);
         const glyphs: Array<Record<string, unknown>> = [];
         for (const name of names) {
             const view = model.resolveGlyphView(name);
-            if (!view || typeof view.toJSON !== 'function') return null;
+            if (!view || typeof view.toJSON !== 'function') {
+                if (allowMissing) continue;
+                return null;
+            }
             const raw = view.toJSON();
-            if (!raw || typeof raw !== 'object') return null;
+            if (!raw || typeof raw !== 'object') {
+                if (allowMissing) continue;
+                return null;
+            }
             glyphs.push(raw as Record<string, unknown>);
         }
         const formatSpecific =
@@ -3481,12 +3525,20 @@ export class CloudPlugin extends FilesystemPlugin {
         let deletedGlyphIds: string[] = [];
         let initialFontJson: Record<string, unknown> | undefined;
         if (hasGlyphRemove) {
-            const fontJson = this._currentFontJson();
+            const shallowMeta = this._shallowMetadataFontJson();
+            const hasShallowCatalog = Boolean(
+                shallowMeta && catalogFromCoreJson(shallowMeta)
+            );
+            const fontJson = hasShallowCatalog
+                ? shallowMeta!
+                : this._currentFontJson();
             if (!fontJson) {
                 if (isFinalBatchPacket) this.flushDeferredCatalogProjection();
                 return;
             }
-            initialFontJson = fontJson;
+            if (!hasShallowCatalog) {
+                initialFontJson = fontJson;
+            }
             deletedGlyphIds = deletedGlyphIdsFromCommittedEntries(
                 entries,
                 fontJson,
@@ -3606,23 +3658,49 @@ export class CloudPlugin extends FilesystemPlugin {
             while (nextPending) {
                 const pending = nextPending;
                 nextPending = null;
+                const added = Object.keys(pending.addedGlyphIds);
+                const shallowMeta = !cachedFontJson
+                    ? this._shallowMetadataFontJson()
+                    : null;
                 const canUseShallowFontJson =
                     !cachedFontJson &&
                     !pending.catalogFullRebuild &&
-                    pending.deletedGlyphIds.size === 0 &&
-                    Object.keys(pending.addedGlyphIds).length === 0 &&
-                    (!pending.catalogDirty || pending.catalogGlyphs.size > 0);
+                    Boolean(shallowMeta && catalogFromCoreJson(shallowMeta)) &&
+                    (!pending.catalogDirty ||
+                        pending.catalogGlyphs.size > 0 ||
+                        pending.deletedGlyphIds.size > 0 ||
+                        added.length > 0);
                 const fontJson =
                     cachedFontJson ??
                     (canUseShallowFontJson
-                        ? this._shallowFontJsonForGlyphs([
-                              ...pending.catalogGlyphs,
-                              ...pending.depsGlyphs
-                          ])
+                        ? this._shallowFontJsonForGlyphs(
+                              [
+                                  ...pending.catalogGlyphs,
+                                  ...pending.depsGlyphs,
+                                  ...added
+                              ],
+                              { allowMissing: true }
+                          )
                         : null) ??
                     this._currentFontJson();
                 cachedFontJson = undefined;
                 if (!fontJson) break;
+                const currentModel = (
+                    window as Window & {
+                        fontManager?: {
+                            currentFont?: {
+                                fontModel?: {
+                                    findGlyph?: (
+                                        name: string
+                                    ) => { id?: unknown } | null | undefined;
+                                    resolveGlyphView?: (
+                                        name: string
+                                    ) => { id?: unknown } | null | undefined;
+                                };
+                            };
+                        };
+                    }
+                ).fontManager?.currentFont?.fontModel;
                 if (pending.catalogDirty) {
                     const deletedGlyphIds = [...pending.deletedGlyphIds];
                     const catalogGlyphs = [...pending.catalogGlyphs];
@@ -3633,7 +3711,6 @@ export class CloudPlugin extends FilesystemPlugin {
                     // (a name deleted and added again, or a second glyph
                     // modified in the same deferred batch) still need their
                     // catalog entries updated.
-                    const added = Object.keys(pending.addedGlyphIds);
                     const toPatchEntry = (name: string) => {
                         const addedId = pending.addedGlyphIds[name];
                         return {
@@ -3682,14 +3759,22 @@ export class CloudPlugin extends FilesystemPlugin {
                             );
                         }
                     } else {
-                        const liveGlyphNames = new Set(
-                            listGlyphRecords(fontJson)
-                                .map((glyph) => String(glyph.name || ''))
-                                .filter(Boolean)
-                        );
+                        const liveGlyphNames =
+                            typeof currentModel?.findGlyph === 'function'
+                                ? null
+                                : new Set(
+                                      listGlyphRecords(fontJson)
+                                          .map((glyph) =>
+                                              String(glyph.name || '')
+                                          )
+                                          .filter(Boolean)
+                                  );
                         const toPatch = new Set<string>(added);
                         for (const name of catalogGlyphs) {
-                            if (liveGlyphNames.has(name)) toPatch.add(name);
+                            const isLive = liveGlyphNames
+                                ? liveGlyphNames.has(name)
+                                : Boolean(currentModel?.findGlyph?.(name));
+                            if (isLive) toPatch.add(name);
                         }
                         if (toPatch.size) {
                             owned = patchCloudOwnedGlyphs(
@@ -3698,20 +3783,77 @@ export class CloudPlugin extends FilesystemPlugin {
                             );
                         }
                     }
-                    window.patchSyncEngine?.syncCloudOwnedProjection?.(owned);
+                    let touchedGlyphIds: Set<string> | undefined;
+                    if (!pending.catalogFullRebuild) {
+                        const resolved = new Set<string>(deletedGlyphIds);
+                        for (const addedId of Object.values(
+                            pending.addedGlyphIds
+                        )) {
+                            if (addedId) resolved.add(addedId);
+                        }
+                        let allResolved = true;
+                        for (const name of catalogGlyphs) {
+                            const docIdForName =
+                                window.patchSyncEngine?.documentIdForPath?.([
+                                    'glyphs',
+                                    name
+                                ]);
+                            const id =
+                                pending.addedGlyphIds[name] ??
+                                (docIdForName
+                                    ? glyphIdFromDocumentId(docIdForName)
+                                    : null) ??
+                                (typeof currentModel?.resolveGlyphView?.(name)
+                                    ?.id === 'string'
+                                    ? String(
+                                          currentModel.resolveGlyphView(name)!
+                                              .id
+                                      )
+                                    : typeof currentModel?.findGlyph?.(name)
+                                            ?.id === 'string'
+                                      ? String(currentModel.findGlyph(name)!.id)
+                                      : null);
+                            if (id) {
+                                resolved.add(id);
+                            } else if (!deletedGlyphIds.length) {
+                                allResolved = false;
+                                break;
+                            }
+                        }
+                        if (allResolved && resolved.size > 0) {
+                            touchedGlyphIds = resolved;
+                        }
+                    }
+                    window.patchSyncEngine?.syncCloudOwnedProjection?.(
+                        owned,
+                        touchedGlyphIds ? { touchedGlyphIds } : undefined
+                    );
                     // If an in-flight catch-up for a previously deleted glyph
                     // with the same name clobbered the body while catalog
                     // projection was deferred, re-materialize the newly added
                     // resident shard now that its catalog entry is live.
                     if (added.length) {
-                        const bodyIds = new Set(
-                            listGlyphRecords(fontJson)
-                                .map((glyph) => String(glyph.id || ''))
-                                .filter(Boolean)
-                        );
+                        const hasModelLookup =
+                            typeof currentModel?.resolveGlyphView ===
+                                'function' ||
+                            typeof currentModel?.findGlyph === 'function';
+                        const bodyIds = hasModelLookup
+                            ? null
+                            : new Set(
+                                  listGlyphRecords(fontJson)
+                                      .map((glyph) => String(glyph.id || ''))
+                                      .filter(Boolean)
+                              );
                         for (const name of added) {
                             const addedId = pending.addedGlyphIds[name];
-                            if (!addedId || bodyIds.has(addedId)) continue;
+                            if (!addedId) continue;
+                            const presentInBody = bodyIds
+                                ? bodyIds.has(addedId)
+                                : currentModel?.resolveGlyphView?.(name)?.id ===
+                                      addedId ||
+                                  currentModel?.findGlyph?.(name)?.id ===
+                                      addedId;
+                            if (presentInBody) continue;
                             const docId = glyphDocumentId(addedId);
                             if (
                                 window.patchSyncEngine?.hasResidentGlyphDocument?.(
@@ -4252,7 +4394,10 @@ export class CloudPlugin extends FilesystemPlugin {
             },
             onWriteAccessRestored: () => {
                 if (!isCurrentSession()) return;
-                this.clearAssetNotice(options.assetId, WRITE_ACCESS_LOST_NOTICE);
+                this.clearAssetNotice(
+                    options.assetId,
+                    WRITE_ACCESS_LOST_NOTICE
+                );
                 this._syncEngineReadOnly();
                 if (window.windowRole?.isMainWindow?.()) {
                     window.windowSync?.broadcastCloudConnectionStatus?.(

@@ -25,6 +25,25 @@ import {
 } from './rust-doc-store';
 import { get_glyph_order } from './opentype-table-reader';
 import {
+    canSkipAnchorGposForLiveDrag,
+    classifyEditingCompileRequest,
+    evaluateEditingCompileResultStaleness,
+    materializeMixedFusedPreviewOverlay,
+    mergeFusedPreviewOverlay,
+    resolveCompileFilterAndPreviewOverlays,
+    shouldSyncCanonicalJsonBeforeEditingCompile,
+    type FusedPreviewKerningUpdate,
+    type FusedPreviewLayerUpdate,
+    type FusedPreviewOverlay
+} from './editing-compile-policy';
+export {
+    materializeMixedFusedPreviewOverlay,
+    mergeFusedPreviewOverlay,
+    type FusedPreviewKerningUpdate,
+    type FusedPreviewLayerUpdate,
+    type FusedPreviewOverlay
+};
+import {
     prepareCompileFilters,
     type PreparedCompileFiltersResult
 } from './compile-filter-host';
@@ -1241,30 +1260,6 @@ export type SparseHydrationState =
       }
     | { kind: 'covered'; covered: SparseHydrationCoverage };
 
-type FusedPreviewLayerUpdate = {
-    glyphName: string;
-    layerId: string;
-    layerData: Babelfont.Layer;
-};
-
-type FusedPreviewKerningUpdate = {
-    masterId: string;
-    isRtl: boolean;
-    firstKey: string;
-    secondKey: string;
-    value: number | null;
-};
-
-type FusedPreviewOverlay = {
-    layerUpdates: FusedPreviewLayerUpdate[];
-    sharedPreviewTargets?: WorkerReplayTarget[];
-    changedGlyphs: string[];
-    nonGlyphChangeHints: string[];
-    layerTargets: WorkerReplayTarget[];
-    invalidateLayoutClosure: boolean;
-    kerningUpdates?: FusedPreviewKerningUpdate[];
-};
-
 type QueuedEditingCompile = {
     text: string;
     features: string[];
@@ -1283,116 +1278,6 @@ export type EditingCompileRunnerState =
           next: QueuedEditingCompile | null;
           lastSkippedNotReady: boolean;
       };
-
-export function mergeFusedPreviewOverlay(
-    base: FusedPreviewOverlay | null,
-    incoming: {
-        layerUpdates?: FusedPreviewLayerUpdate[];
-        sharedPreviewTargets?: WorkerReplayTarget[];
-        kerningUpdates?: FusedPreviewKerningUpdate[];
-        nonGlyphChangeHints?: string[];
-        invalidateLayoutClosure?: boolean;
-    }
-): FusedPreviewOverlay {
-    const layersByKey = new Map<string, FusedPreviewLayerUpdate>();
-    for (const u of base?.layerUpdates ?? [])
-        layersByKey.set(`${u.glyphName}\0${u.layerId}`, u);
-    for (const u of incoming.layerUpdates ?? [])
-        layersByKey.set(`${u.glyphName}\0${u.layerId}`, u);
-    const layerUpdates = Array.from(layersByKey.values());
-    // PM-25: Preserve non-overlapping sharedPreviewTargets when layerUpdates
-    // is non-empty, filtering out any target already covered by layerUpdates.
-    const sharedPreviewTargets = normalizeWorkerReplayTargets([
-        ...(base?.sharedPreviewTargets ?? []),
-        ...(incoming.sharedPreviewTargets ?? [])
-    ]).filter((t) => !layersByKey.has(`${t.glyphName}\0${t.layerId}`));
-    const kerningByKey = new Map<string, FusedPreviewKerningUpdate>();
-    for (const k of base?.kerningUpdates ?? []) {
-        kerningByKey.set(
-            `${k.masterId}\0${k.isRtl ? 1 : 0}\0${k.firstKey}\0${k.secondKey}`,
-            k
-        );
-    }
-    for (const k of incoming.kerningUpdates ?? []) {
-        kerningByKey.set(
-            `${k.masterId}\0${k.isRtl ? 1 : 0}\0${k.firstKey}\0${k.secondKey}`,
-            k
-        );
-    }
-    const kerningUpdates = Array.from(kerningByKey.values());
-    const nonGlyphChangeHints = Array.from(
-        new Set([
-            ...(base?.nonGlyphChangeHints ?? []),
-            ...(incoming.nonGlyphChangeHints ?? [])
-        ])
-    );
-    const effectiveTargets = normalizeWorkerReplayTargets([
-        ...layerUpdates.map((u) => ({
-            glyphName: u.glyphName,
-            layerId: u.layerId
-        })),
-        ...sharedPreviewTargets
-    ]);
-    return {
-        layerUpdates,
-        ...(sharedPreviewTargets.length > 0 ? { sharedPreviewTargets } : {}),
-        changedGlyphs: Array.from(
-            new Set(effectiveTargets.map((u) => u.glyphName))
-        ),
-        nonGlyphChangeHints,
-        layerTargets: effectiveTargets,
-        invalidateLayoutClosure:
-            incoming.invalidateLayoutClosure ??
-            base?.invalidateLayoutClosure ??
-            false,
-        ...(kerningUpdates.length > 0 ? { kerningUpdates } : undefined)
-    };
-}
-
-/**
- * CW-3: When a fused preview overlay carries both explicit `layerUpdates` and
- * `sharedPreviewTargets`, materialize any non-overlapping `sharedPreviewTargets`
- * into `layerUpdates` and clear `sharedPreviewTargets` so the worker's single
- * `PREVIEW_OVERLAY` slot (`stagePreviewDrawingOverlayInWorker`) never drops
- * shared targets.
- */
-export function materializeMixedFusedPreviewOverlay(
-    overlay: FusedPreviewOverlay,
-    collectTargets: (targets: WorkerReplayTarget[]) => Array<{
-        glyphName: string;
-        layerId: string;
-        layerData: Babelfont.Layer;
-    }> | null,
-    normalizeDrawing: (layerData: Babelfont.Layer) => Babelfont.Layer,
-    forceMaterialize: boolean = false
-): FusedPreviewOverlay {
-    const sharedTargets = overlay.sharedPreviewTargets ?? [];
-    if (
-        sharedTargets.length === 0 ||
-        (!forceMaterialize && overlay.layerUpdates.length === 0)
-    ) {
-        return overlay;
-    }
-    const existingKeys = new Set(
-        overlay.layerUpdates.map((u) => `${u.glyphName}\0${u.layerId}`)
-    );
-    const nonOverlapping = sharedTargets.filter(
-        (t) => !existingKeys.has(`${t.glyphName}\0${t.layerId}`)
-    );
-    const materializedShared: FusedPreviewLayerUpdate[] =
-        nonOverlapping.length > 0
-            ? (collectTargets(nonOverlapping) ?? []).map((u) => ({
-                  glyphName: u.glyphName,
-                  layerId: u.layerId,
-                  layerData: normalizeDrawing(u.layerData)
-              }))
-            : [];
-    return mergeFusedPreviewOverlay(null, {
-        ...overlay,
-        layerUpdates: [...overlay.layerUpdates, ...materializedShared],
-        sharedPreviewTargets: []
-    });
-}
 
 function expandComponentReferences(
     fontModel:
@@ -4936,24 +4821,9 @@ class FontManager {
         const readCompileRequestContext = (revisionKey: string) => {
             const context =
                 this.getEditingCompileContextForRequest(revisionKey);
-            const changeSource = context.changeSource;
-            const compileSource = changeSource || 'unknown';
-            const isMouseDragSource = compileSource.startsWith('mouse-drag');
-            const isKeyboardSource = compileSource.startsWith('keyboard');
-            const isIncrementalEditingCompile =
-                isMouseDragSource ||
-                isKeyboardSource ||
-                compileSource.startsWith('remote-') ||
-                compileSource === 'station-reinterpolate-batch';
             return {
                 context,
-                changeSource,
-                editType: context.editType,
-                dataFreshnessMode: context.dataFreshnessMode,
-                compileSource,
-                isMouseDragSource,
-                isKeyboardSource,
-                isIncrementalEditingCompile
+                ...classifyEditingCompileRequest(context)
             };
         };
         let responseRevisionKey = String(
@@ -4966,11 +4836,9 @@ class FontManager {
             dataFreshnessMode: dataFreshnessModeAtRequest,
             isIncrementalEditingCompile,
             isMouseDragSource,
-            isKeyboardSource
+            isKeyboardSource,
+            hasExplicitWorkerFreshness
         } = readCompileRequestContext(requestedRevisionKey);
-        const hasExplicitWorkerFreshnessAtRequest = () =>
-            dataFreshnessModeAtRequest === 'authoritative-worker-yjs' ||
-            dataFreshnessModeAtRequest === 'live-drag-worker-preview';
         const forceFullWorkerCompileAtStart = this.forceFullEditingCacheRefresh;
         const shouldPrepareIncrementalDrawingUpdate =
             (isMouseDragSource || isKeyboardSource) &&
@@ -4993,42 +4861,31 @@ class FontManager {
                     (glyph: any) => glyph?.name === activeDirtyGlyphName
                 );
             if (!dirtyGlyph) return false;
-            return dirtyGlyph.drawings?.some(
-                (drawing: any) => drawing?.id === activeDirtyDrawingId
+            return Boolean(
+                dirtyGlyph.drawings?.some(
+                    (drawing: any) => drawing?.id === activeDirtyDrawingId
+                )
             );
         })();
         // Capture whether JSON was stale before sync clears the flag,
         // so validateFontDataForRust knows to run.
         const wasJsonStale = this.pendingBabelfontJsonSyncAfterDrag;
-        // Always sync when the JSON is stale (e.g. after undo/redo/remote sync),
-        // even during incremental editing compiles, so the Rust compiler never
-        // receives stale format artifacts from the model.
-        const canKeepStaleJsonDuringActiveMouseDrag =
-            wasJsonStale &&
-            canUseIncrementalDirtyDrawingPatch &&
-            isMouseDragSource;
-        const canSkipCanonicalJsonSyncForStartupCompile =
-            fontOpenSessionState.kind !== 'idle' &&
-            (fontCompilation.hasWorkerCacheDocument() ||
-                fontCompilation.hasPendingWorkerDocumentSync());
-        // Typing changes the shaped subset, not the font: the worker compiles
-        // from its own document, so serializing (and validating) the whole
-        // model again on every keystroke would only repeat work. The typing
-        // path sets only lastChangeSource; an edit records its own context
-        // for the revision, and then the model is synced as usual.
-        const canSkipCanonicalJsonSyncForTextInput =
-            this.lastChangeSource === 'text-input' &&
-            !incrementalChangeSource &&
-            fontCompilation.hasWorkerCacheDocument();
-        const canSkipCanonicalJsonSyncForRequest =
-            hasExplicitWorkerFreshnessAtRequest() ||
-            canKeepStaleJsonDuringActiveMouseDrag ||
-            canSkipCanonicalJsonSyncForStartupCompile ||
-            canSkipCanonicalJsonSyncForTextInput;
-        if (
-            (!isIncrementalEditingCompile || wasJsonStale) &&
-            !canSkipCanonicalJsonSyncForRequest
-        ) {
+        const canonicalJsonSyncDecision =
+            shouldSyncCanonicalJsonBeforeEditingCompile({
+                isIncrementalEditingCompile,
+                wasJsonStale,
+                hasExplicitWorkerFreshness,
+                canUseIncrementalDirtyDrawingPatch,
+                isMouseDragSource,
+                isOpenSessionActive: fontOpenSessionState.kind !== 'idle',
+                hasWorkerCacheDocument:
+                    fontCompilation.hasWorkerCacheDocument(),
+                hasPendingWorkerDocumentSync:
+                    fontCompilation.hasPendingWorkerDocumentSync(),
+                lastChangeSource: this.lastChangeSource,
+                incrementalChangeSource
+            });
+        if (canonicalJsonSyncDecision.shouldSync) {
             try {
                 if (!this.syncBabelfontJsonFromCurrentModel()) {
                     throw new Error(
@@ -5294,143 +5151,51 @@ class FontManager {
                     this.editingCompileContextsByRevision.get(
                         String(this.currentFont?.compileRequestVersion ?? '')
                     )?.dataFreshnessMode ?? null;
-                if (
-                    dataFreshnessModeAtRequest === 'authoritative-worker-yjs' &&
-                    latestFreshnessMode !== 'live-drag-worker-preview'
-                ) {
-                    this._fusedPreviewOverlay = null;
-                    this.clearStagedNonFusedPreviewOverlay();
-                }
-                let fusedPreviewOverlay: FusedPreviewOverlay | null =
-                    dataFreshnessModeAtRequest === 'live-drag-worker-preview'
-                        ? this._fusedPreviewOverlay
-                        : null;
-                if (fusedPreviewOverlay) this._fusedPreviewOverlay = null;
-                const livePreviewForFilterMerge: FusedPreviewOverlay | null =
-                    fusedPreviewOverlay ??
-                    (dataFreshnessModeAtRequest === 'live-drag-worker-preview'
-                        ? this._stagedNonFusedPreviewOverlay
-                        : null);
-                const hasFilterDrawingUpdates =
-                    compileFilters.drawingUpdates.length > 0;
-                let compileFilterOverlay:
-                    | {
-                          layerUpdates: FusedPreviewLayerUpdate[];
-                          changedGlyphs: string[];
-                          nonGlyphChangeHints: string[];
-                          layerTargets: Array<{
-                              glyphName: string;
-                              layerId: string;
-                          }>;
-                          invalidateLayoutClosure: boolean;
-                      }
-                    | undefined;
-                if (hasFilterDrawingUpdates && livePreviewForFilterMerge) {
-                    // Merge compile-filter drawing updates underneath the live
-                    // preview overlay (fused or non-fused) so Rust's single
-                    // PREVIEW_OVERLAY slot holds both (live preview wins per
-                    // glyphName/layerId) without compileFilterOverlay wiping
-                    // the staged live preview (CW-263).
-                    const materializedLive =
-                        materializeMixedFusedPreviewOverlay(
-                            livePreviewForFilterMerge,
-                            (targets) =>
-                                this.collectChangedDrawingUpdatesFromTargets(
-                                    targets
-                                ),
-                            (layerData) =>
-                                this.normalizeDrawingForRust(layerData),
-                            true
-                        );
-                    const filterBase = mergeFusedPreviewOverlay(null, {
-                        layerUpdates: compileFilters.drawingUpdates.map(
-                            (update) => ({
-                                glyphName: update.glyphName,
-                                layerId: update.layerId,
-                                layerData: update.layerData as Babelfont.Layer
-                            })
-                        ),
-                        nonGlyphChangeHints: ['compile-filter']
-                    });
-                    fusedPreviewOverlay = mergeFusedPreviewOverlay(
-                        filterBase,
-                        materializedLive
-                    );
-                } else if (hasFilterDrawingUpdates) {
-                    // Fuse compile-filter drawing updates directly into the
-                    // single compileEditingCached worker turn so staging +
-                    // cleanup run synchronously without extra round-trips or
-                    // clobbering a concurrent live drag preview.
-                    const layerUpdates =
-                        compileFilters.drawingUpdates as FusedPreviewLayerUpdate[];
-                    compileFilterOverlay = {
-                        layerUpdates,
-                        changedGlyphs: layerUpdates.map((u) => u.glyphName),
-                        nonGlyphChangeHints: ['compile-filter'],
-                        layerTargets: layerUpdates.map((u) => ({
-                            glyphName: u.glyphName,
-                            layerId: u.layerId
-                        })),
-                        invalidateLayoutClosure: true
-                    };
-                }
-                if (
-                    fusedPreviewOverlay &&
-                    fusedPreviewOverlay.layerUpdates.length > 0 &&
-                    (fusedPreviewOverlay.sharedPreviewTargets?.length ?? 0) > 0
-                ) {
-                    fusedPreviewOverlay = materializeMixedFusedPreviewOverlay(
-                        fusedPreviewOverlay,
-                        (targets) =>
+                const resolvedOverlays = resolveCompileFilterAndPreviewOverlays(
+                    {
+                        dataFreshnessModeAtRequest,
+                        latestFreshnessMode,
+                        pendingFusedPreviewOverlay: this._fusedPreviewOverlay,
+                        stagedNonFusedPreviewOverlay:
+                            this._stagedNonFusedPreviewOverlay,
+                        filterDrawingUpdates: compileFilters.drawingUpdates,
+                        collectTargets: (targets) =>
                             this.collectChangedDrawingUpdatesFromTargets(
                                 targets
                             ),
-                        (layerData) => this.normalizeDrawingForRust(layerData)
-                    );
+                        normalizeDrawing: (layerData) =>
+                            this.normalizeDrawingForRust(layerData)
+                    }
+                );
+                if (resolvedOverlays.shouldClearStagedOverlays) {
+                    this._fusedPreviewOverlay = null;
+                    this.clearStagedNonFusedPreviewOverlay();
+                } else if (resolvedOverlays.clearPendingFusedPreviewOverlay) {
+                    this._fusedPreviewOverlay = null;
                 }
-                const canSkipAnchorGposForLiveDrag = (() => {
-                    if (
-                        dataFreshnessModeAtRequest !==
-                            'live-drag-worker-preview' ||
-                        editTypeAtRequest !== 'anchor' ||
+                const {
+                    fusedPreviewOverlay,
+                    compileFilterOverlay,
+                    livePreviewForFilterMerge
+                } = resolvedOverlays;
+                const skipAnchorGposForLiveDrag = canSkipAnchorGposForLiveDrag({
+                    dataFreshnessModeAtRequest,
+                    editTypeAtRequest,
+                    hasKerningUpdates: Boolean(
                         fusedPreviewOverlay?.kerningUpdates?.length
-                    )
-                        return false;
-                    const sourceName = activeEditedGlyphName;
-                    if (!sourceName) return false;
-                    const shapedNames =
-                        window.glyphCanvas?.textRunEditor?.glyphNameBuffer;
-                    if (!Array.isArray(shapedNames) || shapedNames.length === 0)
-                        return false;
-                    if (shapedNames.includes(sourceName)) return false;
-                    const sourceGlyph =
-                        this.currentFont?.fontModel?.findGlyph?.(sourceName);
-                    if (sourceGlyph?.category === 'Mark') return false;
-                    // CW-30: If any changed/composite-dependent glyph in the
-                    // overlay appears in the shaped run alongside a mark, anchor
-                    // GPOS positioning on that glyph can move the mark.
-                    const overlayChangedGlyphs =
+                    ),
+                    sourceGlyphName: activeEditedGlyphName ?? null,
+                    shapedGlyphNames:
+                        window.glyphCanvas?.textRunEditor?.glyphNameBuffer,
+                    overlayChangedGlyphs:
                         fusedPreviewOverlay?.changedGlyphs ??
                         livePreviewForFilterMerge?.changedGlyphs ??
-                        [];
-                    if (overlayChangedGlyphs.length > 0) {
-                        const shapedSet = new Set(shapedNames);
-                        const hasMarkInShaped = shapedNames.some(
-                            (name) =>
-                                this.currentFont?.fontModel?.findGlyph?.(name)
-                                    ?.category === 'Mark'
-                        );
-                        if (
-                            hasMarkInShaped &&
-                            overlayChangedGlyphs.some((name) =>
-                                shapedSet.has(name)
-                            )
-                        )
-                            return false;
-                    }
-                    return true;
-                })();
-                const effectiveOptionOverrides = canSkipAnchorGposForLiveDrag
+                        [],
+                    isMarkGlyph: (name) =>
+                        this.currentFont?.fontModel?.findGlyph?.(name)
+                            ?.category === 'Mark'
+                });
+                const effectiveOptionOverrides = skipAnchorGposForLiveDrag
                     ? {
                           ...(optionOverrides || {}),
                           skip_anchor_gpos_splice: true
@@ -5483,21 +5248,15 @@ class FontManager {
                 responseRevisionKey = String(
                     result.fontRevisionKey || requestedRevisionKey
                 );
-                const isLivePreviewCompile =
-                    dataFreshnessModeAtRequest === 'live-drag-worker-preview';
-                const previewRevision = Number(responseRevisionKey);
-                const mayApplyLivePreview =
-                    isLivePreviewCompile &&
-                    Number.isFinite(previewRevision) &&
-                    previewRevision > this.lastAppliedLivePreviewRevision;
-                const mayApplyKerningProgress =
-                    compilationMode === 'kerning-only' &&
-                    Number.isFinite(previewRevision) &&
-                    previewRevision > this.lastAppliedEditingRevision;
-                isStaleCompileResult =
-                    responseRevisionKey !== currentRevisionKey &&
-                    !mayApplyLivePreview &&
-                    !mayApplyKerningProgress;
+                isStaleCompileResult = evaluateEditingCompileResultStaleness({
+                    responseRevisionKey,
+                    currentRevisionKey,
+                    dataFreshnessModeAtRequest,
+                    compilationMode,
+                    lastAppliedLivePreviewRevision:
+                        this.lastAppliedLivePreviewRevision,
+                    lastAppliedEditingRevision: this.lastAppliedEditingRevision
+                }).isStale;
                 if (isStaleCompileResult)
                     timelineMark('font.compileEditing.staleResultObserved');
                 timelineMark(
@@ -6591,7 +6350,6 @@ class FontManager {
             // decoding and zero duplicate FONT_CACHE/Y_DOC on the worker.
             if (fontCompilation.isSharedMemoryUnifiedMode?.()) {
                 if (
-                    documentId === FONT_DEPS_DOCUMENT_ID ||
                     (typeof documentId === 'string' &&
                         documentId.startsWith('catalog:')) ||
                     (changedGlyphs.length === 0 &&

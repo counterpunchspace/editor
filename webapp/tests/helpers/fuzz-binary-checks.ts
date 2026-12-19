@@ -15,17 +15,14 @@ import type { Page } from '@playwright/test';
 import type { FuzzEdit, FuzzSnapshot } from './cloud-collab-fuzz';
 
 let cachedNodeWasmStrokeExpander:
-    | ((pathsJson: string, removeOverlaps: boolean) => string)
-    | null
-    | undefined;
+    ((pathsJson: string, removeOverlaps: boolean) => string) | null | undefined;
 
 const NODE_STROKE_EXPAND_LRU_MAX = 256;
 const nodeStrokeExpandCache = new Map<string, ModelPath[] | null>();
 
 function expandStrokedModelPathNode(path: ModelPath): ModelPath[] | null {
     const fs = path.format_specific as
-        | Record<string, Record<string, unknown> | undefined>
-        | undefined;
+        Record<string, Record<string, unknown> | undefined> | undefined;
     const attr = fs?.['com.schriftgestalt.Glyphs.attr'];
     const hasPen = Boolean(
         fs?.['com.counterpunch.pen'] || attr?.['com.counterpunch.pen']
@@ -1854,12 +1851,15 @@ export async function collectBinaryFacts(
                 if (committedRefresh) {
                     await Promise.race([
                         committedRefresh.catch(() => undefined),
-                        new Promise<void>((resolve) => setTimeout(resolve, 2500))
+                        new Promise<void>((resolve) =>
+                            setTimeout(resolve, 2500)
+                        )
                     ]);
                 }
                 if (!isCompileReady()) {
                     await new Promise<void>((resolve) => {
                         let settled = false;
+                        let idleStreak = 0;
                         const finish = () => {
                             if (settled) return;
                             settled = true;
@@ -1907,6 +1907,7 @@ export async function collectBinaryFacts(
                     const prevBytes = w.__fuzzLastShapedEditingFont;
                     await new Promise<void>((resolve) => {
                         let settled = false;
+                        let idleStreak = 0;
                         const finish = () => {
                             if (settled) return;
                             settled = true;
@@ -1929,7 +1930,22 @@ export async function collectBinaryFacts(
                             onCompiled
                         );
                         const pollTimer = setInterval(() => {
-                            if (isChanged()) finish();
+                            if (isChanged()) {
+                                finish();
+                                return;
+                            }
+                            const idleNow =
+                                !w.fontManager?.currentFont?.needsRecompile &&
+                                (w.fontCompilation?._docSyncPendingCount ??
+                                    0) === 0 &&
+                                w.fontCompilation?._docSyncTail == null &&
+                                isCompileReady();
+                            if (idleNow) {
+                                idleStreak += 1;
+                                if (idleStreak >= 2) finish();
+                            } else {
+                                idleStreak = 0;
+                            }
                         }, 25);
                         const timeoutTimer = setTimeout(finish, 1500);
                     });
@@ -2084,11 +2100,13 @@ export async function collectBinaryFacts(
                         seedHash !== null
                             ? `${seedHash}\0${locKey}\0${digestNamesKey}`
                             : null;
-                    const digestLru: Map<string, Map<string, string>> =
-                        (w.__fuzzBinaryDigestsCache ??= new Map<
-                            string,
-                            Map<string, string>
-                        >());
+                    const digestLru: Map<
+                        string,
+                        Map<string, string>
+                    > = (w.__fuzzBinaryDigestsCache ??= new Map<
+                        string,
+                        Map<string, string>
+                    >());
                     if (cacheKey !== null) {
                         const hit = digestLru.get(cacheKey);
                         if (hit) {
@@ -2561,6 +2579,7 @@ export async function collectBinaryFacts(
                     return {
                         sameLocation: currentSameLocation,
                         tileLocationKey: currentTileLocationKey,
+                        editingFontRef: w.fontManager?.editingFont ?? null,
                         atTileBinaryDigests,
                         atTileRawOrNull,
                         atFixedRawOrNull,
@@ -2654,6 +2673,8 @@ export async function collectBinaryFacts(
                         if (
                             tileSnap.atTileBinaryDigests.size > 0 &&
                             performance.now() < cleanDeadline &&
+                            (w.fontManager?.editingFont ?? null) ===
+                                tileSnap.editingFontRef &&
                             compiledStaleStillMismatch(
                                 tileSnap.atTileBinaryDigests,
                                 tileSnap.staleNames
@@ -3189,6 +3210,7 @@ export async function collectBinaryFacts(
                     }
                     await new Promise<void>((resolve) => {
                         let settled = false;
+                        let idleStreak = 0;
                         const finish = () => {
                             if (settled) return;
                             settled = true;
@@ -3560,10 +3582,8 @@ export async function collectBinaryFacts(
             const compileBytesPromise = (async () => {
                 if (!matchedSeedCacheEntry) {
                     try {
-                        const {
-                            documents,
-                            seedHash: computedSeedHash
-                        } = getOrComputeSeedDocsAndHash();
+                        const { documents, seedHash: computedSeedHash } =
+                            getOrComputeSeedDocsAndHash();
                         seedDocumentsRef = documents;
                         seedHash = computedSeedHash;
                         const seedHit = lookupFreshBySeedHash(seedHash);
@@ -3850,8 +3870,8 @@ export async function collectBinaryFacts(
                     const attr = fs['com.schriftgestalt.Glyphs.attr'];
                     return Boolean(
                         fs['com.counterpunch.pen'] ||
-                            attr?.['com.counterpunch.pen'] ||
-                            (attr && Number(attr.strokeWidth) > 0)
+                        attr?.['com.counterpunch.pen'] ||
+                        (attr && Number(attr.strokeWidth) > 0)
                     );
                 };
                 const compAffine6 = (
@@ -3860,7 +3880,10 @@ export async function collectBinaryFacts(
                     const [a, b, c, d] = linear2x2(transformRaw);
                     let tx = 0;
                     let ty = 0;
-                    if (Array.isArray(transformRaw) && transformRaw.length >= 6) {
+                    if (
+                        Array.isArray(transformRaw) &&
+                        transformRaw.length >= 6
+                    ) {
                         tx = Number(transformRaw[4]) || 0;
                         ty = Number(transformRaw[5]) || 0;
                     } else if (
@@ -4152,9 +4175,7 @@ export async function collectBinaryFacts(
                 g: any,
                 gShardHash: string | null
             ): string[] => {
-                const depKey = gShardHash
-                    ? `${g.name}\0${gShardHash}`
-                    : null;
+                const depKey = gShardHash ? `${g.name}\0${gShardHash}` : null;
                 if (depKey && compositeDepsCache.has(depKey)) {
                     return compositeDepsCache.get(depKey)!;
                 }
@@ -4723,9 +4744,7 @@ export async function collectBinaryFacts(
                     pendingSyncCount: readPendingSyncCountNow(),
                     model: wireModel,
                     ...(omittedModelGlyphKeys ? { omittedModelGlyphKeys } : {}),
-                    binary: nodeKnowsBinary
-                        ? null
-                        : reusedBinaryFromSeedCache,
+                    binary: nodeKnowsBinary ? null : reusedBinaryFromSeedCache,
                     ...(nodeKnowsBinary
                         ? { cachedBinaryHash: binaryHash }
                         : {}),

@@ -2007,9 +2007,12 @@ export class GlyphCanvasRenderer {
                       undefined,
                       (
                           this.glyphCanvas?.outlineEditor as
-                              | { activeDrawing?: { master?: string | null } }
+                              | {
+                                    getCurrentDrawingStationId?: () =>
+                                        string | null;
+                                }
                               | undefined
-                      )?.activeDrawing?.master ?? null
+                      )?.getCurrentDrawingStationId?.() ?? null
                   )
                 : fillContours;
         for (const contour of renderedFillContours) {
@@ -2865,9 +2868,12 @@ export class GlyphCanvasRenderer {
                       undefined,
                       (
                           this.glyphCanvas?.outlineEditor as
-                              | { activeDrawing?: { master?: string | null } }
+                              | {
+                                    getCurrentDrawingStationId?: () =>
+                                        string | null;
+                                }
                               | undefined
-                      )?.activeDrawing?.master ?? null
+                      )?.getCurrentDrawingStationId?.() ?? null
                   )
                 : collectedContours;
         for (const contour of finalContours) {

@@ -1821,7 +1821,9 @@ export class FontCompilation {
                       )
                 : [];
             const useDeltaSync =
-                allGlyphOnly && changedGlyphs.length === documents.length;
+                preserveLocalFont === true &&
+                allGlyphOnly &&
+                changedGlyphs.length === documents.length;
             await this.syncSharedFont({
                 changedGlyphs: useDeltaSync ? changedGlyphs : [],
                 metaChanged: useDeltaSync ? false : !preserveLocalFont,
@@ -2035,6 +2037,7 @@ export class FontCompilation {
                                   )
                             : [];
                         const useDeltaSync =
+                            preserveLocalFont === true &&
                             allGlyphOnly &&
                             changedGlyphs.length === batch.length;
                         await this.syncSharedFont({

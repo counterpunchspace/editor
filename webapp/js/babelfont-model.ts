@@ -4040,7 +4040,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         this.data.nodes = nextNodes;
         if (closedChange) this.data.closed = closedChange.nextClosed;
         this._nodeWrappers = null;
-        try {
+        const recordCommit = () => {
             recordGranularNodesChange(
                 this.getPath(),
                 oldNodes,
@@ -4065,6 +4065,19 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                     ? Boolean(closedChange.nextClosed)
                     : Boolean(this.data.closed)
             );
+        };
+        try {
+            if (readPathPenData(this.data.format_specific)) {
+                withBridgeTransaction(
+                    'Edit path',
+                    'model-edit',
+                    null,
+                    recordCommit,
+                    this
+                );
+            } else {
+                recordCommit();
+            }
         } catch (error) {
             this.data.nodes = oldNodes;
             if (closedChange) this.data.closed = closedChange.oldClosed;
@@ -4089,7 +4102,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             nextNodes,
             nextClosed
         );
+        if (isDeepEqual(penData, nextPenData)) return;
         const nextFs = writePathPenDataToFormatSpecific(fs, nextPenData);
+        if (isDeepEqual(fs, nextFs)) return;
         setFormatSpecificValue(this, nextFs);
     }
     private _recordNodeSpliceAndRecompute(
@@ -4098,7 +4113,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         rollback: () => void
     ): void {
         this._nodeWrappers = null; // Invalidate cache
-        try {
+        const recordSplice = () => {
             recordGranularNodesChange(
                 this.getPath(),
                 oldNodes,
@@ -4111,6 +4126,19 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 nodeArray,
                 Boolean(this.data.closed)
             );
+        };
+        try {
+            if (readPathPenData(this.data.format_specific)) {
+                withBridgeTransaction(
+                    'Edit path',
+                    'model-edit',
+                    null,
+                    recordSplice,
+                    this
+                );
+            } else {
+                recordSplice();
+            }
         } catch (error) {
             rollback();
             this._nodeWrappers = null;

@@ -2769,21 +2769,38 @@ export class PatchSyncEngine {
         };
         this._bindDocUpdates(this.yDoc, FONT_CORE_DOCUMENT_ID);
         this._bindDocUpdates(this.depsDoc, FONT_DEPS_DOCUMENT_ID);
-        // Rooms a rebase moved away from stay readable while listed.
-        this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY).observe(() => {
-            this._roomLayoutCache = undefined;
-            const layout = this.roomLayout;
-            if (layout) this._dropLayoutDocsOutside(layout);
-        });
-        this.yDoc.getMap(LAYOUT_MAP_KEY).observe(() => {
+        // CT-138: Use a single lightweight doc-level `update` listener instead
+        // of two YrsMap `.observe()` handles so `yDoc` never runs per-txn map
+        // diff observation on every font-core write.
+        let lastMovedFromKey = '';
+        this.yDoc.on('update', () => {
+            const layoutMap = this.yDoc.getMap(LAYOUT_MAP_KEY);
+            const movedFromMap = this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY);
+            if (
+                layoutMap.size === 0 &&
+                movedFromMap.size === 0 &&
+                this._roomLayoutCache === null &&
+                lastMovedFromKey === ''
+            ) {
+                return;
+            }
+            const nextMovedFromKey =
+                movedFromMap.size === 0
+                    ? ''
+                    : JSON.stringify(movedFromMap.toJSON());
+            const movedFromChanged = nextMovedFromKey !== lastMovedFromKey;
+            lastMovedFromKey = nextMovedFromKey;
             this._roomLayoutCache = undefined;
             const after = this.roomLayout;
-            if (after) this._dropLayoutDocsOutside(after);
             // Compare with what listeners last heard, not with the cache:
             // code running in the same remote apply may already have read
             // the new layout.
             const key = JSON.stringify(after);
-            if (key !== this._notifiedRoomLayoutKey) {
+            const layoutChanged = key !== this._notifiedRoomLayoutKey;
+            if (after && (layoutChanged || movedFromChanged)) {
+                this._dropLayoutDocsOutside(after);
+            }
+            if (layoutChanged) {
                 this._notifiedRoomLayoutKey = key;
                 for (const listener of [...this._roomLayoutListeners])
                     listener(after);
@@ -7139,7 +7156,10 @@ export class PatchSyncEngine {
         if (this.fontMap.get(CORE_CODEPOINT_INDEX_KEY) !== undefined)
             this._syncTopLevelFontKeyFromYDoc(CORE_CODEPOINT_INDEX_KEY);
     }
-    syncCloudOwnedProjection(owned: CloudOwnedFontData): void {
+    syncCloudOwnedProjection(
+        owned: CloudOwnedFontData,
+        options?: { touchedGlyphIds?: Iterable<string> }
+    ): void {
         if (!this._docView()) this._ensureDoc();
         const fontRecord = this._docView() as Record<string, unknown>;
         const existingFormat =
@@ -7153,59 +7173,96 @@ export class PatchSyncEngine {
             compileEditType: null
         } as const;
         const layoutActive = !!this.roomLayout;
-        const yIndex = layoutActive
-            ? undefined
-            : this.fontMap.get(CORE_CODEPOINT_INDEX_KEY);
-        const previousCatalog = (this._readCatalogJson() ??
-            {}) as CloudOwnedFontData['glyphCatalog'];
-        const previousIndex =
-            yIndex instanceof Y.Map
-                ? (fromYType(yIndex) as CloudOwnedFontData['codepointIndex'])
-                : {};
         const catalogChanged = (previous: unknown, next: unknown): boolean =>
             !areCloudOwnedValuesEqual(previous, next);
         const operations: TransactionBufferedOperation[] = [];
-        for (const [glyphId, entry] of Object.entries(owned.glyphCatalog)) {
-            if (!catalogChanged(previousCatalog[glyphId], entry)) continue;
-            operations.push({
-                op: 'set',
-                path: [CORE_GLYPH_CATALOG_KEY, glyphId],
-                oldValue: previousCatalog[glyphId],
-                newValue: entry,
-                ...catalogOp
-            });
-        }
-        for (const glyphId of Object.keys(previousCatalog)) {
-            if (owned.glyphCatalog[glyphId]) continue;
-            operations.push({
-                op: 'remove',
-                path: [CORE_GLYPH_CATALOG_KEY, glyphId],
-                oldValue: previousCatalog[glyphId],
-                newValue: undefined,
-                ...catalogOp
-            });
-        }
-        for (const [codepoint, glyphIds] of Object.entries(
-            layoutActive ? {} : owned.codepointIndex
-        )) {
-            if (!catalogChanged(previousIndex[codepoint], glyphIds)) continue;
-            operations.push({
-                op: 'set',
-                path: [CORE_CODEPOINT_INDEX_KEY, codepoint],
-                oldValue: previousIndex[codepoint],
-                newValue: glyphIds,
-                ...catalogOp
-            });
-        }
-        for (const codepoint of Object.keys(previousIndex)) {
-            if (owned.codepointIndex[codepoint] && !layoutActive) continue;
-            operations.push({
-                op: 'remove',
-                path: [CORE_CODEPOINT_INDEX_KEY, codepoint],
-                oldValue: previousIndex[codepoint],
-                newValue: undefined,
-                ...catalogOp
-            });
+        const touchedIds =
+            layoutActive && options?.touchedGlyphIds
+                ? [...new Set(options.touchedGlyphIds)].filter(Boolean)
+                : null;
+        if (touchedIds && touchedIds.length > 0) {
+            // PM-284: Incremental Layout 2 catalog sync — read and diff only
+            // the touched glyphIds in their target `catalog:<bucket>` Y.Map
+            // instead of deserializing every catalog bucket via `_readCatalogJson()`.
+            for (const glyphId of touchedIds) {
+                const rawPrev = this._catalogYEntry(glyphId);
+                const prev =
+                    rawPrev instanceof Y.Map ? fromYType(rawPrev) : rawPrev;
+                const next = owned.glyphCatalog[glyphId];
+                if (next) {
+                    if (!catalogChanged(prev, next)) continue;
+                    operations.push({
+                        op: 'set',
+                        path: [CORE_GLYPH_CATALOG_KEY, glyphId],
+                        oldValue: prev,
+                        newValue: next,
+                        ...catalogOp
+                    });
+                } else if (prev !== undefined) {
+                    operations.push({
+                        op: 'remove',
+                        path: [CORE_GLYPH_CATALOG_KEY, glyphId],
+                        oldValue: prev,
+                        newValue: undefined,
+                        ...catalogOp
+                    });
+                }
+            }
+        } else {
+            const yIndex = layoutActive
+                ? undefined
+                : this.fontMap.get(CORE_CODEPOINT_INDEX_KEY);
+            const previousCatalog = (this._readCatalogJson() ??
+                {}) as CloudOwnedFontData['glyphCatalog'];
+            const previousIndex =
+                yIndex instanceof Y.Map
+                    ? (fromYType(
+                          yIndex
+                      ) as CloudOwnedFontData['codepointIndex'])
+                    : {};
+            for (const [glyphId, entry] of Object.entries(owned.glyphCatalog)) {
+                if (!catalogChanged(previousCatalog[glyphId], entry)) continue;
+                operations.push({
+                    op: 'set',
+                    path: [CORE_GLYPH_CATALOG_KEY, glyphId],
+                    oldValue: previousCatalog[glyphId],
+                    newValue: entry,
+                    ...catalogOp
+                });
+            }
+            for (const glyphId of Object.keys(previousCatalog)) {
+                if (owned.glyphCatalog[glyphId]) continue;
+                operations.push({
+                    op: 'remove',
+                    path: [CORE_GLYPH_CATALOG_KEY, glyphId],
+                    oldValue: previousCatalog[glyphId],
+                    newValue: undefined,
+                    ...catalogOp
+                });
+            }
+            for (const [codepoint, glyphIds] of Object.entries(
+                layoutActive ? {} : owned.codepointIndex
+            )) {
+                if (!catalogChanged(previousIndex[codepoint], glyphIds))
+                    continue;
+                operations.push({
+                    op: 'set',
+                    path: [CORE_CODEPOINT_INDEX_KEY, codepoint],
+                    oldValue: previousIndex[codepoint],
+                    newValue: glyphIds,
+                    ...catalogOp
+                });
+            }
+            for (const codepoint of Object.keys(previousIndex)) {
+                if (owned.codepointIndex[codepoint] && !layoutActive) continue;
+                operations.push({
+                    op: 'remove',
+                    path: [CORE_CODEPOINT_INDEX_KEY, codepoint],
+                    oldValue: previousIndex[codepoint],
+                    newValue: undefined,
+                    ...catalogOp
+                });
+            }
         }
         if (CLOUD_PLUGIN_OWNED_KEY in existingFormat) {
             operations.push({
@@ -10927,21 +10984,31 @@ export class PatchSyncEngine {
         // main projects the catalog and font-deps for it once, not per packet.
         // Also defer `_emitAfterSync` across the whole batch so catch-up
         // batches rebuild the Font model once instead of once per glyph.
+        const skippedBefore = this._afterSyncSkipped;
         this._catalogDeferDepth += 1;
         this.beginDeferredAfterSync();
+        this._afterSyncSkipped = false;
         try {
             fn();
         } finally {
             this._releaseCatalogDefer();
             this._remoteAfterSyncBatch = null;
             if (batch.pending) {
-                this._afterSyncSkipped = false;
+                const skippedDuringBatch = this._afterSyncSkipped;
                 this._afterSyncDeferDepth = Math.max(
                     0,
                     this._afterSyncDeferDepth - 1
                 );
-                this._runAfterSyncRebuild('remote-update', batch.entries);
+                this._afterSyncSkipped =
+                    this._afterSyncDeferDepth > 0 ? skippedBefore : false;
+                if (skippedDuringBatch) {
+                    this._runAfterSyncRebuild('remote-update');
+                } else {
+                    this._runAfterSyncRebuild('remote-update', batch.entries);
+                }
             } else {
+                this._afterSyncSkipped =
+                    skippedBefore || this._afterSyncSkipped;
                 this.endDeferredAfterSync();
             }
         }
@@ -16981,6 +17048,13 @@ export class PatchSyncEngine {
             stored: Object.fromEntries(drawings)
         });
     }
+    private _hasPendingCollaboratorGlyphRevision(glyphId: string): boolean {
+        if (this._glyphRevisionsAwaitingFetch.has(glyphId)) return true;
+        for (const held of this._heldGlyphRevisions.values()) {
+            if (held.entries.has(glyphId)) return true;
+        }
+        return false;
+    }
     /**
      * Write drawings the model shows ahead of the documents into them, and
      * send them. For a collaborator cascade whose stored result never caught
@@ -17014,10 +17088,13 @@ export class PatchSyncEngine {
             >();
             for (const target of targets) {
                 const glyphId = this._glyphIdByName.get(target.glyphName);
-                // CT-132: Never write a duplicate `Settle collaborator cascade`
+                // CT-132 / CT-137: Never write a duplicate `Settle collaborator cascade`
                 // commit for a glyph whose collaborator revision is already
-                // announced in the revision feed and awaiting fetch/relay.
-                if (glyphId && this._glyphRevisionsAwaitingFetch.has(glyphId))
+                // announced in the revision feed and awaiting fetch/relay or held.
+                if (
+                    glyphId &&
+                    this._hasPendingCollaboratorGlyphRevision(glyphId)
+                )
                     continue;
                 const doc = glyphId ? this._wakeGlyphDoc(glyphId) : undefined;
                 const drawingMap = (
@@ -20779,8 +20856,26 @@ export class PatchSyncEngine {
     }
     /** Glyph names in current font JSON array order (model / `_fontJson`). */
     private _glyphNamesFromFontJson(): string[] {
-        if (!this._docView()) return [];
-        const glyphs = (this._docView() as Record<string, unknown>).glyphs;
+        const docView = this._docView();
+        if (!docView) return [];
+        const handle = getRustDocHandle(docView);
+        if (handle !== null) {
+            const backend = getRustDocBackend();
+            if (typeof backend.doc_glyph_names_json === 'function') {
+                const raw = backend.doc_glyph_names_json(handle);
+                if (typeof raw === 'string') {
+                    const parsed = JSON.parse(raw);
+                    if (Array.isArray(parsed)) {
+                        return parsed
+                            .map((name) =>
+                                typeof name === 'string' ? name.trim() : ''
+                            )
+                            .filter((name) => name.length > 0);
+                    }
+                }
+            }
+        }
+        const glyphs = (docView as Record<string, unknown>).glyphs;
         if (!Array.isArray(glyphs)) return [];
         return glyphs
             .map((glyph) =>

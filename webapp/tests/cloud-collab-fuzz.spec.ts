@@ -1838,8 +1838,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 modelGlyphFactsByKey.size >=
                                 MODEL_GLYPH_FACTS_LRU_MAX
                             ) {
-                                const oldest =
-                                    modelGlyphFactsByKey.keys().next().value;
+                                const oldest = modelGlyphFactsByKey
+                                    .keys()
+                                    .next().value;
                                 if (oldest !== undefined) {
                                     modelGlyphFactsByKey.delete(oldest);
                                 }
@@ -1947,7 +1948,9 @@ test.describe('cloud collaboration fuzz', () => {
                     if (typeof raw.binaryHash === 'string') {
                         binaryFactsByHash.delete(raw.binaryHash);
                         if (binaryFactsByHash.size >= BINARY_FACTS_LRU_MAX) {
-                            const oldest = binaryFactsByHash.keys().next().value;
+                            const oldest = binaryFactsByHash
+                                .keys()
+                                .next().value;
                             if (oldest !== undefined) {
                                 binaryFactsByHash.delete(oldest);
                             }
@@ -5455,10 +5458,11 @@ test.describe('cloud collaboration fuzz', () => {
                     const knownGlyphs = options?.pySnapshot?.glyphs;
                     const unknownNames = knownGlyphs
                         ? glyphNames.filter(
-                              (name) => !Object.prototype.hasOwnProperty.call(
-                                  knownGlyphs,
-                                  name
-                              )
+                              (name) =>
+                                  !Object.prototype.hasOwnProperty.call(
+                                      knownGlyphs,
+                                      name
+                                  )
                           )
                         : glyphNames;
                     if (unknownNames.length > 0) {
@@ -6881,277 +6885,285 @@ test.describe('cloud collaboration fuzz', () => {
                     } | null;
                 };
                 try {
-                phase2cAddResult = await mainPage.evaluate(
-                    async ({ target, comp, helper, manual, leaf }) => {
-                        const w = window as any;
-                        const font = w.currentFontModel;
-                        const bridge = w.patchSyncEngine;
-                        font.addGlyph(comp, 'Base');
-                        if (!font.findGlyph(helper)) {
-                            font.addGlyph(helper, 'Base');
-                        }
-                        if (!font.findGlyph(manual)) {
-                            font.addGlyph(manual, 'Base');
-                        }
-                        if (!font.findGlyph(leaf)) {
-                            font.addGlyph(leaf, 'Base');
-                        }
-                        let splitCheck: {
-                            firstPathId: string;
-                            secondPathId: string;
-                            firstTailNodeId: string;
-                            secondHeadNodeId: string;
-                            allNodeIdsNonEmpty: boolean;
-                        } | null = null;
-                        bridge.beginTransaction(
-                            'Add referenced glyph links',
-                            null,
-                            {
-                                compileChangeSource: 'component-property',
-                                compileEditType: null
+                    phase2cAddResult = await mainPage.evaluate(
+                        async ({ target, comp, helper, manual, leaf }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            font.addGlyph(comp, 'Base');
+                            if (!font.findGlyph(helper)) {
+                                font.addGlyph(helper, 'Base');
                             }
-                        );
-                        try {
-                            const helperGlyph = font.findGlyph(helper);
-                            if (helperGlyph) {
-                                helperGlyph.exported = false;
-                                for (const drawing of helperGlyph.drawings ??
-                                    []) {
-                                    drawing.addComponent('a', {
-                                        translation: [0, 0],
-                                        scale: [1, 1],
-                                        rotation: 0,
-                                        skew: [0, 0]
-                                    });
+                            if (!font.findGlyph(manual)) {
+                                font.addGlyph(manual, 'Base');
+                            }
+                            if (!font.findGlyph(leaf)) {
+                                font.addGlyph(leaf, 'Base');
+                            }
+                            let splitCheck: {
+                                firstPathId: string;
+                                secondPathId: string;
+                                firstTailNodeId: string;
+                                secondHeadNodeId: string;
+                                allNodeIdsNonEmpty: boolean;
+                            } | null = null;
+                            bridge.beginTransaction(
+                                'Add referenced glyph links',
+                                null,
+                                {
+                                    compileChangeSource: 'component-property',
+                                    compileEditType: null
                                 }
-                            }
-                            const manualGlyph = font.findGlyph(manual);
-                            if (manualGlyph) {
-                                for (const drawing of manualGlyph.drawings ??
-                                    []) {
-                                    const manualComp = drawing.addComponent(
-                                        'a',
-                                        {
+                            );
+                            try {
+                                const helperGlyph = font.findGlyph(helper);
+                                if (helperGlyph) {
+                                    helperGlyph.exported = false;
+                                    for (const drawing of helperGlyph.drawings ??
+                                        []) {
+                                        drawing.addComponent('a', {
                                             translation: [0, 0],
                                             scale: [1, 1],
                                             rotation: 0,
                                             skew: [0, 0]
+                                        });
+                                    }
+                                }
+                                const manualGlyph = font.findGlyph(manual);
+                                if (manualGlyph) {
+                                    for (const drawing of manualGlyph.drawings ??
+                                        []) {
+                                        const manualComp = drawing.addComponent(
+                                            'a',
+                                            {
+                                                translation: [0, 0],
+                                                scale: [1, 1],
+                                                rotation: 0,
+                                                skew: [0, 0]
+                                            }
+                                        );
+                                        manualComp.automaticAlignment = false;
+                                    }
+                                }
+                                const leafGlyph = font.findGlyph(leaf);
+                                if (leafGlyph) {
+                                    for (const drawing of leafGlyph.drawings ??
+                                        []) {
+                                        const rect = drawing.addPath(true);
+                                        rect.appendNode(60, 0, 'Line');
+                                        rect.appendNode(260, 0, 'Line');
+                                        rect.appendNode(260, 500, 'Line');
+                                        rect.appendNode(60, 500, 'Line');
+                                    }
+                                    const leafM1 =
+                                        leafGlyph.findDrawingById?.('M1');
+                                    if (leafM1) {
+                                        leafM1.leftMetricsKey = `=${manual}`;
+                                    }
+                                }
+                                const qGlyph = font.findGlyph('q');
+                                for (const drawing of qGlyph?.drawings ?? []) {
+                                    if (!drawing.isBackground) {
+                                        drawing.addComponent(helper, {
+                                            translation: [0, 0],
+                                            scale: [1, 1],
+                                            rotation: 0,
+                                            skew: [0, 0]
+                                        });
+                                    }
+                                }
+                                const aM1 = font
+                                    .findGlyph('a')
+                                    ?.findDrawingById?.('M1');
+                                const aNode =
+                                    aM1?.shapes?.[0]?.asPath?.()?.nodes?.[0];
+                                if (aNode) {
+                                    aNode.x = Number(aNode.x) + 1;
+                                }
+                                // FH-27 (PM-57): Open-path split + same-txn nudge on all
+                                // station drawings of fuzz.new so M1 & M2 stay compatible.
+                                for (const addedDrawing of font.findGlyph(
+                                    target
+                                )?.drawings ?? []) {
+                                    if (addedDrawing.isBackground) continue;
+                                    const openPath =
+                                        addedDrawing.addPath(false);
+                                    openPath.appendNode(40, 60, 'Line');
+                                    openPath.appendNode(140, 180, 'Line');
+                                    openPath.appendNode(240, 90, 'Line');
+                                    openPath.appendNode(340, 210, 'Line');
+                                    openPath.appendNode(420, 120, 'Line');
+                                    const splitRes =
+                                        addedDrawing.splitOpenPathAtNode(0, 2);
+                                    if (splitRes) {
+                                        const firstPath =
+                                            addedDrawing.shapes?.[
+                                                splitRes.shapeIndex
+                                            ]?.asPath?.();
+                                        const secondPath =
+                                            addedDrawing.shapes?.[
+                                                splitRes.insertedShapeIndex
+                                            ]?.asPath?.();
+                                        if (secondPath?.nodes?.[0]) {
+                                            secondPath.nodes[0].x =
+                                                Number(secondPath.nodes[0].x) +
+                                                5;
                                         }
-                                    );
-                                    manualComp.automaticAlignment = false;
+                                        if (addedDrawing.id === 'M1') {
+                                            const firstNodes =
+                                                firstPath?.nodes ?? [];
+                                            const secondNodes =
+                                                secondPath?.nodes ?? [];
+                                            const allNodes = [
+                                                ...firstNodes,
+                                                ...secondNodes
+                                            ];
+                                            splitCheck = {
+                                                firstPathId: String(
+                                                    firstPath?.id ?? ''
+                                                ),
+                                                secondPathId: String(
+                                                    secondPath?.id ?? ''
+                                                ),
+                                                firstTailNodeId: String(
+                                                    firstNodes[
+                                                        firstNodes.length - 1
+                                                    ]?.id ?? ''
+                                                ),
+                                                secondHeadNodeId: String(
+                                                    secondNodes[0]?.id ?? ''
+                                                ),
+                                                allNodeIdsNonEmpty:
+                                                    allNodes.length === 6 &&
+                                                    allNodes.every(
+                                                        (n: any) =>
+                                                            typeof n?.id ===
+                                                                'string' &&
+                                                            n.id.length > 0
+                                                    )
+                                            };
+                                        }
+                                    }
                                 }
-                            }
-                            const leafGlyph = font.findGlyph(leaf);
-                            if (leafGlyph) {
-                                for (const drawing of leafGlyph.drawings ??
+                                const compGlyph = font.findGlyph(comp);
+                                for (const drawing of compGlyph.drawings ??
                                     []) {
-                                    const rect = drawing.addPath(true);
-                                    rect.appendNode(60, 0, 'Line');
-                                    rect.appendNode(260, 0, 'Line');
-                                    rect.appendNode(260, 500, 'Line');
-                                    rect.appendNode(60, 500, 'Line');
-                                }
-                                const leafM1 =
-                                    leafGlyph.findDrawingById?.('M1');
-                                if (leafM1) {
-                                    leafM1.leftMetricsKey = `=${manual}`;
-                                }
-                            }
-                            const qGlyph = font.findGlyph('q');
-                            for (const drawing of qGlyph?.drawings ?? []) {
-                                if (!drawing.isBackground) {
-                                    drawing.addComponent(helper, {
+                                    drawing.addComponent(target, {
                                         translation: [0, 0],
                                         scale: [1, 1],
                                         rotation: 0,
                                         skew: [0, 0]
                                     });
                                 }
+                                const compM1 =
+                                    compGlyph.findDrawingById?.('M1');
+                                if (compM1) {
+                                    compM1.leftMetricsKey = `=${target}`;
+                                }
+                                compGlyph.rightMetricsKey = `=${target}`;
+                                const station = font.stations.find(
+                                    (s: any) => s.id === 'M1'
+                                );
+                                if (station) {
+                                    station.kerning = {
+                                        ...station.kerning,
+                                        [`${target}:o`]: -25
+                                    };
+                                    station.kerning_rtl = {
+                                        ...station.kerning_rtl,
+                                        [`${target}:alef-ar`]: -35
+                                    };
+                                }
+                                const firstGroups = JSON.parse(
+                                    JSON.stringify(font.first_kern_groups ?? {})
+                                );
+                                firstGroups.L = [
+                                    ...(firstGroups.L ?? []).filter(
+                                        (m: string) => m !== target
+                                    ),
+                                    target
+                                ];
+                                font.first_kern_groups = firstGroups;
+                                const secondGroups = JSON.parse(
+                                    JSON.stringify(
+                                        font.second_kern_groups ?? {}
+                                    )
+                                );
+                                secondGroups.BEH = [
+                                    ...(secondGroups.BEH ?? []).filter(
+                                        (m: string) => m !== target
+                                    ),
+                                    target
+                                ];
+                                font.second_kern_groups = secondGroups;
+                            } finally {
+                                bridge.endTransaction();
                             }
-                            const aM1 = font
-                                .findGlyph('a')
-                                ?.findDrawingById?.('M1');
-                            const aNode = aM1?.shapes?.[0]?.asPath?.()?.nodes?.[0];
-                            if (aNode) {
-                                aNode.x = Number(aNode.x) + 1;
-                            }
-                            // FH-27 (PM-57): Open-path split + same-txn nudge on all
-                            // station drawings of fuzz.new so M1 & M2 stay compatible.
-                            for (const addedDrawing of font.findGlyph(target)
-                                ?.drawings ?? []) {
-                                if (addedDrawing.isBackground) continue;
-                                const openPath = addedDrawing.addPath(false);
-                                openPath.appendNode(40, 60, 'Line');
-                                openPath.appendNode(140, 180, 'Line');
-                                openPath.appendNode(240, 90, 'Line');
-                                openPath.appendNode(340, 210, 'Line');
-                                openPath.appendNode(420, 120, 'Line');
-                                const splitRes =
-                                    addedDrawing.splitOpenPathAtNode(0, 2);
-                                if (splitRes) {
-                                    const firstPath =
-                                        addedDrawing.shapes?.[
-                                            splitRes.shapeIndex
-                                        ]?.asPath?.();
-                                    const secondPath =
-                                        addedDrawing.shapes?.[
-                                            splitRes.insertedShapeIndex
-                                        ]?.asPath?.();
-                                    if (secondPath?.nodes?.[0]) {
-                                        secondPath.nodes[0].x =
-                                            Number(secondPath.nodes[0].x) + 5;
-                                    }
-                                    if (addedDrawing.id === 'M1') {
-                                        const firstNodes =
-                                            firstPath?.nodes ?? [];
-                                        const secondNodes =
-                                            secondPath?.nodes ?? [];
-                                        const allNodes = [
-                                            ...firstNodes,
-                                            ...secondNodes
-                                        ];
-                                        splitCheck = {
-                                            firstPathId: String(
-                                                firstPath?.id ?? ''
-                                            ),
-                                            secondPathId: String(
-                                                secondPath?.id ?? ''
-                                            ),
-                                            firstTailNodeId: String(
-                                                firstNodes[
-                                                    firstNodes.length - 1
-                                                ]?.id ?? ''
-                                            ),
-                                            secondHeadNodeId: String(
-                                                secondNodes[0]?.id ?? ''
-                                            ),
-                                            allNodeIdsNonEmpty:
-                                                allNodes.length === 6 &&
-                                                allNodes.every(
-                                                    (n: any) =>
-                                                        typeof n?.id ===
-                                                            'string' &&
-                                                        n.id.length > 0
-                                                )
-                                        };
+                            // FH-26: Second transaction shifting all nodes of a/M1
+                            // by x += 2 so fuzz.cw54_manual's manual component LSB
+                            // changes and must cascade to fuzz.cw54_leaf/M1.
+                            bridge.beginTransaction(
+                                'Shift a/M1 for FH-26 manual composite cascade',
+                                null,
+                                {
+                                    compileChangeSource: 'keyboard-outline',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const aM1 = font
+                                    .findGlyph('a')
+                                    ?.findDrawingById?.('M1');
+                                for (const shape of aM1?.shapes ?? []) {
+                                    if (!shape?.isPath?.()) continue;
+                                    const p = shape.asPath();
+                                    for (const node of p?.nodes ?? []) {
+                                        node.x = Number(node.x) + 2;
                                     }
                                 }
+                            } finally {
+                                bridge.endTransaction();
                             }
-                            const compGlyph = font.findGlyph(comp);
-                            for (const drawing of compGlyph.drawings ?? []) {
-                                drawing.addComponent(target, {
-                                    translation: [0, 0],
-                                    scale: [1, 1],
-                                    rotation: 0,
-                                    skew: [0, 0]
-                                });
-                            }
-                            const compM1 = compGlyph.findDrawingById?.('M1');
-                            if (compM1) {
-                                compM1.leftMetricsKey = `=${target}`;
-                            }
-                            compGlyph.rightMetricsKey = `=${target}`;
-                            const station = font.stations.find(
-                                (s: any) => s.id === 'M1'
-                            );
-                            if (station) {
-                                station.kerning = {
-                                    ...station.kerning,
-                                    [`${target}:o`]: -25
-                                };
-                                station.kerning_rtl = {
-                                    ...station.kerning_rtl,
-                                    [`${target}:alef-ar`]: -35
-                                };
-                            }
-                            const firstGroups = JSON.parse(
-                                JSON.stringify(font.first_kern_groups ?? {})
-                            );
-                            firstGroups.L = [
-                                ...(firstGroups.L ?? []).filter(
-                                    (m: string) => m !== target
-                                ),
-                                target
-                            ];
-                            font.first_kern_groups = firstGroups;
-                            const secondGroups = JSON.parse(
-                                JSON.stringify(font.second_kern_groups ?? {})
-                            );
-                            secondGroups.BEH = [
-                                ...(secondGroups.BEH ?? []).filter(
-                                    (m: string) => m !== target
-                                ),
-                                target
-                            ];
-                            font.second_kern_groups = secondGroups;
-                        } finally {
-                            bridge.endTransaction();
+                            await bridge.waitForPendingCloudCommits?.();
+                            return { splitCheck };
+                        },
+                        {
+                            target: added,
+                            comp: referencing,
+                            helper: unexpHelper,
+                            manual: cw54Manual,
+                            leaf: cw54Leaf
                         }
-                        // FH-26: Second transaction shifting all nodes of a/M1
-                        // by x += 2 so fuzz.cw54_manual's manual component LSB
-                        // changes and must cascade to fuzz.cw54_leaf/M1.
-                        bridge.beginTransaction(
-                            'Shift a/M1 for FH-26 manual composite cascade',
-                            null,
-                            {
-                                compileChangeSource: 'keyboard-outline',
-                                compileEditType: null
-                            }
-                        );
-                        try {
-                            const aM1 = font
-                                .findGlyph('a')
-                                ?.findDrawingById?.('M1');
-                            for (const shape of aM1?.shapes ?? []) {
-                                if (!shape?.isPath?.()) continue;
-                                const p = shape.asPath();
-                                for (const node of p?.nodes ?? []) {
-                                    node.x = Number(node.x) + 2;
-                                }
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await bridge.waitForPendingCloudCommits?.();
-                        return { splitCheck };
-                    },
-                    {
-                        target: added,
-                        comp: referencing,
-                        helper: unexpHelper,
-                        manual: cw54Manual,
-                        leaf: cw54Leaf
-                    }
-                );
-                expect(
-                    phase2cAddResult.splitCheck,
-                    'FH-27 (PM-57): splitOpenPathAtNode succeeded on fuzz.new/M1'
-                ).not.toBeNull();
-                expect(
-                    phase2cAddResult.splitCheck!.firstPathId.length,
-                    'FH-27 (PM-57): first split path has non-empty id'
-                ).toBeGreaterThan(0);
-                expect(
-                    phase2cAddResult.splitCheck!.secondPathId.length,
-                    'FH-27 (PM-57): second split path has non-empty id'
-                ).toBeGreaterThan(0);
-                expect(
-                    phase2cAddResult.splitCheck!.secondPathId,
-                    'FH-27 (PM-57): split paths have distinct IDs'
-                ).not.toBe(phase2cAddResult.splitCheck!.firstPathId);
-                expect(
-                    phase2cAddResult.splitCheck!.secondHeadNodeId,
-                    'FH-27 (PM-57): duplicated split node got a distinct ID'
-                ).not.toBe(phase2cAddResult.splitCheck!.firstTailNodeId);
-                expect(
-                    phase2cAddResult.splitCheck!.allNodeIdsNonEmpty,
-                    'FH-27 (PM-57): all nodes across split paths have non-empty IDs'
-                ).toBe(true);
-                await expectPresence(
-                    'referencing added',
-                    [true, false, true, true, true],
-                    [added, renamed, referencing, cw54Manual, cw54Leaf]
-                );
+                    );
+                    expect(
+                        phase2cAddResult.splitCheck,
+                        'FH-27 (PM-57): splitOpenPathAtNode succeeded on fuzz.new/M1'
+                    ).not.toBeNull();
+                    expect(
+                        phase2cAddResult.splitCheck!.firstPathId.length,
+                        'FH-27 (PM-57): first split path has non-empty id'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        phase2cAddResult.splitCheck!.secondPathId.length,
+                        'FH-27 (PM-57): second split path has non-empty id'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        phase2cAddResult.splitCheck!.secondPathId,
+                        'FH-27 (PM-57): split paths have distinct IDs'
+                    ).not.toBe(phase2cAddResult.splitCheck!.firstPathId);
+                    expect(
+                        phase2cAddResult.splitCheck!.secondHeadNodeId,
+                        'FH-27 (PM-57): duplicated split node got a distinct ID'
+                    ).not.toBe(phase2cAddResult.splitCheck!.firstTailNodeId);
+                    expect(
+                        phase2cAddResult.splitCheck!.allNodeIdsNonEmpty,
+                        'FH-27 (PM-57): all nodes across split paths have non-empty IDs'
+                    ).toBe(true);
+                    await expectPresence(
+                        'referencing added',
+                        [true, false, true, true, true],
+                        [added, renamed, referencing, cw54Manual, cw54Leaf]
+                    );
                 } finally {
                     await inviteePage
                         .unroute('**/shards/glyph/*/state', pm69DelayHandler)
@@ -8148,14 +8160,10 @@ test.describe('cloud collaboration fuzz', () => {
                         const w = window as any;
                         const font = w.currentFontModel;
                         const bridge = w.patchSyncEngine;
-                        bridge.beginTransaction(
-                            'FH-109 L1 addGlyph',
-                            null,
-                            {
-                                compileChangeSource: 'glyph-add',
-                                compileEditType: null
-                            }
-                        );
+                        bridge.beginTransaction('FH-109 L1 addGlyph', null, {
+                            compileChangeSource: 'glyph-add',
+                            compileEditType: null
+                        });
                         try {
                             const g = font.addGlyph(name, 'Base');
                             const m1 = g?.findDrawingByStationId?.('M1');
@@ -13110,10 +13118,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 : null;
                         const rev = glyphId
                             ? (bridge?.getGlyphRevisionToken?.(glyphId) ??
-                              (
-                                  bridge?.listGlyphRevisionTokens?.() ?? []
-                              ).find((t: any) => t?.glyphId === glyphId)
-                                  ?.revision ??
+                              (bridge?.listGlyphRevisionTokens?.() ?? []).find(
+                                  (t: any) => t?.glyphId === glyphId
+                              )?.revision ??
                               null)
                             : null;
                         return { glyphId, rev };
@@ -13186,10 +13193,7 @@ test.describe('cloud collaboration fuzz', () => {
                     ? `**/shards/glyph/${lInfoForCt43.glyphId}/live*`
                     : null;
                 const l503RouteHandler = async (route: any) => {
-                    if (
-                        l503Fired === 0 &&
-                        route.request().method() === 'GET'
-                    ) {
+                    if (l503Fired === 0 && route.request().method() === 'GET') {
                         l503Fired += 1;
                         await route.fulfill({
                             status: 503,
@@ -13214,65 +13218,65 @@ test.describe('cloud collaboration fuzz', () => {
                         ? lInfoForCt43.lWidthBefore + 3
                         : null;
                 try {
-                if (canCheckP) {
-                    record(
-                        `mid-flight WS drop: M moves ${P}/M1 node 2 by (0, 7)`
-                    );
-                    await applyFuzzEdit(mainPage, {
-                        kind: 'outline',
-                        glyph: P,
-                        master: 'M1',
-                        shape: pContour,
-                        node: 2,
-                        dx: 0,
-                        dy: 7
-                    });
-                    if (expectedLWidthAfterCt43 !== null) {
+                    if (canCheckP) {
                         record(
-                            `mid-flight WS drop (FH-42 / CT-43): M sets l/M1 width to ${expectedLWidthAfterCt43} with 1-shot 503 on O2 GET /live`
+                            `mid-flight WS drop: M moves ${P}/M1 node 2 by (0, 7)`
                         );
                         await applyFuzzEdit(mainPage, {
-                            kind: 'width',
-                            glyph: 'l',
+                            kind: 'outline',
+                            glyph: P,
                             master: 'M1',
-                            dw: 3
+                            shape: pContour,
+                            node: 2,
+                            dx: 0,
+                            dy: 7
                         });
+                        if (expectedLWidthAfterCt43 !== null) {
+                            record(
+                                `mid-flight WS drop (FH-42 / CT-43): M sets l/M1 width to ${expectedLWidthAfterCt43} with 1-shot 503 on O2 GET /live`
+                            );
+                            await applyFuzzEdit(mainPage, {
+                                kind: 'width',
+                                glyph: 'l',
+                                master: 'M1',
+                                dw: 3
+                            });
+                        }
+                        if (pGlyphIdForCt35) {
+                            await expect
+                                .poll(
+                                    () =>
+                                        ownerSecondPage.evaluate((glyphId) => {
+                                            const bridge = (window as any)
+                                                .patchSyncEngine;
+                                            return (
+                                                bridge?.getGlyphRevisionToken?.(
+                                                    glyphId
+                                                ) ??
+                                                (
+                                                    bridge?.listGlyphRevisionTokens?.() ??
+                                                    []
+                                                ).find(
+                                                    (t: any) =>
+                                                        t?.glyphId === glyphId
+                                                )?.revision ??
+                                                null
+                                            );
+                                        }, pGlyphIdForCt35),
+                                    { timeout: 30000, intervals: [25, 50, 100] }
+                                )
+                                .not.toBe(pRevBeforeOnO2);
+                            // Switch O2 away from P immediately so
+                            // setDesiredDocuments drops glyph:<P_id> while P stays
+                            // resident (CT-35).
+                            await openFuzzGlyph(
+                                ownerSecondPage,
+                                'a',
+                                FUZZ_STATIONS[0].id
+                            );
+                        }
                     }
-                    if (pGlyphIdForCt35) {
-                        await expect
-                            .poll(
-                                () =>
-                                    ownerSecondPage.evaluate((glyphId) => {
-                                        const bridge = (window as any)
-                                            .patchSyncEngine;
-                                        return (
-                                            bridge?.getGlyphRevisionToken?.(
-                                                glyphId
-                                            ) ??
-                                            (
-                                                bridge?.listGlyphRevisionTokens?.() ??
-                                                []
-                                            ).find(
-                                                (t: any) =>
-                                                    t?.glyphId === glyphId
-                                            )?.revision ??
-                                            null
-                                        );
-                                    }, pGlyphIdForCt35),
-                                { timeout: 30000, intervals: [25, 50, 100] }
-                            )
-                            .not.toBe(pRevBeforeOnO2);
-                        // Switch O2 away from P immediately so
-                        // setDesiredDocuments drops glyph:<P_id> while P stays
-                        // resident (CT-35).
-                        await openFuzzGlyph(
-                            ownerSecondPage,
-                            'a',
-                            FUZZ_STATIONS[0].id
-                        );
-                    }
-                }
-                await waitForCloudLiveIdle(ownerSecondPage, 120000);
+                    await waitForCloudLiveIdle(ownerSecondPage, 120000);
                 } finally {
                     if (l503RoutePattern) {
                         await ownerSecondPage
@@ -18172,7 +18176,8 @@ test.describe('cloud collaboration fuzz', () => {
                                     part1Txns.length,
                                     'FH-11 (a3) FH-22: #part-1/ was sent only once'
                                 ).toBe(1);
-                                const basePrefix = part1Txns[0].split('#part-')[0];
+                                const basePrefix =
+                                    part1Txns[0].split('#part-')[0];
                                 const a3InjectedPost = a3Report.injected.find(
                                     (f) => f.method === 'POST'
                                 );
@@ -20697,7 +20702,10 @@ test.describe('cloud collaboration fuzz', () => {
                                                 ws.readyState !== WebSocket.OPEN
                                             );
                                         }),
-                                    { timeout: 10000, intervals: [25, 50, 100, 200] }
+                                    {
+                                        timeout: 10000,
+                                        intervals: [25, 50, 100, 200]
+                                    }
                                 )
                                 .toBe(true);
                             const ct32Marker = `ct32-${Date.now()}`;
@@ -21163,7 +21171,13 @@ test.describe('cloud collaboration fuzz', () => {
                             hasTombName: true
                         });
                     const residentTombChecked = await o2Page.evaluate(
-                        async ({ tombId1, tombId2, tombId3, tombName, wght }) => {
+                        async ({
+                            tombId1,
+                            tombId2,
+                            tombId3,
+                            tombName,
+                            wght
+                        }) => {
                             const w = window as any;
                             const bridge = w.patchSyncEngine;
                             const fm = w.fontManager;
@@ -21199,8 +21213,10 @@ test.describe('cloud collaboration fuzz', () => {
                             // FH-97 (PM-190): verify dormant tombstoned shards
                             // were swept cleanly by unloadCleanGlyphDocuments.
                             let sweepableDormantTombstones = 0;
-                            for (const [gid, shard] of bridge?._glyphShards?.entries?.() ??
-                                []) {
+                            for (const [
+                                gid,
+                                shard
+                            ] of bridge?._glyphShards?.entries?.() ?? []) {
                                 if (shard?.kind !== 'dormant') continue;
                                 const docId = `glyph:${gid}`;
                                 const mappedName =
@@ -21467,7 +21483,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 glyphId: string;
                                 storedName: string;
                             } | null = null;
-                            for (const [gid, shard] of bridge._glyphShards.entries()) {
+                            for (const [
+                                gid,
+                                shard
+                            ] of bridge._glyphShards.entries()) {
                                 const docId = `glyph:${gid}`;
                                 if (
                                     shard?.kind === 'dormant' &&
@@ -22424,70 +22443,73 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .toEqual({ hasBlocker: true, resident: false });
-                    const fh113Result = await o2Page.evaluate(async (ligDocId) => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const gc = w.glyphCanvas;
-                        const font = w.currentFontModel;
-                        const st = font?.stations?.[0];
-                        if (!bridge || !gc || !st || !ligDocId) {
-                            return { skipped: true as const };
-                        }
-                        const stationId = String(st.id || 'M1');
-                        const residentBefore =
-                            bridge.hasResidentGlyphDocument?.(ligDocId) ===
-                            true;
-                        const blockersBefore: string[] =
-                            bridge.listSparseKerningWriteBlockers?.(
-                                stationId,
-                                'o',
-                                'n',
-                                false
-                            ) ?? [];
-                        const readVal = (s: any): number | null => {
-                            const raw =
-                                s?.kerning?.['o:n'] ??
-                                s?.getKerning?.('o', 'n') ??
-                                null;
-                            return typeof raw === 'number' &&
-                                Number.isFinite(raw)
-                                ? raw
-                                : null;
-                        };
-                        const prevVal = readVal(st);
-                        const nextVal = prevVal === -23 ? -27 : -23;
-                        const writeKey = `${stationId}:ltr:o:n`;
-                        gc.pushLiveKerningPreview?.(
-                            writeKey,
-                            nextVal,
-                            {
-                                station: st,
-                                selectedFirstKey: 'o',
-                                selectedSecondKey: 'n',
-                                firstGlyphName: 'o',
-                                secondGlyphName: 'n',
-                                isRTL: false,
-                                selectedValue: prevVal ?? 0
-                            },
-                            { isDrag: false, focusCanvas: false }
-                        );
-                        await gc.flushLiveKerningPreview?.();
-                        await bridge.waitForPendingCloudCommits?.();
-                        const residentAfter =
-                            bridge.hasResidentGlyphDocument?.(ligDocId) ===
-                            true;
-                        const previewKindAfter =
-                            gc._liveKerningPreview?.kind ?? null;
-                        return {
-                            skipped: false as const,
-                            prevVal,
-                            nextVal,
-                            residentBefore,
-                            blockersBefore,
-                            residentAfter,
-                            previewKindAfter
-                        };
-                    }, fh113LigDocId);
+                    const fh113Result = await o2Page.evaluate(
+                        async (ligDocId) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const gc = w.glyphCanvas;
+                            const font = w.currentFontModel;
+                            const st = font?.stations?.[0];
+                            if (!bridge || !gc || !st || !ligDocId) {
+                                return { skipped: true as const };
+                            }
+                            const stationId = String(st.id || 'M1');
+                            const residentBefore =
+                                bridge.hasResidentGlyphDocument?.(ligDocId) ===
+                                true;
+                            const blockersBefore: string[] =
+                                bridge.listSparseKerningWriteBlockers?.(
+                                    stationId,
+                                    'o',
+                                    'n',
+                                    false
+                                ) ?? [];
+                            const readVal = (s: any): number | null => {
+                                const raw =
+                                    s?.kerning?.['o:n'] ??
+                                    s?.getKerning?.('o', 'n') ??
+                                    null;
+                                return typeof raw === 'number' &&
+                                    Number.isFinite(raw)
+                                    ? raw
+                                    : null;
+                            };
+                            const prevVal = readVal(st);
+                            const nextVal = prevVal === -23 ? -27 : -23;
+                            const writeKey = `${stationId}:ltr:o:n`;
+                            gc.pushLiveKerningPreview?.(
+                                writeKey,
+                                nextVal,
+                                {
+                                    station: st,
+                                    selectedFirstKey: 'o',
+                                    selectedSecondKey: 'n',
+                                    firstGlyphName: 'o',
+                                    secondGlyphName: 'n',
+                                    isRTL: false,
+                                    selectedValue: prevVal ?? 0
+                                },
+                                { isDrag: false, focusCanvas: false }
+                            );
+                            await gc.flushLiveKerningPreview?.();
+                            await bridge.waitForPendingCloudCommits?.();
+                            const residentAfter =
+                                bridge.hasResidentGlyphDocument?.(ligDocId) ===
+                                true;
+                            const previewKindAfter =
+                                gc._liveKerningPreview?.kind ?? null;
+                            return {
+                                skipped: false as const,
+                                prevVal,
+                                nextVal,
+                                residentBefore,
+                                blockersBefore,
+                                residentAfter,
+                                previewKindAfter
+                            };
+                        },
+                        fh113LigDocId
+                    );
                     if (!fh113Result.skipped) {
                         expect(
                             fh113Result.residentBefore,
@@ -22509,9 +22531,8 @@ test.describe('cloud collaboration fuzz', () => {
                             .poll(
                                 () =>
                                     mainPage.evaluate(() => {
-                                        const st = (
-                                            window as any
-                                        ).currentFontModel?.stations?.[0];
+                                        const st = (window as any)
+                                            .currentFontModel?.stations?.[0];
                                         const raw =
                                             st?.kerning?.['o:n'] ??
                                             st?.getKerning?.('o', 'n') ??
@@ -22537,9 +22558,8 @@ test.describe('cloud collaboration fuzz', () => {
                             .poll(
                                 () =>
                                     mainPage.evaluate(() => {
-                                        const st = (
-                                            window as any
-                                        ).currentFontModel?.stations?.[0];
+                                        const st = (window as any)
+                                            .currentFontModel?.stations?.[0];
                                         const raw =
                                             st?.kerning?.['o:n'] ??
                                             st?.getKerning?.('o', 'n') ??
@@ -24002,12 +24022,13 @@ test.describe('cloud collaboration fuzz', () => {
                             ?.findDrawingById?.('M1');
                         const origAdieresisWidth = adieresisM1?.width ?? null;
                         const evictedDocId = catalogIds.find(
-                            (docId) => !bridge?.hasResidentGlyphDocument?.(docId)
+                            (docId) =>
+                                !bridge?.hasResidentGlyphDocument?.(docId)
                         );
                         const evictedName = evictedDocId
-                            ? bridge?._catalogGlyphName?.(
+                            ? (bridge?._catalogGlyphName?.(
                                   evictedDocId.replace(/^glyph:/, '')
-                              ) ?? null
+                              ) ?? null)
                             : null;
                         if (aM1 && typeof origAWidth === 'number') {
                             const prevSyncing = bridge._isSyncing;
@@ -24353,23 +24374,27 @@ test.describe('cloud collaboration fuzz', () => {
                                         : expect.any(Number)
                             }
                         });
-                    const [iSnapshotState, l2SnapshotOrder] = await Promise.all([
-                        iPage.evaluate(() => {
-                            const pse = (window as any).patchSyncEngine;
-                            return {
-                                glyphOrder:
-                                    pse?.getFontJsonSnapshot?.()?.glyphOrder ??
-                                    [],
-                                liveCatalog:
-                                    pse?.listLiveCatalogGlyphNames?.() ?? []
-                            };
-                        }),
-                        l2Page.evaluate(
-                            () =>
-                                (window as any).patchSyncEngine
-                                    ?.getFontJsonSnapshot?.()?.glyphOrder ?? []
-                        )
-                    ]);
+                    const [iSnapshotState, l2SnapshotOrder] = await Promise.all(
+                        [
+                            iPage.evaluate(() => {
+                                const pse = (window as any).patchSyncEngine;
+                                return {
+                                    glyphOrder:
+                                        pse?.getFontJsonSnapshot?.()
+                                            ?.glyphOrder ?? [],
+                                    liveCatalog:
+                                        pse?.listLiveCatalogGlyphNames?.() ?? []
+                                };
+                            }),
+                            l2Page.evaluate(
+                                () =>
+                                    (
+                                        window as any
+                                    ).patchSyncEngine?.getFontJsonSnapshot?.()
+                                        ?.glyphOrder ?? []
+                            )
+                        ]
+                    );
                     expect(
                         l2SnapshotOrder,
                         'FH-102 Part B: L2 getFontJsonSnapshot().glyphOrder matches I getFontJsonSnapshot().glyphOrder'
@@ -25042,8 +25067,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ({ docId, rawId, bytes, senderWindowId }) => {
                                     const w = window as any;
                                     const bridge = w.patchSyncEngine;
-                                    const held =
-                                        w.windowSync?._heldUntilLoaded;
+                                    const held = w.windowSync?._heldUntilLoaded;
                                     const origHold = held.hold.bind(held);
                                     w.__fuzzFh76OrigHold = origHold;
                                     w.__fuzzFh76HeldCount = 0;
@@ -25160,8 +25184,7 @@ test.describe('cloud collaboration fuzz', () => {
                             await l2Page
                                 .evaluate(() => {
                                     const w = window as any;
-                                    const held =
-                                        w.windowSync?._heldUntilLoaded;
+                                    const held = w.windowSync?._heldUntilLoaded;
                                     if (
                                         held &&
                                         typeof w.__fuzzFh76OrigHold ===
@@ -25830,51 +25853,54 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                             )
                             .toBe(true);
-                        const fh77State = await l2Page.evaluate(async (docId) => {
-                            const w = window as any;
-                            const ws = w.windowSync;
-                            ws?._handleMessage?.({
-                                type: 'yjs-update',
-                                sessionId: ws?._sessionId,
-                                windowId: 'fuzz-late-sender',
-                                updates: [
-                                    {
-                                        documentId: docId,
-                                        update: new Uint8Array([0, 0]),
-                                        fromCollaborator: true
-                                    }
-                                ]
-                            });
-                            await Promise.resolve();
-                            await Promise.resolve();
-                            const afterLate = {
-                                heldCount:
-                                    ws?.heldUntilLoadedCount?.(docId) ?? -1,
-                                hydrationKind:
-                                    ws?.missingGlyphHydrationState?.kind ??
-                                    'idle',
-                                brokenCount:
-                                    w.patchSyncEngine?.brokenDocuments?.size ??
-                                    0
-                            };
-                            ws?._heldUntilLoaded?.hold?.(docId, {
-                                documentId: docId,
-                                update: new Uint8Array([0, 0]),
-                                fromCollaborator: true
-                            });
-                            ws?._requestHydrationForHeldGlyph?.(docId);
-                            const afterPreHeld = {
-                                heldCount:
-                                    ws?.heldUntilLoadedCount?.(docId) ?? -1,
-                                hydrationKind:
-                                    ws?.missingGlyphHydrationState?.kind ??
-                                    'idle',
-                                brokenCount:
-                                    w.patchSyncEngine?.brokenDocuments?.size ??
-                                    0
-                            };
-                            return { afterLate, afterPreHeld };
-                        }, heldDeltaDocId as string);
+                        const fh77State = await l2Page.evaluate(
+                            async (docId) => {
+                                const w = window as any;
+                                const ws = w.windowSync;
+                                ws?._handleMessage?.({
+                                    type: 'yjs-update',
+                                    sessionId: ws?._sessionId,
+                                    windowId: 'fuzz-late-sender',
+                                    updates: [
+                                        {
+                                            documentId: docId,
+                                            update: new Uint8Array([0, 0]),
+                                            fromCollaborator: true
+                                        }
+                                    ]
+                                });
+                                await Promise.resolve();
+                                await Promise.resolve();
+                                const afterLate = {
+                                    heldCount:
+                                        ws?.heldUntilLoadedCount?.(docId) ?? -1,
+                                    hydrationKind:
+                                        ws?.missingGlyphHydrationState?.kind ??
+                                        'idle',
+                                    brokenCount:
+                                        w.patchSyncEngine?.brokenDocuments
+                                            ?.size ?? 0
+                                };
+                                ws?._heldUntilLoaded?.hold?.(docId, {
+                                    documentId: docId,
+                                    update: new Uint8Array([0, 0]),
+                                    fromCollaborator: true
+                                });
+                                ws?._requestHydrationForHeldGlyph?.(docId);
+                                const afterPreHeld = {
+                                    heldCount:
+                                        ws?.heldUntilLoadedCount?.(docId) ?? -1,
+                                    hydrationKind:
+                                        ws?.missingGlyphHydrationState?.kind ??
+                                        'idle',
+                                    brokenCount:
+                                        w.patchSyncEngine?.brokenDocuments
+                                            ?.size ?? 0
+                                };
+                                return { afterLate, afterPreHeld };
+                            },
+                            heldDeltaDocId as string
+                        );
                         expect(
                             fh77State,
                             `FH-77 (CT-81): L2 dropped late packet and pre-held queue for tombstoned ${heldDeltaGlyph}`
@@ -27690,27 +27716,34 @@ test.describe('cloud collaboration fuzz', () => {
                     ct49ViewerTokenHandler
                 );
                 try {
-                    const viewerResumeState = await o2Page.evaluate(async () => {
-                        const w = window as any;
-                        const session = w.cloudPlugin?._liveSession;
-                        await session?.resumeAfterSignIn?.();
-                        const lc = session?.sessionLifecycleState;
-                        const oq = session?.outboundQueueState;
-                        let rejectedReadOnly = false;
-                        try {
-                            w.currentFontModel?.findGlyph?.('a')?.drawings?.[0] &&
-                                (w.currentFontModel.findGlyph('a').drawings[0].width += 1);
-                        } catch {
-                            rejectedReadOnly = true;
+                    const viewerResumeState = await o2Page.evaluate(
+                        async () => {
+                            const w = window as any;
+                            const session = w.cloudPlugin?._liveSession;
+                            await session?.resumeAfterSignIn?.();
+                            const lc = session?.sessionLifecycleState;
+                            const oq = session?.outboundQueueState;
+                            let rejectedReadOnly = false;
+                            try {
+                                w.currentFontModel?.findGlyph?.('a')
+                                    ?.drawings?.[0] &&
+                                    (w.currentFontModel.findGlyph(
+                                        'a'
+                                    ).drawings[0].width += 1);
+                            } catch {
+                                rejectedReadOnly = true;
+                            }
+                            return {
+                                lifecycleKind: lc?.kind ?? null,
+                                writeAccess:
+                                    lc?.kind === 'active'
+                                        ? lc.writeAccess
+                                        : null,
+                                outboundKind: oq?.kind ?? null,
+                                rejectedReadOnly
+                            };
                         }
-                        return {
-                            lifecycleKind: lc?.kind ?? null,
-                            writeAccess:
-                                lc?.kind === 'active' ? lc.writeAccess : null,
-                            outboundKind: oq?.kind ?? null,
-                            rejectedReadOnly
-                        };
-                    });
+                    );
                     expect(
                         ct49ViewerTokenLeft,
                         'FH-46 (CT-49): 1-shot viewer room-token intercept fired'
@@ -30140,7 +30173,8 @@ test.describe('cloud collaboration fuzz', () => {
                             (s.asPath()?.nodes?.length ?? 0) >= 2
                     );
                     if (firstPathIdx < 0) return null;
-                    const nodes = varDrawing.shapes[firstPathIdx].asPath().nodes;
+                    const nodes =
+                        varDrawing.shapes[firstPathIdx].asPath().nodes;
                     oe.selectedPoints = [
                         { contourIndex: firstPathIdx, nodeIndex: 0 }
                     ];
@@ -30150,7 +30184,8 @@ test.describe('cloud collaboration fuzz', () => {
                     };
                     w.glyphCanvas?.canvas?.focus?.();
                     return {
-                        stackRoot: oe.parseGlyphStack?.()?.[0]?.glyphName ?? null,
+                        stackRoot:
+                            oe.parseGlyphStack?.()?.[0]?.glyphName ?? null,
                         varDrawingId: String(varDrawing.id),
                         pathIdx: firstPathIdx,
                         n0X: Number(nodes[0].x),
@@ -30350,7 +30385,8 @@ test.describe('cloud collaboration fuzz', () => {
                                     ?.findGlyph?.('p')
                                     ?.findDrawingById?.(drawingId);
                                 const node =
-                                    d?.shapes?.[pathIdx]?.asPath?.()?.nodes?.[1];
+                                    d?.shapes?.[pathIdx]?.asPath?.()
+                                        ?.nodes?.[1];
                                 if (node) node.x = Number(node.x) + 6;
                             } finally {
                                 bridge.endTransaction();
@@ -30416,7 +30452,10 @@ test.describe('cloud collaboration fuzz', () => {
                     const origNode0X = Number(
                         m1?.shapes?.[0]?.nodes?.[0]?.x ?? 0
                     );
-                    const shapePAt = (bytes: Uint8Array, wght: number): string => {
+                    const shapePAt = (
+                        bytes: Uint8Array,
+                        wght: number
+                    ): string => {
                         const blob = hb.createBlob(new Uint8Array(bytes));
                         const face = hb.createFace(blob, 0);
                         const hf = hb.createFont(face);
@@ -30469,10 +30508,9 @@ test.describe('cloud collaboration fuzz', () => {
                             w.fontManager?.editingFont ?? null;
                         await w.fullFontCompilation?.initialize?.();
                         const seedDocs =
-                            w.fontManager
-                                ?.buildWorkerSeedDocumentSet?.({
-                                    copyBytes: true
-                                }) ?? [];
+                            w.fontManager?.buildWorkerSeedDocumentSet?.({
+                                copyBytes: true
+                            }) ?? [];
                         await w.fullFontCompilation?.seedWorkerDocumentSet?.(
                             seedDocs
                         );
@@ -31718,247 +31756,291 @@ test.describe('cloud collaboration fuzz', () => {
                 record(
                     `Phase 4b-stroke (FH-45): M adds open stroked cubic path on ${strokeGlyph} (M1 & M2)`
                 );
-                const oPathCountsBefore = await mainPage.evaluate(async (gName) => {
-                    const w = window as any;
-                    const font = w.currentFontModel;
-                    const glyph = font?.findGlyph?.(gName);
-                    const d1 = glyph?.findDrawingByStationId?.('M1');
-                    const d2 = glyph?.findDrawingByStationId?.('M2');
-                    const before = {
-                        m1: d1?.paths?.length ?? 0,
-                        m2: d2?.paths?.length ?? 0
-                    };
-                    if (glyph && d1 && d2) {
-                        w.patchSyncEngine.beginTransaction(
-                            'Add stroked cubic path',
-                            gName,
-                            {
-                                compileChangeSource: 'outline',
-                                compileEditType: 'outline'
-                            }
-                        );
-                        try {
-                            const p1 = d1.addPath(false);
-                            p1.appendNode(120, 120, 'Move');
-                            p1.appendNode(180, 360, 'OffCurve');
-                            p1.appendNode(320, 360, 'OffCurve');
-                            p1.appendNode(380, 120, 'Curve');
-                            p1.stroke.set({
-                                width: 44,
-                                capStart: 'roundInscribed',
-                                capEnd: 'round',
-                                join: 'round'
-                            });
-                            // FH-48: attach compatible on-node (t=1) and mid-segment (t=0.5)
-                            // Pen Points to the cubic curve node before checkAll & expandStrokes().
-                            const p1Curve = p1.nodes?.[3];
-                            p1Curve?.addPenPoint?.({
-                                t: 1,
-                                width: 62,
-                                angle: 15
-                            });
-                            p1Curve?.addPenPoint?.({
-                                t: 0.5,
-                                width: 84,
-                                height: 34,
-                                angle: 25,
-                                position: 0.45,
-                                progIn: 0.65,
-                                progOut: 1.35
-                            });
-                            // FH-66: also append a closed stroked contour with a Pen Point.
-                            const c1 = d1.addPath(true);
-                            c1.appendNode(500, 120, 'Line');
-                            c1.appendNode(680, 120, 'Line');
-                            c1.appendNode(680, 340, 'Line');
-                            c1.appendNode(500, 340, 'Line');
-                            c1.stroke.set({
-                                width: 32,
-                                join: 'round'
-                            });
-                            c1.nodes?.[1]?.addPenPoint?.({
-                                t: 1,
-                                width: 48,
-                                angle: 10
-                            });
-                            const p2 = d2.addPath(false);
-                            p2.appendNode(110, 110, 'Move');
-                            p2.appendNode(175, 375, 'OffCurve');
-                            p2.appendNode(325, 375, 'OffCurve');
-                            p2.appendNode(390, 110, 'Curve');
-                            p2.stroke.set({
-                                width: 68,
-                                capStart: 'roundInscribed',
-                                capEnd: 'round',
-                                join: 'round'
-                            });
-                            const p2Curve = p2.nodes?.[3];
-                            p2Curve?.addPenPoint?.({
-                                t: 1,
-                                width: 92,
-                                angle: 20
-                            });
-                            p2Curve?.addPenPoint?.({
-                                t: 0.5,
-                                width: 118,
-                                height: 48,
-                                angle: 30,
-                                position: 0.55,
-                                progIn: 0.7,
-                                progOut: 1.3
-                            });
-                            const c2 = d2.addPath(true);
-                            c2.appendNode(490, 110, 'Line');
-                            c2.appendNode(690, 110, 'Line');
-                            c2.appendNode(690, 350, 'Line');
-                            c2.appendNode(490, 350, 'Line');
-                            c2.stroke.set({
-                                width: 48,
-                                join: 'round'
-                            });
-                            c2.nodes?.[1]?.addPenPoint?.({
-                                t: 1,
-                                width: 64,
-                                angle: 15
-                            });
-                            // FH-81 (Pen compile filter): attach an open cubic
-                            // skeleton path with com.counterpunch.pen + Glyphs.attr
-                            // mirror on `n` (M1 & M2), piggybacking on checkAll.
-                            const nGlyph = font?.findGlyph?.('n');
-                            const nD1 = nGlyph?.findDrawingByStationId?.('M1');
-                            const nD2 = nGlyph?.findDrawingByStationId?.('M2');
-                            if (nD1 && nD2) {
-                                // FH-81 / FH-84: Keep the temporary 2-segment
-                                // smooth-join cubic Pen skeleton inside both M1
-                                // & M2's existing x-bounds (metrics keys =l / =n
-                                // stay intact), with genuinely divergent M1 vs M2
-                                // geometry, widths, and angles so variable-font
-                                // Pen fixed topology is exercised across stations.
-                                const readX = (drawing: any) => {
-                                    const bb = drawing.getBoundingBox?.();
-                                    const lo = Number.isFinite(bb?.minX)
-                                        ? bb.minX
-                                        : Number.isFinite(bb?.xMin)
-                                          ? bb.xMin
-                                          : 120;
-                                    const hi = Number.isFinite(bb?.maxX)
-                                        ? bb.maxX
-                                        : Number.isFinite(bb?.xMax)
-                                          ? bb.xMax
-                                          : 420;
-                                    return { lo, hi };
-                                };
-                                const b1 = readX(nD1);
-                                const b2 = readX(nD2);
-                                const sharedLo = Math.max(b1.lo, b2.lo);
-                                const sharedHi = Math.min(b1.hi, b2.hi);
-                                const x0 =
-                                    sharedHi - sharedLo > 120
-                                        ? Math.round(
-                                              sharedLo +
-                                                  (sharedHi - sharedLo) * 0.25
-                                          )
-                                        : 180;
-                                const x6 =
-                                    sharedHi - sharedLo > 120
-                                        ? Math.round(
-                                              sharedLo +
-                                                  (sharedHi - sharedLo) * 0.75
-                                          )
-                                        : 320;
-                                const span = x6 - x0;
-                                const x1 = Math.round(x0 + span * 0.16);
-                                const x2 = Math.round(x0 + span * 0.34);
-                                const x3 = Math.round(x0 + span * 0.5);
-                                const x4 = Math.round(x0 + span * 0.66);
-                                const x5 = Math.round(x0 + span * 0.84);
-                                const addPenSkeleton = (
-                                    drawing: any,
-                                    defaultWidth: number,
-                                    midW: number,
-                                    angleDeg: number,
-                                    ctrlY: number,
-                                    tensionIn: number,
-                                    tensionOut: number
-                                ) => {
-                                    const penPath = drawing.addPath(false);
-                                    penPath.appendNode(x0, 120, 'Move');
-                                    penPath.appendNode(x1, ctrlY, 'OffCurve');
-                                    penPath.appendNode(x2, ctrlY, 'OffCurve');
-                                    penPath.appendNode(
-                                        x3,
-                                        Math.round((120 + ctrlY) * 0.5),
-                                        'Curve',
-                                        true
-                                    );
-                                    penPath.appendNode(x4, ctrlY, 'OffCurve');
-                                    penPath.appendNode(x5, ctrlY, 'OffCurve');
-                                    penPath.appendNode(x6, 120, 'Curve');
-                                    const penData = {
-                                        version: 1,
-                                        defaultWidth,
-                                        segmentCount: 2,
-                                        penPoints: [
-                                            {
-                                                id: 'fh81-p0',
-                                                segmentIndex: 0,
-                                                t: 0,
-                                                leftWidth: defaultWidth / 2,
-                                                rightWidth: defaultWidth / 2,
-                                                angleDeg: 0
-                                            },
-                                            {
-                                                id: 'fh81-p1',
-                                                segmentIndex: 0,
-                                                t: 1,
-                                                leftWidth: midW,
-                                                rightWidth: midW,
-                                                angleDeg,
-                                                tensionIn,
-                                                tensionOut
-                                            },
-                                            {
-                                                id: 'fh81-p2',
-                                                segmentIndex: 1,
-                                                t: 1,
-                                                leftWidth: defaultWidth / 2,
-                                                rightWidth: defaultWidth / 2,
-                                                angleDeg: 0
+                const oPathCountsBefore = await mainPage.evaluate(
+                    async (gName) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const glyph = font?.findGlyph?.(gName);
+                        const d1 = glyph?.findDrawingByStationId?.('M1');
+                        const d2 = glyph?.findDrawingByStationId?.('M2');
+                        const before = {
+                            m1: d1?.paths?.length ?? 0,
+                            m2: d2?.paths?.length ?? 0
+                        };
+                        if (glyph && d1 && d2) {
+                            w.patchSyncEngine.beginTransaction(
+                                'Add stroked cubic path',
+                                gName,
+                                {
+                                    compileChangeSource: 'outline',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                const p1 = d1.addPath(false);
+                                p1.appendNode(120, 120, 'Move');
+                                p1.appendNode(180, 360, 'OffCurve');
+                                p1.appendNode(320, 360, 'OffCurve');
+                                p1.appendNode(380, 120, 'Curve');
+                                p1.stroke.set({
+                                    width: 44,
+                                    capStart: 'roundInscribed',
+                                    capEnd: 'round',
+                                    join: 'round'
+                                });
+                                // FH-48: attach compatible on-node (t=1) and mid-segment (t=0.5)
+                                // Pen Points to the cubic curve node before checkAll & expandStrokes().
+                                const p1Curve = p1.nodes?.[3];
+                                p1Curve?.addPenPoint?.({
+                                    t: 1,
+                                    width: 62,
+                                    angle: 15
+                                });
+                                p1Curve?.addPenPoint?.({
+                                    t: 0.5,
+                                    width: 84,
+                                    height: 34,
+                                    angle: 25,
+                                    position: 0.45,
+                                    progIn: 0.65,
+                                    progOut: 1.35
+                                });
+                                // FH-66: also append a closed stroked contour with a Pen Point.
+                                const c1 = d1.addPath(true);
+                                c1.appendNode(500, 120, 'Line');
+                                c1.appendNode(680, 120, 'Line');
+                                c1.appendNode(680, 340, 'Line');
+                                c1.appendNode(500, 340, 'Line');
+                                c1.stroke.set({
+                                    width: 32,
+                                    join: 'round'
+                                });
+                                c1.nodes?.[1]?.addPenPoint?.({
+                                    t: 1,
+                                    width: 48,
+                                    angle: 10
+                                });
+                                const p2 = d2.addPath(false);
+                                p2.appendNode(110, 110, 'Move');
+                                p2.appendNode(175, 375, 'OffCurve');
+                                p2.appendNode(325, 375, 'OffCurve');
+                                p2.appendNode(390, 110, 'Curve');
+                                p2.stroke.set({
+                                    width: 68,
+                                    capStart: 'roundInscribed',
+                                    capEnd: 'round',
+                                    join: 'round'
+                                });
+                                const p2Curve = p2.nodes?.[3];
+                                p2Curve?.addPenPoint?.({
+                                    t: 1,
+                                    width: 92,
+                                    angle: 20
+                                });
+                                p2Curve?.addPenPoint?.({
+                                    t: 0.5,
+                                    width: 118,
+                                    height: 48,
+                                    angle: 30,
+                                    position: 0.55,
+                                    progIn: 0.7,
+                                    progOut: 1.3
+                                });
+                                const c2 = d2.addPath(true);
+                                c2.appendNode(490, 110, 'Line');
+                                c2.appendNode(690, 110, 'Line');
+                                c2.appendNode(690, 350, 'Line');
+                                c2.appendNode(490, 350, 'Line');
+                                c2.stroke.set({
+                                    width: 48,
+                                    join: 'round'
+                                });
+                                c2.nodes?.[1]?.addPenPoint?.({
+                                    t: 1,
+                                    width: 64,
+                                    angle: 15
+                                });
+                                // FH-81 (Pen compile filter): attach an open cubic
+                                // skeleton path with com.counterpunch.pen + Glyphs.attr
+                                // mirror on `n` (M1 & M2), piggybacking on checkAll.
+                                const nGlyph = font?.findGlyph?.('n');
+                                const nD1 =
+                                    nGlyph?.findDrawingByStationId?.('M1');
+                                const nD2 =
+                                    nGlyph?.findDrawingByStationId?.('M2');
+                                if (nD1 && nD2) {
+                                    // FH-81 / FH-84: Keep the temporary 2-segment
+                                    // smooth-join cubic Pen skeleton inside both M1
+                                    // & M2's existing x-bounds (metrics keys =l / =n
+                                    // stay intact), with genuinely divergent M1 vs M2
+                                    // geometry, widths, and angles so variable-font
+                                    // Pen fixed topology is exercised across stations.
+                                    const readX = (drawing: any) => {
+                                        const bb = drawing.getBoundingBox?.();
+                                        const lo = Number.isFinite(bb?.minX)
+                                            ? bb.minX
+                                            : Number.isFinite(bb?.xMin)
+                                              ? bb.xMin
+                                              : 120;
+                                        const hi = Number.isFinite(bb?.maxX)
+                                            ? bb.maxX
+                                            : Number.isFinite(bb?.xMax)
+                                              ? bb.xMax
+                                              : 420;
+                                        return { lo, hi };
+                                    };
+                                    const b1 = readX(nD1);
+                                    const b2 = readX(nD2);
+                                    const sharedLo = Math.max(b1.lo, b2.lo);
+                                    const sharedHi = Math.min(b1.hi, b2.hi);
+                                    const x0 =
+                                        sharedHi - sharedLo > 120
+                                            ? Math.round(
+                                                  sharedLo +
+                                                      (sharedHi - sharedLo) *
+                                                          0.25
+                                              )
+                                            : 180;
+                                    const x6 =
+                                        sharedHi - sharedLo > 120
+                                            ? Math.round(
+                                                  sharedLo +
+                                                      (sharedHi - sharedLo) *
+                                                          0.75
+                                              )
+                                            : 320;
+                                    const span = x6 - x0;
+                                    const x1 = Math.round(x0 + span * 0.16);
+                                    const x2 = Math.round(x0 + span * 0.34);
+                                    const x3 = Math.round(x0 + span * 0.5);
+                                    const x4 = Math.round(x0 + span * 0.66);
+                                    const x5 = Math.round(x0 + span * 0.84);
+                                    const addPenSkeleton = (
+                                        drawing: any,
+                                        defaultWidth: number,
+                                        midW: number,
+                                        angleDeg: number,
+                                        ctrlY: number,
+                                        tensionIn: number,
+                                        tensionOut: number
+                                    ) => {
+                                        const penPath = drawing.addPath(false);
+                                        penPath.appendNode(x0, 120, 'Move');
+                                        penPath.appendNode(
+                                            x1,
+                                            ctrlY,
+                                            'OffCurve'
+                                        );
+                                        penPath.appendNode(
+                                            x2,
+                                            ctrlY,
+                                            'OffCurve'
+                                        );
+                                        penPath.appendNode(
+                                            x3,
+                                            Math.round((120 + ctrlY) * 0.5),
+                                            'Curve',
+                                            true
+                                        );
+                                        penPath.appendNode(
+                                            x4,
+                                            ctrlY,
+                                            'OffCurve'
+                                        );
+                                        penPath.appendNode(
+                                            x5,
+                                            ctrlY,
+                                            'OffCurve'
+                                        );
+                                        penPath.appendNode(x6, 120, 'Curve');
+                                        const penData = {
+                                            version: 1,
+                                            defaultWidth,
+                                            segmentCount: 2,
+                                            penPoints: [
+                                                {
+                                                    id: 'fh81-p0',
+                                                    segmentIndex: 0,
+                                                    t: 0,
+                                                    leftWidth: defaultWidth / 2,
+                                                    rightWidth:
+                                                        defaultWidth / 2,
+                                                    angleDeg: 0
+                                                },
+                                                {
+                                                    id: 'fh81-p1',
+                                                    segmentIndex: 0,
+                                                    t: 1,
+                                                    leftWidth: midW,
+                                                    rightWidth: midW,
+                                                    angleDeg,
+                                                    tensionIn,
+                                                    tensionOut
+                                                },
+                                                {
+                                                    id: 'fh81-p2',
+                                                    segmentIndex: 1,
+                                                    t: 1,
+                                                    leftWidth: defaultWidth / 2,
+                                                    rightWidth:
+                                                        defaultWidth / 2,
+                                                    angleDeg: 0
+                                                }
+                                            ]
+                                        };
+                                        penPath.format_specific = {
+                                            'com.counterpunch.pen': penData,
+                                            'com.schriftgestalt.Glyphs.attr': {
+                                                'com.counterpunch.pen': penData
                                             }
-                                        ]
+                                        };
                                     };
-                                    penPath.format_specific = {
-                                        'com.counterpunch.pen': penData,
-                                        'com.schriftgestalt.Glyphs.attr': {
-                                            'com.counterpunch.pen': penData
-                                        }
-                                    };
-                                };
-                                addPenSkeleton(nD1, 30, 20, 10, 300, 1.6, 0.6);
-                                addPenSkeleton(nD2, 56, 42, 30, 340, 0.7, 2.0);
+                                    addPenSkeleton(
+                                        nD1,
+                                        30,
+                                        20,
+                                        10,
+                                        300,
+                                        1.6,
+                                        0.6
+                                    );
+                                    addPenSkeleton(
+                                        nD2,
+                                        56,
+                                        42,
+                                        30,
+                                        340,
+                                        0.7,
+                                        2.0
+                                    );
+                                }
+                            } finally {
+                                w.patchSyncEngine.endTransaction();
                             }
-                        } finally {
-                            w.patchSyncEngine.endTransaction();
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
                         }
-                        await w.patchSyncEngine.waitForPendingCloudCommits?.();
-                    }
-                    return before;
-                }, strokeGlyph);
+                        return before;
+                    },
+                    strokeGlyph
+                );
                 let strokePyVerifyPromise: ReturnType<
                     NonNullable<typeof pyPeer>['pullAndVerify']
                 > | null = null;
-                snapshot = await checkAll('Phase 4b-stroke: stroked path added', {
-                    expectChange: true,
-                    onConverged: pyPeer
-                        ? (convergedSnap) => {
-                              strokePyVerifyPromise = pyPeer!.pullAndVerify(
-                                  convergedSnap,
-                                  'Phase 4b-stroke: stroked path pyPeer parity'
-                              );
-                              strokePyVerifyPromise.catch(() => {});
-                          }
-                        : undefined
-                });
+                snapshot = await checkAll(
+                    'Phase 4b-stroke: stroked path added',
+                    {
+                        expectChange: true,
+                        onConverged: pyPeer
+                            ? (convergedSnap) => {
+                                  strokePyVerifyPromise = pyPeer!.pullAndVerify(
+                                      convergedSnap,
+                                      'Phase 4b-stroke: stroked path pyPeer parity'
+                                  );
+                                  strokePyVerifyPromise.catch(() => {});
+                              }
+                            : undefined
+                    }
+                );
                 if (strokePyVerifyPromise) {
                     await strokePyVerifyPromise;
                 }
@@ -32042,9 +32124,7 @@ test.describe('cloud collaboration fuzz', () => {
                     const [o2PenInfo, iHasPen, nInterpOutline] =
                         await Promise.all([
                             windows[2].page.evaluate(() => {
-                                const d1 = (
-                                    window as any
-                                ).currentFontModel
+                                const d1 = (window as any).currentFontModel
                                     ?.findGlyph?.('n')
                                     ?.findDrawingByStationId?.('M1');
                                 const penPath = (d1?.paths ?? []).find(
@@ -32068,18 +32148,15 @@ test.describe('cloud collaboration fuzz', () => {
                                 };
                             }),
                             windows[1].page.evaluate(() => {
-                                const d1 = (
-                                    window as any
-                                ).currentFontModel
+                                const d1 = (window as any).currentFontModel
                                     ?.findGlyph?.('n')
                                     ?.findDrawingByStationId?.('M1');
-                                return (d1?.paths ?? []).some(
-                                    (p: any) =>
-                                        Boolean(
-                                            p?.format_specific?.[
-                                                'com.counterpunch.pen'
-                                            ]
-                                        )
+                                return (d1?.paths ?? []).some((p: any) =>
+                                    Boolean(
+                                        p?.format_specific?.[
+                                            'com.counterpunch.pen'
+                                        ]
+                                    )
                                 );
                             }),
                             mainPage.evaluate(() => {
@@ -32976,7 +33053,8 @@ test.describe('cloud collaboration fuzz', () => {
                             const startedCommitDrag = Boolean(
                                 oe.handlePenEditMouseDown(syntheticPenEvent)
                             );
-                            const ddCommit = oe.getCurrentDrawingDataFromStack?.();
+                            const ddCommit =
+                                oe.getCurrentDrawingDataFromStack?.();
                             for (const sh of ddCommit?.shapes ?? []) {
                                 const pen =
                                     sh?.format_specific?.[
@@ -33011,7 +33089,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 []
                             ).findIndex((sh: any) =>
                                 Boolean(
-                                    sh?.format_specific?.['com.counterpunch.pen']
+                                    sh?.format_specific?.[
+                                        'com.counterpunch.pen'
+                                    ]
                                 )
                             );
                             oe.selectedPenPointIds = new Set();
@@ -33260,10 +33340,14 @@ test.describe('cloud collaboration fuzz', () => {
                     const strokeIdx = (d1.paths ?? []).findIndex(
                         (p: any) => p.stroke?.width != null
                     );
-                    w.patchSyncEngine.beginTransaction('Expand strokes', gName, {
-                        compileChangeSource: 'outline',
-                        compileEditType: 'outline'
-                    });
+                    w.patchSyncEngine.beginTransaction(
+                        'Expand strokes',
+                        gName,
+                        {
+                            compileChangeSource: 'outline',
+                            compileEditType: 'outline'
+                        }
+                    );
                     try {
                         d1.expandStrokes();
                     } finally {
@@ -33364,7 +33448,14 @@ test.describe('cloud collaboration fuzz', () => {
                 ];
                 const o2AfterUndo = await o2LivePage.evaluate(async (gName) => {
                     const w = window as any;
-                    await w.runBridgeUndoRedo('undo', undefined, gName, null, null, null);
+                    await w.runBridgeUndoRedo(
+                        'undo',
+                        undefined,
+                        gName,
+                        null,
+                        null,
+                        null
+                    );
                     await w.patchSyncEngine.waitForPendingCloudCommits?.();
                     const d1 = w.currentFontModel
                         ?.findGlyph?.(gName)
@@ -33372,19 +33463,19 @@ test.describe('cloud collaboration fuzz', () => {
                     const strokedPath = (d1?.paths ?? []).find(
                         (p: any) => p.stroke?.width != null
                     );
-                    const penPoints = (strokedPath?.nodes?.[3]?.penPoints ?? []).map(
-                        (pp: any) => ({
-                            t: pp.t,
-                            width: pp.width,
-                            ...(pp.height != null ? { height: pp.height } : {}),
-                            ...(pp.angle != null ? { angle: pp.angle } : {}),
-                            ...(pp.position != null
-                                ? { position: pp.position }
-                                : {}),
-                            ...(pp.progIn != null ? { progIn: pp.progIn } : {}),
-                            ...(pp.progOut != null ? { progOut: pp.progOut } : {})
-                        })
-                    );
+                    const penPoints = (
+                        strokedPath?.nodes?.[3]?.penPoints ?? []
+                    ).map((pp: any) => ({
+                        t: pp.t,
+                        width: pp.width,
+                        ...(pp.height != null ? { height: pp.height } : {}),
+                        ...(pp.angle != null ? { angle: pp.angle } : {}),
+                        ...(pp.position != null
+                            ? { position: pp.position }
+                            : {}),
+                        ...(pp.progIn != null ? { progIn: pp.progIn } : {}),
+                        ...(pp.progOut != null ? { progOut: pp.progOut } : {})
+                    }));
                     return {
                         m1Stroked: Boolean(strokedPath),
                         m1Paths: d1?.paths?.length ?? 0,
@@ -33475,9 +33566,7 @@ test.describe('cloud collaboration fuzz', () => {
                         .poll(
                             () =>
                                 o2LivePage.evaluate((gName) => {
-                                    const d1 = (
-                                        window as any
-                                    ).currentFontModel
+                                    const d1 = (window as any).currentFontModel
                                         ?.findGlyph?.(gName)
                                         ?.findDrawingByStationId?.('M1');
                                     const sp = (d1?.paths ?? []).find(
@@ -33535,9 +33624,7 @@ test.describe('cloud collaboration fuzz', () => {
                         .poll(
                             () =>
                                 mainPage.evaluate((gName) => {
-                                    const d1 = (
-                                        window as any
-                                    ).currentFontModel
+                                    const d1 = (window as any).currentFontModel
                                         ?.findGlyph?.(gName)
                                         ?.findDrawingByStationId?.('M1');
                                     const sp = (d1?.paths ?? []).find(
@@ -33621,8 +33708,7 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         const nGlyph = w.currentFontModel?.findGlyph?.('n');
                         for (const stId of ['M1', 'M2']) {
-                            const nd =
-                                nGlyph?.findDrawingByStationId?.(stId);
+                            const nd = nGlyph?.findDrawingByStationId?.(stId);
                             const nShapes = nd?.shapes ?? [];
                             for (let i = nShapes.length - 1; i >= 0; i--) {
                                 if (
@@ -33659,8 +33745,7 @@ test.describe('cloud collaboration fuzz', () => {
                         {
                             timeout: 15000,
                             intervals: [25, 50, 100, 200],
-                            message:
-                                `Phase 4b-stroke (FH-45): M + O2 undo restored original path counts on ${strokeGlyph}`
+                            message: `Phase 4b-stroke (FH-45): M + O2 undo restored original path counts on ${strokeGlyph}`
                         }
                     )
                     .toEqual(oPathCountsBefore);
@@ -33694,9 +33779,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 Promise.all(
                                     tabsCheckWindows.map((win) =>
                                         win.page.evaluate((marker) => {
-                                            const raw = (
-                                                window as any
-                                            ).fontManager?.currentFont
+                                            const raw = (window as any)
+                                                .fontManager?.currentFont
                                                 ?.babelfontData
                                                 ?.format_specific?.[
                                                 'com.counterpunch.tabs'
@@ -33704,7 +33788,9 @@ test.describe('cloud collaboration fuzz', () => {
                                             const serialized =
                                                 typeof raw === 'string'
                                                     ? raw
-                                                    : JSON.stringify(raw ?? null);
+                                                    : JSON.stringify(
+                                                          raw ?? null
+                                                      );
                                             return serialized.includes(marker);
                                         }, fh50Marker)
                                     )
@@ -34029,14 +34115,16 @@ test.describe('cloud collaboration fuzz', () => {
                     if (!gA || !dA) return { skipped: true as const };
                     const origGK03 = JSON.parse(
                         JSON.stringify(
-                            gA.format_specific?.['com.counterpunch.cw229-k03'] ??
-                                null
+                            gA.format_specific?.[
+                                'com.counterpunch.cw229-k03'
+                            ] ?? null
                         )
                     );
                     const origDK03 = JSON.parse(
                         JSON.stringify(
-                            dA.format_specific?.['com.counterpunch.cw229-k03'] ??
-                                null
+                            dA.format_specific?.[
+                                'com.counterpunch.cw229-k03'
+                            ] ?? null
                         )
                     );
                     bridge.beginTransaction(
@@ -34390,9 +34478,8 @@ test.describe('cloud collaboration fuzz', () => {
                     await w.fontManager?.recompileEditingFont?.();
                     const logLenBefore = bridge?._changeLog?.length ?? 0;
                     const widthBeforeEdit =
-                        font
-                            .findGlyph(name)
-                            ?.findDrawingByStationId?.('M1')?.width ?? null;
+                        font.findGlyph(name)?.findDrawingByStationId?.('M1')
+                            ?.width ?? null;
                     bridge.beginTransaction(
                         'FH-115 edit comp a->o & width 640',
                         name,
@@ -34422,13 +34509,11 @@ test.describe('cloud collaboration fuzz', () => {
                     const recentLog = (bridge?._changeLog ?? []).slice(
                         logLenBefore
                     );
-                    const hasCompactJson = JSON.stringify(recentLog).includes(
-                        '__cpCompactJson'
-                    );
+                    const hasCompactJson =
+                        JSON.stringify(recentLog).includes('__cpCompactJson');
                     const widthAfterEdit =
-                        font
-                            .findGlyph(name)
-                            ?.findDrawingByStationId?.('M1')?.width ?? null;
+                        font.findGlyph(name)?.findDrawingByStationId?.('M1')
+                            ?.width ?? null;
                     const outlineAfterEdit = shapeComp();
                     return {
                         origText,
@@ -34971,8 +35056,7 @@ test.describe('cloud collaboration fuzz', () => {
                                             );
                                             if (!g) return { present: false };
                                             const gfs = g.format_specific ?? {};
-                                            const d =
-                                                g.findDrawingById?.('M1');
+                                            const d = g.findDrawingById?.('M1');
                                             const lfs =
                                                 d?.format_specific ?? {};
                                             let gMatch = 0;
@@ -35084,6 +35168,191 @@ test.describe('cloud collaboration fuzz', () => {
                 );
             }
 
+            // FH-122 (CT-133/b/c): concurrent delete + glyphOrder LWW +
+            // undo/redo resurrection across evicted linked window L2.
+            {
+                const resGlyph = 'fuzz.fh122_res';
+                const o2Page = windows[2].page;
+                const l2Page = windows[4].page;
+                record(
+                    `glyph lifecycle (FH-122): concurrent delete + glyphOrder LWW + undo/redo resurrection on ${resGlyph} across evicted L2`
+                );
+                await Promise.all(
+                    windows.map(({ page }) => waitForCloudLiveIdle(page))
+                );
+                try {
+                    await mainPage.evaluate(async (name) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const font = w.currentFontModel;
+                        bridge.beginTransaction('FH-122 add glyph', null, {
+                            compileChangeSource: 'model-edit',
+                            compileEditType: null
+                        });
+                        try {
+                            const g = font.addGlyph(name, 'Base');
+                            for (const d of g.drawings || []) {
+                                d.width = 420;
+                                const p = d.addPath(true);
+                                p.nodes = [
+                                    { x: 40, y: 0, nodetype: 'Line' },
+                                    { x: 380, y: 0, nodetype: 'Line' },
+                                    { x: 380, y: 500, nodetype: 'Line' },
+                                    { x: 40, y: 500, nodetype: 'Line' }
+                                ];
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        bridge?._cloudHold?.flushAll?.();
+                        await bridge?.waitForPendingCloudCommits?.();
+                    }, resGlyph);
+
+                    const pollPresenceAll5 = async (
+                        expectedPresent: boolean,
+                        msg: string
+                    ) => {
+                        await expect
+                            .poll(
+                                async () =>
+                                    Promise.all(
+                                        windows.map(({ page }) =>
+                                            page.evaluate((name) => {
+                                                const w = window as any;
+                                                const fm = w.currentFontModel;
+                                                const g = fm?.findGlyph?.(name);
+                                                const inOrder = Array.isArray(
+                                                    fm?.glyphOrder
+                                                )
+                                                    ? fm.glyphOrder.includes(
+                                                          name
+                                                      )
+                                                    : Boolean(g);
+                                                return Boolean(g) || inOrder;
+                                            }, resGlyph)
+                                        )
+                                    ),
+                                {
+                                    timeout: 25000,
+                                    intervals: [25, 50, 100, 200],
+                                    message: msg
+                                }
+                            )
+                            .toEqual(windows.map(() => expectedPresent));
+                    };
+
+                    await pollPresenceAll5(
+                        true,
+                        `FH-122: ${resGlyph} present across all 5 windows`
+                    );
+
+                    // Evict resGlyph from L2's live glyph doc cache if loaded.
+                    await l2Page.evaluate((name) => {
+                        const w = window as any;
+                        const b = w.patchSyncEngine;
+                        const docId = b?.getGlyphDocumentId?.(name);
+                        if (docId) {
+                            b?._evictLiveGlyphDoc?.(docId);
+                        }
+                    }, resGlyph);
+
+                    // Concurrent delete on M + offline glyphOrder touch on O2.
+                    await ownerSecondContext.setOffline(true);
+                    try {
+                        await o2Page.evaluate((name) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            bridge.beginTransaction(
+                                'FH-122 O2 concurrent glyphOrder touch',
+                                null,
+                                {
+                                    compileChangeSource: 'model-edit',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const order = [
+                                    ...(font?.glyphOrder || [])
+                                ].filter((g: string) => g !== name);
+                                if (font && Array.isArray(font.glyphOrder)) {
+                                    font.glyphOrder = order;
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            bridge?._cloudHold?.flushAll?.();
+                        }, resGlyph);
+
+                        await mainPage.evaluate(async (name) => {
+                            const w = window as any;
+                            w.currentFontModel.deleteGlyphs([name]);
+                            w.patchSyncEngine?._cloudHold?.flushAll?.();
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        }, resGlyph);
+                    } finally {
+                        await ownerSecondContext.setOffline(false);
+                    }
+
+                    await Promise.all(
+                        windows.map(({ page }) => waitForCloudLiveIdle(page))
+                    );
+                    await pollPresenceAll5(
+                        false,
+                        `FH-122: ${resGlyph} deleted across all 5 windows after concurrent delete + glyphOrder LWW`
+                    );
+
+                    // Undo delete on M -> resurrects across all 5 windows incl. evicted L2.
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        await w.patchSyncEngine.undo();
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    await pollPresenceAll5(
+                        true,
+                        `FH-122: ${resGlyph} resurrected by undo across all 5 windows including L2`
+                    );
+
+                    // Redo delete on M -> deleted again across all 5 windows.
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        await w.patchSyncEngine.redo();
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    await pollPresenceAll5(
+                        false,
+                        `FH-122: ${resGlyph} re-deleted by redo across all 5 windows including L2`
+                    );
+
+                    // Second undo -> resurrects cleanly again.
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        await w.patchSyncEngine.undo();
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    await pollPresenceAll5(
+                        true,
+                        `FH-122: ${resGlyph} resurrected on second undo across all 5 windows including L2`
+                    );
+                } finally {
+                    await ownerSecondContext.setOffline(false).catch(() => {});
+                    await mainPage
+                        .evaluate(async (name) => {
+                            const w = window as any;
+                            if (w.currentFontModel?.findGlyph?.(name)) {
+                                w.currentFontModel.deleteGlyphs([name]);
+                            }
+                            w.patchSyncEngine?._cloudHold?.flushAll?.();
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            await w.fontManager?.recompileEditingFont?.();
+                        }, resGlyph)
+                        .catch(() => {});
+                }
+            }
+
             // FG-1 (CC-1): concurrent os2_panose writes from M and offline O2
             // must resolve via atomic LWW to an exact 10-byte array matching
             // one writer (never merging into 11+ elements) and compile into
@@ -35166,9 +35435,7 @@ test.describe('cloud collaboration fuzz', () => {
                 const font = w.currentFontModel;
                 mgr.commitRootFontFieldValue('note', undefined);
                 mgr.commitInstanceFieldValue(0, 'linked_style', undefined);
-                const otKeys = Object.keys(
-                    font?.custom_ot_values ?? {}
-                );
+                const otKeys = Object.keys(font?.custom_ot_values ?? {});
                 for (const key of otKeys) {
                     mgr.commitCustomOTValue(key, undefined);
                 }
@@ -35463,595 +35730,373 @@ test.describe('cloud collaboration fuzz', () => {
                 // FH-72 (CW-144): GSUB closure graph invalidates when a newly added
                 // glyph satisfies a previously dangling `sub m by m.cw144;` rule.
                 {
-                    const fh72Result = await mainPage.evaluate(async (origText) => {
-                        const w = window as any;
-                        const font = w.currentFontModel;
-                        const bridge = w.patchSyncEngine;
-                        const tre = w.glyphCanvas?.textRunEditor;
-                        const shapeM = () => {
-                            const hb = tre?.hb;
-                            const hbFont = tre?.hbFont;
-                            if (!hb || !hbFont) return null;
-                            const buf = hb.createBuffer();
+                    const fh72Result = await mainPage.evaluate(
+                        async (origText) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const tre = w.glyphCanvas?.textRunEditor;
+                            const shapeM = () => {
+                                const hb = tre?.hb;
+                                const hbFont = tre?.hbFont;
+                                if (!hb || !hbFont) return null;
+                                const buf = hb.createBuffer();
+                                try {
+                                    buf.addText('m');
+                                    buf.guessSegmentProperties();
+                                    hb.shape(hbFont, buf, 'ss01=1');
+                                    const shaped = buf.json(hbFont);
+                                    const gid = shaped?.[0]?.g;
+                                    return typeof gid === 'number'
+                                        ? (hbFont.glyphName?.(gid) ?? null)
+                                        : null;
+                                } finally {
+                                    buf.destroy();
+                                }
+                            };
+                            const recompileAndApply = async () => {
+                                await bridge.waitForPendingCloudCommits?.();
+                                await w.getCommittedChangeRefreshPromise?.();
+                                await w.fontManager?.awaitWorkerCacheUpdate?.();
+                                const hbBefore = tre?.hbFont;
+                                await w.fontManager?.recompileEditingFont?.();
+                                const deadline = Date.now() + 3000;
+                                while (Date.now() < deadline) {
+                                    if (
+                                        tre?.hbFont &&
+                                        tre.hbFont !== hbBefore &&
+                                        !w.fontManager?.isCompiling
+                                    ) {
+                                        break;
+                                    }
+                                    await new Promise((r) => setTimeout(r, 15));
+                                }
+                            };
+                            // 1. Add dangling `sub m by m.cw144;` to ss01 before m.cw144 exists.
+                            bridge.beginTransaction(
+                                'FH-72 dangling ss01 rule',
+                                {
+                                    type: 'feature',
+                                    key: 'feature:ss01:1',
+                                    label: 'ss01'
+                                },
+                                {
+                                    compileChangeSource: 'feature-code',
+                                    compileEditType: 'feature'
+                                }
+                            );
                             try {
-                                buf.addText('m');
-                                buf.guessSegmentProperties();
-                                hb.shape(hbFont, buf, 'ss01=1');
-                                const shaped = buf.json(hbFont);
-                                const gid = shaped?.[0]?.g;
-                                return typeof gid === 'number'
-                                    ? (hbFont.glyphName?.(gid) ?? null)
-                                    : null;
+                                const features = JSON.parse(
+                                    JSON.stringify(font.features)
+                                );
+                                const target = (features.features ?? []).find(
+                                    (e: any) => e?.[0] === 'ss01'
+                                );
+                                if (target?.[1]) {
+                                    target[1].code =
+                                        'sub adieresis by adieresis.ss01;\nsub m by m.cw144;';
+                                }
+                                font.features = features;
                             } finally {
-                                buf.destroy();
+                                bridge.endTransaction();
                             }
-                        };
-                        const recompileAndApply = async () => {
-                            await bridge.waitForPendingCloudCommits?.();
-                            await w.getCommittedChangeRefreshPromise?.();
-                            await w.fontManager?.awaitWorkerCacheUpdate?.();
-                            const hbBefore = tre?.hbFont;
-                            await w.fontManager?.recompileEditingFont?.();
-                            const deadline = Date.now() + 3000;
-                            while (Date.now() < deadline) {
-                                if (
-                                    tre?.hbFont &&
-                                    tre.hbFont !== hbBefore &&
-                                    !w.fontManager?.isCompiling
-                                ) {
-                                    break;
-                                }
-                                await new Promise((r) => setTimeout(r, 15));
-                            }
-                        };
-                        // 1. Add dangling `sub m by m.cw144;` to ss01 before m.cw144 exists.
-                        bridge.beginTransaction(
-                            'FH-72 dangling ss01 rule',
-                            {
-                                type: 'feature',
-                                key: 'feature:ss01:1',
-                                label: 'ss01'
-                            },
-                            {
-                                compileChangeSource: 'feature-code',
-                                compileEditType: 'feature'
-                            }
-                        );
-                        try {
-                            const features = JSON.parse(
-                                JSON.stringify(font.features)
-                            );
-                            const target = (features.features ?? []).find(
-                                (e: any) => e?.[0] === 'ss01'
-                            );
-                            if (target?.[1]) {
-                                target[1].code =
-                                    'sub adieresis by adieresis.ss01;\nsub m by m.cw144;';
-                            }
-                            font.features = features;
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        tre?.setText?.('m');
-                        await recompileAndApply();
-                        const beforeAdd = shapeM();
-                        // 2. Add glyph m.cw144 alone first (FH-72 / CW-144).
-                        bridge.beginTransaction('FH-72 add m.cw144', null, {
-                            compileChangeSource: 'glyph-add',
-                            compileEditType: null
-                        });
-                        try {
-                            const g = font.addGlyph('m.cw144', 'Base');
-                            for (const stId of ['M1', 'M2']) {
-                                const d = g?.findDrawingByStationId?.(stId);
-                                if (d) {
-                                    d.width = 520;
-                                    const p = d.addPath(true);
-                                    p.appendNode(60, 0, 'Line');
-                                    p.appendNode(460, 0, 'Line');
-                                    p.appendNode(460, 500, 'Line');
-                                    p.appendNode(60, 500, 'Line');
-                                }
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const afterAdd = shapeM();
-                        // 2b. FH-78 (CW-152): add unexported m.cw152_part referenced
-                        // by GSUB-reachable m.cw144, then mutate m.cw152_part and
-                        // verify m.cw144's unified-mode compiled outline updates.
-                        bridge.beginTransaction(
-                            'FH-78 add unexported m.cw152_part component',
-                            null,
-                            {
+                            tre?.setText?.('m');
+                            await recompileAndApply();
+                            const beforeAdd = shapeM();
+                            // 2. Add glyph m.cw144 alone first (FH-72 / CW-144).
+                            bridge.beginTransaction('FH-72 add m.cw144', null, {
                                 compileChangeSource: 'glyph-add',
                                 compileEditType: null
-                            }
-                        );
-                        try {
-                            const part = font.addGlyph('m.cw152_part', 'Base');
-                            if (part) part.exported = false;
-                            const g = font.findGlyph('m.cw144');
-                            for (const stId of ['M1', 'M2']) {
-                                const pd = part?.findDrawingByStationId?.(stId);
-                                if (pd) {
-                                    pd.width = 200;
-                                    const pp = pd.addPath(true);
-                                    pp.appendNode(20, 20, 'Line');
-                                    pp.appendNode(120, 20, 'Line');
-                                    pp.appendNode(120, 120, 'Line');
-                                    pp.appendNode(20, 120, 'Line');
-                                    // FH-86 (CW-166): open 2-node Pen skeleton
-                                    // path on unexported component m.cw152_part.
-                                    const penSkel = pd.addPath(false);
-                                    penSkel.appendNode(40, 160, 'Move');
-                                    penSkel.appendNode(160, 160, 'Line');
-                                    const partPenData = {
-                                        version: 1,
-                                        defaultWidth: 24,
-                                        segmentCount: 1,
-                                        penPoints: []
-                                    };
-                                    penSkel.format_specific = {
-                                        'com.counterpunch.pen': partPenData,
-                                        'com.schriftgestalt.Glyphs.attr': {
-                                            'com.counterpunch.pen': partPenData
-                                        }
-                                    };
-                                }
-                                const d = g?.findDrawingByStationId?.(stId);
-                                if (d) {
-                                    d.addComponent('m.cw152_part', [
-                                        1, 0, 0, 1, 10, 10
-                                    ]);
-                                }
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        w.fontManager?.clearEditingCompileContext?.();
-                        await recompileAndApply();
-                        const readGlyphOutline = (name: string): string => {
-                            const gid = tre?.editingFontNameToGid?.get(name);
-                            if (gid == null || !tre?.hbFont) return '';
-                            return tre.hbFont.glyphToPath(gid) ?? '';
-                        };
-                        const outlineBeforePartMutate =
-                            readGlyphOutline('m.cw144');
-                        bridge.beginTransaction(
-                            'FH-78 mutate unexported m.cw152_part',
-                            'm.cw152_part',
-                            {
-                                compileChangeSource: 'outline',
-                                compileEditType: 'outline'
-                            }
-                        );
-                        try {
-                            const part = font.findGlyph('m.cw152_part');
-                            for (const stId of ['M1', 'M2']) {
-                                const pd = part?.findDrawingByStationId?.(stId);
-                                const nd = pd?.paths?.[0]?.nodes?.[1];
-                                if (nd) nd.x = (nd.x ?? 120) + 60;
-                                // FH-86 (CW-166): bump Pen defaultWidth 24 -> 64
-                                // on unexported component m.cw152_part.
-                                const penPath = pd?.paths?.[1];
-                                if (penPath) {
-                                    const updatedPen = {
-                                        version: 1,
-                                        defaultWidth: 64,
-                                        segmentCount: 1,
-                                        penPoints: []
-                                    };
-                                    penPath.format_specific = {
-                                        'com.counterpunch.pen': updatedPen,
-                                        'com.schriftgestalt.Glyphs.attr': {
-                                            'com.counterpunch.pen': updatedPen
-                                        }
-                                    };
-                                }
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const outlineAfterPartMutate =
-                            readGlyphOutline('m.cw144');
-                        // FH-79 (CW-153): toggle m.cw144.exported false -> true
-                        // without touching font.features and verify shaping.
-                        bridge.beginTransaction(
-                            'FH-79 unexport m.cw144',
-                            'm.cw144',
-                            {
-                                compileChangeSource: 'glyph-exported',
-                                compileEditType: null
-                            }
-                        );
-                        try {
-                            const g = font.findGlyph('m.cw144');
-                            if (g) g.exported = false;
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const afterUnexport = shapeM();
-                        const compileErrorAfterUnexport =
-                            w.fontManager?.lastEditingCompileError ?? null;
-                        bridge.beginTransaction(
-                            'FH-79 re-export m.cw144',
-                            'm.cw144',
-                            {
-                                compileChangeSource: 'glyph-exported',
-                                compileEditType: null
-                            }
-                        );
-                        try {
-                            const g = font.findGlyph('m.cw144');
-                            if (g) g.exported = true;
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const afterReexport = shapeM();
-                        // FH-83 (CW-165): add a dangling component on m.cw144
-                        // while m.cw152_part.exported === false; compile must
-                        // succeed with 0 errors, unlatched, and shape m -> m.cw144.
-                        bridge.beginTransaction(
-                            'FH-83 add dangling component on m.cw144',
-                            'm.cw144',
-                            {
-                                compileChangeSource: 'outline',
-                                compileEditType: 'outline'
-                            }
-                        );
-                        try {
-                            const g = font.findGlyph('m.cw144');
-                            for (const stId of ['M1', 'M2']) {
-                                const d = g?.findDrawingByStationId?.(stId);
-                                d?.addComponent?.(
-                                    'm.cw165_missing',
-                                    [1, 0, 0, 1, 0, 0]
-                                );
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const afterDanglingComp = shapeM();
-                        const outlineAfterDanglingComp =
-                            readGlyphOutline('m.cw144');
-                        const compileErrorAfterDanglingComp =
-                            w.fontManager?.lastEditingCompileError ?? null;
-                        const isLatchedAfterDanglingComp =
-                            w.autoCompileManager?.getStatus?.()
-                                ?.isCurrentRequestFailureLatched === true;
-                        // FH-89 (CW-176 + CW-177 + CW-178): pure-component
-                        // m.cw144 referencing unexported m.cw152_part with a
-                        // subtracting Pen cutter + auto-LSB metricLeft='+30'.
-                        const parseSvgMinX = (svgPath: string): number => {
-                            const tokens =
-                                svgPath.match(
-                                    /[MLQCZ]|-?\d*\.?\d+(?:e-?\d+)?/gi
-                                ) ?? [];
-                            let idx = 0;
-                            let minX = Infinity;
-                            while (idx < tokens.length) {
-                                const cmd = tokens[idx++].toUpperCase();
-                                const pairs =
-                                    cmd === 'M' || cmd === 'L'
-                                        ? 1
-                                        : cmd === 'Q'
-                                          ? 2
-                                          : cmd === 'C'
-                                            ? 3
-                                            : 0;
-                                for (let p = 0; p < pairs; p++) {
-                                    const x = Number(tokens[idx++]);
-                                    idx++; // y
-                                    if (Number.isFinite(x) && x < minX) {
-                                        minX = x;
-                                    }
-                                }
-                            }
-                            return minX;
-                        };
-                        // 1. Make m.cw144 pure-component (only m.cw152_part,
-                        // automatic=true, no metricLeft) and overlap Pen path
-                        // across m.cw152_part's base rect.
-                        bridge.beginTransaction(
-                            'FH-89 pure component m.cw144 + overlapping Pen path',
-                            null,
-                            {
-                                compileChangeSource: 'outline',
-                                compileEditType: null
-                            }
-                        );
-                        try {
-                            const g = font.findGlyph('m.cw144');
-                            const part = font.findGlyph('m.cw152_part');
-                            for (const stId of ['M1', 'M2']) {
-                                const d = g?.findDrawingByStationId?.(stId);
-                                if (d) {
-                                    const shapes = d.shapes ?? [];
-                                    for (
-                                        let i = shapes.length - 1;
-                                        i >= 0;
-                                        i--
-                                    ) {
-                                        const sh = shapes[i];
-                                        if (
-                                            sh?.isPath?.() ||
-                                            (sh?.isComponent?.() &&
-                                                sh.asComponent()?.reference !==
-                                                    'm.cw152_part')
-                                        ) {
-                                            d.removeShape(i);
-                                        }
-                                    }
-                                    const comp = d.components?.[0];
-                                    if (comp) {
-                                        comp.automaticAlignment = true;
-                                    }
-                                    if (d.format_specific) {
-                                        const fs = { ...d.format_specific };
-                                        delete fs[
-                                            'com.schriftgestalt.Glyphs.metricLeft'
-                                        ];
-                                        d.format_specific = fs;
-                                    }
-                                }
-                                const pd = part?.findDrawingByStationId?.(stId);
-                                const penPath = pd?.paths?.[1];
-                                if (penPath?.nodes?.length >= 2) {
-                                    penPath.nodes[0].x = 40;
-                                    penPath.nodes[0].y = 70;
-                                    penPath.nodes[1].x = 160;
-                                    penPath.nodes[1].y = 70;
-                                }
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const outlinePureComp = readGlyphOutline('m.cw144');
-                        // 2. Tag m.cw152_part's Pen path with fip001-boolean='subtraction'
-                        // while preserving com.counterpunch.pen (CW-176 + CW-178).
-                        bridge.beginTransaction(
-                            'FH-89 tag m.cw152_part Pen path as subtraction cutter',
-                            'm.cw152_part',
-                            {
-                                compileChangeSource: 'outline',
-                                compileEditType: null
-                            }
-                        );
-                        try {
-                            const part = font.findGlyph('m.cw152_part');
-                            for (const stId of ['M1', 'M2']) {
-                                const pd = part?.findDrawingByStationId?.(stId);
-                                const penPath = pd?.paths?.[1];
-                                if (penPath) {
-                                    penPath.format_specific = {
-                                        ...(penPath.format_specific ?? {}),
-                                        'fip001-boolean': 'subtraction'
-                                    };
-                                }
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const outlineWithBoolCutter =
-                            readGlyphOutline('m.cw144');
-                        const minXBeforeAutoLsb = parseSvgMinX(
-                            outlineWithBoolCutter
-                        );
-                        // 3. Set metricLeft='+30' on m.cw144 M1/M2 (CW-177).
-                        bridge.beginTransaction(
-                            'FH-89 set metricLeft +30 on pure-component m.cw144',
-                            'm.cw144',
-                            {
-                                compileChangeSource: 'outline',
-                                compileEditType: null
-                            }
-                        );
-                        try {
-                            const g = font.findGlyph('m.cw144');
-                            for (const stId of ['M1', 'M2']) {
-                                const d = g?.findDrawingByStationId?.(stId);
-                                if (d) {
-                                    d.format_specific = {
-                                        ...(d.format_specific ?? {}),
-                                        'com.schriftgestalt.Glyphs.metricLeft':
-                                            '==+30'
-                                    };
-                                }
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const outlineWithAutoLsb = readGlyphOutline('m.cw144');
-                        const minXAfterAutoLsb =
-                            parseSvgMinX(outlineWithAutoLsb);
-                        // FH-92 (CW-187): with SUBSET_HEADER_CACHE &
-                        // LAST_COMPILED_TTF_CACHE warm (NO clearEditingCompileContext),
-                        // mutating unexported m.cw152_part must update m.cw144.
-                        bridge.beginTransaction(
-                            'FH-92 CW-187 warm-cache unexported part mutate',
-                            'm.cw152_part',
-                            {
-                                compileChangeSource: 'outline',
-                                compileEditType: 'outline'
-                            }
-                        );
-                        try {
-                            const part = font.findGlyph('m.cw152_part');
-                            for (const stId of ['M1', 'M2']) {
-                                const pd = part?.findDrawingByStationId?.(stId);
-                                const nd = pd?.paths?.[0]?.nodes?.[0];
-                                if (nd) nd.x = (nd.x ?? 20) + 25;
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const outlineAfterWarmPartMutate =
-                            readGlyphOutline('m.cw144');
-                        // FH-92 (CW-188): append a closed subtraction cutter
-                        // directly on retained composite m.cw144 (keeping
-                        // automaticAlignment=true & metricLeft='==+30'), then
-                        // delete metricLeft and verify minX shift === 30.
-                        bridge.beginTransaction(
-                            'FH-92 CW-188 direct subtraction cutter on retained composite m.cw144',
-                            'm.cw144',
-                            {
-                                compileChangeSource: 'outline',
-                                compileEditType: null
-                            }
-                        );
-                        try {
-                            const g = font.findGlyph('m.cw144');
-                            const part = font.findGlyph('m.cw152_part');
-                            for (const stId of ['M1', 'M2']) {
-                                const d = g?.findDrawingByStationId?.(stId);
-                                if (d?.format_specific) {
-                                    const fs = { ...d.format_specific };
-                                    delete fs[
-                                        'com.schriftgestalt.Glyphs.metricLeft'
-                                    ];
-                                    d.format_specific = fs;
-                                }
-                                const pd = part?.findDrawingByStationId?.(stId);
-                                if (pd) {
-                                    for (
-                                        let i = (pd.shapes?.length ?? 0) - 1;
-                                        i >= 0;
-                                        i--
-                                    ) {
-                                        pd.removeShape(i);
-                                    }
-                                    const refL = pd.addComponent('l', 0, 0);
-                                    if (refL) refL.automaticAlignment = true;
-                                    pd.format_specific = {
-                                        ...(pd.format_specific ?? {}),
-                                        'com.schriftgestalt.Glyphs.metricLeft':
-                                            '==+30'
-                                    };
-                                }
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const minXSelfBoolWithLsb = parseSvgMinX(
-                            readGlyphOutline('m.cw144')
-                        );
-                        bridge.beginTransaction(
-                            'FH-92 CW-188 delete metricLeft on non-retained m.cw152_part',
-                            'm.cw152_part',
-                            {
-                                compileChangeSource: 'outline',
-                                compileEditType: null
-                            }
-                        );
-                        try {
-                            const part = font.findGlyph('m.cw152_part');
-                            for (const stId of ['M1', 'M2']) {
-                                const pd = part?.findDrawingByStationId?.(stId);
-                                if (pd?.format_specific) {
-                                    const fs = { ...pd.format_specific };
-                                    delete fs[
-                                        'com.schriftgestalt.Glyphs.metricLeft'
-                                    ];
-                                    pd.format_specific = fs;
-                                }
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const minXSelfBoolNoLsb = parseSvgMinX(
-                            readGlyphOutline('m.cw144')
-                        );
-                        // FH-98 (CW-207): setting metricLeft: '==+25' on
-                        // retained auto-aligned composite m.cw144 (referencing
-                        // non-retained m.cw152_part with no metricLeft) must
-                        // bake LSB once (+25, not +50).
-                        bridge.beginTransaction(
-                            'FH-98 CW-207 metricLeft on retained auto-aligned composite m.cw144',
-                            'm.cw144',
-                            {
-                                compileChangeSource: 'outline',
-                                compileEditType: null
-                            }
-                        );
-                        try {
-                            const comp = font.findGlyph('m.cw144');
-                            for (const stId of ['M1', 'M2']) {
-                                const d = comp?.findDrawingByStationId?.(stId);
-                                if (d) {
-                                    d.format_specific = {
-                                        ...(d.format_specific ?? {}),
-                                        'com.schriftgestalt.Glyphs.metricLeft':
-                                            '==+25'
-                                    };
-                                }
-                            }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await recompileAndApply();
-                        const minXRetainedLsb = parseSvgMinX(
-                            readGlyphOutline('m.cw144')
-                        );
-                        // FH-104 Part A (CW-218): temporarily set
-                        // m.cw152_part.exported = true, metricLeft = '==+40',
-                        // and clear m.cw144 metricLeft; verify retained
-                        // composite shifts by +40 vs minXSelfBoolNoLsb.
-                        let minXBoolDepLsb = NaN;
-                        try {
-                            bridge.beginTransaction(
-                                'FH-104 Part A CW-218 exported dep metricLeft ==+40',
-                                'm.cw152_part',
-                                {
-                                    compileChangeSource: 'outline',
-                                    compileEditType: null
-                                }
-                            );
+                            });
                             try {
-                                const part = font.findGlyph('m.cw152_part');
-                                const comp = font.findGlyph('m.cw144');
-                                if (part) part.exported = true;
+                                const g = font.addGlyph('m.cw144', 'Base');
                                 for (const stId of ['M1', 'M2']) {
-                                    const pd =
-                                        part?.findDrawingByStationId?.(stId);
-                                    if (pd) {
-                                        pd.format_specific = {
-                                            ...(pd.format_specific ?? {}),
-                                            'com.schriftgestalt.Glyphs.metricLeft':
-                                                '==+40'
-                                        };
-                                    }
-                                    const cd =
-                                        comp?.findDrawingByStationId?.(stId);
-                                    if (cd?.format_specific) {
-                                        const fs = { ...cd.format_specific };
-                                        delete fs[
-                                            'com.schriftgestalt.Glyphs.metricLeft'
-                                        ];
-                                        cd.format_specific = fs;
+                                    const d = g?.findDrawingByStationId?.(stId);
+                                    if (d) {
+                                        d.width = 520;
+                                        const p = d.addPath(true);
+                                        p.appendNode(60, 0, 'Line');
+                                        p.appendNode(460, 0, 'Line');
+                                        p.appendNode(460, 500, 'Line');
+                                        p.appendNode(60, 500, 'Line');
                                     }
                                 }
                             } finally {
                                 bridge.endTransaction();
                             }
                             await recompileAndApply();
-                            minXBoolDepLsb = parseSvgMinX(
-                                readGlyphOutline('m.cw144')
-                            );
-                        } finally {
+                            const afterAdd = shapeM();
+                            // 2b. FH-78 (CW-152): add unexported m.cw152_part referenced
+                            // by GSUB-reachable m.cw144, then mutate m.cw152_part and
+                            // verify m.cw144's unified-mode compiled outline updates.
                             bridge.beginTransaction(
-                                'FH-104 Part A restore m.cw152_part exported & metricLeft',
+                                'FH-78 add unexported m.cw152_part component',
+                                null,
+                                {
+                                    compileChangeSource: 'glyph-add',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const part = font.addGlyph(
+                                    'm.cw152_part',
+                                    'Base'
+                                );
+                                if (part) part.exported = false;
+                                const g = font.findGlyph('m.cw144');
+                                for (const stId of ['M1', 'M2']) {
+                                    const pd =
+                                        part?.findDrawingByStationId?.(stId);
+                                    if (pd) {
+                                        pd.width = 200;
+                                        const pp = pd.addPath(true);
+                                        pp.appendNode(20, 20, 'Line');
+                                        pp.appendNode(120, 20, 'Line');
+                                        pp.appendNode(120, 120, 'Line');
+                                        pp.appendNode(20, 120, 'Line');
+                                        // FH-86 (CW-166): open 2-node Pen skeleton
+                                        // path on unexported component m.cw152_part.
+                                        const penSkel = pd.addPath(false);
+                                        penSkel.appendNode(40, 160, 'Move');
+                                        penSkel.appendNode(160, 160, 'Line');
+                                        const partPenData = {
+                                            version: 1,
+                                            defaultWidth: 24,
+                                            segmentCount: 1,
+                                            penPoints: []
+                                        };
+                                        penSkel.format_specific = {
+                                            'com.counterpunch.pen': partPenData,
+                                            'com.schriftgestalt.Glyphs.attr': {
+                                                'com.counterpunch.pen':
+                                                    partPenData
+                                            }
+                                        };
+                                    }
+                                    const d = g?.findDrawingByStationId?.(stId);
+                                    if (d) {
+                                        d.addComponent(
+                                            'm.cw152_part',
+                                            [1, 0, 0, 1, 10, 10]
+                                        );
+                                    }
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            w.fontManager?.clearEditingCompileContext?.();
+                            await recompileAndApply();
+                            const readGlyphOutline = (name: string): string => {
+                                const gid =
+                                    tre?.editingFontNameToGid?.get(name);
+                                if (gid == null || !tre?.hbFont) return '';
+                                return tre.hbFont.glyphToPath(gid) ?? '';
+                            };
+                            const outlineBeforePartMutate =
+                                readGlyphOutline('m.cw144');
+                            bridge.beginTransaction(
+                                'FH-78 mutate unexported m.cw152_part',
+                                'm.cw152_part',
+                                {
+                                    compileChangeSource: 'outline',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                const part = font.findGlyph('m.cw152_part');
+                                for (const stId of ['M1', 'M2']) {
+                                    const pd =
+                                        part?.findDrawingByStationId?.(stId);
+                                    const nd = pd?.paths?.[0]?.nodes?.[1];
+                                    if (nd) nd.x = (nd.x ?? 120) + 60;
+                                    // FH-86 (CW-166): bump Pen defaultWidth 24 -> 64
+                                    // on unexported component m.cw152_part.
+                                    const penPath = pd?.paths?.[1];
+                                    if (penPath) {
+                                        const updatedPen = {
+                                            version: 1,
+                                            defaultWidth: 64,
+                                            segmentCount: 1,
+                                            penPoints: []
+                                        };
+                                        penPath.format_specific = {
+                                            'com.counterpunch.pen': updatedPen,
+                                            'com.schriftgestalt.Glyphs.attr': {
+                                                'com.counterpunch.pen':
+                                                    updatedPen
+                                            }
+                                        };
+                                    }
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await recompileAndApply();
+                            const outlineAfterPartMutate =
+                                readGlyphOutline('m.cw144');
+                            // FH-79 (CW-153): toggle m.cw144.exported false -> true
+                            // without touching font.features and verify shaping.
+                            bridge.beginTransaction(
+                                'FH-79 unexport m.cw144',
+                                'm.cw144',
+                                {
+                                    compileChangeSource: 'glyph-exported',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const g = font.findGlyph('m.cw144');
+                                if (g) g.exported = false;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await recompileAndApply();
+                            const afterUnexport = shapeM();
+                            const compileErrorAfterUnexport =
+                                w.fontManager?.lastEditingCompileError ?? null;
+                            bridge.beginTransaction(
+                                'FH-79 re-export m.cw144',
+                                'm.cw144',
+                                {
+                                    compileChangeSource: 'glyph-exported',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const g = font.findGlyph('m.cw144');
+                                if (g) g.exported = true;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await recompileAndApply();
+                            const afterReexport = shapeM();
+                            // FH-83 (CW-165): add a dangling component on m.cw144
+                            // while m.cw152_part.exported === false; compile must
+                            // succeed with 0 errors, unlatched, and shape m -> m.cw144.
+                            bridge.beginTransaction(
+                                'FH-83 add dangling component on m.cw144',
+                                'm.cw144',
+                                {
+                                    compileChangeSource: 'outline',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                const g = font.findGlyph('m.cw144');
+                                for (const stId of ['M1', 'M2']) {
+                                    const d = g?.findDrawingByStationId?.(stId);
+                                    d?.addComponent?.(
+                                        'm.cw165_missing',
+                                        [1, 0, 0, 1, 0, 0]
+                                    );
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await recompileAndApply();
+                            const afterDanglingComp = shapeM();
+                            const outlineAfterDanglingComp =
+                                readGlyphOutline('m.cw144');
+                            const compileErrorAfterDanglingComp =
+                                w.fontManager?.lastEditingCompileError ?? null;
+                            const isLatchedAfterDanglingComp =
+                                w.autoCompileManager?.getStatus?.()
+                                    ?.isCurrentRequestFailureLatched === true;
+                            // FH-89 (CW-176 + CW-177 + CW-178): pure-component
+                            // m.cw144 referencing unexported m.cw152_part with a
+                            // subtracting Pen cutter + auto-LSB metricLeft='+30'.
+                            const parseSvgMinX = (svgPath: string): number => {
+                                const tokens =
+                                    svgPath.match(
+                                        /[MLQCZ]|-?\d*\.?\d+(?:e-?\d+)?/gi
+                                    ) ?? [];
+                                let idx = 0;
+                                let minX = Infinity;
+                                while (idx < tokens.length) {
+                                    const cmd = tokens[idx++].toUpperCase();
+                                    const pairs =
+                                        cmd === 'M' || cmd === 'L'
+                                            ? 1
+                                            : cmd === 'Q'
+                                              ? 2
+                                              : cmd === 'C'
+                                                ? 3
+                                                : 0;
+                                    for (let p = 0; p < pairs; p++) {
+                                        const x = Number(tokens[idx++]);
+                                        idx++; // y
+                                        if (Number.isFinite(x) && x < minX) {
+                                            minX = x;
+                                        }
+                                    }
+                                }
+                                return minX;
+                            };
+                            // 1. Make m.cw144 pure-component (only m.cw152_part,
+                            // automatic=true, no metricLeft) and overlap Pen path
+                            // across m.cw152_part's base rect.
+                            bridge.beginTransaction(
+                                'FH-89 pure component m.cw144 + overlapping Pen path',
+                                null,
+                                {
+                                    compileChangeSource: 'outline',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const g = font.findGlyph('m.cw144');
+                                const part = font.findGlyph('m.cw152_part');
+                                for (const stId of ['M1', 'M2']) {
+                                    const d = g?.findDrawingByStationId?.(stId);
+                                    if (d) {
+                                        const shapes = d.shapes ?? [];
+                                        for (
+                                            let i = shapes.length - 1;
+                                            i >= 0;
+                                            i--
+                                        ) {
+                                            const sh = shapes[i];
+                                            if (
+                                                sh?.isPath?.() ||
+                                                (sh?.isComponent?.() &&
+                                                    sh.asComponent()
+                                                        ?.reference !==
+                                                        'm.cw152_part')
+                                            ) {
+                                                d.removeShape(i);
+                                            }
+                                        }
+                                        const comp = d.components?.[0];
+                                        if (comp) {
+                                            comp.automaticAlignment = true;
+                                        }
+                                        if (d.format_specific) {
+                                            const fs = { ...d.format_specific };
+                                            delete fs[
+                                                'com.schriftgestalt.Glyphs.metricLeft'
+                                            ];
+                                            d.format_specific = fs;
+                                        }
+                                    }
+                                    const pd =
+                                        part?.findDrawingByStationId?.(stId);
+                                    const penPath = pd?.paths?.[1];
+                                    if (penPath?.nodes?.length >= 2) {
+                                        penPath.nodes[0].x = 40;
+                                        penPath.nodes[0].y = 70;
+                                        penPath.nodes[1].x = 160;
+                                        penPath.nodes[1].y = 70;
+                                    }
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await recompileAndApply();
+                            const outlinePureComp = readGlyphOutline('m.cw144');
+                            // 2. Tag m.cw152_part's Pen path with fip001-boolean='subtraction'
+                            // while preserving com.counterpunch.pen (CW-176 + CW-178).
+                            bridge.beginTransaction(
+                                'FH-89 tag m.cw152_part Pen path as subtraction cutter',
                                 'm.cw152_part',
                                 {
                                     compileChangeSource: 'outline',
@@ -36060,7 +36105,142 @@ test.describe('cloud collaboration fuzz', () => {
                             );
                             try {
                                 const part = font.findGlyph('m.cw152_part');
-                                if (part) part.exported = false;
+                                for (const stId of ['M1', 'M2']) {
+                                    const pd =
+                                        part?.findDrawingByStationId?.(stId);
+                                    const penPath = pd?.paths?.[1];
+                                    if (penPath) {
+                                        penPath.format_specific = {
+                                            ...(penPath.format_specific ?? {}),
+                                            'fip001-boolean': 'subtraction'
+                                        };
+                                    }
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await recompileAndApply();
+                            const outlineWithBoolCutter =
+                                readGlyphOutline('m.cw144');
+                            const minXBeforeAutoLsb = parseSvgMinX(
+                                outlineWithBoolCutter
+                            );
+                            // 3. Set metricLeft='+30' on m.cw144 M1/M2 (CW-177).
+                            bridge.beginTransaction(
+                                'FH-89 set metricLeft +30 on pure-component m.cw144',
+                                'm.cw144',
+                                {
+                                    compileChangeSource: 'outline',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const g = font.findGlyph('m.cw144');
+                                for (const stId of ['M1', 'M2']) {
+                                    const d = g?.findDrawingByStationId?.(stId);
+                                    if (d) {
+                                        d.format_specific = {
+                                            ...(d.format_specific ?? {}),
+                                            'com.schriftgestalt.Glyphs.metricLeft':
+                                                '==+30'
+                                        };
+                                    }
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await recompileAndApply();
+                            const outlineWithAutoLsb =
+                                readGlyphOutline('m.cw144');
+                            const minXAfterAutoLsb =
+                                parseSvgMinX(outlineWithAutoLsb);
+                            // FH-92 (CW-187): with SUBSET_HEADER_CACHE &
+                            // LAST_COMPILED_TTF_CACHE warm (NO clearEditingCompileContext),
+                            // mutating unexported m.cw152_part must update m.cw144.
+                            bridge.beginTransaction(
+                                'FH-92 CW-187 warm-cache unexported part mutate',
+                                'm.cw152_part',
+                                {
+                                    compileChangeSource: 'outline',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                const part = font.findGlyph('m.cw152_part');
+                                for (const stId of ['M1', 'M2']) {
+                                    const pd =
+                                        part?.findDrawingByStationId?.(stId);
+                                    const nd = pd?.paths?.[0]?.nodes?.[0];
+                                    if (nd) nd.x = (nd.x ?? 20) + 25;
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await recompileAndApply();
+                            const outlineAfterWarmPartMutate =
+                                readGlyphOutline('m.cw144');
+                            // FH-92 (CW-188): append a closed subtraction cutter
+                            // directly on retained composite m.cw144 (keeping
+                            // automaticAlignment=true & metricLeft='==+30'), then
+                            // delete metricLeft and verify minX shift === 30.
+                            bridge.beginTransaction(
+                                'FH-92 CW-188 direct subtraction cutter on retained composite m.cw144',
+                                'm.cw144',
+                                {
+                                    compileChangeSource: 'outline',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const g = font.findGlyph('m.cw144');
+                                const part = font.findGlyph('m.cw152_part');
+                                for (const stId of ['M1', 'M2']) {
+                                    const d = g?.findDrawingByStationId?.(stId);
+                                    if (d?.format_specific) {
+                                        const fs = { ...d.format_specific };
+                                        delete fs[
+                                            'com.schriftgestalt.Glyphs.metricLeft'
+                                        ];
+                                        d.format_specific = fs;
+                                    }
+                                    const pd =
+                                        part?.findDrawingByStationId?.(stId);
+                                    if (pd) {
+                                        for (
+                                            let i =
+                                                (pd.shapes?.length ?? 0) - 1;
+                                            i >= 0;
+                                            i--
+                                        ) {
+                                            pd.removeShape(i);
+                                        }
+                                        const refL = pd.addComponent('l', 0, 0);
+                                        if (refL)
+                                            refL.automaticAlignment = true;
+                                        pd.format_specific = {
+                                            ...(pd.format_specific ?? {}),
+                                            'com.schriftgestalt.Glyphs.metricLeft':
+                                                '==+30'
+                                        };
+                                    }
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await recompileAndApply();
+                            const minXSelfBoolWithLsb = parseSvgMinX(
+                                readGlyphOutline('m.cw144')
+                            );
+                            bridge.beginTransaction(
+                                'FH-92 CW-188 delete metricLeft on non-retained m.cw152_part',
+                                'm.cw152_part',
+                                {
+                                    compileChangeSource: 'outline',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const part = font.findGlyph('m.cw152_part');
                                 for (const stId of ['M1', 'M2']) {
                                     const pd =
                                         part?.findDrawingByStationId?.(stId);
@@ -36075,48 +36255,167 @@ test.describe('cloud collaboration fuzz', () => {
                             } finally {
                                 bridge.endTransaction();
                             }
-                        }
-                        // 4. Clean up m.cw144 & m.cw152_part and restore FUZZ_TEXT.
-                        bridge.beginTransaction(
-                            'FH-72/FH-78/FH-79 delete temp glyphs',
-                            null,
-                            {
-                                compileChangeSource: 'glyph-delete',
-                                compileEditType: null
+                            await recompileAndApply();
+                            const minXSelfBoolNoLsb = parseSvgMinX(
+                                readGlyphOutline('m.cw144')
+                            );
+                            // FH-98 (CW-207): setting metricLeft: '==+25' on
+                            // retained auto-aligned composite m.cw144 (referencing
+                            // non-retained m.cw152_part with no metricLeft) must
+                            // bake LSB once (+25, not +50).
+                            bridge.beginTransaction(
+                                'FH-98 CW-207 metricLeft on retained auto-aligned composite m.cw144',
+                                'm.cw144',
+                                {
+                                    compileChangeSource: 'outline',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const comp = font.findGlyph('m.cw144');
+                                for (const stId of ['M1', 'M2']) {
+                                    const d =
+                                        comp?.findDrawingByStationId?.(stId);
+                                    if (d) {
+                                        d.format_specific = {
+                                            ...(d.format_specific ?? {}),
+                                            'com.schriftgestalt.Glyphs.metricLeft':
+                                                '==+25'
+                                        };
+                                    }
+                                }
+                            } finally {
+                                bridge.endTransaction();
                             }
-                        );
-                        try {
-                            font.deleteGlyphs(['m.cw144', 'm.cw152_part']);
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                        await bridge.waitForPendingCloudCommits?.();
-                        tre?.setText?.(origText);
-                        await w.fontManager?.recompileEditingFont?.();
-                        return {
-                            beforeAdd,
-                            afterAdd,
-                            outlineBeforePartMutate,
-                            outlineAfterPartMutate,
-                            afterUnexport,
-                            compileErrorAfterUnexport,
-                            afterReexport,
-                            afterDanglingComp,
-                            outlineAfterDanglingComp,
-                            compileErrorAfterDanglingComp,
-                            isLatchedAfterDanglingComp,
-                            outlinePureComp,
-                            outlineWithBoolCutter,
-                            outlineWithAutoLsb,
-                            minXBeforeAutoLsb,
-                            minXAfterAutoLsb,
-                            outlineAfterWarmPartMutate,
-                            minXSelfBoolWithLsb,
-                            minXSelfBoolNoLsb,
-                            minXRetainedLsb,
-                            minXBoolDepLsb
-                        };
-                    }, FUZZ_TEXT);
+                            await recompileAndApply();
+                            const minXRetainedLsb = parseSvgMinX(
+                                readGlyphOutline('m.cw144')
+                            );
+                            // FH-104 Part A (CW-218): temporarily set
+                            // m.cw152_part.exported = true, metricLeft = '==+40',
+                            // and clear m.cw144 metricLeft; verify retained
+                            // composite shifts by +40 vs minXSelfBoolNoLsb.
+                            let minXBoolDepLsb = NaN;
+                            try {
+                                bridge.beginTransaction(
+                                    'FH-104 Part A CW-218 exported dep metricLeft ==+40',
+                                    'm.cw152_part',
+                                    {
+                                        compileChangeSource: 'outline',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const part = font.findGlyph('m.cw152_part');
+                                    const comp = font.findGlyph('m.cw144');
+                                    if (part) part.exported = true;
+                                    for (const stId of ['M1', 'M2']) {
+                                        const pd =
+                                            part?.findDrawingByStationId?.(
+                                                stId
+                                            );
+                                        if (pd) {
+                                            pd.format_specific = {
+                                                ...(pd.format_specific ?? {}),
+                                                'com.schriftgestalt.Glyphs.metricLeft':
+                                                    '==+40'
+                                            };
+                                        }
+                                        const cd =
+                                            comp?.findDrawingByStationId?.(
+                                                stId
+                                            );
+                                        if (cd?.format_specific) {
+                                            const fs = {
+                                                ...cd.format_specific
+                                            };
+                                            delete fs[
+                                                'com.schriftgestalt.Glyphs.metricLeft'
+                                            ];
+                                            cd.format_specific = fs;
+                                        }
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                await recompileAndApply();
+                                minXBoolDepLsb = parseSvgMinX(
+                                    readGlyphOutline('m.cw144')
+                                );
+                            } finally {
+                                bridge.beginTransaction(
+                                    'FH-104 Part A restore m.cw152_part exported & metricLeft',
+                                    'm.cw152_part',
+                                    {
+                                        compileChangeSource: 'outline',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const part = font.findGlyph('m.cw152_part');
+                                    if (part) part.exported = false;
+                                    for (const stId of ['M1', 'M2']) {
+                                        const pd =
+                                            part?.findDrawingByStationId?.(
+                                                stId
+                                            );
+                                        if (pd?.format_specific) {
+                                            const fs = {
+                                                ...pd.format_specific
+                                            };
+                                            delete fs[
+                                                'com.schriftgestalt.Glyphs.metricLeft'
+                                            ];
+                                            pd.format_specific = fs;
+                                        }
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                            }
+                            // 4. Clean up m.cw144 & m.cw152_part and restore FUZZ_TEXT.
+                            bridge.beginTransaction(
+                                'FH-72/FH-78/FH-79 delete temp glyphs',
+                                null,
+                                {
+                                    compileChangeSource: 'glyph-delete',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                font.deleteGlyphs(['m.cw144', 'm.cw152_part']);
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                            tre?.setText?.(origText);
+                            await w.fontManager?.recompileEditingFont?.();
+                            return {
+                                beforeAdd,
+                                afterAdd,
+                                outlineBeforePartMutate,
+                                outlineAfterPartMutate,
+                                afterUnexport,
+                                compileErrorAfterUnexport,
+                                afterReexport,
+                                afterDanglingComp,
+                                outlineAfterDanglingComp,
+                                compileErrorAfterDanglingComp,
+                                isLatchedAfterDanglingComp,
+                                outlinePureComp,
+                                outlineWithBoolCutter,
+                                outlineWithAutoLsb,
+                                minXBeforeAutoLsb,
+                                minXAfterAutoLsb,
+                                outlineAfterWarmPartMutate,
+                                minXSelfBoolWithLsb,
+                                minXSelfBoolNoLsb,
+                                minXRetainedLsb,
+                                minXBoolDepLsb
+                            };
+                        },
+                        FUZZ_TEXT
+                    );
                     expect(
                         fh72Result.beforeAdd,
                         'FH-72 (CW-144): dangling `sub m by m.cw144;` shapes `m` to `m` before target glyph exists'
@@ -36486,7 +36785,8 @@ test.describe('cloud collaboration fuzz', () => {
                         w.currentFontModel?.features?.features ?? []
                     ).find((e: any) => e?.[0] === 'ss01');
                     return {
-                        refused: threw || returned === false || returned == null,
+                        refused:
+                            threw || returned === false || returned == null,
                         ss01Code: ss01?.[1]?.code ?? ''
                     };
                 });
@@ -37832,7 +38132,10 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toBeUndefined();
                     expect(l1InitialCompiled.fresh).not.toBeNull();
                     const l1FreshJson = JSON.stringify(l1InitialCompiled.fresh);
-                    if (JSON.stringify(l1InitialCompiled.editing) !== l1FreshJson) {
+                    if (
+                        JSON.stringify(l1InitialCompiled.editing) !==
+                        l1FreshJson
+                    ) {
                         const l1Settled = await readCompiledOutlines(
                             linkedPage,
                             {
@@ -38034,6 +38337,227 @@ test.describe('cloud collaboration fuzz', () => {
                             }, fh120State.hadExisting)
                             .catch(() => {});
                     }
+                }
+            }
+
+            // FH-123: Automatic Inktraps userData persistence + compile-filter
+            // parity across all 5 windows + undo convergence.
+            {
+                const inktrapCfg = {
+                    enabled: true,
+                    angleThreshold: 110,
+                    depth: 35,
+                    endCapWidth: 16
+                };
+                record(
+                    'compile-filter (FH-123): Automatic Inktraps userData persistence + editing/fresh compile parity + undo'
+                );
+                await Promise.all(
+                    windows.map(({ page }) => waitForCloudLiveIdle(page))
+                );
+                const hashCurrentEditingFont = async () =>
+                    mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const bytes: Uint8Array | null =
+                            w.fontManager?.editingFont ?? null;
+                        if (!bytes || !bytes.length) return '';
+                        const copy = new Uint8Array(bytes.length);
+                        copy.set(bytes);
+                        const digest = await crypto.subtle.digest(
+                            'SHA-256',
+                            copy.buffer
+                        );
+                        return Array.from(new Uint8Array(digest))
+                            .map((b) => b.toString(16).padStart(2, '0'))
+                            .join('');
+                    });
+                const prevInktraps = await mainPage.evaluate(() => {
+                    const fs =
+                        (window as any).currentFontModel?.format_specific || {};
+                    const ud = fs['com.schriftgestalt.Glyphs.userData'] || {};
+                    return {
+                        direct: fs['com.counterpunch.inktraps']
+                            ? JSON.parse(
+                                  JSON.stringify(
+                                      fs['com.counterpunch.inktraps']
+                                  )
+                              )
+                            : null,
+                        userData: ud['com.counterpunch.inktraps']
+                            ? JSON.parse(
+                                  JSON.stringify(
+                                      ud['com.counterpunch.inktraps']
+                                  )
+                              )
+                            : null
+                    };
+                });
+                const beforeEditingHash = await hashCurrentEditingFont();
+                try {
+                    await mainPage.evaluate(async (cfg) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const font = w.currentFontModel;
+                        bridge.beginTransaction(
+                            'FH-123 enable Automatic Inktraps',
+                            null,
+                            {
+                                compileChangeSource: 'font-info',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const fs = font.format_specific || {};
+                            fs['com.counterpunch.inktraps'] = { ...cfg };
+                            const ud =
+                                fs['com.schriftgestalt.Glyphs.userData'] &&
+                                typeof fs[
+                                    'com.schriftgestalt.Glyphs.userData'
+                                ] === 'object'
+                                    ? {
+                                          ...fs[
+                                              'com.schriftgestalt.Glyphs.userData'
+                                          ]
+                                      }
+                                    : {};
+                            ud['com.counterpunch.inktraps'] = { ...cfg };
+                            fs['com.schriftgestalt.Glyphs.userData'] = ud;
+                            font.format_specific = fs;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        bridge?._cloudHold?.flushAll?.();
+                        await bridge?.waitForPendingCloudCommits?.();
+                        await w.fontManager?.recompileEditingFont?.();
+                    }, inktrapCfg);
+
+                    await expect
+                        .poll(
+                            async () =>
+                                Promise.all(
+                                    windows.map(({ page }) =>
+                                        page.evaluate(() => {
+                                            const fs =
+                                                (window as any).currentFontModel
+                                                    ?.format_specific || {};
+                                            const ud =
+                                                fs[
+                                                    'com.schriftgestalt.Glyphs.userData'
+                                                ] || {};
+                                            return {
+                                                direct:
+                                                    fs[
+                                                        'com.counterpunch.inktraps'
+                                                    ] ?? null,
+                                                userData:
+                                                    ud[
+                                                        'com.counterpunch.inktraps'
+                                                    ] ?? null
+                                            };
+                                        })
+                                    )
+                                ),
+                            {
+                                timeout: 25000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-123: Automatic Inktraps format_specific and Glyphs.userData converged across all 5 windows'
+                            }
+                        )
+                        .toEqual(
+                            windows.map(() => ({
+                                direct: inktrapCfg,
+                                userData: inktrapCfg
+                            }))
+                        );
+
+                    const afterEditingHash = await hashCurrentEditingFont();
+                    expect(afterEditingHash).not.toBe('');
+                    expect(afterEditingHash).not.toBe(beforeEditingHash);
+
+                    snapshot = await checkAll(
+                        'after FH-123 Automatic Inktraps enabled',
+                        {
+                            convergeTimeout: 90000,
+                            expectChange: true
+                        }
+                    );
+                    step++;
+
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        await w.patchSyncEngine.undo();
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        await w.fontManager?.recompileEditingFont?.();
+                    });
+                    snapshot = await checkAll(
+                        'after FH-123 Automatic Inktraps undo',
+                        {
+                            convergeTimeout: 90000,
+                            expectChange: true
+                        }
+                    );
+                    step++;
+                } finally {
+                    await mainPage
+                        .evaluate(async (prev) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const font = w.currentFontModel;
+                            if (!font || !bridge) return;
+                            const curDirect =
+                                font.format_specific?.[
+                                    'com.counterpunch.inktraps'
+                                ] ?? null;
+                            if (
+                                JSON.stringify(curDirect) ===
+                                JSON.stringify(prev.direct)
+                            )
+                                return;
+                            bridge.beginTransaction(
+                                'FH-123 cleanup Automatic Inktraps',
+                                null,
+                                {
+                                    compileChangeSource: 'font-info',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const fs = { ...(font.format_specific || {}) };
+                                if (prev.direct === null) {
+                                    delete fs['com.counterpunch.inktraps'];
+                                } else {
+                                    fs['com.counterpunch.inktraps'] =
+                                        prev.direct;
+                                }
+                                const ud =
+                                    fs['com.schriftgestalt.Glyphs.userData'] &&
+                                    typeof fs[
+                                        'com.schriftgestalt.Glyphs.userData'
+                                    ] === 'object'
+                                        ? {
+                                              ...fs[
+                                                  'com.schriftgestalt.Glyphs.userData'
+                                              ]
+                                          }
+                                        : {};
+                                if (prev.userData === null) {
+                                    delete ud['com.counterpunch.inktraps'];
+                                } else {
+                                    ud['com.counterpunch.inktraps'] =
+                                        prev.userData;
+                                }
+                                fs['com.schriftgestalt.Glyphs.userData'] = ud;
+                                font.format_specific = fs;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            bridge?._cloudHold?.flushAll?.();
+                            await bridge?.waitForPendingCloudCommits?.();
+                            await w.fontManager?.recompileEditingFont?.();
+                        }, prevInktraps)
+                        .catch(() => {});
                 }
             }
 
@@ -38246,7 +38770,9 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toBeUndefined();
                     expect(iInitialCompiled.fresh).not.toBeNull();
                     const iFreshJson = JSON.stringify(iInitialCompiled.fresh);
-                    if (JSON.stringify(iInitialCompiled.editing) !== iFreshJson) {
+                    if (
+                        JSON.stringify(iInitialCompiled.editing) !== iFreshJson
+                    ) {
                         const iSettled = await readCompiledOutlines(
                             inviteePage,
                             {
@@ -39014,8 +39540,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 .findGlyph('o')
                                 ?.findDrawingById?.('M1');
                             if (da) da.width = (Number(da.width) || 500) + 7;
-                            if (do1)
-                                do1.width = (Number(do1.width) || 500) + 9;
+                            if (do1) do1.width = (Number(do1.width) || 500) + 9;
                             bridge.endTransaction();
                         } catch (err) {
                             bridge.abortTransaction();
@@ -39086,11 +39611,182 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     )
                     .toEqual({ awaitingFetch: 0, held: 0 });
-                snapshot = await checkAll('after FH-119 O2 reconnect + a/M1 open', {
-                    convergeTimeout: 90000,
-                    expectChange: true
-                });
+                snapshot = await checkAll(
+                    'after FH-119 O2 reconnect + a/M1 open',
+                    {
+                        convergeTimeout: 90000,
+                        expectChange: true
+                    }
+                );
                 step++;
+            }
+
+            // FH-121 (CT-132): concurrent collaborator cascade while adieresisId
+            // is in _glyphRevisionsAwaitingFetch must NOT emit any
+            // 'Settle collaborator cascade' commit until catch-up completes.
+            {
+                const o2Page = windows[2].page;
+                record(
+                    'remote cascade (FH-121): CT-132 concurrent M a/M1 + I dieresiscomb/M1 while O2 adieresis is in _glyphRevisionsAwaitingFetch'
+                );
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(o2Page),
+                    waitForCloudLiveIdle(inviteePage)
+                ]);
+                const adieresisId = await o2Page.evaluate(() => {
+                    const w = window as any;
+                    return (
+                        w.patchSyncEngine?.getGlyphDocumentId?.('adieresis') ??
+                        w.currentFontModel?.findGlyph?.('adieresis')?.id ??
+                        null
+                    );
+                });
+                if (adieresisId) {
+                    let releaseCalled = false;
+                    try {
+                        // Hold adieresisId in O2's _glyphRevisionsAwaitingFetch
+                        // and record any 'Settle collaborator cascade' commits.
+                        await o2Page.evaluate((docId) => {
+                            const w = window as any;
+                            const b = w.patchSyncEngine;
+                            w.__fh121CascadeCommits = 0;
+                            w.__fh121OrigBeginTx = b.beginTransaction.bind(b);
+                            b.beginTransaction = (
+                                label: string,
+                                ...rest: unknown[]
+                            ) => {
+                                if (
+                                    typeof label === 'string' &&
+                                    label.includes(
+                                        'Settle collaborator cascade'
+                                    )
+                                ) {
+                                    w.__fh121CascadeCommits += 1;
+                                }
+                                return w.__fh121OrigBeginTx(label, ...rest);
+                            };
+                            if (
+                                b._glyphRevisionsAwaitingFetch instanceof Map ||
+                                b._glyphRevisionsAwaitingFetch instanceof Set
+                            ) {
+                                if (
+                                    b._glyphRevisionsAwaitingFetch instanceof
+                                    Map
+                                ) {
+                                    b._glyphRevisionsAwaitingFetch.set(
+                                        docId,
+                                        Number.MAX_SAFE_INTEGER
+                                    );
+                                } else {
+                                    b._glyphRevisionsAwaitingFetch.add(docId);
+                                }
+                            }
+                        }, adieresisId);
+
+                        // Trigger concurrent base edits on M (a/M1) and I (dieresiscomb/M1).
+                        await Promise.all([
+                            mainPage.evaluate(async () => {
+                                const w = window as any;
+                                const b = w.patchSyncEngine;
+                                b.beginTransaction('FH-121 M a/M1 +2', null, {
+                                    compileChangeSource: 'model-edit',
+                                    compileEditType: null
+                                });
+                                try {
+                                    const d = w.currentFontModel
+                                        ?.findGlyph?.('a')
+                                        ?.findDrawingById?.('M1');
+                                    if (d) d.width = Number(d.width || 0) + 2;
+                                } finally {
+                                    b.endTransaction();
+                                }
+                                b?._cloudHold?.flushAll?.();
+                                await b?.waitForPendingCloudCommits?.();
+                            }),
+                            inviteePage.evaluate(async () => {
+                                const w = window as any;
+                                const b = w.patchSyncEngine;
+                                b.beginTransaction(
+                                    'FH-121 I dieresiscomb/M1 +2',
+                                    null,
+                                    {
+                                        compileChangeSource: 'model-edit',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const d = w.currentFontModel
+                                        ?.findGlyph?.('dieresiscomb')
+                                        ?.findDrawingById?.('M1');
+                                    if (d) d.width = Number(d.width || 0) + 2;
+                                } finally {
+                                    b.endTransaction();
+                                }
+                                b?._cloudHold?.flushAll?.();
+                                await b?.waitForPendingCloudCommits?.();
+                            })
+                        ]);
+
+                        const cascadeCommitsWhileHeld = await o2Page.evaluate(
+                            async () => {
+                                const w = window as any;
+                                const b = w.patchSyncEngine;
+                                const d = w.currentFontModel
+                                    ?.findGlyph?.('adieresis')
+                                    ?.findDrawingById?.('M1');
+                                if (
+                                    d &&
+                                    typeof b?.writeLivePreviewDrawings ===
+                                        'function'
+                                ) {
+                                    b.writeLivePreviewDrawings([
+                                        {
+                                            glyphName: 'adieresis',
+                                            layerId: 'M1',
+                                            layerData: d.toJSON()
+                                        }
+                                    ]);
+                                }
+                                await w.changeBridgeCascadeSettler?.flushPendingChecks?.();
+                                return Number(w.__fh121CascadeCommits || 0);
+                            }
+                        );
+                        expect(
+                            cascadeCommitsWhileHeld,
+                            'FH-121 (CT-132): 0 Settle collaborator cascade commits while adieresisId is in _glyphRevisionsAwaitingFetch'
+                        ).toBe(0);
+                    } finally {
+                        if (!releaseCalled) {
+                            releaseCalled = true;
+                            await o2Page
+                                .evaluate(async (docId) => {
+                                    const w = window as any;
+                                    const b = w.patchSyncEngine;
+                                    if (w.__fh121OrigBeginTx && b) {
+                                        b.beginTransaction =
+                                            w.__fh121OrigBeginTx;
+                                        delete w.__fh121OrigBeginTx;
+                                    }
+                                    b?._glyphRevisionsAwaitingFetch?.delete?.(
+                                        docId
+                                    );
+                                    await w.changeBridgeCascadeSettler?.flushPendingChecks?.();
+                                    b?._cloudHold?.flushAll?.();
+                                    await b?.waitForPendingCloudCommits?.();
+                                }, adieresisId)
+                                .catch(() => {});
+                        }
+                    }
+                    snapshot = await checkAll(
+                        'after FH-121 concurrent cascade release',
+                        {
+                            convergeTimeout: 90000,
+                            expectChange: true
+                        }
+                    );
+                    step++;
+                }
             }
 
             // ── Phase 4d-burst (FG-1): linked-window runInEditBurst + CloudSendHold merge + in-order flush + single-step undo ─
@@ -39221,8 +39917,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         return Array.isArray(packets)
                                             ? packets.filter(
                                                   (pkt: any) =>
-                                                      pkt?.documentId ===
-                                                      behId
+                                                      pkt?.documentId === behId
                                               ).length
                                             : 0;
                                     })();
@@ -39418,7 +40113,11 @@ test.describe('cloud collaboration fuzz', () => {
                 const kbdGlyph = 'beh-ar';
                 await Promise.all([
                     focusView(mainPage, 'ControlOrMeta+Shift+E', 'view-editor'),
-                    focusView(linkedPage, 'ControlOrMeta+Shift+E', 'view-editor')
+                    focusView(
+                        linkedPage,
+                        'ControlOrMeta+Shift+E',
+                        'view-editor'
+                    )
                 ]);
                 await Promise.all([
                     openFuzzGlyph(mainPage, kbdGlyph, 'M1'),
@@ -40153,45 +40852,42 @@ test.describe('cloud collaboration fuzz', () => {
                     // clearState() + restoreGlyphsFromYDoc(['a']), and assert
                     // M's shaped editingFont outline for 'a' reverts to exact
                     // baseline while L1 livePreviewReceiverState is idle.
-                    const fh101Baseline = await mainPage.evaluate(
-                        (loc) => {
-                            const w = window as any;
-                            const hb = w.glyphCanvas?.textRunEditor?.hb;
-                            const bytes: Uint8Array | null =
-                                w.fontManager?.editingFont ?? null;
-                            const shapeA = (b: Uint8Array | null): string => {
-                                if (!hb || !b) return '';
-                                const blob = hb.createBlob(new Uint8Array(b));
-                                const face = hb.createFace(blob, 0);
-                                const hf = hb.createFont(face);
-                                hf.setVariations(loc);
-                                const buf = hb.createBuffer();
-                                buf.addText('a');
-                                buf.guessSegmentProperties();
-                                hb.shape(hf, buf);
-                                const gid = buf.json()[0]?.g;
-                                const p =
-                                    typeof gid === 'number'
-                                        ? hf.glyphToPath(gid)
-                                        : '';
-                                buf.destroy();
-                                hf.destroy();
-                                face.destroy();
-                                blob.destroy();
-                                return p;
-                            };
-                            const oe = w.glyphCanvas?.outlineEditor;
-                            return {
-                                outline: shapeA(bytes),
-                                compileVersion: Number(
-                                    w.fontManager?.currentFont
-                                        ?.compileRequestVersion ?? 0
-                                ),
-                                oeActive: Boolean(oe?.active)
-                            };
-                        },
-                        FUZZ_COMPARE_LOCATION
-                    );
+                    const fh101Baseline = await mainPage.evaluate((loc) => {
+                        const w = window as any;
+                        const hb = w.glyphCanvas?.textRunEditor?.hb;
+                        const bytes: Uint8Array | null =
+                            w.fontManager?.editingFont ?? null;
+                        const shapeA = (b: Uint8Array | null): string => {
+                            if (!hb || !b) return '';
+                            const blob = hb.createBlob(new Uint8Array(b));
+                            const face = hb.createFace(blob, 0);
+                            const hf = hb.createFont(face);
+                            hf.setVariations(loc);
+                            const buf = hb.createBuffer();
+                            buf.addText('a');
+                            buf.guessSegmentProperties();
+                            hb.shape(hf, buf);
+                            const gid = buf.json()[0]?.g;
+                            const p =
+                                typeof gid === 'number'
+                                    ? hf.glyphToPath(gid)
+                                    : '';
+                            buf.destroy();
+                            hf.destroy();
+                            face.destroy();
+                            blob.destroy();
+                            return p;
+                        };
+                        const oe = w.glyphCanvas?.outlineEditor;
+                        return {
+                            outline: shapeA(bytes),
+                            compileVersion: Number(
+                                w.fontManager?.currentFont
+                                    ?.compileRequestVersion ?? 0
+                            ),
+                            oeActive: Boolean(oe?.active)
+                        };
+                    }, FUZZ_COMPARE_LOCATION);
                     if (fh101Baseline.oeActive && fh101Baseline.outline) {
                         const fh101Preview = await mainPage.evaluate(
                             async (loc) => {
@@ -40200,7 +40896,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 const shapeA = (b: Uint8Array | null) => {
                                     const hb = w.glyphCanvas?.textRunEditor?.hb;
                                     if (!hb || !b) return '';
-                                    const blob = hb.createBlob(new Uint8Array(b));
+                                    const blob = hb.createBlob(
+                                        new Uint8Array(b)
+                                    );
                                     const face = hb.createFace(blob, 0);
                                     const hf = hb.createFont(face);
                                     hf.setVariations(loc);
@@ -40263,7 +40961,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 // auto-commit before `oe.clearState()` discards it.
                                 const kps = oe?.keyboardPreviewCommitState;
                                 const commitKind = kps?.kind ?? null;
-                                if (kps?.kind === 'pending' && kps.timer != null) {
+                                if (
+                                    kps?.kind === 'pending' &&
+                                    kps.timer != null
+                                ) {
                                     clearTimeout(kps.timer);
                                     kps.timer = null;
                                 }
@@ -40617,7 +41318,8 @@ test.describe('cloud collaboration fuzz', () => {
                 } finally {
                     await linkedPage
                         .evaluate(() => {
-                            const ps = (window as any).glyphCanvas?.previewSplit;
+                            const ps = (window as any).glyphCanvas
+                                ?.previewSplit;
                             if (ps && ps.panelCount() > 1) {
                                 ps.applyState(null);
                             }
@@ -40851,8 +41553,7 @@ test.describe('cloud collaboration fuzz', () => {
                                             pendingRemote: Boolean(
                                                 oe?.pendingRemoteRefreshAfterDrag
                                             ),
-                                            outlineMatches:
-                                                outline === baseline
+                                            outlineMatches: outline === baseline
                                         };
                                     }, fh108Setup.baselineOutline),
                                 {
@@ -46363,7 +47064,8 @@ test.describe('cloud collaboration fuzz', () => {
                 } finally {
                     await linkedPage
                         .evaluate(() => {
-                            const ps = (window as any).glyphCanvas?.previewSplit;
+                            const ps = (window as any).glyphCanvas
+                                ?.previewSplit;
                             if (ps && ps.panelCount() > 1) {
                                 ps.applyState(null);
                             }
@@ -46559,82 +47261,89 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                     });
                     try {
-                        const ct75Check = await mainPage.evaluate(async (id) => {
-                            const w = window as any;
-                            const bridge = w.patchSyncEngine;
-                            const plugin = w.cloudPlugin;
-                            const session = plugin?._liveSession;
-                            if (!bridge || !plugin || !session) {
-                                throw new Error(
-                                    'room layout rebase (FG-1): missing bridge/plugin/session on M'
-                                );
-                            }
-                            bridge.roomLayoutFill = () => ({
-                                largestCatalogBucket: 500,
-                                largestKerningBucket: 45_000,
-                                glyphs: 3000,
-                                kerningPairs: 60_000
-                            });
-                            // FH-68 (CT-75): wrap publishAdoptedRoomLayout once to commit a
-                            // concurrent font-core note while _layoutCoreOutbox is active.
-                            const origPublish =
-                                bridge.publishAdoptedRoomLayout?.bind(bridge);
-                            let layoutOutboxWasActive = false;
-                            let deferredCoreCount = 0;
-                            let deferredEntryPaths: string[] = [];
-                            let deferredEntriesAfter = -1;
-                            let wrappedFired = false;
-                            if (origPublish) {
-                                bridge.publishAdoptedRoomLayout = (
-                                    ...args: any[]
-                                ) => {
-                                    if (!wrappedFired) {
-                                        wrappedFired = true;
-                                        layoutOutboxWasActive =
-                                            bridge._layoutCoreOutbox !== null;
-                                        w.currentFontModel.note =
-                                            'ct75-rebase-concurrent-note';
-                                        deferredCoreCount =
-                                            bridge
-                                                ._deferredCoreAfterLayoutOutbox
-                                                ?.length ?? 0;
-                                        deferredEntryPaths = (
-                                            bridge
-                                                ._deferredCoreEntriesAfterLayout ??
-                                            []
-                                        ).map((e: any) => String(e?.path ?? ''));
-                                    }
-                                    const res = origPublish(...args);
-                                    if (deferredEntriesAfter < 0) {
-                                        deferredEntriesAfter =
-                                            bridge
-                                                ._deferredCoreEntriesAfterLayout
-                                                ?.length ?? 0;
-                                    }
-                                    return res;
-                                };
-                            }
-                            try {
-                                await plugin._upgradeRoomLayoutOnOpen(
-                                    bridge,
-                                    session,
-                                    id
-                                );
-                            } finally {
-                                if (origPublish) {
-                                    bridge.publishAdoptedRoomLayout =
-                                        origPublish;
+                        const ct75Check = await mainPage.evaluate(
+                            async (id) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const plugin = w.cloudPlugin;
+                                const session = plugin?._liveSession;
+                                if (!bridge || !plugin || !session) {
+                                    throw new Error(
+                                        'room layout rebase (FG-1): missing bridge/plugin/session on M'
+                                    );
                                 }
-                                bridge.roomLayoutFill = () => null;
-                            }
-                            return {
-                                wrappedFired,
-                                layoutOutboxWasActive,
-                                deferredCoreCount,
-                                deferredEntryPaths,
-                                deferredEntriesAfter
-                            };
-                        }, assetId);
+                                bridge.roomLayoutFill = () => ({
+                                    largestCatalogBucket: 500,
+                                    largestKerningBucket: 45_000,
+                                    glyphs: 3000,
+                                    kerningPairs: 60_000
+                                });
+                                // FH-68 (CT-75): wrap publishAdoptedRoomLayout once to commit a
+                                // concurrent font-core note while _layoutCoreOutbox is active.
+                                const origPublish =
+                                    bridge.publishAdoptedRoomLayout?.bind(
+                                        bridge
+                                    );
+                                let layoutOutboxWasActive = false;
+                                let deferredCoreCount = 0;
+                                let deferredEntryPaths: string[] = [];
+                                let deferredEntriesAfter = -1;
+                                let wrappedFired = false;
+                                if (origPublish) {
+                                    bridge.publishAdoptedRoomLayout = (
+                                        ...args: any[]
+                                    ) => {
+                                        if (!wrappedFired) {
+                                            wrappedFired = true;
+                                            layoutOutboxWasActive =
+                                                bridge._layoutCoreOutbox !==
+                                                null;
+                                            w.currentFontModel.note =
+                                                'ct75-rebase-concurrent-note';
+                                            deferredCoreCount =
+                                                bridge
+                                                    ._deferredCoreAfterLayoutOutbox
+                                                    ?.length ?? 0;
+                                            deferredEntryPaths = (
+                                                bridge._deferredCoreEntriesAfterLayout ??
+                                                []
+                                            ).map((e: any) =>
+                                                String(e?.path ?? '')
+                                            );
+                                        }
+                                        const res = origPublish(...args);
+                                        if (deferredEntriesAfter < 0) {
+                                            deferredEntriesAfter =
+                                                bridge
+                                                    ._deferredCoreEntriesAfterLayout
+                                                    ?.length ?? 0;
+                                        }
+                                        return res;
+                                    };
+                                }
+                                try {
+                                    await plugin._upgradeRoomLayoutOnOpen(
+                                        bridge,
+                                        session,
+                                        id
+                                    );
+                                } finally {
+                                    if (origPublish) {
+                                        bridge.publishAdoptedRoomLayout =
+                                            origPublish;
+                                    }
+                                    bridge.roomLayoutFill = () => null;
+                                }
+                                return {
+                                    wrappedFired,
+                                    layoutOutboxWasActive,
+                                    deferredCoreCount,
+                                    deferredEntryPaths,
+                                    deferredEntriesAfter
+                                };
+                            },
+                            assetId
+                        );
                         expect(
                             ct75Check.wrappedFired,
                             'FH-68 (CT-75): publishAdoptedRoomLayout wrapper fired during kerning rebase'
@@ -48707,8 +49416,10 @@ test.describe('cloud collaboration fuzz', () => {
                             mutated[rec + 2],
                             mutated[rec + 3]
                         );
-                        if (tag === 'hmtx') hmtxOff = dv.getUint32(rec + 8, false);
-                        if (tag === 'hhea') hheaOff = dv.getUint32(rec + 8, false);
+                        if (tag === 'hmtx')
+                            hmtxOff = dv.getUint32(rec + 8, false);
+                        if (tag === 'hhea')
+                            hheaOff = dv.getUint32(rec + 8, false);
                     }
                     if (hmtxOff < 0 || hheaOff < 0) return null;
                     const numHMetrics = dv.getUint16(hheaOff + 34, false);

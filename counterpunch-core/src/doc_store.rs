@@ -1949,6 +1949,7 @@ impl RustDoc {
         struct FilteredFontFsMapAccess<'de> {
             iter: serde_json::map::Iter<'de>,
             pending_val: Option<&'de Value>,
+            hoisted_inktraps: Option<&'de Value>,
         }
         impl<'de> MapAccess<'de> for FilteredFontFsMapAccess<'de> {
             type Error = serde_json::Error;
@@ -1962,6 +1963,14 @@ impl RustDoc {
                     }
                     self.pending_val = Some(v);
                     return seed.deserialize(k.as_str().into_deserializer()).map(Some);
+                }
+                if let Some(v) = self.hoisted_inktraps.take() {
+                    self.pending_val = Some(v);
+                    return seed
+                        .deserialize(
+                            crate::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY.into_deserializer(),
+                        )
+                        .map(Some);
                 }
                 Ok(None)
             }
@@ -1977,9 +1986,24 @@ impl RustDoc {
         impl<'de> Deserializer<'de> for FilteredFontFsDe<'de> {
             type Error = serde_json::Error;
             fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                // CW-272: Hoist `com.counterpunch.inktraps` from `com.schriftgestalt.Glyphs.userData`
+                // when not already at top level so reopened `.glyphs` files keep inktraps while
+                // still stripping the rest of `Glyphs.userData`.
+                let hoisted_inktraps = if !self
+                    .0
+                    .contains_key(crate::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY)
+                {
+                    self.0
+                        .get("com.schriftgestalt.Glyphs.userData")
+                        .and_then(Value::as_object)
+                        .and_then(|ud| ud.get(crate::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY))
+                } else {
+                    None
+                };
                 visitor.visit_map(FilteredFontFsMapAccess {
                     iter: self.0.iter(),
                     pending_val: None,
+                    hoisted_inktraps,
                 })
             }
             fn deserialize_newtype_struct<V: Visitor<'de>>(
@@ -7680,6 +7704,33 @@ mod tests {
         assert!(!header.format_specific.contains_key("norad.lib"));
         assert!(header.format_specific.contains_key("com.schriftgestalt.Glyphs.numberNames"));
         assert!(header.format_specific.contains_key("com.schriftgestalt.Glyphs.customParameters"));
+
+        // CW-272: Hoist `com.counterpunch.inktraps` from `Glyphs.userData` while stripping the rest.
+        let ud_font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "format_specific": {
+                "com.schriftgestalt.Glyphs.userData": {
+                    "com.counterpunch.inktraps": { "enabled": true, "maxDepth": 40.0 },
+                    "otherEditorKey": "drop-me"
+                }
+            },
+            "glyphs": []
+        });
+        let ud_doc = RustDoc::from_value(ud_font_json).expect("open ud doc");
+        let ud_header = ud_doc.parse_header_font().expect("parse ud header");
+        assert!(!ud_header
+            .format_specific
+            .contains_key("com.schriftgestalt.Glyphs.userData"));
+        assert_eq!(
+            ud_header
+                .format_specific
+                .get(crate::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY)
+                .and_then(|v| v.get("enabled"))
+                .and_then(Value::as_bool),
+            Some(true),
+            "CW-272: com.counterpunch.inktraps must be hoisted from Glyphs.userData"
+        );
     }
 
     #[test]

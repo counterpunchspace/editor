@@ -1460,13 +1460,14 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         let (in_l, out_l, in_r, out_r, handle_l, handle_r, eff_depth, eff_angle, q1, q2, cut_axis_n) =
             if corner_cut {
                 let w_max = w_in_o.max(w_out_o).max(1.0);
-                let mut ang = cut_angle_opt.unwrap_or(default_world_angle);
-                // Normalize absolute glyph-space angle into (-90, 90]
-                while ang > 90.0 {
-                    ang -= 180.0;
-                }
-                while ang <= -90.0 {
-                    ang += 180.0;
+                // CW-275: Sanitize non-finite inputs and normalize angle into (-90, 90] in O(1).
+                let raw_ang = sanitize_finite(
+                    cut_angle_opt.unwrap_or(default_world_angle),
+                    default_world_angle,
+                );
+                let mut ang = (raw_ang + 90.0).rem_euclid(180.0) - 90.0;
+                if ang <= -90.0 {
+                    ang = 90.0;
                 }
                 let rad = ang.to_radians();
                 let cut_dir = Vec2::new(rad.cos(), rad.sin());
@@ -1477,7 +1478,7 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
                     -raw_n
                 };
                 let max_depth = (m_outer_unclamped - c).dot(cut_n).max(0.0);
-                let depth = cut_depth_raw.clamp(-0.5 * w_max, max_depth);
+                let depth = sanitize_finite(cut_depth_raw, 0.0).clamp(-0.5 * w_max, max_depth);
                 let cut_center = c + cut_n * depth;
                 let mut q1 = line_intersect_pt(p_in_o, t_in, cut_center, cut_dir);
                 let mut q2 = line_intersect_pt(p_out_o, t_out, cut_center, cut_dir);
@@ -3077,5 +3078,30 @@ mod tests {
         });
         let ah1 = &out_asym.handles[1];
         assert!(ah1.cut_q1y.abs() < 1e-3 && ah1.cut_q2y.abs() < 1e-3, "asymmetric V cut must stay dead-flat on baseline y=0, got ({}, {})", ah1.cut_q1y, ah1.cut_q2y);
+    }
+
+    #[test]
+    fn cw275_non_finite_and_huge_cut_angle_and_depth_terminate_with_finite_output() {
+        let nodes = vec![
+            PenSkeletonNode { x: 80.0, y: 660.0, nodetype: "Move".into(), smooth: false },
+            PenSkeletonNode { x: 255.0, y: 0.0, nodetype: "Line".into(), smooth: false },
+            PenSkeletonNode { x: 430.0, y: 660.0, nodetype: "Line".into(), smooth: false },
+        ];
+        for bad_angle in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e30, -90.0] {
+            let out = evaluate_pen_path(&PenEvalInput {
+                nodes: nodes.clone(),
+                closed: false,
+                default_width: 85.0,
+                pen_points: vec![
+                    PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 45.0, right_width: 45.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                    PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: 45.0, right_width: 45.0, left_width_in: Some(45.0), right_width_in: Some(45.0), corner_cut: true, cut_depth: Some(f64::NAN), cut_angle_deg: Some(bad_angle), angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                    PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 45.0, right_width: 45.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                ],
+                preview_query: None,
+            });
+            let h1 = &out.handles[1];
+            assert!(h1.cut_angle_deg > -90.0 && h1.cut_angle_deg <= 90.0 && h1.cut_angle_deg.is_finite());
+            assert!(h1.cut_depth.is_finite() && h1.cut_q1x.is_finite() && h1.cut_q2y.is_finite());
+        }
     }
 }

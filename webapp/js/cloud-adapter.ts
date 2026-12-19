@@ -4188,6 +4188,9 @@ export class CloudAdapter {
         if (parts.length === 0) return true;
         const payload: Uint8Array | readonly Uint8Array[] =
             parts.length === 1 ? parts[0] : parts;
+        const wasEmptyBefore =
+            this._documentId.startsWith('glyph:') &&
+            this._bridge.isEmptyGlyphDocument?.(this._documentId) === true;
         const runApply = (): void => {
             this._bridge!.applyRemoteUpdate(
                 payload,
@@ -4212,15 +4215,26 @@ export class CloudAdapter {
             // The integrity gate threw had anything stayed pending, so these
             // are applied bytes. Relay them even when this document did not
             // change: a linked window may not have them yet.
-            if (
-                window.windowRole?.isMainWindow() &&
-                remoteCollaborationMessages?.[0]
-            ) {
-                window.windowSync?.broadcastCloudRelayUpdate?.(
-                    payload,
-                    remoteCollaborationMessages[0],
-                    this._documentId
-                );
+            // CT-136: When an empty glyph document transitions to non-empty
+            // (e.g. resurrection after tombstone), relay full shard state so
+            // linked windows receive the complete document instead of a delta.
+            if (window.windowRole?.isMainWindow()) {
+                if (
+                    wasEmptyBefore &&
+                    this._bridge.isEmptyGlyphDocument?.(this._documentId) !==
+                        true
+                ) {
+                    relayGlyphStateToLinkedWindows(
+                        this._bridge,
+                        this._documentId
+                    );
+                } else if (remoteCollaborationMessages?.[0]) {
+                    window.windowSync?.broadcastCloudRelayUpdate?.(
+                        payload,
+                        remoteCollaborationMessages[0],
+                        this._documentId
+                    );
+                }
             }
             return true;
         } catch (err) {

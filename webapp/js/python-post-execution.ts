@@ -19,6 +19,14 @@ import {
     type FontDataPatchPair
 } from './font-data-diff';
 import { serializeFontCoreWithoutGlyphs } from './python-utils';
+import {
+    closeRustDoc,
+    createRustDocRootView,
+    getRustDocBackend,
+    getRustDocHandle,
+    getRustDocMetaRevision,
+    getRustDocRevision
+} from './rust-doc-store';
 
 const console = new Logger('PythonPostExecution');
 
@@ -37,6 +45,9 @@ type PythonExecutionCommitContext = {
     beforeFontDataJson: string | null;
     beforeCoreJson?: string | null;
     beforeGlyphJsonByName?: Map<string, string> | null;
+    beforeRustDocHandle?: number | null;
+    beforeRustDocRevision?: number | null;
+    beforeRustDocMetaRevision?: number | null;
     code?: string | null;
     label?: string | null;
     transactionStarted?: boolean;
@@ -197,14 +208,144 @@ function createSyntheticOperationsFromScopedSnapshots(
     return patchPairsToSyntheticOperations(patchPairs);
 }
 
+function createSyntheticOperationsFromRustDocHandles(
+    beforeHandle: number,
+    afterHandle: number,
+    beforeMetaRevision: number | null | undefined,
+    afterData: Record<string, unknown>
+): SyntheticChangeOperation[] {
+    const patchPairs: FontDataPatchPair[] = [];
+    const backend = getRustDocBackend();
+    const metaChanged =
+        beforeMetaRevision == null ||
+        getRustDocMetaRevision(afterHandle) !== beforeMetaRevision;
+    if (metaChanged) {
+        const beforeCoreJson = serializeFontCoreWithoutGlyphs(
+            createRustDocRootView(beforeHandle)
+        );
+        const afterCoreJson = serializeFontCoreWithoutGlyphs(afterData);
+        if (beforeCoreJson !== afterCoreJson) {
+            const beforeCore = JSON.parse(beforeCoreJson) as Record<
+                string,
+                unknown
+            >;
+            const afterCore = JSON.parse(afterCoreJson) as Record<
+                string,
+                unknown
+            >;
+            diffFontDataToPatchPairs(
+                beforeCore,
+                afterCore,
+                [],
+                null,
+                patchPairs
+            );
+        }
+    }
+
+    const readGlyphNames = (handle: number): string[] => {
+        if (typeof backend.doc_glyph_names_json === 'function') {
+            const raw = backend.doc_glyph_names_json(handle);
+            if (typeof raw === 'string') {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) {
+                    return parsed.map((name) =>
+                        typeof name === 'string' ? name : ''
+                    );
+                }
+            }
+        }
+        const root = createRustDocRootView(handle);
+        const glyphs = Array.isArray(root.glyphs) ? root.glyphs : [];
+        return glyphs.map((g) =>
+            g && typeof g === 'object'
+                ? String((g as { name?: unknown }).name ?? '')
+                : ''
+        );
+    };
+
+    const readGlyphJsonAt = (handle: number, index: number): string | null => {
+        if (typeof backend.doc_get_path_json === 'function') {
+            const raw = backend.doc_get_path_json(
+                handle,
+                JSON.stringify(['glyphs', index])
+            );
+            return typeof raw === 'string' ? raw : null;
+        }
+        const root = createRustDocRootView(handle);
+        const glyphs = Array.isArray(root.glyphs) ? root.glyphs : [];
+        const g = glyphs[index];
+        return g !== undefined ? JSON.stringify(g) : null;
+    };
+
+    const beforeNames = readGlyphNames(beforeHandle);
+    const afterNames = readGlyphNames(afterHandle);
+    const beforeIndexByName = new Map<string, number>();
+    for (let i = 0; i < beforeNames.length; i += 1) {
+        const name = beforeNames[i];
+        if (name) beforeIndexByName.set(name, i);
+    }
+
+    const seenAfterNames = new Set<string>();
+    for (let i = 0; i < afterNames.length; i += 1) {
+        const name = afterNames[i];
+        if (!name) continue;
+        seenAfterNames.add(name);
+        const afterGlyphJson = readGlyphJsonAt(afterHandle, i);
+        if (afterGlyphJson === null) continue;
+        const beforeIdx = beforeIndexByName.get(name);
+        const beforeGlyphJson =
+            beforeIdx !== undefined
+                ? readGlyphJsonAt(beforeHandle, beforeIdx)
+                : null;
+        if (beforeGlyphJson === afterGlyphJson) continue;
+        const beforeGlyph =
+            beforeGlyphJson !== null
+                ? (JSON.parse(beforeGlyphJson) as Record<string, unknown>)
+                : undefined;
+        const afterGlyph = JSON.parse(afterGlyphJson) as Record<
+            string,
+            unknown
+        >;
+        diffFontDataToPatchPairs(
+            beforeGlyph,
+            afterGlyph,
+            ['glyphs', name],
+            null,
+            patchPairs
+        );
+    }
+
+    for (const [name, beforeIdx] of beforeIndexByName) {
+        if (seenAfterNames.has(name)) continue;
+        const beforeGlyphJson = readGlyphJsonAt(beforeHandle, beforeIdx);
+        if (beforeGlyphJson === null) continue;
+        const beforeGlyph = JSON.parse(beforeGlyphJson) as Record<
+            string,
+            unknown
+        >;
+        diffFontDataToPatchPairs(
+            beforeGlyph,
+            undefined,
+            ['glyphs', name],
+            null,
+            patchPairs
+        );
+    }
+
+    return patchPairsToSyntheticOperations(patchPairs);
+}
+
 function createCanonicalSerializedFontSnapshot(
-    currentFont: PythonExecutionCommitFont | null | undefined
+    currentFont: PythonExecutionCommitFont | null | undefined,
+    cachedJson?: string | null
 ): Record<string, unknown> | null {
-    if (!currentFont?.babelfontJson) {
+    const json = cachedJson ?? currentFont?.babelfontJson;
+    if (!json) {
         return null;
     }
 
-    return JSON.parse(currentFont.babelfontJson) as Record<string, unknown>;
+    return JSON.parse(json) as Record<string, unknown>;
 }
 
 function restoreCurrentFontFromYDocOrSnapshot(
@@ -294,9 +435,34 @@ export function commitPythonExecutionSyntheticChanges(
         }
 
         let directOperations: SyntheticChangeOperation[];
+        const beforeRustDocHandle = historyContext?.beforeRustDocHandle;
+        const afterRustDocHandle =
+            currentFont.babelfontData &&
+            typeof currentFont.babelfontData === 'object'
+                ? getRustDocHandle(currentFont.babelfontData)
+                : null;
         const beforeCoreJson = historyContext?.beforeCoreJson;
         const beforeGlyphJsonByName = historyContext?.beforeGlyphJsonByName;
         if (
+            beforeRustDocHandle != null &&
+            afterRustDocHandle !== null &&
+            currentFont.babelfontData &&
+            typeof currentFont.babelfontData === 'object'
+        ) {
+            if (
+                historyContext?.beforeRustDocRevision != null &&
+                getRustDocRevision(afterRustDocHandle) ===
+                    historyContext.beforeRustDocRevision
+            ) {
+                return;
+            }
+            directOperations = createSyntheticOperationsFromRustDocHandles(
+                beforeRustDocHandle,
+                afterRustDocHandle,
+                historyContext?.beforeRustDocMetaRevision,
+                currentFont.babelfontData as Record<string, unknown>
+            );
+        } else if (
             beforeCoreJson != null &&
             beforeGlyphJsonByName &&
             currentFont.babelfontData &&
@@ -312,11 +478,19 @@ export function commitPythonExecutionSyntheticChanges(
             if (!beforeFontDataJson) {
                 return;
             }
-            if (currentFont.babelfontJson === beforeFontDataJson) {
+            // PM-288: Cache `currentFont.babelfontJson` once on the legacy
+            // fallback path instead of invoking the getter 3×.
+            const afterFontDataJson = currentFont.babelfontJson;
+            if (
+                !afterFontDataJson ||
+                afterFontDataJson === beforeFontDataJson
+            ) {
                 return;
             }
-            const afterSnapshot =
-                createCanonicalSerializedFontSnapshot(currentFont);
+            const afterSnapshot = createCanonicalSerializedFontSnapshot(
+                currentFont,
+                afterFontDataJson
+            );
             if (!afterSnapshot) {
                 return;
             }
@@ -332,7 +506,7 @@ export function commitPythonExecutionSyntheticChanges(
 
         const readOnly =
             window.cloudPlugin?.canMutateCurrentAsset?.() === false;
-        const hostPython = /_cp_/.test(historyContext.code || '');
+        const hostPython = /_cp_/.test(historyContext?.code || '');
         if (directOperations.length && readOnly) {
             // Host calls such as compile filters snapshot the font and then
             // wait. A remote update in that gap is not a script edit. A real
@@ -370,38 +544,48 @@ export function commitPythonExecutionSyntheticChanges(
             didApplyOperations = true;
         }
     } finally {
-        if (historyContext?.transactionStarted) {
-            releaseRecordingSuppression();
-            if (staleContext) {
-                const originalBridge = historyContext.bridge;
-                if (typeof originalBridge?.abortTransaction === 'function') {
-                    originalBridge.abortTransaction();
-                } else {
-                    originalBridge?.endTransaction();
-                }
-            } else {
-                let commitResult: { changeLogEntries: unknown[] } | null = null;
-                try {
-                    commitResult = bridge?.endTransaction() ?? null;
-                } catch (error) {
-                    if (didApplyOperations) {
-                        revertCurrentFontOnce();
+        try {
+            if (historyContext?.transactionStarted) {
+                releaseRecordingSuppression();
+                if (staleContext) {
+                    const originalBridge = historyContext.bridge;
+                    if (
+                        typeof originalBridge?.abortTransaction === 'function'
+                    ) {
+                        originalBridge.abortTransaction();
+                    } else {
+                        originalBridge?.endTransaction();
                     }
-                    throw error;
+                } else {
+                    let commitResult: { changeLogEntries: unknown[] } | null =
+                        null;
+                    try {
+                        commitResult = bridge?.endTransaction() ?? null;
+                    } catch (error) {
+                        if (didApplyOperations) {
+                            revertCurrentFontOnce();
+                        }
+                        throw error;
+                    }
+                    if (didApplyOperations && commitResult) {
+                        window.dispatchEvent(new CustomEvent('fontModelSync'));
+                    }
+                    if (
+                        didApplyOperations &&
+                        commitResult &&
+                        isAssistantPythonExecutionActive()
+                    ) {
+                        setActiveAssistantPythonExecutionCommit(
+                            outcome.succeeded ? 'committed' : 'partial',
+                            getCommittedChangeRefreshPromise()
+                        );
+                    }
                 }
-                if (didApplyOperations && commitResult) {
-                    window.dispatchEvent(new CustomEvent('fontModelSync'));
-                }
-                if (
-                    didApplyOperations &&
-                    commitResult &&
-                    isAssistantPythonExecutionActive()
-                ) {
-                    setActiveAssistantPythonExecutionCommit(
-                        outcome.succeeded ? 'committed' : 'partial',
-                        getCommittedChangeRefreshPromise()
-                    );
-                }
+            }
+        } finally {
+            if (historyContext?.beforeRustDocHandle != null) {
+                closeRustDoc(historyContext.beforeRustDocHandle);
+                historyContext.beforeRustDocHandle = null;
             }
         }
     }

@@ -165,6 +165,12 @@ export async function ensureLocalGlyphsHydratedForPython(
 }
 
 import { serializeFontCoreWithoutGlyphs } from './python-utils';
+import {
+    copyRustDoc,
+    getRustDocHandle,
+    getRustDocMetaRevision,
+    getRustDocRevision
+} from './rust-doc-store';
 export { serializeFontCoreWithoutGlyphs };
 
 export function snapshotResidentGlyphsByName(
@@ -202,24 +208,45 @@ function createScopedOrFullFontSnapshot(): {
     beforeFontDataJson: string | null;
     beforeCoreJson: string | null;
     beforeGlyphJsonByName: Map<string, string> | null;
+    beforeRustDocHandle: number | null;
+    beforeRustDocRevision: number | null;
+    beforeRustDocMetaRevision: number | null;
 } {
     const currentFont = window.fontManager?.currentFont;
     if (!currentFont) {
         return {
             beforeFontDataJson: null,
             beforeCoreJson: null,
-            beforeGlyphJsonByName: null
+            beforeGlyphJsonByName: null,
+            beforeRustDocHandle: null,
+            beforeRustDocRevision: null,
+            beforeRustDocMetaRevision: null
         };
     }
 
     currentFont.syncJsonFromModel();
 
+    const fontData = currentFont.babelfontData as
+        Record<string, unknown> | undefined;
+    // PM-288: On RustDoc-backed fonts (local, cloud, or linked), take an O(1)
+    // CoW RustDoc handle snapshot instead of serializing the entire font to
+    // JSON strings before Python runs.
+    const rustDocHandle = fontData ? getRustDocHandle(fontData) : null;
+    if (rustDocHandle !== null) {
+        return {
+            beforeFontDataJson: null,
+            beforeCoreJson: null,
+            beforeGlyphJsonByName: null,
+            beforeRustDocHandle: copyRustDoc(rustDocHandle),
+            beforeRustDocRevision: getRustDocRevision(rustDocHandle),
+            beforeRustDocMetaRevision: getRustDocMetaRevision(rustDocHandle)
+        };
+    }
+
     // For large or sparse local fonts with structured `babelfontData`, snapshot
     // font-core + per-glyph JSON strings separately so we never allocate a
     // single 100 MB concatenated string or JSON.parse untouched glyphs after
     // Python runs. Small fonts keep `beforeFontDataJson` directly.
-    const fontData = currentFont.babelfontData as
-        Record<string, unknown> | undefined;
     const isSparseLocal = Boolean(
         getLocalSparseFontManager()?.usesLocalSparseHydration?.() ??
         getLocalSparseFontManager()?.isLocalSparseFont?.()
@@ -234,14 +261,22 @@ function createScopedOrFullFontSnapshot(): {
         return {
             beforeFontDataJson: null,
             beforeCoreJson: serializeFontCoreWithoutGlyphs(fontData),
-            beforeGlyphJsonByName: snapshotResidentGlyphsByName(fontData.glyphs)
+            beforeGlyphJsonByName: snapshotResidentGlyphsByName(
+                fontData.glyphs
+            ),
+            beforeRustDocHandle: null,
+            beforeRustDocRevision: null,
+            beforeRustDocMetaRevision: null
         };
     }
 
     return {
         beforeFontDataJson: currentFont.babelfontJson || null,
         beforeCoreJson: null,
-        beforeGlyphJsonByName: null
+        beforeGlyphJsonByName: null,
+        beforeRustDocHandle: null,
+        beforeRustDocRevision: null,
+        beforeRustDocMetaRevision: null
     };
 }
 
@@ -294,6 +329,9 @@ export function openPythonEditContext(code?: string) {
         beforeFontDataJson: snapshot.beforeFontDataJson,
         beforeCoreJson: snapshot.beforeCoreJson,
         beforeGlyphJsonByName: snapshot.beforeGlyphJsonByName,
+        beforeRustDocHandle: snapshot.beforeRustDocHandle,
+        beforeRustDocRevision: snapshot.beforeRustDocRevision,
+        beforeRustDocMetaRevision: snapshot.beforeRustDocMetaRevision,
         code: code ?? null,
         label: 'Python script',
         startedAt: Date.now(),
