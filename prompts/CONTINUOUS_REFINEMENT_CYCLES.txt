@@ -150,7 +150,7 @@ Every proposed change MUST pass one of three strict gates:
      `| Round | Bugs (P0/P1/P2) | Opt (Perf/Mem/Clean) | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Prod App LOC Δ | Eff. s/step | Commit/Undo/Redo ms | Memory (Heap/WASM/Δ MB) | Verification |`
   2. Measure **`Prod App LOC Δ`** on production source files **only** (`webapp/js/`, `counterpunch-core/src/`, `babelfont-fontc-build/src/`, `counterpunch-py/python/`, `counterpunch-py/src/` — excluding `tests/` and generated `wasm-dist/`).
   3. Update `cycle-history-chart.html` and the user-facing sidebar artifact `cycle-history.md` (chart embed only — no lower table in the sidebar asset), and embed `cycle-history-chart.html` inline via `<agent-embed src="file:///.../cycle-history-chart.html"></agent-embed>`.
-  4. **Chart format (13 untangled lanes + bottom `Cycle` axis):**
+  4. **Chart format (12 untangled lanes + bottom `Cycle` axis):**
      - Lane 1: **`Bugs P0/P1/P2`** (triple-color stacked bars — genuine correctness bugs ONLY, `√` scale default with `√ / Lin` toggle)
      - Lane 2: **`Bugs CT/PM/CW`** (triple-color stacked bars for Bugs by domain `bct / bpm / bcw`, where `bct + bpm + bcw === p0 + p1 + p2`)
      - Lane 3: **`Perf/Mem/Clean`** (triple-color stacked bars for `perf / mem / clean` optimizations, memory trims, and Gate B cleanup)
@@ -161,16 +161,15 @@ Every proposed change MUST pass one of three strict gates:
      - Lane 8: **`Prod LOC Δ`** (green negative / orange positive, sqrt-scaled diverging bars, production source files only)
      - Lane 9: **`Eff. s/step`** (apples-to-apples effective throughput `total fuzz wall time ÷ total steps`, line)
      - Lane 10: **`Cycle Time`** (minutes, line)
-     - Lane 11: **`Commit/Undo/Redo`** (triple-series ms line lane: end-to-end “pixels on screen” average `commitMs`, `undoMs`, `redoMs` from `[fuzz-app-timings]`)
-     - Lane 12: **`Peak Cmt/Undo/Redo`** (triple-series ms line lane: peak wall-to-wall `commitPeakMs`, `undoPeakMs`, `redoPeakMs` from `[fuzz-app-timings]`, recorded from Cycle 30 onward to surface slow outlier actions)
-     - Lane 13: **`Memory (MB)`** (quad-series MB line lane: `heapMb` end JS heap MB, `wasmMb` WASM linear memory MB, `memGrowthMb` `ΔHeap` MB, and `wasmGrowthMb` `ΔWASM` MB from `[fuzz-app-memory]`)
+     - Lane 11: **`Commit/Undo/Redo`** (same 3 colors on one shared ms scale: **dashed** lines for average `commitMs`/`undoMs`/`redoMs`, **solid** lines for peak wall-to-wall `commitPeakMs`/`undoPeakMs`/`redoPeakMs` from `[fuzz-app-timings]`, recorded from Cycle 30 onward)
+     - Lane 12: **`Memory (MB)`** (quad-series MB line lane: `heapMb` end JS heap MB, `wasmMb` WASM linear memory MB, `memGrowthMb` `ΔHeap` MB, and `wasmGrowthMb` `ΔWASM` MB from `[fuzz-app-memory]`)
      - **Bottom `Cycle` axis row:** Renders `C1`..`Cn` (or `1`..`n` when narrow) directly under every column, highlighted on hover.
      - **Empty-slot markers:** Render a subtle small baseline dot (`r: 1.5`, `var(--muted-foreground)`, `opacity: 0.45`) on every zero-value slot in the bar lanes so empty cycles are clearly countable.
      - **Data schema:** `{ c, p0, p1, p2, bct, bpm, bcw, perf, mem, clean, oct, opm, ocw, fuzz, fp0, fp1, fp2, fct, fpm, fcw, oracle, loc, s, m, commitMs, undoMs, redoMs, commitPeakMs, undoPeakMs, redoPeakMs, heapMb, wasmMb, memGrowthMb, wasmGrowthMb }`.
      - **Exact chart styling & layout rules:**
        - **Theme-native shell:** Load `https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js`, use `<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">`, and use `--foreground`, `--muted-foreground`, and `--card-border` for all text/rules. Re-render on both `window.resize` and `window.themechange`.
        - **Top live readout bar (`#readout`):** Fixed-height two-row header above the SVG (`border-b border-[var(--card-border)] text-xs font-mono tabular-nums`): Row 1 holds `#readout-title` on the left and the `√ / Lin` toggle on the right (`h-5`); Row 2 (`min-h-[2.75em] flex flex-wrap content-start gap-x-2.5 gap-y-0.5 text-[var(--muted-foreground)]`) renders each metric as a `whitespace-nowrap` chip so hovering never reflows or flickers the chart.
-       - **Single aligned small-multiples SVG:** `height: 916px`, `min-width: 560px`, `leftPad = 128`, `rightPad = 78`, `topPad = 8`, `gap = 4`, lane heights `72 / 66 / 62 / 62 / 60 / 60 / 58 / 64 / 60 / 60 / 70 / 70 / 70` + bottom `Cycle` axis row, `12px` typography throughout.
+       - **Single aligned small-multiples SVG:** `height: 842px`, `min-width: 560px`, `leftPad = 128`, `rightPad = 78`, `topPad = 8`, `gap = 4`, lane heights `72 / 66 / 62 / 62 / 60 / 60 / 58 / 64 / 60 / 60 / 70 / 70` + bottom `Cycle` axis row, `12px` typography throughout.
        - **Bar lanes (1–6 & 8):** `barW = Math.max(4, Math.min(14, colW * 0.68))`, `rx: 1`, inline `7×7` (`rx: 1.5`) mini-legends at top-left; Lane 8 (`Prod LOC Δ`) uses sqrt-scaled diverging bars around `zeroY = innerY0 + innerH * 0.42`.
        - **Line lanes (7, 9, 10, 11, 12):** Filled area (`opacity: 0.14`) on 7/9/10, `stroke-width: 2.2` rounded polyline, `r: 2.6` data dots; Lane 11 renders `Cmt / Undo / Redo`; Lane 12 renders `Heap / WASM / ΔH / ΔW`.
        - **Synchronized hover crosshair:** Full-height translucent band (`fill: var(--foreground)`, `opacity: 0.08`) + vertical hairline (`stroke-width: 1.2`, `opacity: 0.55`) across all 12 lanes, updating `#readout` and highlighting the hovered `Cycle` label.
