@@ -3113,7 +3113,7 @@ export async function collectBinaryFacts(
                               return null;
                           }
                           try {
-                              if (wasCompileReadyInitially) {
+                              if (wasCompileReadyInitially || skipBinary) {
                                   return getOrComputeSeedDocsAndHash().seedHash;
                               }
                               const docs =
@@ -4111,9 +4111,7 @@ export async function collectBinaryFacts(
             const shardHashByDocId = new Map<string, string>();
             const modelDocs =
                 seedDocumentsRef ??
-                w.fontManager?.buildWorkerSeedDocumentSet?.({
-                    copyBytes: false
-                }) ??
+                getOrComputeSeedDocsAndHash().documents ??
                 null;
             if (Array.isArray(modelDocs)) {
                 const shardCache: WeakMap<Uint8Array, string> =

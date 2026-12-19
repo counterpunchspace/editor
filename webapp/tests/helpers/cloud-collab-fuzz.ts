@@ -889,9 +889,13 @@ export async function readFuzzConvergeState(
                 };
                 w.__fuzzConvergeDigestCache = digestCache;
                 const bump = () => {
-                    if (w.__fuzzConvergeDigestCache === digestCache) {
-                        digestCache!.mut += 1;
-                        notifyWaiters(digestCache);
+                    const cur = w.__fuzzConvergeDigestCache as
+                        | ConvergeDigestCache
+                        | undefined;
+                    if (cur && cur.bridge === bridge) {
+                        cur.mut += 1;
+                        cur.lastSnapshot = null;
+                        notifyWaiters(cur);
                     }
                 };
                 if (typeof bridge?.onCommittedChange === 'function') {
@@ -910,6 +914,7 @@ export async function readFuzzConvergeState(
                             ConvergeDigestCache | undefined;
                         if (cur) {
                             cur.mut += 1;
+                            cur.lastSnapshot = null;
                             notifyWaiters(cur);
                         }
                     };
@@ -936,7 +941,10 @@ export async function readFuzzConvergeState(
                     digestCache.lastSnapshot = null;
                 }
             }
-            const readOnce = async (overrideDigestOnly?: boolean) => {
+            const readOnce = (
+                overrideDigestOnly?: boolean,
+                skipSnapshotWhenUnsettled = false
+            ) => {
                 const effectiveDigestOnly = overrideDigestOnly ?? digestOnly;
                 const liveFont = w.currentFontModel;
                 if (digestCache!.font !== liveFont) {
@@ -991,8 +999,11 @@ export async function readFuzzConvergeState(
                       }
                     : null;
                 if (
-                    (effectiveDigestOnly || skipSnapshotWhenPending) &&
-                    (broken.length > 0 || pendingTargets.length > 0)
+                    ((effectiveDigestOnly || skipSnapshotWhenPending) &&
+                        (broken.length > 0 || pendingTargets.length > 0)) ||
+                    (skipSnapshotWhenUnsettled &&
+                        broken.length === 0 &&
+                        (pendingTargets.length > 0 || hasCatchUpInFlight))
                 ) {
                     return {
                         snapshot: null,
@@ -1589,29 +1600,23 @@ export async function readFuzzConvergeState(
                     .sort()
                     .map((k) => `${k}\0${flattened[k]}`)
                     .join('\u0001');
-                const encoded = new TextEncoder().encode(canonical);
-                let snapshotHash: string;
                 const mutBeforeHash = digestCache.mut;
-                if (crypto?.subtle?.digest) {
-                    const digest = await crypto.subtle.digest(
-                        'SHA-256',
-                        encoded
-                    );
-                    snapshotHash = Array.from(new Uint8Array(digest))
-                        .map((b) => b.toString(16).padStart(2, '0'))
-                        .join('');
-                } else {
-                    let hash = 2166136261;
-                    for (let i = 0; i < encoded.length; i += 1) {
-                        hash ^= encoded[i];
-                        hash = Math.imul(hash, 16777619);
-                    }
-                    snapshotHash = `fnv32:${encoded.length}:${(hash >>> 0).toString(16).padStart(8, '0')}`;
+                let h1 = 0x811c9dc5;
+                let h2 = 0x050c5d1f;
+                for (let i = 0; i < canonical.length; i += 1) {
+                    const c = canonical.charCodeAt(i);
+                    h1 ^= c & 0xff;
+                    h1 = Math.imul(h1, 0x01000193);
+                    h2 ^= (c >>> 8) ^ (c & 0xff);
+                    h2 = Math.imul(h2, 0x01000193);
                 }
+                const snapshotHash = `fnv64:${canonical.length}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
                 if (digestCache.mut === mutBeforeHash) {
                     digestCache.revisionStamp = revisionStamp;
                     digestCache.snapshotHash = snapshotHash;
-                    digestCache.lastSnapshot = snapshot;
+                    if (!effectiveDigestOnly) {
+                        digestCache.lastSnapshot = snapshot;
+                    }
                 }
                 return {
                     snapshot:
@@ -1631,10 +1636,13 @@ export async function readFuzzConvergeState(
             digestCache.readHash = () =>
                 w.__fuzzConvergeDigestCache === digestCache &&
                 w.patchSyncEngine === bridge
-                    ? readOnce(true).then((r) => r.snapshotHash)
+                    ? Promise.resolve(readOnce(true).snapshotHash)
                     : Promise.resolve(null);
-            let result = await readOnce();
-            if (awaitHashChange && awaitHashChange.timeoutMs > 0) {
+            const hasAwaitWait = Boolean(
+                awaitHashChange && awaitHashChange.timeoutMs > 0
+            );
+            let result = readOnce(undefined, hasAwaitWait);
+            if (hasAwaitWait && awaitHashChange) {
                 const isSatisfied = (r: typeof result): boolean => {
                     if (r.broken.length > 0) {
                         return true;
@@ -1660,6 +1668,7 @@ export async function readFuzzConvergeState(
                 while (!isSatisfied(result)) {
                     const remaining = deadline - performance.now();
                     if (remaining <= 0) {
+                        result = readOnce(undefined, false);
                         break;
                     }
                     const tickMs = Math.min(15, Math.max(1, remaining));
@@ -1675,7 +1684,7 @@ export async function readFuzzConvergeState(
                         digestCache!.waiters.add(finish);
                         const timer = setTimeout(finish, tickMs);
                     });
-                    result = await readOnce();
+                    result = readOnce(undefined, true);
                 }
             }
             return result;

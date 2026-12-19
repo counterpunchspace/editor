@@ -34601,6 +34601,462 @@ test.describe('cloud collaboration fuzz', () => {
                     .toEqual(windows.map(() => false));
             }
 
+            // FH-116 (PM-249 + non-finite LSB/RSB guard): deleteDrawingById
+            // restores the removed drawing at exact index/width/shapes/anchors
+            // in both Font model and RustDocStore when syncGlyphFromJson throws
+            // ReadOnlyFontError, and non-finite lsb/rsb writes leave width,
+            // sidebearings, and nodes finite and free of -0.0.
+            {
+                record(
+                    'outline-editor (FH-116): deleteDrawingById ReadOnly rollback + non-finite lsb/rsb guard'
+                );
+                const fh116Res = await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    const gc = w.glyphCanvas;
+                    const oe = gc?.outlineEditor;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    const glyph = font?.findGlyph?.('a');
+                    if (!gc || !oe || !font || !bridge || !glyph) {
+                        throw new Error('FH-116: missing editor context');
+                    }
+                    const wasEditing = Boolean(oe.active);
+                    const prevGlyph = oe.currentGlyphName ?? null;
+                    const prevDrawingId = oe.selectedDrawingId ?? null;
+                    await gc.openGlyphInEditor?.('a');
+                    await oe.selectDrawing?.('M1');
+                    const beforeDrawings = glyph.drawings;
+                    const origIndex = beforeDrawings.findIndex(
+                        (d: any) => d?.id === 'M1'
+                    );
+                    const origDrawing = beforeDrawings[origIndex];
+                    const origJson = JSON.parse(
+                        JSON.stringify(origDrawing.toJSON())
+                    );
+                    const origSync = bridge.syncGlyphFromJson;
+                    let deleteResult: boolean;
+                    bridge.syncGlyphFromJson = () => {
+                        const err = new Error(
+                            'FH-116 simulated ReadOnlyFontError'
+                        );
+                        err.name = 'ReadOnlyFontError';
+                        throw err;
+                    };
+                    try {
+                        deleteResult = await oe.deleteDrawingById('M1', {
+                            glyphName: 'a'
+                        });
+                    } finally {
+                        bridge.syncGlyphFromJson = origSync;
+                    }
+                    const afterDrawings = glyph.drawings;
+                    const restoredIndex = afterDrawings.findIndex(
+                        (d: any) => d?.id === 'M1'
+                    );
+                    const restoredDrawing = afterDrawings[restoredIndex];
+                    const restoredJson = restoredDrawing
+                        ? JSON.parse(JSON.stringify(restoredDrawing.toJSON()))
+                        : null;
+                    const rustStoredGlyph = (
+                        w.fontManager?.currentFont?.babelfontData?.glyphs ?? []
+                    ).find((g: any) => g?.name === 'a');
+                    const rustRestoredIdx = (
+                        rustStoredGlyph?.layers ?? []
+                    ).findIndex((l: any) => l?.id === 'M1');
+                    const rustRestoredLayer =
+                        rustRestoredIdx >= 0
+                            ? JSON.parse(
+                                  JSON.stringify(
+                                      rustStoredGlyph.layers[rustRestoredIdx]
+                                  )
+                              )
+                            : null;
+                    const selectedAfter = oe.selectedDrawingId;
+                    const drawingDataNonNull = oe.drawingData !== null;
+
+                    // Test non-finite LSB / RSB writes leave width, lsb, rsb,
+                    // and all node coordinates finite and free of -0.0.
+                    const badWrites: Array<() => void> = [
+                        () => {
+                            restoredDrawing.lsb = Number.NaN;
+                        },
+                        () => {
+                            restoredDrawing.lsb = Number.POSITIVE_INFINITY;
+                        },
+                        () => {
+                            restoredDrawing.rsb = Number.NaN;
+                        },
+                        () => {
+                            restoredDrawing.rsb = Number.NEGATIVE_INFINITY;
+                        }
+                    ];
+                    let rejectedCount = 0;
+                    for (const fn of badWrites) {
+                        try {
+                            fn();
+                        } catch {
+                            rejectedCount += 1;
+                        }
+                    }
+                    const wVal = restoredDrawing.width;
+                    const lsbVal = restoredDrawing.lsb;
+                    const rsbVal = restoredDrawing.rsb;
+                    let hasBadCoord = false;
+                    for (const shape of restoredDrawing.shapes ?? []) {
+                        const nodes = shape?.nodes ?? shape?.Path?.nodes ?? [];
+                        for (const n of nodes) {
+                            if (
+                                !Number.isFinite(n.x) ||
+                                !Number.isFinite(n.y) ||
+                                Object.is(n.x, -0) ||
+                                Object.is(n.y, -0)
+                            ) {
+                                hasBadCoord = true;
+                            }
+                        }
+                    }
+                    if (!wasEditing) {
+                        await oe.exitGlyphEditMode?.();
+                    } else if (prevGlyph && prevGlyph !== 'a') {
+                        await gc.openGlyphInEditor?.(prevGlyph);
+                        if (prevDrawingId) {
+                            await oe.selectDrawing?.(prevDrawingId);
+                        }
+                    }
+                    return {
+                        deleteResult,
+                        origIndex,
+                        restoredIndex,
+                        rustRestoredIdx,
+                        origWidth: origJson.width,
+                        restoredWidth: restoredJson?.width ?? null,
+                        rustWidth: rustRestoredLayer?.width ?? null,
+                        shapesMatch:
+                            JSON.stringify(restoredJson?.shapes ?? []) ===
+                            JSON.stringify(origJson.shapes ?? []),
+                        anchorsMatch:
+                            JSON.stringify(restoredJson?.anchors ?? []) ===
+                            JSON.stringify(origJson.anchors ?? []),
+                        rustShapesMatch:
+                            JSON.stringify(rustRestoredLayer?.shapes ?? []) ===
+                            JSON.stringify(origJson.shapes ?? []),
+                        rustAnchorsMatch:
+                            JSON.stringify(rustRestoredLayer?.anchors ?? []) ===
+                            JSON.stringify(origJson.anchors ?? []),
+                        selectedAfter,
+                        drawingDataNonNull,
+                        rejectedCount,
+                        metricsFiniteAndNoNegZero:
+                            Number.isFinite(wVal) &&
+                            !Object.is(wVal, -0) &&
+                            (lsbVal === null ||
+                                (Number.isFinite(lsbVal) &&
+                                    !Object.is(lsbVal, -0))) &&
+                            (rsbVal === null ||
+                                (Number.isFinite(rsbVal) &&
+                                    !Object.is(rsbVal, -0))),
+                        hasBadCoord
+                    };
+                });
+                expect(fh116Res.deleteResult).toBe(false);
+                expect(fh116Res.restoredIndex).toBe(fh116Res.origIndex);
+                expect(fh116Res.rustRestoredIdx).toBe(fh116Res.origIndex);
+                expect(fh116Res.restoredWidth).toBe(fh116Res.origWidth);
+                expect(fh116Res.rustWidth).toBe(fh116Res.origWidth);
+                expect(fh116Res.shapesMatch).toBe(true);
+                expect(fh116Res.anchorsMatch).toBe(true);
+                expect(fh116Res.rustShapesMatch).toBe(true);
+                expect(fh116Res.rustAnchorsMatch).toBe(true);
+                expect(fh116Res.selectedAfter).toBe('M1');
+                expect(fh116Res.drawingDataNonNull).toBe(true);
+                expect(fh116Res.rejectedCount).toBe(4);
+                expect(fh116Res.metricsFiniteAndNoNegZero).toBe(true);
+                expect(fh116Res.hasBadCoord).toBe(false);
+                const fh116Widths = await Promise.all(
+                    windows.map((win) =>
+                        win.page.evaluate(
+                            () =>
+                                (window as any).currentFontModel
+                                    ?.findGlyph?.('a')
+                                    ?.findDrawingById?.('M1')?.width ?? null
+                        )
+                    )
+                );
+                expect(fh116Widths).toEqual(
+                    windows.map(() => fh116Res.origWidth)
+                );
+            }
+
+            // FH-117 (PM-250 + PM-251 + PM-256 + CW-176): hidden-overview
+            // deferred sync + tile DOM identity preservation on reveal +
+            // 36+36 format_specific keys surviving deleteGlyphs (spliceArrayDiscard)
+            // and undo resurrection across all 5 windows.
+            {
+                const offloadGlyph = 'fuzz.fh117_offload';
+                record(
+                    `glyph lifecycle (FH-117): hidden-overview sync + 36+36 format_specific delete/undo on ${offloadGlyph}`
+                );
+                const fh117Setup = await mainPage.evaluate(async (name) => {
+                    const w = window as any;
+                    const ov = w.glyphOverviewInstance;
+                    const ovEl = document.getElementById('view-overview');
+                    if (!ov || !ovEl) {
+                        throw new Error('FH-117: missing overview view');
+                    }
+                    const wasHidden = ovEl.classList.contains('hidden');
+                    const wasDisplayNone = ovEl.style.display === 'none';
+                    // Stash existing tile DOM nodes for 'a' and 'o' before hiding.
+                    w.__fh117TileA = ovEl.querySelector(
+                        '[data-glyph-name="a"]'
+                    );
+                    w.__fh117TileO = ovEl.querySelector(
+                        '[data-glyph-name="o"]'
+                    );
+                    ovEl.classList.add('hidden');
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    bridge.beginTransaction('FH-117 add offload glyph', {
+                        compileChangeSource: 'glyph-add'
+                    });
+                    try {
+                        const g = font.addGlyph(name, 'Base');
+                        const glyphFs: Record<string, string> = {};
+                        const layerFs: Record<string, string> = {};
+                        for (let i = 0; i < 36; i += 1) {
+                            glyphFs[`com.counterpunch.fh117.g${i}`] = `gv-${i}`;
+                            layerFs[`com.counterpunch.fh117.l${i}`] = `lv-${i}`;
+                        }
+                        g.format_specific = glyphFs;
+                        for (const sid of ['M1', 'M2']) {
+                            const d = g.findDrawingById(sid);
+                            if (d) {
+                                d.width = 520;
+                                const p = d.addPath(true);
+                                p.appendNode(40, 0, 'Line');
+                                p.appendNode(460, 0, 'Line');
+                                p.appendNode(460, 620, 'Line');
+                                p.appendNode(40, 620, 'Line');
+                                if (sid === 'M1') {
+                                    d.format_specific = layerFs;
+                                }
+                            }
+                        }
+                        bridge.endTransaction();
+                    } catch (err) {
+                        bridge.abortTransaction();
+                        throw err;
+                    }
+                    bridge._cloudHold?.flushAll?.();
+                    await bridge.waitForPendingCloudCommits?.();
+                    return {
+                        wasHidden,
+                        wasDisplayNone,
+                        hasTileA: Boolean(w.__fh117TileA),
+                        hasTileO: Boolean(w.__fh117TileO),
+                        pendingHiddenGlyphSync: Boolean(
+                            ov.pendingHiddenGlyphSync
+                        )
+                    };
+                }, offloadGlyph);
+                expect(fh117Setup.pendingHiddenGlyphSync).toBe(true);
+
+                // Reveal #view-overview, verify new tile renders + pendingHiddenGlyphSync clears
+                // + tile DOM identity for 'a'/'o' preserved, then restore hidden state.
+                await mainPage.evaluate(() => {
+                    const ovEl = document.getElementById('view-overview');
+                    if (ovEl) {
+                        ovEl.classList.remove('hidden');
+                        if (ovEl.style.display === 'none') {
+                            ovEl.style.display = '';
+                        }
+                    }
+                });
+                await expect
+                    .poll(
+                        () =>
+                            mainPage.evaluate((name) => {
+                                const w = window as any;
+                                const ov = w.glyphOverviewInstance;
+                                const ovEl =
+                                    document.getElementById('view-overview');
+                                return {
+                                    hasTile: Boolean(
+                                        ovEl?.querySelector(
+                                            `[data-glyph-name="${name}"]`
+                                        )
+                                    ),
+                                    pending: Boolean(
+                                        ov?.pendingHiddenGlyphSync
+                                    ),
+                                    tileASame:
+                                        !w.__fh117TileA ||
+                                        ovEl?.querySelector(
+                                            '[data-glyph-name="a"]'
+                                        ) === w.__fh117TileA,
+                                    tileOSame:
+                                        !w.__fh117TileO ||
+                                        ovEl?.querySelector(
+                                            '[data-glyph-name="o"]'
+                                        ) === w.__fh117TileO
+                                };
+                            }, offloadGlyph),
+                        {
+                            timeout: 15000,
+                            intervals: [25, 50, 100],
+                            message:
+                                'FH-117: overview reveal renders new tile and preserves a/o DOM identity'
+                        }
+                    )
+                    .toEqual({
+                        hasTile: true,
+                        pending: false,
+                        tileASame: true,
+                        tileOSame: true
+                    });
+                await mainPage.evaluate(
+                    ({ wasHidden, wasDisplayNone }) => {
+                        const w = window as any;
+                        delete w.__fh117TileA;
+                        delete w.__fh117TileO;
+                        const ovEl = document.getElementById('view-overview');
+                        if (ovEl) {
+                            if (wasHidden) ovEl.classList.add('hidden');
+                            if (wasDisplayNone) ovEl.style.display = 'none';
+                        }
+                    },
+                    {
+                        wasHidden: fh117Setup.wasHidden,
+                        wasDisplayNone: fh117Setup.wasDisplayNone
+                    }
+                );
+
+                const checkAll36Keys = async (label: string) => {
+                    await expect
+                        .poll(
+                            () =>
+                                Promise.all(
+                                    windows.map((win) =>
+                                        win.page.evaluate((name) => {
+                                            const g = (
+                                                window as any
+                                            ).currentFontModel?.findGlyph?.(
+                                                name
+                                            );
+                                            if (!g) return { present: false };
+                                            const gfs = g.format_specific ?? {};
+                                            const d =
+                                                g.findDrawingById?.('M1');
+                                            const lfs =
+                                                d?.format_specific ?? {};
+                                            let gMatch = 0;
+                                            let lMatch = 0;
+                                            for (let i = 0; i < 36; i += 1) {
+                                                if (
+                                                    gfs[
+                                                        `com.counterpunch.fh117.g${i}`
+                                                    ] === `gv-${i}`
+                                                ) {
+                                                    gMatch += 1;
+                                                }
+                                                if (
+                                                    lfs[
+                                                        `com.counterpunch.fh117.l${i}`
+                                                    ] === `lv-${i}`
+                                                ) {
+                                                    lMatch += 1;
+                                                }
+                                            }
+                                            return {
+                                                present: true,
+                                                gMatch,
+                                                lMatch
+                                            };
+                                        }, offloadGlyph)
+                                    )
+                                ),
+                            {
+                                timeout: 25000,
+                                intervals: [25, 50, 100, 200],
+                                message: label
+                            }
+                        )
+                        .toEqual(
+                            windows.map(() => ({
+                                present: true,
+                                gMatch: 36,
+                                lMatch: 36
+                            }))
+                        );
+                };
+
+                const checkAbsentAll5 = async (label: string) => {
+                    await expect
+                        .poll(
+                            () =>
+                                Promise.all(
+                                    windows.map((win) =>
+                                        win.page.evaluate(
+                                            (name) =>
+                                                Boolean(
+                                                    (
+                                                        window as any
+                                                    ).currentFontModel?.findGlyph?.(
+                                                        name
+                                                    )
+                                                ),
+                                            offloadGlyph
+                                        )
+                                    )
+                                ),
+                            {
+                                timeout: 20000,
+                                intervals: [25, 50, 100, 200],
+                                message: label
+                            }
+                        )
+                        .toEqual(windows.map(() => false));
+                };
+
+                await checkAll36Keys(
+                    `FH-117: all 36+36 format_specific keys on ${offloadGlyph} converged across all 5 windows`
+                );
+
+                // Delete on M -> poll absence across all 5 windows.
+                await mainPage.evaluate(async (name) => {
+                    const w = window as any;
+                    w.currentFontModel.deleteGlyphs([name]);
+                    w.patchSyncEngine?._cloudHold?.flushAll?.();
+                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                }, offloadGlyph);
+                await checkAbsentAll5(
+                    `FH-117: ${offloadGlyph} deleted across all 5 windows`
+                );
+
+                // Undo on M -> verify all 36+36 format_specific keys survived
+                // doc_array_splice_json + undo resurrection across all 5 windows.
+                await mainPage.evaluate(async () => {
+                    const w = window as any;
+                    await w.patchSyncEngine.undo();
+                    w.patchSyncEngine?._cloudHold?.flushAll?.();
+                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                });
+                await checkAll36Keys(
+                    `FH-117: all 36+36 format_specific keys on ${offloadGlyph} resurrected by undo across all 5 windows`
+                );
+
+                // Final cleanup delete across all 5 windows.
+                await mainPage.evaluate(async (name) => {
+                    const w = window as any;
+                    w.currentFontModel.deleteGlyphs([name]);
+                    w.patchSyncEngine?._cloudHold?.flushAll?.();
+                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    await w.fontManager?.recompileEditingFont?.();
+                }, offloadGlyph);
+                await checkAbsentAll5(
+                    `FH-117 cleanup: ${offloadGlyph} deleted across all 5 windows`
+                );
+            }
+
             // FG-1 (CC-1): concurrent os2_panose writes from M and offline O2
             // must resolve via atomic LWW to an exact 10-byte array matching
             // one writer (never merging into 11+ elements) and compile into
