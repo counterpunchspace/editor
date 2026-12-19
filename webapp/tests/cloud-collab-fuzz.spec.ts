@@ -41086,9 +41086,22 @@ test.describe('cloud collaboration fuzz', () => {
                 });
                 if (fh118Before) {
                     try {
-                        await mainPage.keyboard.press('Shift+ArrowRight');
                         await mainPage.evaluate(async () => {
                             const w = window as any;
+                            const canvas = w.glyphCanvas?.canvas;
+                            const init = {
+                                key: 'ArrowRight',
+                                code: 'ArrowRight',
+                                shiftKey: true,
+                                bubbles: true,
+                                cancelable: true
+                            };
+                            canvas?.dispatchEvent(
+                                new KeyboardEvent('keydown', init)
+                            );
+                            canvas?.dispatchEvent(
+                                new KeyboardEvent('keyup', init)
+                            );
                             await w.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
                             w.patchSyncEngine?._cloudHold?.flushAll?.();
                             await w.patchSyncEngine?.waitForPendingCloudCommits?.();
