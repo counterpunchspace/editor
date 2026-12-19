@@ -77,6 +77,7 @@ import {
     computePenThicknessAdjust,
     estimateLocalInnerFoldLimit,
     evaluatePenPath,
+    expandPenPathContours,
     extractSkeletonSegments,
     findNearestSkeletonNode,
     generatePenId,
@@ -86,11 +87,17 @@ import {
     isOffCurveNodeType,
     pathHasPenFlag,
     readPathPenData,
+    remapPenPointsToSkeleton,
     resolveEffectivePenPoints,
     seedPenPointsForSkeleton,
     snapPenTension,
     writePathPenDataToFormatSpecific
 } from '../pen-engine';
+import {
+    applyInktrapsToContours,
+    getInktrapConfig,
+    type InktrapContour
+} from '../inktrap-engine';
 import type {
     GlyphModelRebuildEvent,
     GlyphModelRebuildSource
@@ -2487,6 +2494,118 @@ export class OutlineEditor {
         this.setPairedDrawingVisible(nextVisible);
         return nextVisible;
     }
+    private collectFilteredOutlinePathsForBackground(
+        pathData: readonly Babelfont.Path[],
+        sourceDrawing: Drawing
+    ): Babelfont.Path[] {
+        const stationId =
+            typeof (sourceDrawing as unknown as { master?: unknown }).master ===
+            'string'
+                ? ((sourceDrawing as unknown as { master: string }).master ??
+                  null)
+                : null;
+        const inktrapsEnabled = getInktrapConfig().enabled;
+
+        type CandidateContour = {
+            contour: InktrapContour;
+            fromPerPathFilter: boolean;
+            sourceNodeCount: number;
+        };
+        const candidates: CandidateContour[] = [];
+
+        for (const copiedPath of pathData) {
+            const nodes = Array.isArray(copiedPath.nodes)
+                ? copiedPath.nodes
+                : [];
+            if (!nodes.length) continue;
+            const closed = Boolean(copiedPath.closed);
+            const fs = copiedPath.format_specific as
+                Record<string, unknown> | undefined;
+            const expanded =
+                expandPenPathContours(nodes as PenNode[], closed, fs) ??
+                expandStrokedPathContours(nodes as any, closed, fs);
+            if (expanded !== null) {
+                for (const c of expanded) {
+                    if (!c.nodes.length) continue;
+                    candidates.push({
+                        contour: {
+                            closed: true,
+                            nodes: c.nodes.map((n) => ({
+                                x: n.x,
+                                y: n.y,
+                                nodetype: String(n.nodetype),
+                                smooth: Boolean(n.smooth)
+                            }))
+                        },
+                        fromPerPathFilter: true,
+                        sourceNodeCount: c.nodes.length
+                    });
+                }
+            } else if (inktrapsEnabled && closed) {
+                candidates.push({
+                    contour: {
+                        closed: true,
+                        nodes: nodes.map((n) => ({
+                            x: n.x,
+                            y: n.y,
+                            nodetype: String(n.nodetype),
+                            smooth: Boolean(n.smooth)
+                        }))
+                    },
+                    fromPerPathFilter: false,
+                    sourceNodeCount: nodes.length
+                });
+            }
+        }
+
+        if (!candidates.length) return [];
+
+        const finalContours = inktrapsEnabled
+            ? applyInktrapsToContours(
+                  candidates.map((c) => c.contour),
+                  undefined,
+                  stationId
+              )
+            : candidates.map((c) => c.contour);
+
+        const extraPaths: Babelfont.Path[] = [];
+        for (let i = 0; i < finalContours.length; i++) {
+            const outContour = finalContours[i];
+            if (!outContour?.nodes?.length) continue;
+            const cand = candidates[i];
+            if (cand && !cand.fromPerPathFilter) {
+                // Only emit an extra inktrapped outline for a plain closed path
+                // when Automatic Inktraps actually modified its geometry.
+                const orig = cand.contour.nodes;
+                const next = outContour.nodes;
+                let changed = orig.length !== next.length;
+                if (!changed) {
+                    for (let j = 0; j < orig.length; j++) {
+                        if (
+                            Math.abs(orig[j].x - next[j].x) > 1e-3 ||
+                            Math.abs(orig[j].y - next[j].y) > 1e-3
+                        ) {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!changed) continue;
+            }
+            extraPaths.push(
+                expandedContourToPathData({
+                    closed: true,
+                    nodes: outContour.nodes.map((n) => ({
+                        x: n.x,
+                        y: n.y,
+                        nodetype: n.nodetype,
+                        smooth: Boolean(n.smooth)
+                    }))
+                })
+            );
+        }
+        return extraPaths;
+    }
     private async copySelectedShapesToPairedDrawing(): Promise<boolean> {
         if (!(await this.settleActiveDragBeforeAction())) return false;
         const sourceDrawing = this.getCurrentDrawingModel();
@@ -2516,6 +2635,12 @@ export class OutlineEditor {
             }
         });
         if (pathData.length === 0 && componentShapes.length === 0) return false;
+        const filteredOutlinePaths = targetDrawing.is_background
+            ? this.collectFilteredOutlinePathsForBackground(
+                  pathData,
+                  sourceDrawing
+              )
+            : [];
         const label = targetDrawing.is_background
             ? 'Copy to background'
             : 'Copy to foreground';
@@ -2528,6 +2653,14 @@ export class OutlineEditor {
                     );
                     path.nodes = JSON.parse(
                         JSON.stringify(copiedPath.nodes || [])
+                    );
+                });
+                filteredOutlinePaths.forEach((finalPath) => {
+                    const path = targetDrawing.addPath(
+                        Boolean(finalPath.closed)
+                    );
+                    path.nodes = JSON.parse(
+                        JSON.stringify(finalPath.nodes || [])
                     );
                 });
                 componentShapes.forEach((componentShape) => {
@@ -16651,18 +16784,12 @@ export class OutlineEditor {
                     invScale
                 );
                 const candidates: Array<{
-                    part:
-                        | 'left'
-                        | 'right'
-                        | 'center'
-                        | 'tensionIn'
-                        | 'tensionOut';
+                    part: 'left' | 'right' | 'tensionIn' | 'tensionOut';
                     x: number;
                     y: number;
                 }> = [
                     { part: 'left', x: h.lx, y: h.ly },
-                    { part: 'right', x: h.rx, y: h.ry },
-                    { part: 'center', x: h.cx, y: h.cy }
+                    { part: 'right', x: h.rx, y: h.ry }
                 ];
                 if (inKnob) {
                     candidates.push({
@@ -17178,6 +17305,13 @@ export class OutlineEditor {
                 pp.rightWidth = res.rightWidth;
                 pp.leftWidthIn = res.leftWidthIn;
                 pp.rightWidthIn = res.rightWidthIn;
+                if (drag.skeletonNodeIndex !== null) {
+                    moveSkeletonNode(res.centerDeltaX, res.centerDeltaY);
+                }
+                pp.lastPos = [
+                    drag.startHandle.cx + res.centerDeltaX,
+                    drag.startHandle.cy + res.centerDeltaY
+                ];
                 const wIn = Math.round(res.leftWidthIn + res.rightWidthIn);
                 const wOut = Math.round(res.leftWidth + res.rightWidth);
                 this.activePenHud = {
@@ -17247,34 +17381,6 @@ export class OutlineEditor {
                     hitAngleFence,
                     hitInnerFoldFence,
                     snappedCenter: false
-                };
-            } else {
-                const res = computeCenterTripletShift(
-                    drag.startHandle,
-                    glyphX,
-                    glyphY
-                );
-                pp.leftWidth = res.leftWidth;
-                pp.rightWidth = res.rightWidth;
-                if (drag.skeletonNodeIndex !== null) {
-                    moveSkeletonNode(res.centerDeltaX, res.centerDeltaY);
-                }
-                pp.lastPos = [
-                    drag.startHandle.cx + res.centerDeltaX,
-                    drag.startHandle.cy + res.centerDeltaY
-                ];
-                this.activePenHud = {
-                    text: `L ${Math.round(res.leftWidth)} · R ${Math.round(res.rightWidth)}${res.snappedCenter ? ' ●' : ''}`,
-                    accent: res.snappedCenter ? '#34d399' : '#38bdf8',
-                    mouseX: this.glyphCanvas.mouseX,
-                    mouseY: this.glyphCanvas.mouseY
-                };
-                this.activePenFenceState = {
-                    contourIndex: drag.contourIndex,
-                    pointId: drag.pointId,
-                    hitAngleFence: false,
-                    hitInnerFoldFence: false,
-                    snappedCenter: res.snappedCenter
                 };
             }
 
@@ -17674,7 +17780,13 @@ export class OutlineEditor {
                 (pp) => !this.selectedPenPointIds.has(`${ci}:${pp.id}`)
             );
             if (filtered.length !== activePoints.length) {
-                this.writePenContourPoints(pRec, penData, closed, filtered);
+                const synced = remapPenPointsToSkeleton(
+                    filtered,
+                    pRec.nodes,
+                    closed,
+                    penData.defaultWidth
+                );
+                this.writePenContourPoints(pRec, penData, closed, synced);
                 removed = true;
             }
         }

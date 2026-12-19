@@ -704,23 +704,47 @@ export function expandPenPathContours(
 }
 
 /**
- * Resolve pen points for a skeleton, automatically remapping via `lastPos` if a
- * structural outline edit (insert/delete/cut) changed the segment count.
+ * Resolve pen points for a skeleton, mandatorily keeping them 1:1 synchronized
+ * with every on-curve skeleton node (dropping orphans and interpolating any
+ * missing nodes).
  */
 export function resolveEffectivePenPoints(
     nodes: readonly PenNode[],
     closed: boolean,
     penData: PathPenData
 ): PenPointData[] {
-    const segCount = extractSkeletonSegments(nodes, closed).length;
+    const slots = buildSkeletonAnchorSlots(nodes, closed);
+    if (slots.length === 0) return [];
+    const segCount = closed ? slots.length : Math.max(0, slots.length - 1);
     if (
-        typeof penData.segmentCount === 'number' &&
-        penData.segmentCount !== segCount &&
-        segCount > 0
+        penData.segmentCount === segCount &&
+        penData.penPoints.length === slots.length
     ) {
-        return remapPenPointsToSkeleton(penData.penPoints, nodes, closed);
+        const covered = new Set<number>();
+        let allValid = true;
+        for (const p of penData.penPoints) {
+            const slotIdx = slotIndexForSegmentT(
+                slots,
+                p.segmentIndex,
+                p.t,
+                closed
+            );
+            if (slotIdx === null || covered.has(slotIdx)) {
+                allValid = false;
+                break;
+            }
+            covered.add(slotIdx);
+        }
+        if (allValid && covered.size === slots.length) {
+            return penData.penPoints;
+        }
     }
-    return penData.penPoints;
+    return remapPenPointsToSkeleton(
+        penData.penPoints,
+        nodes,
+        closed,
+        penData.defaultWidth
+    );
 }
 
 // ============================================================================
@@ -934,55 +958,377 @@ export function getSkeletonNodeIndexForPenPoint(
     return null;
 }
 
+interface SkeletonAnchorSlot {
+    slotIndex: number;
+    nodeIndex: number;
+    segmentIndex: number;
+    t: 0 | 1;
+    x: number;
+    y: number;
+    nodeId?: string;
+}
+
+function buildSkeletonAnchorSlots(
+    nodes: readonly PenNode[],
+    closed: boolean
+): SkeletonAnchorSlot[] {
+    const segs = extractSkeletonSegments(nodes, closed);
+    if (segs.length === 0) return [];
+    const slots: SkeletonAnchorSlot[] = [];
+    for (let k = 0; k < segs.length; k++) {
+        const seg = segs[k];
+        const p0 = seg.pts[0];
+        const raw = nodes[seg.startNodeIndex] as
+            (PenNode & { id?: unknown }) | undefined;
+        slots.push({
+            slotIndex: k,
+            nodeIndex: seg.startNodeIndex,
+            segmentIndex: k,
+            t: 0,
+            x: p0.x,
+            y: p0.y,
+            nodeId: typeof raw?.id === 'string' && raw.id ? raw.id : undefined
+        });
+    }
+    if (!closed) {
+        const lastSeg = segs[segs.length - 1];
+        const pEnd = lastSeg.pts[lastSeg.pts.length - 1];
+        const raw = nodes[lastSeg.endNodeIndex] as
+            (PenNode & { id?: unknown }) | undefined;
+        slots.push({
+            slotIndex: segs.length,
+            nodeIndex: lastSeg.endNodeIndex,
+            segmentIndex: segs.length - 1,
+            t: 1,
+            x: pEnd.x,
+            y: pEnd.y,
+            nodeId: typeof raw?.id === 'string' && raw.id ? raw.id : undefined
+        });
+    }
+    return slots;
+}
+
+function slotIndexForSegmentT(
+    slots: readonly SkeletonAnchorSlot[],
+    segmentIndex: number,
+    t: number,
+    closed: boolean
+): number | null {
+    const segCount = closed ? slots.length : Math.max(0, slots.length - 1);
+    if (segCount <= 0 || !Number.isInteger(segmentIndex)) return null;
+    if (segmentIndex < 0 || segmentIndex >= segCount) return null;
+    if (t <= 1e-3) return segmentIndex;
+    if (t >= 1 - 1e-3) {
+        return closed ? (segmentIndex + 1) % segCount : segmentIndex + 1;
+    }
+    return null;
+}
+
+function interpolatePenPointForSlot(
+    slots: readonly SkeletonAnchorSlot[],
+    assigned: ReadonlyArray<PenPointData | null>,
+    slotIndex: number,
+    closed: boolean,
+    defaultWidth: number
+): PenPointData {
+    const n = slots.length;
+    const slot = slots[slotIndex];
+
+    let prevIdx: number | null = null;
+    let prevDist = 0;
+    for (let step = 1; step < n; step++) {
+        const cand = closed ? (slotIndex - step + n) % n : slotIndex - step;
+        if (cand < 0) break;
+        const cur = closed
+            ? (slotIndex - step + 1 + n) % n
+            : slotIndex - step + 1;
+        prevDist += Math.hypot(
+            slots[cur].x - slots[cand].x,
+            slots[cur].y - slots[cand].y
+        );
+        if (assigned[cand]) {
+            prevIdx = cand;
+            break;
+        }
+    }
+
+    let nextIdx: number | null = null;
+    let nextDist = 0;
+    for (let step = 1; step < n; step++) {
+        const cand = closed ? (slotIndex + step) % n : slotIndex + step;
+        if (cand >= n) break;
+        const cur = closed
+            ? (slotIndex + step - 1 + n) % n
+            : slotIndex + step - 1;
+        nextDist += Math.hypot(
+            slots[cand].x - slots[cur].x,
+            slots[cand].y - slots[cur].y
+        );
+        if (assigned[cand]) {
+            nextIdx = cand;
+            break;
+        }
+    }
+
+    let halfWidth = Math.max(1, defaultWidth * 0.5);
+    let angleDeg = 0;
+
+    if (prevIdx !== null && nextIdx !== null && prevIdx !== nextIdx) {
+        const prevPt = assigned[prevIdx]!;
+        const nextPt = assigned[nextIdx]!;
+        const totalDist = prevDist + nextDist;
+        const alpha = totalDist > 1e-6 ? prevDist / totalDist : 0.5;
+        const prevHalf = Math.max(
+            0.5,
+            0.5 * (prevPt.leftWidth + prevPt.rightWidth)
+        );
+        const nextHalf = Math.max(
+            0.5,
+            0.5 * (nextPt.leftWidth + nextPt.rightWidth)
+        );
+        halfWidth = prevHalf + (nextHalf - prevHalf) * alpha;
+        angleDeg =
+            prevPt.angleDeg + (nextPt.angleDeg - prevPt.angleDeg) * alpha;
+    } else if (prevIdx !== null) {
+        const prevPt = assigned[prevIdx]!;
+        halfWidth = Math.max(0.5, 0.5 * (prevPt.leftWidth + prevPt.rightWidth));
+        angleDeg = prevPt.angleDeg;
+    } else if (nextIdx !== null) {
+        const nextPt = assigned[nextIdx]!;
+        halfWidth = Math.max(0.5, 0.5 * (nextPt.leftWidth + nextPt.rightWidth));
+        angleDeg = nextPt.angleDeg;
+    }
+
+    angleDeg = Math.max(
+        -MAX_PEN_ANGLE_DEG,
+        Math.min(MAX_PEN_ANGLE_DEG, angleDeg)
+    );
+
+    return {
+        id: generatePenId('pp'),
+        segmentIndex: slot.segmentIndex,
+        t: slot.t,
+        leftWidth: halfWidth,
+        rightWidth: halfWidth,
+        angleDeg,
+        lastPos: [slot.x, slot.y]
+    };
+}
+
 export function remapPenPointsToSkeleton(
     penPoints: readonly PenPointData[],
     nodes: readonly PenNode[],
-    closed: boolean
+    closed: boolean,
+    defaultWidth: number = 80
 ): PenPointData[] {
+    const slots = buildSkeletonAnchorSlots(nodes, closed);
+    if (slots.length === 0) return [];
     const segs = extractSkeletonSegments(nodes, closed);
-    if (segs.length === 0) return [];
-    const seenNodes = new Set<number>();
-    const out: PenPointData[] = [];
-    for (const p of penPoints) {
+
+    // Compute each existing pen point's reference anchor position for 1:1 matching.
+    const candidates: Array<{
+        penIdx: number;
+        slotIdx: number;
+        distSq: number;
+    }> = [];
+    for (let pi = 0; pi < penPoints.length; pi++) {
+        const p = penPoints[pi];
+        let refX: number;
+        let refY: number;
         if (p.lastPos) {
-            const hit = findNearestSkeletonNode(
-                nodes,
-                closed,
-                p.lastPos[0],
-                p.lastPos[1]
+            refX = p.lastPos[0];
+            refY = p.lastPos[1];
+        } else {
+            const clampedSeg = Math.max(
+                0,
+                Math.min(segs.length - 1, p.segmentIndex)
             );
-            if (hit && !seenNodes.has(hit.snappedNodeIndex)) {
-                seenNodes.add(hit.snappedNodeIndex);
-                out.push({
-                    ...p,
-                    segmentIndex: hit.segmentIndex,
-                    t: hit.t,
-                    lastPos: [hit.x, hit.y]
-                });
-                continue;
-            }
+            const clampedT: 0 | 1 =
+                p.t >= 0.5 && !closed && clampedSeg === segs.length - 1 ? 1 : 0;
+            const pt = evalSkeletonSegment(segs[clampedSeg], clampedT);
+            refX = pt.x;
+            refY = pt.y;
         }
-        const clampedSeg = Math.max(
-            0,
-            Math.min(segs.length - 1, p.segmentIndex)
-        );
-        const clampedT: 0 | 1 =
-            p.t >= 0.5 && !closed && clampedSeg === segs.length - 1 ? 1 : 0;
-        const nodeIdx =
-            clampedT === 0
-                ? segs[clampedSeg].startNodeIndex
-                : segs[clampedSeg].endNodeIndex;
-        if (seenNodes.has(nodeIdx)) continue;
-        seenNodes.add(nodeIdx);
-        const pt = evalSkeletonSegment(segs[clampedSeg], clampedT);
-        out.push({
+        for (let si = 0; si < slots.length; si++) {
+            const dx = slots[si].x - refX;
+            const dy = slots[si].y - refY;
+            candidates.push({
+                penIdx: pi,
+                slotIdx: si,
+                distSq: dx * dx + dy * dy
+            });
+        }
+    }
+    candidates.sort((a, b) => a.distSq - b.distSq);
+
+    const assigned: Array<PenPointData | null> = new Array(slots.length).fill(
+        null
+    );
+    const usedPen = new Set<number>();
+    for (const c of candidates) {
+        if (usedPen.has(c.penIdx) || assigned[c.slotIdx] !== null) continue;
+        usedPen.add(c.penIdx);
+        const slot = slots[c.slotIdx];
+        const p = penPoints[c.penIdx];
+        assigned[c.slotIdx] = {
             ...p,
-            segmentIndex: clampedSeg,
-            t: clampedT,
-            lastPos: [pt.x, pt.y]
-        });
+            segmentIndex: slot.segmentIndex,
+            t: slot.t,
+            lastPos: [slot.x, slot.y]
+        };
+    }
+
+    // Mandatorily synthesize interpolated pen points for any skeleton node that lacks one.
+    const out: PenPointData[] = [];
+    for (let si = 0; si < slots.length; si++) {
+        out.push(
+            assigned[si] ??
+                interpolatePenPointForSlot(
+                    slots,
+                    assigned,
+                    si,
+                    closed,
+                    defaultWidth
+                )
+        );
     }
     return out;
+}
+
+/**
+ * Mandatorily synchronize `PathPenData` across a structural node mutation
+ * (`oldNodes` -> `newNodes`): surviving nodes keep their exact pen points
+ * (matched by `node.id` first, then by exact/near position), deleted nodes'
+ * pen points are removed, and newly inserted nodes receive smoothly
+ * interpolated symmetric pen points from their neighbors.
+ */
+export function syncPenPointsForNodeMutation(
+    penData: PathPenData,
+    oldNodes: readonly PenNode[],
+    oldClosed: boolean,
+    newNodes: readonly PenNode[],
+    newClosed: boolean
+): PathPenData {
+    const newSlots = buildSkeletonAnchorSlots(newNodes, newClosed);
+    const newSegCount = newClosed
+        ? newSlots.length
+        : Math.max(0, newSlots.length - 1);
+    if (newSlots.length === 0) {
+        return {
+            version: 1,
+            defaultWidth: penData.defaultWidth,
+            segmentCount: 0,
+            penPoints: []
+        };
+    }
+
+    const oldSlots = buildSkeletonAnchorSlots(oldNodes, oldClosed);
+    if (oldSlots.length === 0) {
+        return {
+            version: 1,
+            defaultWidth: penData.defaultWidth,
+            segmentCount: newSegCount,
+            penPoints: remapPenPointsToSkeleton(
+                penData.penPoints,
+                newNodes,
+                newClosed,
+                penData.defaultWidth
+            )
+        };
+    }
+
+    // Resolve existing pen points onto `oldSlots` (index-aligned with `oldSlots`).
+    const oldResolved = resolveEffectivePenPoints(oldNodes, oldClosed, penData);
+    const oldBySlot: Array<PenPointData | null> = new Array(
+        oldSlots.length
+    ).fill(null);
+    for (const p of oldResolved) {
+        const si = slotIndexForSegmentT(
+            oldSlots,
+            p.segmentIndex,
+            p.t,
+            oldClosed
+        );
+        if (si !== null && oldBySlot[si] === null) {
+            oldBySlot[si] = p;
+        }
+    }
+
+    const assigned: Array<PenPointData | null> = new Array(
+        newSlots.length
+    ).fill(null);
+    const claimedOld = new Set<number>();
+
+    // Pass 1: exact node.id match.
+    const oldSlotById = new Map<string, number>();
+    for (let oi = 0; oi < oldSlots.length; oi++) {
+        const id = oldSlots[oi].nodeId;
+        if (id && !oldSlotById.has(id)) oldSlotById.set(id, oi);
+    }
+    for (let ni = 0; ni < newSlots.length; ni++) {
+        const id = newSlots[ni].nodeId;
+        if (!id) continue;
+        const oi = oldSlotById.get(id);
+        if (oi === undefined || claimedOld.has(oi)) continue;
+        const src = oldBySlot[oi];
+        if (!src) continue;
+        claimedOld.add(oi);
+        assigned[ni] = {
+            ...src,
+            segmentIndex: newSlots[ni].segmentIndex,
+            t: newSlots[ni].t,
+            lastPos: [newSlots[ni].x, newSlots[ni].y]
+        };
+    }
+
+    // Pass 2: greedy closest (x, y) match within 1.0 font unit for nodes without IDs.
+    const posPairs: Array<{ ni: number; oi: number; distSq: number }> = [];
+    for (let ni = 0; ni < newSlots.length; ni++) {
+        if (assigned[ni] !== null) continue;
+        for (let oi = 0; oi < oldSlots.length; oi++) {
+            if (claimedOld.has(oi) || !oldBySlot[oi]) continue;
+            const dx = newSlots[ni].x - oldSlots[oi].x;
+            const dy = newSlots[ni].y - oldSlots[oi].y;
+            const distSq = dx * dx + dy * dy;
+            if (distSq <= 1.0) {
+                posPairs.push({ ni, oi, distSq });
+            }
+        }
+    }
+    posPairs.sort((a, b) => a.distSq - b.distSq);
+    for (const pair of posPairs) {
+        if (assigned[pair.ni] !== null || claimedOld.has(pair.oi)) continue;
+        const src = oldBySlot[pair.oi]!;
+        claimedOld.add(pair.oi);
+        assigned[pair.ni] = {
+            ...src,
+            segmentIndex: newSlots[pair.ni].segmentIndex,
+            t: newSlots[pair.ni].t,
+            lastPos: [newSlots[pair.ni].x, newSlots[pair.ni].y]
+        };
+    }
+
+    // Pass 3: synthesize interpolated pen points for any newly inserted skeleton nodes.
+    const finalPoints: PenPointData[] = [];
+    for (let ni = 0; ni < newSlots.length; ni++) {
+        finalPoints.push(
+            assigned[ni] ??
+                interpolatePenPointForSlot(
+                    newSlots,
+                    assigned,
+                    ni,
+                    newClosed,
+                    penData.defaultWidth
+                )
+        );
+    }
+
+    return {
+        version: 1,
+        defaultWidth: penData.defaultWidth,
+        segmentCount: newSegCount,
+        penPoints: finalPoints
+    };
 }
 
 export interface OuterHandleDragResult {
@@ -1348,13 +1694,15 @@ export interface CornerHandleDragResult {
     rightWidth: number;
     leftWidthIn: number;
     rightWidthIn: number;
+    centerDeltaX: number;
+    centerDeltaY: number;
 }
 
 /**
- * Drag one diamond (`'left'` or `'right'`) on a Corner Miter pen point in 2D:
- * projects `(glyphX - cx, glyphY - cy)` onto the incoming and outgoing stroke
- * normals so both stroke widths adjust independently while the opposite diamond
- * and the skeleton corner node stay completely pinned.
+ * 2D symmetric corner handle drag: dragging either miter diamond pins the opposite
+ * diamond and moves the skeleton corner `C` to the exact midpoint `(L + R) / 2`,
+ * keeping BOTH incoming and outgoing legs 50/50 centered while adjusting their
+ * widths independently (`wIn = |(L - R) · nIn|`, `wOut = |(L - R) · nOut|`).
  * Holding `Alt` (`lockRatio: true`) scales incoming and outgoing widths together.
  */
 export function computeCornerHandleDrag(
@@ -1370,51 +1718,51 @@ export function computeCornerHandleDrag(
     const nOutX = startHandle.nx * sign;
     const nOutY = startHandle.ny * sign;
 
-    const dx = glyphX - startHandle.cx;
-    const dy = glyphY - startHandle.cy;
+    const oppX = part === 'left' ? startHandle.rx : startHandle.lx;
+    const oppY = part === 'left' ? startHandle.ry : startHandle.ly;
+    const dx = glyphX - oppX;
+    const dy = glyphY - oppY;
 
-    let wIn = Math.max(0, dx * nInX + dy * nInY);
-    let wOut = Math.max(0, dx * nOutX + dy * nOutY);
+    let totalIn = Math.max(0, dx * nInX + dy * nInY);
+    let totalOut = Math.max(0, dx * nOutX + dy * nOutY);
 
     if (options?.lockRatio) {
-        const sx =
-            (part === 'left' ? startHandle.lx : startHandle.rx) -
-            startHandle.cx;
-        const sy =
-            (part === 'left' ? startHandle.ly : startHandle.ry) -
-            startHandle.cy;
+        const sx = (part === 'left' ? startHandle.lx : startHandle.rx) - oppX;
+        const sy = (part === 'left' ? startHandle.ly : startHandle.ry) - oppY;
         const sLen = Math.hypot(sx, sy);
         if (sLen > 1e-4) {
             const scale = Math.max(0, (dx * sx + dy * sy) / (sLen * sLen));
             const baseIn =
-                part === 'left'
-                    ? (startHandle.leftWidthIn ?? startHandle.leftWidth)
-                    : (startHandle.rightWidthIn ?? startHandle.rightWidth);
-            const baseOut =
-                part === 'left'
-                    ? startHandle.leftWidth
-                    : startHandle.rightWidth;
-            wIn = baseIn * scale;
-            wOut = baseOut * scale;
+                (startHandle.leftWidthIn ?? startHandle.leftWidth) +
+                (startHandle.rightWidthIn ?? startHandle.rightWidth);
+            const baseOut = startHandle.leftWidth + startHandle.rightWidth;
+            totalIn = baseIn * scale;
+            totalOut = baseOut * scale;
         }
     }
 
-    const baseLIn = startHandle.leftWidthIn ?? startHandle.leftWidth;
-    const baseRIn = startHandle.rightWidthIn ?? startHandle.rightWidth;
+    const halfIn = totalIn * 0.5;
+    const halfOut = totalOut * 0.5;
 
-    if (part === 'left') {
-        return {
-            leftWidth: wOut,
-            rightWidth: startHandle.rightWidth,
-            leftWidthIn: wIn,
-            rightWidthIn: baseRIn
-        };
+    // Solve exact span vector (moved - opp) from (totalIn, totalOut) so C = opp + 0.5 * span
+    // stays at the exact midpoint even when totalIn or totalOut clamps at 0.
+    const det = nInX * nOutY - nInY * nOutX;
+    let centerX = 0.5 * (oppX + glyphX);
+    let centerY = 0.5 * (oppY + glyphY);
+    if (Math.abs(det) > 1e-6) {
+        const spanX = (totalIn * nOutY - totalOut * nInY) / det;
+        const spanY = (nInX * totalOut - nOutX * totalIn) / det;
+        centerX = oppX + 0.5 * spanX;
+        centerY = oppY + 0.5 * spanY;
     }
+
     return {
-        leftWidth: startHandle.leftWidth,
-        rightWidth: wOut,
-        leftWidthIn: baseLIn,
-        rightWidthIn: wIn
+        leftWidth: halfOut,
+        rightWidth: halfOut,
+        leftWidthIn: halfIn,
+        rightWidthIn: halfIn,
+        centerDeltaX: centerX - startHandle.cx,
+        centerDeltaY: centerY - startHandle.cy
     };
 }
 

@@ -16,7 +16,9 @@ const {
     computeCenterTripletShift,
     computePenThicknessAdjust,
     computeInterpolatedNudgeHandles,
-    remapPenPointsToSkeleton
+    remapPenPointsToSkeleton,
+    resolveEffectivePenPoints,
+    syncPenPointsForNodeMutation
 } = require('../js/pen-engine');
 
 describe('pen-engine (compile-filter architecture)', () => {
@@ -188,8 +190,11 @@ describe('pen-engine (compile-filter architecture)', () => {
             { x: 0, y: 500, nodetype: 'Line' }
         ];
         const remapped = remapPenPointsToSkeleton(oldPts, splitNodes, false);
-        expect(remapped[0].segmentIndex).toBe(1);
-        expect(remapped[0].t).toBe(1);
+        expect(remapped).toHaveLength(3);
+        const p0 = remapped.find((p) => p.id === 'p0');
+        expect(p0).toBeDefined();
+        expect(p0.segmentIndex).toBe(1);
+        expect(p0.t).toBe(1);
     });
 
     test('findNearestSkeletonNode matches only skeleton nodes and readPathPenData drops mid-segment points', () => {
@@ -420,7 +425,7 @@ describe('pen-engine (compile-filter architecture)', () => {
         expect(zero.far).toEqual({ x: 100, y: 55 });
     });
 
-    test('computeCornerHandleDrag adjusts incoming and outgoing widths independently at 90° corners', () => {
+    test('computeCornerHandleDrag keeps incoming and outgoing legs 50/50 symmetric while pinning opposite diamond', () => {
         // 90° corner: incoming horizontal right (nIn = (0, 1)), outgoing vertical up (nOut = (-1, 0))
         const corner = {
             id: 'c1',
@@ -447,13 +452,16 @@ describe('pen-engine (compile-filter architecture)', () => {
             tx: 0,
             ty: 1
         };
-        // Drag outer (right) diamond right to x=470 (stem right 70) and down to y=210 (bar bottom 40)
+        // Drag outer (right) diamond right by +15 (455 -> 470) and down by -15 (225 -> 210):
+        // Opposite diamond (345, 275) stays pinned; total stem width = 125 (62.5 each),
+        // total bar width = 65 (32.5 each), and skeleton corner C shifts to midpoint (+7.5, -7.5).
         const dragR = computeCornerHandleDrag(corner, 'right', 470, 210);
-        expect(dragR.rightWidth).toBeCloseTo(70, 4);
-        expect(dragR.rightWidthIn).toBeCloseTo(40, 4);
-        // Inner (left) side stays completely pinned
-        expect(dragR.leftWidth).toBe(55);
-        expect(dragR.leftWidthIn).toBe(25);
+        expect(dragR.leftWidth).toBeCloseTo(62.5, 4);
+        expect(dragR.rightWidth).toBeCloseTo(62.5, 4);
+        expect(dragR.leftWidthIn).toBeCloseTo(32.5, 4);
+        expect(dragR.rightWidthIn).toBeCloseTo(32.5, 4);
+        expect(dragR.centerDeltaX).toBeCloseTo(7.5, 4);
+        expect(dragR.centerDeltaY).toBeCloseTo(-7.5, 4);
     });
 
     test('computeCornerCutDrag adjusts cut depth along outer bisector and locks angle with Alt', () => {
@@ -502,5 +510,183 @@ describe('pen-engine (compile-filter architecture)', () => {
         });
         expect(tilted.cutDepth).toBeCloseTo(-15, 4);
         expect(Math.abs(tilted.cutAngleDeg)).toBeGreaterThan(5);
+    });
+
+    test('syncPenPointsForNodeMutation inserts interpolated pen point when a skeleton node is added', () => {
+        const oldNodes = [
+            { id: 'n0', x: 0, y: 0, nodetype: 'Move' },
+            { id: 'n1', x: 100, y: 0, nodetype: 'Line' }
+        ];
+        const penData = {
+            version: 1,
+            defaultWidth: 80,
+            segmentCount: 1,
+            penPoints: [
+                {
+                    id: 'pp0',
+                    segmentIndex: 0,
+                    t: 0,
+                    leftWidth: 20,
+                    rightWidth: 20,
+                    angleDeg: 0,
+                    lastPos: [0, 0]
+                },
+                {
+                    id: 'pp1',
+                    segmentIndex: 0,
+                    t: 1,
+                    leftWidth: 60,
+                    rightWidth: 60,
+                    angleDeg: 40,
+                    lastPos: [100, 0]
+                }
+            ]
+        };
+        const newNodes = [
+            { id: 'n0', x: 0, y: 0, nodetype: 'Move' },
+            { id: 'nMid', x: 50, y: 0, nodetype: 'Line' },
+            { id: 'n1', x: 100, y: 0, nodetype: 'Line' }
+        ];
+        const synced = syncPenPointsForNodeMutation(
+            penData,
+            oldNodes,
+            false,
+            newNodes,
+            false
+        );
+        expect(synced.segmentCount).toBe(2);
+        expect(synced.penPoints).toHaveLength(3);
+        expect(synced.penPoints[0]).toMatchObject({
+            id: 'pp0',
+            segmentIndex: 0,
+            t: 0,
+            leftWidth: 20,
+            rightWidth: 20,
+            angleDeg: 0
+        });
+        expect(synced.penPoints[1]).toMatchObject({
+            segmentIndex: 1,
+            t: 0,
+            lastPos: [50, 0]
+        });
+        expect(synced.penPoints[1].leftWidth).toBeCloseTo(40, 4);
+        expect(synced.penPoints[1].rightWidth).toBeCloseTo(40, 4);
+        expect(synced.penPoints[1].angleDeg).toBeCloseTo(20, 4);
+        expect(synced.penPoints[2]).toMatchObject({
+            id: 'pp1',
+            segmentIndex: 1,
+            t: 1,
+            leftWidth: 60,
+            rightWidth: 60,
+            angleDeg: 40
+        });
+    });
+
+    test('syncPenPointsForNodeMutation removes deleted skeleton node pen point and remaps survivors', () => {
+        const oldNodes = [
+            { id: 'n0', x: 0, y: 0, nodetype: 'Move' },
+            { id: 'n1', x: 50, y: 100, nodetype: 'Line' },
+            { id: 'n2', x: 100, y: 0, nodetype: 'Line' }
+        ];
+        const penData = {
+            version: 1,
+            defaultWidth: 80,
+            segmentCount: 2,
+            penPoints: [
+                {
+                    id: 'pp0',
+                    segmentIndex: 0,
+                    t: 0,
+                    leftWidth: 30,
+                    rightWidth: 30,
+                    angleDeg: -10,
+                    lastPos: [0, 0]
+                },
+                {
+                    id: 'pp1',
+                    segmentIndex: 1,
+                    t: 0,
+                    leftWidth: 50,
+                    rightWidth: 50,
+                    angleDeg: 15,
+                    lastPos: [50, 100]
+                },
+                {
+                    id: 'pp2',
+                    segmentIndex: 1,
+                    t: 1,
+                    leftWidth: 70,
+                    rightWidth: 70,
+                    angleDeg: 25,
+                    lastPos: [100, 0]
+                }
+            ]
+        };
+        const newNodes = [
+            { id: 'n0', x: 0, y: 0, nodetype: 'Move' },
+            { id: 'n2', x: 100, y: 0, nodetype: 'Line' }
+        ];
+        const synced = syncPenPointsForNodeMutation(
+            penData,
+            oldNodes,
+            false,
+            newNodes,
+            false
+        );
+        expect(synced.segmentCount).toBe(1);
+        expect(synced.penPoints).toHaveLength(2);
+        expect(synced.penPoints[0]).toMatchObject({
+            id: 'pp0',
+            segmentIndex: 0,
+            t: 0,
+            leftWidth: 30,
+            rightWidth: 30,
+            angleDeg: -10
+        });
+        expect(synced.penPoints[1]).toMatchObject({
+            id: 'pp2',
+            segmentIndex: 0,
+            t: 1,
+            leftWidth: 70,
+            rightWidth: 70,
+            angleDeg: 25
+        });
+    });
+
+    test('resolveEffectivePenPoints mandatorily fills missing skeleton nodes even when segmentCount matches', () => {
+        const nodes = [
+            { x: 0, y: 0, nodetype: 'Move' },
+            { x: 100, y: 0, nodetype: 'Line' },
+            { x: 200, y: 0, nodetype: 'Line' }
+        ];
+        const resolved = resolveEffectivePenPoints(nodes, false, {
+            version: 1,
+            defaultWidth: 80,
+            segmentCount: 2,
+            penPoints: [
+                {
+                    id: 'pp0',
+                    segmentIndex: 0,
+                    t: 0,
+                    leftWidth: 25,
+                    rightWidth: 25,
+                    angleDeg: 0,
+                    lastPos: [0, 0]
+                },
+                {
+                    id: 'pp2',
+                    segmentIndex: 1,
+                    t: 1,
+                    leftWidth: 45,
+                    rightWidth: 45,
+                    angleDeg: 20,
+                    lastPos: [200, 0]
+                }
+            ]
+        });
+        expect(resolved).toHaveLength(3);
+        expect(resolved[1].leftWidth).toBeCloseTo(35, 4);
+        expect(resolved[1].rightWidth).toBeCloseTo(35, 4);
+        expect(resolved[1].angleDeg).toBeCloseTo(10, 4);
     });
 });
