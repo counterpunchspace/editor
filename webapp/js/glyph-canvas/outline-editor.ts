@@ -6418,7 +6418,7 @@ export class OutlineEditor {
             options?.authoritativeOptionalDrawingFields;
         const isNonAnchorKeyboardNudge =
             this._dragType === null &&
-            this.keyboardPreviewCommitState?.kind === 'pending' &&
+            (this.keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle' &&
             (this.selectedAnchors?.length ?? 0) === 0 &&
             !(
                 Array.isArray(authoritativeOptionalFields) &&
