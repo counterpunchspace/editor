@@ -2452,6 +2452,8 @@ function cloneForHistory<T>(value: T): T {
     if (valueType === 'bigint') return Number(value) as T;
     if (valueType === 'function' || valueType === 'symbol')
         return undefined as T;
+    if (valueType === 'object' && getRustDocHandle(value) !== null)
+        return snapshotRustDocProxy(value);
     if (value instanceof Map || value instanceof Set)
         return cloneSerializableHistoryValue(value) as T;
     const fast = clonePlainJsonFast(value, new Set<object>());
@@ -5099,8 +5101,19 @@ export class Component extends SelectableArrayElementBase<
         const glyph = drawing instanceof Drawing ? drawing.parent() : null;
         const font =
             glyph instanceof Glyph ? (glyph.parent() as Font | null) : null;
-        if (font && typeof font.invalidateReverseComponentIndex === 'function')
+        if (
+            font &&
+            glyph instanceof Glyph &&
+            glyph.name &&
+            typeof font.invalidateReverseComponentIndexForGlyphs === 'function'
+        ) {
+            font.invalidateReverseComponentIndexForGlyphs([glyph.name]);
+        } else if (
+            font &&
+            typeof font.invalidateReverseComponentIndex === 'function'
+        ) {
             font.invalidateReverseComponentIndex();
+        }
         if (drawing instanceof Drawing && drawing.isAutomaticAlignedDrawing()) {
             drawing.invalidateLayoutCache();
             drawing.rebuildAutomaticComposition();
@@ -5795,7 +5808,7 @@ export class Drawing extends ArrayElementBase {
      * individual property mutations don't trigger recordAndMarkDirty.
      */
     syncFromEditorDrawingData(drawingData: {
-        width: number;
+        width?: number;
         height?: number;
         vertWidth?: number;
         shapes?: Unsafe[];
@@ -11994,17 +12007,39 @@ export class Font extends ModelBase {
         }
         return result;
     }
-    private _forEachRawGlyph(
+    private _collectReferencingGlyphCandidates(
+        targetNames: ReadonlySet<string>,
+        extraCandidates?: Iterable<string>
+    ): Set<string> {
+        const candidates = new Set<string>();
+        const reverseCompIndex = this._ensureReverseComponentIndex();
+        const metricsLookup = this._getFullMetricsKeyDependencyLookup();
+        for (const targetName of targetNames) {
+            const compDeps = reverseCompIndex.get(targetName);
+            if (compDeps) {
+                for (const dep of compDeps) candidates.add(dep);
+            }
+            const metricDeps =
+                metricsLookup.referencedEntriesByGlyph.get(targetName);
+            if (metricDeps) {
+                for (const entry of metricDeps) candidates.add(entry.glyphName);
+            }
+        }
+        if (extraCandidates) {
+            for (const name of extraCandidates) candidates.add(name);
+        }
+        return candidates;
+    }
+    private _forEachRawGlyphByNames(
+        names: Iterable<string>,
         visitor: (rawGlyph: Record<string, Unsafe>, index: number) => void
     ): void {
         const glyphsData = this._doc().glyphs;
-        const glyphCount = Array.isArray(glyphsData) ? glyphsData.length : 0;
-        for (let i = 0; i < glyphCount; i++) {
-            const rawGlyphEntry = glyphsData[i];
-            const rawGlyph =
-                typeof rawGlyphEntry?.toJSON === 'function'
-                    ? rawGlyphEntry.toJSON()
-                    : rawGlyphEntry;
+        if (!Array.isArray(glyphsData)) return;
+        for (const name of names) {
+            const i = this.findGlyphIndex(name);
+            if (i < 0 || i >= glyphsData.length) continue;
+            const rawGlyph = glyphsData[i];
             if (!rawGlyph || typeof rawGlyph !== 'object') continue;
             visitor(rawGlyph as Record<string, Unsafe>, i);
         }
@@ -12105,7 +12140,21 @@ export class Font extends ModelBase {
                         }
                     }
                 }
-                this._forEachRawGlyph((rawGlyph, i) => {
+                const renameTargets = new Set<string>(renames.keys());
+                const extraRenameCandidates = new Set<string>(renames.keys());
+                if (options?.referenceRewires) {
+                    for (const glyphName of options.referenceRewires.keys()) {
+                        extraRenameCandidates.add(glyphName);
+                    }
+                }
+                const renameCandidateNames =
+                    this._collectReferencingGlyphCandidates(
+                        renameTargets,
+                        extraRenameCandidates
+                    );
+                this._forEachRawGlyphByNames(
+                    renameCandidateNames,
+                    (rawGlyph, i) => {
                     const glyphName =
                         typeof rawGlyph.name === 'string' ? rawGlyph.name : '';
                     const rewire = renames.has(glyphName)
@@ -13935,7 +13984,11 @@ export class Font extends ModelBase {
             null,
             () => {
                 assertModelMutationAllowed();
-                this._forEachRawGlyph((rawGlyph, i) => {
+                const deleteCandidateNames =
+                    this._collectReferencingGlyphCandidates(deletedNames);
+                this._forEachRawGlyphByNames(
+                    deleteCandidateNames,
+                    (rawGlyph, i) => {
                     if (
                         typeof rawGlyph.name === 'string' &&
                         deletedNames.has(rawGlyph.name)
@@ -14158,7 +14211,86 @@ export class Font extends ModelBase {
         compileFacing?: boolean;
         glyphBodies?: ReadonlySet<string>;
     }): BabelfontJsonParts {
-        const { data, replacer } = this.jsonSerialization(options);
+        const compileFacing = options?.compileFacing === true;
+        const glyphBodies = options?.glyphBodies;
+        const replacer = this.buildJsonReplacer(compileFacing);
+        if (this._docHandle > 0) {
+            const backend = getRustDocBackend();
+            const keysRaw = backend.doc_object_keys_json(this._docHandle, '[]');
+            const topKeys = keysRaw ? (JSON.parse(keysRaw) as string[]) : [];
+            const headObj: Record<string, Unsafe> = {};
+            let hasGlyphsKey = false;
+            for (const key of topKeys) {
+                if (key === 'glyphs') {
+                    headObj.glyphs = GLYPHS_PLACEHOLDER;
+                    hasGlyphsKey = true;
+                    continue;
+                }
+                const valRaw = backend.doc_get_path_json(
+                    this._docHandle,
+                    JSON.stringify([key])
+                );
+                if (valRaw) headObj[key] = JSON.parse(valRaw);
+            }
+            if (!hasGlyphsKey) headObj.glyphs = GLYPHS_PLACEHOLDER;
+            const head = JSON.stringify(headObj, replacer, 2);
+            const marker = JSON.stringify(GLYPHS_PLACEHOLDER);
+            const at = head.indexOf(marker);
+            if (at < 0 || head.indexOf(marker, at + 1) >= 0)
+                throw new Error('Cannot split the font JSON at its glyphs.');
+            const glyphCount = backend.doc_glyph_count(this._docHandle);
+            const lightGetter = (
+                backend as unknown as {
+                    doc_get_glyph_light_json?: (
+                        h: number,
+                        idx: number
+                    ) => string;
+                }
+            ).doc_get_glyph_light_json;
+            const glyphParts: string[] = new Array(glyphCount);
+            for (let i = 0; i < glyphCount; i += 1) {
+                const needBody =
+                    !glyphBodies ||
+                    glyphBodies.has(
+                        backend.doc_get_str(
+                            this._docHandle,
+                            `["glyphs",${i},"name"]`
+                        ) ?? ''
+                    );
+                const rawStr =
+                    !needBody && typeof lightGetter === 'function'
+                        ? lightGetter.call(backend, this._docHandle, i)
+                        : backend.doc_get_path_json(
+                              this._docHandle,
+                              `["glyphs",${i}]`
+                          );
+                let glyphObj: Unsafe = rawStr ? JSON.parse(rawStr) : null;
+                if (!needBody && glyphObj && typeof glyphObj === 'object') {
+                    glyphObj = {
+                        ...glyphObj,
+                        layers: (glyphObj.layers || []).map(
+                            (drawing: Babelfont.Layer) => {
+                                const {
+                                    shapes: _shapes,
+                                    anchors: _anchors,
+                                    guides: _guides,
+                                    format_specific: _lib,
+                                    ...metadata
+                                } = drawing;
+                                return metadata;
+                            }
+                        )
+                    };
+                }
+                glyphParts[i] = JSON.stringify(glyphObj, replacer, 2) ?? 'null';
+            }
+            return {
+                before: head.slice(0, at),
+                glyphs: glyphParts,
+                after: head.slice(at + marker.length)
+            };
+        }
+        const { data } = this.jsonSerialization(options);
         const glyphs: unknown[] = Array.isArray(data?.glyphs)
             ? data.glyphs
             : [];
@@ -14219,6 +14351,11 @@ export class Font extends ModelBase {
                   )
               }
             : rawDoc;
+        return { data, replacer: this.buildJsonReplacer(compileFacing) };
+    }
+    private buildJsonReplacer(
+        compileFacing: boolean
+    ): (key: string, value: Unsafe) => Unsafe {
         const stripNodeIds = (nodes: unknown[]): unknown[] =>
             nodes.map((node) => {
                 if (!node || typeof node !== 'object') return node;
@@ -14338,7 +14475,7 @@ export class Font extends ModelBase {
             }
             return value;
         };
-        return { data, replacer };
+        return replacer;
     }
     /**
      * Create a Font instance from JSON string

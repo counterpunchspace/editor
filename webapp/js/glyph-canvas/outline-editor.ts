@@ -16,9 +16,12 @@ import {
 } from '../compile-filter-host';
 import {
     applyRestingShapeGeometryToEditorDrawing,
-    stripInterpolatorRequestId,
-    toRestingDrawingJson
+    stripInterpolatorRequestId
 } from '../resting-drawing-json';
+import {
+    resolveWorkingDrawingWritePolicy,
+    type WorkingDrawingWritePolicy
+} from './drawing-writeback-policy';
 import { fontInterpolation } from '../font-interpolation';
 import { GlyphCanvas } from '../glyph-canvas';
 import fontManager from '../font-manager';
@@ -4582,75 +4585,18 @@ export class OutlineEditor {
         const drawingModel = glyph?.findDrawingById(currentDrawingId);
         const rawDrawing = drawingModel?.toJSON?.();
         if (!glyph || !drawingModel || !rawDrawing) return null;
-        // Preserve any concurrent remote fields (e.g. width/anchors/guides)
-        // that landed on `drawingModel` mid-drag before metrics writeback
-        // overwrites `drawingModel` from `currentDrawingData` (PM-383).
-        this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
-            currentDrawingData,
-            drawingModel
-        );
         const previousWidth = Number(currentDrawingData.width) || 0;
         const previousSidebearings =
             this.getDirectSidebearingsForDrawingData(currentDrawingData);
         const rightEdgeAnchorScreen =
             this.getEditModeAdvanceRightLockScreenPosition();
-        const isPointOnlyDrag =
-            this._dragType === 'point' &&
-            this.isDraggingPoint &&
-            !this.isDraggingComponent;
-        const shouldWriteAnchors =
-            !isPointOnlyDrag &&
-            (this._dragType === 'anchor' ||
-                this._dragType === 'sidebearing' ||
-                (this.selectedAnchors?.length ?? 0) > 0);
-        const shouldWriteGuides =
-            !isPointOnlyDrag && this._dragType === 'guide';
-        const hasNonEmptyFormatSpecific =
-            !!currentDrawingData.format_specific &&
-            Object.keys(currentDrawingData.format_specific).length > 0;
-        const restingDrawing = toRestingDrawingJson(
-            isPointOnlyDrag
-                ? { shapes: currentDrawingData.shapes }
-                : {
-                      width: currentDrawingData.width,
-                      height: currentDrawingData.height,
-                      vertWidth: currentDrawingData.vertWidth,
-                      shapes: currentDrawingData.shapes,
-                      ...(shouldWriteAnchors && {
-                          anchors: currentDrawingData.anchors
-                      }),
-                      ...(shouldWriteGuides && {
-                          guides: currentDrawingData.guides
-                      }),
-                      ...(hasNonEmptyFormatSpecific && {
-                          format_specific: currentDrawingData.format_specific
-                      })
-                  },
-            {
-                existing: rawDrawing,
-                mode: 'delta',
-                allowWrapped: true,
-                context: 'metrics key writeback'
-            }
-        );
-        if (!isPointOnlyDrag) {
-            rawDrawing.width =
-                typeof restingDrawing.width === 'number'
-                    ? restingDrawing.width
-                    : currentDrawingData.width;
-            if (restingDrawing.height !== undefined)
-                rawDrawing.height = restingDrawing.height;
-            if (restingDrawing.vertWidth !== undefined)
-                rawDrawing.vertWidth = restingDrawing.vertWidth;
-        }
-        if (Array.isArray(restingDrawing.shapes))
-            rawDrawing.shapes = restingDrawing.shapes;
-        if (shouldWriteAnchors && restingDrawing.anchors !== undefined)
-            rawDrawing.anchors = restingDrawing.anchors;
-        if (shouldWriteGuides && restingDrawing.guides !== undefined)
-            rawDrawing.guides = restingDrawing.guides;
-        if (!isPointOnlyDrag && restingDrawing.format_specific !== undefined)
-            rawDrawing.format_specific = restingDrawing.format_specific;
+        // Preserve any concurrent remote fields (e.g. width/anchors/guides)
+        // and write back via the unified writeback policy (PM-275 / PM-383).
+        this.syncWorkingDrawingDataToModel(currentDrawingData, drawingModel, {
+            reconcilePendingRemote: true,
+            invalidateShapeCache: true,
+            storedJson: rawDrawing
+        });
         // Force shape wrapper rebuild so setDirectSidebearing operates
         // on the current editing shapes (not stale cached wrappers).
         drawingModel.invalidateShapeCache();
@@ -6388,14 +6334,31 @@ export class OutlineEditor {
             typeof drawingModel.toJSON === 'function'
                 ? (drawingModel.toJSON() as Babelfont.Layer)
                 : null;
-        if (this._dragType !== 'guide' && storedJson) {
-            currentDrawingData.guides = Array.isArray(storedJson.guides)
-                ? cloneJsonValue(storedJson.guides)
-                : [];
-        }
         this.syncWorkingDrawingDataToModel(currentDrawingData, drawingModel, {
             invalidateShapeCache: true,
             storedJson
+        });
+    }
+    private resolveCurrentWorkingDrawingWritePolicy(
+        authoritativeOptionalFields?: readonly string[]
+    ): WorkingDrawingWritePolicy {
+        return resolveWorkingDrawingWritePolicy({
+            dragType: this._dragType,
+            isPenDragOrCommit: Boolean(
+                this.activePenDrag ||
+                    this.activePenThicknessDrag ||
+                    this._penCommitReconcileActive
+            ),
+            isDraggingPoint: Boolean(this.isDraggingPoint),
+            isDraggingComponent: Boolean(this.isDraggingComponent),
+            selectedPointCount: this.selectedPoints?.length ?? 0,
+            selectedComponentCount: this.selectedComponents?.length ?? 0,
+            selectedAnchorCount: this.selectedAnchors?.length ?? 0,
+            selectedSidebearingSide: this.selectedSidebearingHandle?.side ?? null,
+            authoritativeOptionalFields,
+            pendingRemoteRefreshAfterDrag: Boolean(
+                this.pendingRemoteRefreshAfterDrag
+            )
         });
     }
     private syncWorkingDrawingDataToModel(
@@ -6409,6 +6372,9 @@ export class OutlineEditor {
             onAfterSync?: () => void;
         }
     ): void {
+        const policy = this.resolveCurrentWorkingDrawingWritePolicy(
+            options?.authoritativeOptionalDrawingFields
+        );
         const reconciledStoredJson = options?.reconcilePendingRemote
             ? this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
                   currentDrawingData,
@@ -6423,33 +6389,28 @@ export class OutlineEditor {
                   : typeof drawingModel.toJSON === 'function'
                     ? (drawingModel.toJSON() as Babelfont.Layer)
                     : null;
-        const authoritativeOptionalFields =
-            options?.authoritativeOptionalDrawingFields;
-        const isNonAnchorKeyboardNudge =
-            this._dragType === null &&
-            (this.selectedAnchors?.length ?? 0) === 0 &&
-            !(
-                Array.isArray(authoritativeOptionalFields) &&
-                authoritativeOptionalFields.includes('anchors')
-            );
-        if (isNonAnchorKeyboardNudge && storedJson) {
+        if (policy.reconcileFromStored.anchors && storedJson) {
             currentDrawingData.anchors = Array.isArray(storedJson.anchors)
                 ? cloneJsonValue(storedJson.anchors)
                 : [];
         }
+        if (policy.reconcileFromStored.guides && storedJson) {
+            currentDrawingData.guides = Array.isArray(storedJson.guides)
+                ? cloneJsonValue(storedJson.guides)
+                : [];
+        }
         const shouldSyncAnchors =
-            !isNonAnchorKeyboardNudge &&
+            policy.writeAnchors &&
             Array.isArray(currentDrawingData.anchors) &&
             (currentDrawingData.anchors.length > 0 ||
                 Array.isArray(storedJson?.anchors));
         const shouldSyncGuides =
-            (this._dragType === 'guide' ||
-                (Array.isArray(authoritativeOptionalFields) &&
-                    authoritativeOptionalFields.includes('guides'))) &&
+            policy.writeGuides &&
             Array.isArray(currentDrawingData.guides) &&
             (currentDrawingData.guides.length > 0 ||
                 Array.isArray(storedJson?.guides));
         const shouldSyncFormatSpecific =
+            policy.writeFormatSpecific &&
             !!currentDrawingData.format_specific &&
             Object.keys(currentDrawingData.format_specific).length > 0;
         withSuppressedModelRecording(() => {
@@ -6457,10 +6418,14 @@ export class OutlineEditor {
                 drawingModel.invalidateShapeCache?.();
             }
             drawingModel.syncFromEditorDrawingData({
-                width: currentDrawingData.width,
-                height: currentDrawingData.height,
-                vertWidth: currentDrawingData.vertWidth,
-                shapes: currentDrawingData.shapes,
+                ...(policy.writeMetrics && {
+                    width: currentDrawingData.width,
+                    height: currentDrawingData.height,
+                    vertWidth: currentDrawingData.vertWidth
+                }),
+                ...(policy.writeShapes && {
+                    shapes: currentDrawingData.shapes
+                }),
                 ...(shouldSyncAnchors && {
                     anchors: currentDrawingData.anchors
                 }),
@@ -7105,15 +7070,6 @@ export class OutlineEditor {
         if (this._dragType === 'anchor') kinds.add('anchor');
         if (this._dragType === 'component') kinds.add('component');
         if (this._dragType === 'sidebearing') kinds.add('sidebearing');
-        // If nothing is selected yet but we have a drag type (e.g. drag ended),
-        // derive from the drag type alone.
-        if (kinds.size === 0 && this._dragType) {
-            if (this._dragType === 'point' || this._dragType === 'transform')
-                kinds.add('outline');
-            if (this._dragType === 'anchor') kinds.add('anchor');
-            if (this._dragType === 'component') kinds.add('component');
-            if (this._dragType === 'sidebearing') kinds.add('sidebearing');
-        }
         return kinds;
     }
     private getAuthoritativeOptionalDrawingFields(
@@ -20923,19 +20879,27 @@ export class OutlineEditor {
                 ? currentDrawingModel.guides?.[selectedGuideHandle.index]?.name
                 : null;
         // Perform deletions with granular recording inside a transaction
-        const deletionLabel =
-            selectedComponentIndicesDescending.length > 0 &&
+        const isGuideOnlyDelete =
+            hasGuideSelection &&
             !hasPointSelection &&
             !hasAnchorSelection &&
-            !hasGuideSelection
-                ? 'Delete component(s)'
-                : 'Delete point(s)';
+            !hasComponentSelection;
+        const deletionLabel = isGuideOnlyDelete
+            ? 'Delete guide'
+            : selectedComponentIndicesDescending.length > 0 &&
+                !hasPointSelection &&
+                !hasAnchorSelection &&
+                !hasGuideSelection
+              ? 'Delete component(s)'
+              : 'Delete point(s)';
         if (!this.checkOutlineWriteAllowed(deletionLabel)) return;
         const hasTransaction = typeof bridge?.beginTransaction === 'function';
         if (hasTransaction) {
             bridge.beginTransaction(deletionLabel, null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
+                compileChangeSource: isGuideOnlyDelete
+                    ? 'keyboard-guide'
+                    : 'keyboard-outline',
+                compileEditType: isGuideOnlyDelete ? 'guide' : null
             });
         }
         let affectedGlyphNames = new Set<string>(
@@ -21058,12 +21022,13 @@ export class OutlineEditor {
                     currentGlyphModel.name
                 );
             }
-            const compileChangeSource =
-                deletedAnchorStructure &&
-                !deletedPathGeometry &&
-                !deletedComponentStructure
-                    ? 'keyboard-anchor'
-                    : 'keyboard-outline';
+            const compileChangeSource = isGuideOnlyDelete
+                ? 'keyboard-guide'
+                : deletedAnchorStructure &&
+                    !deletedPathGeometry &&
+                    !deletedComponentStructure
+                  ? 'keyboard-anchor'
+                  : 'keyboard-outline';
             const authoritativeOptionalDrawingFields: Array<
                 'anchors' | 'guides' | 'format_specific'
             > = [];
@@ -21071,12 +21036,14 @@ export class OutlineEditor {
                 authoritativeOptionalDrawingFields.push('anchors');
             if (deletedGuideStructure)
                 authoritativeOptionalDrawingFields.push('guides');
-            this.commitStructuralOutlineChange(deletionLabel, {
-                reuseTransaction: true,
-                layerTargets: structuralDrawingTargets,
-                compileChangeSource,
-                authoritativeOptionalDrawingFields
-            });
+            if (!(isGuideOnlyDelete && selectedGuideHandle?.scope === 'station')) {
+                this.commitStructuralOutlineChange(deletionLabel, {
+                    reuseTransaction: true,
+                    layerTargets: structuralDrawingTargets,
+                    compileChangeSource,
+                    authoritativeOptionalDrawingFields
+                });
+            }
             if (deletedStructuralGeometry) {
                 this.refreshKeyedMetricsAfterStructuralEdit(
                     affectedGlyphNames,
@@ -22895,14 +22862,8 @@ export class OutlineEditor {
         currentDrawingData: Babelfont.Layer,
         activeStoredDrawing: { width?: number; toJSON?: () => unknown }
     ): Babelfont.Layer | null {
-        const effectiveDragType =
-            this._dragType ??
-            (this.activePenDrag ||
-            this.activePenThicknessDrag ||
-            this._penCommitReconcileActive
-                ? 'point'
-                : null);
-        if (!this.pendingRemoteRefreshAfterDrag || !effectiveDragType)
+        const policy = this.resolveCurrentWorkingDrawingWritePolicy();
+        if (!this.pendingRemoteRefreshAfterDrag || !policy.effectiveDragType)
             return null;
         const storedJson =
             typeof activeStoredDrawing.toJSON === 'function'
@@ -22914,47 +22875,24 @@ export class OutlineEditor {
                 : typeof activeStoredDrawing.width === 'number'
                   ? activeStoredDrawing.width
                   : null;
-        if (effectiveDragType !== 'sidebearing' && storedWidth !== null)
+        if (policy.reconcileFromStored.width && storedWidth !== null)
             currentDrawingData.width = storedWidth;
-        if (
-            storedJson &&
-            (((effectiveDragType === 'point' ||
-                effectiveDragType === 'component') &&
-                (this.selectedAnchors?.length ?? 0) === 0) ||
-                effectiveDragType === 'slide-point' ||
-                (effectiveDragType === 'sidebearing' &&
-                    this.selectedSidebearingHandle?.side !== 'left') ||
-                effectiveDragType === 'guide' ||
-                (effectiveDragType === 'transform' &&
-                    (this.selectedAnchors?.length ?? 0) === 0))
-        ) {
+        if (storedJson && policy.reconcileFromStored.anchors) {
             currentDrawingData.anchors = Array.isArray(storedJson.anchors)
                 ? cloneJsonValue(storedJson.anchors)
                 : [];
         }
-        if (
-            storedJson &&
-            ((effectiveDragType === 'anchor' &&
-                (this.selectedPoints?.length ?? 0) === 0 &&
-                (this.selectedComponents?.length ?? 0) === 0) ||
-                effectiveDragType === 'transient-anchor' ||
-                (effectiveDragType === 'sidebearing' &&
-                    this.selectedSidebearingHandle?.side === 'right') ||
-                effectiveDragType === 'guide' ||
-                (effectiveDragType === 'transform' &&
-                    (this.selectedPoints?.length ?? 0) === 0 &&
-                    (this.selectedComponents?.length ?? 0) === 0))
-        ) {
+        if (storedJson && policy.reconcileFromStored.shapes) {
             currentDrawingData.shapes = Array.isArray(storedJson.shapes)
                 ? cloneJsonValue(storedJson.shapes)
                 : [];
         }
-        if (storedJson && effectiveDragType !== 'guide') {
+        if (storedJson && policy.reconcileFromStored.guides) {
             currentDrawingData.guides = Array.isArray(storedJson.guides)
                 ? cloneJsonValue(storedJson.guides)
                 : [];
         }
-        if (storedJson) {
+        if (storedJson && policy.reconcileFromStored.metadata) {
             const metadataKeys = [
                 'name',
                 'location',
@@ -22982,7 +22920,7 @@ export class OutlineEditor {
                 } else delete target[key];
             }
         }
-        if (storedJson && this._dragType !== 'sidebearing') {
+        if (storedJson && policy.reconcileFromStored.formatSpecific) {
             if (
                 storedJson.format_specific &&
                 typeof storedJson.format_specific === 'object' &&
@@ -23000,13 +22938,14 @@ export class OutlineEditor {
         activeStoredDrawing: any
     ): void {
         if (!activeStoredDrawing) return;
+        const policy = this.resolveCurrentWorkingDrawingWritePolicy();
         const reconciledJson =
             this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
                 currentDrawingData,
                 activeStoredDrawing
             );
         if (
-            this._dragType !== 'guide' &&
+            policy.reconcileFromStored.guides &&
             (reconciledJson !== null ||
                 typeof activeStoredDrawing.toJSON === 'function')
         ) {
@@ -23023,7 +22962,7 @@ export class OutlineEditor {
         fallbackDrawingId?: string | null,
         options?: { suppressCompile?: boolean; skipDirtyIndicator?: boolean }
     ): Promise<Babelfont.Layer | null> {
-        // Save drawing data back to Python using from_dict()
+        // Persist the active working drawing back to FontManager / RustDocStore.
         if (!this.drawingData) return null;
         // Don't save interpolated data - it's not editable and has no drawing ID
         if (this.drawingData.isInterpolated) {
@@ -23069,80 +23008,52 @@ export class OutlineEditor {
                 !activeStoredDrawing
             )
                 return null;
+            const currentDrawingData = isNestedEditing
+                ? this.getCurrentDrawingDataFromStack()
+                : this.getCurrentDrawingDataFromStack() || this.drawingData;
             let savedDrawing: Babelfont.Layer | null = null;
-            if (!isNestedEditing) {
-                // Root editing mode: persist the root glyph drawing.
-                const currentDrawingData =
-                    this.getCurrentDrawingDataFromStack() || this.drawingData;
+            if (currentDrawingData) {
                 this._reconcileDrawingBeforeDragSave(
                     currentDrawingData,
                     activeStoredDrawing
                 );
+                const targetGlyphName = isNestedEditing
+                    ? parsed[parsed.length - 1].glyphName
+                    : rootGlyphName;
+                const targetDrawingId = isNestedEditing
+                    ? currentDrawingData.id || this.getCurrentDrawingId()
+                    : activeDrawingId;
+                if (!targetDrawingId) {
+                    console.warn(
+                        '[SaveDrawingData] No current drawing ID for nested editing'
+                    );
+                    return null;
+                }
                 console.log(
-                    `[SaveDrawingData] Saving ROOT glyph "${rootGlyphName}" with stack: ${this.glyphStack}`
+                    isNestedEditing
+                        ? `[SaveDrawingData] Saving nested edited glyph "${targetGlyphName}" with drawing: ${targetDrawingId}`
+                        : `[SaveDrawingData] Saving ROOT glyph "${targetGlyphName}" with stack: ${this.glyphStack}`
                 );
                 savedDrawing =
                     options !== undefined
                         ? await fontManager!.saveDrawingData(
-                              rootGlyphName,
-                              activeDrawingId,
+                              targetGlyphName,
+                              targetDrawingId,
                               currentDrawingData,
                               changeSource,
                               options
                           )
                         : await fontManager!.saveDrawingData(
-                              rootGlyphName,
-                              activeDrawingId,
+                              targetGlyphName,
+                              targetDrawingId,
                               currentDrawingData,
                               changeSource
                           );
-            } else {
-                // Nested component editing mode: persist only the glyph that is
-                // actually being edited (last item in glyph stack).
-                const currentDrawingData =
-                    this.getCurrentDrawingDataFromStack();
-                if (currentDrawingData) {
-                    this._reconcileDrawingBeforeDragSave(
-                        currentDrawingData,
-                        activeStoredDrawing
-                    );
-                    // Get the currently edited glyph name from the stack
-                    const componentGlyphName =
-                        parsed[parsed.length - 1].glyphName;
-                    const currentDrawingId =
-                        currentDrawingData.id || this.getCurrentDrawingId();
-                    if (!currentDrawingId) {
-                        console.warn(
-                            '[SaveDrawingData] No current drawing ID for nested editing'
-                        );
-                        return null;
-                    }
-                    console.log(
-                        `[SaveDrawingData] Saving nested edited glyph "${componentGlyphName}" with drawing: ${currentDrawingId}`
-                    );
-                    // Save only the edited glyph definition; do not also persist
-                    // the root glyph copy in nested mode.
-                    savedDrawing =
-                        options !== undefined
-                            ? await fontManager!.saveDrawingData(
-                                  componentGlyphName,
-                                  currentDrawingId,
-                                  currentDrawingData,
-                                  changeSource,
-                                  options
-                              )
-                            : await fontManager!.saveDrawingData(
-                                  componentGlyphName,
-                                  currentDrawingId,
-                                  currentDrawingData,
-                                  changeSource
-                              );
-                }
             }
             console.log('Drawing data saved successfully');
             return savedDrawing;
         } catch (error) {
-            console.error('Error saving drawing data to Python:', error);
+            console.error('Error saving drawing data:', error);
             throw error;
         }
     }
