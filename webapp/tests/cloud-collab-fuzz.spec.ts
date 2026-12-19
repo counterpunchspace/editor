@@ -41758,6 +41758,23 @@ test.describe('cloud collaboration fuzz', () => {
                                             null,
                                         mouseX: gc?.mouseX ?? null,
                                         mouseY: gc?.mouseY ?? null,
+                                        selectedPoints:
+                                            oe?.selectedPoints ?? null,
+                                        spaceKeyPressed:
+                                            oe?.spaceKeyPressed ?? null,
+                                        hasPendingKbd:
+                                            oe?.hasPendingKeyboardPreviewCommit?.() ??
+                                            null,
+                                        hasActiveDragCommit: Boolean(
+                                            oe?._activeDragCommitPromise
+                                        ),
+                                        releaseGen:
+                                            oe?._pointerReleaseGeneration ??
+                                            null,
+                                        canvasRect: gc?.canvas
+                                            ? gc.canvas.getBoundingClientRect()
+                                            : null,
+                                        fh208bDown: w.__fh208bDown ?? null,
                                         panX: vm?.panX ?? null,
                                         panY: vm?.panY ?? null,
                                         scale: vm?.scale ?? null
@@ -42151,6 +42168,23 @@ test.describe('cloud collaboration fuzz', () => {
                                             null,
                                         mouseX: gc?.mouseX ?? null,
                                         mouseY: gc?.mouseY ?? null,
+                                        selectedPoints:
+                                            oe?.selectedPoints ?? null,
+                                        spaceKeyPressed:
+                                            oe?.spaceKeyPressed ?? null,
+                                        hasPendingKbd:
+                                            oe?.hasPendingKeyboardPreviewCommit?.() ??
+                                            null,
+                                        hasActiveDragCommit: Boolean(
+                                            oe?._activeDragCommitPromise
+                                        ),
+                                        releaseGen:
+                                            oe?._pointerReleaseGeneration ??
+                                            null,
+                                        canvasRect: gc?.canvas
+                                            ? gc.canvas.getBoundingClientRect()
+                                            : null,
+                                        fh208bDown: w.__fh208bDown ?? null,
                                         panX: vm?.panX ?? null,
                                         panY: vm?.panY ?? null,
                                         scale: vm?.scale ?? null
@@ -43040,6 +43074,29 @@ test.describe('cloud collaboration fuzz', () => {
 
                     const { contourIndex, nodeIndex, x0, y0 } = draggedRef!;
 
+                    await mainPage.evaluate(() => {
+                        const gc = (window as any).glyphCanvas;
+                        (window as any).__fh208bDown = null;
+                        gc?.canvas?.addEventListener(
+                            'mousedown',
+                            (ev: MouseEvent) => {
+                                (window as any).__fh208bDown = {
+                                    detail: ev.detail,
+                                    button: ev.button,
+                                    clientX: ev.clientX,
+                                    clientY: ev.clientY,
+                                    shiftKey: ev.shiftKey,
+                                    altKey: ev.altKey,
+                                    metaKey: ev.metaKey,
+                                    ctrlKey: ev.ctrlKey,
+                                    hoveredPtBefore:
+                                        gc?.outlineEditor?.hoveredPointIndex ??
+                                        null
+                                };
+                            },
+                            { capture: true, once: true }
+                        );
+                    });
                     await mainPage.mouse.down();
                     mouseDown = true;
                     // FH-34 (PM-45): single-frame coalesced drag exercises
@@ -43163,6 +43220,23 @@ test.describe('cloud collaboration fuzz', () => {
                                             null,
                                         mouseX: gc?.mouseX ?? null,
                                         mouseY: gc?.mouseY ?? null,
+                                        selectedPoints:
+                                            oe?.selectedPoints ?? null,
+                                        spaceKeyPressed:
+                                            oe?.spaceKeyPressed ?? null,
+                                        hasPendingKbd:
+                                            oe?.hasPendingKeyboardPreviewCommit?.() ??
+                                            null,
+                                        hasActiveDragCommit: Boolean(
+                                            oe?._activeDragCommitPromise
+                                        ),
+                                        releaseGen:
+                                            oe?._pointerReleaseGeneration ??
+                                            null,
+                                        canvasRect: gc?.canvas
+                                            ? gc.canvas.getBoundingClientRect()
+                                            : null,
+                                        fh208bDown: w.__fh208bDown ?? null,
                                         panX: vm?.panX ?? null,
                                         panY: vm?.panY ?? null,
                                         scale: vm?.scale ?? null
