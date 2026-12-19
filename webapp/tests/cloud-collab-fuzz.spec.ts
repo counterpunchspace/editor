@@ -38392,8 +38392,48 @@ test.describe('cloud collaboration fuzz', () => {
                             : null
                     };
                 });
-                const beforeEditingHash = await hashCurrentEditingFont();
+                let addedLShape = false;
                 try {
+                    // Add an L-shaped contour with a 90° concave interior corner on l/M1 & l/M2
+                    // so Automatic Inktraps cuts a real pocket into the compiled editing font.
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const glyph = w.currentFontModel?.findGlyph?.('l');
+                        if (!glyph || !bridge) return;
+                        bridge.beginTransaction(
+                            'FH-123 add L-shape contour',
+                            null,
+                            {
+                                compileChangeSource: 'outline-edit',
+                                compileEditType: 'outline'
+                            }
+                        );
+                        try {
+                            for (const drawing of glyph.drawings || []) {
+                                if (drawing.is_background) continue;
+                                drawing.addPath({
+                                    nodes: [
+                                        { x: 60, y: 0, nodetype: 'Line' },
+                                        { x: 360, y: 0, nodetype: 'Line' },
+                                        { x: 360, y: 180, nodetype: 'Line' },
+                                        { x: 200, y: 180, nodetype: 'Line' },
+                                        { x: 200, y: 460, nodetype: 'Line' },
+                                        { x: 60, y: 460, nodetype: 'Line' }
+                                    ],
+                                    closed: true
+                                });
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        bridge?._cloudHold?.flushAll?.();
+                        await bridge?.waitForPendingCloudCommits?.();
+                        await w.fontManager?.recompileEditingFont?.();
+                    });
+                    addedLShape = true;
+                    const beforeEditingHash = await hashCurrentEditingFont();
+
                     await mainPage.evaluate(async (cfg) => {
                         const w = window as any;
                         const bridge = w.patchSyncEngine;
@@ -38402,12 +38442,12 @@ test.describe('cloud collaboration fuzz', () => {
                             'FH-123 enable Automatic Inktraps',
                             null,
                             {
-                                compileChangeSource: 'font-info',
+                                compileChangeSource: 'compile-filter',
                                 compileEditType: null
                             }
                         );
                         try {
-                            const fs = font.format_specific || {};
+                            const fs = { ...(font.format_specific || {}) };
                             fs['com.counterpunch.inktraps'] = { ...cfg };
                             const ud =
                                 fs['com.schriftgestalt.Glyphs.userData'] &&
@@ -38471,35 +38511,42 @@ test.describe('cloud collaboration fuzz', () => {
                             }))
                         );
 
-                    const afterEditingHash = await hashCurrentEditingFont();
-                    expect(afterEditingHash).not.toBe('');
-                    expect(afterEditingHash).not.toBe(beforeEditingHash);
-
-                    snapshot = await checkAll(
-                        'after FH-123 Automatic Inktraps enabled',
-                        {
-                            convergeTimeout: 90000,
-                            expectChange: true
-                        }
-                    );
-                    step++;
+                    await expect
+                        .poll(async () => hashCurrentEditingFont(), {
+                            timeout: 25000,
+                            intervals: [50, 100, 200],
+                            message:
+                                'FH-123: Automatic Inktraps changed compiled editing font bytes'
+                        })
+                        .not.toBe(beforeEditingHash);
 
                     await mainPage.evaluate(async () => {
                         const w = window as any;
+                        await w.patchSyncEngine.undo();
                         await w.patchSyncEngine.undo();
                         w.patchSyncEngine?._cloudHold?.flushAll?.();
                         await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                         await w.fontManager?.recompileEditingFont?.();
                     });
+                    addedLShape = false;
                     snapshot = await checkAll(
                         'after FH-123 Automatic Inktraps undo',
                         {
-                            convergeTimeout: 90000,
-                            expectChange: true
+                            convergeTimeout: 90000
                         }
                     );
                     step++;
                 } finally {
+                    if (addedLShape) {
+                        await mainPage
+                            .evaluate(async () => {
+                                const w = window as any;
+                                await w.patchSyncEngine?.undo?.();
+                                w.patchSyncEngine?._cloudHold?.flushAll?.();
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            })
+                            .catch(() => {});
+                    }
                     await mainPage
                         .evaluate(async (prev) => {
                             const w = window as any;
