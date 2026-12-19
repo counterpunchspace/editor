@@ -22369,15 +22369,13 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .not.toBeNull();
-                    await o2Page.evaluate(() => {
+                    await o2Page.evaluate(async () => {
                         const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const rehId =
-                            bridge?.glyphDocumentIdForName?.('reh-ar') ?? null;
-                        bridge?.unloadCleanGlyphDocuments?.(
-                            rehId ? [rehId] : [],
-                            { ignorePeers: true }
-                        );
+                        await w.cloudPlugin?.ensureSparseHydration?.({
+                            text: '',
+                            glyphNames: ['reh-ar'],
+                            purpose: 'compile'
+                        });
                     });
                     await expect
                         .poll(
