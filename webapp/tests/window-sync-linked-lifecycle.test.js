@@ -759,4 +759,201 @@ describe('linked-window packets for a document not loaded here', () => {
             linked.destroy();
         }
     });
+
+    it('CT-133c: catchUpCloudDocument relays full state (not deltaCatchUp) when resurrecting a previously-empty glyph shard so evicted linked windows load it immediately', async () => {
+        const { catchUpCloudDocument } = require('../js/cloud-adapter-support');
+        const { PatchSyncEngine } = require('../js/patch-sync-engine');
+
+        const encodeFrame = (type, logId, payload) => {
+            const out = new Uint8Array(16 + payload.byteLength);
+            const view = new DataView(out.buffer);
+            view.setUint32(0, type, false);
+            view.setUint32(4, Math.floor(logId / 0x100000000), false);
+            view.setUint32(8, logId >>> 0, false);
+            view.setUint32(12, payload.byteLength, false);
+            out.set(payload, 16);
+            return out;
+        };
+        const encodeTailPayload = (txId, bytes) => {
+            const txBytes = new TextEncoder().encode(txId);
+            const out = new Uint8Array(
+                12 + txBytes.byteLength + bytes.byteLength
+            );
+            const view = new DataView(out.buffer);
+            view.setUint32(0, 0, false);
+            view.setUint32(4, 1, false);
+            view.setUint32(8, txBytes.byteLength, false);
+            out.set(txBytes, 12);
+            out.set(bytes, 12 + txBytes.byteLength);
+            return out;
+        };
+
+        const fontData = {
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    kerning: {}
+                }
+            ],
+            instances: [],
+            glyphs: [
+                {
+                    id: 'g-live',
+                    name: 'a',
+                    codepoints: [97],
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    id: 'g-res',
+                    name: 'fuzz.l1add',
+                    category: 'Base',
+                    exported: true,
+                    codepoints: [],
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 540,
+                            shapes: []
+                        }
+                    ]
+                }
+            ],
+            glyphCatalog: {
+                'g-live': { glyphId: 'g-live', name: 'a', codepoints: [97] },
+                'g-res': {
+                    glyphId: 'g-res',
+                    name: 'fuzz.l1add',
+                    codepoints: []
+                }
+            },
+            features: { features: [], prefixes: {}, classes: {} }
+        };
+
+        const main = new PatchSyncEngine('main-ct133c');
+        main.initFromJson(JSON.parse(JSON.stringify(fontData)));
+        const linked = new PatchSyncEngine('linked-ct133c');
+        linked.applyDocumentSetState(main.encodeDocumentSet());
+
+        // Produce delete + undo-resurrect delta on a peer engine.
+        const peer = new PatchSyncEngine('peer-ct133c');
+        peer.applyDocumentSetState(main.encodeDocumentSet());
+        const glyphDocId = 'glyph:g-res';
+        const peerGlyphDoc = peer._docForId(glyphDocId);
+        const beforeDeleteSv = Y.encodeStateVector(peerGlyphDoc);
+        peer.beginTransaction('Delete fuzz.l1add', null, {
+            compileChangeSource: 'test',
+            compileEditType: null
+        });
+        const delIdx = peer
+            .getDocView()
+            .glyphs.findIndex((g) => g.name === 'fuzz.l1add');
+        const removedGlyph = JSON.parse(
+            JSON.stringify(peer.getDocView().glyphs[delIdx])
+        );
+        peer.getDocView().glyphs.splice(delIdx, 1);
+        peer.recordRemove(['glyphs', 'fuzz.l1add'], removedGlyph);
+        peer.recordChange([], 'glyphOrder', ['a', 'fuzz.l1add'], ['a']);
+        peer.endTransaction();
+        const deleteDelta = Y.encodeStateAsUpdate(peerGlyphDoc, beforeDeleteSv);
+
+        // Apply delete delta to main so main's shard is resident & empty.
+        main.applyDocumentCatchUp(glyphDocId, deleteDelta);
+        expect(main.isEmptyGlyphDocument(glyphDocId)).toBe(true);
+        // Simulate linked having dropped + evicted the tombstoned shard via CT-133/PM-153.
+        const linkedDelIdx = linked
+            .getDocView()
+            .glyphs.findIndex((g) => g.name === 'fuzz.l1add');
+        if (linkedDelIdx >= 0)
+            linked.getDocView().glyphs.splice(linkedDelIdx, 1);
+        linked._evictGlyphShard('g-res', 'fuzz.l1add');
+        expect(linked.hasResidentGlyphDocument(glyphDocId)).toBe(false);
+        expect(
+            linked.getDocView().glyphs.find((g) => g.name === 'fuzz.l1add')
+        ).toBeUndefined();
+
+        // Peer undoes deletion -> produces resurrection delta.
+        const beforeResurrectSv = Y.encodeStateVector(peerGlyphDoc);
+        expect(peer.undo()).not.toBeNull();
+        const resurrectDelta = Y.encodeStateAsUpdate(
+            peerGlyphDoc,
+            beforeResurrectSv
+        );
+
+        const body = new Uint8Array([
+            ...encodeFrame(1, 0, new Uint8Array(0)),
+            ...encodeFrame(2, 3, encodeTailPayload('tx-res', resurrectDelta)),
+            ...encodeFrame(3, 3, new Uint8Array(0))
+        ]);
+        const prevFetch = global.fetch;
+        const prevWindowRole = window.windowRole;
+        const prevWindowSync = window.windowSync;
+        const relayedCalls = [];
+        global.fetch = jest.fn(async () => ({
+            ok: true,
+            status: 200,
+            headers: new Headers({
+                'content-type': 'application/octet-stream'
+            }),
+            arrayBuffer: async () => body.buffer.slice(0)
+        }));
+        window.windowRole = {
+            isMainWindow: () => true,
+            isLinkedWindow: () => false,
+            instanceId: 'main-ct133c'
+        };
+        window.windowSync = {
+            hasLinkedPeers: () => true,
+            broadcastCloudRelayUpdate: jest.fn((bytes, envelope, docId) => {
+                relayedCalls.push({ bytes, envelope, docId });
+            })
+        };
+
+        try {
+            const ok = await catchUpCloudDocument({
+                bridge: main,
+                token: 'tok',
+                roomUrl: 'https://rooms.example.test',
+                websiteBaseUrl: 'https://site.example.test',
+                assetId: 'asset-ct133c',
+                documentId: glyphDocId
+            });
+            expect(ok).toBe(true);
+            expect(relayedCalls).toHaveLength(1);
+            // Must NOT be deltaCatchUp: linked evicted the shard and needs full state.
+            expect(relayedCalls[0].envelope?.metadata?.deltaCatchUp).not.toBe(
+                true
+            );
+            expect(relayedCalls[0].bytes).toBeInstanceOf(Uint8Array);
+
+            // Applying the relayed full state on evicted linked restores the glyph!
+            linked.applyDocumentCatchUp(glyphDocId, relayedCalls[0].bytes, [
+                relayedCalls[0].envelope
+            ]);
+            expect(linked.hasResidentGlyphDocument(glyphDocId)).toBe(true);
+            const restored = linked
+                .getDocView()
+                .glyphs.find((g) => g.name === 'fuzz.l1add');
+            expect(restored).toBeDefined();
+            expect(restored.layers[0].width).toBe(540);
+        } finally {
+            global.fetch = prevFetch;
+            window.windowRole = prevWindowRole;
+            window.windowSync = prevWindowSync;
+            main.destroy();
+            linked.destroy();
+            peer.destroy();
+        }
+    });
 });

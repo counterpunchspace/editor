@@ -1802,6 +1802,9 @@ export async function catchUpCloudDocument(options: {
             const updatesToApply = collectContiguousTailUpdates(
                 payloadsToApply.length ? payloadsToApply : [update]
             );
+            const wasEmptyBefore =
+                options.bridge.isEmptyGlyphDocument?.(options.documentId) ===
+                true;
             let applied = updatesToApply.length
                 ? applyCatchUpWithDeferredGeometryPoison(
                       options.bridge,
@@ -1821,10 +1824,15 @@ export async function catchUpCloudDocument(options: {
             if (updatesToApply.some((part) => part.byteLength)) {
                 // Main keeps these parts even when the revision is not there
                 // yet or it had them already; its linked windows may not.
+                // When resurrecting a previously-empty (tombstoned) shard,
+                // relay full state instead of delta parts: linked windows may
+                // have evicted the tombstoned shard via PM-153 (CT-133c).
                 relayGlyphStateToLinkedWindows(
                     options.bridge,
                     options.documentId,
-                    { deltaParts: updatesToApply }
+                    resident && !wasEmptyBefore
+                        ? { deltaParts: updatesToApply }
+                        : undefined
                 );
             }
             // Through the room's tail, the document holds the expected
