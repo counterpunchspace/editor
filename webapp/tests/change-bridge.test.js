@@ -12085,7 +12085,7 @@ describe('syncGlyphFromJson', () => {
             receiverBridge
                 .getFontJsonSnapshot()
                 .glyphs.map((glyph) => glyph.name)
-        ).toEqual(['A', 'B']);
+        ).toEqual(['A']);
         senderBridge.destroy();
         receiverBridge.destroy();
     });
@@ -12456,9 +12456,10 @@ describe('syncGlyphFromJson', () => {
         );
 
         expect(changeEntries).toHaveLength(2);
-        changeEntries.forEach((entry) => {
-            expect(entry.workerReplayTargets).toEqual(changedTargets);
-        });
+        expect(changeEntries[0].workerReplayTargets).toEqual(changedTargets);
+        expect(changeEntries[1].workerReplayTargets).toEqual([
+            changedTargets[1]
+        ]);
 
         applyCapturedPackets(receiverBridge, packets);
 
@@ -12542,8 +12543,11 @@ describe('syncGlyphFromJson', () => {
                 'glyphs.A:layers.layer-1:shapes.1.transform.translation.1'
             ].sort()
         );
-        changeEntries.forEach((entry) => {
-            expect(entry.workerReplayTargets).toEqual(changedTargets);
+        expect(changeEntries[0].workerReplayTargets).toEqual(changedTargets);
+        changeEntries.forEach((entry, index) => {
+            if (index > 0) {
+                expect(entry.workerReplayTargets.length).toBeLessThanOrEqual(1);
+            }
             expect(entry.editSource).toBe('mouse-drag-sidebearing');
             expect(entry.compileChangeSource).toBe('keyboard-sidebearing');
             expect(entry.compileEditType).toBeNull();

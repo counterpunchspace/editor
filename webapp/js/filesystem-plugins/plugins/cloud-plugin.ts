@@ -3659,17 +3659,22 @@ export class CloudPlugin extends FilesystemPlugin {
                 const pending = nextPending;
                 nextPending = null;
                 const added = Object.keys(pending.addedGlyphIds);
-                const shallowMeta = !cachedFontJson
-                    ? this._shallowMetadataFontJson()
-                    : null;
+                const isAddOrDelete =
+                    pending.deletedGlyphIds.size > 0 || added.length > 0;
+                const shallowMeta =
+                    !cachedFontJson && isAddOrDelete
+                        ? this._shallowMetadataFontJson()
+                        : null;
                 const canUseShallowFontJson =
                     !cachedFontJson &&
                     !pending.catalogFullRebuild &&
-                    Boolean(shallowMeta && catalogFromCoreJson(shallowMeta)) &&
+                    (!isAddOrDelete ||
+                        Boolean(
+                            shallowMeta && catalogFromCoreJson(shallowMeta)
+                        )) &&
                     (!pending.catalogDirty ||
                         pending.catalogGlyphs.size > 0 ||
-                        pending.deletedGlyphIds.size > 0 ||
-                        added.length > 0);
+                        isAddOrDelete);
                 const fontJson =
                     cachedFontJson ??
                     (canUseShallowFontJson

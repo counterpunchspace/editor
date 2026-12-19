@@ -310,8 +310,8 @@ describe('Mega-Round 32 collab/storage/WAL audit fixes (#1464.1 - #1464.9)', () 
         test('reads depsMap once across multi-pass hydration and unobserves in finally', async () => {
             const set = new CloudDocumentSet();
             const depsMap = set.depsDoc.getMap('deps');
-            const observeSpy = jest.spyOn(depsMap, 'observeDeep');
-            const unobserveSpy = jest.spyOn(depsMap, 'unobserveDeep');
+            const observeSpy = jest.spyOn(set.depsDoc, 'on');
+            const unobserveSpy = jest.spyOn(set.depsDoc, 'off');
             const getSpy = jest.spyOn(depsMap, 'get');
 
             const makeGlyphBytes = (glyphId, name, componentName) => {

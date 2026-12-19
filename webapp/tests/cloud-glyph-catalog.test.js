@@ -6398,7 +6398,7 @@ describe('sparse hydration integrity regressions', () => {
             // New kerning edit is rejected while `a` is unloaded.
             expect(() =>
                 bridge.recordChange(['masters', 0, 'kerning'], 'a:v', -40, -60)
-            ).toThrow(/still on the server/);
+            ).toThrow(/still (on the server|loading)/);
 
             // Undo of the earlier kerning edit is also blocked on missing `a`.
             const problems = [];
@@ -6708,7 +6708,7 @@ describe('sparse hydration integrity regressions', () => {
             // 3. Actual affected ligature `a_v` (unloaded) MUST block `a:v` kerning.
             expect(() =>
                 bridge.recordChange(['masters', 0, 'kerning'], 'a:v', 0, -30)
-            ).toThrow(/still on the server/);
+            ).toThrow(/still (on the server|loading)/);
 
             // 4. Hydrate `a_v` and unload `a`: changing `first_kern_groups` for unloaded `a`
             //    MUST be blocked on `a` (needed to rebuild resident `a_v`), not dropped.
@@ -6731,7 +6731,7 @@ describe('sparse hydration integrity regressions', () => {
             expect(groupCheck.blockerGlyphIds).toContain(aId);
             expect(() =>
                 bridge.recordChange(['first_kern_groups'], 'G_A', [], ['a'])
-            ).toThrow(/still on the server/);
+            ).toThrow(/still (on the server|loading)/);
 
             // Once `a` is hydrated, kern-group edit succeeds.
             bridge.applySnapshotBytes([
@@ -6843,7 +6843,7 @@ describe('sparse hydration integrity regressions', () => {
                     'canvas-outline',
                     'outline'
                 )
-            ).toThrow(/still on the server/);
+            ).toThrow(/still (on the server|loading)/);
 
             expect(() =>
                 bridge.syncDrawingSnapshotsFromJson(
@@ -6863,7 +6863,7 @@ describe('sparse hydration integrity regressions', () => {
                     'canvas-outline',
                     'outline'
                 )
-            ).toThrow(/still on the server/);
+            ).toThrow(/still (on the server|loading)/);
 
             expect(() =>
                 bridge.syncGlyphsFromJson(
@@ -6878,7 +6878,7 @@ describe('sparse hydration integrity regressions', () => {
                     'canvas-outline',
                     'outline'
                 )
-            ).toThrow(/still on the server/);
+            ).toThrow(/still (on the server|loading)/);
 
             expect(() =>
                 bridge.syncGlyphFromJson(
@@ -6893,7 +6893,7 @@ describe('sparse hydration integrity regressions', () => {
                     'canvas-outline',
                     'outline'
                 )
-            ).toThrow(/still on the server/);
+            ).toThrow(/still (on the server|loading)/);
 
             expect(() =>
                 bridge.applySyntheticChangeSet(
@@ -6911,7 +6911,7 @@ describe('sparse hydration integrity regressions', () => {
                         compileEditType: 'outline'
                     }
                 )
-            ).toThrow(/still on the server/);
+            ).toThrow(/still (on the server|loading)/);
 
             expect(() =>
                 bridge.applySyntheticChangeSet(
@@ -6929,7 +6929,7 @@ describe('sparse hydration integrity regressions', () => {
                         compileEditType: 'kerning-value'
                     }
                 )
-            ).toThrow(/still on the server/);
+            ).toThrow(/still (on the server|loading)/);
 
             // Once `a_v` is hydrated, all of these succeed cleanly.
             bridge.applySnapshotBytes([

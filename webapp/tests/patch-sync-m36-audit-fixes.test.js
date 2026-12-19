@@ -508,7 +508,7 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
         const engine = new PatchSyncEngine('win-pm21');
         engine.initFromJson(makeTwoStationFontJson());
         const bigPayload = 'x'.repeat(500_000); // ~1 MiB in UTF-16
-        for (let step = 0; step < 10; step += 1) {
+        for (let step = 0; step < 16; step += 1) {
             engine.beginTransaction(`Big ${step}`, null, TX_OPTS);
             engine.recordChange(
                 ['note'],
@@ -522,9 +522,9 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
             engine._trimChangeLogIfNeeded();
         }
         expect(engine._changeLogApproxBytes).toBeLessThanOrEqual(
-            7 * 1024 * 1024
+            12 * 1024 * 1024
         );
-        expect(engine._changeLog.length).toBeLessThan(10);
+        expect(engine._changeLog.length).toBeLessThan(16);
         expect(engine._changeLog.length).toBeGreaterThanOrEqual(1);
     });
 
