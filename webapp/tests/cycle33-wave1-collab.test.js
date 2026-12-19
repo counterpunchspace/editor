@@ -1,5 +1,6 @@
 import { WindowSync } from '../js/window-sync';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
+import { buildHistoryStackItems } from '../js/change-log';
 import { DrawingDataNormalizer } from '../js/drawing-data-normalizer';
 import { fontInfoManager } from '../js/font-info';
 
@@ -184,7 +185,9 @@ describe('Cycle 33 Wave 1 — Collab, App, Speed & Memory TS fixes', () => {
             {
                 id: 'M1',
                 width: 500,
-                shapes: [{ nodes: [{ x: 0, y: 0, nodetype: 'Line' }], closed: true }],
+                shapes: [
+                    { nodes: [{ x: 0, y: 0, nodetype: 'Line' }], closed: true }
+                ],
                 anchors: [],
                 guides: [],
                 format_specific: {}
@@ -193,5 +196,114 @@ describe('Cycle 33 Wave 1 — Collab, App, Speed & Memory TS fixes', () => {
         );
         expect(normalized.width).toBe(500);
         expect(normalized.shapes).toHaveLength(1);
+    });
+
+    test('multi-target drawing sync and undo avoid O(N^2) workerReplayTargets bloat in _changeLog', () => {
+        const glyphs = Array.from({ length: 30 }, (_, i) => ({
+            id: `g-${i}`,
+            name: i === 0 ? 'n' : `dep_${i}`,
+            layers: [
+                {
+                    id: 'M1',
+                    width: 500,
+                    master: { type: 'DefaultForMaster', master: 'M1' },
+                    shapes: [
+                        {
+                            nodes: [
+                                { x: 0, y: 0, nodetype: 'Line' },
+                                { x: 100, y: 0, nodetype: 'Line' },
+                                { x: 100, y: 500, nodetype: 'Line' }
+                            ],
+                            closed: true
+                        }
+                    ]
+                },
+                {
+                    id: 'M2',
+                    width: 550,
+                    master: { type: 'DefaultForMaster', master: 'M2' },
+                    shapes: [
+                        {
+                            nodes: [
+                                { x: 0, y: 0, nodetype: 'Line' },
+                                { x: 110, y: 0, nodetype: 'Line' },
+                                { x: 110, y: 500, nodetype: 'Line' }
+                            ],
+                            closed: true
+                        }
+                    ]
+                }
+            ]
+        }));
+        const fontData = {
+            upm: 1000,
+            axes: [],
+            masters: [
+                { id: 'M1', name: { dflt: 'Regular' }, location: {} },
+                { id: 'M2', name: { dflt: 'Bold' }, location: {} }
+            ],
+            glyphs,
+            glyphOrder: glyphs.map((g) => g.name)
+        };
+        const engine = new PatchSyncEngine();
+        engine.initFromJson(fontData);
+        const drawingTargets = glyphs.flatMap((g) => [
+            { glyphName: g.name, layerId: 'M1', drawingJson: g.layers[0] },
+            { glyphName: g.name, layerId: 'M2', drawingJson: g.layers[1] }
+        ]);
+        const workerReplayTargets = Array.from({ length: 220 }, (_, i) => ({
+            glyphName: i < glyphs.length ? glyphs[i].name : `extra_${i}`,
+            layerId: i % 2 === 0 ? 'M1' : 'M2'
+        }));
+
+        // Perform 5 multi-target edits (would be > 1.5 MB each with O(N^2) duplication).
+        for (let step = 1; step <= 5; step += 1) {
+            for (const g of glyphs) {
+                g.layers[0].width = 500 + step * 10;
+                g.layers[1].width = 550 + step * 10;
+            }
+            engine.syncDrawingSnapshotsFromJson(
+                drawingTargets,
+                `Edit ${step}`,
+                undefined,
+                undefined,
+                null,
+                workerReplayTargets,
+                'outline-editor',
+                'outline-editor',
+                'outline'
+            );
+        }
+
+        // All 5 edits stay well below the 1.5 MB byte cap and remain undoable.
+        expect(engine._changeLogApproxBytes).toBeLessThan(1200 * 1024);
+        const undoBefore = buildHistoryStackItems(engine.getChangeLog()).filter(
+            (item) => !item.isUndone
+        );
+        expect(undoBefore.length).toBe(5);
+        expect(undoBefore[0].workerReplayTargets.length).toBeGreaterThanOrEqual(
+            220
+        );
+
+        // Undo all 5 edits cleanly; undo control rows must not bloat _changeLog or wipe history.
+        for (let step = 0; step < 5; step += 1) {
+            expect(engine.canUndo()).toBe(true);
+            const result = engine.undo();
+            expect(result).not.toBeNull();
+        }
+        const undoControlRows = engine
+            .getChangeLog()
+            .filter((e) => e.historyAction === 'undo');
+        expect(undoControlRows.length).toBe(5);
+        for (const row of undoControlRows) {
+            const subs = row.semanticChangeLogEntries ?? [];
+            for (let i = 1; i < subs.length; i += 1) {
+                expect(subs[i].workerReplayTargets.length).toBeLessThanOrEqual(
+                    1
+                );
+            }
+        }
+        expect(engine._changeLogApproxBytes).toBeLessThan(1600 * 1024);
+        engine.destroy();
     });
 });

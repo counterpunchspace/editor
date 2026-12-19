@@ -306,7 +306,16 @@ test.describe('Font Editor Basic Workflow', () => {
     test('load font and navigate with keyboard', async ({ page }) => {
         test.setTimeout(300000);
         console.log('[Test] Starting main test');
-        await page.waitForTimeout(1000);
+        // Wait for the cold-start empty font (untitled.babelfont) to finish
+        // its initial HarfBuzz shaping so snapshot 01 is deterministic across
+        // fast and slow machines.
+        await page.waitForFunction(
+            () =>
+                ((window as any).glyphCanvas?.textRunEditor?.shapedGlyphs
+                    ?.length ?? 0) > 0,
+            undefined,
+            { timeout: 45000 }
+        );
 
         // SNAPSHOT POINT 1: Initial state
         console.log('[Test] Taking snapshot 1: initial state');

@@ -12624,41 +12624,46 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
             .collect();
         (subset_lock.is_some(), subset_metadata, layers)
     };
-    // CW-130 / CW-135 unified-mode fallback: in unified mode `SUBSET_FONT_CACHE` is
-    // intentionally dropped after `.take()`, while `SUBSET_HEADER_CACHE` tracks the
-    // active retained subset glyphs backed by `SHARED_ACTIVE_FONT`.
-    if !has_subset_cache {
-        if let Some(shared) = shared_active_arc.as_deref() {
-            let header_info: Option<(String, Vec<SmolStr>)> = {
-                let header_lock = lock_unpoisoned(&SUBSET_HEADER_CACHE);
-                header_lock
-                    .as_ref()
-                    .map(|e| (e.subset_key.clone(), e.retained_glyph_names.clone()))
-            };
-            if let Some((subset_key, retained_names)) = header_info {
-                has_subset_cache = true;
-                subset_metadata = Some(serde_json::json!({
-                    "subsetKey": subset_key,
-                    "subsetEpoch": SUBSET_CACHE_EPOCH.load(Ordering::Relaxed),
-                }));
-                raw_subset_layers = targets
-                    .iter()
-                    .map(|target| {
-                        if !retained_names
-                            .iter()
-                            .any(|n| n.as_str() == target.glyph_name)
-                        {
-                            return None;
+    // CW-130 / CW-135 fallback: after `SUBSET_FONT_CACHE` is `.take()`'d during
+    // editing compile (in both separate-worker `FONT_CACHE` mode and unified
+    // `SHARED_ACTIVE_FONT` mode), `SUBSET_HEADER_CACHE` tracks the active
+    // retained subset glyphs.
+    if !has_subset_cache && has_font_cache {
+        let header_info: Option<(String, Vec<SmolStr>)> = {
+            let header_lock = lock_unpoisoned(&SUBSET_HEADER_CACHE);
+            header_lock
+                .as_ref()
+                .map(|e| (e.subset_key.clone(), e.retained_glyph_names.clone()))
+        };
+        if let Some((subset_key, retained_names)) = header_info {
+            has_subset_cache = true;
+            subset_metadata = Some(serde_json::json!({
+                "subsetKey": subset_key,
+                "subsetEpoch": SUBSET_CACHE_EPOCH.load(Ordering::Relaxed),
+            }));
+            raw_subset_layers = targets
+                .iter()
+                .map(|target| {
+                    if !retained_names
+                        .iter()
+                        .any(|n| n.as_str() == target.glyph_name)
+                    {
+                        return None;
+                    }
+                    match (&font_cache_arc, &shared_active_arc) {
+                        (Some(font), _) => {
+                            find_layer_in_font(font, &target.glyph_name, &target.layer_id).cloned()
                         }
-                        shared.get_glyph(&target.glyph_name).and_then(|g| {
+                        (_, Some(shared)) => shared.get_glyph(&target.glyph_name).and_then(|g| {
                             g.layers
                                 .iter()
                                 .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
                                 .cloned()
-                        })
-                    })
-                    .collect();
-            }
+                        }),
+                        (None, None) => None,
+                    }
+                })
+                .collect();
         }
     }
     let subset_layers: Vec<Option<serde_json::Value>> = raw_subset_layers
@@ -14145,25 +14150,27 @@ fn take_or_build_filtered_base_font_owned(
             let owned = Arc::unwrap_or_clone(arc);
             // CW-135 / CW-144: Ensure SUBSET_HEADER_CACHE is populated on `.take()` hit too.
             let features_epoch = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
-            if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
-                let header_revision = shared.header_revision;
-                let already_cached = lock_unpoisoned(&SUBSET_HEADER_CACHE).as_ref().is_some_and(
-                    |e| {
-                        e.subset_key == prepared_subset_key
-                            && e.features_epoch == features_epoch
-                            && e.header_revision == header_revision
-                    },
+            let header_revision = crate::model_bridge::SHARED_ACTIVE_FONT
+                .load()
+                .as_deref()
+                .map(|s| s.header_revision)
+                .unwrap_or(0);
+            let already_cached = lock_unpoisoned(&SUBSET_HEADER_CACHE).as_ref().is_some_and(
+                |e| {
+                    e.subset_key == prepared_subset_key
+                        && e.features_epoch == features_epoch
+                        && e.header_revision == header_revision
+                },
+            );
+            if !already_cached {
+                store_subset_header_cache(
+                    prepared_subset_key,
+                    features_epoch,
+                    header_revision,
+                    closure_subset,
+                    &owned,
+                    HashSet::new(),
                 );
-                if !already_cached {
-                    store_subset_header_cache(
-                        prepared_subset_key,
-                        features_epoch,
-                        header_revision,
-                        closure_subset,
-                        &owned,
-                        HashSet::new(),
-                    );
-                }
             }
             owned
         }

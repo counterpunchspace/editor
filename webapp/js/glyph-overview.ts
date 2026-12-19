@@ -274,6 +274,9 @@ class GlyphOverview extends GlyphOverviewView {
                 this.onFontModelSyncBound();
             }
             this.flushPendingHiddenFullOutlineRender();
+            if (this.needsFullViewportRepaint) {
+                this.scheduleViewportPaint();
+            }
         }
     }
 
@@ -465,6 +468,11 @@ class GlyphOverview extends GlyphOverviewView {
         );
         const repaintAllOutlines = () => {
             if (!this.outlinePaintAllowed) {
+                this.pendingHiddenFullOutlineRender = {
+                    location: { ...this.currentLocation },
+                    invalidateSharedOutlines: true
+                };
+                this.markViewportFullRepaint();
                 return;
             }
             this.markViewportFullRepaint();

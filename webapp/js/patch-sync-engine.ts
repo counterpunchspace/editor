@@ -11981,6 +11981,10 @@ export class PatchSyncEngine {
                 }
             }
         }
+        const hasFullReplayTargets = Boolean(
+            options.workerReplayTargets?.length
+        );
+        let attachedFullReplayTargets = false;
         const operations: TransactionBufferedOperation[] = [];
         for (const {
             glyphName,
@@ -11988,6 +11992,11 @@ export class PatchSyncEngine {
             drawingJson,
             authoritativeOptionalDrawingFields
         } of resolvedTargets) {
+            const targetReplayTargets = hasFullReplayTargets
+                ? attachedFullReplayTargets
+                    ? [{ glyphName, layerId: drawingId }]
+                    : options.workerReplayTargets
+                : options.workerReplayTargets;
             const collected = this._collectDrawingSyncOperations(
                 glyphName,
                 drawingId,
@@ -12000,14 +12009,24 @@ export class PatchSyncEngine {
                     compileChangeSource: options.compileChangeSource,
                     compileEditType: options.compileEditType,
                     visualAnchorSide: options.visualAnchorSide,
-                    workerReplayTargets: options.workerReplayTargets,
+                    workerReplayTargets: targetReplayTargets,
                     ...(options.preserveOmittedFields
                         ? { preserveOmittedFields: true }
                         : { authoritativeOptionalDrawingFields }),
                     throwOnMissingShard: true
                 }
             );
-            if (collected?.length) operations.push(...collected);
+            if (collected?.length) {
+                if (hasFullReplayTargets && !attachedFullReplayTargets) {
+                    attachedFullReplayTargets = true;
+                    for (let i = 1; i < collected.length; i += 1) {
+                        collected[i].workerReplayTargets = [
+                            { glyphName, layerId: drawingId }
+                        ];
+                    }
+                }
+                operations.push(...collected);
+            }
         }
         const notifyNoop = () => {
             this._notifyLocalDrawingSnapshotNoop(
@@ -17799,6 +17818,28 @@ export class PatchSyncEngine {
                     fallbackCompileEditType: activeTx?.compileEditType ?? null
                 })
         );
+        if (changeLogEntries.length > 1) {
+            const allReplayTargets = normalizeWorkerReplayTargets(
+                changeLogEntries.flatMap((entry) => entry.workerReplayTargets)
+            );
+            if (allReplayTargets.length > 1) {
+                changeLogEntries[0].workerReplayTargets = allReplayTargets;
+                for (
+                    let index = 1;
+                    index < changeLogEntries.length;
+                    index += 1
+                ) {
+                    const op = effectiveOperations[index];
+                    const applyPath = op.applyPath ?? op.path;
+                    const glyphName = deriveGlyphName(applyPath);
+                    const drawingId = deriveDrawingId(applyPath);
+                    changeLogEntries[index].workerReplayTargets =
+                        glyphName && drawingId
+                            ? [{ glyphName, layerId: drawingId }]
+                            : [];
+                }
+            }
+        }
         const glyphNameRemaps = routedOperations.flatMap((operation) => {
             const applyPath = this._toYDocPath(
                 operation.applyPath ?? operation.path
@@ -21760,7 +21801,7 @@ export class PatchSyncEngine {
             typeof window !== 'undefined' &&
             window.windowRole?.isLinkedWindow?.() === true
                 ? 768 * 1024
-                : Math.round(1.5 * 1024 * 1024);
+                : 12 * 1024 * 1024;
         if (
             this._changeLog.length <= MAX_CHANGE_LOG_ITEMS &&
             this._changeLogApproxBytes <= MAX_CHANGE_LOG_BYTES
@@ -21778,14 +21819,21 @@ export class PatchSyncEngine {
         // end so multi-station / composite edits keep up to MAX_CHANGE_LOG_ITEMS
         // undoable steps within the MAX_CHANGE_LOG_BYTES memory budget.
         let itemCount = 0;
+        let changeItemCount = 0;
         let retainedBytes = 0;
         let lastItemId: string | null | undefined = undefined;
         let itemCutoff = 0;
         for (let i = this._changeLog.length - 1; i >= 0; i -= 1) {
             const entry = this._changeLog[i];
             const id = entry?.historyItemId ?? null;
+            const isHistoryControl =
+                entry?.historyAction === 'undo' ||
+                entry?.historyAction === 'redo';
             if (id === null || id !== lastItemId) {
                 itemCount += 1;
+                if (!isHistoryControl) {
+                    changeItemCount += 1;
+                }
                 lastItemId = id;
                 if (itemCount > MAX_CHANGE_LOG_ITEMS) {
                     itemCutoff = i + 1;
@@ -21794,7 +21842,10 @@ export class PatchSyncEngine {
             }
             if (entry) {
                 retainedBytes += getChangeLogEntryApproxBytes(entry);
-                if (retainedBytes > MAX_CHANGE_LOG_BYTES && itemCount > 1) {
+                if (
+                    retainedBytes > MAX_CHANGE_LOG_BYTES &&
+                    changeItemCount > 1
+                ) {
                     itemCutoff = i + 1;
                     break;
                 }

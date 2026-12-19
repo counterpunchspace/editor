@@ -3985,8 +3985,9 @@ pub fn yrs_glyph_doc_to_rust_doc(
         });
     }
     // CW-158: Always publish the final complete `Arc<Glyph>` into `SHARED_ACTIVE_FONT`
-    // whenever we pre-stripped (or when Phase 2 attached format_specific in unified mode).
-    if unified && (published_pre_strip || needs_phase2) {
+    // in unified mode so `SHARED_ACTIVE_FONT` stays in sync with `DOC_STORE`
+    // (including CRDT-assigned anchor/shape IDs even when `format_specific` is empty).
+    if unified {
         publish_doc_glyph_to_shared_active_font(doc_handle, glyph_idx);
     }
     Ok(true)
@@ -4119,9 +4120,10 @@ fn yrs_drawing_to_rust_doc_str(
             });
         }
     }
-    // CW-158: ALWAYS publish the final `Arc<Glyph>` whenever we published the stripped
-    // glyph (regardless of `has_layer_fs`) so `SHARED_ACTIVE_FONT` never stays stripped.
-    if ok && unified && published_stripped {
+    // CW-158: ALWAYS publish the final `Arc<Glyph>` in unified mode so
+    // `SHARED_ACTIVE_FONT` stays in sync with `DOC_STORE` (including CRDT-assigned
+    // anchor/shape IDs even when `format_specific` is empty).
+    if ok && unified {
         publish_doc_glyph_to_shared_active_font(doc_handle, glyph_idx);
     }
     Ok(ok)

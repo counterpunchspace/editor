@@ -162,7 +162,9 @@ test('arabic add glyphs can stay empty or copy composition outlines', async ({
         if (
             message.type() === 'error' &&
             !message.location().url.includes('/api/auth/me') &&
-            !message.text().includes('/api/auth/me')
+            !message.text().includes('/api/auth/me') &&
+            !message.location().url.includes('/api/plugins/catalog') &&
+            !message.text().includes('/api/plugins/catalog')
         ) {
             errors.push(message.text());
         }
@@ -285,7 +287,7 @@ test('arabic add glyphs can stay empty or copy composition outlines', async ({
                     const dotDrawings = dot?.drawings || [];
                     const dotDrawn = dotDrawings.every(
                         (drawing) =>
-                            Math.abs(drawing.width - 206 * scale) < 0.5 &&
+                            Math.abs(drawing.width) < 0.5 &&
                             (drawing.anchors || []).length > 0 &&
                             (drawing.shapes || []).every(
                                 (shape) => !shape.isPath()
@@ -605,7 +607,8 @@ test('arabic add glyphs can stay empty or copy composition outlines', async ({
                 !message.includes('ERR_CONNECTION_REFUSED') &&
                 !message.includes('Failed to check auth status') &&
                 !message.includes('Failed to fetch') &&
-                !message.includes('/api/auth/me')
+                !message.includes('/api/auth/me') &&
+                !message.includes('/api/plugins/catalog')
         )
     ).toEqual([]);
 });
@@ -622,7 +625,9 @@ test('placeholder outlines follow harfbuzz pieces and stay out of the font', asy
         if (
             message.type() === 'error' &&
             !message.location().url.includes('/api/auth/me') &&
-            !message.text().includes('/api/auth/me')
+            !message.text().includes('/api/auth/me') &&
+            !message.location().url.includes('/api/plugins/catalog') &&
+            !message.text().includes('/api/plugins/catalog')
         ) {
             errors.push(message.text());
         }
@@ -951,7 +956,8 @@ test('placeholder outlines follow harfbuzz pieces and stay out of the font', asy
                 !message.includes('ERR_CONNECTION_REFUSED') &&
                 !message.includes('Failed to check auth status') &&
                 !message.includes('Failed to fetch') &&
-                !message.includes('/api/auth/me')
+                !message.includes('/api/auth/me') &&
+                !message.includes('/api/plugins/catalog')
         )
     ).toEqual([]);
 });

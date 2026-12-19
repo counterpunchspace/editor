@@ -270,6 +270,9 @@ async function renderOverviewAndEmit(
     } catch (error) {
         console.error('[OverviewView]', 'Failed to render glyphs:', error);
     } finally {
+        if (!queuedRenderRequest) {
+            glyphOverviewInstance?.setOutlinePaintAllowed?.(true);
+        }
         timelineSpanEndSafe(renderOverviewSpanId);
         initialRenderInProgress = false;
 
@@ -445,6 +448,9 @@ const queueOverviewRefresh = (
                     );
                 }
             } finally {
+                if (!initialRenderInProgress && !queuedRenderRequest) {
+                    glyphOverviewInstance?.setOutlinePaintAllowed?.(true);
+                }
                 timelineSpanEndSafe(spanId);
             }
         })();

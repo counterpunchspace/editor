@@ -1286,6 +1286,9 @@ async function getWorkerDrawingShapeCounts(
         const aDrawingId = fontModel?.findGlyph?.('a')?.drawings?.[0]?.id;
         const adieresisDrawingId =
             fontModel?.findGlyph?.('adieresis')?.drawings?.[0]?.id;
+        await (
+            window as any
+        ).fontCompilation?.awaitWorkerDocumentReadyForCompile?.();
         const response = await (window as any).fontCompilation?.sendMessage?.({
             type: 'dumpDrawingState',
             layerTargets: [

@@ -21352,6 +21352,9 @@ export class OutlineEditor {
                 !this.glyphCanvas.axesManager?.isLoopAnimating
             ) {
                 this.isInterpolating = false;
+                if (window.stateManager) {
+                    window.stateManager.editor_isInterpolating = false;
+                }
                 this.clearInterpolationBboxCenterAnchor();
             }
         }
@@ -22126,8 +22129,12 @@ export class OutlineEditor {
             if (
                 !this.glyphCanvas.axesManager?.isSliderActive &&
                 !this.glyphCanvas.axesManager?.isLoopAnimating
-            )
+            ) {
                 this.isInterpolating = false;
+                if (window.stateManager) {
+                    window.stateManager.editor_isInterpolating = false;
+                }
+            }
             if (this.active && !skipRender) {
                 this.glyphCanvas.updatePropertyPanel();
                 this.glyphCanvas.render();
