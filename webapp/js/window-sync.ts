@@ -1032,7 +1032,7 @@ export class WindowSync {
             this._inboundQueue.length > 0 &&
             !this._hasBootstrapPromise()
         ) {
-            this._flushPendingYjsUpdates();
+            this._flushPendingYjsUpdates({ force: true });
         }
         this._send({ type: 'main-window-closing' });
     }
@@ -2112,7 +2112,7 @@ export class WindowSync {
             this._inboundQueue.length > 0 &&
             !this._hasBootstrapPromise()
         ) {
-            this._flushPendingYjsUpdates();
+            this._flushPendingYjsUpdates({ force: true });
         }
         this._inboundQueue = [];
         this._inboundFlushScheduled = false;
@@ -2314,8 +2314,12 @@ export class WindowSync {
         this._inboundFlushScheduled = true;
         queueMicrotask(() => this._flushPendingYjsUpdates());
     }
-    private _flushPendingYjsUpdates(): void {
-        if (this._destroyed || !this._inboundFlushScheduled) return;
+    private _flushPendingYjsUpdates(options?: { force?: boolean }): void {
+        if (
+            !options?.force &&
+            (this._destroyed || !this._inboundFlushScheduled)
+        )
+            return;
         if (this._hasBootstrapPromise()) {
             this._inboundFlushScheduled = false;
             return;

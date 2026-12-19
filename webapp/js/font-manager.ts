@@ -5013,7 +5013,6 @@ class FontManager {
         const canSkipCanonicalJsonSyncForTextInput =
             this.lastChangeSource === 'text-input' &&
             !incrementalChangeSource &&
-            !wasJsonStale &&
             fontCompilation.hasWorkerCacheDocument();
         const canSkipCanonicalJsonSyncForRequest =
             hasExplicitWorkerFreshnessAtRequest() ||
@@ -8418,9 +8417,11 @@ window.addEventListener('fontLoaded', async (event: Event) => {
         window.autoCompileManager?.setStartupBlocked?.(true);
         // Load font into font manager. A linked snapshot already built the
         // object from the main window's resident shards.
-        const residentFontData = (
-            detail as { residentFontData?: Record<string, unknown> }
-        ).residentFontData;
+        const residentFontData =
+            (detail as { residentFontData?: Record<string, unknown> })
+                .residentFontData ??
+            (detail as { babelfontData?: Record<string, unknown> })
+                .babelfontData;
         const localSparse = (
             detail as {
                 localSparse?: {

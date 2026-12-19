@@ -821,12 +821,6 @@ export function assertCloudBridgeStateCanBeSaved(
     validateCloudExportForFontOpen(fontJson, 'save');
 }
 
-export function cloneCloudFontJson(
-    fontJson: Record<string, unknown>
-): Record<string, unknown> {
-    return JSON.parse(JSON.stringify(fontJson)) as Record<string, unknown>;
-}
-
 const CLOUD_TRANSFER_TIMEOUT_FLOOR_MS = 5 * 60_000;
 const CLOUD_TRANSFER_TIMEOUT_CHUNK_BYTES = 750_000;
 const CLOUD_TRANSFER_TIMEOUT_PER_CHUNK_MS = 15_000;
@@ -946,7 +940,7 @@ export async function captureCloudSaveSeedState(
         throw new Error('No active font data to save to cloud');
     }
     validateCloudExportForFontOpen(snapshot, 'save');
-    const fontJson = cloneCloudFontJson(snapshot);
+    const fontJson = snapshot;
     const currentChangeVersion = window.fontManager?.currentFont?.changeVersion;
     const canReusePreEncoded =
         !!preEncoded &&
@@ -1042,7 +1036,7 @@ export async function recaptureCloudSaveSeedAfterDisconnect(
     }
     assertEncodableDocumentSet(latestShards);
     const snapshot = getCloudFontJsonFromBridge(bridge);
-    const fontJson = snapshot ? cloneCloudFontJson(snapshot) : capture.fontJson;
+    const fontJson = snapshot ?? capture.fontJson;
     return {
         seed: {
             ...capture,

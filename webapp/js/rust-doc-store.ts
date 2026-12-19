@@ -213,12 +213,22 @@ function internProxy(
             }
         }
         // Only if still at capacity, evict the oldest deep entry (path depth > 2),
-        // keeping shallow root/glyph proxies pinned to avoid churn.
+        // keeping shallow root/glyph proxies pinned to avoid churn. If no deep
+        // entry exists (e.g. >4096 live glyphs), fall back to evicting the oldest
+        // entry so cache.size stays strictly bounded at MAX_DOC_PROXY_CACHE_ENTRIES.
         if (cache.size >= MAX_DOC_PROXY_CACHE_ENTRIES) {
+            let evicted = false;
             for (const candidateKey of cache.keys()) {
                 if (isDeepProxyCacheKey(candidateKey)) {
                     deleteProxyCacheEntry(cache, candidateKey);
+                    evicted = true;
                     break;
+                }
+            }
+            if (!evicted) {
+                const oldestKey = cache.keys().next().value;
+                if (oldestKey !== undefined) {
+                    deleteProxyCacheEntry(cache, oldestKey);
                 }
             }
         }
@@ -2243,7 +2253,7 @@ export function unwrapRustDocProxiesForStructuredClone<T>(value: T): T {
     if (value === null || value === undefined || typeof value !== 'object')
         return value;
     if (getRustDocHandle(value) !== null)
-        return JSON.parse(JSON.stringify(value)) as T;
+        return snapshotRustDocProxy(value);
     if (
         ArrayBuffer.isView(value) ||
         value instanceof ArrayBuffer ||

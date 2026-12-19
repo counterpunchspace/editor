@@ -16,7 +16,7 @@
 import { OutlineEditor } from './glyph-canvas/outline-editor';
 import type { Babelfont } from './babelfont';
 import { buildGlyphPathFromNodes } from './glyph-path-geometry';
-import { getRustDocHandle } from './rust-doc-store';
+import { getRustDocHandle, snapshotRustDocProxy } from './rust-doc-store';
 
 /**
  * Drawing Data Normalizer
@@ -42,25 +42,25 @@ export class DrawingDataNormalizer {
         }
 
         if (getRustDocHandle(drawingData) !== null) {
-            drawingData = JSON.parse(JSON.stringify(drawingData));
+            drawingData = snapshotRustDocProxy(drawingData);
         } else if (getRustDocHandle(drawingData.shapes) !== null) {
             drawingData = {
                 ...drawingData,
-                shapes: JSON.parse(JSON.stringify(drawingData.shapes))
+                shapes: snapshotRustDocProxy(drawingData.shapes)
             };
         }
 
         const rawAnchors =
             getRustDocHandle(drawingData.anchors) !== null
-                ? JSON.parse(JSON.stringify(drawingData.anchors))
+                ? snapshotRustDocProxy(drawingData.anchors)
                 : drawingData.anchors || [];
         const rawGuides =
             getRustDocHandle(drawingData.guides) !== null
-                ? JSON.parse(JSON.stringify(drawingData.guides))
+                ? snapshotRustDocProxy(drawingData.guides)
                 : drawingData.guides || [];
         const rawFormatSpecific =
             getRustDocHandle(drawingData.format_specific) !== null
-                ? JSON.parse(JSON.stringify(drawingData.format_specific))
+                ? snapshotRustDocProxy(drawingData.format_specific)
                 : drawingData.format_specific || {};
 
         // Both Python and Rust now return identical structure with nested component layerData
@@ -90,11 +90,11 @@ export class DrawingDataNormalizer {
      */
     static normalizeShapes(shapes: any[], isInterpolated: boolean): any[] {
         if (getRustDocHandle(shapes) !== null) {
-            shapes = JSON.parse(JSON.stringify(shapes));
+            shapes = snapshotRustDocProxy(shapes);
         }
         return shapes.map((shape, shapeIndex) => {
             if (getRustDocHandle(shape) !== null) {
-                shape = JSON.parse(JSON.stringify(shape));
+                shape = snapshotRustDocProxy(shape);
             }
             if ('nodes' in shape) {
                 if (!Array.isArray(shape.nodes)) {
@@ -105,7 +105,7 @@ export class DrawingDataNormalizer {
 
                 const nodes =
                     getRustDocHandle(shape.nodes) !== null
-                        ? JSON.parse(JSON.stringify(shape.nodes))
+                        ? snapshotRustDocProxy(shape.nodes)
                         : shape.nodes;
 
                 return {
@@ -116,7 +116,7 @@ export class DrawingDataNormalizer {
             } else if ('reference' in shape) {
                 const transform =
                     getRustDocHandle(shape.transform) !== null
-                        ? JSON.parse(JSON.stringify(shape.transform))
+                        ? snapshotRustDocProxy(shape.transform)
                         : shape.transform || [1, 0, 0, 1, 0, 0];
                 return {
                     ...shape,

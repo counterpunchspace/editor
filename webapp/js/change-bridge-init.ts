@@ -3010,11 +3010,7 @@ export async function handleCommittedChangeRefresh(
             requestCommittedEditingFontCompile(changeSource, editType, {
                 triggerNow: !deferIntermediateUndoBurstCompile,
                 skipDeferredFull: origin === 'remote' || isUndoRedoPacket,
-                waitForCompletion:
-                    origin === 'remote' ||
-                    (origin === 'local' &&
-                        isUndoRedoPacket &&
-                        !deferIntermediateUndoBurstCompile)
+                waitForCompletion: origin === 'remote'
             }));
     const localCompileContext =
         origin === 'local'
@@ -3734,6 +3730,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             const flatEntries = flattenCommittedSemanticEntries(
                 options.syncedEntries
             );
+            let touchedComponentRefs = false;
             const isDrawingContentOnly =
                 flatEntries.length > 0 &&
                 flatEntries.every((entry) => {
@@ -3753,12 +3750,23 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                         (entry.op === 'add' || entry.op === 'remove')
                     )
                         return false;
-                    return !changesComponentReferences(entry);
+                    if (changesComponentReferences(entry))
+                        touchedComponentRefs = true;
+                    return true;
                 });
             if (isDrawingContentOnly) {
                 const changedGlyphNames = collectChangedGlyphNamesFromEntries(
                     options.syncedEntries
                 );
+                if (
+                    touchedComponentRefs &&
+                    typeof prevModel.invalidateReverseComponentIndexForGlyphs ===
+                        'function'
+                ) {
+                    prevModel.invalidateReverseComponentIndexForGlyphs([
+                        ...changedGlyphNames
+                    ]);
+                }
                 const dependentGlyphNames =
                     typeof prevModel.collectComponentDependentGlyphs ===
                     'function'

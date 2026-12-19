@@ -6654,7 +6654,8 @@ class FontInfoManager {
             oldValue: unknown;
             newValue?: unknown;
         }>,
-        locationMutations: Array<() => void>
+        locationMutations: Array<() => void>,
+        skipLayerKeys?: ReadonlySet<string>
     ): void {
         type LiveLocationTarget = {
             location?: Record<string, number>;
@@ -6732,13 +6733,24 @@ class FontInfoManager {
                     !isFreeFloatingLayerRecord(layer)
                 )
                     continue;
+                if (skipLayerKeys?.has(`${glyphName}\u0000${layerId}`))
+                    continue;
                 recordLocationRewrite(
                     layer.location,
                     ['glyphs', glyphName, 'layers', layerId, 'location'],
                     (nextLoc) => {
+                        const liveLayer = (
+                            window.currentFontModel
+                                ?.findGlyph?.(glyphName)
+                                ?.findDrawingById?.(layerId) as
+                                | { data?: { location?: Record<string, number> } }
+                                | null
+                                | undefined
+                        )?.data;
+                        if (!liveLayer) return;
                         if (nextLoc !== undefined)
-                            layer.location = cloneJsonValue(nextLoc);
-                        else delete layer.location;
+                            liveLayer.location = cloneJsonValue(nextLoc);
+                        else delete liveLayer.location;
                     }
                 );
             }
@@ -6768,6 +6780,7 @@ class FontInfoManager {
             pluralLabel: 'axes',
             fallbackPrefix: 'Axis',
             onConfirm: (indicesToRemove, nextSelection) => {
+                if (window.currentFontModel !== font) return;
                 if (!this.assertAxisTopologyAllowed()) return;
                 const removedTags = [...indicesToRemove]
                     .map((i) => axes[i]?.tag)
@@ -6819,7 +6832,8 @@ class FontInfoManager {
                             : undefined;
                     },
                     changes,
-                    locationMutations
+                    locationMutations,
+                    axisRuleRemap.removedLayerKeys
                 );
                 // Drop location rewrites for variation layers being removed atomically.
                 const filteredChanges =

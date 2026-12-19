@@ -9436,18 +9436,44 @@ export class PatchSyncEngine {
         this._resetGlyphRevisionTracking();
         this._attachDoc(fontJson);
         this._isSyncing = true;
-        // Materialize a plain JS snapshot once when `fontJson` is a RustProxy
-        // so Y.Doc population reads all glyphs/layers/nodes directly without
-        // paying tens of thousands of JS Proxy traps during font open.
+        // PM-273: When `fontJson` is backed by RustDocStore, avoid materializing
+        // the entire font via `doc_to_json` + `JSON.parse`: read only non-glyph
+        // top-level keys into `fontMap`, stream glyphs one-by-one via
+        // `doc_get_path_json`, and incrementally park excess glyph Y.Docs so M
+        // WASM never holds all N live `yrs::Doc`s simultaneously.
         const initDocHandle = getRustDocHandle(fontJson);
-        const readSource: Record<string, Unsafe> =
-            typeof initDocHandle === 'number' && initDocHandle > 0
-                ? (JSON.parse(
-                      getRustDocBackend().doc_to_json(initDocHandle)
-                  ) as Record<string, Unsafe>)
-                : fontJson;
-        stampImmutableGlyphIds(readSource);
-        if (catalogFromCoreJson(readSource)) applyCloudOwnedData(readSource);
+        const isRustBackedInit =
+            typeof initDocHandle === 'number' && initDocHandle > 0;
+        let coreSource: Record<string, Unsafe>;
+        let rustGlyphCount = 0;
+        if (isRustBackedInit) {
+            const backend = getRustDocBackend();
+            coreSource = {};
+            for (const key of Object.keys(fontJson)) {
+                if (key === 'glyphs') continue;
+                const raw = backend.doc_get_path_json(
+                    initDocHandle,
+                    JSON.stringify([key])
+                );
+                if (raw) coreSource[key] = JSON.parse(raw);
+            }
+            rustGlyphCount = backend.doc_glyph_count(initDocHandle);
+            if (!Array.isArray(coreSource.glyphOrder)) {
+                try {
+                    const namesJson = backend.doc_glyph_names_json(initDocHandle);
+                    coreSource.glyphOrder = namesJson
+                        ? (JSON.parse(namesJson) as string[])
+                        : [];
+                } catch {
+                    coreSource.glyphOrder = [];
+                }
+            }
+        } else {
+            coreSource = fontJson;
+            stampImmutableGlyphIds(coreSource);
+            if (catalogFromCoreJson(coreSource))
+                applyCloudOwnedData(coreSource);
+        }
         this._destroyGlyphDocs();
         this._destroyLayoutDocs();
         this._pushApplyKind(ApplyKind.ManualEmit);
@@ -9458,14 +9484,56 @@ export class PatchSyncEngine {
                 });
                 const layoutMap = this.yDoc.getMap(LAYOUT_MAP_KEY);
                 for (const key of [...layoutMap.keys()]) layoutMap.delete(key);
-                jsonToCoreFontMap(readSource, this.fontMap);
+                jsonToCoreFontMap(coreSource, this.fontMap);
             }, USER_EDIT_ORIGIN);
             this._roomLayoutCache = undefined;
-            for (const glyph of listGlyphRecords(readSource)) {
-                sanitizeGlyphEmptyReferenceComponents(glyph);
-                const glyphId = ensureImmutableGlyphId(glyph);
-                const name = String(glyph.name || glyphId);
-                this._ensureGlyphDoc(glyphId, name, glyph);
+            if (isRustBackedInit) {
+                const backend = getRustDocBackend();
+                const glyphsProxy = Array.isArray(fontJson.glyphs)
+                    ? (fontJson.glyphs as Array<Record<string, Unsafe>>)
+                    : null;
+                for (let i = 0; i < rustGlyphCount; i += 1) {
+                    const rawGlyph = backend.doc_get_path_json(
+                        initDocHandle,
+                        `["glyphs",${i}]`
+                    );
+                    if (!rawGlyph) continue;
+                    const glyph = JSON.parse(rawGlyph) as Record<
+                        string,
+                        Unsafe
+                    >;
+                    sanitizeGlyphEmptyReferenceComponents(glyph);
+                    const hadId = typeof glyph.id === 'string' && glyph.id;
+                    const glyphId = ensureImmutableGlyphId(glyph);
+                    if (!hadId && glyphsProxy?.[i]) {
+                        glyphsProxy[i].id = glyphId;
+                    }
+                    const name = String(glyph.name || glyphId);
+                    this._ensureGlyphDoc(glyphId, name, glyph);
+                    if (
+                        this._liveGlyphLruOrder.size >
+                        PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
+                    ) {
+                        this._evictIdleLiveGlyphDocs(
+                            PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
+                        );
+                    }
+                }
+            } else {
+                for (const glyph of listGlyphRecords(coreSource)) {
+                    sanitizeGlyphEmptyReferenceComponents(glyph);
+                    const glyphId = ensureImmutableGlyphId(glyph);
+                    const name = String(glyph.name || glyphId);
+                    this._ensureGlyphDoc(glyphId, name, glyph);
+                    if (
+                        this._liveGlyphLruOrder.size >
+                        PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
+                    ) {
+                        this._evictIdleLiveGlyphDocs(
+                            PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
+                        );
+                    }
+                }
             }
         } finally {
             this._popApplyKind();
@@ -9475,7 +9543,12 @@ export class PatchSyncEngine {
         this._withGlyphModelRebuild(
             'rebaseline',
             null,
-            () => this._rehydrateEntireFontJsonFromYDoc(),
+            () =>
+                this._rehydrateEntireFontJsonFromYDoc(
+                    isRustBackedInit
+                        ? { preserveDormantExisting: true }
+                        : undefined
+                ),
             { silent: true }
         );
         // The loaded font is the documents’ starting state, not an edit: a
@@ -9484,7 +9557,7 @@ export class PatchSyncEngine {
         this._noteWholeStateDelivered(FONT_DEPS_DOCUMENT_ID);
         this._stateLoadedDocumentIds.add(FONT_CORE_DOCUMENT_ID);
         this._stateLoadedDocumentIds.add(FONT_DEPS_DOCUMENT_ID);
-        for (const glyphId of this._liveGlyphLruOrder)
+        for (const glyphId of this._glyphShards.keys())
             this._noteWholeStateDelivered(glyphDocumentId(glyphId));
         // Park excess initial glyph Y.Docs into compact encoded bytes so large
         // fonts do not retain hundreds/thousands of decoded CRDT trees in heap.
@@ -17742,6 +17815,7 @@ export class PatchSyncEngine {
                   )?.glyphCatalog
                 : undefined;
         this._pushApplyKind(ApplyKind.ManualEmit);
+        const writtenDocIds: string[] = [];
         try {
             for (const documentId of [...docsTouched]) {
                 const doc = this._requireDocForId(documentId);
@@ -17773,7 +17847,21 @@ export class PatchSyncEngine {
                     },
                     this._originForDocument(documentId, scopeInfo.origin)
                 );
+                writtenDocIds.push(documentId);
             }
+        } catch (error) {
+            // CT-129: If a later document in a multi-document commit throws,
+            // drain stranded outboxes on earlier written documents and mark
+            // them broken so partial commits never leak into later emits.
+            const err =
+                error instanceof Error ? error : new Error(String(error));
+            for (const writtenId of writtenDocIds) {
+                if (this.hasUnsentLocalUpdates(writtenId)) {
+                    this._takeOutbox(writtenId);
+                    this.markDocumentBroken(writtenId, err);
+                }
+            }
+            throw error;
         } finally {
             this._popApplyKind();
         }

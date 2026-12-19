@@ -758,7 +758,6 @@ export const cloudPluginOpenMethods = {
                 this._sparsePreviewOnly = true;
             }
 
-            const babelfontJson = JSON.stringify(hydratedFontJson);
             const bootstrapWin = window as CloudBootstrapWindow;
             bootstrapWin.__pendingCloudBridgeBootstrapDocuments = openedShards;
             bootstrapWin.__skipCloudBridgeRebindMerge = true;
@@ -930,7 +929,7 @@ export const cloudPluginOpenMethods = {
                 new CustomEvent('fontLoaded', {
                     detail: {
                         path: `cloud://${assetId}`,
-                        babelfontJson,
+                        babelfontData: hydratedFontJson,
                         sourcePlugin: this,
                         fileHandle: undefined,
                         directoryHandle: undefined

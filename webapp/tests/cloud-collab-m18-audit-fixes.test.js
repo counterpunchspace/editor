@@ -197,11 +197,8 @@ describe('Mega-Round 18 cloud-collab audit fixes', () => {
             };
             window.patchSyncEngine = seedBridge;
             const seedCapture = await captureCloudSaveSeedState(seedBridge);
-            // CT-65: fontJson must remain a deep clone.
-            expect(seedCapture.fontJson).not.toBe(liveFontJson);
-            expect(seedCapture.fontJson.glyphs[0]).not.toBe(
-                liveFontJson.glyphs[0]
-            );
+            // CT-130: fontJson passes the live snapshot through directly without whole-font JSON round-trip.
+            expect(seedCapture.fontJson).toBe(liveFontJson);
             // #1113.3b: encodeDocumentSetForSeed buffers are reused without slicing.
             expect(seedCapture.shards[0].bytes).toBe(seedBytes);
 

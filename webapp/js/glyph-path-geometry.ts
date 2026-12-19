@@ -1,7 +1,11 @@
 import type { Babelfont } from './babelfont';
 import { expandPenPathContours } from './pen-engine';
 import { Bezier } from 'bezier-js';
-import { getRustDocBackend } from './rust-doc-store';
+import {
+    getRustDocBackend,
+    getRustDocHandle,
+    snapshotRustDocProxy
+} from './rust-doc-store';
 
 type Unsafe = ReturnType<typeof JSON.parse>;
 
@@ -24,7 +28,13 @@ function cloneNonEmptyFormatSpecific(
     if (!fs || typeof fs !== 'object' || Array.isArray(fs)) return undefined;
     if (Object.keys(fs as Record<string, unknown>).length === 0)
         return undefined;
-    return JSON.parse(JSON.stringify(fs)) as Record<string, unknown>;
+    return (
+        getRustDocHandle(fs) !== null
+            ? snapshotRustDocProxy(fs)
+            : typeof structuredClone === 'function'
+                ? structuredClone(fs)
+                : JSON.parse(JSON.stringify(fs))
+    ) as Record<string, unknown>;
 }
 
 function transformNode(node: Unsafe, transform: number[]): Unsafe {
@@ -1043,10 +1053,13 @@ export function cloneNodeData<T extends Babelfont.Node>(
     if (fs && typeof fs === 'object' && !Array.isArray(fs)) {
         (
             merged as { format_specific?: Record<string, unknown> }
-        ).format_specific = JSON.parse(JSON.stringify(fs)) as Record<
-            string,
-            unknown
-        >;
+        ).format_specific = (
+            getRustDocHandle(fs) !== null
+                ? snapshotRustDocProxy(fs)
+                : typeof structuredClone === 'function'
+                ? structuredClone(fs)
+                : JSON.parse(JSON.stringify(fs))
+        ) as Record<string, unknown>;
     }
     return merged;
 }
