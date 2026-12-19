@@ -8599,8 +8599,6 @@ class GlyphCanvas {
         if (state.kind === 'idle') return;
         const { session } = state;
         const expectedFont = window.fontManager?.currentFont ?? null;
-        const expectedFontModel =
-            expectedFont?.fontModel ?? window.currentFontModel ?? null;
         const expectedBridge = window.patchSyncEngine ?? null;
         this.cancelLiveKerningPreview({ clearOverlay: false });
         const finalValue = session.targetValue;
@@ -8699,8 +8697,6 @@ class GlyphCanvas {
                     const activeBridge = window.patchSyncEngine ?? null;
                     if (
                         (expectedFont && activeFont !== expectedFont) ||
-                        (expectedFontModel &&
-                            activeFontModel !== expectedFontModel) ||
                         (expectedBridge && activeBridge !== expectedBridge)
                     ) {
                         revertOverlayToAuthoritative();
