@@ -7323,9 +7323,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 (names: string[]) => {
                                     const raw = (
                                         window as any
-                                    ).patchSyncEngine?.getYValue?.(
+                                    ).patchSyncEngine?.getYValue?.([
                                         'glyphOrder'
-                                    );
+                                    ]);
                                     const order: string[] = Array.isArray(raw)
                                         ? raw
                                         : typeof raw?.toArray === 'function'

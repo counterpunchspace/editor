@@ -6581,6 +6581,14 @@ export class OutlineEditor {
                   : typeof drawingModel.toJSON === 'function'
                     ? (drawingModel.toJSON() as Babelfont.Layer)
                     : null;
+        if (
+            policy.reconcileFromStored.width &&
+            storedJson &&
+            typeof storedJson.width === 'number' &&
+            Number.isFinite(storedJson.width)
+        ) {
+            currentDrawingData.width = storedJson.width;
+        }
         if (policy.reconcileFromStored.anchors && storedJson) {
             currentDrawingData.anchors = Array.isArray(storedJson.anchors)
                 ? cloneJsonValue(storedJson.anchors)

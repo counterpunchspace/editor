@@ -84,8 +84,7 @@ export function resolveWorkingDrawingWritePolicy(
         !input.isDraggingComponent &&
         !hasSelectedAnchors;
 
-    const writeGuides =
-        effectiveDragType === 'guide' || hasAuth('guides');
+    const writeGuides = effectiveDragType === 'guide' || hasAuth('guides');
 
     let writeAnchors: boolean;
     if (hasAuth('anchors')) {
@@ -103,10 +102,13 @@ export function resolveWorkingDrawingWritePolicy(
         writeAnchors = true;
     }
 
-    const writeMetrics = !isPointOnlyDrag;
+    const isNonDragMetricsPreserve =
+        effectiveDragType === null &&
+        !input.selectedSidebearingSide &&
+        !hasAuth('width');
+    const writeMetrics = !isPointOnlyDrag && !isNonDragMetricsPreserve;
     const writeShapes = true;
-    const writeFormatSpecific =
-        !isPointOnlyDrag || hasAuth('format_specific');
+    const writeFormatSpecific = !isPointOnlyDrag || hasAuth('format_specific');
 
     const reconcileAnchorsOnPendingRemote =
         pendingRemote &&
@@ -130,7 +132,9 @@ export function resolveWorkingDrawingWritePolicy(
             (effectiveDragType === 'transform' && !hasSelectedGeometry));
 
     const reconcileFromStored: WorkingDrawingReconcileFields = {
-        width: pendingRemote && effectiveDragType !== 'sidebearing',
+        width:
+            (pendingRemote && effectiveDragType !== 'sidebearing') ||
+            (effectiveDragType === null && !writeMetrics),
         shapes: reconcileShapesOnPendingRemote,
         anchors:
             reconcileAnchorsOnPendingRemote ||

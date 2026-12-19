@@ -40,20 +40,30 @@ describe('PM-275: resolveWorkingDrawingWritePolicy truth table', () => {
         });
     });
 
-    test('point-only keyboard nudge (PM-268/b/c/d) reconciles anchors & guides without clobbering', () => {
+    test('point-only keyboard nudge (PM-268/b/c/d + FH-217d/218) reconciles width, anchors & guides without clobbering', () => {
         const policy = resolveWorkingDrawingWritePolicy({
             ...baseInput,
             dragType: null,
             selectedPointCount: 1
         });
-        expect(policy.writeMetrics).toBe(true);
+        expect(policy.writeMetrics).toBe(false);
         expect(policy.writeShapes).toBe(true);
         expect(policy.writeAnchors).toBe(false);
         expect(policy.writeGuides).toBe(false);
         expect(policy.reconcileFromStored.anchors).toBe(true);
         expect(policy.reconcileFromStored.guides).toBe(true);
-        expect(policy.reconcileFromStored.width).toBe(false);
+        expect(policy.reconcileFromStored.width).toBe(true);
         expect(policy.reconcileFromStored.shapes).toBe(false);
+    });
+
+    test('keyboard sidebearing nudge (dragType: null, selectedSidebearingSide set) writes metrics', () => {
+        const policy = resolveWorkingDrawingWritePolicy({
+            ...baseInput,
+            dragType: null,
+            selectedSidebearingSide: 'right'
+        });
+        expect(policy.writeMetrics).toBe(true);
+        expect(policy.reconcileFromStored.width).toBe(false);
     });
 
     test('anchor-only drag reconciles remote shapes & width, writes anchors', () => {
@@ -135,7 +145,11 @@ describe('PM-275: resolveWorkingDrawingWritePolicy truth table', () => {
         const policy = resolveWorkingDrawingWritePolicy({
             ...baseInput,
             dragType: null,
-            authoritativeOptionalFields: ['anchors', 'guides', 'format_specific']
+            authoritativeOptionalFields: [
+                'anchors',
+                'guides',
+                'format_specific'
+            ]
         });
         expect(policy.writeAnchors).toBe(true);
         expect(policy.writeGuides).toBe(true);
@@ -148,8 +162,23 @@ describe('PM-275: resolveWorkingDrawingWritePolicy truth table', () => {
         const font = new Font({
             format_version: 3,
             upm: 1000,
-            axes: [{ name: { dflt: 'Weight' }, tag: 'wght', min: 400, default: 400, max: 700 }],
-            masters: [{ id: 'M1', name: { dflt: 'Regular' }, location: { wght: 400 }, metrics: {} }],
+            axes: [
+                {
+                    name: { dflt: 'Weight' },
+                    tag: 'wght',
+                    min: 400,
+                    default: 400,
+                    max: 700
+                }
+            ],
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
             glyphs: [
                 {
                     name: 'a',
@@ -159,7 +188,7 @@ describe('PM-275: resolveWorkingDrawingWritePolicy truth table', () => {
                     layers: [
                         {
                             id: 'M1',
-                            width: 500,
+                            width: 561,
                             master: { type: 'DefaultForMaster', master: 'M1' },
                             shapes: [
                                 {
@@ -172,7 +201,12 @@ describe('PM-275: resolveWorkingDrawingWritePolicy truth table', () => {
                                 }
                             ],
                             anchors: [{ name: 'top', x: 180, y: 550 }],
-                            guides: [{ name: 'pm275-guide', pos: { x: 40, y: 0, angle: 90 } }]
+                            guides: [
+                                {
+                                    name: 'pm275-guide',
+                                    pos: { x: 40, y: 0, angle: 90 }
+                                }
+                            ]
                         }
                     ],
                     exported: true
@@ -188,9 +222,11 @@ describe('PM-275: resolveWorkingDrawingWritePolicy truth table', () => {
         editor.selectedSidebearingHandle = null;
         editor.pendingRemoteRefreshAfterDrag = false;
 
-        // Stale working copy missing the direct-model anchor/guide update
+        // Stale working copy missing the direct-model width/anchor/guide update
+        // (reproduces Cycle 34 Seed 34002 FH-217d + FH-218: Set sidebearing
+        // wrote width=561, then point-only ArrowRight flushed with stale width=546).
         const workingCopy = {
-            width: 500,
+            width: 546,
             shapes: [
                 {
                     nodes: [
@@ -210,7 +246,11 @@ describe('PM-275: resolveWorkingDrawingWritePolicy truth table', () => {
         });
 
         expect(drawingModel.toJSON().shapes[0].nodes[0].x).toBe(10);
-        expect(drawingModel.toJSON().anchors).toEqual([{ name: 'top', x: 180, y: 550 }]);
+        expect(drawingModel.toJSON().width).toBe(561);
+        expect(workingCopy.width).toBe(561);
+        expect(drawingModel.toJSON().anchors).toEqual([
+            { name: 'top', x: 180, y: 550 }
+        ]);
         expect(drawingModel.toJSON().guides).toEqual([
             { name: 'pm275-guide', pos: { x: 40, y: 0, angle: 90 } }
         ]);
