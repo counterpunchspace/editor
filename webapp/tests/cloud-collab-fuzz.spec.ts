@@ -38414,12 +38414,12 @@ test.describe('cloud collaboration fuzz', () => {
                                 if (drawing.is_background) continue;
                                 drawing.addPath({
                                     nodes: [
-                                        { x: 60, y: 0, nodetype: 'Line' },
-                                        { x: 360, y: 0, nodetype: 'Line' },
-                                        { x: 360, y: 180, nodetype: 'Line' },
-                                        { x: 200, y: 180, nodetype: 'Line' },
-                                        { x: 200, y: 460, nodetype: 'Line' },
-                                        { x: 60, y: 460, nodetype: 'Line' }
+                                        { x: 420, y: 0, nodetype: 'Line' },
+                                        { x: 720, y: 0, nodetype: 'Line' },
+                                        { x: 720, y: 180, nodetype: 'Line' },
+                                        { x: 560, y: 180, nodetype: 'Line' },
+                                        { x: 560, y: 460, nodetype: 'Line' },
+                                        { x: 420, y: 460, nodetype: 'Line' }
                                     ],
                                     closed: true
                                 });
