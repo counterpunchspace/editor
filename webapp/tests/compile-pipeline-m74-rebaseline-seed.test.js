@@ -240,7 +240,8 @@ describe('CW-230: concurrent CT-186 resetWorkerDocumentTracking during fullFontC
             expect(alertSpy).not.toHaveBeenCalled();
             expect(writtenChunks).toEqual([new Uint8Array([9, 8, 7])]);
             expect(seedCount).toBe(2);
-            expect(realFullCompiler.workerDocCacheState.kind).toBe('ready');
+            // Export releases the isolated worker in finally, returning to 'unseeded'.
+            expect(realFullCompiler.workerDocCacheState.kind).toBe('unseeded');
         } finally {
             alertSpy.mockRestore();
             window.fontManager = origFontManager;

@@ -472,6 +472,7 @@ describe('GA-1: station reinterpolate stale-context and write-guard safety', () 
             assertLocalWriteAllowed: jest.fn()
         };
 
+        window.fontManager = fontManager;
         window.currentFontModel = fontA;
         window.patchSyncEngine = bridge;
 
@@ -636,6 +637,7 @@ describe('GA-1: station reinterpolate stale-context and write-guard safety', () 
             })
         };
 
+        window.fontManager = fontManager;
         window.currentFontModel = fontA;
         window.patchSyncEngine = bridge;
         window.glyphCanvas = {
@@ -813,6 +815,7 @@ describe('GA-1: station reinterpolate stale-context and write-guard safety', () 
             kerning: new Map()
         };
 
+        window.fontManager = fontManager;
         window.currentFontModel = fontA;
         window.patchSyncEngine = bridge;
         window.fontManager = {
@@ -924,6 +927,7 @@ describe('GA-1: station reinterpolate stale-context and write-guard safety', () 
             })
         };
 
+        window.fontManager = fontManager;
         window.currentFontModel = fontA;
         window.patchSyncEngine = bridge;
         window.fontManager = {

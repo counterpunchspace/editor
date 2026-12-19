@@ -2153,14 +2153,16 @@ class FontInfoManager {
         const hasVisiblePrefixes = filterList(
             prefixesList,
             this.prefixListItems,
-            (key) => matchesAllTerms(`${key} ${this.prefixCodeData.get(key) || ''}`)
+            (key) =>
+                matchesAllTerms(`${key} ${this.prefixCodeData.get(key) || ''}`)
         );
         const hasVisibleClasses = filterList(
             classesList,
             this.classListItems,
             (key) =>
-                matchesAllTerms(`${key} ${this.classCodeData.get(key) || ''}`) ||
-                matchingClasses.has(key)
+                matchesAllTerms(
+                    `${key} ${this.classCodeData.get(key) || ''}`
+                ) || matchingClasses.has(key)
         );
         const hasVisibleFeatures = filterList(
             featuresList,
@@ -6739,14 +6741,19 @@ class FontInfoManager {
                     layer.location,
                     ['glyphs', glyphName, 'layers', layerId, 'location'],
                     (nextLoc) => {
-                        const liveLayer = (
-                            window.currentFontModel
-                                ?.findGlyph?.(glyphName)
-                                ?.findDrawingById?.(layerId) as
-                                | { data?: { location?: Record<string, number> } }
-                                | null
-                                | undefined
-                        )?.data;
+                        const liveLayer =
+                            (
+                                window.currentFontModel
+                                    ?.findGlyph?.(glyphName)
+                                    ?.findDrawingById?.(layerId) as
+                                    | {
+                                          data?: {
+                                              location?: Record<string, number>;
+                                          };
+                                      }
+                                    | null
+                                    | undefined
+                            )?.data ?? layer;
                         if (!liveLayer) return;
                         if (nextLoc !== undefined)
                             liveLayer.location = cloneJsonValue(nextLoc);

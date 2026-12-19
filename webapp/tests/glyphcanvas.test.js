@@ -599,7 +599,7 @@ describe('GlyphCanvas initialization', () => {
             y: 0,
             toJSON() {}
         });
-        canvas.container.getBoundingClientRect = () => ({
+        const containerRect = () => ({
             width: 800,
             height: 600,
             top: 80,
@@ -610,6 +610,9 @@ describe('GlyphCanvas initialization', () => {
             y: 80,
             toJSON() {}
         });
+        canvas.container.getBoundingClientRect = containerRect;
+        if (canvas.primarySlot)
+            canvas.primarySlot.getBoundingClientRect = containerRect;
         canvas.propertyPanel.classList.remove('hidden');
         canvas.propertyPanel.getBoundingClientRect = () => ({
             width: 800,
@@ -647,7 +650,7 @@ describe('GlyphCanvas initialization', () => {
             y: 0,
             toJSON() {}
         });
-        canvas.container.getBoundingClientRect = () => ({
+        const containerRect = () => ({
             width: 800,
             height: 600,
             top: 80,
@@ -658,6 +661,9 @@ describe('GlyphCanvas initialization', () => {
             y: 80,
             toJSON() {}
         });
+        canvas.container.getBoundingClientRect = containerRect;
+        if (canvas.primarySlot)
+            canvas.primarySlot.getBoundingClientRect = containerRect;
         const editorView = document.createElement('div');
         editorView.id = 'view-editor';
         editorView.getBoundingClientRect = () => ({
@@ -2025,7 +2031,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 'RSB: 10',
                 'RIGHT RIGHT 20',
                 'right',
-                {
+                expect.objectContaining({
                     changedDrawingTargets: [
                         { glyphName: 'l', layerId: 'layer-1' },
                         { glyphName: 'n', layerId: 'layer-1' },
@@ -2038,7 +2044,7 @@ describe('GlyphCanvas onMouseUp', () => {
                         { glyphName: 'n', layerId: 'layer-1' },
                         { glyphName: 'a', layerId: 'layer-1' }
                     ]
-                },
+                }),
                 {
                     editSource: 'mouse-drag-sidebearing',
                     changeSource: 'keyboard-sidebearing',
@@ -2158,14 +2164,15 @@ describe('GlyphCanvas onMouseUp', () => {
             ).toBeLessThan(saveDrawingDataSpy.mock.invocationCallOrder[0]);
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
                 'mouse-drag-sidebearing',
-                'layer-1'
+                'layer-1',
+                { skipDirtyIndicator: true, suppressCompile: true }
             );
             expect(syncSpy).toHaveBeenCalledWith(
                 'Set RSB',
                 'RSB: 10',
                 'RIGHT 20',
                 null,
-                {
+                expect.objectContaining({
                     changedDrawingTargets: [
                         { glyphName: 'l', layerId: 'layer-1' }
                     ],
@@ -2174,7 +2181,7 @@ describe('GlyphCanvas onMouseUp', () => {
                     workerReplayTargets: [
                         { glyphName: 'l', layerId: 'layer-1' }
                     ]
-                },
+                }),
                 {
                     editSource: 'mouse-drag-sidebearing',
                     changeSource: 'keyboard-sidebearing',
@@ -3079,7 +3086,8 @@ describe('GlyphCanvas onMouseUp', () => {
 
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
                 'mouse-drag-outline',
-                'layer-1'
+                'layer-1',
+                { skipDirtyIndicator: true, suppressCompile: true }
             );
             expect(syncSpy).toHaveBeenCalledWith(
                 'Drag point',
@@ -3248,7 +3256,8 @@ describe('GlyphCanvas onMouseUp', () => {
 
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
                 'mouse-drag-outline',
-                'layer-1'
+                'layer-1',
+                { skipDirtyIndicator: true, suppressCompile: true }
             );
             expect(syncSpy).not.toHaveBeenCalled();
             expect(window.changeBridge.endTransaction).toHaveBeenCalled();
@@ -3327,7 +3336,8 @@ describe('GlyphCanvas onMouseUp', () => {
 
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
                 'mouse-drag-outline',
-                'layer-1'
+                'layer-1',
+                { skipDirtyIndicator: true, suppressCompile: true }
             );
             expect(syncSpy).toHaveBeenCalledWith(
                 'Drag point',
@@ -3743,7 +3753,8 @@ describe('GlyphCanvas onMouseUp', () => {
 
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
                 'mouse-drag-outline',
-                'layer-1'
+                'layer-1',
+                { skipDirtyIndicator: true, suppressCompile: true }
             );
             expect(syncSpy).toHaveBeenCalledWith(
                 'Drag point',
@@ -3947,13 +3958,14 @@ describe('GlyphCanvas onMouseUp', () => {
             canvas.outlineEditor._hasMoved = true;
             await canvas.outlineEditor.onMouseUp({ clientX: 13, clientY: 23 });
 
-            expect(applyMetricsKeysSpy).toHaveBeenCalledTimes(2);
+            expect(applyMetricsKeysSpy).toHaveBeenCalledTimes(1);
             expect(saveDrawingDataSpy).toHaveBeenCalledTimes(1);
             expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
             expect(saveDrawingDataSpy).toHaveBeenNthCalledWith(
                 1,
                 'mouse-drag-outline',
-                'layer-1'
+                'layer-1',
+                { skipDirtyIndicator: true, suppressCompile: true }
             );
             expect(canvas.viewportManager.panX).toBe(100);
         } finally {
@@ -4024,7 +4036,8 @@ describe('GlyphCanvas onMouseUp', () => {
 
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
                 'mouse-drag-outline',
-                'layer-1'
+                'layer-1',
+                { skipDirtyIndicator: true, suppressCompile: true }
             );
             expect(syncSpy).toHaveBeenCalledWith(
                 'Drag point',
@@ -18478,7 +18491,17 @@ describe('Text-mode kerning property panel', () => {
         expect(canvas.textModeKerningDraftPairKey).toBe('A\u0000@VSecond');
 
         fontModel.stations[0].kerning['A:@VSecond'] = -70;
-        window.dispatchEvent(new CustomEvent('fontModelSync'));
+        const rafSpy = jest
+            .spyOn(global, 'requestAnimationFrame')
+            .mockImplementation((cb) => {
+                cb(0);
+                return 1;
+            });
+        try {
+            window.dispatchEvent(new CustomEvent('fontModelSync'));
+        } finally {
+            rafSpy.mockRestore();
+        }
 
         expect(canvas.textModeKerningDraftPairKey).toBeNull();
         expect(canvas.textModeKerningDraftValue).toBeNull();
@@ -20305,9 +20328,9 @@ describe('OutlineEditor exact selected layers', () => {
         stationToggle.click();
 
         expect(selectDrawingSpy).not.toHaveBeenCalled();
-        expect(
-            canvas.outlineEditor.isDrawingLinked('master-layer', 'A')
-        ).toBe(false);
+        expect(canvas.outlineEditor.isDrawingLinked('master-layer', 'A')).toBe(
+            false
+        );
         expect(canvas.outlineEditor.isDrawingLinked('brace-layer', 'A')).toBe(
             true
         );
@@ -20329,9 +20352,9 @@ describe('OutlineEditor exact selected layers', () => {
 
         summaryToggle.click();
 
-        expect(
-            canvas.outlineEditor.isDrawingLinked('master-layer', 'A')
-        ).toBe(false);
+        expect(canvas.outlineEditor.isDrawingLinked('master-layer', 'A')).toBe(
+            false
+        );
         expect(canvas.outlineEditor.isDrawingLinked('brace-layer', 'A')).toBe(
             false
         );
@@ -21406,6 +21429,8 @@ describe('OutlineEditor exact selected layers', () => {
             .mockResolvedValue();
         const originalFontModel = window.currentFontModel;
         const originalPatchSyncEngine = window.patchSyncEngine;
+        const originalWindowFontManager = window.fontManager;
+        window.fontManager = fontManager;
         const applyLocalGeneratedYjsUpdateSpy = jest.fn();
         const rustBatchSpy = jest
             .spyOn(fontManager, 'buildWorkerReinterpolateStationDrawingsBatch')
@@ -21485,6 +21510,7 @@ describe('OutlineEditor exact selected layers', () => {
         } finally {
             window.currentFontModel = originalFontModel;
             window.patchSyncEngine = originalPatchSyncEngine;
+            window.fontManager = originalWindowFontManager;
             rustBatchSpy.mockRestore();
             dirtySpy.mockRestore();
         }
@@ -21494,6 +21520,8 @@ describe('OutlineEditor exact selected layers', () => {
         const font = makeComponentFont();
         const originalFontModel = window.currentFontModel;
         const originalPatchSyncEngine = window.patchSyncEngine;
+        const originalWindowFontManager = window.fontManager;
+        window.fontManager = fontManager;
         const applyLocalGeneratedYjsUpdateSpy = jest.fn();
         const rustBatchSpy = jest
             .spyOn(fontManager, 'buildWorkerReinterpolateStationDrawingsBatch')
@@ -21517,6 +21545,7 @@ describe('OutlineEditor exact selected layers', () => {
         } finally {
             window.currentFontModel = originalFontModel;
             window.patchSyncEngine = originalPatchSyncEngine;
+            window.fontManager = originalWindowFontManager;
             rustBatchSpy.mockRestore();
         }
     });

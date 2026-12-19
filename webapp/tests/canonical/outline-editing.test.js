@@ -2041,7 +2041,9 @@ describe('Outline Editing canonical behavior', () => {
                 cancelable: true
             })
         );
-        expect(move).toHaveBeenCalledWith(100, 0, false);
+        expect(move).toHaveBeenCalledWith(100, 0, false, {
+            useVisibleDragScope: true
+        });
 
         button.dispatchEvent(
             new KeyboardEvent('keydown', {
@@ -2088,7 +2090,9 @@ describe('Outline Editing canonical behavior', () => {
                 ...overrides
             });
         await key({ key: 'ArrowRight', shiftKey: true });
-        expect(move).toHaveBeenCalledWith(100, 0, false);
+        expect(move).toHaveBeenCalledWith(100, 0, false, {
+            useVisibleDragScope: true
+        });
         expect(cycle).not.toHaveBeenCalled();
         await key({});
         expect(cycle).toHaveBeenCalledWith(true);

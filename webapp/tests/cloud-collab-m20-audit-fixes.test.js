@@ -125,8 +125,8 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
             });
             expect(bridge.encodeDocumentSetForSeed).not.toHaveBeenCalled();
             expect(reused.shards).toBe(preEncodedShards);
-            // CT-65: fontJson is still a deep clone.
-            expect(reused.fontJson).not.toBe(snapshot);
+            // CT-130: fontJson is passed through without redundant JSON clone.
+            expect(reused.fontJson).toBe(snapshot);
             expect(reused.fontJson).toEqual(snapshot);
 
             // CT-90: if changeVersion moved after prepareToSeed, re-encode!

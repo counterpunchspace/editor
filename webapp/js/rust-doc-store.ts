@@ -600,8 +600,7 @@ export function runRustCascadeWithDiffOp<Args extends unknown[]>(
 ): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
     return runRustCascadeWithDiff(handle, (backend) => {
         const fn = backend[method] as
-            | ((handle: number, ...a: Args) => string | undefined)
-            | undefined;
+            ((handle: number, ...a: Args) => string | undefined) | undefined;
         return typeof fn === 'function' ? fn(handle, ...args) : undefined;
     });
 }
@@ -1063,8 +1062,22 @@ function readValueOrProxy(
         if (path.length === 3 && (path[2] === 'id' || path[2] === 'category')) {
             const win = getDocReadWindow(backend, handle);
             const cachedGlyph = win.glyphs.get(path[1]);
-            if (cachedGlyph !== undefined) return cachedGlyph[path[2]];
-            return backend.doc_get_str(handle, encodePath(path));
+            if (cachedGlyph !== undefined) {
+                const cachedVal = cachedGlyph[path[2]];
+                if (
+                    cachedVal === null ||
+                    cachedVal === undefined ||
+                    typeof cachedVal !== 'object'
+                )
+                    return cachedVal;
+                return Array.isArray(cachedVal)
+                    ? createRustDocArrayProxy(backend, handle, path)
+                    : createRustDocObjectProxy(backend, handle, path);
+            }
+            const strVal = backend.doc_get_str(handle, encodePath(path));
+            if (strVal !== undefined || path[2] === 'id') return strVal;
+            // `category` can be an object (`{ Custom: "..." }`); fall through
+            // to `doc_value_kind` so object categories return a live proxy.
         }
     }
     const cached = readCachedPlainAtPath(backend, handle, path);
@@ -1169,7 +1182,10 @@ function patchReadWindowAfterGlyphWrite(
                                     parent as Record<string | number, unknown>
                                 )[lastKey];
                             }
-                        } else if (value === null || typeof value !== 'object') {
+                        } else if (
+                            value === null ||
+                            typeof value !== 'object'
+                        ) {
                             (parent as Record<string | number, unknown>)[
                                 lastKey
                             ] = value;
@@ -1235,7 +1251,13 @@ function patchReadWindowAfterGlyphWrite(
             }
             win.rev = nextRev;
         } else {
-            evictSmallMetaKeyFromReadWindow(backend, handle, win, path, nextRev);
+            evictSmallMetaKeyFromReadWindow(
+                backend,
+                handle,
+                win,
+                path,
+                nextRev
+            );
         }
     }
 }
@@ -1839,22 +1861,16 @@ function createRustDocArrayProxy(
             }
             if (prop === 'unshift') {
                 return (...items: unknown[]) =>
-                    mutateArrayAndSync(
-                        () => {
-                            backend.doc_array_splice_json(
-                                handle,
-                                getPJson(),
-                                0,
-                                0,
-                                JSON.stringify(items)
-                            );
-                            return getArrayLengthFast(
-                                backend,
-                                handle,
-                                basePath
-                            );
-                        }
-                    );
+                    mutateArrayAndSync(() => {
+                        backend.doc_array_splice_json(
+                            handle,
+                            getPJson(),
+                            0,
+                            0,
+                            JSON.stringify(items)
+                        );
+                        return getArrayLengthFast(backend, handle, basePath);
+                    });
             }
             if (prop === 'splice') {
                 return (
@@ -2252,8 +2268,7 @@ export function hydrateLocalGlyphsFromSharedWorkerInRust(
 export function unwrapRustDocProxiesForStructuredClone<T>(value: T): T {
     if (value === null || value === undefined || typeof value !== 'object')
         return value;
-    if (getRustDocHandle(value) !== null)
-        return snapshotRustDocProxy(value);
+    if (getRustDocHandle(value) !== null) return snapshotRustDocProxy(value);
     if (
         ArrayBuffer.isView(value) ||
         value instanceof ArrayBuffer ||

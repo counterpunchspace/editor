@@ -364,9 +364,25 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
                             read: async () => {
                                 reads += 1;
                                 if (reads === 1) {
+                                    const receiptFrame = encodePackFrame({
+                                        type: PACK_FRAME_TYPE.RECEIPT,
+                                        shardId: 'glyph:g1',
+                                        payload: Uint8Array.from(
+                                            Buffer.from(
+                                                JSON.stringify({
+                                                    shardId: 'glyph:g1',
+                                                    throughLogId: 1
+                                                }),
+                                                'utf8'
+                                            )
+                                        )
+                                    });
                                     return {
                                         done: false,
-                                        value: encodePackBody([shardFrame])
+                                        value: encodePackBody([
+                                            shardFrame,
+                                            receiptFrame
+                                        ])
                                     };
                                 }
                                 throw new Error('mid-stream reset');

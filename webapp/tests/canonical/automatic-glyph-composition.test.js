@@ -2429,7 +2429,8 @@ describe('Automatic component editing canonical behavior', () => {
             ).not.toHaveBeenCalled();
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
                 'mouse-drag-anchor',
-                'A0'
+                'A0',
+                { skipDirtyIndicator: true, suppressCompile: true }
             );
             expect(refreshGlyphsAfterModelBatchSpy).not.toHaveBeenCalled();
             expect(
@@ -2503,7 +2504,8 @@ describe('Automatic component editing canonical behavior', () => {
             // funnel, so the old separate downstream-sync calls are not issued.
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
                 'mouse-drag-anchor',
-                'A0'
+                'A0',
+                { skipDirtyIndicator: true, suppressCompile: true }
             );
             expect(refreshGlyphsAfterModelBatchSpy).not.toHaveBeenCalled();
             expect(

@@ -5158,7 +5158,7 @@ export class GlyphCanvasRenderer {
         );
         const showMeasurement =
             this.glyphCanvas.measurementTool.shouldDrawVisuals();
-        const penHud = this.glyphCanvas.outlineEditor.activePenHud;
+        const penHud = this.glyphCanvas.outlineEditor?.activePenHud;
         if (!showPreviewGuide && !showMeasurement && !penHud) return;
         this.ctx.save();
         this.ctx.setTransform(1, 0, 0, 1, 0, 0);

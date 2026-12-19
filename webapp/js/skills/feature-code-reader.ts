@@ -6,11 +6,25 @@
  */
 
 import type { FeaturesDocument } from './managed-features';
-import { DIGITS } from './languages-model';
 
 export type FigureSetKey = 'lf' | 'tf' | 'osf' | 'tosf';
 export type FigureWidth = 'proportional' | 'tabular';
 export type FigureHeight = 'lining' | 'oldstyle';
+
+// Keep local copy to avoid circular import with languages-model.ts (which
+// imports parseFontFeatures from this module at top level).
+const DIGITS = [
+    'zero',
+    'one',
+    'two',
+    'three',
+    'four',
+    'five',
+    'six',
+    'seven',
+    'eight',
+    'nine'
+] as const;
 
 const DIGIT_SET = new Set<string>(DIGITS);
 
@@ -403,10 +417,34 @@ function analyzeFigureFeatures(
               link: 'sameWidthAs';
           }
     > = [
-        { tag: 'tnum', dim: 'width', srcVal: 'proportional', dstVal: 'tabular', link: 'sameHeightAs' },
-        { tag: 'pnum', dim: 'width', srcVal: 'tabular', dstVal: 'proportional', link: 'sameHeightAs' },
-        { tag: 'onum', dim: 'height', srcVal: 'lining', dstVal: 'oldstyle', link: 'sameWidthAs' },
-        { tag: 'lnum', dim: 'height', srcVal: 'oldstyle', dstVal: 'lining', link: 'sameWidthAs' }
+        {
+            tag: 'tnum',
+            dim: 'width',
+            srcVal: 'proportional',
+            dstVal: 'tabular',
+            link: 'sameHeightAs'
+        },
+        {
+            tag: 'pnum',
+            dim: 'width',
+            srcVal: 'tabular',
+            dstVal: 'proportional',
+            link: 'sameHeightAs'
+        },
+        {
+            tag: 'onum',
+            dim: 'height',
+            srcVal: 'lining',
+            dstVal: 'oldstyle',
+            link: 'sameWidthAs'
+        },
+        {
+            tag: 'lnum',
+            dim: 'height',
+            srcVal: 'oldstyle',
+            dstVal: 'lining',
+            link: 'sameWidthAs'
+        }
     ];
     for (const rule of figureTagRules) {
         for (const [srcSuf, dstSuf] of digitPairs(rule.tag)) {

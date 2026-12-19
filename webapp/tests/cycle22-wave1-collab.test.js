@@ -13,7 +13,7 @@ function makePenContourShape() {
         Path: {
             closed: false,
             nodes: [
-                { x: 0, y: 0, nodetype: 'Line' },
+                { x: 0, y: 0, nodetype: 'Move' },
                 { x: 200, y: 0, nodetype: 'Line' }
             ],
             format_specific: {
@@ -152,7 +152,9 @@ describe('Cycle 22 Wave 1 TS fixes', () => {
                 'Edit pen handle',
                 'pen-drag'
             );
-            expect(oe.flushPendingRemoteRefreshAfterDrag).not.toHaveBeenCalled();
+            expect(
+                oe.flushPendingRemoteRefreshAfterDrag
+            ).not.toHaveBeenCalled();
             resolveCommit();
             await done;
             expect(clearSpy).toHaveBeenCalled();
@@ -190,29 +192,61 @@ describe('Cycle 22 Wave 1 TS fixes', () => {
     });
 
     test('CT-87 & PM-161: thickness drag checks write permission and falls back when selectedPenPointIds are stale', () => {
-        const drawingData = {
-            isInterpolated: false,
-            shapes: [makePenContourShape()]
-        };
-        const oe = makeStubOutlineEditor({
-            selectedPenPointIds: new Set(['0:stale-id']),
-            getCurrentDrawingDataFromStack: () => drawingData,
-            checkOutlineWriteAllowed: jest.fn(() => false)
-        });
-        const ev = { clientX: 10, clientY: 10, altKey: false };
-        // Stale selection is cleared and falls back to all handles, then blocked by read-only check.
-        expect(oe.handlePenEditMouseDown(ev)).toBe(false);
-        expect(oe.selectedPenPointIds.size).toBe(0);
-        expect(oe.checkOutlineWriteAllowed).toHaveBeenCalledWith(
-            'Adjust pen thickness'
-        );
-        expect(oe.activePenThicknessDrag).toBeNull();
+        const penEngine = require('../js/pen-engine');
+        const evalSpy = jest
+            .spyOn(penEngine, 'evaluatePenPath')
+            .mockReturnValue({
+                contours: [],
+                handles: [
+                    {
+                        id: 'pp-1',
+                        segmentIndex: 0,
+                        t: 0.5,
+                        cx: 100,
+                        cy: 0,
+                        lx: 100,
+                        ly: 20,
+                        rx: 100,
+                        ry: -20,
+                        leftWidth: 20,
+                        rightWidth: 20,
+                        angleDeg: 0,
+                        nx: 0,
+                        ny: 1
+                    }
+                ]
+            });
+        try {
+            const drawingData = {
+                isInterpolated: false,
+                shapes: [makePenContourShape()]
+            };
+            const oe = makeStubOutlineEditor({
+                selectedPenPointIds: new Set(['0:stale-id']),
+                getCurrentDrawingDataFromStack: () => drawingData,
+                transformMouseToComponentSpace: () => ({
+                    glyphX: 500,
+                    glyphY: 500
+                }),
+                checkOutlineWriteAllowed: jest.fn(() => false)
+            });
+            const ev = { clientX: 10, clientY: 10, altKey: false };
+            // Stale selection is cleared and falls back to all handles, then blocked by read-only check.
+            expect(oe.handlePenEditMouseDown(ev)).toBe(false);
+            expect(oe.selectedPenPointIds.size).toBe(0);
+            expect(oe.checkOutlineWriteAllowed).toHaveBeenCalledWith(
+                'Adjust pen thickness'
+            );
+            expect(oe.activePenThicknessDrag).toBeNull();
 
-        // When write is allowed, thickness drag starts with all handles.
-        oe.checkOutlineWriteAllowed.mockReturnValue(true);
-        expect(oe.handlePenEditMouseDown(ev)).toBe(true);
-        expect(oe.activePenThicknessDrag).not.toBeNull();
-        expect(oe.activePenThicknessDrag.entries.length).toBeGreaterThan(0);
+            // When write is allowed, thickness drag starts with all handles.
+            oe.checkOutlineWriteAllowed.mockReturnValue(true);
+            expect(oe.handlePenEditMouseDown(ev)).toBe(true);
+            expect(oe.activePenThicknessDrag).not.toBeNull();
+            expect(oe.activePenThicknessDrag.entries.length).toBeGreaterThan(0);
+        } finally {
+            evalSpy.mockRestore();
+        }
     });
 
     test('PM-162: closeRustDoc cleanly unregisters proxy cache entries and closes handle', () => {
@@ -233,7 +267,12 @@ describe('Cycle 22 Wave 1 TS fixes', () => {
             upm: 1000,
             axes: [],
             masters: [
-                { id: 'M1', name: { dflt: 'Regular' }, location: {}, kerning: {} }
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    kerning: {}
+                }
             ],
             instances: [],
             glyphs: [

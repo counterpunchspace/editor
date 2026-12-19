@@ -173,6 +173,9 @@ describe('FontManager sparse hydration', () => {
         };
         window.cloudPlugin = plugin;
         await fontManager.ensureSparseHydrationForCompile.call({
+            _ensureSparseHydrationForCompileFast:
+                fontManager._ensureSparseHydrationForCompileFast,
+            unwrapAuthoringGlyphName: fontManager.unwrapAuthoringGlyphName,
             createSessionFence: () => () => false,
             isHydrationSparse() {
                 return true;
@@ -244,6 +247,9 @@ describe('FontManager sparse hydration', () => {
         const host = {
             currentFont: { changeVersion: 7 },
             _sparseHydrationState: { kind: 'idle' },
+            _ensureSparseHydrationForCompileFast:
+                fontManager._ensureSparseHydrationForCompileFast,
+            unwrapAuthoringGlyphName: fontManager.unwrapAuthoringGlyphName,
             createSessionFence: () => () => false,
             isHydrationSparse() {
                 return true;
@@ -293,6 +299,9 @@ describe('FontManager sparse hydration', () => {
         const host = {
             currentFont: { changeVersion: 9 },
             _sparseHydrationState: { kind: 'idle' },
+            _ensureSparseHydrationForCompileFast:
+                fontManager._ensureSparseHydrationForCompileFast,
+            unwrapAuthoringGlyphName: fontManager.unwrapAuthoringGlyphName,
             createSessionFence: () => () => false,
             resetSparseHydrationState: fontManager.resetSparseHydrationState,
             invalidateSparseHydrationCoverage:

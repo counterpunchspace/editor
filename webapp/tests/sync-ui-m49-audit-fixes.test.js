@@ -119,7 +119,8 @@ describe('Cycle 49 sync & UI state-machine audit fixes', () => {
                         drawingId: 'L-A'
                     }),
                     'conflict',
-                    'debounced-commit'
+                    'debounced-commit',
+                    expect.any(Object)
                 );
                 expect(endLivePreview).toHaveBeenCalledWith({
                     discardPending: true

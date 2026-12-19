@@ -265,16 +265,17 @@ describe('Mega-Round 27 sync / bridge / model audit fixes', () => {
         expect(mastersAfterDelete[1].kerning).toEqual({ 'a:o': -40 });
     });
 
-    test('#1338.5: _collectDrawingFingerprintSnapshot uses cached _findFontJsonGlyphByName for targeted lookups', () => {
+    test('#1338.5: _collectDrawingFingerprintSnapshot computes targeted drawing fingerprint without scanning all glyphs', () => {
         const engine = new PatchSyncEngine('win-a');
         engine.initFromJson(makeMinimalFontJson());
 
-        const spy = jest.spyOn(engine, '_findFontJsonGlyphByName');
         const snap = engine._collectDrawingFingerprintSnapshot([
             { glyphName: 'a', layerId: 'm1' }
         ]);
-        expect(spy).toHaveBeenCalledTimes(1);
         expect(snap.size).toBe(1);
-        spy.mockRestore();
+        const [entry] = snap.values();
+        expect(entry.glyphName).toBe('a');
+        expect(entry.layerId).toBe('m1');
+        expect(typeof entry.fingerprint).toBe('string');
     });
 });

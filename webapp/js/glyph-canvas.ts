@@ -4355,7 +4355,7 @@ class GlyphCanvas {
         this.outlineEditor.selectedDrawingId = null;
         this.outlineEditor.glyphStack = '';
         this.outlineEditor.clearState();
-        this.outlineEditor.clearDrawingSelectionStateCache();
+        this.outlineEditor?.clearDrawingSelectionStateCache?.();
         this.endParagraphWidthHandleDrag();
         this.paragraphWidthHandleHovered = null;
         this.editorTabs?.cancelPendingSync();
@@ -12749,9 +12749,9 @@ function isDrawingContentOnlyCompileDetail(
     );
 }
 
-function scheduleDeferredPropertiesUiUpdate(
-    options?: { isDrawingContentOnly?: boolean }
-): void {
+function scheduleDeferredPropertiesUiUpdate(options?: {
+    isDrawingContentOnly?: boolean;
+}): void {
     const isDrawingContentOnly = options?.isDrawingContentOnly === true;
     if (pendingDeferredPropertiesUiRaf) {
         if (!isDrawingContentOnly)

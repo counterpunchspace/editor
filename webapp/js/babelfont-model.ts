@@ -1664,9 +1664,7 @@ export function planStationRemovalDrawings(
             continue;
         }
         if (
-            locations.some(
-                (location) => !isDeepEqual(location, locations[0])
-            )
+            locations.some((location) => !isDeepEqual(location, locations[0]))
         ) {
             throw new Error(
                 `Can’t remove the station: the drawings of glyph “${glyphName}” that own background drawing “${backgroundId}” go back to different locations.`
@@ -3324,6 +3322,56 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
     get format_specific(): Record<string, Unsafe> | undefined {
         return this.data.format_specific;
     }
+    set format_specific(value: Record<string, Unsafe> | undefined) {
+        assertModelMutationAllowed();
+        const nextFs =
+            value && typeof value === 'object' && Object.keys(value).length > 0
+                ? cloneForHistory(value)
+                : undefined;
+        const applyMutation = (): void => {
+            assertModelMutationAllowed();
+            if (nextFs === undefined) delete this.data.format_specific;
+            else this.data.format_specific = nextFs;
+        };
+        const path = this.parent();
+        if (path instanceof Path) {
+            if (
+                suppressModelRecordingDepth > 0 ||
+                !isModelTrackChangesEnabled(this)
+            ) {
+                applyMutation();
+                return;
+            }
+            if (!bridgeHasRecording(getPatchSyncEngine())) {
+                applyMutation();
+                markFontDirty();
+                return;
+            }
+            const oldFs = this.data.format_specific
+                ? cloneForHistory(this.data.format_specific)
+                : undefined;
+            const oldNodes = path
+                .toJSON()
+                .nodes.map((node) => cloneNodeData(node));
+            applyMutation();
+            try {
+                recordGranularNodesChange(
+                    path.getPath(),
+                    oldNodes,
+                    path.toJSON().nodes,
+                    this
+                );
+            } catch (error) {
+                assertModelMutationAllowed();
+                if (oldFs === undefined) delete this.data.format_specific;
+                else this.data.format_specific = oldFs;
+                throw error;
+            }
+        } else {
+            applyMutation();
+            markFontDirty();
+        }
+    }
     /**
      * Glyphs 4 pen points attached to this node and its outgoing segment, sorted by `t`.
      *
@@ -3428,6 +3476,7 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
     _writePenPoints(specs: PenPointSpec[]): void {
         assertModelMutationAllowed();
         const applyMutation = (): void => {
+            assertModelMutationAllowed();
             const nextFs: Record<string, Unsafe> = {
                 ...(this.data.format_specific || {})
             };
@@ -3515,6 +3564,7 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                                 this
                             );
                         } catch (error) {
+                            assertModelMutationAllowed();
                             if (oldFs === undefined)
                                 delete this.data.format_specific;
                             else this.data.format_specific = oldFs;
@@ -3605,6 +3655,7 @@ export class PenPoint {
         return this._read()?.t ?? 1;
     }
     set t(value: number) {
+        assertModelMutationAllowed();
         this._update({ t: value });
     }
 
@@ -3613,6 +3664,7 @@ export class PenPoint {
         return this._read()?.width ?? null;
     }
     set width(value: number | null) {
+        assertModelMutationAllowed();
         if (value === null || value === undefined || value <= 0) {
             this._update({ clearWidth: true });
         } else {
@@ -3625,6 +3677,7 @@ export class PenPoint {
         return this._read()?.height ?? null;
     }
     set height(value: number | null) {
+        assertModelMutationAllowed();
         if (value === null || value === undefined || value <= 0) {
             this._update({ clearHeight: true });
         } else {
@@ -3637,6 +3690,7 @@ export class PenPoint {
         return this._read()?.angle ?? 0;
     }
     set angle(value: number | null) {
+        assertModelMutationAllowed();
         if (value === null || value === undefined || Math.abs(value) < 1e-6) {
             this._update({ clearAngle: true });
         } else {
@@ -3649,6 +3703,7 @@ export class PenPoint {
         return this._read()?.strokePos ?? null;
     }
     set position(value: number | null) {
+        assertModelMutationAllowed();
         if (value === null || value === undefined) {
             this._update({ clearPosition: true });
         } else {
@@ -3661,6 +3716,7 @@ export class PenPoint {
         return this._read()?.progIn ?? 1;
     }
     set progIn(value: number | null) {
+        assertModelMutationAllowed();
         if (
             value === null ||
             value === undefined ||
@@ -3677,6 +3733,7 @@ export class PenPoint {
         return this._read()?.progOut ?? 1;
     }
     set progOut(value: number | null) {
+        assertModelMutationAllowed();
         if (
             value === null ||
             value === undefined ||
@@ -4105,6 +4162,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                   isSubtraction?: boolean;
               }
     ) {
+        assertModelMutationAllowed();
         const normalized =
             value instanceof Map ? Object.fromEntries(value.entries()) : value;
         if (normalized === null || normalized === undefined) {
@@ -4145,6 +4203,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         return new PathStroke(this);
     }
     set stroke(value: PathStrokeOptions | null) {
+        assertModelMutationAllowed();
         if (value === null || value === undefined) {
             this._applyStrokePatch(null);
             return;
@@ -4932,6 +4991,7 @@ export class PathStroke {
         return this._path._readStrokeSettings()?.strokeWidth ?? null;
     }
     set width(value: number | null) {
+        assertModelMutationAllowed();
         if (value === null || value === undefined || value <= 0) {
             this._path._applyStrokePatch(null);
         } else {
@@ -4949,6 +5009,7 @@ export class PathStroke {
         return null;
     }
     set height(value: number | null) {
+        assertModelMutationAllowed();
         this._path._applyStrokePatch({ strokeHeight: value ?? null });
     }
 
@@ -4957,6 +5018,7 @@ export class PathStroke {
         return this._path._readStrokeSettings()?.strokePos ?? 0.5;
     }
     set position(value: number) {
+        assertModelMutationAllowed();
         this._path._applyStrokePatch({ strokePos: value });
     }
 
@@ -4966,6 +5028,7 @@ export class PathStroke {
         return glyphsCapCodeToName(code);
     }
     set capStart(value: StrokeCapStyle | GlyphsCapCode) {
+        assertModelMutationAllowed();
         this._path._applyStrokePatch({
             lineCapStart: strokeCapNameToCode(value)
         });
@@ -4977,6 +5040,7 @@ export class PathStroke {
         return glyphsCapCodeToName(code);
     }
     set capEnd(value: StrokeCapStyle | GlyphsCapCode) {
+        assertModelMutationAllowed();
         this._path._applyStrokePatch({
             lineCapEnd: strokeCapNameToCode(value)
         });
@@ -4988,6 +5052,7 @@ export class PathStroke {
         return glyphsJoinCodeToName(code);
     }
     set join(value: StrokeJoinStyle | GlyphsJoinCode) {
+        assertModelMutationAllowed();
         this._path._applyStrokePatch({ lineJoin: strokeJoinNameToCode(value) });
     }
 
@@ -5051,6 +5116,7 @@ export class PathBoolean {
         return pathHasSubtractionFlag(this._path.format_specific);
     }
     set isSubtraction(value: boolean) {
+        assertModelMutationAllowed();
         this._path._setBooleanOperation(value ? 'subtraction' : null);
     }
 
@@ -5061,6 +5127,7 @@ export class PathBoolean {
             : null;
     }
     set operation(value: 'subtraction' | null) {
+        assertModelMutationAllowed();
         this._path._setBooleanOperation(value ?? null);
     }
 
@@ -5357,12 +5424,14 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
         return this.data.x;
     }
     set x(value: number) {
+        assertModelMutationAllowed();
         this._setCoord('x', value);
     }
     get y(): number {
         return this.data.y;
     }
     set y(value: number) {
+        assertModelMutationAllowed();
         this._setCoord('y', value);
     }
     get name(): string | undefined {
@@ -6338,9 +6407,9 @@ export class Drawing extends ArrayElementBase {
      * Convert preflight and adding a component also allow unattached non-mark
      * bases (ligatures). Later unattached bases must still be non-marks.
      */
-    private getAutomaticCompositionEligibilityLayout(
-        options?: { allowUnattachedStandaloneComponents?: boolean }
-    ): AutomaticCompositionLayout | null {
+    private getAutomaticCompositionEligibilityLayout(options?: {
+        allowUnattachedStandaloneComponents?: boolean;
+    }): AutomaticCompositionLayout | null {
         if (this.is_background) return null;
         const shapes = this.shapes || [];
         const components = this.components;
@@ -6557,9 +6626,9 @@ export class Drawing extends ArrayElementBase {
         };
         return true;
     }
-    private getAutomaticCompositionLayout(
-        options?: { allowManualComponents?: boolean }
-    ): AutomaticCompositionLayout | null {
+    private getAutomaticCompositionLayout(options?: {
+        allowManualComponents?: boolean;
+    }): AutomaticCompositionLayout | null {
         const allowManualComponents = options?.allowManualComponents === true;
         const addr = this._getRustDocAddress();
         if (!addr) return null;
@@ -6675,12 +6744,10 @@ export class Drawing extends ArrayElementBase {
      * Apply automatic component anchoring and derived width to mutable drawing
      * data using canonical Rust layout computation.
      */
-    applyAutomaticCompositionToDrawingData(
-        drawingData: {
-            shapes?: Unsafe[];
-            width?: number;
-        }
-    ): boolean {
+    applyAutomaticCompositionToDrawingData(drawingData: {
+        shapes?: Unsafe[];
+        width?: number;
+    }): boolean {
         if (
             !this.isAutomaticAlignedDrawing() ||
             !Array.isArray(drawingData.shapes)
@@ -12155,52 +12222,57 @@ export class Font extends ModelBase {
                 this._forEachRawGlyphByNames(
                     renameCandidateNames,
                     (rawGlyph, i) => {
-                    const glyphName =
-                        typeof rawGlyph.name === 'string' ? rawGlyph.name : '';
-                    const rewire = renames.has(glyphName)
-                        ? options?.referenceRewires?.get(glyphName)
-                        : undefined;
-                    const lookup = (name: string): string | undefined =>
-                        rewire?.get(name) ?? renames.get(name);
-                    const replaceGlyphRef = (value: string): string =>
-                        lookup(value) || value;
-                    const replaceGlyphMetricsKey = (
-                        value: string | undefined
-                    ): string | undefined => replaceMetricsKey(value, lookup);
-                    const hits = scanRawGlyphForReferenceHits(
-                        rawGlyph,
-                        (key) => replaceGlyphMetricsKey(key) !== key,
-                        (ref) => replaceGlyphRef(ref) !== ref,
-                        true
-                    );
-                    const glyphMetricsChanged =
-                        hits.glyphLeftHit || hits.glyphRightHit;
-                    const drawingNeedsRewrite =
-                        hits.drawingMetricsKeyHit || hits.componentRefHit;
-                    if (!glyphMetricsChanged && !drawingNeedsRewrite) return;
-                    const glyph = this._getGlyphWrapperAtIndex(i);
-                    if (!glyph) return;
-                    if (glyphMetricsChanged) {
-                        const currentLeftKey = glyph.leftMetricsKey;
-                        const leftMetricsKey =
-                            replaceGlyphMetricsKey(currentLeftKey);
-                        if (leftMetricsKey !== currentLeftKey)
-                            glyph.leftMetricsKey = leftMetricsKey;
-                        const currentRightKey = glyph.rightMetricsKey;
-                        const rightMetricsKey =
-                            replaceGlyphMetricsKey(currentRightKey);
-                        if (rightMetricsKey !== currentRightKey)
-                            glyph.rightMetricsKey = rightMetricsKey;
-                    }
-                    if (drawingNeedsRewrite) {
-                        // Glyph.drawings hides backgrounds; Glyphs fonts often keep
-                        // composite refs only there (e.g. Fustat ae → a).
-                        glyph._rewriteStoredDrawingNameReferences(
-                            replaceGlyphRef,
-                            replaceGlyphMetricsKey
+                        const glyphName =
+                            typeof rawGlyph.name === 'string'
+                                ? rawGlyph.name
+                                : '';
+                        const rewire = renames.has(glyphName)
+                            ? options?.referenceRewires?.get(glyphName)
+                            : undefined;
+                        const lookup = (name: string): string | undefined =>
+                            rewire?.get(name) ?? renames.get(name);
+                        const replaceGlyphRef = (value: string): string =>
+                            lookup(value) || value;
+                        const replaceGlyphMetricsKey = (
+                            value: string | undefined
+                        ): string | undefined =>
+                            replaceMetricsKey(value, lookup);
+                        const hits = scanRawGlyphForReferenceHits(
+                            rawGlyph,
+                            (key) => replaceGlyphMetricsKey(key) !== key,
+                            (ref) => replaceGlyphRef(ref) !== ref,
+                            true
                         );
+                        const glyphMetricsChanged =
+                            hits.glyphLeftHit || hits.glyphRightHit;
+                        const drawingNeedsRewrite =
+                            hits.drawingMetricsKeyHit || hits.componentRefHit;
+                        if (!glyphMetricsChanged && !drawingNeedsRewrite)
+                            return;
+                        const glyph = this._getGlyphWrapperAtIndex(i);
+                        if (!glyph) return;
+                        if (glyphMetricsChanged) {
+                            const currentLeftKey = glyph.leftMetricsKey;
+                            const leftMetricsKey =
+                                replaceGlyphMetricsKey(currentLeftKey);
+                            if (leftMetricsKey !== currentLeftKey)
+                                glyph.leftMetricsKey = leftMetricsKey;
+                            const currentRightKey = glyph.rightMetricsKey;
+                            const rightMetricsKey =
+                                replaceGlyphMetricsKey(currentRightKey);
+                            if (rightMetricsKey !== currentRightKey)
+                                glyph.rightMetricsKey = rightMetricsKey;
+                        }
+                        if (drawingNeedsRewrite) {
+                            // Glyph.drawings hides backgrounds; Glyphs fonts often keep
+                            // composite refs only there (e.g. Fustat ae → a).
+                            glyph._rewriteStoredDrawingNameReferences(
+                                replaceGlyphRef,
+                                replaceGlyphMetricsKey
+                            );
+                        }
                     }
-                });
+                );
                 for (const station of this.stations || []) {
                     const currentKerning = station.kerning;
                     const nextKerning = remapFlatKerningPairKeys(
@@ -13989,39 +14061,41 @@ export class Font extends ModelBase {
                 this._forEachRawGlyphByNames(
                     deleteCandidateNames,
                     (rawGlyph, i) => {
-                    if (
-                        typeof rawGlyph.name === 'string' &&
-                        deletedNames.has(rawGlyph.name)
-                    )
-                        return;
-                    const hits = scanRawGlyphForReferenceHits(
-                        rawGlyph,
-                        shouldClearMetricsKey,
-                        (ref) => deletedNames.has(ref)
-                    );
-                    if (
-                        !hits.glyphLeftHit &&
-                        !hits.glyphRightHit &&
-                        !hits.drawingMetricsKeyHit &&
-                        !hits.componentRefHit
-                    )
-                        return;
-                    const glyph = this._getGlyphWrapperAtIndex(i);
-                    if (!glyph) return;
-                    if (hits.glyphLeftHit) glyph.leftMetricsKey = undefined;
-                    if (hits.glyphRightHit) glyph.rightMetricsKey = undefined;
-                    if (hits.drawingMetricsKeyHit) {
-                        glyph._clearStoredDrawingMetricsKeysReferencing(
-                            deletedNames,
-                            this
+                        if (
+                            typeof rawGlyph.name === 'string' &&
+                            deletedNames.has(rawGlyph.name)
+                        )
+                            return;
+                        const hits = scanRawGlyphForReferenceHits(
+                            rawGlyph,
+                            shouldClearMetricsKey,
+                            (ref) => deletedNames.has(ref)
                         );
+                        if (
+                            !hits.glyphLeftHit &&
+                            !hits.glyphRightHit &&
+                            !hits.drawingMetricsKeyHit &&
+                            !hits.componentRefHit
+                        )
+                            return;
+                        const glyph = this._getGlyphWrapperAtIndex(i);
+                        if (!glyph) return;
+                        if (hits.glyphLeftHit) glyph.leftMetricsKey = undefined;
+                        if (hits.glyphRightHit)
+                            glyph.rightMetricsKey = undefined;
+                        if (hits.drawingMetricsKeyHit) {
+                            glyph._clearStoredDrawingMetricsKeysReferencing(
+                                deletedNames,
+                                this
+                            );
+                        }
+                        if (hits.componentRefHit) {
+                            glyph._removeStoredDrawingComponentReferences(
+                                deletedNames
+                            );
+                        }
                     }
-                    if (hits.componentRefHit) {
-                        glyph._removeStoredDrawingComponentReferences(
-                            deletedNames
-                        );
-                    }
-                });
+                );
                 const { removedLeftKeys, removedRightKeys } =
                     buildAffectedKerningKeys(
                         deletedNames,
@@ -14239,14 +14313,6 @@ export class Font extends ModelBase {
             if (at < 0 || head.indexOf(marker, at + 1) >= 0)
                 throw new Error('Cannot split the font JSON at its glyphs.');
             const glyphCount = backend.doc_glyph_count(this._docHandle);
-            const lightGetter = (
-                backend as unknown as {
-                    doc_get_glyph_light_json?: (
-                        h: number,
-                        idx: number
-                    ) => string;
-                }
-            ).doc_get_glyph_light_json;
             const glyphParts: string[] = new Array(glyphCount);
             for (let i = 0; i < glyphCount; i += 1) {
                 const needBody =
@@ -14257,13 +14323,10 @@ export class Font extends ModelBase {
                             `["glyphs",${i},"name"]`
                         ) ?? ''
                     );
-                const rawStr =
-                    !needBody && typeof lightGetter === 'function'
-                        ? lightGetter.call(backend, this._docHandle, i)
-                        : backend.doc_get_path_json(
-                              this._docHandle,
-                              `["glyphs",${i}]`
-                          );
+                const rawStr = backend.doc_get_path_json(
+                    this._docHandle,
+                    `["glyphs",${i}]`
+                );
                 let glyphObj: Unsafe = rawStr ? JSON.parse(rawStr) : null;
                 if (!needBody && glyphObj && typeof glyphObj === 'object') {
                     glyphObj = {

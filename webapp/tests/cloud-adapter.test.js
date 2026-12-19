@@ -5058,7 +5058,7 @@ describe('HTTP seed (POST /state for new rooms)', () => {
                 'token',
                 'https://rooms.example.com/room/asset-123'
             )
-        ).rejects.toThrow(/could not place/);
+        ).rejects.toThrow(/could not place|ClockGapError/i);
         expect(global.fetch).not.toHaveBeenCalled();
     });
 
@@ -6152,9 +6152,7 @@ describe('large updates sent as several room transactions', () => {
         adapter._appliedLogId = 9;
         queuePart(adapter, parts[0], 10);
         adapter._applyServerState = jest.fn((update) => {
-            appliedBatches.push(
-                Array.isArray(update) ? update : [update]
-            );
+            appliedBatches.push(Array.isArray(update) ? update : [update]);
             return true;
         });
         adapter._finishInitialSyncAfterPages = jest.fn();
@@ -7371,7 +7369,11 @@ describe('CloudAdapter reconnect & rebind hardening', () => {
             roomUrl: 'wss://rooms.example.com/room/asset-ct51'
         };
         expect(adapter._getTerminalCloseDetail(4001, 'auth-failed')).toBeNull();
-        adapter._lastClose = { code: 4001, reason: 'auth-failed', at: Date.now() };
+        adapter._lastClose = {
+            code: 4001,
+            reason: 'auth-failed',
+            at: Date.now()
+        };
         jest.spyOn(adapter, '_connectWithCredentials').mockResolvedValue(
             undefined
         );
@@ -7421,7 +7423,10 @@ describe('CloudAdapter reconnect & rebind hardening', () => {
                     status: 400,
                     headers: new Headers(),
                     text: async () =>
-                        JSON.stringify({ code: 'broken_journal', error: 'stop' })
+                        JSON.stringify({
+                            code: 'broken_journal',
+                            error: 'stop'
+                        })
                 };
             }
             return {

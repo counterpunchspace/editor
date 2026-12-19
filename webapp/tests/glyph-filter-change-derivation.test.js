@@ -447,6 +447,9 @@ describe('GlyphOverviewFilterManager compatibility toggles', () => {
         );
 
         manager.seedGlyphCompatibilityState();
+        jest.spyOn(manager, 'getAllLoadedPlugins').mockReturnValue([
+            { eventTypes: ['glyph.compatibility.changed'] }
+        ]);
 
         const batchSpy = jest
             .spyOn(manager, 'handleCommittedGlyphFilterBatch')
@@ -508,6 +511,9 @@ describe('GlyphOverviewFilterManager compatibility toggles', () => {
         window.currentFontModel.glyphs = [glyph];
         window.currentFontModel.findGlyph.mockReturnValue(glyph);
         manager.seedGlyphCompatibilityState();
+        jest.spyOn(manager, 'getAllLoadedPlugins').mockReturnValue([
+            { eventTypes: ['glyph.compatibility.changed'] }
+        ]);
 
         const batchSpy = jest
             .spyOn(manager, 'handleCommittedGlyphFilterBatch')
@@ -537,6 +543,9 @@ describe('GlyphOverviewFilterManager compatibility toggles', () => {
         window.currentFontModel.findGlyph.mockReturnValue(glyph);
 
         manager.seedGlyphCompatibilityState();
+        jest.spyOn(manager, 'getAllLoadedPlugins').mockReturnValue([
+            { eventTypes: ['glyph.compatibility.changed'] }
+        ]);
 
         // After seeding, a no-op outline edit must not claim a toggle.
         const batchSpy = jest

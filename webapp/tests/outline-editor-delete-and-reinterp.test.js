@@ -542,7 +542,7 @@ describe('OutlineEditor.reinterpolateDrawingByIdOrThrow stale-context safety', (
 
         expect(result).toBeNull();
         expect(harness.bridge.abortTransaction).toHaveBeenCalledTimes(1);
-        expect(harness.bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(harness.bridge.endTransaction).not.toHaveBeenCalled();
         expect(
             harness.editor.commitStructuralDrawingSyncAndRefresh
         ).not.toHaveBeenCalled();
@@ -597,7 +597,13 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         editor._hasMoved = false;
         editor._preDragDesc = null;
         editor.selectedDrawingId = 'L1';
-        editor.drawingData = { width: 600, shapes: [] };
+        editor.drawingData = {
+            id: 'L1',
+            master: { type: 'DefaultForMaster', master: 'M1' },
+            width: 600,
+            shapes: []
+        };
+        editor.saveDrawingData = jest.fn(async () => editor.drawingData);
         editor.selectedPoints = [];
         editor.selectedAnchors = [];
         editor.selectedComponents = [];
@@ -896,9 +902,11 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
 
         editor.cancelActivePointerDrag();
         expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
-        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
-            recompile: true
-        });
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                recompile: true
+            })
+        );
 
         // Unmoved drag did not compile a live preview.
         startPointDrag(editor);
@@ -908,9 +916,11 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
 
         editor.cancelActivePointerDrag();
         expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
-        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
-            recompile: false
-        });
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                recompile: false
+            })
+        );
 
         // Guide drags never compile live previews.
         startPointDrag(editor);
@@ -920,9 +930,11 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
 
         editor.cancelActivePointerDrag();
         expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
-        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
-            recompile: false
-        });
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                recompile: false
+            })
+        );
     });
 
     test('onMouseUp() requests a main-window recompile when a moved anchor drag reverts without committing to Yjs', async () => {
@@ -944,9 +956,11 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
 
         await noOpEditor.onMouseUp({ button: 0 });
         expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
-        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
-            recompile: true
-        });
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                recompile: true
+            })
+        );
 
         // Case 2: empty transaction (endTransaction returns null) still recompiles.
         const emptyTxHarness = createDragHarness();
@@ -968,9 +982,11 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
 
         await emptyTxEditor.onMouseUp({ button: 0 });
         expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
-        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
-            recompile: true
-        });
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                recompile: true
+            })
+        );
 
         // Case 3: normal committed anchor drag lets the committed funnel own the compile.
         const committedHarness = createDragHarness();
@@ -996,9 +1012,11 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
 
         await committedEditor.onMouseUp({ button: 0 });
         expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
-        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith({
-            recompile: false
-        });
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                recompile: false
+            })
+        );
     });
 
     test('finishKeyboardPreviewCommit({ discardPending: true }) clears Main preview overlay and requests an authoritative recompile', () => {
@@ -2858,6 +2876,16 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         const currentDrawing = glyph.findDrawingById('L1');
         const linkedDrawing = glyph.findDrawingById('L0');
         const bridge = createAbortBridge();
+        let txDepth = 0;
+        bridge.beginTransaction.mockImplementation(() => {
+            txDepth += 1;
+        });
+        bridge.endTransaction.mockImplementation(() => {
+            txDepth = Math.max(0, txDepth - 1);
+        });
+        bridge.abortTransaction.mockImplementation(() => {
+            txDepth = 0;
+        });
 
         const editor = Object.create(OutlineEditor.prototype);
         editor.active = true;
@@ -2905,7 +2933,11 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
                 restoreModel: true,
                 glyphNames: new Set(['A'])
             });
-            expect(bridge.endTransaction).not.toHaveBeenCalled();
+            // PM-262: Component.decompose() runs its own nested transaction,
+            // while the outer decomposeContextMenuComponents transaction aborts
+            // cleanly rather than committing (txDepth returns to 0).
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(txDepth).toBe(0);
             expect(
                 editor.syncCurrentExactDrawingDataFromModel
             ).toHaveBeenCalledTimes(2);
@@ -4924,7 +4956,8 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             ).toHaveBeenCalledTimes(1);
             expect(syncedPayload.width).toBe(750);
             expect(syncedPayload.shapes).toEqual(remoteShapes);
-            expect(syncedPayload.guides).toEqual(remoteGuides);
+            expect(anchorDragDrawing.guides).toEqual(remoteGuides);
+            expect(syncedPayload.guides).toBeUndefined();
             expect(syncedPayload.anchors).toEqual(draggedAnchors);
 
             // 2) Sidebearing drag: preserves remote anchors and guides while keeping dragged width.
@@ -4949,7 +4982,8 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             ).toHaveBeenCalledTimes(1);
             expect(syncedPayload.width).toBe(620);
             expect(syncedPayload.anchors).toEqual(remoteAnchors);
-            expect(syncedPayload.guides).toEqual(remoteGuides);
+            expect(sidebearingDragDrawing.guides).toEqual(remoteGuides);
+            expect(syncedPayload.guides).toBeUndefined();
         } finally {
             currentFontSpy.mockRestore();
         }

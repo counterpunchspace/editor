@@ -303,6 +303,7 @@ describe('M41 #1933.3: runBridgeUndoRedo stale bridge & refused-edit handling', 
         };
         window.patchSyncEngine = staleBridge;
         window.fontManager = {
+            workerCacheUpdatePromise: Promise.resolve(),
             awaitWorkerCacheUpdate: () =>
                 new Promise((resolve) => {
                     resolveWait = resolve;

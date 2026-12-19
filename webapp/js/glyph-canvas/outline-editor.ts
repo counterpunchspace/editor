@@ -1818,11 +1818,13 @@ export class OutlineEditor {
     }
     private reapplyInterpolationBboxCenterAnchor(): void {
         this.applyBoundingBoxCenterScreenAnchor(
-            this._interpolationRequestState.bboxCenterAnchorScreen
+            this._interpolationRequestState?.bboxCenterAnchorScreen ?? null
         );
     }
     private clearInterpolationBboxCenterAnchor(): void {
-        this._interpolationRequestState.bboxCenterAnchorScreen = null;
+        if (this._interpolationRequestState) {
+            this._interpolationRequestState.bboxCenterAnchorScreen = null;
+        }
     }
     private getSyncTransactionBridge(): any {
         return (window as any).patchSyncEngine ?? (window as any).changeBridge;
@@ -2795,7 +2797,9 @@ export class OutlineEditor {
         previewReason: string,
         label: string,
         mutate: (args: {
-            ctx: NonNullable<ReturnType<OutlineEditor['getActiveDrawingContext']>>;
+            ctx: NonNullable<
+                ReturnType<OutlineEditor['getActiveDrawingContext']>
+            >;
             drawings: Drawing[];
             pathShapeIndexes: number[];
         }) => boolean
@@ -2808,8 +2812,11 @@ export class OutlineEditor {
         const pathShapeIndexes = this.getSelectedPathShapeIndexes(ctx.drawing);
         if (pathShapeIndexes.length === 0) return false;
         const drawings = [ctx.drawing, ...ctx.linkedDrawings];
-        return this.runDrawingStructuralMutation(label, ctx.glyph, drawings, () =>
-            mutate({ ctx, drawings, pathShapeIndexes })
+        return this.runDrawingStructuralMutation(
+            label,
+            ctx.glyph,
+            drawings,
+            () => mutate({ ctx, drawings, pathShapeIndexes })
         );
     }
     setSelectedPathsSubtraction(enabled: boolean): boolean {
@@ -3651,9 +3658,11 @@ export class OutlineEditor {
         const backingOf = (obj: any) => obj?.data ?? obj;
         const glyphBackingOf = (targetGlyph: any) =>
             targetGlyph?.data ?? targetGlyph?.sourceGlyph?.data ?? targetGlyph;
-        const fontAtStart =
-            fontManager.currentFont?.fontModel ?? window.currentFontModel;
         const windowFontAtStart = window.currentFontModel;
+        const fontAtStart =
+            (fontManager.currentFontId
+                ? fontManager.currentFont?.fontModel
+                : null) ?? windowFontAtStart;
         const expectedGlyphBacking = glyphBackingOf(glyph);
         const expectedGlyphName = glyph?.name;
         const expectedGlyphId = glyph?.id;
@@ -3665,11 +3674,14 @@ export class OutlineEditor {
             pathShapeIndexes.map((index) => backingOf(drawing.shapes?.[index]))
         );
         return () => {
+            const currentWindowFont = window.currentFontModel;
             const currentFont =
-                fontManager.currentFont?.fontModel ?? window.currentFontModel;
+                (fontManager.currentFontId
+                    ? fontManager.currentFont?.fontModel
+                    : null) ?? currentWindowFont;
             if (
                 currentFont !== fontAtStart ||
-                window.currentFontModel !== windowFontAtStart ||
+                currentWindowFont !== windowFontAtStart ||
                 !this.active
             )
                 return null;
@@ -4717,7 +4729,9 @@ export class OutlineEditor {
         // `this.drawingData` would alias the editor working copy to live
         // `RustDocStore` reads so a concurrent remote update mid-drag silently
         // overwrites the dragged coordinates before `mouse.up()`.
-        const detachedRawDrawing = cloneJsonValue(rawDrawing) as Babelfont.Layer;
+        const detachedRawDrawing = cloneJsonValue(
+            rawDrawing
+        ) as Babelfont.Layer;
         currentDrawingData.width = detachedRawDrawing.width;
         currentDrawingData.height = detachedRawDrawing.height;
         currentDrawingData.vertWidth = detachedRawDrawing.vertWidth;
@@ -4911,7 +4925,7 @@ export class OutlineEditor {
         }
     }
     private resetLiveOutlineRefreshState(): void {
-        this.liveDragEditFunnel.clearQueued();
+        this.liveDragEditFunnel?.clearQueued?.();
         this._liveOutlineRefreshGlyphNames = new Set();
         this._pendingLiveOutlineAdvanceSync = null;
         this._outlineDragHasCascadeDependents = null;
@@ -6346,15 +6360,16 @@ export class OutlineEditor {
             dragType: this._dragType,
             isPenDragOrCommit: Boolean(
                 this.activePenDrag ||
-                    this.activePenThicknessDrag ||
-                    this._penCommitReconcileActive
+                this.activePenThicknessDrag ||
+                this._penCommitReconcileActive
             ),
             isDraggingPoint: Boolean(this.isDraggingPoint),
             isDraggingComponent: Boolean(this.isDraggingComponent),
             selectedPointCount: this.selectedPoints?.length ?? 0,
             selectedComponentCount: this.selectedComponents?.length ?? 0,
             selectedAnchorCount: this.selectedAnchors?.length ?? 0,
-            selectedSidebearingSide: this.selectedSidebearingHandle?.side ?? null,
+            selectedSidebearingSide:
+                this.selectedSidebearingHandle?.side ?? null,
             authoritativeOptionalFields,
             pendingRemoteRefreshAfterDrag: Boolean(
                 this.pendingRemoteRefreshAfterDrag
@@ -7105,7 +7120,7 @@ export class OutlineEditor {
             cancelAnimationFrame(this._sidebearingDragFrame);
             this._sidebearingDragFrame = null;
         }
-        this.liveDragEditFunnel.clearQueued();
+        this.liveDragEditFunnel?.clearQueued?.();
         this._lastLiveSidebearingAdvances = {};
         this._liveSidebearingSessionStartWidths = {};
         this._liveSidebearingSessionStartShapedAx = null;
@@ -11074,7 +11089,7 @@ export class OutlineEditor {
         this.selectedPoints = [];
         this.selectedSidebearingHandle = null;
         this.selectedPenPoint = null;
-        this.selectedPenPointIds.clear();
+        this.selectedPenPointIds?.clear();
         this.draggingPenPoint = null;
         this.clearHoverState();
         this.altKeyPressed = false;
@@ -11670,7 +11685,7 @@ export class OutlineEditor {
         if (this.handlePenEditMouseDown(e)) {
             return;
         }
-        if (this.selectedPenPointIds.size > 0) {
+        if ((this.selectedPenPointIds?.size ?? 0) > 0) {
             this.selectedPenPointIds.clear();
         }
         if (this.handleAltCurveConversionGesture(e)) {
@@ -17431,7 +17446,7 @@ export class OutlineEditor {
             window.clearTimeout(this._penLiveCompileTimer);
             this._penLiveCompileTimer = null;
         }
-        this.liveDragEditFunnel.clearQueued();
+        this.liveDragEditFunnel?.clearQueued?.();
         return { wasActive, didSave };
     }
     private resolveSelectedPenPointTargets(): Array<{
@@ -20414,9 +20429,8 @@ export class OutlineEditor {
             );
             const clearedKey = Boolean(
                 drawing &&
-                    typeof drawing.clearEffectiveSidebearingKey ===
-                        'function' &&
-                    drawing.clearEffectiveSidebearingKey(side)
+                typeof drawing.clearEffectiveSidebearingKey === 'function' &&
+                drawing.clearEffectiveSidebearingKey(side)
             );
             const delta = targetValue - currentSidebearing;
             const appliedDelta = this.applySidebearingDelta(side, delta);
@@ -21036,7 +21050,9 @@ export class OutlineEditor {
                 authoritativeOptionalDrawingFields.push('anchors');
             if (deletedGuideStructure)
                 authoritativeOptionalDrawingFields.push('guides');
-            if (!(isGuideOnlyDelete && selectedGuideHandle?.scope === 'station')) {
+            if (!(
+                isGuideOnlyDelete && selectedGuideHandle?.scope === 'station'
+            )) {
                 this.commitStructuralOutlineChange(deletionLabel, {
                     reuseTransaction: true,
                     layerTargets: structuralDrawingTargets,
@@ -21122,8 +21138,8 @@ export class OutlineEditor {
                 this.isDraggingGuide ||
                 Boolean(
                     this.draggingPenPoint ||
-                        this.activePenDrag ||
-                        this.activePenThicknessDrag
+                    this.activePenDrag ||
+                    this.activePenThicknessDrag
                 );
             const wasMarqueeSelecting = this.isMarqueeSelecting;
             const wasDraggingTransientAnchor = this.isDraggingTransientAnchor;
@@ -21620,7 +21636,7 @@ export class OutlineEditor {
         }
         // Handle Delete/Backspace for structural selection deletion.
         if (e.key === 'Delete' || e.key === 'Backspace') {
-            if (this.selectedPenPointIds.size > 0) {
+            if ((this.selectedPenPointIds?.size ?? 0) > 0) {
                 e.preventDefault();
                 await this.deleteSelectedPenPoints();
                 return;

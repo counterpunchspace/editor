@@ -401,7 +401,7 @@ describe('Mega-Round 11 cloud collab audit fixes', () => {
             ).toBeUndefined();
         });
 
-        test('captureCloudSaveSeedState clones snapshot so later mutations do not affect seed.fontJson', async () => {
+        test('captureCloudSaveSeedState passes snapshot through without redundant JSON clone (CT-130)', async () => {
             const snapshot = {
                 glyphs: [{ id: 'g1', name: 'A', layers: [{ shapes: [] }] }]
             };
@@ -419,9 +419,8 @@ describe('Mega-Round 11 cloud collab audit fixes', () => {
             window.patchSyncEngine = bridge;
             try {
                 const seed = await captureCloudSaveSeedState(bridge);
-                expect(seed.fontJson).not.toBe(snapshot);
-                snapshot.glyphs[0].name = 'MUTATED';
-                expect(seed.fontJson.glyphs[0].name).toBe('A');
+                expect(seed.fontJson).toBe(snapshot);
+                expect(seed.shards).toHaveLength(1);
             } finally {
                 window.patchSyncEngine = prevBridge;
             }

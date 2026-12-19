@@ -558,6 +558,7 @@ describe('Mega-Round 35 sync/bridge audit fixes', () => {
             container: {},
             outlinePaintAllowed: false,
             outlineRenderGeneration: 0,
+            isOverviewHidden: () => false,
             tiles: new Map([
                 ['o', tileO],
                 ['odieresis', tileOdieresis]
@@ -618,6 +619,8 @@ describe('Mega-Round 35 sync/bridge audit fixes', () => {
                 container: {},
                 outlinePaintAllowed: true,
                 outlineRenderGeneration: 1,
+                isOverviewHidden: () => false,
+                latestGlyphRefreshGeneration: new Map(),
                 isBatchRendering: false,
                 lazyBatchSize: 20,
                 minLazyBatchSize: 10,
@@ -698,6 +701,7 @@ describe('Mega-Round 35 sync/bridge audit fixes', () => {
         try {
             const fakeOverview = {
                 outlineRenderGeneration: 1,
+                latestGlyphRefreshGeneration: new Map(),
                 isBatchRendering: false,
                 lazyBatchSize: 20,
                 minLazyBatchSize: 10,

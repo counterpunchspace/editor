@@ -587,6 +587,10 @@ describe('Cycle 45 sync audit fixes', () => {
                 editor.resetLiveSidebearingRefreshState = jest.fn();
                 editor.syncCurrentExactDrawingDataFromModel = jest.fn();
                 editor.flushPendingRemoteRefreshAfterDrag = jest.fn();
+                Object.defineProperty(editor, 'liveDragEditFunnel', {
+                    value: { clearQueued: jest.fn() },
+                    configurable: true
+                });
                 editor.flushPendingKeyboardPreviewCommit = jest.fn(
                     async () => {}
                 );

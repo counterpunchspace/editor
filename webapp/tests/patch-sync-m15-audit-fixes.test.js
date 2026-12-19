@@ -177,7 +177,8 @@ describe('Mega-Round 15 sync & model audit fixes', () => {
                 codepointIndex: { 65: [glyphId] }
             });
 
-            const logBefore = engine.getChangeLog().length;
+            const emittedUpdates = [];
+            engine.onLocalUpdate((u) => emittedUpdates.push(u));
 
             // Re-sync with reordered keys and omitted undefined: must be a no-op
             engine.syncCloudOwnedProjection({
@@ -190,7 +191,7 @@ describe('Mega-Round 15 sync & model audit fixes', () => {
                 },
                 codepointIndex: { 65: [glyphId] }
             });
-            expect(engine.getChangeLog().length).toBe(logBefore);
+            expect(emittedUpdates.length).toBe(0);
 
             // Real change: new codepoint triggers an update
             engine.syncCloudOwnedProjection({
@@ -203,7 +204,7 @@ describe('Mega-Round 15 sync & model audit fixes', () => {
                 },
                 codepointIndex: { 65: [glyphId], 97: [glyphId] }
             });
-            expect(engine.getChangeLog().length).toBeGreaterThan(logBefore);
+            expect(emittedUpdates.length).toBeGreaterThan(0);
             engine.destroy();
         });
     });

@@ -393,8 +393,10 @@ describe('FeaturesManager setEnabledFeatures', () => {
                 active: false,
                 selectedDrawingId: null,
                 glyphStack: '',
-                clearState: jest.fn()
+                clearState: jest.fn(),
+                clearDrawingSelectionStateCache: jest.fn()
             },
+            endParagraphWidthHandleDrag: jest.fn(),
             textRunEditor: null,
             propertiesSection: null,
             axesSection: null,

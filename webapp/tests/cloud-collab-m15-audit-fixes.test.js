@@ -447,11 +447,14 @@ describe('Mega-Round 15 cloud-collab audit fixes (#1028)', () => {
                 documentId: 'glyph:g1'
             });
             expect(ok).toBe(true);
-            expect(applyDocumentCatchUp).toHaveBeenCalledTimes(2);
+            expect(applyDocumentCatchUp).toHaveBeenCalledTimes(1);
+            expect(applyDocumentCatchUp.mock.calls[0][1]).toEqual([
+                new Uint8Array([10, 11]),
+                new Uint8Array([20, 21])
+            ]);
             expect(applyDocumentCatchUp.mock.calls[0][2]).toEqual([
                 { id: 'm1', changes: [] }
             ]);
-            expect(applyDocumentCatchUp.mock.calls[1][2]).toBeUndefined();
         } finally {
             globalThis.fetch = originalFetch;
         }

@@ -307,13 +307,13 @@ export const normalizeValueForYDocWrite = (v: unknown): unknown => {
     }
     return r;
 };
-export const drawingToYMap = (data: R): M => {
+export function drawingToYMap(data: R): M {
     const c = toRestingDrawingJson(data, { context: 'Y.Doc write' });
     if (Array.isArray(c.shapes)) ensureShapeIds(c.shapes);
     return prelimFromJson(
         call(() => P(b().ydoc_drawing_to_prelim_json(J(c))))
     ) as M;
-};
+}
 export const writeDrawingFormatSpecific = (m: M, val: unknown): void => {
     if (val !== undefined && val !== null && !isPlainObject(val))
         throw new RestingDrawingWriteError(
@@ -357,12 +357,12 @@ export const createGlyphDrawingsMap = (gm: M): M => {
         gm.set('layerOrder', new Y.Array<unknown>());
     return d;
 };
-export const applyDrawingDelta = (
+export function applyDrawingDelta(
     fm: M,
     gn: string,
     did: string,
     data: R
-): void => {
+): void {
     const gs = fm.get('glyphs');
     const gm = isYMap(gs)
         ? gs.get(gn)
@@ -397,7 +397,7 @@ export const applyDrawingDelta = (
         true
     );
     if (isYMap(dm)) for (const k of late) lateChild(dm, k);
-};
+}
 export const mergeDrawingDeltaIntoYMap = (
     dm: M,
     delta: R,

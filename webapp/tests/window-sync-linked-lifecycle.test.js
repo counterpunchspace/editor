@@ -408,8 +408,13 @@ describe('linked-window packets for a document not loaded here', () => {
             };
         }
         const prevCloudPlugin = window.cloudPlugin;
+        const prevWindowRole = window.windowRole;
         const relaySpy = jest.fn();
         window.cloudPlugin = { relayPeerWindowUpdateToCloud: relaySpy };
+        window.windowRole = {
+            isMainWindow: () => false,
+            isLinkedWindow: () => true
+        };
         try {
             expect(localUpdateHandler).toBeTruthy();
             const update = new Uint8Array([7, 8, 9]);
@@ -435,6 +440,7 @@ describe('linked-window packets for a document not loaded here', () => {
             ]);
         } finally {
             window.cloudPlugin = prevCloudPlugin;
+            window.windowRole = prevWindowRole;
             sync.destroy?.();
         }
     });

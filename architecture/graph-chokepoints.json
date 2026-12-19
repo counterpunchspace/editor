@@ -90,7 +90,7 @@
             "path": "webapp/js",
             "identifier": "toCompileJSON",
             "allowedSites": [
-                "webapp/js/babelfont-model.ts::Font.jsonSerialization",
+                "webapp/js/babelfont-model.ts::Font.buildJsonReplacer",
                 "webapp/js/font-manager.ts::FontManager.serializeCompileFacingDrawingUpdate",
                 "webapp/js/glyph-canvas/outline-editor.ts::OutlineEditor.buildExactDrawingDataFromModel",
                 "webapp/js/glyph-canvas/outline-editor.ts::OutlineEditor.resolveComponentDrawingDataFromModel"

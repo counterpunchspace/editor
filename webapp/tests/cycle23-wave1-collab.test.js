@@ -25,7 +25,12 @@ describe('Cycle 23 Wave 1 TS fixes', () => {
             upm: 1000,
             axes: [],
             masters: [
-                { id: 'M1', name: { dflt: 'Regular' }, location: {}, kerning: {} }
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    kerning: {}
+                }
             ],
             instances: [],
             glyphs: [
@@ -148,6 +153,8 @@ describe('Cycle 23 Wave 1 TS fixes', () => {
         }));
         const syncToYDoc = jest.fn();
         Object.assign(oe, {
+            active: true,
+            currentGlyphName: 'A',
             _activeDragCommitPromise: null,
             _penLiveCompilePromise: null,
             _penLiveCompileDidSave: false,
@@ -229,7 +236,9 @@ describe('Cycle 23 Wave 1 TS fixes', () => {
             glyphs: []
         });
         try {
-            const { createRustDocObjectProxyAtPath } = require('../js/rust-doc-store');
+            const {
+                createRustDocObjectProxyAtPath
+            } = require('../js/rust-doc-store');
             const root = createRustDocObjectProxyAtPath
                 ? createRustDocObjectProxyAtPath(handle, [])
                 : null;

@@ -1205,7 +1205,10 @@ function applyCapturedPackets(receiver, packets, extraEntries) {
 const isDrawingIdentitySpec = (spec) =>
     (spec.className === 'Drawing' &&
         (spec.property === 'id' || spec.property === 'station')) ||
-    (spec.className === 'Glyph' && spec.property === 'name');
+    (spec.className === 'Glyph' && spec.property === 'name') ||
+    (spec.className === 'Path' &&
+        (spec.property === 'boolean' || spec.property === 'stroke')) ||
+    (spec.className === 'Node' && spec.property === 'penPoints');
 const GENERIC_ACCESSOR_SPECS = collectWritableAccessorSpecs().filter(
     (spec) => !isDrawingIdentitySpec(spec)
 );
@@ -2741,11 +2744,8 @@ describe('ChangeBridge', () => {
         bridge.syncCloudOwnedProjection(
             applyCloudOwnedData(bridge.getFontJsonSnapshot())
         );
-        expect(
-            bridge
-                .getChangeLog()
-                .some((entry) => entry.path.startsWith('glyphCatalog.'))
-        ).toBe(true);
+        expect(bridge.getYValue(['glyphCatalog'])).toBeDefined();
+        expect(bridge.getChangeLog()).toEqual([]);
 
         expect(buildHistoryStackItems(bridge.getChangeLog())).toEqual([]);
         expect(bridge.canUndo('A', 'layer-1')).toBe(false);
@@ -5354,9 +5354,10 @@ describe('Model setter change recording', () => {
                         )
                     ).toEqual(expectedValue);
                 } else if (spec.property === 'format_specific') {
-                    expect(log[0].property).toBe('format_specific');
-                    expect(log[0].oldValue).toEqual(oldValue);
-                    expect(log[0].newValue).toEqual(candidateValue);
+                    expect(log[0].property).toBe('nodes');
+                    expect(
+                        log[0].newValue[Number(path[7])].format_specific
+                    ).toEqual(candidateValue);
                 } else {
                     expect(log[0].property).toBe('nodes');
                     expect(log[0].oldValue).toEqual(expect.any(Array));
@@ -6170,6 +6171,8 @@ describe('WindowSync', () => {
 
         const sync1 = new WindowSync(bridge1, 'font-channel');
         const sync2 = new WindowSync(bridge2, 'font-channel');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         // Make a local change on bridge1
         bridge1.recordChange(
@@ -6337,6 +6340,8 @@ describe('WindowSync', () => {
 
         const sync1 = new WindowSync(bridge1, 'font-channel');
         const sync2 = new WindowSync(bridge2, 'font-channel');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         bridge1.recordChange(
             ['glyphs', 'A', 'layers', 'layer-1'],
@@ -6424,6 +6429,8 @@ describe('WindowSync', () => {
 
         const sync1 = new WindowSync(bridge1, 'font-channel-batch');
         const sync2 = new WindowSync(bridge2, 'font-channel-batch');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         // Three commits in one task leave in one channel message.
         for (const width of [700, 710, 720]) {
@@ -7013,6 +7020,8 @@ describe('WindowSync', () => {
         main.setFontJson(cloneValue(fontJson));
         const syncLinked = new WindowSync(linked, 'font-channel-object-undo');
         const syncMain = new WindowSync(main, 'font-channel-object-undo');
+        syncLinked._peers.add(main.windowId);
+        syncMain._peers.add(linked.windowId);
         const drawingPath = ['glyphs', 'A', 'layers', 'layer-1'];
         const formatSpecific = () => {
             const value = main.getYValue([...drawingPath, 'format_specific']);
@@ -7382,6 +7391,8 @@ describe('WindowSync', () => {
             linkedBridge,
             'font-channel-env-undo'
         );
+        mainSync._peers.add(linkedBridge.windowId);
+        linkedSync._peers.add(mainBridge.windowId);
 
         const aDrawing = findGlyphDrawing(mainFontJson, 'a', drawingId);
         const adieresisDrawing = findGlyphDrawing(
@@ -7456,13 +7467,8 @@ describe('WindowSync', () => {
         flushTimers();
 
         const yjsUpdates = captured.filter((m) => m.type === 'yjs-update');
-        expect(yjsUpdates).toHaveLength(1);
-        expect(yjsUpdates[0].fullState).toBeUndefined();
-        const outlineUpdates = yjsUpdates[0].updates.filter(
-            (packet) => packet.documentId !== 'font-core'
-        );
-        expect(outlineUpdates).toHaveLength(1);
-        expect(outlineUpdates[0].collaborationMessage).toBeDefined();
+        // PM-189: main window with 0 connected peers skips outbound broadcast.
+        expect(yjsUpdates).toHaveLength(0);
         expect(getFullStateSpy).not.toHaveBeenCalled();
 
         getFullStateSpy.mockRestore();
@@ -7481,6 +7487,8 @@ describe('WindowSync', () => {
 
         const sync1 = new WindowSync(bridge1, 'font-channel-pair');
         const sync2 = new WindowSync(bridge2, 'font-channel-pair');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         // Prime peer awareness in both directions.
         bridge1.recordChange([], 'upm', 1000, 1001);
@@ -7538,6 +7546,7 @@ describe('WindowSync', () => {
         bridge.initFromJson(fontJson);
         fontJson = bridge.getDocView();
         const sync = new WindowSync(bridge, 'font-channel-batch');
+        sync._peers.add('eavesdropper');
 
         const captured = [];
         const eavesdropper = new BroadcastChannel('font-channel-batch');
@@ -7570,6 +7579,8 @@ describe('WindowSync', () => {
 
         const sync1 = new WindowSync(bridge1, 'font-channel-inbound-batch');
         const sync2 = new WindowSync(bridge2, 'font-channel-inbound-batch');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         bridge1.recordChange(
             ['glyphs', 'A', 'layers', 'layer-1'],
@@ -7642,11 +7653,8 @@ describe('WindowSync', () => {
         flushTimers();
 
         const yjsUpdates = captured.filter((m) => m.type === 'yjs-update');
-        expect(yjsUpdates.length).toBeGreaterThan(0);
-        for (const m of yjsUpdates) {
-            expect(m.fullState).toBeUndefined();
-            expect(m.updates?.length ?? 0).toBeGreaterThan(0);
-        }
+        // PM-189: main window with 0 connected peers skips outbound undo broadcast.
+        expect(yjsUpdates).toHaveLength(0);
         expect(getFullStateSpy).not.toHaveBeenCalled();
 
         getFullStateSpy.mockRestore();
@@ -7665,6 +7673,8 @@ describe('WindowSync', () => {
 
         const sync1 = new WindowSync(bridge1, 'font-channel-cleanup');
         const sync2 = new WindowSync(bridge2, 'font-channel-cleanup');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         // Establish mutual peer awareness.
         bridge1.recordChange([], 'upm', 1000, 1001);
@@ -7695,10 +7705,8 @@ describe('WindowSync', () => {
         flushTimers();
 
         const yjsUpdates = captured.filter((m) => m.type === 'yjs-update');
-        expect(yjsUpdates.length).toBeGreaterThan(0);
-        for (const m of yjsUpdates) {
-            expect(m.fullState).toBeUndefined();
-        }
+        // PM-189: after the peer disconnects, main skips outbound broadcasts.
+        expect(yjsUpdates).toHaveLength(0);
         expect(getFullStateSpy).not.toHaveBeenCalled();
 
         getFullStateSpy.mockRestore();
@@ -10096,6 +10104,8 @@ describe('syncGlyphFromJson', () => {
 
         const sync1 = new WindowSync(bridge1, 'test-sync-consecutive');
         const sync2 = new WindowSync(bridge2, 'test-sync-consecutive');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         const remoteEntries = [];
         bridge2.onRemoteChange((entries) => remoteEntries.push('update'));
@@ -10185,6 +10195,8 @@ describe('syncGlyphFromJson', () => {
 
         const sync1 = new WindowSync(bridge1, 'test-log-sync');
         const sync2 = new WindowSync(bridge2, 'test-log-sync');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         bridge2.onRemoteChange(() => {});
 
@@ -10231,6 +10243,8 @@ describe('syncGlyphFromJson', () => {
 
         const sync1 = new WindowSync(bridge1, 'test-undo-sync');
         const sync2 = new WindowSync(bridge2, 'test-undo-sync');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         const remoteUpdates = [];
         bridge2.onRemoteChange(() => remoteUpdates.push('update'));
@@ -10436,6 +10450,8 @@ describe('syncGlyphFromJson', () => {
 
         const sync1 = new WindowSync(bridge1, 'test-fingerprint-remote-sync');
         const sync2 = new WindowSync(bridge2, 'test-fingerprint-remote-sync');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
         const dispatchSpy = jest.spyOn(window, 'dispatchEvent');
         dispatchSpy.mockClear();
 
@@ -10495,6 +10511,8 @@ describe('syncGlyphFromJson', () => {
             bridge2,
             'test-partial-anchor-remote-sync'
         );
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         font1.glyphs[0].layers[0] = {
             id: 'layer-1',
@@ -11395,6 +11413,8 @@ describe('syncGlyphFromJson', () => {
             receiverBridge,
             'test-linked-contour-history'
         );
+        senderSync._peers.add(receiverBridge.windowId);
+        receiverSync._peers.add(senderBridge.windowId);
 
         const fullSyncSpy = jest.spyOn(
             receiverBridge,
@@ -12129,6 +12149,8 @@ describe('syncGlyphFromJson', () => {
 
         const sync1 = new WindowSync(bridge1, 'test-partial-glyph-remote-sync');
         const sync2 = new WindowSync(bridge2, 'test-partial-glyph-remote-sync');
+        sync1._peers.add(bridge2.windowId);
+        sync2._peers.add(bridge1.windowId);
 
         font1.glyphs[0] = {
             name: 'A',
@@ -12198,6 +12220,8 @@ describe('syncGlyphFromJson', () => {
 
         const sync1 = new WindowSync(senderBridge, 'test-undo-master-sync');
         const sync2 = new WindowSync(receiverBridge, 'test-undo-master-sync');
+        sync1._peers.add(receiverBridge.windowId);
+        sync2._peers.add(senderBridge.windowId);
 
         // Simulate a mouse drag transaction with multiple buffered operations
         senderBridge.beginTransaction('Drag anchor', null, {
@@ -13271,6 +13295,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         bridge.initFromJson(fontJson);
         fontJson = bridge.getDocView();
         const sync = new WindowSync(bridge, 'font-channel-undo-inc');
+        sync._peers.add('eavesdropper');
 
         // Make a layer-scoped change so we have something to undo
         fontJson.glyphs[0].layers[0].width = 700;
@@ -16065,126 +16090,146 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             variation_sequences: [],
             format_specific: {},
             glyphs: [
-            {
-                name: 'l',
-                id: 'glyph-l',
-                category: 'Base',
-                exported: true,
-                codepoints: [108],
-                layers: [
-                    {
-                        id: masterId,
-                        width: 400,
-                        master: {
-                            type: 'DefaultForMaster',
-                            master: masterId
-                        },
-                        shapes: [
-                            {
-                                id: 's-l',
-                                closed: true,
-                                nodes: [
-                                    { id: 'l0', x: 50, y: 0, nodetype: 'Line' },
-                                    {
-                                        id: 'l1',
-                                        x: 50,
-                                        y: 700,
-                                        nodetype: 'Line'
-                                    },
-                                    {
-                                        id: 'l2',
-                                        x: 150,
-                                        y: 700,
-                                        nodetype: 'Line'
-                                    },
-                                    { id: 'l3', x: 150, y: 0, nodetype: 'Line' }
-                                ]
-                            }
-                        ],
-                        anchors: [{ name: 'top', x: 100, y: 700 }],
-                        guides: []
-                    }
-                ]
-            },
-            {
-                name: 'acutecomb',
-                id: 'glyph-acute',
-                category: 'Mark',
-                exported: true,
-                codepoints: [769],
-                layers: [
-                    {
-                        id: masterId,
-                        width: 0,
-                        master: {
-                            type: 'DefaultForMaster',
-                            master: masterId
-                        },
-                        shapes: [
-                            {
-                                id: 's-acute',
-                                closed: true,
-                                nodes: [
-                                    { id: 'a0', x: 0, y: 700, nodetype: 'Line' },
-                                    {
-                                        id: 'a1',
-                                        x: 100,
-                                        y: 700,
-                                        nodetype: 'Line'
-                                    },
-                                    {
-                                        id: 'a2',
-                                        x: 100,
-                                        y: 800,
-                                        nodetype: 'Line'
-                                    },
-                                    { id: 'a3', x: 0, y: 800, nodetype: 'Line' }
-                                ]
-                            }
-                        ],
-                        anchors: [{ name: '_top', x: 50, y: 700 }],
-                        guides: []
-                    }
-                ]
-            },
-            {
-                name: 'q',
-                id: 'glyph-q',
-                category: 'Base',
-                exported: true,
-                codepoints: [113],
-                layers: [
-                    {
-                        id: masterId,
-                        width: 400,
-                        master: {
-                            type: 'DefaultForMaster',
-                            master: masterId
-                        },
-                        shapes: [
-                            {
-                                id: 'c0',
-                                reference: 'l',
-                                transform: [1, 0, 0, 1, 0, 0],
-                                format_specific: {
-                                    'com.schriftgestalt.Glyphs.alignment': 1
-                                }
+                {
+                    name: 'l',
+                    id: 'glyph-l',
+                    category: 'Base',
+                    exported: true,
+                    codepoints: [108],
+                    layers: [
+                        {
+                            id: masterId,
+                            width: 400,
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: masterId
                             },
-                            {
-                                id: 'c1',
-                                reference: 'acutecomb',
-                                transform: [1, 0, 0, 1, 50, 0],
-                                format_specific: {
-                                    'com.schriftgestalt.Glyphs.alignment': 1
+                            shapes: [
+                                {
+                                    id: 's-l',
+                                    closed: true,
+                                    nodes: [
+                                        {
+                                            id: 'l0',
+                                            x: 50,
+                                            y: 0,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'l1',
+                                            x: 50,
+                                            y: 700,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'l2',
+                                            x: 150,
+                                            y: 700,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'l3',
+                                            x: 150,
+                                            y: 0,
+                                            nodetype: 'Line'
+                                        }
+                                    ]
                                 }
-                            }
-                        ],
-                        anchors: [],
-                        guides: []
-                    }
-                ]
-            }
-        ]
+                            ],
+                            anchors: [{ name: 'top', x: 100, y: 700 }],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'acutecomb',
+                    id: 'glyph-acute',
+                    category: 'Mark',
+                    exported: true,
+                    codepoints: [769],
+                    layers: [
+                        {
+                            id: masterId,
+                            width: 0,
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: masterId
+                            },
+                            shapes: [
+                                {
+                                    id: 's-acute',
+                                    closed: true,
+                                    nodes: [
+                                        {
+                                            id: 'a0',
+                                            x: 0,
+                                            y: 700,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'a1',
+                                            x: 100,
+                                            y: 700,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'a2',
+                                            x: 100,
+                                            y: 800,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'a3',
+                                            x: 0,
+                                            y: 800,
+                                            nodetype: 'Line'
+                                        }
+                                    ]
+                                }
+                            ],
+                            anchors: [{ name: '_top', x: 50, y: 700 }],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'q',
+                    id: 'glyph-q',
+                    category: 'Base',
+                    exported: true,
+                    codepoints: [113],
+                    layers: [
+                        {
+                            id: masterId,
+                            width: 400,
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: masterId
+                            },
+                            shapes: [
+                                {
+                                    id: 'c0',
+                                    reference: 'l',
+                                    transform: [1, 0, 0, 1, 0, 0],
+                                    format_specific: {
+                                        'com.schriftgestalt.Glyphs.alignment': 1
+                                    }
+                                },
+                                {
+                                    id: 'c1',
+                                    reference: 'acutecomb',
+                                    transform: [1, 0, 0, 1, 50, 0],
+                                    format_specific: {
+                                        'com.schriftgestalt.Glyphs.alignment': 1
+                                    }
+                                }
+                            ],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
         };
 
         const bridge = new ChangeBridge('O2');

@@ -57,21 +57,16 @@ describe('Cycle 26 Wave 1 Collab & Memory fixes', () => {
         });
         const engine = new PatchSyncEngine('win-ct99');
         engine.initFromJson(fontData);
-        engine._docView().glyphCatalog = { 'g-a': { name: 'a', deleted: true } };
+        engine._docView().glyphCatalog = {
+            'g-a': { name: 'a', deleted: true }
+        };
         engine._docView().glyphs = [];
         const unloaded = [];
         engine._workerDocumentUnloadCallback = (ids) => unloaded.push(...ids);
 
         try {
-            // With connected linked peers: parks to dormant instead of fast-teardown.
+            // PM-236: tombstoned shards fast-teardown even when linked peers are connected.
             window.windowSync = { peers: new Map([['peer-1', {}]]) };
-            expect(engine._parkGlyphDoc('g-a')).toBe(true);
-            expect(engine._glyphShards.get('g-a')?.kind).toBe('dormant');
-            expect(unloaded).toEqual([]);
-
-            // Wake again, drop linked peers: fast-teardown runs full cleanup + worker unload.
-            engine._wakeGlyphDoc('g-a');
-            window.windowSync = { peers: new Map() };
             expect(engine._parkGlyphDoc('g-a')).toBe(true);
             expect(engine._glyphShards.has('g-a')).toBe(false);
             expect(engine._glyphNameById.has('g-a')).toBe(false);
@@ -149,7 +144,10 @@ describe('Cycle 26 Wave 1 Collab & Memory fixes', () => {
         });
         session._token = makeJwtWithRole('viewer');
         session._roomUrl = 'wss://rooms.example.com/room/asset-ct101';
-        session._sessionLifecycle = { kind: 'active', writeAccess: 'read-only' };
+        session._sessionLifecycle = {
+            kind: 'active',
+            writeAccess: 'read-only'
+        };
         session._credentialRefreshState.fetchedAt = Date.now();
 
         await session.resumeAfterSignIn();
@@ -171,7 +169,9 @@ describe('Cycle 26 Wave 1 Collab & Memory fixes', () => {
             .spyOn(session, '_recheckDroppedLiveGlyphs')
             .mockImplementation(() => {});
         jest.spyOn(session, '_connectDocument').mockResolvedValue(undefined);
-        jest.spyOn(session, '_queueWalRowsForHttp').mockImplementation(() => {});
+        jest.spyOn(session, '_queueWalRowsForHttp').mockImplementation(
+            () => {}
+        );
         const liveSocket = {
             kind: 'socket',
             adapter: { isConnected: () => true, disconnect: () => {} }

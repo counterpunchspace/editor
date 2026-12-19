@@ -280,8 +280,12 @@ describe('Mega-Round 17 cloud-collab audit fixes (#1091)', () => {
                     new Uint8Array([10, 11, 12]),
                     new Uint8Array(32)
                 );
+                const receipt1 = encodePackReceiptFrame('glyph:g1', {
+                    shardId: 'glyph:g1',
+                    throughLogId: 1
+                });
                 return makeStreamResponse([
-                    encodePackBody([shard1]),
+                    encodePackBody([shard1, receipt1]),
                     new Error('503 stream dropped')
                 ]);
             }

@@ -1610,8 +1610,7 @@ export function estimateValueApproxBytes(
             }
         }
         return (
-            96 +
-            Math.round((fallbackBytes / sampleIndices.length) * keyCount)
+            96 + Math.round((fallbackBytes / sampleIndices.length) * keyCount)
         );
     }
     budget.nodes -= 1;
@@ -9460,7 +9459,8 @@ export class PatchSyncEngine {
             rustGlyphCount = backend.doc_glyph_count(initDocHandle);
             if (!Array.isArray(coreSource.glyphOrder)) {
                 try {
-                    const namesJson = backend.doc_glyph_names_json(initDocHandle);
+                    const namesJson =
+                        backend.doc_glyph_names_json(initDocHandle);
                     coreSource.glyphOrder = namesJson
                         ? (JSON.parse(namesJson) as string[])
                         : [];
@@ -13950,9 +13950,7 @@ export class PatchSyncEngine {
                 resolvedDocumentId.startsWith('glyph:') &&
                 !createdGlyphRollback
             ) {
-                const glyphIdBefore = resolvedDocumentId.slice(
-                    'glyph:'.length
-                );
+                const glyphIdBefore = resolvedDocumentId.slice('glyph:'.length);
                 remoteGlyphNameBefore =
                     this._glyphNameById.get(glyphIdBefore) ??
                     (typeof targetDoc.getMap('glyph').get('name') === 'string'
@@ -15576,13 +15574,25 @@ export class PatchSyncEngine {
                 typeof directBackend.yrs_glyph_doc_to_rust_doc === 'function'
             ) {
                 const prevRev = directBackend.doc_revision(directDocHandle);
-                if (
-                    directBackend.yrs_glyph_doc_to_rust_doc(
+                let directApplied = false;
+                try {
+                    directApplied = directBackend.yrs_glyph_doc_to_rust_doc(
                         liveGlyphDoc.handle,
                         directDocHandle,
                         glyphIndex
-                    )
-                ) {
+                    );
+                } catch (err) {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    if (
+                        msg.startsWith('GeometryIntegrity(') ||
+                        msg.startsWith('INTEGRITY:')
+                    ) {
+                        throw new DrawingGeometryIntegrityError(msg);
+                    }
+                    throw err;
+                }
+                if (directApplied) {
                     syncReadWindowAfterDirectGlyphWrite(
                         directDocHandle,
                         glyphIndex,
@@ -15872,23 +15882,25 @@ export class PatchSyncEngine {
         const operationHistoryTarget =
             ctx.historyTarget ?? this._deriveHistoryTarget(operation.path);
         const workerReplayTargets = this._deriveWorkerReplayTargets(operation);
+        const detachedOldValue = detachRustDocProxy(operation.oldValue);
+        const detachedNewValue = detachRustDocProxy(operation.newValue);
         const replayOldValue = ctx.replaySetOnly
             ? operation.op !== 'set'
                 ? undefined
                 : operation.applyOldValue === undefined
-                  ? operation.oldValue
+                  ? detachedOldValue
                   : cloneHistoryValue(operation.applyOldValue)
             : operation.applyOldValue === undefined
-              ? operation.oldValue
+              ? detachedOldValue
               : cloneHistoryValue(operation.applyOldValue);
         const replayNewValue = ctx.replaySetOnly
             ? operation.op !== 'set'
                 ? undefined
                 : operation.applyNewValue === undefined
-                  ? operation.newValue
+                  ? detachedNewValue
                   : cloneHistoryValue(operation.applyNewValue)
             : operation.applyNewValue === undefined
-              ? operation.newValue
+              ? detachedNewValue
               : cloneHistoryValue(operation.applyNewValue);
         return createLogEntry({
             timestamp: ctx.timestamp,
@@ -15916,8 +15928,8 @@ export class PatchSyncEngine {
                 ),
             undoSurfaceAffinity: ctx.undoSurfaceAffinity,
             path: joinPathWithGlyphSeparator(operation.path),
-            oldValue: operation.oldValue,
-            newValue: operation.newValue,
+            oldValue: detachedOldValue,
+            newValue: detachedNewValue,
             ...(ctx.includeEditSource
                 ? { editSource: operation.editSource ?? null }
                 : {}),
@@ -21945,6 +21957,19 @@ export class PatchSyncEngine {
         const base64 = btoa(binary);
         return update.length > previewLength ? `${base64}...` : base64;
     }
+}
+
+function detachRustDocProxy<T>(value: T): T {
+    if (value === null || value === undefined || typeof value !== 'object')
+        return value;
+    if (getRustDocHandle(value) !== null) return cloneHistoryValue(value);
+    if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i += 1) {
+            if (getRustDocHandle(value[i]) !== null)
+                return cloneHistoryValue(value);
+        }
+    }
+    return value;
 }
 
 function cloneHistoryValue<T>(value: T): T {

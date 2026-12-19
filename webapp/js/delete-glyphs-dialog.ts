@@ -290,6 +290,9 @@ export class DeleteGlyphsDialog {
         );
         const font = window.currentFontModel;
         const openedFont = window.fontManager?.currentFont;
+        const isSameFont = (): boolean =>
+            window.currentFontModel === font &&
+            window.fontManager?.currentFont === openedFont;
         if (!font || selectedNames.length === 0) {
             return;
         }
@@ -308,16 +311,13 @@ export class DeleteGlyphsDialog {
                         'Failed to hydrate glyphs before deletion',
                         error
                     );
-                    if (window.fontManager?.currentFont === openedFont) {
+                    if (isSameFont()) {
                         reportRefusedEdit(error);
                     }
                     return;
                 }
                 const activeFont = window.currentFontModel;
-                if (
-                    !activeFont ||
-                    window.fontManager?.currentFont !== openedFont
-                ) {
+                if (!activeFont || !isSameFont()) {
                     return;
                 }
                 if (missingTargets.length > 0) {
@@ -345,10 +345,7 @@ export class DeleteGlyphsDialog {
                     uniqueNames,
                     preflight
                 );
-                if (
-                    !confirmed ||
-                    window.fontManager?.currentFont !== openedFont
-                ) {
+                if (!confirmed || !isSameFont()) {
                     return;
                 }
                 try {

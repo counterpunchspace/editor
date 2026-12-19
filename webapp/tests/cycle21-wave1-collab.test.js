@@ -101,7 +101,12 @@ describe('Cycle 21 Wave 1 Collab & Memory fixes', () => {
             upm: 1000,
             axes: [],
             masters: [
-                { id: 'M1', name: { dflt: 'Regular' }, location: {}, kerning: {} }
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    kerning: {}
+                }
             ],
             instances: [],
             glyphs: [
@@ -109,6 +114,7 @@ describe('Cycle 21 Wave 1 Collab & Memory fixes', () => {
                     id: 'g-pm154',
                     name: 'A',
                     codepoints: [65],
+                    format_specific: { 'com.example.keep': 1 },
                     layers: [
                         {
                             id: 'L1',

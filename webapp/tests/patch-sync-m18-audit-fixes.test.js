@@ -262,21 +262,23 @@ describe('Mega-Round 18 sync & model audit fixes', () => {
                 }
             ]);
 
-            // Missing node.id falls back to recordGranularNodesChange cleanly.
+            // Missing node.id falls back to recording the nodes array cleanly
+            // without emitting an orphaned nodePositionsById entry.
             delete node.data.id;
             recorded.length = 0;
             node.x = 50;
             expect(recorded).toHaveLength(1);
-            expect(recorded[0].path.slice(0, 5)).toEqual([
+            expect(recorded[0].path).toEqual([
                 'glyphs',
                 'a',
                 'layers',
                 'L1',
-                'nodePositionsById'
+                'shapes',
+                0,
+                'nodes'
             ]);
-            expect(recorded[0].oldValue).toBe('35 45');
-            expect(recorded[0].newValue).toBe('50 45');
-            expect(typeof node.data.id).toBe('string');
+            expect(recorded[0].newValue[0].x).toBe(50);
+            expect(recorded[0].newValue[0].y).toBe(45);
         } finally {
             global.window.patchSyncEngine = previousEngine;
         }
@@ -302,7 +304,8 @@ describe('Mega-Round 18 sync & model audit fixes', () => {
             }
         };
         engine.syncCloudOwnedProjection(initialOwned);
-        const logLenAfterInitial = engine.getChangeLog().length;
+        const emittedUpdates = [];
+        engine.onLocalUpdate((u) => emittedUpdates.push(u));
 
         // Equivalent catalog with undefined-valued key and differently ordered codepoints -> no-op.
         engine.syncCloudOwnedProjection({
@@ -320,9 +323,9 @@ describe('Mega-Round 18 sync & model audit fixes', () => {
                 97: ['g-a']
             }
         });
-        expect(engine.getChangeLog().length).toBe(logLenAfterInitial);
+        expect(emittedUpdates.length).toBe(0);
 
-        // Actual rename -> recorded.
+        // Actual rename -> emits local update.
         engine.syncCloudOwnedProjection({
             glyphCatalog: {
                 'g-a': {
@@ -337,9 +340,7 @@ describe('Mega-Round 18 sync & model audit fixes', () => {
                 97: ['g-a']
             }
         });
-        expect(engine.getChangeLog().length).toBeGreaterThan(
-            logLenAfterInitial
-        );
+        expect(emittedUpdates.length).toBeGreaterThan(0);
 
         engine.destroy();
     });

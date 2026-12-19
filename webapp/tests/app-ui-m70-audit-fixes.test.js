@@ -538,7 +538,7 @@ describe('Cycle 70 SY-4: Multi-operation transactions call abortTransaction() on
         };
     }
 
-    test('KerningEditorDialog.deleteSelectedRow() calls abortTransaction() when a later station throws', () => {
+    test('KerningEditorDialog.deleteSelectedRow() calls abortTransaction() when a later station throws', async () => {
         document.body.innerHTML = `
             <div id="kerning-editor-modal" style="display: flex;">
                 <button id="kerning-editor-modal-close-btn"></button>
@@ -577,7 +577,7 @@ describe('Cycle 70 SY-4: Multi-operation transactions call abortTransaction() on
         dialog.selectedSecond = 'V';
         dialog.renderTable();
 
-        dialog.deleteSelectedRow();
+        await dialog.deleteSelectedRow();
 
         expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
         expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);

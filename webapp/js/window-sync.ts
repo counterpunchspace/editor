@@ -622,8 +622,10 @@ export class WindowSync {
                 if (
                     window.windowRole?.isMainWindow?.() &&
                     this._peers.size === 0
-                )
+                ) {
+                    this._dropPendingLivePreview();
                     return;
+                }
                 this._queueOutboundBroadcast(
                     _update,
                     isCollaborationMessageEnvelope(collaborationMessage)

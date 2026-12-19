@@ -2439,6 +2439,7 @@ export class GlyphOverviewView {
         location: Record<string, number>;
         invalidateSharedOutlines: boolean;
     } | null = null;
+    protected sameLocationRepaintCount = 0;
     protected isOverviewHidden(): boolean {
         return false;
     }
@@ -2496,7 +2497,12 @@ export class GlyphOverviewView {
             this.markViewportFullRepaint();
             return;
         }
+        const isSameLocationRepaint =
+            !options?.invalidateSharedOutlines &&
+            sharedOutlineLocationKey(location) ===
+                sharedOutlineLocationKey(this.currentLocation);
         const renderGeneration = ++this.outlineRenderGeneration;
+        if (isSameLocationRepaint) this.sameLocationRepaintCount += 1;
         await this.tileBuildPromise;
         if (renderGeneration !== this.outlineRenderGeneration) return;
         this.currentLocation = { ...location };
@@ -2656,6 +2662,12 @@ export class GlyphOverviewView {
         if (!glyphNames.length) return;
         const startReleaseGeneration = this.tileCacheReleaseGeneration;
         const startOutlineRenderGeneration = this.outlineRenderGeneration;
+        const startSameLocationRepaintCount =
+            this.sameLocationRepaintCount ?? 0;
+        const hasInvalidatingRender = (): boolean =>
+            this.outlineRenderGeneration - startOutlineRenderGeneration >
+            (this.sameLocationRepaintCount ?? 0) -
+                startSameLocationRepaintCount;
         const startFontKey = this.overviewFontIdentityKey();
         const refreshGeneration = ++this.tileRefreshGeneration;
         const glyphNameToTile: Map<string, GlyphTile> = new Map();
@@ -2679,7 +2691,7 @@ export class GlyphOverviewView {
             if (
                 this.overviewFontIdentityKey() !== startFontKey ||
                 this.tileCacheReleaseGeneration !== startReleaseGeneration ||
-                this.outlineRenderGeneration !== startOutlineRenderGeneration
+                hasInvalidatingRender()
             )
                 return;
             // The location can change while the worker answers (opening a
@@ -2693,8 +2705,7 @@ export class GlyphOverviewView {
             );
             if (
                 this.overviewFontIdentityKey() !== startFontKey ||
-                this.tileCacheReleaseGeneration !== startReleaseGeneration ||
-                this.outlineRenderGeneration !== startOutlineRenderGeneration
+                this.tileCacheReleaseGeneration !== startReleaseGeneration
             )
                 return;
             if (
@@ -2702,6 +2713,7 @@ export class GlyphOverviewView {
                 sharedOutlineLocationKey(this.currentLocation)
             )
                 return this.refreshChangedGlyphTiles(refreshGlyphNames);
+            if (hasInvalidatingRender()) return;
             if (response.error) {
                 console.error(
                     '[GlyphOverview]',
@@ -3771,7 +3783,12 @@ export class GlyphOverviewView {
         const start = performance.now();
         while (performance.now() - start < timeoutMs) {
             const status = this.getRenderStatus();
-            if (status.renderedTileCount >= target) return;
+            if (status.renderedTileCount >= target) {
+                if (this.viewportPaintRafId !== null) {
+                    this.paintViewportCanvas();
+                }
+                return;
+            }
             await this.processBatchRender();
             await new Promise<void>((resolve) => {
                 requestAnimationFrame(() => resolve());

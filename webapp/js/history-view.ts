@@ -407,7 +407,13 @@ class HistoryViewController {
 
         this.destroyMetadataTooltips();
 
-        if (this.rootEl && this.rootEl.offsetParent === null) {
+        if (
+            document.hidden ||
+            (this.rootEl &&
+                (this.rootEl.classList.contains('hidden') ||
+                    this.rootEl.classList.contains('collapsed-width') ||
+                    this.rootEl.style.display === 'none'))
+        ) {
             this.dirtyWhileHidden = true;
             return;
         }

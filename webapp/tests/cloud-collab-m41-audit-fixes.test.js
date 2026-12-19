@@ -143,7 +143,11 @@ describe('Mega-Round 41 collab audit fixes', () => {
             hasResidentGlyphDocument: () => true,
             applyDocumentCatchUp: (_docId, bytes) => {
                 appliedUpdates.push(bytes);
-                Y.applyUpdate(targetDoc, bytes);
+                if (Array.isArray(bytes)) {
+                    for (const part of bytes) Y.applyUpdate(targetDoc, part);
+                } else {
+                    Y.applyUpdate(targetDoc, bytes);
+                }
                 return true;
             }
         };

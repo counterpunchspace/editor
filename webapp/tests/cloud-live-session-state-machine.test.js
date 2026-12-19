@@ -871,8 +871,8 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
                 makeEnvelope('tx-2'),
                 'glyph:g-race'
             );
-            await new Promise((r) => setTimeout(r, 0));
             await session.flushPendingHttpPublishes();
+            await new Promise((r) => setTimeout(r, 0));
             expect(catchUpSpy).toHaveBeenCalledWith(
                 [{ documentId: 'glyph:g-race' }],
                 { includeLiveDocuments: false, matchCoreRevision: false }
