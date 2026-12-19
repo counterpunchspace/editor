@@ -16844,6 +16844,11 @@ export class PatchSyncEngine {
             >();
             for (const target of targets) {
                 const glyphId = this._glyphIdByName.get(target.glyphName);
+                // CT-132: Never write a duplicate `Settle collaborator cascade`
+                // commit for a glyph whose collaborator revision is already
+                // announced in the revision feed and awaiting fetch/relay.
+                if (glyphId && this._glyphRevisionsAwaitingFetch.has(glyphId))
+                    continue;
                 const doc = glyphId ? this._wakeGlyphDoc(glyphId) : undefined;
                 const drawingMap = (
                     doc?.getMap('glyph').get('layers') as
