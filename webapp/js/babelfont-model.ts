@@ -4040,6 +4040,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         this.data.nodes = nextNodes;
         if (closedChange) this.data.closed = closedChange.nextClosed;
         this._nodeWrappers = null;
+        const fs = this.data.format_specific as
+            Record<string, unknown> | undefined;
+        const penData = readPathPenData(fs);
         const recordCommit = () => {
             recordGranularNodesChange(
                 this.getPath(),
@@ -4055,19 +4058,23 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                     closedChange.nextClosed
                 );
             }
-            this._syncPenPointsAfterNodeMutation(
-                oldNodes,
-                closedChange
-                    ? Boolean(closedChange.oldClosed)
-                    : Boolean(this.data.closed),
-                nextNodes,
-                closedChange
-                    ? Boolean(closedChange.nextClosed)
-                    : Boolean(this.data.closed)
-            );
+            if (penData) {
+                this._syncPenPointsAfterNodeMutation(
+                    oldNodes,
+                    closedChange
+                        ? Boolean(closedChange.oldClosed)
+                        : Boolean(this.data.closed),
+                    nextNodes,
+                    closedChange
+                        ? Boolean(closedChange.nextClosed)
+                        : Boolean(this.data.closed),
+                    fs,
+                    penData
+                );
+            }
         };
         try {
-            if (readPathPenData(this.data.format_specific)) {
+            if (penData) {
                 withBridgeTransaction(
                     'Edit path',
                     'model-edit',
@@ -4089,11 +4096,19 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         oldNodes: Babelfont.Node[],
         oldClosed: boolean,
         nextNodes: Babelfont.Node[],
-        nextClosed: boolean
+        nextClosed: boolean,
+        fsOverride?: Record<string, unknown>,
+        penDataOverride?: ReturnType<typeof readPathPenData>
     ): void {
-        const fs = this.data.format_specific as
-            Record<string, unknown> | undefined;
-        const penData = readPathPenData(fs);
+        const fs =
+            fsOverride !== undefined
+                ? fsOverride
+                : (this.data.format_specific as
+                      Record<string, unknown> | undefined);
+        const penData =
+            penDataOverride !== undefined
+                ? penDataOverride
+                : readPathPenData(fs);
         if (!penData) return;
         const nextPenData = syncPenPointsForNodeMutation(
             penData,
@@ -4113,6 +4128,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         rollback: () => void
     ): void {
         this._nodeWrappers = null; // Invalidate cache
+        const fs = this.data.format_specific as
+            Record<string, unknown> | undefined;
+        const penData = readPathPenData(fs);
         const recordSplice = () => {
             recordGranularNodesChange(
                 this.getPath(),
@@ -4120,15 +4138,19 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 nodeArray,
                 this
             );
-            this._syncPenPointsAfterNodeMutation(
-                oldNodes,
-                Boolean(this.data.closed),
-                nodeArray,
-                Boolean(this.data.closed)
-            );
+            if (penData) {
+                this._syncPenPointsAfterNodeMutation(
+                    oldNodes,
+                    Boolean(this.data.closed),
+                    nodeArray,
+                    Boolean(this.data.closed),
+                    fs,
+                    penData
+                );
+            }
         };
         try {
-            if (readPathPenData(this.data.format_specific)) {
+            if (penData) {
                 withBridgeTransaction(
                     'Edit path',
                     'model-edit',

@@ -3280,6 +3280,29 @@ export class CloudPlugin extends FilesystemPlugin {
             return null;
         }
     }
+    private _buildMinimalCatalogFontJson(
+        base: Record<string, unknown>,
+        model:
+            | {
+                  format_specific?: Record<string, unknown>;
+              }
+            | null
+            | undefined,
+        glyphs: Array<Record<string, unknown>>
+    ): Record<string, unknown> {
+        const formatSpecific =
+            model?.format_specific && typeof model.format_specific === 'object'
+                ? model.format_specific
+                : (base.format_specific as Record<string, unknown> | undefined);
+        const result: Record<string, unknown> = { glyphs };
+        if (base.glyphCatalog !== undefined)
+            result.glyphCatalog = base.glyphCatalog;
+        if (base.codepointIndex !== undefined)
+            result.codepointIndex = base.codepointIndex;
+        if (base.glyphOrder !== undefined) result.glyphOrder = base.glyphOrder;
+        if (formatSpecific) result.format_specific = formatSpecific;
+        return result;
+    }
     private _shallowMetadataFontJson(): Record<string, unknown> | null {
         const currentFont = (
             window as Window & {
@@ -3287,7 +3310,6 @@ export class CloudPlugin extends FilesystemPlugin {
                     currentFont?: {
                         fontModel?: {
                             format_specific?: Record<string, unknown>;
-                            features?: { toJSON?: () => unknown };
                         };
                         babelfontData?: Record<string, unknown>;
                     };
@@ -3300,21 +3322,11 @@ export class CloudPlugin extends FilesystemPlugin {
                 ? currentFont.babelfontData
                 : null;
         if (!base) return null;
-        const model = currentFont?.fontModel;
-        const formatSpecific =
-            model?.format_specific && typeof model.format_specific === 'object'
-                ? model.format_specific
-                : (base.format_specific as Record<string, unknown> | undefined);
-        const features =
-            model?.features && typeof model.features.toJSON === 'function'
-                ? model.features.toJSON()
-                : base.features;
-        return {
-            ...base,
-            ...(formatSpecific ? { format_specific: formatSpecific } : {}),
-            ...(features !== undefined ? { features } : {}),
-            glyphs: []
-        };
+        return this._buildMinimalCatalogFontJson(
+            base,
+            currentFont?.fontModel,
+            []
+        );
     }
     private _shallowFontJsonForGlyphs(
         glyphNames: Iterable<string>,
@@ -3329,7 +3341,6 @@ export class CloudPlugin extends FilesystemPlugin {
                                 name: string
                             ) => { toJSON?: () => unknown } | undefined;
                             format_specific?: Record<string, unknown>;
-                            features?: { toJSON?: () => unknown };
                         };
                         babelfontData?: Record<string, unknown>;
                     };
@@ -3360,20 +3371,7 @@ export class CloudPlugin extends FilesystemPlugin {
             }
             glyphs.push(raw as Record<string, unknown>);
         }
-        const formatSpecific =
-            model.format_specific && typeof model.format_specific === 'object'
-                ? model.format_specific
-                : (base.format_specific as Record<string, unknown> | undefined);
-        const features =
-            model.features && typeof model.features.toJSON === 'function'
-                ? model.features.toJSON()
-                : base.features;
-        return {
-            ...base,
-            ...(formatSpecific ? { format_specific: formatSpecific } : {}),
-            ...(features !== undefined ? { features } : {}),
-            glyphs
-        };
+        return this._buildMinimalCatalogFontJson(base, model, glyphs);
     }
     private _currentFontJson(): Record<string, unknown> | null {
         const currentFont = (window as any).fontManager?.currentFont;

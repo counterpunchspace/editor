@@ -1004,11 +1004,13 @@ fn build_trap_geometry_on_contours(
     let mut edits: HashMap<(usize, usize), Vec<(f64, f64, Vec<Seg>)>> = HashMap::new();
     let mut pockets: Vec<PlannedPocket> = Vec::new();
     let mut observed_bystanders: HashSet<(TrapKey, usize, usize)> = HashSet::new();
+    let mut handled_keys: HashSet<TrapKey> = HashSet::new();
 
     for cand in cands {
         if !active_keys.contains(&cand.key) {
             continue;
         }
+        handled_keys.insert(cand.key.clone());
         let rmp = angle_ramp(cand.angle_deg, params.angle_threshold);
         let is_collapsed = rmp <= 1e-5 || params.max_depth <= 1e-4;
 
@@ -1274,6 +1276,98 @@ fn build_trap_geometry_on_contours(
         }
     }
 
+    // CW-276: Emit zero-depth collapsed slots for any `active_keys` absent from `cands`
+    // in this station (e.g., stations where angle >= 115°, corner is straight/convex,
+    // or two segments no longer cross) so VF topology remains 100% compatible.
+    let mut missing_keys: Vec<&TrapKey> = active_keys
+        .iter()
+        .filter(|k| !handled_keys.contains(*k))
+        .collect();
+    missing_keys.sort();
+    for key in missing_keys {
+        match key {
+            TrapKey::Vertex { c, s_in, s_out } => {
+                let Some(contour) = contours.get(*c) else {
+                    continue;
+                };
+                if *s_in >= contour.len() || *s_out >= contour.len() {
+                    continue;
+                }
+                let p = contour[*s_in].p3;
+                let c_in = Seg::cubic(p, p, p, p);
+                let f_cap = Seg::line(p, p);
+                let c_out = Seg::cubic(p, p, p, p);
+                let m = contour.len();
+                let next_after_in = (*s_in + 1) % m;
+                let zero_join_idx =
+                    if next_after_in != *s_out && contour[next_after_in].is_degenerate() {
+                        Some(next_after_in)
+                    } else {
+                        None
+                    };
+                if let Some(z_idx) = zero_join_idx {
+                    edits
+                        .entry((*c, *s_in))
+                        .or_default()
+                        .push((1.0, 1.0, vec![c_in]));
+                    edits
+                        .entry((*c, z_idx))
+                        .or_default()
+                        .push((0.0, 1.0, vec![f_cap]));
+                    edits
+                        .entry((*c, *s_out))
+                        .or_default()
+                        .push((0.0, 0.0, vec![c_out]));
+                } else {
+                    edits
+                        .entry((*c, *s_in))
+                        .or_default()
+                        .push((1.0, 1.0, vec![c_in, f_cap]));
+                    edits
+                        .entry((*c, *s_out))
+                        .or_default()
+                        .push((0.0, 0.0, vec![c_out]));
+                }
+            }
+            TrapKey::Crossing {
+                ca,
+                sa,
+                cb,
+                sb,
+                rank,
+            } => {
+                let Some(seg_a) = contours.get(*ca).and_then(|c| c.get(*sa)) else {
+                    continue;
+                };
+                let Some(seg_b) = contours.get(*cb).and_then(|c| c.get(*sb)) else {
+                    continue;
+                };
+                let ta = (0.5 + (*rank as f64) * 0.01).clamp(0.1, 0.9);
+                let tb = (0.5 + (*rank as f64) * 0.01).clamp(0.1, 0.9);
+                let pa = seg_a.eval(ta);
+                let pb = seg_b.eval(tb);
+                edits.entry((*ca, *sa)).or_default().push((
+                    ta,
+                    ta,
+                    vec![
+                        Seg::cubic(pa, pa, pa, pa),
+                        Seg::line(pa, pa),
+                        Seg::line(pa, pa),
+                    ],
+                ));
+                edits.entry((*cb, *sb)).or_default().push((
+                    tb,
+                    tb,
+                    vec![
+                        Seg::line(pb, pb),
+                        Seg::line(pb, pb),
+                        Seg::cubic(pb, pb, pb, pb),
+                    ],
+                ));
+            }
+        }
+    }
+
     // Pass C: Universal Multi-Party Bystander Detours (including curved cubics & cross-station sync)
     let n_scan = 120usize;
     for pocket in &pockets {
@@ -1356,10 +1450,17 @@ fn build_trap_geometry_on_contours(
                     } else {
                         b2_base
                     };
+                    // CW-276: Normalize bystander output to [T, Line, T, Line, tail(T)] (5 segments)
+                    // so all 4 bystander branches + forced_bystanders remain VF-compatible.
                     edits.entry((c_idx, s_idx)).or_default().push((
                         0.0,
                         t_out,
-                        vec![Seg::line(p_start, b_near), Seg::line(b_near, p_out)],
+                        vec![
+                            Seg::straight_matching_type(p_start, p_start, seg.is_line),
+                            Seg::line(p_start, b_near),
+                            Seg::straight_matching_type(b_near, b_near, seg.is_line),
+                            Seg::line(b_near, p_out),
+                        ],
                     ));
                 } else if p3_in && !p0_in {
                     let t_in = (inside_ts[0] - 1.5 / n_scan as f64).max(0.005);
@@ -1370,20 +1471,31 @@ fn build_trap_geometry_on_contours(
                     } else {
                         b2_base
                     };
+                    // CW-276: Normalize bystander output to [prefix(T), Line, T, Line, T] (5 segments).
                     edits.entry((c_idx, s_idx)).or_default().push((
                         t_in,
                         1.0,
-                        vec![Seg::line(p_in, b_near), Seg::line(b_near, p_end)],
+                        vec![
+                            Seg::line(p_in, b_near),
+                            Seg::straight_matching_type(b_near, b_near, seg.is_line),
+                            Seg::line(b_near, p_end),
+                            Seg::straight_matching_type(p_end, p_end, seg.is_line),
+                        ],
                     ));
                 } else {
+                    let p_start = push_pt(seg.p0);
+                    let p_end = push_pt(seg.p3);
+                    // CW-276: Normalize bystander output to [T, Line, T, Line, T] (5 segments).
                     edits.entry((c_idx, s_idx)).or_default().push((
                         0.0,
                         1.0,
-                        vec![Seg::straight_matching_type(
-                            push_pt(seg.p0),
-                            push_pt(seg.p3),
-                            seg.is_line,
-                        )],
+                        vec![
+                            Seg::straight_matching_type(p_start, p_start, seg.is_line),
+                            Seg::line(p_start, p_start),
+                            Seg::straight_matching_type(p_start, p_end, seg.is_line),
+                            Seg::line(p_end, p_end),
+                            Seg::straight_matching_type(p_end, p_end, seg.is_line),
+                        ],
                     ));
                 }
             }
@@ -1431,6 +1543,11 @@ fn build_trap_geometry_on_contours(
 
             for (mut t0, t1, mid_segs) in seg_edits {
                 let Some(cs) = cur_seg else { break };
+                // CW-278: Skip non-point intervals already consumed by an earlier edit
+                // so `cur_t0` remains strictly monotonic and never rewinds backward.
+                if t1 > t0 && t1 <= cur_t0 + 1e-5 {
+                    continue;
+                }
                 let rem = if t0 > 1e-5 {
                     if t0 < cur_t0 + 1e-5 {
                         t0 = cur_t0 + 1e-5;
@@ -1451,7 +1568,7 @@ fn build_trap_geometry_on_contours(
                 let loc_t1 = ((t1 - t0) / (1.0 - t0).max(1e-9)).clamp(0.0, 1.0);
                 let (_, tail) = rem.split(loc_t1);
                 cur_seg = Some(tail);
-                cur_t0 = t1;
+                cur_t0 = cur_t0.max(t1).max(t0);
             }
             if let Some(tail) = cur_seg {
                 new_c.push(tail);
@@ -1581,23 +1698,22 @@ pub fn effective_drawing_paths(layer: &Layer, cfg: Option<&InktrapConfig>) -> Ve
     }
 }
 
-/// Apply automatic inktraps across all foreground drawings of `glyph` with Cross-Station VF Sync.
-/// Assumes Pen paths have already been expanded (as in `compile.rs` after `ExpandStrokes`).
-pub fn apply_inktraps_to_glyph(glyph: &mut Glyph, cfg: &InktrapConfig) {
-    if !cfg.enabled {
+/// Normalized key for grouping feature-variation drawings that share the same `axisRules`
+/// so cross-station inktrap sync keeps each variation family VF-compatible across stations.
+fn feature_variation_axis_rules_key(layer: &Layer) -> String {
+    layer
+        .feature_variation_rules()
+        .and_then(|rules| serde_json::to_string(rules).ok())
+        .unwrap_or_default()
+}
+
+/// Two-pass cross-station inktrap sync across a compatible group of foreground drawings
+/// (either the base interpolating drawings or one `axisRules` feature-variation family).
+fn apply_inktraps_to_layer_group(glyph: &mut Glyph, layer_indices: &[usize], cfg: &InktrapConfig) {
+    if layer_indices.is_empty() {
         return;
     }
 
-    // Collect indices of all interpolating foreground drawings
-    let fg_indices: Vec<usize> = glyph
-        .layers
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| is_interpolating_foreground(d))
-        .map(|(i, _)| i)
-        .collect();
-
-    // Extract closed contours per drawing
     struct DrawingContours {
         layer_idx: usize,
         shape_indices: Vec<usize>,
@@ -1607,10 +1723,10 @@ pub fn apply_inktraps_to_glyph(glyph: &mut Glyph, cfg: &InktrapConfig) {
         cands: Vec<CandidateCorner>,
     }
 
-    let mut prepared: Vec<DrawingContours> = Vec::with_capacity(fg_indices.len());
+    let mut prepared: Vec<DrawingContours> = Vec::with_capacity(layer_indices.len());
     let mut union_active_keys: HashSet<TrapKey> = HashSet::new();
 
-    for &layer_idx in &fg_indices {
+    for &layer_idx in layer_indices {
         let layer = &glyph.layers[layer_idx];
         let params = cfg.for_station(drawing_station_id(layer));
         let mut shape_indices = Vec::new();
@@ -1640,79 +1756,101 @@ pub fn apply_inktraps_to_glyph(glyph: &mut Glyph, cfg: &InktrapConfig) {
         });
     }
 
-    // CW-274: Wrap ONLY the base interpolating drawings two-pass block in
-    // `!union_active_keys.is_empty()` so non-interpolating foreground drawings
-    // (e.g. feature variations) still get inktraps even when base drawings have none.
-    if !union_active_keys.is_empty() {
-        // First pass: discover union of active bystanders across all stations
-        let empty_byst = HashSet::new();
-        let mut union_bystanders: HashSet<(TrapKey, usize, usize)> = HashSet::new();
-        for item in &prepared {
-            let (_, byst) = build_trap_geometry_on_contours(
-                &item.contours,
-                &item.polys,
-                &item.cands,
-                &union_active_keys,
-                &empty_byst,
-                item.params,
-            );
-            union_bystanders.extend(byst);
-        }
+    if union_active_keys.is_empty() {
+        return;
+    }
 
-        // Second pass: emit cross-station-synced geometry on every foreground drawing
-        for item in &prepared {
-            let (new_contours, _) = build_trap_geometry_on_contours(
-                &item.contours,
-                &item.polys,
-                &item.cands,
-                &union_active_keys,
-                &union_bystanders,
-                item.params,
-            );
-            let layer = &mut glyph.layers[item.layer_idx];
-            for (ci, &shape_idx) in item.shape_indices.iter().enumerate() {
-                if let Shape::Path(p) = &mut layer.shapes[shape_idx] {
-                    *p = segs_to_path(&new_contours[ci], p);
-                }
+    // First pass: discover union of active bystanders across all stations in this group
+    let empty_byst = HashSet::new();
+    let mut union_bystanders: HashSet<(TrapKey, usize, usize)> = HashSet::new();
+    for item in &prepared {
+        let (_, byst) = build_trap_geometry_on_contours(
+            &item.contours,
+            &item.polys,
+            &item.cands,
+            &union_active_keys,
+            &empty_byst,
+            item.params,
+        );
+        union_bystanders.extend(byst);
+    }
+
+    // Second pass: emit cross-station-synced geometry on every drawing in this group
+    for item in &prepared {
+        let (new_contours, _) = build_trap_geometry_on_contours(
+            &item.contours,
+            &item.polys,
+            &item.cands,
+            &union_active_keys,
+            &union_bystanders,
+            item.params,
+        );
+        let layer = &mut glyph.layers[item.layer_idx];
+        for (ci, &shape_idx) in item.shape_indices.iter().enumerate() {
+            if let Shape::Path(p) = &mut layer.shapes[shape_idx] {
+                *p = segs_to_path(&new_contours[ci], p);
             }
         }
     }
+}
 
-    // Also process any non-interpolating foreground drawings (e.g. feature variations) independently
-    for (idx, layer) in glyph.layers.iter_mut().enumerate() {
+/// Apply automatic inktraps across all foreground drawings of `glyph` with Cross-Station VF Sync.
+/// Assumes Pen paths have already been expanded (as in `compile.rs` after `ExpandStrokes`).
+pub fn apply_inktraps_to_glyph(glyph: &mut Glyph, cfg: &InktrapConfig) {
+    if !cfg.enabled {
+        return;
+    }
+
+    // Collect indices of all interpolating base foreground drawings
+    let fg_indices: Vec<usize> = glyph
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| is_interpolating_foreground(d))
+        .map(|(i, _)| i)
+        .collect();
+
+    apply_inktraps_to_layer_group(glyph, &fg_indices, cfg);
+
+    // CW-276: Group feature-variation foreground drawings by normalized `axisRules` so
+    // each variation family gets cross-station VF sync, and process any remaining
+    // non-interpolating foreground drawings independently.
+    let mut fv_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut standalone_indices: Vec<usize> = Vec::new();
+    for (idx, layer) in glyph.layers.iter().enumerate() {
         if layer.is_background || fg_indices.contains(&idx) {
             continue;
         }
-        let params = cfg.for_station(drawing_station_id(layer));
-        let mut path_indices = Vec::new();
-        let mut paths = Vec::new();
-        for (si, shape) in layer.shapes.iter().enumerate() {
-            if let Shape::Path(p) = shape {
-                path_indices.push(si);
-                paths.push(p.clone());
-            }
+        if layer.is_feature_variation() {
+            let key = feature_variation_axis_rules_key(layer);
+            fv_groups.entry(key).or_default().push(idx);
+        } else {
+            standalone_indices.push(idx);
         }
-        if paths.is_empty() {
-            continue;
-        }
-        let out_paths = apply_inktraps_to_paths(&paths, params);
-        for (pi, &si) in path_indices.iter().enumerate() {
-            layer.shapes[si] = Shape::Path(out_paths[pi].clone());
-        }
+    }
+    for group_indices in fv_groups.values() {
+        apply_inktraps_to_layer_group(glyph, group_indices, cfg);
+    }
+    for idx in standalone_indices {
+        apply_inktraps_to_layer_group(glyph, &[idx], cfg);
     }
 }
 
 pub const INKTRAP_APPLIED_MARKER: &str = "__cp_inktraps_applied";
 
-/// Apply automatic inktraps across an entire `babelfont::Font` during compilation.
-/// CW-273: Idempotent per glyph (marks `glyph.format_specific["__cp_inktraps_applied"]`
-/// instead of a font-wide marker so overlaid/patched raw glyphs in a cached subset font
-/// are never suppressed while already-inktrapped untouched glyphs are never double-applied).
-pub fn apply_inktraps_to_font(font: &mut babelfont::Font) {
+/// CW-277: Apply automatic inktraps to glyphs matching `pred`, marking only matched glyphs
+/// with `INKTRAP_APPLIED_MARKER`.
+pub fn apply_inktraps_to_glyphs_matching<F>(font: &mut babelfont::Font, mut pred: F)
+where
+    F: FnMut(&Glyph) -> bool,
+{
     let Some(cfg) = inktrap_config_from_format_specific(&font.format_specific) else {
         return;
     };
     for glyph in font.glyphs.iter_mut() {
+        if !pred(glyph) {
+            continue;
+        }
         if glyph
             .format_specific
             .get(INKTRAP_APPLIED_MARKER)
@@ -1727,6 +1865,14 @@ pub fn apply_inktraps_to_font(font: &mut babelfont::Font) {
             serde_json::Value::Bool(true),
         );
     }
+}
+
+/// Apply automatic inktraps across an entire `babelfont::Font` during compilation.
+/// CW-273: Idempotent per glyph (marks `glyph.format_specific["__cp_inktraps_applied"]`
+/// instead of a font-wide marker so overlaid/patched raw glyphs in a cached subset font
+/// are never suppressed while already-inktrapped untouched glyphs are never double-applied).
+pub fn apply_inktraps_to_font(font: &mut babelfont::Font) {
+    apply_inktraps_to_glyphs_matching(font, |_| true);
 }
 
 // ---------------------------------------------------------------------------
@@ -2125,5 +2271,228 @@ mod tests {
         } else {
             panic!("expected path");
         }
+    }
+
+    #[test]
+    fn cw276_vertex_absent_from_second_station_stays_vf_compatible() {
+        let mut g = babelfont::Glyph::new("v");
+        let mut l_light = babelfont::Layer::new(500.0);
+        l_light.id = Some("M1".to_string());
+        l_light.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        // Sharp 50° concave V-notch at (200, 200)
+        l_light.shapes.push(Shape::Path(poly_path(&[
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (400.0, 500.0),
+            (260.0, 500.0),
+            (200.0, 200.0),
+            (140.0, 500.0),
+            (0.0, 500.0),
+        ])));
+
+        let mut l_bold = babelfont::Layer::new(500.0);
+        l_bold.id = Some("M2".to_string());
+        l_bold.master = babelfont::LayerType::DefaultForMaster("M2".to_string());
+        // Same topology, but middle vertex at (200, 495) -> obtuse >150° (> CROSS_STATION_MATCH_MAX_DEG)
+        // so it is absent from `cands` in M2!
+        l_bold.shapes.push(Shape::Path(poly_path(&[
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (400.0, 500.0),
+            (260.0, 500.0),
+            (200.0, 495.0),
+            (140.0, 500.0),
+            (0.0, 500.0),
+        ])));
+        g.layers = vec![l_light, l_bold];
+
+        let cfg = InktrapConfig {
+            enabled: true,
+            angle_threshold: 80.0,
+            depth: 40.0,
+            end_cap_width: 15.0,
+            entry_length: Some(50.0),
+            stations: BTreeMap::new(),
+        };
+        apply_inktraps_to_glyph(&mut g, &cfg);
+
+        let compat = crate::preflight::calculate_outline_compatibility(&g);
+        assert!(
+            compat.compatible,
+            "CW-276: station with vertex angle >= 115° (absent from cands) must stay VF-compatible"
+        );
+    }
+
+    #[test]
+    fn cw276_crossing_absent_from_second_station_stays_vf_compatible() {
+        let mut g = babelfont::Glyph::new("x");
+        // M1: two bars crossing at acute angle -> active TrapKey::Crossing
+        let mut m1 = babelfont::Layer::new(600.0);
+        m1.id = Some("M1".to_string());
+        m1.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        m1.shapes.push(Shape::Path(poly_path(&[
+            (100.0, 0.0),
+            (180.0, 0.0),
+            (180.0, 600.0),
+            (100.0, 600.0),
+        ])));
+        m1.shapes.push(Shape::Path(poly_path(&[
+            (120.0, 100.0),
+            (190.0, 100.0),
+            (420.0, 560.0),
+            (350.0, 560.0),
+        ])));
+
+        // M2: same two bars shifted apart so they no longer cross -> Crossing absent from cands
+        let mut m2 = babelfont::Layer::new(600.0);
+        m2.id = Some("M2".to_string());
+        m2.master = babelfont::LayerType::DefaultForMaster("M2".to_string());
+        m2.shapes.push(Shape::Path(poly_path(&[
+            (100.0, 0.0),
+            (180.0, 0.0),
+            (180.0, 600.0),
+            (100.0, 600.0),
+        ])));
+        m2.shapes.push(Shape::Path(poly_path(&[
+            (320.0, 100.0),
+            (390.0, 100.0),
+            (620.0, 560.0),
+            (550.0, 560.0),
+        ])));
+        g.layers = vec![m1, m2];
+
+        let cfg = InktrapConfig {
+            enabled: true,
+            angle_threshold: 80.0,
+            depth: 35.0,
+            end_cap_width: 14.0,
+            entry_length: Some(48.0),
+            stations: BTreeMap::new(),
+        };
+        apply_inktraps_to_glyph(&mut g, &cfg);
+
+        let compat = crate::preflight::calculate_outline_compatibility(&g);
+        assert!(
+            compat.compatible,
+            "CW-276: station where crossing contours separate must stay VF-compatible"
+        );
+    }
+
+    #[test]
+    fn cw276_feature_variation_axis_rules_group_stays_vf_compatible() {
+        let mut g = babelfont::Glyph::new("p");
+        let rules = serde_json::json!({ "axisRules": [{ "min": 500, "max": 900 }] });
+
+        let mut fv1 = babelfont::Layer::new(500.0);
+        fv1.id = Some("FV_M1".to_string());
+        fv1.master = babelfont::LayerType::AssociatedWithMaster("M1".to_string());
+        fv1.format_specific.insert(
+            babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
+            rules.clone(),
+        );
+        fv1.shapes.push(Shape::Path(poly_path(&[
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (400.0, 500.0),
+            (260.0, 500.0),
+            (200.0, 200.0),
+            (140.0, 500.0),
+            (0.0, 500.0),
+        ])));
+
+        let mut fv2 = babelfont::Layer::new(500.0);
+        fv2.id = Some("FV_M2".to_string());
+        fv2.master = babelfont::LayerType::AssociatedWithMaster("M2".to_string());
+        fv2.format_specific
+            .insert(babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(), rules);
+        fv2.shapes.push(Shape::Path(poly_path(&[
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (400.0, 500.0),
+            (260.0, 500.0),
+            (200.0, 495.0),
+            (140.0, 500.0),
+            (0.0, 500.0),
+        ])));
+        g.layers = vec![fv1, fv2];
+
+        let cfg = InktrapConfig {
+            enabled: true,
+            angle_threshold: 80.0,
+            depth: 40.0,
+            end_cap_width: 15.0,
+            entry_length: Some(50.0),
+            stations: BTreeMap::new(),
+        };
+        apply_inktraps_to_glyph(&mut g, &cfg);
+
+        let (Shape::Path(p1), Shape::Path(p2)) = (&g.layers[0].shapes[0], &g.layers[1].shapes[0])
+        else {
+            panic!("expected paths");
+        };
+        assert_eq!(
+            p1.nodes.len(),
+            p2.nodes.len(),
+            "CW-276: feature-variation layers in same axisRules group must have identical node counts"
+        );
+        for (n1, n2) in p1.nodes.iter().zip(p2.nodes.iter()) {
+            assert_eq!(n1.nodetype, n2.nodetype);
+        }
+    }
+
+    #[test]
+    fn cw276_bystander_endpoint_branches_emit_uniform_segment_count() {
+        // One pocket on a sharp V-notch, plus a bystander bar placed in two stations:
+        // Station 1: bystander segment interior crosses pocket (!p0_in && !p3_in).
+        // Station 2: bystander segment starts inside pocket (p0_in && !p3_in).
+        let notch = poly_path(&[
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (400.0, 500.0),
+            (260.0, 500.0),
+            (200.0, 200.0),
+            (140.0, 500.0),
+            (0.0, 500.0),
+        ]);
+        let mut g = babelfont::Glyph::new("b");
+        let mut m1 = babelfont::Layer::new(500.0);
+        m1.id = Some("M1".to_string());
+        m1.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        m1.shapes.push(Shape::Path(notch.clone()));
+        m1.shapes.push(Shape::Path(poly_path(&[
+            (120.0, 185.0),
+            (280.0, 185.0),
+            (280.0, 210.0),
+            (120.0, 210.0),
+        ])));
+
+        let mut m2 = babelfont::Layer::new(500.0);
+        m2.id = Some("M2".to_string());
+        m2.master = babelfont::LayerType::DefaultForMaster("M2".to_string());
+        m2.shapes.push(Shape::Path(notch));
+        // Left endpoint (200, 190) starts directly inside the pocket at (200, 200) -> p0_in && !p3_in
+        m2.shapes.push(Shape::Path(poly_path(&[
+            (200.0, 190.0),
+            (280.0, 190.0),
+            (280.0, 210.0),
+            (200.0, 210.0),
+        ])));
+        g.layers = vec![m1, m2];
+
+        let cfg = InktrapConfig {
+            enabled: true,
+            angle_threshold: 80.0,
+            depth: 40.0,
+            end_cap_width: 15.0,
+            entry_length: Some(50.0),
+            stations: BTreeMap::new(),
+        };
+        apply_inktraps_to_glyph(&mut g, &cfg);
+
+        let compat = crate::preflight::calculate_outline_compatibility(&g);
+        assert!(
+            compat.compatible,
+            "CW-276: bystander endpoint-in-pocket branch must stay VF-compatible with interior/forced branches"
+        );
     }
 }

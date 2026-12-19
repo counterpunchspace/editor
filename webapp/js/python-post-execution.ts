@@ -208,7 +208,7 @@ function createSyntheticOperationsFromScopedSnapshots(
     return patchPairsToSyntheticOperations(patchPairs);
 }
 
-function createSyntheticOperationsFromRustDocHandles(
+export function createSyntheticOperationsFromRustDocHandles(
     beforeHandle: number,
     afterHandle: number,
     beforeMetaRevision: number | null | undefined,
@@ -278,59 +278,145 @@ function createSyntheticOperationsFromRustDocHandles(
         return g !== undefined ? JSON.stringify(g) : null;
     };
 
-    const beforeNames = readGlyphNames(beforeHandle);
-    const afterNames = readGlyphNames(afterHandle);
-    const beforeIndexByName = new Map<string, number>();
-    for (let i = 0; i < beforeNames.length; i += 1) {
-        const name = beforeNames[i];
-        if (name) beforeIndexByName.set(name, i);
+    const diffChangedGlyphNamesFn = (
+        backend as unknown as {
+            doc_diff_changed_glyph_names?: (
+                before: number,
+                after: number
+            ) => unknown;
+        }
+    ).doc_diff_changed_glyph_names;
+    let fastDiffEntries: Array<{
+        name: string;
+        beforeIndex: number | null;
+        afterIndex: number | null;
+    }> | null = null;
+    if (typeof diffChangedGlyphNamesFn === 'function') {
+        try {
+            const raw = diffChangedGlyphNamesFn.call(
+                backend,
+                beforeHandle,
+                afterHandle
+            );
+            const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (Array.isArray(parsed)) {
+                fastDiffEntries = parsed
+                    .filter(
+                        (entry): entry is Record<string, unknown> =>
+                            Boolean(entry) &&
+                            typeof entry === 'object' &&
+                            typeof (entry as { name?: unknown }).name ===
+                                'string' &&
+                            (entry as { name: string }).name.length > 0
+                    )
+                    .map((entry) => {
+                        const rawBefore =
+                            entry.beforeIndex ?? entry.before_index;
+                        const rawAfter = entry.afterIndex ?? entry.after_index;
+                        return {
+                            name: String(entry.name),
+                            beforeIndex:
+                                typeof rawBefore === 'number' &&
+                                Number.isInteger(rawBefore) &&
+                                rawBefore >= 0
+                                    ? rawBefore
+                                    : null,
+                            afterIndex:
+                                typeof rawAfter === 'number' &&
+                                Number.isInteger(rawAfter) &&
+                                rawAfter >= 0
+                                    ? rawAfter
+                                    : null
+                        };
+                    });
+            }
+        } catch {
+            fastDiffEntries = null;
+        }
     }
 
-    const seenAfterNames = new Set<string>();
-    for (let i = 0; i < afterNames.length; i += 1) {
-        const name = afterNames[i];
-        if (!name) continue;
-        seenAfterNames.add(name);
-        const afterGlyphJson = readGlyphJsonAt(afterHandle, i);
-        if (afterGlyphJson === null) continue;
-        const beforeIdx = beforeIndexByName.get(name);
-        const beforeGlyphJson =
-            beforeIdx !== undefined
-                ? readGlyphJsonAt(beforeHandle, beforeIdx)
-                : null;
-        if (beforeGlyphJson === afterGlyphJson) continue;
-        const beforeGlyph =
-            beforeGlyphJson !== null
-                ? (JSON.parse(beforeGlyphJson) as Record<string, unknown>)
-                : undefined;
-        const afterGlyph = JSON.parse(afterGlyphJson) as Record<
-            string,
-            unknown
-        >;
-        diffFontDataToPatchPairs(
-            beforeGlyph,
-            afterGlyph,
-            ['glyphs', name],
-            null,
-            patchPairs
-        );
-    }
+    if (fastDiffEntries !== null) {
+        for (const entry of fastDiffEntries) {
+            const beforeGlyphJson =
+                entry.beforeIndex !== null
+                    ? readGlyphJsonAt(beforeHandle, entry.beforeIndex)
+                    : null;
+            const afterGlyphJson =
+                entry.afterIndex !== null
+                    ? readGlyphJsonAt(afterHandle, entry.afterIndex)
+                    : null;
+            if (beforeGlyphJson === afterGlyphJson) continue;
+            const beforeGlyph =
+                beforeGlyphJson !== null
+                    ? (JSON.parse(beforeGlyphJson) as Record<string, unknown>)
+                    : undefined;
+            const afterGlyph =
+                afterGlyphJson !== null
+                    ? (JSON.parse(afterGlyphJson) as Record<string, unknown>)
+                    : undefined;
+            diffFontDataToPatchPairs(
+                beforeGlyph,
+                afterGlyph,
+                ['glyphs', entry.name],
+                null,
+                patchPairs
+            );
+        }
+    } else {
+        const beforeNames = readGlyphNames(beforeHandle);
+        const afterNames = readGlyphNames(afterHandle);
+        const beforeIndexByName = new Map<string, number>();
+        for (let i = 0; i < beforeNames.length; i += 1) {
+            const name = beforeNames[i];
+            if (name) beforeIndexByName.set(name, i);
+        }
 
-    for (const [name, beforeIdx] of beforeIndexByName) {
-        if (seenAfterNames.has(name)) continue;
-        const beforeGlyphJson = readGlyphJsonAt(beforeHandle, beforeIdx);
-        if (beforeGlyphJson === null) continue;
-        const beforeGlyph = JSON.parse(beforeGlyphJson) as Record<
-            string,
-            unknown
-        >;
-        diffFontDataToPatchPairs(
-            beforeGlyph,
-            undefined,
-            ['glyphs', name],
-            null,
-            patchPairs
-        );
+        const seenAfterNames = new Set<string>();
+        for (let i = 0; i < afterNames.length; i += 1) {
+            const name = afterNames[i];
+            if (!name) continue;
+            seenAfterNames.add(name);
+            const afterGlyphJson = readGlyphJsonAt(afterHandle, i);
+            if (afterGlyphJson === null) continue;
+            const beforeIdx = beforeIndexByName.get(name);
+            const beforeGlyphJson =
+                beforeIdx !== undefined
+                    ? readGlyphJsonAt(beforeHandle, beforeIdx)
+                    : null;
+            if (beforeGlyphJson === afterGlyphJson) continue;
+            const beforeGlyph =
+                beforeGlyphJson !== null
+                    ? (JSON.parse(beforeGlyphJson) as Record<string, unknown>)
+                    : undefined;
+            const afterGlyph = JSON.parse(afterGlyphJson) as Record<
+                string,
+                unknown
+            >;
+            diffFontDataToPatchPairs(
+                beforeGlyph,
+                afterGlyph,
+                ['glyphs', name],
+                null,
+                patchPairs
+            );
+        }
+
+        for (const [name, beforeIdx] of beforeIndexByName) {
+            if (seenAfterNames.has(name)) continue;
+            const beforeGlyphJson = readGlyphJsonAt(beforeHandle, beforeIdx);
+            if (beforeGlyphJson === null) continue;
+            const beforeGlyph = JSON.parse(beforeGlyphJson) as Record<
+                string,
+                unknown
+            >;
+            diffFontDataToPatchPairs(
+                beforeGlyph,
+                undefined,
+                ['glyphs', name],
+                null,
+                patchPairs
+            );
+        }
     }
 
     return patchPairsToSyntheticOperations(patchPairs);

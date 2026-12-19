@@ -2076,6 +2076,10 @@ type PatchSyncTransactionPayload = {
     afterOutermostCommit: Array<() => void>;
 };
 
+export interface GlyphRevisionSyncWatermark {
+    readonly awaiting: readonly string[];
+    readonly held: readonly string[];
+}
 export type ApplyDocumentCatchUpOptions = {
     /**
      * When true, a `DrawingGeometryIntegrityError` raised by post-catch-up
@@ -2769,33 +2773,82 @@ export class PatchSyncEngine {
         };
         this._bindDocUpdates(this.yDoc, FONT_CORE_DOCUMENT_ID);
         this._bindDocUpdates(this.depsDoc, FONT_DEPS_DOCUMENT_ID);
-        // CT-138: Use a single lightweight doc-level `update` listener instead
-        // of two YrsMap `.observe()` handles so `yDoc` never runs per-txn map
-        // diff observation on every font-core write.
+        // CT-138 / PM-300: Hoist both YrsMap wrappers once and fast-guard on
+        // their live scalar contents so steady-state font-core updates do not
+        // allocate fresh YrsMap wrappers or JSON.stringify unchanged layout metadata.
+        const layoutMap = this.yDoc.getMap(LAYOUT_MAP_KEY);
+        const movedFromMap = this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY);
+        let lastLayoutSize = -1;
+        let lastLayoutVersion: unknown;
+        let lastCatalogBuckets: unknown;
+        let lastKerningBuckets: unknown;
+        let lastCatalogBase: unknown;
+        let lastKerningBase: unknown;
+        let lastMovedFromSize = -1;
         let lastMovedFromKey = '';
         this.yDoc.on('update', () => {
-            const layoutMap = this.yDoc.getMap(LAYOUT_MAP_KEY);
-            const movedFromMap = this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY);
+            const nextLayoutSize = layoutMap.size;
+            const nextMovedFromSize = movedFromMap.size;
             if (
-                layoutMap.size === 0 &&
-                movedFromMap.size === 0 &&
+                nextLayoutSize === 0 &&
+                nextMovedFromSize === 0 &&
                 this._roomLayoutCache === null &&
                 lastMovedFromKey === ''
             ) {
                 return;
             }
+            const nextVersion =
+                nextLayoutSize > 0 ? layoutMap.get('version') : undefined;
+            const nextCatalogBuckets =
+                nextLayoutSize > 0
+                    ? layoutMap.get('catalogBuckets')
+                    : undefined;
+            const nextKerningBuckets =
+                nextLayoutSize > 0
+                    ? layoutMap.get('kerningBuckets')
+                    : undefined;
+            const nextCatalogBase =
+                nextLayoutSize > 0 ? layoutMap.get('catalogBase') : undefined;
+            const nextKerningBase =
+                nextLayoutSize > 0 ? layoutMap.get('kerningBase') : undefined;
+            const layoutFieldsUnchanged =
+                nextLayoutSize === lastLayoutSize &&
+                nextVersion === lastLayoutVersion &&
+                nextCatalogBuckets === lastCatalogBuckets &&
+                nextKerningBuckets === lastKerningBuckets &&
+                nextCatalogBase === lastCatalogBase &&
+                nextKerningBase === lastKerningBase &&
+                this._roomLayoutCache !== undefined;
+            if (
+                layoutFieldsUnchanged &&
+                nextMovedFromSize === 0 &&
+                lastMovedFromSize === 0
+            ) {
+                return;
+            }
+            lastLayoutSize = nextLayoutSize;
+            lastLayoutVersion = nextVersion;
+            lastCatalogBuckets = nextCatalogBuckets;
+            lastKerningBuckets = nextKerningBuckets;
+            lastCatalogBase = nextCatalogBase;
+            lastKerningBase = nextKerningBase;
+            lastMovedFromSize = nextMovedFromSize;
             const nextMovedFromKey =
-                movedFromMap.size === 0
+                nextMovedFromSize === 0
                     ? ''
                     : JSON.stringify(movedFromMap.toJSON());
             const movedFromChanged = nextMovedFromKey !== lastMovedFromKey;
             lastMovedFromKey = nextMovedFromKey;
-            this._roomLayoutCache = undefined;
+            if (!layoutFieldsUnchanged) {
+                this._roomLayoutCache = undefined;
+            }
             const after = this.roomLayout;
             // Compare with what listeners last heard, not with the cache:
             // code running in the same remote apply may already have read
             // the new layout.
-            const key = JSON.stringify(after);
+            const key = layoutFieldsUnchanged
+                ? this._notifiedRoomLayoutKey
+                : JSON.stringify(after);
             const layoutChanged = key !== this._notifiedRoomLayoutKey;
             if (after && (layoutChanged || movedFromChanged)) {
                 this._dropLayoutDocsOutside(after);
@@ -6885,6 +6938,23 @@ export class PatchSyncEngine {
         );
     }
     /**
+     * Snapshot the collaborator revisions currently awaiting fetch or held
+     * for `glyphId` before a live glyph socket sends `sync-request`, so
+     * initial sync completion only settles revisions known pre-sync (CT-141).
+     */
+    captureGlyphRevisionSyncWatermark(
+        glyphId: string
+    ): GlyphRevisionSyncWatermark {
+        const awaitingSet = this._glyphRevisionsAwaitingFetch.get(glyphId);
+        const awaiting = awaitingSet ? [...awaitingSet] : [];
+        const held: string[] = [];
+        for (const group of this._heldGlyphRevisions.values()) {
+            const entry = group.entries.get(glyphId);
+            if (entry?.revision) held.push(entry.revision);
+        }
+        return { awaiting, held };
+    }
+    /**
      * A catch-up brought this collaborator revision, or the glyph's live
      * socket delivers it: this window's own writes may name the glyph's
      * revision again.
@@ -6892,10 +6962,30 @@ export class PatchSyncEngine {
     noteGlyphRevisionFetched(
         glyphId: string,
         revision?: string,
-        options?: { applied?: boolean }
+        options?: {
+            applied?: boolean;
+            watermark?: GlyphRevisionSyncWatermark | null;
+        }
     ): void {
         if (revision && options?.applied !== false)
             this._recordAppliedGlyphRevision(glyphId, revision);
+        // CT-141: When a live glyph socket finishes initial sync with a
+        // pre-sync watermark, only settle revisions already known before
+        // `sync-request` was sent so concurrently arrived collaborator
+        // revisions are never wiped or falsely marked applied.
+        if (!revision && options?.watermark) {
+            for (const rev of options.watermark.awaiting) {
+                if (options.applied !== false)
+                    this._recordAppliedGlyphRevision(glyphId, rev);
+                this._deleteAwaitingGlyphRevision(glyphId, rev);
+            }
+            if (options.applied !== false) {
+                for (const rev of options.watermark.held) {
+                    this._recordAppliedGlyphRevision(glyphId, rev);
+                }
+            }
+            return;
+        }
         // A catch-up to the room's tail (current feed head or full socket
         // sync) brings every row after the cursor, late older writes included.
         if (!revision || this._glyphRevisionFeed.get(glyphId) === revision) {
@@ -17054,6 +17144,19 @@ export class PatchSyncEngine {
             if (held.entries.has(glyphId)) return true;
         }
         return false;
+    }
+    /**
+     * True when `glyphName` has an unfetched/held collaborator revision or an
+     * active catch-up in flight (CT-143), so composites/dependents must not
+     * recompose from its stale pre-catch-up outline or metrics.
+     */
+    hasPendingCollaboratorGlyphRevisionOrCatchUp(glyphName: string): boolean {
+        const glyphId = this._glyphIdByName.get(glyphName);
+        if (!glyphId) return false;
+        return (
+            this._hasPendingCollaboratorGlyphRevision(glyphId) ||
+            this.hasGlyphCatchUp(glyphDocumentId(glyphId))
+        );
     }
     /**
      * Write drawings the model shows ahead of the documents into them, and

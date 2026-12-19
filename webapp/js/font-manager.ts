@@ -21,6 +21,7 @@ import {
     getRustDocMetaRevision,
     getRustDocTopologyRevision,
     publishSharedPreviewGlyphs,
+    snapshotRustDocProxy,
     unwrapRustDocProxiesForStructuredClone
 } from './rust-doc-store';
 import { get_glyph_order } from './opentype-table-reader';
@@ -108,6 +109,7 @@ import {
     type LocalSparseBootstrapPayload
 } from './local-sparse-hydrator';
 import { clearPathStrokeCaches } from './path-stroke';
+import { invalidateInktrapEvalCache } from './inktrap-engine';
 import { Logger } from './logger';
 import type {
     LivePreviewCompile,
@@ -2582,6 +2584,7 @@ class FontManager {
         this.editingCompileContextsByRevision.clear();
         this._boundaryCrossingStats.transmittedGlyphs.clear();
         clearPathStrokeCaches();
+        invalidateInktrapEvalCache();
         fontCompilation.resetStoreFontJsonState();
         this.resetWorkerMirrorState();
         window.currentFontModel = null;
@@ -6074,10 +6077,7 @@ class FontManager {
         )
             return null;
         const parsed = currentFontData
-            ? (JSON.parse(JSON.stringify(currentFontData)) as Record<
-                  string,
-                  unknown
-              >)
+            ? (snapshotRustDocProxy(currentFontData) as Record<string, unknown>)
             : (JSON.parse(currentFont.babelfontJson) as Record<
                   string,
                   unknown
@@ -6383,7 +6383,8 @@ class FontManager {
                     h === 'top-level:version' ||
                     h === 'top-level:date' ||
                     h === 'top-level:note' ||
-                    h === 'top-level:custom_ot_values';
+                    h === 'top-level:custom_ot_values' ||
+                    h === 'top-level:glyphOrder';
                 const allHintsOutlinePreserving =
                     metaChanged &&
                     glyphRenames.length === 0 &&

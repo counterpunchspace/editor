@@ -1415,10 +1415,11 @@ pub fn evaluate_pen_path(input: &PenEvalInput) -> PenEvalOutput {
         });
         let (lw_out, rw_out, lw_in, rw_in, corner_cut, cut_depth_raw, cut_angle_opt) =
             if let Some(p) = explicit {
-                let lo = p.left_width.max(0.0);
-                let ro = p.right_width.max(0.0);
-                let li = p.left_width_in.unwrap_or(lo).max(0.0);
-                let ri = p.right_width_in.unwrap_or(ro).max(0.0);
+                // CW-278: Sanitize non-finite widths before corner miter math.
+                let lo = sanitize_finite(p.left_width, 0.0).max(0.0);
+                let ro = sanitize_finite(p.right_width, 0.0).max(0.0);
+                let li = sanitize_finite(p.left_width_in.unwrap_or(lo), lo).max(0.0);
+                let ri = sanitize_finite(p.right_width_in.unwrap_or(ro), ro).max(0.0);
                 (lo, ro, li, ri, p.corner_cut, p.cut_depth.unwrap_or(0.0), p.cut_angle_deg)
             } else {
                 let st = profile.eval_sample(seg_starts[next_idx]);
@@ -3102,6 +3103,33 @@ mod tests {
             let h1 = &out.handles[1];
             assert!(h1.cut_angle_deg > -90.0 && h1.cut_angle_deg <= 90.0 && h1.cut_angle_deg.is_finite());
             assert!(h1.cut_depth.is_finite() && h1.cut_q1x.is_finite() && h1.cut_q2y.is_finite());
+        }
+    }
+
+    #[test]
+    fn cw278_non_finite_pen_point_widths_are_sanitized_in_corner_miter() {
+        let nodes = vec![
+            PenSkeletonNode { x: 80.0, y: 660.0, nodetype: "Move".into(), smooth: false },
+            PenSkeletonNode { x: 255.0, y: 0.0, nodetype: "Line".into(), smooth: false },
+            PenSkeletonNode { x: 430.0, y: 660.0, nodetype: "Line".into(), smooth: false },
+        ];
+        for bad_w in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -20.0] {
+            let out = evaluate_pen_path(&PenEvalInput {
+                nodes: nodes.clone(),
+                closed: false,
+                default_width: 80.0,
+                pen_points: vec![
+                    PenPointInput { id: "p0".into(), segment_index: 0, t: 0.0, left_width: 40.0, right_width: 40.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                    PenPointInput { id: "p1".into(), segment_index: 1, t: 0.0, left_width: bad_w, right_width: bad_w, left_width_in: Some(bad_w), right_width_in: Some(bad_w), corner_cut: true, cut_depth: Some(0.0), cut_angle_deg: Some(0.0), angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                    PenPointInput { id: "p2".into(), segment_index: 1, t: 1.0, left_width: 40.0, right_width: 40.0, left_width_in: None, right_width_in: None, corner_cut: false, cut_depth: None, cut_angle_deg: None, angle_deg: 0.0, tension_in: 1.0, tension_out: 1.0, last_pos: None },
+                ],
+                preview_query: None,
+            });
+            for c in &out.contours {
+                for n in &c.nodes {
+                    assert!(n.x.is_finite() && n.y.is_finite(), "CW-278: node must be finite for width {bad_w}");
+                }
+            }
         }
     }
 }

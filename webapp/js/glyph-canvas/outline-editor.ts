@@ -8470,6 +8470,7 @@ export class OutlineEditor {
     }
     public clearDrawingSelectionStateCache(): void {
         this.drawingSelectionStateByKey.clear();
+        this.unlinkedDrawingIdsByGlyphName.clear();
     }
     private storeSelectionStateForDrawing(
         drawing: any,
@@ -21476,9 +21477,7 @@ export class OutlineEditor {
                 this.cursorStyleBeforePreview;
             this.cursorStyleBeforePreview = null;
         }
-        this.glyphCanvas.runAfterPreviewChromeSettled(() => {
-            void this.autoSelectMatchingDrawing();
-        });
+        void this.autoSelectMatchingDrawing();
     }
     onKeyUp(e: KeyboardEvent) {
         if (!this.active) return;

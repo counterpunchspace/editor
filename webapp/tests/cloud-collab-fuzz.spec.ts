@@ -38637,6 +38637,228 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
 
+            // FH-127: Copy to Background + Pen 50/50 symmetric corners +
+            // Path._syncPenPointsAfterNodeMutation across all 5 windows + undo/redo.
+            {
+                record(
+                    'pen + copy-to-background (FH-127): symmetric corner pen path on l/M1 + insertNode penPoints sync + copySelectedShapesToPairedDrawing + 5-window undo/redo'
+                );
+                await Promise.all(
+                    windows.map(({ page }) => waitForCloudLiveIdle(page))
+                );
+                const fh127Before = await mainPage.evaluate(() => {
+                    const w = window as any;
+                    const g = w.currentFontModel?.findGlyph?.('l');
+                    const fg = g?.findDrawingById?.('M1');
+                    const bg = g?.drawings?.find(
+                        (d: any) =>
+                            d?.is_background &&
+                            (d?.associatedMasterId === 'M1' ||
+                                d?.id === 'M1.background' ||
+                                d?.master?.master === 'M1')
+                    );
+                    return {
+                        fgShapes: fg?.shapes?.length ?? 0,
+                        bgShapes: bg?.shapes?.length ?? 0
+                    };
+                });
+                let fh127Steps = 0;
+                try {
+                    const fh127Res = await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const font = w.currentFontModel;
+                        const gc = w.glyphCanvas;
+                        const oe = gc.outlineEditor;
+                        const g = font.findGlyph('l');
+                        const fg = g.findDrawingById('M1');
+                        const startIdx = fg.shapes.length;
+                        let penPointsCount = 0;
+                        bridge.beginTransaction(
+                            'FH-127 add symmetric corner pen path',
+                            null,
+                            {
+                                compileChangeSource: 'model-edit',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const penPath = fg.addPath(false);
+                            penPath.nodes = [
+                                { x: 460, y: 0, nodetype: 'Line' },
+                                { x: 580, y: 0, nodetype: 'Line' },
+                                { x: 580, y: 120, nodetype: 'Line' }
+                            ];
+                            const penPayload = {
+                                version: 1,
+                                defaultWidth: 60,
+                                points: [
+                                    {
+                                        id: 'fh127-p0',
+                                        segmentIndex: 0,
+                                        t: 0,
+                                        leftWidth: 30,
+                                        rightWidth: 30
+                                    },
+                                    {
+                                        id: 'fh127-p1',
+                                        segmentIndex: 0,
+                                        t: 1,
+                                        leftWidth: 30,
+                                        rightWidth: 30,
+                                        leftWidthIn: 20,
+                                        rightWidthIn: 20
+                                    },
+                                    {
+                                        id: 'fh127-p2',
+                                        segmentIndex: 1,
+                                        t: 1,
+                                        leftWidth: 30,
+                                        rightWidth: 30
+                                    }
+                                ]
+                            };
+                            penPath.format_specific = {
+                                ...(penPath.format_specific || {}),
+                                'com.counterpunch.pen': penPayload
+                            };
+                            penPath.insertNode(1, 520, 0, 'Line', false);
+                            const syncedPen =
+                                penPath.format_specific?.[
+                                    'com.counterpunch.pen'
+                                ];
+                            penPointsCount = Array.isArray(syncedPen?.points)
+                                ? syncedPen.points.length
+                                : 0;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        bridge?._cloudHold?.flushAll?.();
+                        await bridge?.waitForPendingCloudCommits?.();
+
+                        await gc.openGlyphForEditing?.('l', 'M1');
+                        await oe.fetchDrawingData?.();
+                        oe.selectedPoints = [
+                            { contourIndex: startIdx, nodeIndex: 0 }
+                        ];
+                        oe.selectedAnchors = [];
+                        oe.selectedComponents = [];
+                        const copied = Boolean(
+                            oe.copySelectedShapesToPairedDrawing?.()
+                        );
+                        bridge?._cloudHold?.flushAll?.();
+                        await bridge?.waitForPendingCloudCommits?.();
+                        const bg = g.drawings.find(
+                            (d: any) =>
+                                d?.is_background &&
+                                (d?.associatedMasterId === 'M1' ||
+                                    d?.id === 'M1.background' ||
+                                    d?.master?.master === 'M1')
+                        );
+                        return {
+                            penPointsCount,
+                            copied,
+                            bgShapes: bg?.shapes?.length ?? 0
+                        };
+                    });
+                    fh127Steps = fh127Res.copied ? 2 : 1;
+                    expect(
+                        fh127Res.penPointsCount,
+                        'FH-127: Path.insertNode synced symmetric-corner pen points to 4'
+                    ).toBe(4);
+                    expect(
+                        fh127Res.copied,
+                        'FH-127: copySelectedShapesToPairedDrawing copied expanded pen contours to background'
+                    ).toBe(true);
+                    expect(
+                        fh127Res.bgShapes,
+                        'FH-127: background drawing received expanded pen contour(s)'
+                    ).toBeGreaterThan(fh127Before.bgShapes);
+
+                    const pollBgCountAll5 = async (
+                        expectedCount: number,
+                        msg: string
+                    ) => {
+                        await expect
+                            .poll(
+                                async () =>
+                                    Promise.all(
+                                        windows.map(({ page }) =>
+                                            page.evaluate(() => {
+                                                const g = (
+                                                    window as any
+                                                ).currentFontModel?.findGlyph?.(
+                                                    'l'
+                                                );
+                                                const bg = g?.drawings?.find(
+                                                    (d: any) =>
+                                                        d?.is_background &&
+                                                        (d?.associatedMasterId ===
+                                                            'M1' ||
+                                                            d?.id ===
+                                                                'M1.background' ||
+                                                            d?.master
+                                                                ?.master ===
+                                                                'M1')
+                                                );
+                                                return bg?.shapes?.length ?? 0;
+                                            })
+                                        )
+                                    ),
+                                {
+                                    timeout: 25000,
+                                    intervals: [25, 50, 100, 200],
+                                    message: msg
+                                }
+                            )
+                            .toEqual(windows.map(() => expectedCount));
+                    };
+
+                    await pollBgCountAll5(
+                        fh127Res.bgShapes,
+                        'FH-127: background expanded pen contours converged across all 5 windows'
+                    );
+
+                    // Undo copy-to-background -> background reverts across all 5 windows.
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        await w.patchSyncEngine.undo();
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    fh127Steps -= 1;
+                    await pollBgCountAll5(
+                        fh127Before.bgShapes,
+                        'FH-127: undo copy-to-background converged across all 5 windows'
+                    );
+
+                    // Redo copy-to-background -> background restores across all 5 windows.
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        await w.patchSyncEngine.redo();
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+                    fh127Steps += 1;
+                    await pollBgCountAll5(
+                        fh127Res.bgShapes,
+                        'FH-127: redo copy-to-background converged across all 5 windows'
+                    );
+                } finally {
+                    await mainPage
+                        .evaluate(async (stepsToUndo) => {
+                            const w = window as any;
+                            for (let i = 0; i < stepsToUndo; i += 1) {
+                                await w.patchSyncEngine?.undo?.();
+                            }
+                            w.patchSyncEngine?._cloudHold?.flushAll?.();
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            await w.fontManager?.recompileEditingFont?.();
+                        }, fh127Steps)
+                        .catch(() => {});
+                }
+            }
+
             // ── Phase 4d-close (FG-1): linked live outline preview (compile overlay) + abrupt window-closing revert ─
             {
                 const beforeY = await inviteePage.evaluate(() => {
@@ -39824,7 +40046,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         }
                                     ]);
                                 }
-                                await w.changeBridgeCascadeSettler?.flushPendingChecks?.();
+                                await w.remoteCascadePreview?.flushPendingChecks?.();
                                 return Number(w.__fh121CascadeCommits || 0);
                             }
                         );
@@ -39832,6 +40054,66 @@ test.describe('cloud collaboration fuzz', () => {
                             cascadeCommitsWhileHeld,
                             'FH-121 (CT-132): 0 Settle collaborator cascade commits while adieresisId is in _glyphRevisionsAwaitingFetch'
                         ).toBe(0);
+
+                        // FH-126 (CT-139): linked window L1 must never emit
+                        // 'Settle collaborator cascade' commits when
+                        // remoteCascadePreview settle / repairComposites runs.
+                        const fh126L1 = await linkedPage.evaluate(async () => {
+                            const w = window as any;
+                            const b = w.patchSyncEngine;
+                            const isLinked =
+                                w.windowRole?.isLinkedWindow?.() === true;
+                            let l1CascadeCommits = 0;
+                            const origBegin = b?.beginTransaction?.bind(b);
+                            if (b && origBegin) {
+                                b.beginTransaction = (
+                                    label: string,
+                                    ...rest: unknown[]
+                                ) => {
+                                    if (
+                                        typeof label === 'string' &&
+                                        label.includes(
+                                            'Settle collaborator cascade'
+                                        )
+                                    ) {
+                                        l1CascadeCommits += 1;
+                                    }
+                                    return origBegin(label, ...rest);
+                                };
+                            }
+                            try {
+                                const settled =
+                                    (await w.remoteCascadePreview?.settle?.()) ??
+                                    [];
+                                const repaired =
+                                    (await w.remoteCascadePreview?.repairComposites?.()) ??
+                                    [];
+                                await w.remoteCascadePreview?.flushPendingChecks?.();
+                                return {
+                                    isLinked,
+                                    settledLen: Array.isArray(settled)
+                                        ? settled.length
+                                        : 0,
+                                    repairedLen: Array.isArray(repaired)
+                                        ? repaired.length
+                                        : 0,
+                                    l1CascadeCommits
+                                };
+                            } finally {
+                                if (b && origBegin) {
+                                    b.beginTransaction = origBegin;
+                                }
+                            }
+                        });
+                        expect(
+                            fh126L1,
+                            'FH-126 (CT-139): linked window L1 returns [] and emits 0 Settle collaborator cascade commits'
+                        ).toEqual({
+                            isLinked: true,
+                            settledLen: 0,
+                            repairedLen: 0,
+                            l1CascadeCommits: 0
+                        });
                     } finally {
                         if (!releaseCalled) {
                             releaseCalled = true;
@@ -39865,7 +40147,7 @@ test.describe('cloud collaboration fuzz', () => {
                                             docId
                                         );
                                     }
-                                    await w.changeBridgeCascadeSettler?.flushPendingChecks?.();
+                                    await w.remoteCascadePreview?.flushPendingChecks?.();
                                     b?._cloudHold?.flushAll?.();
                                     await b?.waitForPendingCloudCommits?.();
                                 }, adieresisId)
@@ -40273,10 +40555,34 @@ test.describe('cloud collaboration fuzz', () => {
                         bridge._cloudHold?.flushAll?.();
                         await bridge.waitForPendingCloudCommits?.();
                         const oe = w.glyphCanvas?.outlineEditor;
+                        const width0 = Number(drawing.width);
+                        let driftedWidthBefore = width0;
                         if (oe?.drawingData && oe.selectedDrawingId === 'M1') {
                             oe.drawingData.format_specific = {};
+                            // FH-125 (PM-293): seed stale working-copy width drift
+                            // so a point-only keyboard nudge must preserve width0.
+                            oe.drawingData.width = width0 + 77;
+                            driftedWidthBefore = Number(oe.drawingData.width);
                         }
+                        return { width0, driftedWidthBefore };
                     }, kbdGlyph);
+                    const fh125Seed = await mainPage.evaluate((glyphName) => {
+                        const w = window as any;
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.(glyphName)
+                            ?.findDrawingById?.('M1');
+                        const oe = w.glyphCanvas?.outlineEditor;
+                        return {
+                            width0: Number(drawing?.width ?? 0),
+                            driftedWidthBefore: Number(
+                                oe?.drawingData?.width ?? 0
+                            )
+                        };
+                    }, kbdGlyph);
+                    expect(
+                        fh125Seed.driftedWidthBefore,
+                        `FH-125 (PM-293): seeded stale working-copy width (+77) on ${kbdGlyph}/M1 before point-only keyboard burst`
+                    ).toBe(fh125Seed.width0 + 77);
                     await waitForCloudLiveIdle(mainPage, 15000);
 
                     // FH-54: toggle preview split open on L1 during Part A live preview + flush
@@ -41180,6 +41486,10 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         `keyboard preview (FG-2 Part A): all 5 windows converged to x0 + 30 on ${kbdGlyph}/M1`
                     ).toBe(x0 + 30);
+                    expect(
+                        Number((snapshot.glyphs[kbdGlyph] as any)?.M1?.width),
+                        `FH-125 (PM-293): point-only keyboard burst preserved model width (${fh125Seed.width0}) despite stale working-copy width (+77) on ${kbdGlyph}/M1`
+                    ).toBe(fh125Seed.width0);
                     const pm8Survived = await Promise.all(
                         [mainPage, inviteePage].map((page) =>
                             page.evaluate((glyphName) => {

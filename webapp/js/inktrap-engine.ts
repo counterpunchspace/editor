@@ -8,6 +8,7 @@
 
 import { getRustDocBackend } from './rust-doc-store';
 import { normalizeNodeTypeForRust } from './pen-engine';
+import { lruGet, lruSet } from './type-guards';
 
 export const INKTRAP_FORMAT_SPECIFIC_KEY = 'com.counterpunch.inktraps';
 const GLYPHS_USER_DATA_KEY = 'com.schriftgestalt.Glyphs.userData';
@@ -166,10 +167,33 @@ export function setInktrapConfig(font: unknown, config: InktrapConfig): void {
 }
 
 const EVAL_CACHE = new Map<string, InktrapContour[]>();
-const EVAL_CACHE_LIMIT = 256;
+const EVAL_CACHE_LIMIT = 64;
 
 export function invalidateInktrapEvalCache(): void {
     EVAL_CACHE.clear();
+}
+
+if (
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+) {
+    window.addEventListener('fontLoaded', invalidateInktrapEvalCache);
+}
+
+function hashInktrapCacheKey(
+    inputJson: string,
+    stationId: string | null
+): string {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < inputJson.length; i += 1) {
+        const ch = inputJson.charCodeAt(i);
+        h1 ^= ch;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= ch + (i & 0xff);
+        h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    return `${stationId ?? ''}\0${inputJson.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
 type InktrapWasmBackend = {
@@ -216,18 +240,15 @@ export function applyInktrapsToContours(
         config: cfg,
         stationId: stationId ?? null
     });
-    const cached = EVAL_CACHE.get(inputJson);
+    const cacheKey = hashInktrapCacheKey(inputJson, stationId ?? null);
+    const cached = lruGet(EVAL_CACHE, cacheKey);
     if (cached) return cached;
 
     try {
         const outJson = evalFn(inputJson);
         const parsed = JSON.parse(outJson) as { contours?: InktrapContour[] };
         if (Array.isArray(parsed?.contours) && parsed.contours.length > 0) {
-            if (EVAL_CACHE.size >= EVAL_CACHE_LIMIT) {
-                const firstKey = EVAL_CACHE.keys().next().value;
-                if (firstKey !== undefined) EVAL_CACHE.delete(firstKey);
-            }
-            EVAL_CACHE.set(inputJson, parsed.contours);
+            lruSet(EVAL_CACHE, cacheKey, parsed.contours, EVAL_CACHE_LIMIT);
             return parsed.contours;
         }
     } catch {

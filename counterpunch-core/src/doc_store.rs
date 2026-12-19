@@ -542,6 +542,26 @@ pub enum GlyphSlot {
     Raw(Arc<Value>),
 }
 
+impl GlyphSlot {
+    /// PM-298: O(1) pointer-identity equality for CoW glyph diffing.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (GlyphSlot::Typed(a), GlyphSlot::Typed(b)) => {
+                Arc::ptr_eq(&a.glyph, &b.glyph)
+                    && a.id == b.id
+                    && a.json_flags == b.json_flags
+                    && match (&a.extras, &b.extras) {
+                        (None, None) => true,
+                        (Some(ea), Some(eb)) => Arc::ptr_eq(ea, eb),
+                        _ => false,
+                    }
+            }
+            (GlyphSlot::Raw(a), GlyphSlot::Raw(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 fn guides_array_has_legacy_shape(guides: &[Value]) -> bool {
     guides.iter().filter_map(Value::as_object).any(|go| {
         go.contains_key("angle") || go.get("pos").is_some_and(Value::is_array)
@@ -5902,6 +5922,14 @@ fn delete_nested(cur: &mut Value, path: &[PathSeg]) -> bool {
     delete_nested(next, &path[1..])
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GlyphDiffEntry {
+    pub name: String,
+    pub before_index: Option<usize>,
+    pub after_index: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct RustDocStore {
     next_id: u32,
@@ -5952,6 +5980,61 @@ impl RustDocStore {
 
     pub fn get_mut(&mut self, handle: u32) -> Option<&mut RustDoc> {
         self.docs.get_mut(&handle)
+    }
+
+    /// PM-298: O(|glyphs|) pointer-identity diff between two CoW `RustDoc` snapshots.
+    /// Returns only glyphs that were added, removed, or whose underlying `Arc` differs
+    /// (`!GlyphSlot::ptr_eq`), with zero JSON serialization of untouched glyphs.
+    pub fn diff_changed_glyph_names(
+        &self,
+        before_handle: u32,
+        after_handle: u32,
+    ) -> Result<Vec<GlyphDiffEntry>, String> {
+        let before = self
+            .docs
+            .get(&before_handle)
+            .ok_or_else(|| format!("DocHandle {before_handle} not found"))?;
+        let after = self
+            .docs
+            .get(&after_handle)
+            .ok_or_else(|| format!("DocHandle {after_handle} not found"))?;
+        let mut out = Vec::new();
+        for (after_idx, slot) in after.glyphs.iter().enumerate() {
+            let Some(name) = slot.name() else {
+                continue;
+            };
+            match before.glyph_index.get(name).copied() {
+                Some(before_idx) => {
+                    if !before.glyphs[before_idx].ptr_eq(slot) {
+                        out.push(GlyphDiffEntry {
+                            name: name.to_string(),
+                            before_index: Some(before_idx),
+                            after_index: Some(after_idx),
+                        });
+                    }
+                }
+                None => {
+                    out.push(GlyphDiffEntry {
+                        name: name.to_string(),
+                        before_index: None,
+                        after_index: Some(after_idx),
+                    });
+                }
+            }
+        }
+        for (before_idx, slot) in before.glyphs.iter().enumerate() {
+            let Some(name) = slot.name() else {
+                continue;
+            };
+            if !after.glyph_index.contains_key(name) {
+                out.push(GlyphDiffEntry {
+                    name: name.to_string(),
+                    before_index: Some(before_idx),
+                    after_index: None,
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -7822,5 +7905,70 @@ mod tests {
         }
         assert!(g.layers[0].anchors[0].x.is_sign_positive());
         assert!(g.layers[0].anchors[0].y.is_sign_positive());
+    }
+
+    #[test]
+    fn pm298_diff_changed_glyph_names_reports_only_added_removed_and_mutated() {
+        let mut store = RustDocStore::new();
+        let before = store
+            .open_json(
+                r#"{
+                    "upm": 1000,
+                    "version": [1, 0],
+                    "glyphs": [
+                        {"name": "a", "category": "Base", "layers": [{"id": "M1", "width": 500, "shapes": []}]},
+                        {"name": "b", "category": "Base", "layers": [{"id": "M1", "width": 500, "shapes": []}]},
+                        {"name": "c", "category": "Base", "layers": [{"id": "M1", "width": 500, "shapes": []}]}
+                    ]
+                }"#,
+            )
+            .unwrap();
+        let after = store.copy_doc(before).unwrap();
+        // Identical CoW copy must report zero changed glyphs.
+        assert!(store.diff_changed_glyph_names(before, after).unwrap().is_empty());
+
+        // Mutate "b" width, remove "c", add "d", leave "a" untouched.
+        let doc_after = store.get_mut(after).unwrap();
+        assert!(doc_after.set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(1),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("width".into()),
+            ],
+            serde_json::json!(620),
+        ));
+        doc_after
+            .array_splice_discard(&[PathSeg::Key("glyphs".into())], 2, Some(1), vec![])
+            .unwrap();
+        assert!(
+            doc_after.array_push(
+                &[PathSeg::Key("glyphs".into())],
+                serde_json::json!({"name": "d", "category": "Base", "layers": [{"id": "M1", "width": 400, "shapes": []}]}),
+            ) > 0
+        );
+
+        let diff = store.diff_changed_glyph_names(before, after).unwrap();
+        assert_eq!(
+            diff,
+            vec![
+                GlyphDiffEntry {
+                    name: "b".to_string(),
+                    before_index: Some(1),
+                    after_index: Some(1),
+                },
+                GlyphDiffEntry {
+                    name: "d".to_string(),
+                    before_index: None,
+                    after_index: Some(2),
+                },
+                GlyphDiffEntry {
+                    name: "c".to_string(),
+                    before_index: Some(2),
+                    after_index: None,
+                },
+            ]
+        );
     }
 }

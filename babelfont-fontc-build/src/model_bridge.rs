@@ -1182,6 +1182,23 @@ pub fn doc_close(handle: u32) -> bool {
     DOC_STORE.with(|cell| cell.borrow_mut().close_doc(handle))
 }
 
+/// PM-298: Return a JSON array of `{ "name", "beforeIndex", "afterIndex" }` for ONLY
+/// glyphs that were added, removed, or whose CoW `Arc` changed between two `RustDoc`
+/// handles — O(1) pointer comparison per unchanged glyph, zero JSON serialization of
+/// untouched glyphs.
+#[wasm_bindgen]
+pub fn doc_diff_changed_glyph_names(
+    before_handle: u32,
+    after_handle: u32,
+) -> Result<String, JsValue> {
+    let entries = DOC_STORE.with(|cell| {
+        cell.borrow()
+            .diff_changed_glyph_names(before_handle, after_handle)
+            .map_err(err_to_js)
+    })?;
+    serde_json::to_string(&entries).map_err(|e| err_to_js(e.to_string()))
+}
+
 /// CW-248 / CW-262: Collect per-glyph JSON overrides ONLY for backed glyphs of `handle`,
 /// preserving non-nested borrow discipline (`YRS_FS_BACKING -> DOC_STORE -> YRS_DOC_ARENA`).
 fn collect_backed_glyph_overrides(handle: u32) -> Result<HashMap<usize, serde_json::Value>, String> {
@@ -6447,5 +6464,31 @@ mod ct4_yrs_ref_tests {
 
         assert!(doc_close(doc_h));
         SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn pm298_wasm_doc_diff_changed_glyph_names_serializes_expected_json() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [
+                {"name": "a", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+                {"name": "b", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+            ]
+        });
+        let h1 = doc_open_json(font_json.to_string()).unwrap();
+        let h2 = doc_copy(h1).unwrap();
+        assert_eq!(doc_diff_changed_glyph_names(h1, h2).unwrap(), "[]");
+        assert!(
+            doc_set_path_json(h2, r#"["glyphs",1,"layers",0,"width"]"#, "550".to_string()).unwrap()
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&doc_diff_changed_glyph_names(h1, h2).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([{"name": "b", "beforeIndex": 1, "afterIndex": 1}])
+        );
+        assert!(doc_close(h1));
+        assert!(doc_close(h2));
     }
 }

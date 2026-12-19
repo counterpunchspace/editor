@@ -2033,9 +2033,6 @@ class GlyphCanvas {
         this.applyPreviewChromeOpacity();
         this.render();
     }
-    runAfterPreviewChromeSettled(callback: () => void): void {
-        callback();
-    }
     private applyPreviewChromeOpacity(): void {
         document.documentElement.style.setProperty(
             '--preview-chrome-opacity',

@@ -1807,8 +1807,9 @@ class FontInfoManager {
         next: InktrapConfig
     ): void {
         try {
+            const bridge = window.patchSyncEngine;
             runBridgeTransaction(
-                window.patchSyncEngine,
+                bridge,
                 label,
                 null,
                 {
@@ -1819,6 +1820,13 @@ class FontInfoManager {
                     setInktrapConfig(font, next);
                 }
             );
+            if (!bridge && window.fontManager?.currentFont) {
+                window.fontManager.setEditingCompileContext?.(
+                    'compile-filter',
+                    null
+                );
+                window.fontManager.currentFont.markDirty?.('compile-filter');
+            }
         } catch (error) {
             reportRefusedEdit(error);
         }
@@ -1863,14 +1871,17 @@ class FontInfoManager {
                     ? 'dialog-button'
                     : 'dialog-button dialog-button-primary',
                 toggleLabel,
-                () =>
+                () => {
+                    const liveFont = window.currentFontModel ?? font;
+                    const liveCfg = getInktrapConfig(liveFont);
                     this.commitInktrapConfig(
-                        font,
-                        cfg.enabled
+                        liveFont,
+                        liveCfg.enabled
                             ? 'Disable automatic inktraps'
                             : 'Enable automatic inktraps',
-                        { ...cfg, enabled: !cfg.enabled }
-                    ),
+                        { ...liveCfg, enabled: !liveCfg.enabled }
+                    );
+                },
                 `${toggleLabel} Automatic Inktraps`
             )
         );
@@ -1926,31 +1937,39 @@ class FontInfoManager {
                     10,
                     120,
                     1,
-                    (v) =>
+                    (v) => {
+                        const liveFont = window.currentFontModel ?? font;
+                        const liveCfg = getInktrapConfig(liveFont);
                         this.commitInktrapConfig(
-                            font,
+                            liveFont,
                             'Change inktrap angle threshold',
-                            { ...cfg, angleThreshold: v }
-                        )
+                            { ...liveCfg, angleThreshold: v }
+                        );
+                    }
                 ),
-                makeNumberField('Length / Depth', cfg.depth, 0, 200, 1, (v) =>
-                    this.commitInktrapConfig(font, 'Change inktrap depth', {
-                        ...cfg,
+                makeNumberField('Length / Depth', cfg.depth, 0, 200, 1, (v) => {
+                    const liveFont = window.currentFontModel ?? font;
+                    const liveCfg = getInktrapConfig(liveFont);
+                    this.commitInktrapConfig(liveFont, 'Change inktrap depth', {
+                        ...liveCfg,
                         depth: v
-                    })
-                ),
+                    });
+                }),
                 makeNumberField(
                     'End cap width',
                     cfg.endCapWidth,
                     0,
                     120,
                     1,
-                    (v) =>
+                    (v) => {
+                        const liveFont = window.currentFontModel ?? font;
+                        const liveCfg = getInktrapConfig(liveFont);
                         this.commitInktrapConfig(
-                            font,
+                            liveFont,
                             'Change inktrap end cap width',
-                            { ...cfg, endCapWidth: v }
-                        )
+                            { ...liveCfg, endCapWidth: v }
+                        );
+                    }
                 )
             );
             card.appendChild(controls);
@@ -2003,7 +2022,11 @@ class FontInfoManager {
                         inp.value = val !== undefined ? String(val) : '';
                         inp.className = 'fontinfo-input';
                         inp.addEventListener('change', () => {
-                            const nextStations = { ...(cfg.stations ?? {}) };
+                            const liveFont = window.currentFontModel ?? font;
+                            const liveCfg = getInktrapConfig(liveFont);
+                            const nextStations = {
+                                ...(liveCfg.stations ?? {})
+                            };
                             const nextOv = { ...(nextStations[sid] ?? {}) };
                             const trimmed = inp.value.trim();
                             if (trimmed === '') {
@@ -2023,9 +2046,9 @@ class FontInfoManager {
                                 nextStations[sid] = nextOv;
                             }
                             this.commitInktrapConfig(
-                                font,
+                                liveFont,
                                 `Update inktrap ${field} for ${stName}`,
-                                { ...cfg, stations: nextStations }
+                                { ...liveCfg, stations: nextStations }
                             );
                         });
                         return inp;

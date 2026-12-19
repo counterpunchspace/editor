@@ -8,6 +8,7 @@ import { inspectYjsUpdateV1 } from './rust-yrs';
 import { BrokenDocumentError, ClockGapError } from './yjs-update-integrity';
 import {
     MetadataFreeRemoteUpdateError,
+    type GlyphRevisionSyncWatermark,
     type PatchSyncEngine
 } from './patch-sync-engine';
 import { Logger } from './logger';
@@ -469,6 +470,8 @@ export class CloudAdapter {
     private _outboundQueueState: OutboundQueueState = { kind: 'idle' };
     /** Independent flag so mid-paging drops/resets never lose a deferred worker reseed (CT-48). */
     private _pendingWorkerReseed = false;
+    private _initialSyncGlyphRevisionWatermark: GlyphRevisionSyncWatermark | null =
+        null;
     /** Consecutive transient refusals since the last durable ack. */
     private _consecutiveTransientFailures = 0;
     private _localUpdateUnsubscribe: (() => void) | null = null;
@@ -1478,6 +1481,7 @@ export class CloudAdapter {
         this._heldUntilLoaded = [];
         this._heldFullLoadRequested = false;
         this._partedInbound.clear();
+        this._initialSyncGlyphRevisionWatermark = null;
         this._transitionInitialSync({ kind: 'idle' });
         this._inboundFlushScheduled = false;
         this._canSkipBootstrapOnReconnect = false;
@@ -2060,6 +2064,7 @@ export class CloudAdapter {
             );
         }
         this._partedInbound.clear();
+        this._initialSyncGlyphRevisionWatermark = null;
         // A socket that had synced resumes from its cursor: the room replays
         // every log entry after it, and answers rebaseline-required (a full
         // bootstrap) once it compacted past it. Nothing moves the cursor while
@@ -2086,6 +2091,11 @@ export class CloudAdapter {
     ): boolean {
         try {
             this._applyServerStateToBridge(bytes);
+            if (
+                this._shouldReseedWorkerAfterServerState() &&
+                !this._scheduleWorkerBridgeSyncAfterServerState()
+            )
+                return false;
             return true;
         } catch (err) {
             this._failDocument(toError(err), 'parted-update-rejected');
@@ -2454,6 +2464,15 @@ export class CloudAdapter {
             ? this._bridge?.documentCheckpointSha256?.(this._documentId)
             : undefined;
         if (checkpointSha256) syncRequest.checkpointSha256 = checkpointSha256;
+        if (this._documentId.startsWith('glyph:')) {
+            const glyphId = this._documentId.slice('glyph:'.length);
+            if (glyphId) {
+                this._initialSyncGlyphRevisionWatermark =
+                    this._bridge?.captureGlyphRevisionSyncWatermark?.(
+                        glyphId
+                    ) ?? null;
+            }
+        }
         if (this._trySendJson(ws, syncRequest, 'initial sync-request'))
             this._noteTransferActivity('sending');
     }
@@ -2524,9 +2543,19 @@ export class CloudAdapter {
             serverStateApplied: true
         });
         if (this._ws) this._syncedSockets.add(this._ws);
+        const glyphRevisionWatermark = this._initialSyncGlyphRevisionWatermark;
+        this._initialSyncGlyphRevisionWatermark = null;
         if (this._documentId.startsWith('glyph:')) {
             const glyphId = this._documentId.slice('glyph:'.length);
-            if (glyphId) this._bridge?.noteGlyphRevisionFetched?.(glyphId);
+            if (glyphId) {
+                this._bridge?.noteGlyphRevisionFetched?.(
+                    glyphId,
+                    undefined,
+                    glyphRevisionWatermark
+                        ? { watermark: glyphRevisionWatermark }
+                        : undefined
+                );
+            }
         }
         this._registerOutboundHook();
         this._requeueUnackedOutboxPackets();
@@ -2552,6 +2581,18 @@ export class CloudAdapter {
             this._isStaleConnectGeneration(generation);
         const httpUrl = this._shardHttpUrl(roomUrl);
         const signal = this._connectAbortSignal();
+        if (
+            this._documentId.startsWith('glyph:') &&
+            this._initialSyncGlyphRevisionWatermark === null
+        ) {
+            const glyphId = this._documentId.slice('glyph:'.length);
+            if (glyphId) {
+                this._initialSyncGlyphRevisionWatermark =
+                    this._bridge?.captureGlyphRevisionSyncWatermark?.(
+                        glyphId
+                    ) ?? null;
+            }
+        }
         this._noteTransferActivity('receiving');
         let fetched: Awaited<ReturnType<typeof fetchCloudShardStateBytes>>;
         try {

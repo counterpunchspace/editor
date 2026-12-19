@@ -52,10 +52,49 @@ import { Logger } from './logger';
 import { resetUndoRedoContextStickyState } from './undo-redo-context';
 import { featureGeneratorEngine } from './skills/feature-generator-engine';
 import { processCommittedEdit } from './compiled-edit-funnel';
+import { readCommittedCompileStamp } from './edit-intent';
 import {
-    readCommittedCompileStamp,
-    type CompileEditStamp
-} from './edit-intent';
+    addsComponentReferences,
+    changesComponentReferences,
+    collectCascadeTriggerSourceTargets,
+    collectChangedGlyphNamesFromEntries,
+    collectNonGlyphChangeHints,
+    collectWorkerDrawingTargetsFromChangeLogEntries,
+    committedEntriesTouchAxes,
+    committedPacketLocksKerningPair,
+    drawingSnapshotTouchesCascade,
+    entriesTouchMasterLocationOrTopology,
+    entriesTouchMasters,
+    entriesTouchOnlyGlyphs,
+    entryChangesGlyphListIdentity,
+    flattenCommittedSemanticEntries,
+    hasLocalLiveAdvancePreview,
+    hasSidebearingVisualAnchor,
+    isAnchorPath,
+    isDirectSidebearingUndoRedo,
+    isEditorTabsFormatSpecificPath,
+    isIdleSidebearingLockEntry,
+    isOverviewOutlineUnaffectedEntry,
+    isUndoRedoCommittedPacket,
+    isWidthPath,
+    operationCarriesCompleteGuiReplayTargets,
+    operationsIncludeSnapshotsForClaimedCascade,
+    packetMixesKerningAndGlyphEdits,
+    pathTouchesRtlKerningFormatSpecific,
+    shouldApplyCommittedLiveAdvanceRefresh,
+    shouldInvalidateLayoutClosureForCommittedEntries,
+    syncedEntriesTouchGlyphTopology,
+    type CommittedCompileEditType
+} from './committed-change-policy';
+export {
+    addsComponentReferences,
+    changesComponentReferences,
+    collectWorkerDrawingTargetsFromChangeLogEntries,
+    committedEntriesTouchAxes,
+    isOverviewOutlineUnaffectedEntry,
+    shouldInvalidateLayoutClosureForCommittedEntries,
+    syncedEntriesTouchGlyphTopology
+};
 import {
     computeDrawingRecompositionClosure,
     deriveEditKindsFromOperations,
@@ -77,7 +116,6 @@ import {
     deriveDrawingIdFromPath,
     getDrawingTouchKey,
     getPathSegments,
-    isKerningGroupPath,
     isSidebearingKeyMetadataPath,
     isStationKerningPath,
     joinPathWithGlyphSeparator,
@@ -293,249 +331,6 @@ export function trackWorkerForward(
 /** Return the completion promise for all packets enqueued so far. */
 export function getCommittedChangeRefreshPromise(): Promise<void> {
     return committedChangeRefreshQueue;
-}
-
-function isAnchorPath(path: (string | number)[]): boolean {
-    return (
-        path.length >= 5 &&
-        path[0] === 'glyphs' &&
-        path[2] === 'layers' &&
-        path[4] === 'anchors'
-    );
-}
-
-function isWidthPath(path: (string | number)[]): boolean {
-    return (
-        path.length === 5 &&
-        path[0] === 'glyphs' &&
-        path[2] === 'layers' &&
-        path[4] === 'width'
-    );
-}
-
-function drawingSnapshotTouchesCascade(snapshot: unknown): boolean {
-    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot))
-        return false;
-    const drawingSnapshot = snapshot as Record<string, unknown>;
-    return 'width' in drawingSnapshot || 'anchors' in drawingSnapshot;
-}
-
-function drawingMapFromGlyphSnapshot(snapshot: unknown): Map<string, Unsafe> {
-    const layers = (snapshot as Unsafe)?.layers;
-    const drawings = Array.isArray(layers) ? (layers as Unsafe[]) : [];
-    return new Map(
-        drawings
-            .filter((drawing) => typeof drawing?.id === 'string')
-            .map((drawing) => [String(drawing.id), drawing] as const)
-    );
-}
-
-function collectGlyphSnapshotCascadeTargets(
-    operation: TransactionBufferedOperation
-): WorkerReplayTarget[] {
-    const glyphName = deriveGlyphName(operation.applyPath ?? operation.path);
-    if (!glyphName) return [];
-    const beforeDrawingMap = drawingMapFromGlyphSnapshot(
-        operation.applyOldValue
-    );
-    const afterDrawingMap = drawingMapFromGlyphSnapshot(
-        operation.applyNewValue
-    );
-    const drawingIds = new Set<string>([
-        ...beforeDrawingMap.keys(),
-        ...afterDrawingMap.keys()
-    ]);
-    const targets: WorkerReplayTarget[] = [];
-    for (const drawingId of drawingIds) {
-        const beforeDrawing = beforeDrawingMap.get(drawingId);
-        const afterDrawing = afterDrawingMap.get(drawingId);
-        if (
-            drawingSnapshotTouchesCascade(beforeDrawing) ||
-            drawingSnapshotTouchesCascade(afterDrawing)
-        )
-            targets.push({ glyphName, layerId: drawingId });
-    }
-    return targets;
-}
-
-function collectCascadeTriggerSourceTargets(
-    operations: TransactionBufferedOperation[]
-): WorkerReplayTarget[] {
-    const targets: WorkerReplayTarget[] = [];
-    for (const operation of operations) {
-        const applyPath = operation.applyPath ?? operation.path;
-        if (isWidthPath(applyPath) || isAnchorPath(applyPath)) {
-            const glyphName = deriveGlyphName(applyPath);
-            const drawingId = deriveDrawingId(applyPath);
-            if (glyphName && drawingId)
-                targets.push({ glyphName, layerId: drawingId });
-            continue;
-        }
-        if (
-            operation.applyMode === 'drawing-snapshot' &&
-            applyPath.length === 4 &&
-            applyPath[0] === 'glyphs' &&
-            applyPath[2] === 'layers' &&
-            (drawingSnapshotTouchesCascade(operation.applyOldValue) ||
-                drawingSnapshotTouchesCascade(operation.applyNewValue))
-        ) {
-            targets.push({
-                glyphName: String(applyPath[1]),
-                layerId: String(applyPath[3])
-            });
-            continue;
-        }
-        if (
-            operation.applyMode === 'glyph-snapshot' &&
-            applyPath.length === 2 &&
-            applyPath[0] === 'glyphs'
-        )
-            targets.push(...collectGlyphSnapshotCascadeTargets(operation));
-    }
-    return normalizeWorkerReplayTargets(targets);
-}
-
-export function collectWorkerDrawingTargetsFromChangeLogEntries(
-    changeLogEntries: ChangeLogEntry[]
-): WorkerReplayTarget[] {
-    const targets: WorkerReplayTarget[] = [];
-    const wholeGlyphNames = new Set<string>();
-    for (const entry of changeLogEntries) {
-        // workerReplayTargets describe redraw/subset invalidation closure.
-        // They may contain invalidate-only manual composites with no Yjs drawing
-        // snapshot. Rust may only patch its logical drawing cache for targets
-        // represented by this actual change-log entry.
-        const entryPath =
-            typeof entry.path === 'string' && entry.path.length > 0
-                ? getPathSegments(entry.path)
-                : [];
-        const glyphName = deriveGlyphName(entryPath);
-        const drawingId = deriveDrawingId(entryPath);
-        if (glyphName && drawingId)
-            targets.push({ glyphName, layerId: drawingId });
-        else if (glyphName) {
-            // A glyph-level or glyph-root mutation (exported, codepoints,
-            // category, production_name, direction, format_specific,
-            // layerOrder, etc.) cannot be applied through Rust's sparse
-            // layer-target patch path, which skips whole-glyph snapshot
-            // replacement for any already-known glyph listed in layerTargets.
-            wholeGlyphNames.add(glyphName);
-        }
-    }
-    if (wholeGlyphNames.size === 0)
-        return normalizeWorkerReplayTargets(targets);
-    return normalizeWorkerReplayTargets(
-        targets.filter((target) => !wholeGlyphNames.has(target.glyphName))
-    );
-}
-
-export function shouldInvalidateLayoutClosureForCommittedEntries(
-    changeLogEntries: ChangeLogEntry[]
-): boolean {
-    for (const entry of flattenCommittedSemanticEntries(changeLogEntries)) {
-        const path = typeof entry.path === 'string' ? entry.path : '';
-        const hasReplayTargets =
-            normalizeWorkerReplayTargets(entry.workerReplayTargets).length > 0;
-        if (!path) continue;
-        if (
-            entry.transactionLabel === 'Reinterpolate drawing batch sync' &&
-            hasReplayTargets
-        )
-            continue;
-        // Component graph additions alter the transitive source glyph closure.
-        // Pure component removals (decompose/delete) keep the existing closed
-        // set a valid superset (PM-264).
-        if (addsComponentReferences(entry)) return true;
-        // Visual drawing-scoped paths must NOT invalidate layout closure.
-        // This covers outline, anchor, sidebearing, component transforms,
-        // guide, and drawing-visual edits that only change data inside the
-        // existing closed glyph set.
-        if (path.includes('.layers.') || path.includes(':layers.')) continue;
-        if (path === 'features' || path.startsWith('features.')) return true;
-        if (path.startsWith('glyphs.')) {
-            // Glyph-level metrics-key metadata only changes width inheritance
-            // formulas. It does not add/remove glyphs from the closed set, so
-            // clearing SUBSET_JSON_CACHE would race later editing compiles.
-            if (isSidebearingKeyMetadataPath(path)) continue;
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * Check whether a cascade-triggering operation already carries complete
- * GUI recomposed drawing snapshots, so the bridge finalizer can skip
- * duplicate recomposition.
- *
- * A transaction is considered complete when all cascade-triggering
- * operations are drawing-scoped snapshot operations that already carry
- * explicit `workerReplayTargets` including the source and downstream
- * drawings.
- */
-/**
- * GUI-complete packets must carry replay targets that claim the operation's own
- * glyph.
- *
- * The drawing identity is deliberately NOT required to match. Producers run the
- * shared recomposition closure with per-glyph drawing matching, so a dependent's
- * recomposed drawing legitimately carries a sibling `layerId` that differs from
- * the source drawing the replay metadata was keyed on. Requiring an exact
- * `layerId` match made those packets look incomplete and forced the finalizer
- * to run a second, redundant recomposition pass over an already-final model.
- * Claiming the glyph is the meaningful completeness signal; a producer that
- * recomposed a glyph always lists that glyph in its replay targets.
- */
-function operationCarriesCompleteGuiReplayTargets(
-    operation: TransactionBufferedOperation
-): boolean {
-    const applyPath = operation.applyPath ?? operation.path;
-    const replayTargets = normalizeWorkerReplayTargets(
-        operation.workerReplayTargets
-    );
-    if (!replayTargets.length) return false;
-    const glyphName = deriveGlyphName(applyPath);
-    const drawingId = deriveDrawingId(applyPath);
-    if (!glyphName || !drawingId) return false;
-    return replayTargets.some((target) => target.glyphName === glyphName);
-}
-
-/**
- * Cascade producers that stamp multi-target workerReplayTargets must also
- * write at least one claimed downstream drawing in the same transaction.
- * Source-only replay stamps are incomplete when dependents were claimed in
- * replay metadata. The downstream write may be granular or a drawing snapshot.
- */
-function operationsIncludeSnapshotsForClaimedCascade(
-    operations: TransactionBufferedOperation[]
-): boolean {
-    const replayTargets = normalizeWorkerReplayTargets(
-        operations.flatMap((op) => op.workerReplayTargets || [])
-    );
-    if (replayTargets.length <= 1) return true;
-    const sourceTargetKeys = new Set(
-        collectCascadeTriggerSourceTargets(operations).map(
-            ({ glyphName, layerId: drawingId }) =>
-                getDrawingTouchKey(glyphName, drawingId)
-        )
-    );
-    const replayTargetKeys = new Set(
-        replayTargets.map(({ glyphName, layerId: drawingId }) =>
-            getDrawingTouchKey(glyphName, drawingId)
-        )
-    );
-    return operations.some((op) => {
-        const applyPath = op.applyPath ?? op.path ?? [];
-        const glyphName = deriveGlyphName(applyPath);
-        const drawingId = deriveDrawingId(applyPath);
-        if (!glyphName || !drawingId) return false;
-        const targetKey = getDrawingTouchKey(glyphName, drawingId);
-        return (
-            !!targetKey &&
-            replayTargetKeys.has(targetKey) &&
-            !sourceTargetKeys.has(targetKey)
-        );
-    });
 }
 
 export function buildCascadingRecompositionOperations(
@@ -762,135 +557,6 @@ export function buildCascadingRecompositionOperations(
  * (anchor-only / outline-only) instead of always falling back to
  * a full compile after the Yjs commit lands.
  */
-type CommittedCompileEditType = CompileEditStamp;
-
-type NonGlyphChangeHint =
-    | 'feature-code'
-    | 'kerning-value'
-    | 'kerning-groups'
-    | 'masters'
-    | 'cache-neutral'
-    | `top-level:${string}`;
-
-function pathTouchesRtlKerningFormatSpecific(path: string): boolean {
-    const segments = getPathSegments(path);
-    if (segments[0] !== 'format_specific' || segments.length < 2) return false;
-    const rest = segments.slice(1).join('.');
-    return (
-        rest === 'com.schriftgestalt.Glyphs.kerningRTL' ||
-        rest.startsWith('com.schriftgestalt.Glyphs.kerningRTL.')
-    );
-}
-
-function pathTouchesGlyphOrDrawing(path: string): boolean {
-    return (
-        path === 'glyphs' ||
-        path.startsWith('glyphs.') ||
-        path.includes('.layers.') ||
-        path.includes(':layers.')
-    );
-}
-
-function packetMixesKerningAndGlyphEdits(entries: ChangeLogEntry[]): boolean {
-    let hasKerningChange = false;
-    let hasGlyphOrDrawingChange = false;
-    for (const entry of entries) {
-        const path = entry.path ?? '';
-        if (
-            entry.compileEditType === 'kerning-value' ||
-            entry.compileEditType === 'kerning-groups' ||
-            kerningHintFromPath(path)
-        )
-            hasKerningChange = true;
-        if (pathTouchesGlyphOrDrawing(path)) hasGlyphOrDrawingChange = true;
-        if (hasKerningChange && hasGlyphOrDrawingChange) return true;
-    }
-    return false;
-}
-
-function kerningHintFromPath(path: string): CommittedCompileEditType {
-    if (isKerningGroupPath(path)) return 'kerning-groups';
-    if (isStationKerningPath(path) || pathTouchesRtlKerningFormatSpecific(path))
-        return 'kerning-value';
-    return null;
-}
-
-function isEditorTabsFormatSpecificPath(path: string | undefined): boolean {
-    if (!path) return false;
-    const segments = getPathSegments(path);
-    if (segments[0] !== 'format_specific' || segments.length < 2) return false;
-    return (
-        segments[1] === 'com.counterpunch.tabs' ||
-        segments[1] === 'com.schriftgestalt.Glyphs.displayStrings'
-    );
-}
-
-function collectNonGlyphChangeHints(
-    entries: ChangeLogEntry[]
-): NonGlyphChangeHint[] {
-    const hints = new Set<NonGlyphChangeHint>();
-    for (const entry of flattenCommittedSemanticEntries(entries)) {
-        const path = entry.path ?? '';
-        if (
-            path === 'glyphRevisions' ||
-            path.startsWith('glyphRevisions.') ||
-            path === FONT_DEPS_ENTRY_PATH ||
-            isEditorTabsFormatSpecificPath(path) ||
-            entry.compileChangeSource === 'editor-tabs' ||
-            entry.compileChangeSource === 'editor-tabs-passive'
-        ) {
-            // The worker still applies it, so its copy has no gap; no
-            // compile cache reads these keys.
-            hints.add('cache-neutral');
-            continue;
-        }
-        const kerningEditType =
-            entry.compileEditType === 'kerning-value' ||
-            entry.compileEditType === 'kerning-groups'
-                ? entry.compileEditType
-                : kerningHintFromPath(path);
-        let hasSpecializedHint = false;
-        if (path === 'features' || path.startsWith('features.')) {
-            hints.add('feature-code');
-            hasSpecializedHint = true;
-        }
-        if (
-            !kerningEditType &&
-            (path === 'masters' || path.startsWith('masters.'))
-        ) {
-            hints.add('masters');
-            hasSpecializedHint = true;
-        }
-        if (kerningEditType === 'kerning-value') {
-            hints.add('kerning-value');
-            hasSpecializedHint = true;
-        }
-        if (kerningEditType === 'kerning-groups') {
-            hints.add('kerning-groups');
-            hasSpecializedHint = true;
-        }
-        if (!hasSpecializedHint) {
-            const topLevelKey = path.split(/[.:[\]]/, 1)[0];
-            if (topLevelKey && topLevelKey !== 'glyphs')
-                hints.add(`top-level:${topLevelKey}`);
-        }
-    }
-    return [...hints];
-}
-
-function isSidebearingKeyCommittedEntry(entry: ChangeLogEntry): boolean {
-    const label = (entry.transactionLabel ?? '').toLowerCase();
-    if (!label.includes('sidebearing')) return false;
-    const path = entry.path ?? '';
-    return (
-        entry.visualAnchorSide === 'left' ||
-        entry.visualAnchorSide === 'right' ||
-        path.includes('.layers.') ||
-        path.includes(':layers.') ||
-        isSidebearingKeyMetadataPath(path)
-    );
-}
-
 function readStampForOrigin(
     entries: ChangeLogEntry[],
     origin: CommittedChangeOrigin
@@ -1332,8 +998,14 @@ export function recomposeCollaboratorCascade(
         if (stationId) sourceStationIds.add(stationId);
         else hasUnscopedSource = true;
     }
-    const fontGlyphsSource = (fontModel as { data?: { glyphs?: unknown } })
-        ?.data?.glyphs;
+    const fontGlyphsSource =
+        (
+            fontModel as {
+                getRustDocView?: () => unknown;
+                data?: { glyphs?: unknown };
+            }
+        )?.getRustDocView?.() ??
+        (fontModel as { data?: { glyphs?: unknown } })?.data?.glyphs;
     const rustDocBacked = getRustDocHandle(fontGlyphsSource) !== null;
     const before = new Map<string, unknown>();
     const beforeFingerprints = rustDocBacked ? new Map<string, string>() : null;
@@ -1551,6 +1223,12 @@ export function recomposeStaleComposites(
                 (reference): reference is string =>
                     typeof reference === 'string'
             );
+    // CT-143: A glyph whose collaborator revision catch-up is still in flight
+    // is not ready to serve as a composite/metrics source or target.
+    const isGlyphReadyForRecompose = (glyphName: string): boolean =>
+        isGlyphResidentInBridge(bridge, glyphName) &&
+        bridge?.hasPendingCollaboratorGlyphRevisionOrCatchUp?.(glyphName) !==
+            true;
     // Single memoized DFS computing both component-nesting depth (components
     // before composites) and transitive residency closure.
     const graphInfo = new Map<
@@ -1567,7 +1245,7 @@ export function recomposeStaleComposites(
             return { depth: 0, allResident: true, cyclic: true };
         seen.add(glyphName);
         let depth = 0;
-        let allResident = isGlyphResidentInBridge(bridge, glyphName);
+        let allResident = isGlyphReadyForRecompose(glyphName);
         let cyclic = false;
         for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
             []) {
@@ -1688,7 +1366,7 @@ export function recomposeStaleComposites(
         const eligibleMetricsGlyphs = new Set<string>();
         for (const glyphName of metricsCandidates) {
             if (
-                !isGlyphResidentInBridge(bridge, glyphName) ||
+                !isGlyphReadyForRecompose(glyphName) ||
                 pendingGlyphNames.has(glyphName)
             )
                 continue;
@@ -1699,7 +1377,7 @@ export function recomposeStaleComposites(
             let allPrerequisitesReady = true;
             for (const prereq of prerequisites) {
                 if (
-                    !isGlyphResidentInBridge(bridge, prereq) ||
+                    !isGlyphReadyForRecompose(prereq) ||
                     pendingGlyphNames.has(prereq)
                 ) {
                     allPrerequisitesReady = false;
@@ -2089,27 +1767,6 @@ export function createLinkedPreviewHost(
     };
 }
 
-function isDirectSidebearingUndoRedo(
-    historyItem: HistoryStackItem | null
-): boolean {
-    return (
-        isDirectSidebearingTransactionLabel(historyItem?.transactionLabel) ||
-        flattenCommittedSemanticEntries(historyItem?.entries ?? []).some(
-            isIdleSidebearingLockEntry
-        )
-    );
-}
-
-function isDirectSidebearingTransactionLabel(
-    transactionLabel: string | null | undefined
-): boolean {
-    return (
-        transactionLabel === 'Set LSB' ||
-        transactionLabel === 'Set RSB' ||
-        transactionLabel === 'Set sidebearing'
-    );
-}
-
 function syncImmediateUndoOutlineDrawingFromModel(
     glyphName: string | null,
     drawingId: string | null,
@@ -2296,44 +1953,6 @@ export function resetCommittedUiRefreshCoalescer(): void {
     pendingCommittedUiRefreshes.clear();
 }
 
-function isUndoRedoCommittedPacket(entries: ChangeLogEntry[]): boolean {
-    return entries.some(
-        (entry) =>
-            entry.historyAction === 'undo' || entry.historyAction === 'redo'
-    );
-}
-
-function hasLocalLiveAdvancePreview(entries: ChangeLogEntry[]): boolean {
-    return entries.some((entry) => {
-        const changeSource =
-            entry.editSource ?? entry.compileChangeSource ?? null;
-        return (
-            changeSource === 'mouse-drag-outline' &&
-            (entry.transactionLabel === 'Drag component' ||
-                entry.transactionLabel === 'Drag point' ||
-                entry.transactionLabel === 'Scale selection')
-        );
-    });
-}
-
-/**
- * Committed live advance patches are only safe when the following editing
- * compile will stay outline-only (no reshape with kerning). Full / null,
- * anchor, and kerning commits reshape authoritatively — patching drawing.width
- * into a shaped run first strips pair kerning until that reshape lands.
- */
-function shouldApplyCommittedLiveAdvanceRefresh(
-    editType: CommittedCompileEditType
-): boolean {
-    return editType === 'outline';
-}
-
-function hasSidebearingVisualAnchor(entries: ChangeLogEntry[]): boolean {
-    return flattenCommittedSemanticEntries(entries).some(
-        isIdleSidebearingLockEntry
-    );
-}
-
 function getFallbackUndoRedoCommittedEntries(
     historyItem: HistoryStackItem | null,
     action: 'undo' | 'redo',
@@ -2503,45 +2122,6 @@ async function awaitCommittedEditingCompileReady(
     return fontCompilation.hasWorkerCacheDocument();
 }
 
-function committedPacketLocksKerningPair(entries: ChangeLogEntry[]): boolean {
-    return flattenCommittedSemanticEntries(entries).some(
-        (entry) =>
-            entry.compileEditType === 'kerning-value' ||
-            entry.compileEditType === 'kerning-groups' ||
-            entry.compileChangeSource === 'keyboard-kerning-value' ||
-            isStationKerningPath(entry.path)
-    );
-}
-
-function flattenCommittedSemanticEntries(
-    entries: ChangeLogEntry[]
-): ChangeLogEntry[] {
-    const flattened: ChangeLogEntry[] = [];
-    for (const entry of entries) {
-        if (entry.semanticChangeLogEntries?.length)
-            flattened.push(...entry.semanticChangeLogEntries);
-        else flattened.push(entry);
-    }
-    return flattened;
-}
-
-function isExplicitSidebearingCompileSource(
-    source: string | null | undefined
-): boolean {
-    return (
-        source === 'mouse-drag-sidebearing' || source === 'keyboard-sidebearing'
-    );
-}
-
-function isIdleSidebearingLockEntry(entry: ChangeLogEntry): boolean {
-    return (
-        isDirectSidebearingTransactionLabel(entry.transactionLabel) ||
-        isSidebearingKeyCommittedEntry(entry) ||
-        isExplicitSidebearingCompileSource(entry.editSource) ||
-        isExplicitSidebearingCompileSource(entry.compileChangeSource)
-    );
-}
-
 function applyIdleViewLock(entries: ChangeLogEntry[]): boolean {
     const gc = window.glyphCanvas;
     if (!gc || typeof gc.captureIdleViewLock !== 'function') return false;
@@ -2637,45 +2217,15 @@ export async function refreshGlyphOverviewFromGlyphNames(
 }
 
 /**
- * Refresh the glyph overview from committed change metadata so both
- * sender and receiver windows invalidate the same set of tiles.
- */
-function collectChangedGlyphNamesFromEntries(
-    entries: ChangeLogEntry[]
-): Set<string> {
-    const changedGlyphNames = new Set<string>();
-    for (const entry of entries) {
-        for (const target of normalizeWorkerReplayTargets(
-            entry.workerReplayTargets
-        )) {
-            if (target.glyphName) changedGlyphNames.add(target.glyphName);
-        }
-    }
-    const entryPaths = entries
-        .map((e) => e.path)
-        .filter((p): p is string => !!p);
-    for (const glyphName of deriveGlyphNamesFromPaths(entryPaths))
-        changedGlyphNames.add(glyphName);
-    return changedGlyphNames;
-}
-
-/**
  * Tell Auto QA which glyphs a committed packet changed, so it observes only
  * those again. A packet that adds, removes or renames glyphs, or changes the
  * glyph list as a whole, makes it observe every glyph.
  */
 function markAutoQaGlyphsFromCommittedEntries(entries: ChangeLogEntry[]): void {
     const flatEntries = flattenCommittedSemanticEntries(entries);
-    const changesGlyphList = flatEntries.some((entry) => {
-        const path = getPathSegments(entry.path);
-        return (
-            path[0] === 'glyphs' &&
-            (path.length === 1 ||
-                path[2] === 'name' ||
-                (path.length === 2 &&
-                    (entry.op === 'add' || entry.op === 'remove')))
-        );
-    });
+    const changesGlyphList = flatEntries.some((entry) =>
+        entryChangesGlyphListIdentity(entry)
+    );
     if (changesGlyphList) {
         markQaGlyphsChanged('all');
         return;
@@ -2688,17 +2238,9 @@ async function refreshGlyphOverviewFromCommittedEntries(
     preCollectedChangedGlyphNames?: Set<string>
 ): Promise<void> {
     const flatEntries = flattenCommittedSemanticEntries(entries);
-    const hasGlyphIdentityChange = flatEntries.some((entry) => {
-        const path = getPathSegments(entry.path);
-        return (
-            path[0] === 'glyphOrder' ||
-            (path[0] === 'glyphs' &&
-                (path.length === 1 ||
-                    path[2] === 'name' ||
-                    (path.length === 2 &&
-                        (entry.op === 'add' || entry.op === 'remove'))))
-        );
-    });
+    const hasGlyphIdentityChange = flatEntries.some((entry) =>
+        entryChangesGlyphListIdentity(entry, { includeGlyphOrder: true })
+    );
     const overviewHidden =
         window.glyphOverviewInstance?.isOverviewHidden?.() === true;
     if (hasGlyphIdentityChange && window.glyphOverviewInstance) {
@@ -2745,277 +2287,6 @@ async function refreshGlyphOverviewFromCommittedEntries(
         // redo critical path; GlyphOverview expands dependents lazily when it
         // becomes visible.
         skipComponentDependentExpansion: overviewHidden && !touchesAxes
-    });
-}
-
-const OVERVIEW_OUTLINE_UNAFFECTED_ROOTS = new Set([
-    'names',
-    'features',
-    'instances',
-    'version',
-    'date',
-    'note',
-    'format_specific',
-    'glyphCatalog',
-    'glyphOrder',
-    'custom_ot_values'
-]);
-
-const OVERVIEW_OUTLINE_UNAFFECTED_STATION_FIELDS = new Set([
-    'name',
-    'guides',
-    'format_specific'
-]);
-
-/**
- * A committed entry whose change cannot alter any glyph's rendered overview
- * outline or tile membership (kerning, kern groups, font metadata, features,
- * instances, glyph catalog metadata, or station name/guides/format_specific).
- */
-export function isOverviewOutlineUnaffectedEntry(
-    entry: ChangeLogEntry
-): boolean {
-    const semantic = entry.semanticChangeLogEntries;
-    if (semantic?.length)
-        return semantic.every(isOverviewOutlineUnaffectedEntry);
-    const path = entry.path ?? '';
-    if (!path) return false;
-    if (isStationKerningPath(path) || isKerningGroupPath(path)) return true;
-    const segments = getPathSegments(path);
-    if (!segments.length) return false;
-    if (OVERVIEW_OUTLINE_UNAFFECTED_ROOTS.has(segments[0])) return true;
-    if (
-        segments[0] === 'masters' &&
-        segments.length >= 3 &&
-        OVERVIEW_OUTLINE_UNAFFECTED_STATION_FIELDS.has(segments[2])
-    )
-        return true;
-    return false;
-}
-
-/**
- * True when synced entries may have altered glyph membership, glyph names, or
- * glyph shapes/component references (so pure topology caches cannot be carried
- * across the rebuilt `Font` wrapper).
- */
-export function syncedEntriesTouchGlyphTopology(
-    entries: ChangeLogEntry[]
-): boolean {
-    if (!entries.length) return true;
-    return entries.some((entry) => {
-        if (entry.glyphRenames?.length) return true;
-        if (entry.semanticChangeLogEntries?.length) {
-            return syncedEntriesTouchGlyphTopology(
-                entry.semanticChangeLogEntries
-            );
-        }
-        const path = entry.path ?? '';
-        if (!path) return true;
-        const segments = getPathSegments(path);
-        if (!segments.length) return true;
-        const root = segments[0];
-        if (root === 'font' || root === 'glyphOrder' || root === 'glyphCatalog')
-            return true;
-        if (root !== 'glyphs') return false;
-        if (segments.length <= 2) return true;
-        if (segments[2] === 'name') return true;
-        if (segments[2] === 'layers') {
-            if (segments.length <= 4) return true;
-            const drawingField = segments[4];
-            if (
-                drawingField === 'shapes' ||
-                drawingField === DRAWING_SHAPE_DATA_KEY ||
-                drawingField === 'shapeOrder'
-            )
-                return true;
-        }
-        return false;
-    });
-}
-
-function getComponentRefFromShape(value: unknown): string | null {
-    if (!value || typeof value !== 'object' || Array.isArray(value))
-        return null;
-    const record = value as Record<string, unknown>;
-    if (typeof record.reference === 'string') return record.reference;
-    const nested = record.Component as Record<string, unknown> | undefined;
-    return typeof nested?.reference === 'string' ? nested.reference : null;
-}
-
-function collectComponentRefSetFromShapes(shapes: unknown): Set<string> {
-    const refs = new Set<string>();
-    if (!Array.isArray(shapes)) return refs;
-    for (const shape of shapes) {
-        const ref = getComponentRefFromShape(shape);
-        if (ref !== null) refs.add(ref);
-    }
-    return refs;
-}
-
-/** Detect whether a committed entry changed the component graph of its glyph. */
-export function changesComponentReferences(entry: ChangeLogEntry): boolean {
-    const segments = getPathSegments(entry.path);
-    const refSetsDiffer = (a: Set<string>, b: Set<string>): boolean => {
-        if (a.size !== b.size) return true;
-        for (const ref of a) {
-            if (!b.has(ref)) return true;
-        }
-        return false;
-    };
-    const oldVal = unpackReplayValue(entry.replayOldValue ?? entry.oldValue);
-    const newVal = unpackReplayValue(entry.replayNewValue ?? entry.newValue);
-    // 4-segment drawing snapshot: glyphs.<name>.layers.<id>
-    if (
-        segments.length === 4 &&
-        segments[0] === 'glyphs' &&
-        segments[2] === 'layers'
-    ) {
-        const oldShapes =
-            oldVal && typeof oldVal === 'object' && !Array.isArray(oldVal)
-                ? (oldVal as Record<string, unknown>).shapes
-                : undefined;
-        const newShapes =
-            newVal && typeof newVal === 'object' && !Array.isArray(newVal)
-                ? (newVal as Record<string, unknown>).shapes
-                : undefined;
-        return refSetsDiffer(
-            collectComponentRefSetFromShapes(oldShapes),
-            collectComponentRefSetFromShapes(newShapes)
-        );
-    }
-    const shapeContainerIndex = segments.findIndex(
-        (segment) => segment === 'shapes' || segment === DRAWING_SHAPE_DATA_KEY
-    );
-    if (shapeContainerIndex < 0) return false;
-    const tail = segments.slice(shapeContainerIndex + 1);
-    // 5-segment shapes array replacement: glyphs.<name>.layers.<id>.shapes
-    if (tail.length === 0) {
-        return refSetsDiffer(
-            collectComponentRefSetFromShapes(oldVal),
-            collectComponentRefSetFromShapes(newVal)
-        );
-    }
-    // e.g. shapes.<idx>.reference, shapes.<idx>.Component.reference,
-    // or shapeDataById.<id>.reference
-    if (
-        tail.length >= 2 &&
-        tail
-            .slice(1)
-            .some(
-                (segment) => segment === 'reference' || segment === 'Component'
-            )
-    )
-        return true;
-    if (tail.length !== 1) return false;
-    return (
-        getComponentRefFromShape(oldVal) !== null ||
-        getComponentRefFromShape(newVal) !== null
-    );
-}
-
-/**
- * True when a committed entry adds a component reference absent from the
- * previous state (or conservatively when payloads are missing / leaf
- * `reference` changed). Pure component removals return `false` (PM-264).
- */
-export function addsComponentReferences(entry: ChangeLogEntry): boolean {
-    const segments = getPathSegments(entry.path);
-    const hasAddedRef = (
-        oldRefs: Set<string>,
-        newRefs: Set<string>
-    ): boolean => {
-        for (const ref of newRefs) {
-            if (!oldRefs.has(ref)) return true;
-        }
-        return false;
-    };
-    const oldVal = unpackReplayValue(entry.replayOldValue ?? entry.oldValue);
-    const newVal = unpackReplayValue(entry.replayNewValue ?? entry.newValue);
-    if (
-        segments.length === 4 &&
-        segments[0] === 'glyphs' &&
-        segments[2] === 'layers'
-    ) {
-        const isObj = (v: unknown): v is Record<string, unknown> =>
-            Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-        if (!isObj(newVal)) return false;
-        const newRefs = collectComponentRefSetFromShapes(newVal.shapes);
-        if (!isObj(oldVal)) return newRefs.size > 0;
-        return hasAddedRef(
-            collectComponentRefSetFromShapes(oldVal.shapes),
-            newRefs
-        );
-    }
-    const shapeContainerIndex = segments.findIndex(
-        (segment) => segment === 'shapes' || segment === DRAWING_SHAPE_DATA_KEY
-    );
-    if (shapeContainerIndex < 0) return false;
-    const tail = segments.slice(shapeContainerIndex + 1);
-    if (tail.length === 0) {
-        if (Array.isArray(oldVal) && Array.isArray(newVal)) {
-            return hasAddedRef(
-                collectComponentRefSetFromShapes(oldVal),
-                collectComponentRefSetFromShapes(newVal)
-            );
-        }
-        if (newVal === undefined || newVal === null) return false;
-        return changesComponentReferences(entry);
-    }
-    if (
-        tail.length >= 2 &&
-        tail
-            .slice(1)
-            .some(
-                (segment) => segment === 'reference' || segment === 'Component'
-            )
-    )
-        return true;
-    if (tail.length !== 1) return false;
-    const newRef = getComponentRefFromShape(newVal);
-    return newRef !== null && newRef !== getComponentRefFromShape(oldVal);
-}
-
-/** Detect Font Info / model axis topology edits that require slider rebuild. */
-export function committedEntriesTouchAxes(entries: ChangeLogEntry[]): boolean {
-    return flattenCommittedSemanticEntries(entries).some((entry) => {
-        const path = entry.path ?? '';
-        return path === 'axes' || path.startsWith('axes.');
-    });
-}
-
-function entriesTouchMasters(entries: ChangeLogEntry[]): boolean {
-    return entries.some((entry) => {
-        if (entry.semanticChangeLogEntries?.length)
-            return entriesTouchMasters(entry.semanticChangeLogEntries);
-        const segments = getPathSegments(entry.path ?? '');
-        return segments[0] === 'masters';
-    });
-}
-
-function entriesTouchMasterLocationOrTopology(
-    entries: ChangeLogEntry[]
-): boolean {
-    return entries.some((entry) => {
-        if (entry.semanticChangeLogEntries?.length)
-            return entriesTouchMasterLocationOrTopology(
-                entry.semanticChangeLogEntries
-            );
-        const segments = getPathSegments(entry.path ?? '');
-        return (
-            segments[0] === 'masters' &&
-            (segments.length <= 2 || segments[2] === 'location')
-        );
-    });
-}
-
-function entriesTouchOnlyGlyphs(entries: ChangeLogEntry[]): boolean {
-    if (entries.length === 0) return false;
-    return entries.every((entry) => {
-        if (entry.glyphRenames?.length) return false;
-        if (entry.semanticChangeLogEntries?.length)
-            return entriesTouchOnlyGlyphs(entry.semanticChangeLogEntries);
-        const segments = getPathSegments(entry.path ?? '');
-        return segments.length >= 2 && segments[0] === 'glyphs';
     });
 }
 
@@ -3932,7 +3203,11 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 !isGlyphRevisionPath(entry.path) &&
                 !isEditorTabsFormatSpecificPath(entry.path) &&
                 entry.compileChangeSource !== 'editor-tabs' &&
-                entry.compileChangeSource !== 'editor-tabs-passive'
+                entry.compileChangeSource !== 'editor-tabs-passive' &&
+                !(
+                    context.origin === 'local' &&
+                    entry.compileChangeSource === 'cloud-catalog'
+                )
         );
         const skipped = allEntries.length > 0 && entries.length === 0;
         if (!skipped) markAutoQaGlyphsFromCommittedEntries(entries);
@@ -4238,14 +3513,19 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     };
     bridge.setYjsWorkerCallback(
         (update, changeLogEntries, documentId, options) => {
-            // PM-263: In shared-memory unified mode, `font-deps` is a cloud
-            // projection never read by the compile worker; short-circuit before
-            // computing hints or calling `emitWorkerYjsUpdate`.
+            // PM-263 / PM-294: In shared-memory unified mode, `font-deps` and
+            // `catalog:N` shards are cloud projections never read by the
+            // compile worker; short-circuit before computing hints or calling
+            // `emitWorkerYjsUpdate`, bumping sparse topology only for non-local
+            // updates (remote catalog updates may change sparse residency).
             if (
-                documentId === FONT_DEPS_DOCUMENT_ID &&
-                fontCompilation.isSharedMemoryUnifiedMode?.() === true
+                fontCompilation.isSharedMemoryUnifiedMode?.() === true &&
+                (documentId === FONT_DEPS_DOCUMENT_ID ||
+                    (typeof documentId === 'string' &&
+                        catalogBucketOfDocument(documentId) !== null))
             ) {
-                window.fontManager?.bumpSparseTopologyVersion?.();
+                if (options?.origin !== 'local')
+                    window.fontManager?.bumpSparseTopologyVersion?.();
                 latestWorkerForward = Promise.resolve();
                 return;
             }

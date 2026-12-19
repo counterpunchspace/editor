@@ -641,9 +641,11 @@ export class WindowSync {
                 bridge.offLocalUpdate?.(onLocalUpdate);
             };
             this._glyphRevisionFeedUnsubscribe =
-                bridge.onGlyphRevisionFeed?.((glyphIds) => {
-                    this._sendGlyphRevisions(glyphIds);
-                }) ?? (() => {});
+                window.windowRole?.isMainWindow?.() === true
+                    ? (bridge.onGlyphRevisionFeed?.((glyphIds) => {
+                          this._sendGlyphRevisions(glyphIds);
+                      }) ?? (() => {}))
+                    : () => {};
             // Packets held until their document loads apply as soon as it
             // does, not only when the next packet arrives.
             this._documentLoadedUnsubscribe = subscribeDocumentLoaded(
@@ -1180,6 +1182,11 @@ export class WindowSync {
     }
     /** Relay glyph revision tokens to linked windows (all when no ids given). */
     private _sendGlyphRevisions(glyphIds?: string[]): void {
+        if (
+            window.windowRole?.isMainWindow?.() !== true ||
+            this._peers.size === 0
+        )
+            return;
         const tokens = this._bridge.listGlyphRevisionTokens?.() ?? [];
         const wanted = glyphIds ? new Set(glyphIds) : null;
         const revisions = wanted

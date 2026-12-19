@@ -794,6 +794,49 @@ fn replace_preview_overlay_layer_in_font_cache(
     }
 }
 
+/// CW-277: Restore non-overlaid foreground layers of an already-inktrapped glyph from
+/// raw `SHARED_ACTIVE_FONT` / `FONT_CACHE` before clearing `INKTRAP_APPLIED_MARKER`,
+/// preventing single-station live drag from double-inktrapping untouched stations.
+fn restore_raw_non_overlaid_foreground_layers(
+    glyph: &mut babelfont::Glyph,
+    overlaid_layer_ids: &HashSet<&str>,
+) {
+    let raw_layers: Option<Vec<babelfont::Layer>> = {
+        let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+        if let Some(shared) = shared_guard.as_deref() {
+            shared
+                .get_glyph(glyph.name.as_str())
+                .map(|g| g.layers.clone())
+        } else {
+            let font_guard = lock_unpoisoned(&FONT_CACHE);
+            font_guard
+                .as_ref()
+                .and_then(|f| f.glyphs.get(glyph.name.as_str()))
+                .map(|g| g.layers.clone())
+        }
+    };
+    let Some(raw_layers) = raw_layers else {
+        return;
+    };
+    for layer in glyph.layers.iter_mut() {
+        if layer.is_background {
+            continue;
+        }
+        let Some(lid) = layer.id.as_deref() else {
+            continue;
+        };
+        if overlaid_layer_ids.contains(lid) {
+            continue;
+        }
+        if let Some(raw_layer) = raw_layers
+            .iter()
+            .find(|rl| !rl.is_background && rl.id.as_deref() == Some(lid))
+        {
+            *layer = raw_layer.clone();
+        }
+    }
+}
+
 /// Merge already-physical preview overlay layers, then bake remaining logical
 /// automatic `=+/-=` layers into a local compile clone. Never mutates Y.Doc or
 /// JSON caches.
@@ -802,6 +845,7 @@ fn prepare_compile_facing_font(
     overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
 ) -> Result<babelfont::Font, JsValue> {
     let mut skip_layers = HashSet::new();
+    let mut overlaid_ids_by_glyph: HashMap<&str, HashSet<&str>> = HashMap::new();
     for (target, overlay_layer) in overlay_layers {
         replace_preview_overlay_layer_in_font_cache(
             &mut font,
@@ -809,14 +853,26 @@ fn prepare_compile_facing_font(
             &target.layer_id,
             overlay_layer,
         )?;
-        // CW-273: Clear any per-glyph inktrap-applied marker on overlaid glyphs so
-        // `apply_inktraps_to_font` always processes newly overlaid raw outlines.
-        if let Some(glyph) = font.glyphs.get_mut(target.glyph_name.as_str()) {
-            glyph
-                .format_specific
-                .remove(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER);
-        }
+        overlaid_ids_by_glyph
+            .entry(target.glyph_name.as_str())
+            .or_default()
+            .insert(target.layer_id.as_str());
         skip_layers.insert(target.clone());
+    }
+    // CW-273 / CW-277: If an overlaid glyph already carries `INKTRAP_APPLIED_MARKER`,
+    // restore its non-overlaid foreground layers from raw `SHARED_ACTIVE_FONT`/`FONT_CACHE`
+    // before clearing the marker so single-station live drag never double-inktraps other stations.
+    for (glyph_name, overlaid_ids) in overlaid_ids_by_glyph {
+        if let Some(glyph) = font.glyphs.get_mut(glyph_name) {
+            let had_marker = glyph
+                .format_specific
+                .remove(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER)
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            if had_marker {
+                restore_raw_non_overlaid_foreground_layers(glyph, &overlaid_ids);
+            }
+        }
     }
     bake_automatic_sidebearing_offsets_in_font(&mut font, &skip_layers);
     Ok(font)
@@ -3453,19 +3509,23 @@ fn prepare_non_retained_components_before_retain(
         .collect();
     let mut non_retained_stroked = false;
     let mut non_retained_has_bool = false;
+    let mut non_retained_has_paths = false;
     let mut bool_glyphs: HashSet<SmolStr> = HashSet::new();
+    let mut non_retained_path_or_bool_helpers: HashSet<SmolStr> = HashSet::new();
     for glyph in font.glyphs.iter() {
         let is_retained = retained.contains(glyph.name.as_str());
         let mut has_stroke = false;
         let mut has_bool = false;
+        let mut has_path = false;
         for layer in &glyph.layers {
             if layer.is_background {
                 continue;
             }
             for shape in &layer.shapes {
-                if !is_retained && !has_stroke {
+                if !is_retained {
                     if let babelfont::Shape::Path(p) = shape {
-                        if counterpunch_core::expand_strokes::path_has_stroke(p) {
+                        has_path = true;
+                        if !has_stroke && counterpunch_core::expand_strokes::path_has_stroke(p) {
                             has_stroke = true;
                         }
                     }
@@ -3479,7 +3539,12 @@ fn prepare_non_retained_components_before_retain(
             bool_glyphs.insert(glyph.name.clone());
             if !is_retained {
                 non_retained_has_bool = true;
+                non_retained_path_or_bool_helpers.insert(glyph.name.clone());
             }
+        }
+        if !is_retained && has_path {
+            non_retained_has_paths = true;
+            non_retained_path_or_bool_helpers.insert(glyph.name.clone());
         }
         if !is_retained && has_stroke {
             non_retained_stroked = true;
@@ -3586,11 +3651,60 @@ fn prepare_non_retained_components_before_retain(
         }
     }
 
-    // CW-176 / CW-195: When any non-retained glyph carries a FIP-001 boolean shape
-    // (including pure-cutter or composite helper glyphs), run `ExpandStrokes` +
-    // `Fip001Boolean` directly on `font` instead of an isolated temporary font.
+    // CW-176 / CW-195 / CW-277: When any non-retained glyph carries a FIP-001 boolean shape
+    // (including pure-cutter or composite helper glyphs), run `ExpandStrokes` + `apply_inktraps_to_font`
+    // + `Fip001Boolean` directly on `font`.
+    // When `!non_retained_has_bool` and Automatic Inktraps are enabled with non-retained path helpers,
+    // expand strokes + inktrap non-retained glyphs AND any retained glyphs that directly or transitively
+    // reference non-retained path/boolean helpers before `RetainGlyphs` decomposes them (leaving
+    // untouched unrelated retained glyphs raw for the normal filter pipeline).
+    let inktraps_enabled =
+        counterpunch_core::inktrap::inktrap_config_from_format_specific(&font.format_specific)
+            .is_some();
     if non_retained_has_bool {
         apply_expand_strokes_and_booleans(font, false)?;
+    } else if inktraps_enabled && non_retained_has_paths {
+        let mut inktrap_targets: HashSet<SmolStr> = non_retained_path_or_bool_helpers;
+        for glyph in font.glyphs.iter() {
+            if !retained.contains(glyph.name.as_str()) {
+                inktrap_targets.insert(glyph.name.clone());
+            }
+        }
+        // Upward transitive closure: include any retained glyph that directly or transitively
+        // references a non-retained path/boolean helper so `RetainGlyphs` decomposes already-inktrapped
+        // helpers into already-inktrapped composites without double-inktrapping on the later pass.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for glyph in font.glyphs.iter() {
+                if inktrap_targets.contains(&glyph.name) {
+                    continue;
+                }
+                let refs_target = glyph.layers.iter().filter(|l| !l.is_background).any(|l| {
+                    l.shapes.iter().any(|s| {
+                        matches!(s, babelfont::Shape::Component(c) if inktrap_targets.contains(&c.reference))
+                    })
+                });
+                if refs_target {
+                    inktrap_targets.insert(glyph.name.clone());
+                    changed = true;
+                }
+            }
+        }
+        for glyph in font.glyphs.iter_mut() {
+            if !inktrap_targets.contains(&glyph.name) {
+                continue;
+            }
+            for layer in glyph.layers.iter_mut() {
+                if !layer.is_background {
+                    counterpunch_core::expand_strokes::expand_strokes_in_layer(layer, false)
+                        .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {e}")))?;
+                }
+            }
+        }
+        counterpunch_core::inktrap::apply_inktraps_to_glyphs_matching(font, |g| {
+            inktrap_targets.contains(&g.name)
+        });
     } else if non_retained_stroked {
         for glyph in font.glyphs.iter_mut() {
             if retained.contains(glyph.name.as_str()) {
@@ -4714,9 +4828,11 @@ fn apply_filter_pipeline_inner(
     remove_background_layers_for_generation(&mut filtered);
     sanitize_dangling_axis_references(&mut filtered);
 
-    apply_expand_strokes_and_booleans(&mut filtered, false)?;
+    if !names_and_features_only {
+        apply_expand_strokes_and_booleans(&mut filtered, false)?;
 
-    drop_incompatible_paths_and_components(&mut filtered, options)?;
+        drop_incompatible_paths_and_components(&mut filtered, options)?;
+    }
 
     if options.produce_varc_table && counterpunch_core::compile::font_has_smart_composites(&filtered) {
         RewriteSmartAxes
@@ -5756,6 +5872,12 @@ fn try_build_filtered_preview_from_cache(
         }
         (*base_filtered_arc).clone()
     };
+
+    if counterpunch_core::inktrap::inktrap_config_from_format_specific(&font.format_specific)
+        .is_some()
+    {
+        return Ok(None);
+    }
 
     let Some(parsed_layers) = parse_and_validate_filtered_overlay_patches(
         &font,
@@ -36977,11 +37099,248 @@ mod tests {
         );
         assert_eq!(
             mini.format_specific
+                .get(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER),
+            None
+        );
+        assert_eq!(
+            mini.format_specific
                 .get(counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY)
                 .and_then(|v| v.get("enabled"))
                 .and_then(serde_json::Value::as_bool),
             Some(true),
             "CW-272: mini_font must carry hoisted com.counterpunch.inktraps"
+        );
+    }
+
+    #[test]
+    fn cw277_prepare_non_retained_inktraps_non_retained_and_referencing_composite_only() {
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        font.format_specific.insert(
+            counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY.to_string(),
+            serde_json::json!({ "enabled": true, "angleThreshold": 110.0, "depth": 35.0, "endCapWidth": 16.0 }),
+        );
+        let l_shape = |coords: &[(f64, f64)]| babelfont::Path {
+            id: None,
+            closed: true,
+            nodes: coords
+                .iter()
+                .map(|&(x, y)| babelfont::Node {
+                    x,
+                    y,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    id: None,
+                    format_specific: Default::default(),
+                })
+                .collect(),
+            format_specific: Default::default(),
+        };
+        let concave_pts = [
+            (420.0, 0.0),
+            (720.0, 0.0),
+            (720.0, 180.0),
+            (560.0, 180.0),
+            (560.0, 460.0),
+            (420.0, 460.0),
+        ];
+
+        let mut helper = babelfont::Glyph::new("_part");
+        helper.exported = false;
+        let mut hl = babelfont::Layer::new(800.0);
+        hl.id = Some("M1".to_string());
+        hl.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        hl.shapes.push(babelfont::Shape::Path(l_shape(&concave_pts)));
+        helper.layers.push(hl);
+        font.glyphs.push(helper);
+
+        let mut comp = babelfont::Glyph::new("comp");
+        comp.exported = true;
+        let mut cl = babelfont::Layer::new(800.0);
+        cl.id = Some("M1".to_string());
+        cl.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        cl.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            id: None,
+            reference: SmolStr::new_static("_part"),
+            transform: babelfont::DecomposedAffine::default(),
+            location: Default::default(),
+            format_specific: Default::default(),
+        }));
+        comp.layers.push(cl);
+        font.glyphs.push(comp);
+
+        let mut plain = babelfont::Glyph::new("plain");
+        plain.exported = true;
+        let mut pl = babelfont::Layer::new(800.0);
+        pl.id = Some("M1".to_string());
+        pl.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        pl.shapes.push(babelfont::Shape::Path(l_shape(&concave_pts)));
+        plain.layers.push(pl);
+        font.glyphs.push(plain);
+
+        let closure = vec!["comp".to_string(), "plain".to_string()];
+        prepare_non_retained_components_before_retain(&mut font, &closure, false, false).unwrap();
+
+        let helper_after = font.glyphs.get("_part").unwrap();
+        let babelfont::Shape::Path(ref hp) = helper_after.layers[0].shapes[0] else {
+            panic!("expected path");
+        };
+        assert!(
+            hp.nodes.len() > concave_pts.len(),
+            "CW-277: non-retained path helper must be inktrapped before RetainGlyphs"
+        );
+        assert_eq!(
+            font.glyphs
+                .get("comp")
+                .unwrap()
+                .format_specific
+                .get(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER)
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "CW-277: retained composite referencing non-retained helper must be marked inktrap-applied"
+        );
+        assert!(
+            !font
+                .glyphs
+                .get("plain")
+                .unwrap()
+                .format_specific
+                .contains_key(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER),
+            "CW-277: unrelated retained glyph must remain raw/unmarked"
+        );
+    }
+
+    #[test]
+    fn cw277_prepare_compile_facing_font_restores_non_overlaid_station_before_reinktrap() {
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let concave_pts = [
+            (420.0, 0.0),
+            (720.0, 0.0),
+            (720.0, 180.0),
+            (560.0, 180.0),
+            (560.0, 460.0),
+            (420.0, 460.0),
+        ];
+        let make_layer = |id: &str| {
+            let mut l = babelfont::Layer::new(800.0);
+            l.id = Some(id.to_string());
+            l.master = babelfont::LayerType::DefaultForMaster(id.to_string());
+            l.shapes.push(babelfont::Shape::Path(babelfont::Path {
+                id: None,
+                closed: true,
+                nodes: concave_pts
+                    .iter()
+                    .map(|&(x, y)| babelfont::Node {
+                        x,
+                        y,
+                        nodetype: babelfont::NodeType::Line,
+                        smooth: false,
+                        id: None,
+                        format_specific: Default::default(),
+                    })
+                    .collect(),
+                format_specific: Default::default(),
+            }));
+            l
+        };
+        let mut raw_glyph = babelfont::Glyph::new("l");
+        raw_glyph.exported = true;
+        raw_glyph.layers.push(make_layer("M1"));
+        raw_glyph.layers.push(make_layer("M2"));
+
+        let mut header = babelfont::Font::new();
+        header.upm = 1000;
+        header.format_specific.insert(
+            counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY.to_string(),
+            serde_json::json!({ "enabled": true, "angleThreshold": 110.0, "depth": 35.0, "endCapWidth": 16.0 }),
+        );
+        let shared = Arc::new(counterpunch_core::doc_store::SharedUnifiedFont {
+            header: Arc::new(header.clone()),
+            glyphs: vec![Arc::new(raw_glyph.clone())],
+            glyph_index: Arc::new(HashMap::from([(SmolStr::new_static("l"), 0usize)])),
+            glyph_universe: Arc::new(vec![SmolStr::new_static("l")]),
+            revision: 1,
+            header_revision: 1,
+        });
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(shared));
+
+        let mut pre_inktrapped = header;
+        pre_inktrapped.glyphs.push(raw_glyph);
+        counterpunch_core::inktrap::apply_inktraps_to_font(&mut pre_inktrapped);
+        let once_m2_nodes = match &pre_inktrapped.glyphs[0].layers[1].shapes[0] {
+            babelfont::Shape::Path(p) => p.nodes.len(),
+            _ => panic!("expected path"),
+        };
+        assert!(once_m2_nodes > concave_pts.len());
+
+        // Single-station live drag overlay on M1 only
+        let overlay = vec![(
+            LayerTarget {
+                glyph_name: "l".to_string(),
+                layer_id: "M1".to_string(),
+            },
+            PreviewOverlayLayer::Typed(Arc::new(make_layer("M1"))),
+        )];
+        let mut prepared = prepare_compile_facing_font(pre_inktrapped, &overlay).unwrap();
+        assert!(
+            !prepared.glyphs[0]
+                .format_specific
+                .contains_key(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER)
+        );
+        // M2 must have been restored to raw 6 nodes before re-inktrapping.
+        let restored_m2_nodes = match &prepared.glyphs[0].layers[1].shapes[0] {
+            babelfont::Shape::Path(p) => p.nodes.len(),
+            _ => panic!("expected path"),
+        };
+        assert_eq!(restored_m2_nodes, concave_pts.len());
+
+        counterpunch_core::inktrap::apply_inktraps_to_font(&mut prepared);
+        let after_m2_nodes = match &prepared.glyphs[0].layers[1].shapes[0] {
+            babelfont::Shape::Path(p) => p.nodes.len(),
+            _ => panic!("expected path"),
+        };
+        assert_eq!(
+            after_m2_nodes, once_m2_nodes,
+            "CW-277: M2 must match single inktrap pass with zero double-inktrapping"
+        );
+
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw279_names_and_features_only_skips_expand_strokes_and_inktraps() {
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        font.format_specific.insert(
+            counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY.to_string(),
+            serde_json::json!({ "enabled": true, "angleThreshold": 110.0, "depth": 35.0, "endCapWidth": 16.0 }),
+        );
+        let mut g = babelfont::Glyph::new("a");
+        g.exported = true;
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            id: None,
+            closed: true,
+            nodes: vec![
+                babelfont::Node { x: 0.0, y: 0.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                babelfont::Node { x: 400.0, y: 0.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                babelfont::Node { x: 400.0, y: 400.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            format_specific: Default::default(),
+        }));
+        g.layers.push(l);
+        font.glyphs.push(g);
+
+        let opts = CompilationOptions::default();
+        let filtered = apply_filter_pipeline_inner(font, &opts, false, true).unwrap();
+        assert!(filtered.glyphs[0].layers[0].shapes.is_empty());
+        assert!(
+            !filtered.glyphs[0]
+                .format_specific
+                .contains_key(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER),
+            "CW-279: names_and_features_only must skip apply_expand_strokes_and_booleans"
         );
     }
 }

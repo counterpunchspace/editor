@@ -1859,7 +1859,6 @@ export async function collectBinaryFacts(
                 if (!isCompileReady()) {
                     await new Promise<void>((resolve) => {
                         let settled = false;
-                        let idleStreak = 0;
                         const finish = () => {
                             if (settled) return;
                             settled = true;
@@ -2666,9 +2665,53 @@ export async function collectBinaryFacts(
                                 Math.max(1, cleanDeadline - performance.now())
                             );
                             cleanAttempt += 1;
-                            await new Promise<void>((resolve) =>
-                                setTimeout(resolve, waitMs)
-                            );
+                            await new Promise<void>((resolve) => {
+                                let settled = false;
+                                let rafId: number | null = null;
+                                const finish = () => {
+                                    if (settled) return;
+                                    settled = true;
+                                    clearTimeout(timer);
+                                    if (
+                                        rafId !== null &&
+                                        typeof cancelAnimationFrame ===
+                                            'function'
+                                    ) {
+                                        cancelAnimationFrame(rafId);
+                                    }
+                                    window.removeEventListener(
+                                        'editingFontCompiled',
+                                        onEvent
+                                    );
+                                    window.removeEventListener(
+                                        'glyphChanged',
+                                        onEvent
+                                    );
+                                    resolve();
+                                };
+                                const onEvent = () => {
+                                    if (
+                                        typeof requestAnimationFrame ===
+                                        'function'
+                                    ) {
+                                        if (rafId === null) {
+                                            rafId =
+                                                requestAnimationFrame(finish);
+                                        }
+                                    } else {
+                                        finish();
+                                    }
+                                };
+                                window.addEventListener(
+                                    'editingFontCompiled',
+                                    onEvent
+                                );
+                                window.addEventListener(
+                                    'glyphChanged',
+                                    onEvent
+                                );
+                                const timer = setTimeout(finish, waitMs);
+                            });
                         }
                         if (
                             tileSnap.atTileBinaryDigests.size > 0 &&
@@ -3134,14 +3177,7 @@ export async function collectBinaryFacts(
                               return null;
                           }
                           try {
-                              if (wasCompileReadyInitially || skipBinary) {
-                                  return getOrComputeSeedDocsAndHash().seedHash;
-                              }
-                              const docs =
-                                  w.fontManager?.buildWorkerSeedDocumentSet?.({
-                                      copyBytes: false
-                                  }) ?? null;
-                              return hashDocumentSet(docs);
+                              return getOrComputeSeedDocsAndHash().seedHash;
                           } catch {
                               return null;
                           }
@@ -3210,7 +3246,6 @@ export async function collectBinaryFacts(
                     }
                     await new Promise<void>((resolve) => {
                         let settled = false;
-                        let idleStreak = 0;
                         const finish = () => {
                             if (settled) return;
                             settled = true;
