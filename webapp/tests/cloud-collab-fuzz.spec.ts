@@ -38412,17 +38412,17 @@ test.describe('cloud collaboration fuzz', () => {
                         try {
                             for (const drawing of glyph.drawings || []) {
                                 if (drawing.is_background) continue;
-                                drawing.addPath({
-                                    nodes: [
-                                        { x: 420, y: 0, nodetype: 'Line' },
-                                        { x: 720, y: 0, nodetype: 'Line' },
-                                        { x: 720, y: 180, nodetype: 'Line' },
-                                        { x: 560, y: 180, nodetype: 'Line' },
-                                        { x: 560, y: 460, nodetype: 'Line' },
-                                        { x: 420, y: 460, nodetype: 'Line' }
-                                    ],
-                                    closed: true
-                                });
+                                const newPath = drawing.addPath(true);
+                                for (const [x, y] of [
+                                    [420, 0],
+                                    [720, 0],
+                                    [720, 180],
+                                    [560, 180],
+                                    [560, 460],
+                                    [420, 460]
+                                ] as const) {
+                                    newPath.appendNode(x, y, 'Line', false);
+                                }
                             }
                         } finally {
                             bridge.endTransaction();
