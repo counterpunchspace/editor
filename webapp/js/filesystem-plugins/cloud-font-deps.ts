@@ -13,7 +13,7 @@ import {
     listGlyphRecords,
     liveCatalogGlyphIds
 } from './cloud-glyph-catalog';
-import { getPathSegments } from '../change-log';
+import { getPathSegments, unpackReplayValue } from '../change-log';
 import {
     getRustDocHandle,
     getRustDocMetaRevision,
@@ -2010,6 +2010,8 @@ export function glyphIdsFromCatalogEntries(
         path?: string | Array<string | number> | null;
         oldValue?: unknown;
         newValue?: unknown;
+        replayOldValue?: unknown;
+        replayNewValue?: unknown;
     }>
 ): string[] {
     const ids = new Set(glyphIdsFromPathEntries(entries, 'glyphCatalog'));
@@ -2019,20 +2021,20 @@ export function glyphIdsFromCatalogEntries(
             : typeof e.path === 'string'
               ? e.path.replace(/^\./, '')
               : '';
+        const nextVal = unpackReplayValue(e.replayNewValue ?? e.newValue);
         if (
             path !== 'glyphCatalog' ||
-            !e.newValue ||
-            typeof e.newValue !== 'object' ||
-            Array.isArray(e.newValue)
+            !nextVal ||
+            typeof nextVal !== 'object' ||
+            Array.isArray(nextVal)
         )
             continue;
+        const rawPrev = unpackReplayValue(e.replayOldValue ?? e.oldValue);
         const prev =
-            e.oldValue &&
-            typeof e.oldValue === 'object' &&
-            !Array.isArray(e.oldValue)
-                ? (e.oldValue as Record<string, unknown>)
+            rawPrev && typeof rawPrev === 'object' && !Array.isArray(rawPrev)
+                ? (rawPrev as Record<string, unknown>)
                 : {};
-        for (const k of Object.keys(e.newValue as Record<string, unknown>))
+        for (const k of Object.keys(nextVal as Record<string, unknown>))
             if (!(k in prev)) ids.add(k);
     }
     return [...ids];

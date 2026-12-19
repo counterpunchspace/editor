@@ -14,6 +14,7 @@ import type { PatchSyncEngine } from '../../patch-sync-engine';
 import {
     getPathSegments,
     historyReplayValue,
+    unpackReplayValue,
     type ChangeLogEntry
 } from '../../change-log';
 import {
@@ -182,6 +183,81 @@ export function catalogGlyphNameFromCommittedEntry(
     return String(path[1]);
 }
 
+type DepsCommittedEntryLike = {
+    path?: string | Array<string | number>;
+    oldValue?: unknown;
+    newValue?: unknown;
+    replayOldValue?: unknown;
+    replayNewValue?: unknown;
+    glyphRenames?: Array<{ oldName?: string; newName?: string }>;
+    semanticChangeLogEntries?: DepsCommittedEntryLike[];
+};
+
+function drawingSnapshotComponentRefSet(
+    snapshot: Record<string, unknown>
+): Set<string> {
+    const refs = new Set<string>();
+    const shapes = snapshot.shapes;
+    if (!Array.isArray(shapes)) return refs;
+    for (const shape of shapes) {
+        if (!shape || typeof shape !== 'object' || Array.isArray(shape))
+            continue;
+        const rec = shape as Record<string, unknown>;
+        if (typeof rec.reference === 'string') {
+            refs.add(rec.reference);
+            continue;
+        }
+        const comp = rec.Component as Record<string, unknown> | undefined;
+        if (typeof comp?.reference === 'string') refs.add(comp.reference);
+    }
+    return refs;
+}
+
+function drawingSnapshotMetricsKeysSignature(
+    snapshot: Record<string, unknown>
+): string {
+    const fs = snapshot.format_specific;
+    if (!fs || typeof fs !== 'object' || Array.isArray(fs)) return '';
+    const record = fs as Record<string, unknown>;
+    const pairs: string[] = [];
+    for (const key of Object.keys(record).sort()) {
+        if (!key.includes('MetricsKey') && !key.includes('metricsKey'))
+            continue;
+        const val = record[key];
+        if (val !== undefined && val !== null)
+            pairs.push(`${key}=${String(val)}`);
+    }
+    return pairs.join('\0');
+}
+
+function drawingSnapshotChangesDeps(entry: DepsCommittedEntryLike): boolean {
+    const oldVal = unpackReplayValue(entry.replayOldValue ?? entry.oldValue);
+    const newVal = unpackReplayValue(entry.replayNewValue ?? entry.newValue);
+    if (
+        !oldVal ||
+        typeof oldVal !== 'object' ||
+        Array.isArray(oldVal) ||
+        !newVal ||
+        typeof newVal !== 'object' ||
+        Array.isArray(newVal)
+    ) {
+        // Wire-stripped or drawing add/remove: conservatively rewrite deps.
+        return true;
+    }
+    const oldRec = oldVal as Record<string, unknown>;
+    const newRec = newVal as Record<string, unknown>;
+    const oldRefs = drawingSnapshotComponentRefSet(oldRec);
+    const newRefs = drawingSnapshotComponentRefSet(newRec);
+    if (oldRefs.size !== newRefs.size) return true;
+    for (const ref of oldRefs) {
+        if (!newRefs.has(ref)) return true;
+    }
+    return (
+        drawingSnapshotMetricsKeysSignature(oldRec) !==
+        drawingSnapshotMetricsKeysSignature(newRec)
+    );
+}
+
 /**
  * Glyph names whose font-deps row should be rewritten for this commit.
  * A rename records the reference edit under the old name and the new name
@@ -189,14 +265,15 @@ export function catalogGlyphNameFromCommittedEntry(
  * the model already uses.
  */
 export function depsGlyphNamesFromCommittedEntries(
-    entries: Array<{
-        path?: string | Array<string | number>;
-        glyphRenames?: Array<{ oldName?: string; newName?: string }>;
-    }>,
+    entries: DepsCommittedEntryLike[],
     preParsedPaths?: ReadonlyArray<Array<string | number>>
 ): string[] {
     const renamedTo = new Map<string, string>();
-    for (const entry of entries) {
+    const flatItems: Array<{
+        entry: DepsCommittedEntryLike;
+        path: Array<string | number>;
+    }> = [];
+    const collectRenames = (entry: DepsCommittedEntryLike): void => {
         for (const rename of entry.glyphRenames || []) {
             if (
                 rename.oldName &&
@@ -206,16 +283,39 @@ export function depsGlyphNamesFromCommittedEntries(
                 renamedTo.set(rename.oldName, rename.newName);
             }
         }
+    };
+    const pushEntry = (
+        entry: DepsCommittedEntryLike,
+        preParsed?: Array<string | number>
+    ): void => {
+        collectRenames(entry);
+        if (entry.semanticChangeLogEntries?.length) {
+            for (const sub of entry.semanticChangeLogEntries) pushEntry(sub);
+            return;
+        }
+        flatItems.push({
+            entry,
+            path: preParsed ?? pathFromCommittedEntry(entry)
+        });
+    };
+    for (let index = 0; index < entries.length; index += 1) {
+        pushEntry(entries[index], preParsedPaths?.[index]);
     }
     const names = new Set<string>();
-    for (let index = 0; index < entries.length; index += 1) {
-        const path = preParsedPaths
-            ? preParsedPaths[index]
-            : pathFromCommittedEntry(entries[index]);
-        if (depsNeedUpdate(path) && path[0] === 'glyphs' && path[1]) {
-            const name = String(path[1]);
-            names.add(renamedTo.get(name) || name);
+    for (const { entry, path } of flatItems) {
+        if (!depsNeedUpdate(path) || path[0] !== 'glyphs' || !path[1]) continue;
+        // PM-263: For 4-segment `glyphs.<name>.layers.<id>` snapshots, only
+        // rewrite `font-deps` when component references or metrics-key
+        // `format_specific` actually changed.
+        if (
+            path.length === 4 &&
+            path[2] === 'layers' &&
+            !drawingSnapshotChangesDeps(entry)
+        ) {
+            continue;
         }
+        const name = String(path[1]);
+        names.add(renamedTo.get(name) || name);
     }
     return [...names];
 }

@@ -14,7 +14,7 @@ import type {
     GlyphFilterChange,
     GlyphFilterEventType
 } from './glyph-filter-events';
-import { getPathSegments } from './change-log';
+import { getPathSegments, unpackReplayValue } from './change-log';
 
 /** Minimal committed-entry shape needed for filter event derivation. */
 export interface GlyphFilterCommittedEntry {
@@ -22,6 +22,8 @@ export interface GlyphFilterCommittedEntry {
     op: string;
     oldValue?: unknown;
     newValue?: unknown;
+    replayOldValue?: unknown;
+    replayNewValue?: unknown;
 }
 
 export interface GlyphFilterEntryDerivation {
@@ -146,7 +148,13 @@ function deriveDrawingSubtreeChanges(
     // Whole-drawing write / structural drawing add-remove.
     if (!field) {
         changes.push({ type: 'glyph.drawings.changed', metadata: meta });
-        for (const snapshot of [entry.oldValue, entry.newValue]) {
+        const unpackedOld = unpackReplayValue(
+            entry.replayOldValue ?? entry.oldValue
+        );
+        const unpackedNew = unpackReplayValue(
+            entry.replayNewValue ?? entry.newValue
+        );
+        for (const snapshot of [unpackedOld, unpackedNew]) {
             if (!isRecord(snapshot)) {
                 continue;
             }
@@ -221,10 +229,17 @@ function deriveShapesSubtreeChanges(
 } {
     const changes: GlyphFilterChange[] = [];
 
+    const unpackedOld = unpackReplayValue(
+        entry.replayOldValue ?? entry.oldValue
+    );
+    const unpackedNew = unpackReplayValue(
+        entry.replayNewValue ?? entry.newValue
+    );
+
     // Entire shapes array replaced.
     if (rest.length === 0) {
-        const oldInfo = classifyShapesArrayContents(entry.oldValue);
-        const newInfo = classifyShapesArrayContents(entry.newValue);
+        const oldInfo = classifyShapesArrayContents(unpackedOld);
+        const newInfo = classifyShapesArrayContents(unpackedNew);
         if (oldInfo.hasPaths || newInfo.hasPaths) {
             changes.push({ type: 'glyph.paths.changed', metadata: meta });
         }
@@ -250,7 +265,7 @@ function deriveShapesSubtreeChanges(
 
     // shapes.<index> add/remove/replace without a deeper property.
     if (!shapeProperty) {
-        const values = [entry.oldValue, entry.newValue];
+        const values = [unpackedOld, unpackedNew];
         const touchedComponent = values.some(isComponentShapeValue);
         const touchedPath = values.some(isPathShapeValue);
         if (touchedComponent) {
@@ -290,8 +305,8 @@ function deriveShapesSubtreeChanges(
             // when available, otherwise assume path geometry.
             return singleSubtreeEvent(
                 meta,
-                isComponentShapeValue(entry.oldValue) ||
-                    isComponentShapeValue(entry.newValue)
+                isComponentShapeValue(unpackedOld) ||
+                    isComponentShapeValue(unpackedNew)
                     ? 'glyph.components.changed'
                     : 'glyph.paths.changed',
                 true

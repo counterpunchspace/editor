@@ -431,7 +431,7 @@ export function collectWorkerDrawingTargetsFromChangeLogEntries(
 export function shouldInvalidateLayoutClosureForCommittedEntries(
     changeLogEntries: ChangeLogEntry[]
 ): boolean {
-    for (const entry of changeLogEntries) {
+    for (const entry of flattenCommittedSemanticEntries(changeLogEntries)) {
         const path = typeof entry.path === 'string' ? entry.path : '';
         const hasReplayTargets =
             normalizeWorkerReplayTargets(entry.workerReplayTargets).length > 0;
@@ -441,9 +441,10 @@ export function shouldInvalidateLayoutClosureForCommittedEntries(
             hasReplayTargets
         )
             continue;
-        // Component graph changes alter the transitive source glyph closure.
-        // Re-prime the existing Rust closure cache from the unchanged text roots.
-        if (changesComponentReferences(entry)) return true;
+        // Component graph additions alter the transitive source glyph closure.
+        // Pure component removals (decompose/delete) keep the existing closed
+        // set a valid superset (PM-264).
+        if (addsComponentReferences(entry)) return true;
         // Visual drawing-scoped paths must NOT invalidate layout closure.
         // This covers outline, anchor, sidebearing, component transforms,
         // guide, and drawing-visual edits that only change data inside the
@@ -827,7 +828,7 @@ function collectNonGlyphChangeHints(
     entries: ChangeLogEntry[]
 ): NonGlyphChangeHint[] {
     const hints = new Set<NonGlyphChangeHint>();
-    for (const entry of entries) {
+    for (const entry of flattenCommittedSemanticEntries(entries)) {
         const path = entry.path ?? '';
         if (
             path === 'glyphRevisions' ||
@@ -2783,26 +2784,28 @@ export function syncedEntriesTouchGlyphTopology(
     });
 }
 
+function getComponentRefFromShape(value: unknown): string | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return null;
+    const record = value as Record<string, unknown>;
+    if (typeof record.reference === 'string') return record.reference;
+    const nested = record.Component as Record<string, unknown> | undefined;
+    return typeof nested?.reference === 'string' ? nested.reference : null;
+}
+
+function collectComponentRefSetFromShapes(shapes: unknown): Set<string> {
+    const refs = new Set<string>();
+    if (!Array.isArray(shapes)) return refs;
+    for (const shape of shapes) {
+        const ref = getComponentRefFromShape(shape);
+        if (ref !== null) refs.add(ref);
+    }
+    return refs;
+}
+
 /** Detect whether a committed entry changed the component graph of its glyph. */
 export function changesComponentReferences(entry: ChangeLogEntry): boolean {
     const segments = getPathSegments(entry.path);
-    const getComponentRef = (value: unknown): string | null => {
-        if (!value || typeof value !== 'object' || Array.isArray(value))
-            return null;
-        const record = value as Record<string, unknown>;
-        if (typeof record.reference === 'string') return record.reference;
-        const nested = record.Component as Record<string, unknown> | undefined;
-        return typeof nested?.reference === 'string' ? nested.reference : null;
-    };
-    const collectComponentRefSet = (shapes: unknown): Set<string> => {
-        const refs = new Set<string>();
-        if (!Array.isArray(shapes)) return refs;
-        for (const shape of shapes) {
-            const ref = getComponentRef(shape);
-            if (ref !== null) refs.add(ref);
-        }
-        return refs;
-    };
     const refSetsDiffer = (a: Set<string>, b: Set<string>): boolean => {
         if (a.size !== b.size) return true;
         for (const ref of a) {
@@ -2827,8 +2830,8 @@ export function changesComponentReferences(entry: ChangeLogEntry): boolean {
                 ? (newVal as Record<string, unknown>).shapes
                 : undefined;
         return refSetsDiffer(
-            collectComponentRefSet(oldShapes),
-            collectComponentRefSet(newShapes)
+            collectComponentRefSetFromShapes(oldShapes),
+            collectComponentRefSetFromShapes(newShapes)
         );
     }
     const shapeContainerIndex = segments.findIndex(
@@ -2839,8 +2842,8 @@ export function changesComponentReferences(entry: ChangeLogEntry): boolean {
     // 5-segment shapes array replacement: glyphs.<name>.layers.<id>.shapes
     if (tail.length === 0) {
         return refSetsDiffer(
-            collectComponentRefSet(oldVal),
-            collectComponentRefSet(newVal)
+            collectComponentRefSetFromShapes(oldVal),
+            collectComponentRefSetFromShapes(newVal)
         );
     }
     // e.g. shapes.<idx>.reference, shapes.<idx>.Component.reference,
@@ -2855,7 +2858,69 @@ export function changesComponentReferences(entry: ChangeLogEntry): boolean {
     )
         return true;
     if (tail.length !== 1) return false;
-    return getComponentRef(oldVal) !== null || getComponentRef(newVal) !== null;
+    return (
+        getComponentRefFromShape(oldVal) !== null ||
+        getComponentRefFromShape(newVal) !== null
+    );
+}
+
+/**
+ * True when a committed entry adds a component reference absent from the
+ * previous state (or conservatively when payloads are missing / leaf
+ * `reference` changed). Pure component removals return `false` (PM-264).
+ */
+export function addsComponentReferences(entry: ChangeLogEntry): boolean {
+    const segments = getPathSegments(entry.path);
+    const hasAddedRef = (oldRefs: Set<string>, newRefs: Set<string>): boolean => {
+        for (const ref of newRefs) {
+            if (!oldRefs.has(ref)) return true;
+        }
+        return false;
+    };
+    const oldVal = unpackReplayValue(entry.replayOldValue ?? entry.oldValue);
+    const newVal = unpackReplayValue(entry.replayNewValue ?? entry.newValue);
+    if (
+        segments.length === 4 &&
+        segments[0] === 'glyphs' &&
+        segments[2] === 'layers'
+    ) {
+        const isObj = (v: unknown): v is Record<string, unknown> =>
+            Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+        if (!isObj(newVal)) return false;
+        const newRefs = collectComponentRefSetFromShapes(newVal.shapes);
+        if (!isObj(oldVal)) return newRefs.size > 0;
+        return hasAddedRef(
+            collectComponentRefSetFromShapes(oldVal.shapes),
+            newRefs
+        );
+    }
+    const shapeContainerIndex = segments.findIndex(
+        (segment) => segment === 'shapes' || segment === DRAWING_SHAPE_DATA_KEY
+    );
+    if (shapeContainerIndex < 0) return false;
+    const tail = segments.slice(shapeContainerIndex + 1);
+    if (tail.length === 0) {
+        if (Array.isArray(oldVal) && Array.isArray(newVal)) {
+            return hasAddedRef(
+                collectComponentRefSetFromShapes(oldVal),
+                collectComponentRefSetFromShapes(newVal)
+            );
+        }
+        if (newVal === undefined || newVal === null) return false;
+        return changesComponentReferences(entry);
+    }
+    if (
+        tail.length >= 2 &&
+        tail
+            .slice(1)
+            .some(
+                (segment) => segment === 'reference' || segment === 'Component'
+            )
+    )
+        return true;
+    if (tail.length !== 1) return false;
+    const newRef = getComponentRefFromShape(newVal);
+    return newRef !== null && newRef !== getComponentRefFromShape(oldVal);
 }
 
 /** Detect Font Info / model axis topology edits that require slider rebuild. */
@@ -4110,6 +4175,17 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     };
     bridge.setYjsWorkerCallback(
         (update, changeLogEntries, documentId, options) => {
+            // PM-263: In shared-memory unified mode, `font-deps` is a cloud
+            // projection never read by the compile worker; short-circuit before
+            // computing hints or calling `emitWorkerYjsUpdate`.
+            if (
+                documentId === FONT_DEPS_DOCUMENT_ID &&
+                fontCompilation.isSharedMemoryUnifiedMode?.() === true
+            ) {
+                window.fontManager?.bumpSparseTopologyVersion?.();
+                latestWorkerForward = Promise.resolve();
+                return;
+            }
             // The worker validates a rename against every renamed shard at once,
             // so a multi-document rename commit reseeds it from the bridge once
             // all of the commit's packets exist.

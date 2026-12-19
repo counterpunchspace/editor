@@ -6586,6 +6586,7 @@ class FontManager {
             // decoding and zero duplicate FONT_CACHE/Y_DOC on the worker.
             if (fontCompilation.isSharedMemoryUnifiedMode?.()) {
                 if (
+                    documentId === FONT_DEPS_DOCUMENT_ID ||
                     (typeof documentId === 'string' &&
                         documentId.startsWith('catalog:')) ||
                     (changedGlyphs.length === 0 &&
@@ -7045,7 +7046,7 @@ class FontManager {
         // docs (`font-deps`, `glyph-catalog`) and preserves kerning previews
         // across non-kerning background updates (e.g. sparse glyph hydration).
         const isCacheNeutralDoc =
-            options?.documentId === 'font-deps' ||
+            options?.documentId === FONT_DEPS_DOCUMENT_ID ||
             options?.documentId === 'glyph-catalog' ||
             (typeof options?.documentId === 'string' &&
                 catalogBucketOfDocument(options.documentId) !== null) ||

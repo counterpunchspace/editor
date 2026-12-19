@@ -5848,9 +5848,6 @@ class FontInfoManager {
             markDirtyKey: 'font-info-instance-field'
         });
     }
-    private createFontInfoRecordId(_prefix: string): string {
-        return generateStableId();
-    }
     private getDefaultAxisLocation(): Record<string, number> | undefined {
         const font = window.currentFontModel ?? undefined;
         const locationEntries = (font?.axes ?? [])
@@ -6013,7 +6010,7 @@ class FontInfoManager {
         const font = window.currentFontModel ?? undefined;
         const nextIndex = (font?.instances?.length ?? 0) + 1;
         return {
-            id: this.createFontInfoRecordId('instance'),
+            id: generateStableId(),
             name: { dflt: `Instance ${nextIndex}` },
             location: this.getDefaultAxisLocation(),
             custom_names: {},
@@ -6507,7 +6504,7 @@ class FontInfoManager {
                 plainRecords<Babelfont.Axis>(font.axes),
                 plainRecords<Babelfont.Master>(font.stations),
                 plainRecords<Babelfont.Instance>(font.instances),
-                () => this.createFontInfoRecordId('master')
+                () => generateStableId()
             );
             try {
                 await font.addAxisWithStationCopies(

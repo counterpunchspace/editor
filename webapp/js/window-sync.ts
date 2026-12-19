@@ -969,6 +969,7 @@ export class WindowSync {
     }
     /** Announce that this window is closing. */
     announceClose(): void {
+        this._flushOutboundBroadcast();
         this._send({ type: 'window-closing' });
     }
     /**
@@ -1025,6 +1026,14 @@ export class WindowSync {
         this._resolveFullStateBootstrap(error);
     }
     announceMainWindowClosing(): void {
+        this._flushOutboundBroadcast();
+        if (
+            window.windowRole?.isMainWindow?.() === true &&
+            this._inboundQueue.length > 0 &&
+            !this._hasBootstrapPromise()
+        ) {
+            this._flushPendingYjsUpdates();
+        }
         this._send({ type: 'main-window-closing' });
     }
     broadcastDocumentCatchUp(documentId: string, update: Uint8Array): void {
@@ -2098,6 +2107,13 @@ export class WindowSync {
             pending.reject(destroyed);
         }
         this._inFlightHydrationByKey.clear();
+        if (
+            window.windowRole?.isMainWindow?.() === true &&
+            this._inboundQueue.length > 0 &&
+            !this._hasBootstrapPromise()
+        ) {
+            this._flushPendingYjsUpdates();
+        }
         this._inboundQueue = [];
         this._inboundFlushScheduled = false;
         this._pendingResidency = null;
@@ -2376,6 +2392,20 @@ export class WindowSync {
             return [];
         }
         this._heldUntilLoaded.hold(documentId, packet);
+        if (
+            isMain &&
+            packet.collaborationMessage?.source !== 'window-sync.catch-up' &&
+            packet.fromCollaborator !== true
+        ) {
+            try {
+                this._relayLinkedPacketToCloud(
+                    packet,
+                    toUint8Array(packet.update)
+                );
+            } catch (relayError) {
+                this._stopDocument(documentId, relayError);
+            }
+        }
         console.log(
             `holding a packet for ${documentId} until it is loaded (${this._heldUntilLoaded.count(documentId)} waiting)`
         );
