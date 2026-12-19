@@ -33947,20 +33947,20 @@ test.describe('cloud collaboration fuzz', () => {
                         const m1 = g?.findDrawingByStationId?.('M1');
                         if (m1) {
                             m1.width = 500;
-                            m1.addPath({
-                                closed: true,
-                                nodes: [
-                                    { x: -0.0, y: -0.0, nodetype: 'Line' },
-                                    { x: 200, y: -0.0, nodetype: 'Line' },
-                                    { x: 200, y: 400, nodetype: 'Line' },
-                                    { x: -0.0, y: 400, nodetype: 'Line' }
-                                ]
-                            });
-                            m1.addAnchor({ name: 'top', x: -0.0, y: -0.0 });
+                            const addedPath = m1.addPath(true);
+                            addedPath.appendNode(-0.0, -0.0, 'Line', false);
+                            addedPath.appendNode(200, -0.0, 'Line', false);
+                            addedPath.appendNode(200, 400, 'Line', false);
+                            addedPath.appendNode(-0.0, 400, 'Line', false);
+                            m1.addAnchor(-0.0, -0.0, 'top');
                             const p0 = m1.shapes?.[0]?.asPath?.();
                             if (p0?.nodes?.[0]) {
                                 p0.nodes[0].x = p0.nodes[0].x * -1;
                                 p0.nodes[0].y = -0.0;
+                            }
+                            if (m1.anchors?.[0]) {
+                                m1.anchors[0].x = -0.0;
+                                m1.anchors[0].y = -0.0;
                             }
                         }
                     } finally {
