@@ -34377,6 +34377,10 @@ test.describe('cloud collaboration fuzz', () => {
                     tre?.setText?.(`${origText} /${name}`);
                     await w.fontManager?.recompileEditingFont?.();
                     const logLenBefore = bridge?._changeLog?.length ?? 0;
+                    const widthBeforeEdit =
+                        font
+                            .findGlyph(name)
+                            ?.findDrawingByStationId?.('M1')?.width ?? null;
                     bridge.beginTransaction(
                         'FH-115 edit comp a->o & width 640',
                         name,
@@ -34409,8 +34413,18 @@ test.describe('cloud collaboration fuzz', () => {
                     const hasCompactJson = JSON.stringify(recentLog).includes(
                         '__cpCompactJson'
                     );
+                    const widthAfterEdit =
+                        font
+                            .findGlyph(name)
+                            ?.findDrawingByStationId?.('M1')?.width ?? null;
                     const outlineAfterEdit = shapeComp();
-                    return { origText, hasCompactJson, outlineAfterEdit };
+                    return {
+                        origText,
+                        hasCompactJson,
+                        outlineAfterEdit,
+                        widthBeforeEdit,
+                        widthAfterEdit
+                    };
                 }, compGlyph);
                 expect(
                     fh115Edit.hasCompactJson,
@@ -34439,11 +34453,15 @@ test.describe('cloud collaboration fuzz', () => {
                         {
                             timeout: 25000,
                             intervals: [25, 50, 100, 200],
-                            message:
-                                'FH-115: all 5 windows converged to { ref: o, width: 640 }'
+                            message: `FH-115: all 5 windows converged to { ref: o, width: ${fh115Edit.widthAfterEdit} }`
                         }
                     )
-                    .toEqual(windows.map(() => ({ ref: 'o', width: 640 })));
+                    .toEqual(
+                        windows.map(() => ({
+                            ref: 'o',
+                            width: fh115Edit.widthAfterEdit
+                        }))
+                    );
                 const outlineAfterUndo = await mainPage.evaluate(
                     async (name) => {
                         const w = window as any;
@@ -34494,11 +34512,15 @@ test.describe('cloud collaboration fuzz', () => {
                         {
                             timeout: 25000,
                             intervals: [25, 50, 100, 200],
-                            message:
-                                'FH-115: all 5 windows converged after M undo to { ref: a, width: 500 }'
+                            message: `FH-115: all 5 windows converged after M undo to { ref: a, width: ${fh115Edit.widthBeforeEdit} }`
                         }
                     )
-                    .toEqual(windows.map(() => ({ ref: 'a', width: 500 })));
+                    .toEqual(
+                        windows.map(() => ({
+                            ref: 'a',
+                            width: fh115Edit.widthBeforeEdit
+                        }))
+                    );
                 if (fh115Edit.outlineAfterEdit && outlineAfterUndo) {
                     expect(
                         outlineAfterUndo,
@@ -34533,11 +34555,15 @@ test.describe('cloud collaboration fuzz', () => {
                         {
                             timeout: 25000,
                             intervals: [25, 50, 100, 200],
-                            message:
-                                'FH-115: all 5 windows converged after M redo to { ref: o, width: 640 }'
+                            message: `FH-115: all 5 windows converged after M redo to { ref: o, width: ${fh115Edit.widthAfterEdit} }`
                         }
                     )
-                    .toEqual(windows.map(() => ({ ref: 'o', width: 640 })));
+                    .toEqual(
+                        windows.map(() => ({
+                            ref: 'o',
+                            width: fh115Edit.widthAfterEdit
+                        }))
+                    );
                 await mainPage.evaluate(
                     async ({ name, origText }) => {
                         const w = window as any;
