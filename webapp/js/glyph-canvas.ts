@@ -74,7 +74,7 @@ import {
 import { Logger } from './logger';
 import { isViewFocused } from './undo-redo-context';
 import { editorHealth } from './editor-health-monitor';
-import APP_SETTINGS from './settings';
+import APP_SETTINGS, { isProduction } from './settings';
 import { attachTopRowSidebarInterpolation } from './top-row-sidebar-interpolation';
 import {
     isStartupStateReady,
@@ -10660,9 +10660,11 @@ class GlyphCanvas {
                 const selectedPathModels = selectedPathIndexes
                     .map((index) => currentDrawing.shapes?.[index]?.asPath?.())
                     .filter((p): p is NonNullable<typeof p> => Boolean(p));
-                content.appendChild(
-                    this.createPathPenPropertyCell(selectedPathIndexes)
-                );
+                if (!isProduction()) {
+                    content.appendChild(
+                        this.createPathPenPropertyCell(selectedPathIndexes)
+                    );
+                }
                 content.appendChild(
                     this.createPathStrokePropertyCell(
                         selectedPathModels,
