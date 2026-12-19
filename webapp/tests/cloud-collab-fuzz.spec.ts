@@ -34393,6 +34393,10 @@ test.describe('cloud collaboration fuzz', () => {
                             const comp = d.shapes?.[0]?.asComponent?.();
                             if (comp) comp.reference = 'o';
                             d.width = 640;
+                            d.format_specific = {
+                                ...(d.format_specific ?? {}),
+                                'com.counterpunch.fh115_pad': 'y'.repeat(2500)
+                            };
                         }
                     } finally {
                         bridge.endTransaction();
