@@ -48,6 +48,7 @@ import {
     parseFeatureVariationGlyphName,
     applyWorkerGeneratedYjsUpdate,
     buildInterpolationRustBatchOperations,
+    cloneJsonValue,
     cloneSerializableHistoryValue,
     withSuppressedModelRecording,
     withSuppressedMetricsKeyRecompute,
@@ -4761,9 +4762,7 @@ export class OutlineEditor {
         // `this.drawingData` would alias the editor working copy to live
         // `RustDocStore` reads so a concurrent remote update mid-drag silently
         // overwrites the dragged coordinates before `mouse.up()`.
-        const detachedRawDrawing = JSON.parse(
-            JSON.stringify(rawDrawing)
-        ) as Babelfont.Layer;
+        const detachedRawDrawing = cloneJsonValue(rawDrawing) as Babelfont.Layer;
         currentDrawingData.width = detachedRawDrawing.width;
         currentDrawingData.height = detachedRawDrawing.height;
         currentDrawingData.vertWidth = detachedRawDrawing.vertWidth;
@@ -6382,7 +6381,7 @@ export class OutlineEditor {
                 : null;
         if (this._dragType !== 'guide' && storedJson) {
             currentDrawingData.guides = Array.isArray(storedJson.guides)
-                ? JSON.parse(JSON.stringify(storedJson.guides))
+                ? cloneJsonValue(storedJson.guides)
                 : [];
         }
         this.syncWorkingDrawingDataToModel(currentDrawingData, drawingModel, {
@@ -7045,8 +7044,8 @@ export class OutlineEditor {
                                     'reference' in localShape &&
                                     modelShape.transform !== undefined
                                 ) {
-                                    localShape.transform = JSON.parse(
-                                        JSON.stringify(modelShape.transform)
+                                    localShape.transform = cloneJsonValue(
+                                        modelShape.transform
                                     );
                                 }
                             }
@@ -10056,7 +10055,7 @@ export class OutlineEditor {
         );
         const removedDrawingSnapshot =
             typeof drawing.toJSON === 'function'
-                ? JSON.parse(JSON.stringify(drawing.toJSON()))
+                ? cloneJsonValue(drawing.toJSON())
                 : null;
         withSuppressedModelRecording(() => {
             glyph.removeDrawingById?.(drawingId);
@@ -17848,8 +17847,8 @@ export class OutlineEditor {
                         }
                     });
                     if (insertedNodeIndex !== null) {
-                        const activePathData = JSON.parse(
-                            JSON.stringify(activePath.toJSON())
+                        const activePathData = cloneJsonValue(
+                            activePath.toJSON()
                         ) as Babelfont.Path;
                         const activeShape =
                             currentDrawingData.shapes?.[preview.shapeIndex];
@@ -19786,9 +19785,7 @@ export class OutlineEditor {
         const shape = currentDrawingData?.shapes?.[shapeIndex];
         const contour = getPathShapeData(shape);
         if (!currentDrawingData || !path) return;
-        const pathData = JSON.parse(
-            JSON.stringify(path.toJSON())
-        ) as Babelfont.Path;
+        const pathData = cloneJsonValue(path.toJSON()) as Babelfont.Path;
         const normalizedNodes = pathData.nodes;
         const normalizedPathData: Babelfont.Path = {
             ...pathData,
@@ -22910,7 +22907,7 @@ export class OutlineEditor {
                     (this.selectedAnchors?.length ?? 0) === 0))
         ) {
             currentDrawingData.anchors = Array.isArray(storedJson.anchors)
-                ? JSON.parse(JSON.stringify(storedJson.anchors))
+                ? cloneJsonValue(storedJson.anchors)
                 : [];
         }
         if (
@@ -22927,12 +22924,12 @@ export class OutlineEditor {
                     (this.selectedComponents?.length ?? 0) === 0))
         ) {
             currentDrawingData.shapes = Array.isArray(storedJson.shapes)
-                ? JSON.parse(JSON.stringify(storedJson.shapes))
+                ? cloneJsonValue(storedJson.shapes)
                 : [];
         }
         if (storedJson && effectiveDragType !== 'guide') {
             currentDrawingData.guides = Array.isArray(storedJson.guides)
-                ? JSON.parse(JSON.stringify(storedJson.guides))
+                ? cloneJsonValue(storedJson.guides)
                 : [];
         }
         if (storedJson) {
@@ -22958,7 +22955,7 @@ export class OutlineEditor {
                 if (value !== undefined) {
                     target[key] =
                         typeof value === 'object' && value !== null
-                            ? JSON.parse(JSON.stringify(value))
+                            ? cloneJsonValue(value)
                             : value;
                 } else delete target[key];
             }
@@ -22969,8 +22966,8 @@ export class OutlineEditor {
                 typeof storedJson.format_specific === 'object' &&
                 Object.keys(storedJson.format_specific).length > 0
             ) {
-                currentDrawingData.format_specific = JSON.parse(
-                    JSON.stringify(storedJson.format_specific)
+                currentDrawingData.format_specific = cloneJsonValue(
+                    storedJson.format_specific
                 );
             } else delete currentDrawingData.format_specific;
         }
@@ -22995,7 +22992,7 @@ export class OutlineEditor {
                 reconciledJson ??
                 (activeStoredDrawing.toJSON() as Babelfont.Layer);
             currentDrawingData.guides = Array.isArray(storedJson?.guides)
-                ? JSON.parse(JSON.stringify(storedJson.guides))
+                ? cloneJsonValue(storedJson.guides)
                 : [];
         }
     }

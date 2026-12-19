@@ -2689,6 +2689,7 @@ export class PatchSyncEngine {
             return snapshot;
         }
         // Untargeted path: full font scan. Used for full Yjs rebuilds.
+        const isRustBacked = getRustDocHandle(glyphs) !== null;
         for (const glyph of glyphs) {
             const glyphName =
                 typeof glyph?.name === 'string' ? glyph.name : null;
@@ -2702,10 +2703,18 @@ export class PatchSyncEngine {
                     glyphName,
                     drawingId
                 );
+                const directFp = isRustBacked
+                    ? computeRustDocDrawingFingerprint(
+                          glyphs,
+                          glyphName,
+                          drawingId
+                      )
+                    : null;
                 snapshot.set(targetKey, {
                     glyphName,
                     layerId: drawingId,
-                    fingerprint: computeDrawingFingerprintFromJson(drawing)
+                    fingerprint:
+                        directFp ?? computeDrawingFingerprintFromJson(drawing)
                 });
             }
         }

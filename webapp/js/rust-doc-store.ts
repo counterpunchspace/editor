@@ -163,6 +163,11 @@ function getOrCreateLifetimeToken(handle: number): object {
     return token;
 }
 
+function isDeepProxyCacheKey(key: string): boolean {
+    const first = key.indexOf('\0');
+    return first >= 0 && key.indexOf('\0', first + 1) >= 0;
+}
+
 function getInternedProxy(
     handle: number,
     key: string,
@@ -176,10 +181,15 @@ function getInternedProxy(
         if (cache) deleteProxyCacheEntry(cache, key);
         return undefined;
     }
+    // PM-265: promote live hits to MRU so hot root/glyph proxies don't thrash.
+    if (cache) {
+        cache.delete(key);
+        cache.set(key, entry);
+    }
     return obj;
 }
 
-const MAX_DOC_PROXY_CACHE_ENTRIES = 512;
+const MAX_DOC_PROXY_CACHE_ENTRIES = 4096;
 
 function internProxy(
     handle: number,
@@ -195,8 +205,23 @@ function internProxy(
     }
     if (cache.has(key)) deleteProxyCacheEntry(cache, key);
     else if (cache.size >= MAX_DOC_PROXY_CACHE_ENTRIES) {
-        const oldestKey = cache.keys().next().value;
-        if (oldestKey !== undefined) deleteProxyCacheEntry(cache, oldestKey);
+        // PM-265: sweep dead WeakRefs first before evicting any live proxy.
+        for (const [candidateKey, candidateEntry] of cache) {
+            if (candidateEntry.ref.deref() === undefined) {
+                proxyCleanupRegistry?.unregister(candidateEntry.token);
+                cache.delete(candidateKey);
+            }
+        }
+        // Only if still at capacity, evict the oldest deep entry (path depth > 2),
+        // keeping shallow root/glyph proxies pinned to avoid churn.
+        if (cache.size >= MAX_DOC_PROXY_CACHE_ENTRIES) {
+            for (const candidateKey of cache.keys()) {
+                if (isDeepProxyCacheKey(candidateKey)) {
+                    deleteProxyCacheEntry(cache, candidateKey);
+                    break;
+                }
+            }
+        }
     }
     const token = {};
     cache.set(key, { ref: new WeakRef(proxy), isArray, token });
@@ -1368,6 +1393,52 @@ export function yrsDrawingToRustDoc(
         glyphIdx,
         drawingId
     );
+}
+
+function clonePlainSnapshotValue<T>(value: T): T {
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+        const len = value.length;
+        const out = new Array(len);
+        for (let i = 0; i < len; i++) {
+            out[i] = clonePlainSnapshotValue(value[i]);
+        }
+        return out as unknown as T;
+    }
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(src);
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        out[k] = clonePlainSnapshotValue(src[k]);
+    }
+    return out as T;
+}
+
+/**
+ * Snapshot a RustDocStore proxy into a detached plain JS value in a single pass
+ * (PM-266):
+ * - Cache hit in read window: deep-clones the cached plain value (0 JSON
+ *   serialization, 0 WASM crossing, never mutates the read-window cache).
+ * - Cache miss: parses `doc_to_json` / `doc_get_path_json` directly (1 parse,
+ *   0 `JSON.stringify`, 0 second `JSON.parse`).
+ * - Non-proxy values: returns `value` unchanged.
+ */
+export function snapshotRustDocProxy<T>(value: T): T {
+    const handle = getRustDocHandle(value);
+    if (handle === null) return value;
+    const path = getRustDocPath(value);
+    if (path === null) return value;
+    const backend = getRustDocBackend();
+    const cached = readCachedPlainAtPath(backend, handle, path);
+    if (cached.hit) {
+        return clonePlainSnapshotValue(cached.value) as T;
+    }
+    const raw =
+        path.length === 0
+            ? backend.doc_to_json(handle)
+            : backend.doc_get_path_json(handle, encodePath(path));
+    return parseJsonOrUndefined(raw) as T;
 }
 
 /**

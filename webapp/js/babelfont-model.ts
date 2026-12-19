@@ -5,6 +5,7 @@ import {
 import { type RustCompileOptions } from './rust-kernel';
 import {
     closeRustDoc,
+    computeRustDocDrawingFingerprint,
     copyRustDoc,
     createRustDocArrayProxyAtPath,
     createRustDocRootView,
@@ -23,6 +24,7 @@ import {
     runRustPreflightManualComponentConversion,
     runRustRecomposeCascade,
     runRustRecomposeCascadeWithDiff,
+    snapshotRustDocProxy,
     spliceArrayDiscard,
     unregisterRustDocForGC,
     type RustCascadeLayerDiff
@@ -891,6 +893,9 @@ export function cloneJsonValue<T>(value: T): T {
         return value;
     if (typeof value === 'number')
         return (Number.isFinite(value) ? value : null) as T;
+    if (typeof value === 'object' && getRustDocHandle(value) !== null) {
+        return snapshotRustDocProxy(value);
+    }
     const fast = clonePlainJsonFast(value, new Set<object>());
     if (fast !== CLONE_FALLBACK && fast !== undefined) return fast as T;
     return JSON.parse(JSON.stringify(value)) as T;
@@ -956,7 +961,7 @@ function flattenedPathToStoredShape(path: Babelfont.Path): Babelfont.Path {
             return undefined;
         if (Object.keys(fs as Record<string, unknown>).length === 0)
             return undefined;
-        return JSON.parse(JSON.stringify(fs)) as Record<string, unknown>;
+        return cloneJsonValue(fs) as Record<string, unknown>;
     };
     const nodes = (path.nodes || []).map((node: Unsafe) => {
         const nodetype = (node.nodetype ||
@@ -2914,7 +2919,7 @@ function getFormatSpecificValue(
 
 function snapshotIfRustProxy<T>(value: T): T {
     if (value && typeof value === 'object' && getRustDocHandle(value) !== null)
-        return JSON.parse(JSON.stringify(value)) as T;
+        return snapshotRustDocProxy(value);
     return value;
 }
 
@@ -5241,9 +5246,24 @@ export class Component extends SelectableArrayElementBase<
                 (path) => Array.isArray(path.nodes) && path.nodes.length > 0
             )
             .map((path) => flattenedPathToStoredShape(path));
-        drawing.removeShape(index, { skipAutomaticRebuild: true });
-        for (let pathOffset = 0; pathOffset < pathShapes.length; pathOffset++)
-            drawing.insertShapeAt(index + pathOffset, pathShapes[pathOffset]);
+        withBridgeTransaction(
+            'Decompose component',
+            'component-property',
+            null,
+            () => {
+                drawing.removeShape(index, { skipAutomaticRebuild: true });
+                for (
+                    let pathOffset = 0;
+                    pathOffset < pathShapes.length;
+                    pathOffset++
+                )
+                    drawing.insertShapeAt(
+                        index + pathOffset,
+                        pathShapes[pathOffset]
+                    );
+            },
+            drawing
+        );
         return pathShapes.length;
     }
     /**
@@ -8064,8 +8084,8 @@ export class Drawing extends ArrayElementBase {
                 closed: false
             };
             if (!this.data.shapes) return null;
-            const previousShapes = JSON.parse(
-                JSON.stringify(this.data.shapes)
+            const previousShapes = cloneJsonValue(
+                this.data.shapes
             ) as Babelfont.Shape[];
             try {
                 for (const shapeIndex of removeShapeIndexes) {
@@ -8636,6 +8656,15 @@ export class Drawing extends ArrayElementBase {
      * sorted by name and guides excluded.
      */
     get fingerprint(): string {
+        const glyph = this.parent() as Glyph | null;
+        if (glyph && typeof this.id === 'string' && this.id.length > 0) {
+            const directFp = computeRustDocDrawingFingerprint(
+                (glyph as Unsafe)._parent,
+                glyph.name,
+                this.id
+            );
+            if (directFp !== null) return directFp;
+        }
         return computeDrawingFingerprintFromJson(this.data) ?? '';
     }
     /**
