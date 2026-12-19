@@ -41045,7 +41045,7 @@ test.describe('cloud collaboration fuzz', () => {
                     const nodes =
                         shapes[contourIndex].nodes ??
                         shapes[contourIndex].Path.nodes;
-                    const origNodeX = Number(nodes[0].x);
+                    const origNodeY = Number(nodes[0].y);
                     const topAnchor = (aDrawing.anchors ?? []).find(
                         (anc: any) => anc?.name === 'top'
                     );
@@ -41074,38 +41074,46 @@ test.describe('cloud collaboration fuzz', () => {
                         throw err;
                     }
                     const expectedTopX = topAnchor ? origTopX! + 17 : 267;
-                    oe.selectedPoints = [{ contourIndex, nodeIndex: 0 }];
-                    oe.selectedAnchors = [];
-                    oe.selectedComponents = [];
-                    oe.selectedGuideHandle = null;
                     return {
                         contourIndex,
-                        origNodeX,
+                        origNodeY,
                         expectedTopX
                     };
                 });
                 if (fh118Before) {
                     try {
-                        await mainPage.evaluate(async () => {
-                            const w = window as any;
-                            const canvas = w.glyphCanvas?.canvas;
-                            const init = {
-                                key: 'ArrowRight',
-                                code: 'ArrowRight',
-                                shiftKey: true,
-                                bubbles: true,
-                                cancelable: true
-                            };
-                            canvas?.dispatchEvent(
-                                new KeyboardEvent('keydown', init)
-                            );
-                            canvas?.dispatchEvent(
-                                new KeyboardEvent('keyup', init)
-                            );
-                            await w.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
-                            w.patchSyncEngine?._cloudHold?.flushAll?.();
-                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
-                        });
+                        await mainPage.evaluate(
+                            async ({ contourIndex }) => {
+                                const w = window as any;
+                                const oe = w.glyphCanvas?.outlineEditor;
+                                if (oe) {
+                                    oe.selectedPoints = [
+                                        { contourIndex, nodeIndex: 0 }
+                                    ];
+                                    oe.selectedAnchors = [];
+                                    oe.selectedComponents = [];
+                                    oe.selectedGuideHandle = null;
+                                }
+                                const canvas = w.glyphCanvas?.canvas;
+                                const init = {
+                                    key: 'ArrowUp',
+                                    code: 'ArrowUp',
+                                    shiftKey: true,
+                                    bubbles: true,
+                                    cancelable: true
+                                };
+                                canvas?.dispatchEvent(
+                                    new KeyboardEvent('keydown', init)
+                                );
+                                canvas?.dispatchEvent(
+                                    new KeyboardEvent('keyup', init)
+                                );
+                                await oe?.flushPendingKeyboardPreviewCommit?.();
+                                w.patchSyncEngine?._cloudHold?.flushAll?.();
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            },
+                            { contourIndex: fh118Before.contourIndex }
+                        );
                         const fh118AfterNudge = await mainPage.evaluate(
                             ({ contourIndex }) => {
                                 const w = window as any;
@@ -41131,7 +41139,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     oe?.drawingData?.guides ?? []
                                 ).find((g: any) => g?.name === 'pm268-guide');
                                 return {
-                                    nodeX: Number(modelNodes[0]?.x),
+                                    nodeY: Number(modelNodes[0]?.y),
                                     topModelX: topModel
                                         ? Number(topModel.x)
                                         : null,
@@ -41144,8 +41152,8 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             { contourIndex: fh118Before.contourIndex }
                         );
-                        expect(fh118AfterNudge.nodeX).toBe(
-                            fh118Before.origNodeX + 10
+                        expect(fh118AfterNudge.nodeY).toBe(
+                            fh118Before.origNodeY + 10
                         );
                         expect(fh118AfterNudge.topModelX).toBe(
                             fh118Before.expectedTopX
@@ -41180,7 +41188,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     (g: any) => g?.name === 'pm268-guide'
                                 );
                                 return {
-                                    nodeX: Number(modelNodes[0]?.x),
+                                    nodeY: Number(modelNodes[0]?.y),
                                     topModelX: topModel
                                         ? Number(topModel.x)
                                         : null,
@@ -41189,8 +41197,8 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             { contourIndex: fh118Before.contourIndex }
                         );
-                        expect(fh118AfterUndo.nodeX).toBe(
-                            fh118Before.origNodeX
+                        expect(fh118AfterUndo.nodeY).toBe(
+                            fh118Before.origNodeY
                         );
                         expect(fh118AfterUndo.topModelX).toBe(
                             fh118Before.expectedTopX
