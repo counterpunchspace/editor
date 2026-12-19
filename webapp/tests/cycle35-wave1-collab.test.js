@@ -265,80 +265,53 @@ describe('Cycle 35 Wave 1 — Collab & Memory Fixes', () => {
         expect(catalogBucketOfDocument('font-core')).toBeNull();
     });
 
-    test('PM-299: recomposeCollaboratorCascade uses getRustDocView() for RustDoc fingerprinting instead of drawing.toJSON()', () => {
-        const handle = openRustDoc({
-            upm: 1000,
-            axes: [],
-            masters: [{ id: 'M1', name: 'Regular', location: {} }],
-            glyphs: [
-                {
-                    name: 'a',
-                    layers: [{ id: 'M1', width: 500, shapes: [], anchors: [] }]
-                },
-                {
-                    name: 'adieresis',
-                    layers: [{ id: 'M1', width: 500, shapes: [], anchors: [] }]
-                }
-            ]
-        });
+    test('PM-299: recomposeCollaboratorCascade hashes drawing fields directly without calling drawing.toJSON()', () => {
+        const toJsonSpy = jest.fn(() => ({
+            id: 'M1',
+            width: 500,
+            shapes: []
+        }));
+        const drawingAd = {
+            id: 'M1',
+            width: 500,
+            station: 'M1',
+            shapes: [],
+            anchors: [],
+            guides: [],
+            format_specific: {},
+            toJSON: toJsonSpy
+        };
+        const fontModel = {
+            findGlyph: (name) =>
+                name === 'adieresis'
+                    ? { name: 'adieresis', drawings: [drawingAd] }
+                    : {
+                          name: 'a',
+                          drawings: [{ id: 'M1', station: 'M1' }]
+                      },
+            collectComponentDependentGlyphs: () => new Set(['adieresis']),
+            collectMetricsKeyDependentGlyphs: () => new Set(),
+            recomputeMetricsKeys: jest.fn(() => new Set())
+        };
+        const fakeBridge = {
+            glyphDocumentIdForName: (name) => `glyph:${name}`,
+            hasResidentGlyphDocument: () => true,
+            documentIdForPath: (path) => `glyph:${path[1]}`
+        };
+        const originalFontManager = window.fontManager;
+        window.fontManager = { currentFont: { fontModel } };
         try {
-            const backend = getRustDocBackend();
-            const fpSpy = jest.fn(() => 'fp-1');
-            const origFp = backend.doc_compute_drawing_fingerprint;
-            backend.doc_compute_drawing_fingerprint = fpSpy;
-            try {
-                const rustView = createRustDocRootView(handle);
-                const toJsonSpy = jest.fn(() => ({
-                    id: 'M1',
-                    width: 500,
-                    shapes: []
-                }));
-                const drawingAd = {
-                    id: 'M1',
-                    width: 500,
-                    station: 'M1',
-                    toJSON: toJsonSpy
-                };
-                const fontModel = {
-                    getRustDocView: () => rustView,
-                    findGlyph: (name) =>
-                        name === 'adieresis'
-                            ? { name: 'adieresis', drawings: [drawingAd] }
-                            : {
-                                  name: 'a',
-                                  drawings: [{ id: 'M1', station: 'M1' }]
-                              },
-                    collectComponentDependentGlyphs: () =>
-                        new Set(['adieresis']),
-                    collectMetricsKeyDependentGlyphs: () => new Set(),
-                    recomputeMetricsKeys: jest.fn(() => new Set())
-                };
-                const fakeBridge = {
-                    glyphDocumentIdForName: (name) => `glyph:${name}`,
-                    hasResidentGlyphDocument: () => true,
-                    documentIdForPath: (path) => `glyph:${path[1]}`
-                };
-                const originalFontManager = window.fontManager;
-                window.fontManager = { currentFont: { fontModel } };
-                try {
-                    recomposeCollaboratorCascade(fakeBridge, [
-                        {
-                            glyphName: 'a',
-                            layerId: 'M1',
-                            editKinds: new Set(['outline'])
-                        }
-                    ]);
-                } finally {
-                    window.fontManager = originalFontManager;
+            recomposeCollaboratorCascade(fakeBridge, [
+                {
+                    glyphName: 'a',
+                    layerId: 'M1',
+                    editKinds: new Set(['outline'])
                 }
-                expect(fpSpy).toHaveBeenCalled();
-                expect(toJsonSpy).not.toHaveBeenCalled();
-            } finally {
-                backend.doc_compute_drawing_fingerprint = origFp;
-            }
+            ]);
         } finally {
-            closeRustDoc(handle);
+            window.fontManager = originalFontManager;
         }
+        expect(toJsonSpy).not.toHaveBeenCalled();
     });
 
     test('PM-300: CloudPlugin shallow catalog builders avoid root proxy spread and model.features.toJSON()', () => {

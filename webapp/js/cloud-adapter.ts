@@ -2548,13 +2548,15 @@ export class CloudAdapter {
         if (this._documentId.startsWith('glyph:')) {
             const glyphId = this._documentId.slice('glyph:'.length);
             if (glyphId) {
-                this._bridge?.noteGlyphRevisionFetched?.(
-                    glyphId,
-                    undefined,
-                    glyphRevisionWatermark
-                        ? { watermark: glyphRevisionWatermark }
-                        : undefined
-                );
+                if (glyphRevisionWatermark) {
+                    this._bridge?.noteGlyphRevisionFetched?.(
+                        glyphId,
+                        undefined,
+                        { watermark: glyphRevisionWatermark }
+                    );
+                } else {
+                    this._bridge?.noteGlyphRevisionFetched?.(glyphId);
+                }
             }
         }
         this._registerOutboundHook();

@@ -1,7 +1,6 @@
 import { ensureRustKernelReady } from './rust-kernel';
 import { NON_COMPILING_EDIT_TYPES } from './compiled-edit-funnel';
 import {
-    computeRustDocDrawingFingerprint,
     getRustDocHandle,
     isRustDocReady,
     runRustRecomposeCascadeWithDiff
@@ -998,32 +997,80 @@ export function recomposeCollaboratorCascade(
         if (stationId) sourceStationIds.add(stationId);
         else hasUnscopedSource = true;
     }
-    const fontGlyphsSource =
-        (
-            fontModel as {
-                getRustDocView?: () => unknown;
-                data?: { glyphs?: unknown };
+    // PM-299: Zero-clone, coordinate-exact streaming dual FNV-1a digest over
+    // the drawing's mutable fields (width, shapes/transforms/nodes, anchors,
+    // guides, format_specific). Avoids `cloneJsonValue(drawing.toJSON())` deep
+    // clones while catching coordinate/transform shifts that topology-only
+    // fingerprints miss.
+    const hashCascadeDrawing = (drawing: unknown): string => {
+        let h1 = 0x811c9dc5;
+        let h2 = 0x9e3779b9;
+        const mix = (s: string): void => {
+            for (let i = 0; i < s.length; i++) {
+                const c = s.charCodeAt(i);
+                h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+                h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
             }
-        )?.getRustDocView?.() ??
-        (fontModel as { data?: { glyphs?: unknown } })?.data?.glyphs;
-    const rustDocBacked = getRustDocHandle(fontGlyphsSource) !== null;
-    const before = new Map<string, unknown>();
-    const beforeFingerprints = rustDocBacked ? new Map<string, string>() : null;
-    const readDrawingFingerprintWithWidth = (
-        glyphName: string,
-        drawingId: string,
-        drawing: unknown
-    ): string | null => {
-        if (!rustDocBacked) return null;
-        const fp = computeRustDocDrawingFingerprint(
-            fontGlyphsSource,
-            glyphName,
-            drawingId
-        );
-        if (!fp) return null;
-        const width = (drawing as { width?: unknown })?.width;
-        return `${fp}|w:${width === undefined ? '' : String(width)}`;
+            h1 = Math.imul(h1 ^ 0x1f, 0x01000193) >>> 0;
+            h2 = Math.imul(h2 ^ 0x1f, 0x85ebca6b) >>> 0;
+        };
+        const visit = (v: unknown, depth: number): void => {
+            if (depth > 8) return;
+            if (v === null) {
+                mix('N');
+                return;
+            }
+            const t = typeof v;
+            if (t === 'undefined') {
+                mix('U');
+                return;
+            }
+            if (t === 'number') {
+                mix(`#${Object.is(v, -0) ? '0' : String(v)}`);
+                return;
+            }
+            if (t === 'boolean') {
+                mix(v ? 'T' : 'F');
+                return;
+            }
+            if (t === 'string') {
+                mix(`S:${v}`);
+                return;
+            }
+            if (Array.isArray(v)) {
+                mix(`[${v.length}`);
+                for (let i = 0; i < v.length; i++) visit(v[i], depth + 1);
+                mix(']');
+                return;
+            }
+            if (t === 'object') {
+                const obj = v as Record<string, unknown>;
+                const keys = Object.keys(obj).sort();
+                mix(`{${keys.length}`);
+                for (let i = 0; i < keys.length; i++) {
+                    const k = keys[i];
+                    if (k === '_parent' || k === '_font') continue;
+                    mix(k);
+                    visit(obj[k], depth + 1);
+                }
+                mix('}');
+            }
+        };
+        const d = drawing as Record<string, unknown> | null | undefined;
+        if (!d || typeof d !== 'object') return 'null';
+        const raw =
+            (d as { data?: Record<string, unknown> }).data &&
+            typeof (d as { data?: Record<string, unknown> }).data === 'object'
+                ? (d as { data: Record<string, unknown> }).data
+                : d;
+        visit(raw.width ?? d.width, 0);
+        visit(raw.shapes ?? d.shapes, 0);
+        visit(raw.anchors ?? d.anchors, 0);
+        visit(raw.guides ?? d.guides, 0);
+        visit(raw.format_specific ?? d.format_specific, 0);
+        return `${h1.toString(16)}:${h2.toString(16)}`;
     };
+    const beforeDigests = new Map<string, string>();
     for (const glyphName of candidates) {
         if (
             sourceGlyphNames.has(glyphName) ||
@@ -1044,16 +1091,7 @@ export function recomposeCollaboratorCascade(
                 glyphName,
                 layerId: drawingId
             });
-            const fp = readDrawingFingerprintWithWidth(
-                glyphName,
-                drawingId,
-                drawing
-            );
-            if (beforeFingerprints && fp !== null) {
-                beforeFingerprints.set(targetKey, fp);
-            } else {
-                before.set(targetKey, cloneJsonValue(readDrawingData(drawing)));
-            }
+            beforeDigests.set(targetKey, hashCascadeDrawing(drawing));
         }
     }
     const tracing = isCollabTraceOn();
@@ -1099,18 +1137,8 @@ export function recomposeCollaboratorCascade(
             ?.findDrawingById?.(target.layerId);
         // A drawing the snapshot missed is kept: better a preview that
         // reverts to the documents than a change nobody tracks.
-        if (beforeFingerprints?.has(key)) {
-            const afterFp = readDrawingFingerprintWithWidth(
-                target.glyphName,
-                target.layerId,
-                afterDrawing
-            );
-            return afterFp === null || beforeFingerprints.get(key) !== afterFp;
-        }
-        return (
-            !before.has(key) ||
-            !isDeepEqual(before.get(key), readDrawingData(afterDrawing))
-        );
+        if (!beforeDigests.has(key)) return true;
+        return beforeDigests.get(key) !== hashCascadeDrawing(afterDrawing);
     });
     if (sourceDrawingsBefore) {
         // A source drawing that changed here was rewritten from this

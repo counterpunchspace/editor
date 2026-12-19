@@ -641,11 +641,9 @@ export class WindowSync {
                 bridge.offLocalUpdate?.(onLocalUpdate);
             };
             this._glyphRevisionFeedUnsubscribe =
-                window.windowRole?.isMainWindow?.() === true
-                    ? (bridge.onGlyphRevisionFeed?.((glyphIds) => {
-                          this._sendGlyphRevisions(glyphIds);
-                      }) ?? (() => {}))
-                    : () => {};
+                bridge.onGlyphRevisionFeed?.((glyphIds) => {
+                    this._sendGlyphRevisions(glyphIds);
+                }) ?? (() => {});
             // Packets held until their document loads apply as soon as it
             // does, not only when the next packet arrives.
             this._documentLoadedUnsubscribe = subscribeDocumentLoaded(
