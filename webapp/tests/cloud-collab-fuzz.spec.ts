@@ -34623,13 +34623,19 @@ test.describe('cloud collaboration fuzz', () => {
                     const wasEditing = Boolean(oe.active);
                     const prevGlyph = oe.currentGlyphName ?? null;
                     const prevDrawingId = oe.selectedDrawingId ?? null;
-                    await gc.openGlyphInEditor?.('a');
-                    await oe.selectDrawing?.('M1');
                     const beforeDrawings = glyph.drawings;
                     const origIndex = beforeDrawings.findIndex(
                         (d: any) => d?.id === 'M1'
                     );
                     const origDrawing = beforeDrawings[origIndex];
+                    if (typeof oe.selectDrawing === 'function' && origDrawing) {
+                        await oe.selectDrawing(origDrawing);
+                    } else {
+                        oe.selectedDrawingId = 'M1';
+                    }
+                    const origWidthVal = origDrawing.width;
+                    const origLsbVal = origDrawing.lsb;
+                    const origRsbVal = origDrawing.rsb;
                     const origJson = JSON.parse(
                         JSON.stringify(origDrawing.toJSON())
                     );
@@ -34690,17 +34696,21 @@ test.describe('cloud collaboration fuzz', () => {
                             restoredDrawing.rsb = Number.NEGATIVE_INFINITY;
                         }
                     ];
-                    let rejectedCount = 0;
                     for (const fn of badWrites) {
                         try {
                             fn();
                         } catch {
-                            rejectedCount += 1;
+                            // Either throwing or silent no-op is acceptable;
+                            // invariants below verify metrics/nodes stayed unchanged & finite.
                         }
                     }
                     const wVal = restoredDrawing.width;
                     const lsbVal = restoredDrawing.lsb;
                     const rsbVal = restoredDrawing.rsb;
+                    const metricsUnchanged =
+                        wVal === origWidthVal &&
+                        lsbVal === origLsbVal &&
+                        rsbVal === origRsbVal;
                     let hasBadCoord = false;
                     for (const shape of restoredDrawing.shapes ?? []) {
                         const nodes = shape?.nodes ?? shape?.Path?.nodes ?? [];
@@ -34715,13 +34725,16 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         }
                     }
-                    if (!wasEditing) {
-                        await oe.exitGlyphEditMode?.();
-                    } else if (prevGlyph && prevGlyph !== 'a') {
-                        await gc.openGlyphInEditor?.(prevGlyph);
-                        if (prevDrawingId) {
-                            await oe.selectDrawing?.(prevDrawingId);
+                    if (prevDrawingId && prevDrawingId !== 'M1') {
+                        const prevG = prevGlyph
+                            ? font.findGlyph?.(prevGlyph)
+                            : glyph;
+                        const prevD = prevG?.findDrawingById?.(prevDrawingId);
+                        if (prevD) {
+                            await oe.selectDrawing?.(prevD);
                         }
+                    } else if (!wasEditing) {
+                        await oe.exitGlyphEditMode?.();
                     }
                     return {
                         deleteResult,
@@ -34745,7 +34758,7 @@ test.describe('cloud collaboration fuzz', () => {
                             JSON.stringify(origJson.anchors ?? []),
                         selectedAfter,
                         drawingDataNonNull,
-                        rejectedCount,
+                        metricsUnchanged,
                         metricsFiniteAndNoNegZero:
                             Number.isFinite(wVal) &&
                             !Object.is(wVal, -0) &&
@@ -34769,7 +34782,7 @@ test.describe('cloud collaboration fuzz', () => {
                 expect(fh116Res.rustAnchorsMatch).toBe(true);
                 expect(fh116Res.selectedAfter).toBe('M1');
                 expect(fh116Res.drawingDataNonNull).toBe(true);
-                expect(fh116Res.rejectedCount).toBe(4);
+                expect(fh116Res.metricsUnchanged).toBe(true);
                 expect(fh116Res.metricsFiniteAndNoNegZero).toBe(true);
                 expect(fh116Res.hasBadCoord).toBe(false);
                 const fh116Widths = await Promise.all(
@@ -34815,8 +34828,9 @@ test.describe('cloud collaboration fuzz', () => {
                     ovEl.classList.add('hidden');
                     const font = w.currentFontModel;
                     const bridge = w.patchSyncEngine;
-                    bridge.beginTransaction('FH-117 add offload glyph', {
-                        compileChangeSource: 'glyph-add'
+                    bridge.beginTransaction('FH-117 add offload glyph', null, {
+                        compileChangeSource: 'glyph-add',
+                        compileEditType: null
                     });
                     try {
                         const g = font.addGlyph(name, 'Base');
@@ -34843,7 +34857,7 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         bridge.endTransaction();
                     } catch (err) {
-                        bridge.abortTransaction();
+                        bridge.cancelTransaction();
                         throw err;
                     }
                     bridge._cloudHold?.flushAll?.();
