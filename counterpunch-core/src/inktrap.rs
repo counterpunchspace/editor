@@ -25,6 +25,7 @@ use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const INKTRAP_FORMAT_SPECIFIC_KEY: &str = "com.counterpunch.inktraps";
+const GLYPHS_USER_DATA_KEY: &str = "com.schriftgestalt.Glyphs.userData";
 const GLYPHS_ATTR_KEY: &str = "com.schriftgestalt.Glyphs.attr";
 const MAX_TURN_DEG: f64 = 22.0;
 const BYSTANDER_MARGIN: f64 = 3.2;
@@ -120,10 +121,16 @@ impl InktrapConfig {
 /// Extract an enabled `InktrapConfig` from a font's `format_specific` map.
 /// Returns `None` when disabled or absent (zero overhead when off).
 pub fn inktrap_config_from_format_specific(fs: &FormatSpecific) -> Option<InktrapConfig> {
-    let raw = fs.get(INKTRAP_FORMAT_SPECIFIC_KEY).or_else(|| {
-        fs.get(GLYPHS_ATTR_KEY)
-            .and_then(|v| v.get(INKTRAP_FORMAT_SPECIFIC_KEY))
-    })?;
+    let raw = fs
+        .get(INKTRAP_FORMAT_SPECIFIC_KEY)
+        .or_else(|| {
+            fs.get(GLYPHS_USER_DATA_KEY)
+                .and_then(|v| v.get(INKTRAP_FORMAT_SPECIFIC_KEY))
+        })
+        .or_else(|| {
+            fs.get(GLYPHS_ATTR_KEY)
+                .and_then(|v| v.get(INKTRAP_FORMAT_SPECIFIC_KEY))
+        })?;
     let cfg: InktrapConfig = serde_json::from_value(raw.clone()).ok()?;
     if !cfg.enabled {
         return None;
@@ -133,10 +140,16 @@ pub fn inktrap_config_from_format_specific(fs: &FormatSpecific) -> Option<Inktra
 
 /// Extract an enabled `InktrapConfig` from a raw JSON `format_specific` object (e.g. WASM bridge).
 pub fn inktrap_config_from_json(val: &JsonValue) -> Option<InktrapConfig> {
-    let raw = val.get(INKTRAP_FORMAT_SPECIFIC_KEY).or_else(|| {
-        val.get(GLYPHS_ATTR_KEY)
-            .and_then(|v| v.get(INKTRAP_FORMAT_SPECIFIC_KEY))
-    })?;
+    let raw = val
+        .get(INKTRAP_FORMAT_SPECIFIC_KEY)
+        .or_else(|| {
+            val.get(GLYPHS_USER_DATA_KEY)
+                .and_then(|v| v.get(INKTRAP_FORMAT_SPECIFIC_KEY))
+        })
+        .or_else(|| {
+            val.get(GLYPHS_ATTR_KEY)
+                .and_then(|v| v.get(INKTRAP_FORMAT_SPECIFIC_KEY))
+        })?;
     let cfg: InktrapConfig = serde_json::from_value(raw.clone()).ok()?;
     if !cfg.enabled {
         return None;

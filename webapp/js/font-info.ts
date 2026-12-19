@@ -17,6 +17,7 @@ import {
     setInktrapConfig,
     type InktrapConfig
 } from './inktrap-engine';
+import { isProduction } from './settings';
 import { fontCompilation } from './font-compilation';
 import { attachTopRowSidebarInterpolation } from './top-row-sidebar-interpolation';
 import { getFontInfoSection, setFontInfoSection } from './window-ui-state';
@@ -1734,13 +1735,18 @@ class FontInfoManager {
             )
         );
         container.appendChild(header);
-        container.appendChild(this.renderBuiltInInktrapFilterCard(font));
+        const showDevInktraps = !isProduction();
+        if (showDevInktraps) {
+            container.appendChild(this.renderBuiltInInktrapFilterCard(font));
+        }
         if (links.length === 0) {
             container.appendChild(
                 createEl(
                     'p',
                     'compile-filter-empty',
-                    'No plugin compile filters in this font.'
+                    showDevInktraps
+                        ? 'No plugin compile filters in this font.'
+                        : 'No compile filters in this font.'
                 )
             );
             return;

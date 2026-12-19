@@ -10,6 +10,7 @@ import { getRustDocBackend } from './rust-doc-store';
 import { normalizeNodeTypeForRust } from './pen-engine';
 
 export const INKTRAP_FORMAT_SPECIFIC_KEY = 'com.counterpunch.inktraps';
+const GLYPHS_USER_DATA_KEY = 'com.schriftgestalt.Glyphs.userData';
 const GLYPHS_ATTR_KEY = 'com.schriftgestalt.Glyphs.attr';
 
 export interface StationInktrapOverride {
@@ -68,6 +69,9 @@ export function getInktrapConfig(font?: unknown): InktrapConfig {
     const raw =
         (fs[INKTRAP_FORMAT_SPECIFIC_KEY] as
             Partial<InktrapConfig> | undefined) ??
+        ((fs[GLYPHS_USER_DATA_KEY] as Record<string, unknown> | undefined)?.[
+            INKTRAP_FORMAT_SPECIFIC_KEY
+        ] as Partial<InktrapConfig> | undefined) ??
         ((fs[GLYPHS_ATTR_KEY] as Record<string, unknown> | undefined)?.[
             INKTRAP_FORMAT_SPECIFIC_KEY
         ] as Partial<InktrapConfig> | undefined);
@@ -144,10 +148,11 @@ export function setInktrapConfig(font: unknown, config: InktrapConfig): void {
     };
     const writeTo = (fs: Record<string, unknown>) => {
         fs[INKTRAP_FORMAT_SPECIFIC_KEY] = payload;
-        const attr =
-            (fs[GLYPHS_ATTR_KEY] as Record<string, unknown> | undefined) ?? {};
-        attr[INKTRAP_FORMAT_SPECIFIC_KEY] = payload;
-        fs[GLYPHS_ATTR_KEY] = attr;
+        const userData =
+            (fs[GLYPHS_USER_DATA_KEY] as Record<string, unknown> | undefined) ??
+            {};
+        userData[INKTRAP_FORMAT_SPECIFIC_KEY] = payload;
+        fs[GLYPHS_USER_DATA_KEY] = userData;
     };
     if (!f.format_specific) f.format_specific = {};
     writeTo(f.format_specific);
