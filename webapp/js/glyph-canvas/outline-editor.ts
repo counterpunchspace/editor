@@ -4598,6 +4598,13 @@ export class OutlineEditor {
             this._dragType === 'point' &&
             this.isDraggingPoint &&
             !this.isDraggingComponent;
+        const shouldWriteAnchors =
+            !isPointOnlyDrag &&
+            (this._dragType === 'anchor' ||
+                this._dragType === 'sidebearing' ||
+                (this.selectedAnchors?.length ?? 0) > 0);
+        const shouldWriteGuides =
+            !isPointOnlyDrag && this._dragType === 'guide';
         const hasNonEmptyFormatSpecific =
             !!currentDrawingData.format_specific &&
             Object.keys(currentDrawingData.format_specific).length > 0;
@@ -4609,8 +4616,12 @@ export class OutlineEditor {
                       height: currentDrawingData.height,
                       vertWidth: currentDrawingData.vertWidth,
                       shapes: currentDrawingData.shapes,
-                      anchors: currentDrawingData.anchors,
-                      guides: currentDrawingData.guides,
+                      ...(shouldWriteAnchors && {
+                          anchors: currentDrawingData.anchors
+                      }),
+                      ...(shouldWriteGuides && {
+                          guides: currentDrawingData.guides
+                      }),
                       ...(hasNonEmptyFormatSpecific && {
                           format_specific: currentDrawingData.format_specific
                       })
@@ -4634,14 +4645,12 @@ export class OutlineEditor {
         }
         if (Array.isArray(restingDrawing.shapes))
             rawDrawing.shapes = restingDrawing.shapes;
-        if (!isPointOnlyDrag) {
-            if (restingDrawing.anchors !== undefined)
-                rawDrawing.anchors = restingDrawing.anchors;
-            if (restingDrawing.guides !== undefined)
-                rawDrawing.guides = restingDrawing.guides;
-            if (restingDrawing.format_specific !== undefined)
-                rawDrawing.format_specific = restingDrawing.format_specific;
-        }
+        if (shouldWriteAnchors && restingDrawing.anchors !== undefined)
+            rawDrawing.anchors = restingDrawing.anchors;
+        if (shouldWriteGuides && restingDrawing.guides !== undefined)
+            rawDrawing.guides = restingDrawing.guides;
+        if (!isPointOnlyDrag && restingDrawing.format_specific !== undefined)
+            rawDrawing.format_specific = restingDrawing.format_specific;
         // Force shape wrapper rebuild so setDirectSidebearing operates
         // on the current editing shapes (not stale cached wrappers).
         drawingModel.invalidateShapeCache();
