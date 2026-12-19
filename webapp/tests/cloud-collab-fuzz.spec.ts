@@ -38650,13 +38650,7 @@ test.describe('cloud collaboration fuzz', () => {
                     const w = window as any;
                     const g = w.currentFontModel?.findGlyph?.('l');
                     const fg = g?.findDrawingById?.('M1');
-                    const bg = g?.drawings?.find(
-                        (d: any) =>
-                            d?.is_background &&
-                            (d?.associatedMasterId === 'M1' ||
-                                d?.id === 'M1.background' ||
-                                d?.master?.master === 'M1')
-                    );
+                    const bg = fg?.backgroundDrawing ?? null;
                     return {
                         fgShapes: fg?.shapes?.length ?? 0,
                         bgShapes: bg?.shapes?.length ?? 0
@@ -38744,17 +38738,11 @@ test.describe('cloud collaboration fuzz', () => {
                         oe.selectedAnchors = [];
                         oe.selectedComponents = [];
                         const copied = Boolean(
-                            oe.copySelectedShapesToPairedDrawing?.()
+                            await oe.copySelectedShapesToPairedDrawing?.()
                         );
                         bridge?._cloudHold?.flushAll?.();
                         await bridge?.waitForPendingCloudCommits?.();
-                        const bg = g.drawings.find(
-                            (d: any) =>
-                                d?.is_background &&
-                                (d?.associatedMasterId === 'M1' ||
-                                    d?.id === 'M1.background' ||
-                                    d?.master?.master === 'M1')
-                        );
+                        const bg = fg?.backgroundDrawing ?? null;
                         return {
                             penPointsCount,
                             copied,
@@ -38790,17 +38778,11 @@ test.describe('cloud collaboration fuzz', () => {
                                                 ).currentFontModel?.findGlyph?.(
                                                     'l'
                                                 );
-                                                const bg = g?.drawings?.find(
-                                                    (d: any) =>
-                                                        d?.is_background &&
-                                                        (d?.associatedMasterId ===
-                                                            'M1' ||
-                                                            d?.id ===
-                                                                'M1.background' ||
-                                                            d?.master
-                                                                ?.master ===
-                                                                'M1')
-                                                );
+                                                const fg =
+                                                    g?.findDrawingById?.('M1');
+                                                const bg =
+                                                    fg?.backgroundDrawing ??
+                                                    null;
                                                 return bg?.shapes?.length ?? 0;
                                             })
                                         )
