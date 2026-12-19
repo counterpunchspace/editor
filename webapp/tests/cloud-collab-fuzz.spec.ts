@@ -39002,8 +39002,9 @@ test.describe('cloud collaboration fuzz', () => {
                         const w = window as any;
                         const font = w.currentFontModel;
                         const bridge = w.patchSyncEngine;
-                        bridge.beginTransaction('FH-119 M edit a+o', {
-                            compileChangeSource: 'model-edit'
+                        bridge.beginTransaction('FH-119 M edit a+o', null, {
+                            compileChangeSource: 'model-edit',
+                            compileEditType: null
                         });
                         try {
                             const da = font
@@ -41051,7 +41052,11 @@ test.describe('cloud collaboration fuzz', () => {
                     const origTopX = topAnchor ? Number(topAnchor.x) : null;
                     w.patchSyncEngine.beginTransaction(
                         'FH-118 direct model anchor+guide',
-                        { compileChangeSource: 'model-edit' }
+                        null,
+                        {
+                            compileChangeSource: 'model-edit',
+                            compileEditType: null
+                        }
                     );
                     try {
                         if (topAnchor) {
