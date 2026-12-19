@@ -5753,7 +5753,7 @@ test.describe('cloud collaboration fuzz', () => {
                     bucket.count += 1;
                     if (appliedHistoryMeta.appDurationMs > bucket.peak) {
                         bucket.peak = appliedHistoryMeta.appDurationMs;
-                        bucket.peakLabel = label;
+                        bucket.peakLabel = `step ${step}: ${description}`;
                     }
                 }
                 if (
@@ -5770,7 +5770,7 @@ test.describe('cloud collaboration fuzz', () => {
                     syncBucket.count += 1;
                     if (appliedHistoryMeta.syncDurationMs > syncBucket.peak) {
                         syncBucket.peak = appliedHistoryMeta.syncDurationMs;
-                        syncBucket.peakLabel = label;
+                        syncBucket.peakLabel = `step ${step}: ${description}`;
                     }
                 }
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
