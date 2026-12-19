@@ -41064,10 +41064,10 @@ test.describe('cloud collaboration fuzz', () => {
                         } else {
                             aDrawing.addAnchor('top', 267, 540);
                         }
-                        aDrawing.addGuide({
-                            name: 'pm268-guide',
-                            pos: { x: 42, y: 0, angle: 90 }
-                        });
+                        aDrawing.addGuide(
+                            { x: 42, y: 0, angle: 90 },
+                            'pm268-guide'
+                        );
                         w.patchSyncEngine.endTransaction();
                     } catch (err) {
                         w.patchSyncEngine.abortTransaction();
