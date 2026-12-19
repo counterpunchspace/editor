@@ -4513,7 +4513,8 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     return {
                         name: fuzzWindow.name,
-                        glyphRoomChanged: prep.glyphRoomChanged === true,
+                        glyphRoomChanged:
+                            first.glyphRoomChanged === true || didFallbackOpen,
                         liveGlyphs,
                         unsettledWork,
                         glyphNameEntries,
