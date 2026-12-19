@@ -388,4 +388,134 @@ describe('Linked-window local sparse hydration delegation', () => {
             jest.useRealTimers();
         }
     });
+
+    test('runWithBatchedRemoteAfterSync rebuilds Font model once per catch-up batch instead of once per glyph', () => {
+        const orderedNames = Array.from(
+            { length: 20 },
+            (_, i) => `g_${String(i).padStart(2, '0')}`
+        );
+        const main = new PatchSyncEngine('win-main-batch');
+        const linked = new PatchSyncEngine('win-linked-batch');
+        try {
+            const fontJson = makeCatalogFontJson(orderedNames);
+            main.initFromJson(fontJson);
+            linked.setFontJson({});
+            linked.applySnapshotBytes([
+                {
+                    documentId: FONT_CORE_DOCUMENT_ID,
+                    bytes: main.encodeDocumentState(FONT_CORE_DOCUMENT_ID)
+                },
+                {
+                    documentId: FONT_DEPS_DOCUMENT_ID,
+                    bytes: main.encodeDocumentState(FONT_DEPS_DOCUMENT_ID)
+                }
+            ]);
+            linked.materializeSnapshotFont();
+
+            let afterSyncCount = 0;
+            linked.onAfterSync(() => {
+                afterSyncCount += 1;
+            });
+
+            const glyphDocIds = main.listLiveGlyphDocumentIds();
+            expect(glyphDocIds.length).toBe(20);
+
+            linked.runWithBatchedRemoteAfterSync(() => {
+                for (const docId of glyphDocIds) {
+                    linked.applyDocumentCatchUp(
+                        docId,
+                        main.encodeDocumentState(docId)
+                    );
+                }
+            });
+
+            // Must rebuild ONCE for the whole 20-glyph batch, not 20 times!
+            expect(afterSyncCount).toBe(1);
+            expect(linked.getDocView().glyphs.length).toBe(20);
+        } finally {
+            main.destroy();
+            linked.destroy();
+        }
+    });
+
+    test('local sparse write-blocker check hydrates synchronously via hydrateLocalGlyphsSyncForWrite and never blames a server', () => {
+        const orderedNames = ['.notdef', 'e', 'eogonek'];
+        const engine = new PatchSyncEngine('win-local-write');
+        try {
+            const fontJson = makeCatalogFontJson(orderedNames, 2);
+            engine.initFromJson(fontJson);
+            const eId = engine
+                .glyphDocumentIdForName('e')
+                .slice('glyph:'.length);
+            const eogonekEntry = Object.values(fontJson.glyphCatalog).find(
+                (entry) => entry.name === 'eogonek'
+            );
+            engine.seedFontDepsFromIndex({
+                edges: {
+                    [eogonekEntry.glyphId]: { [eId]: 'component' }
+                },
+                sourceRevision: {}
+            });
+            engine.beginSparseWorkingSet(fontJson.glyphs.map((g) => g.id));
+
+            // 1. When synchronous hydration cannot hydrate (e.g. linked local window),
+            // error says "are still loading", never "are still on the server".
+            const ensureLocalGlyphsHydrated = jest
+                .fn()
+                .mockResolvedValue(undefined);
+            window.fontManager = {
+                currentFont: { isCloudBacked: () => false },
+                isLocalSparseFont: () => false,
+                usesLocalSparseHydration: () => true,
+                ensureLocalGlyphsHydrated
+            };
+            expect(() => {
+                engine.recordChange(
+                    ['glyphs', 'e', 'layers', `layer-${eId}`],
+                    'width',
+                    501,
+                    550
+                );
+            }).toThrow(/are still loading/);
+            expect(ensureLocalGlyphsHydrated).toHaveBeenCalledWith([
+                'e',
+                'eogonek'
+            ]);
+
+            // 2. On main local sparse window, hydrateLocalGlyphsSyncForWrite hydrates
+            // the blocker synchronously so the write succeeds immediately!
+            window.fontManager = {
+                currentFont: { isCloudBacked: () => false },
+                isLocalSparseFont: () => true,
+                usesLocalSparseHydration: () => true,
+                hydrateLocalGlyphsSyncForWrite: (names) => {
+                    if (names.includes('eogonek')) {
+                        engine.hydrateLocalGlyphsFromWorker([
+                            {
+                                glyphId: eogonekEntry.glyphId,
+                                glyphName: 'eogonek',
+                                glyphJson: makeGlyph(
+                                    'eogonek',
+                                    eogonekEntry.glyphId,
+                                    2
+                                )
+                            }
+                        ]);
+                        return ['eogonek'];
+                    }
+                    return [];
+                }
+            };
+            expect(() => {
+                engine.recordChange(
+                    ['glyphs', 'e', 'layers', `layer-${eId}`],
+                    'width',
+                    501,
+                    550
+                );
+            }).not.toThrow();
+        } finally {
+            engine.destroy();
+        }
+    });
 });

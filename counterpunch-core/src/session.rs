@@ -10,8 +10,7 @@ use crate::metrics::{
     find_station_drawing, round_metric, to_compile_drawing,
 };
 use crate::preflight::{
-    calculate_outline_compatibility, preflight_delete_glyphs, rename_glyphs_in_layer,
-    GlyphDeletePreflight, OutlineCompatibility,
+    preflight_delete_glyphs, rename_glyphs_in_layer, GlyphDeletePreflight, OutlineCompatibility,
 };
 use crate::recomposition::{
     build_dependency_maps, collect_component_dependent_glyphs,
@@ -696,12 +695,13 @@ impl SessionArena {
         handle: FontHandle,
         glyph_name: &str,
     ) -> CoreResult<OutlineCompatibility> {
-        let glyph = self
-            .slot(handle)?
-            .layer
+        let layer = &self.slot(handle)?.layer;
+        let glyph = layer
             .get_glyph(glyph_name)
             .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-        Ok(calculate_outline_compatibility(glyph))
+        Ok(crate::preflight::calculate_outline_compatibility_for_layer(
+            layer, glyph,
+        ))
     }
 
     pub fn find_direct_component_dependents(

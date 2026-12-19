@@ -12,6 +12,12 @@ import {
     retireLegacyCompileFilterGuides,
     ensureHarakatMinimums
 } from './compile-filter-host';
+import {
+    getInktrapConfig,
+    setInktrapConfig,
+    type InktrapConfig
+} from './inktrap-engine';
+import { isProduction } from './settings';
 import { fontCompilation } from './font-compilation';
 import { attachTopRowSidebarInterpolation } from './top-row-sidebar-interpolation';
 import { getFontInfoSection, setFontInfoSection } from './window-ui-state';
@@ -1728,12 +1734,18 @@ class FontInfoManager {
             )
         );
         container.appendChild(header);
+        const showDevInktraps = !isProduction();
+        if (showDevInktraps) {
+            container.appendChild(this.renderBuiltInInktrapFilterCard(font));
+        }
         if (links.length === 0) {
             container.appendChild(
                 createEl(
                     'p',
                     'compile-filter-empty',
-                    'No compile filters in this font.'
+                    showDevInktraps
+                        ? 'No plugin compile filters in this font.'
+                        : 'No compile filters in this font.'
                 )
             );
             return;
@@ -1788,6 +1800,258 @@ class FontInfoManager {
             list.appendChild(card);
         }
         container.appendChild(list);
+    }
+    private commitInktrapConfig(
+        font: BabelfontModelFont,
+        label: string,
+        next: InktrapConfig
+    ): void {
+        try {
+            runBridgeTransaction(
+                window.patchSyncEngine,
+                label,
+                null,
+                {
+                    compileChangeSource: 'compile-filter',
+                    compileEditType: null
+                },
+                () => {
+                    setInktrapConfig(font, next);
+                }
+            );
+        } catch (error) {
+            reportRefusedEdit(error);
+        }
+        this.paintCompileFilters();
+        window.glyphCanvas?.render?.();
+    }
+    private renderBuiltInInktrapFilterCard(
+        font: BabelfontModelFont
+    ): HTMLElement {
+        const cfg = getInktrapConfig(font);
+        const card = createEl('article', 'compile-filter-card');
+        card.style.flexDirection = 'column';
+        card.style.alignItems = 'stretch';
+        card.style.gap = '12px';
+
+        const topRow = document.createElement('div');
+        topRow.style.display = 'flex';
+        topRow.style.justifyContent = 'space-between';
+        topRow.style.alignItems = 'flex-start';
+        topRow.style.gap = '12px';
+
+        const text = document.createElement('div');
+        text.append(
+            createEl('h3', 'compile-filter-name', 'Automatic Inktraps'),
+            createEl(
+                'p',
+                'compile-filter-status',
+                cfg.enabled ? 'Active · Built-in' : 'Inactive · Built-in'
+            ),
+            createEl(
+                'p',
+                'compile-filter-description',
+                'Carves smooth, flat-ended inktraps into sharp inside corners across single contours, self-intersections, and overlapping strokes without boolean overlap removal.'
+            )
+        );
+
+        const actions = createEl('div', 'compile-filter-actions');
+        const toggleLabel = cfg.enabled ? 'Disable' : 'Enable';
+        actions.append(
+            createButton(
+                cfg.enabled
+                    ? 'dialog-button'
+                    : 'dialog-button dialog-button-primary',
+                toggleLabel,
+                () =>
+                    this.commitInktrapConfig(
+                        font,
+                        cfg.enabled
+                            ? 'Disable automatic inktraps'
+                            : 'Enable automatic inktraps',
+                        { ...cfg, enabled: !cfg.enabled }
+                    ),
+                `${toggleLabel} Automatic Inktraps`
+            )
+        );
+        topRow.append(text, actions);
+        card.appendChild(topRow);
+
+        if (cfg.enabled) {
+            const controls = document.createElement('div');
+            controls.style.display = 'grid';
+            controls.style.gridTemplateColumns = 'repeat(3, minmax(0, 1fr))';
+            controls.style.gap = '10px';
+            controls.style.paddingTop = '8px';
+            controls.style.borderTop =
+                '1px solid var(--border-subtle, rgba(128,128,128,0.2))';
+
+            const makeNumberField = (
+                labelText: string,
+                value: number,
+                min: number,
+                max: number,
+                step: number,
+                onCommit: (val: number) => void
+            ) => {
+                const wrap = document.createElement('label');
+                wrap.style.display = 'flex';
+                wrap.style.flexDirection = 'column';
+                wrap.style.gap = '4px';
+                wrap.style.fontSize = '12px';
+                const lbl = document.createElement('span');
+                lbl.textContent = labelText;
+                lbl.style.opacity = '0.8';
+                const input = document.createElement('input');
+                input.type = 'number';
+                input.min = String(min);
+                input.max = String(max);
+                input.step = String(step);
+                input.value = String(value);
+                input.className = 'fontinfo-input';
+                input.addEventListener('change', () => {
+                    const parsed = Number(input.value);
+                    if (Number.isFinite(parsed)) {
+                        onCommit(Math.max(min, Math.min(max, parsed)));
+                    }
+                });
+                wrap.append(lbl, input);
+                return wrap;
+            };
+
+            controls.append(
+                makeNumberField(
+                    'Trigger angle (°)',
+                    cfg.angleThreshold,
+                    10,
+                    120,
+                    1,
+                    (v) =>
+                        this.commitInktrapConfig(
+                            font,
+                            'Change inktrap angle threshold',
+                            { ...cfg, angleThreshold: v }
+                        )
+                ),
+                makeNumberField('Length / Depth', cfg.depth, 0, 200, 1, (v) =>
+                    this.commitInktrapConfig(font, 'Change inktrap depth', {
+                        ...cfg,
+                        depth: v
+                    })
+                ),
+                makeNumberField(
+                    'End cap width',
+                    cfg.endCapWidth,
+                    0,
+                    120,
+                    1,
+                    (v) =>
+                        this.commitInktrapConfig(
+                            font,
+                            'Change inktrap end cap width',
+                            { ...cfg, endCapWidth: v }
+                        )
+                )
+            );
+            card.appendChild(controls);
+
+            const stations = Array.isArray(font.stations) ? font.stations : [];
+            if (stations.length > 1) {
+                const stationWrap = document.createElement('div');
+                stationWrap.style.display = 'flex';
+                stationWrap.style.flexDirection = 'column';
+                stationWrap.style.gap = '6px';
+                stationWrap.style.paddingTop = '6px';
+
+                const stationTitle = document.createElement('div');
+                stationTitle.textContent = 'Per-station overrides (optional)';
+                stationTitle.style.fontSize = '11.5px';
+                stationTitle.style.opacity = '0.75';
+                stationWrap.appendChild(stationTitle);
+
+                for (const st of stations) {
+                    const sid = String(st.id || '');
+                    if (!sid) continue;
+                    const stName =
+                        typeof st.name === 'string'
+                            ? st.name
+                            : (st.name as Record<string, string> | undefined)
+                                  ?.dflt || sid;
+                    const ov = cfg.stations?.[sid] ?? {};
+                    const row = document.createElement('div');
+                    row.style.display = 'grid';
+                    row.style.gridTemplateColumns = '1.2fr 1fr 1fr';
+                    row.style.gap = '8px';
+                    row.style.alignItems = 'center';
+
+                    const nameEl = document.createElement('span');
+                    nameEl.textContent = stName;
+                    nameEl.style.fontSize = '12px';
+
+                    const makeStationInput = (
+                        placeholder: string,
+                        val: number | undefined,
+                        field: 'depth' | 'endCapWidth',
+                        max: number
+                    ) => {
+                        const inp = document.createElement('input');
+                        inp.type = 'number';
+                        inp.min = '0';
+                        inp.max = String(max);
+                        inp.step = '1';
+                        inp.placeholder = placeholder;
+                        inp.value = val !== undefined ? String(val) : '';
+                        inp.className = 'fontinfo-input';
+                        inp.addEventListener('change', () => {
+                            const nextStations = { ...(cfg.stations ?? {}) };
+                            const nextOv = { ...(nextStations[sid] ?? {}) };
+                            const trimmed = inp.value.trim();
+                            if (trimmed === '') {
+                                delete nextOv[field];
+                            } else {
+                                const num = Number(trimmed);
+                                if (Number.isFinite(num)) {
+                                    nextOv[field] = Math.max(
+                                        0,
+                                        Math.min(max, num)
+                                    );
+                                }
+                            }
+                            if (Object.keys(nextOv).length === 0) {
+                                delete nextStations[sid];
+                            } else {
+                                nextStations[sid] = nextOv;
+                            }
+                            this.commitInktrapConfig(
+                                font,
+                                `Update inktrap ${field} for ${stName}`,
+                                { ...cfg, stations: nextStations }
+                            );
+                        });
+                        return inp;
+                    };
+
+                    row.append(
+                        nameEl,
+                        makeStationInput(
+                            `Depth (${cfg.depth})`,
+                            ov.depth,
+                            'depth',
+                            200
+                        ),
+                        makeStationInput(
+                            `Cap (${cfg.endCapWidth})`,
+                            ov.endCapWidth,
+                            'endCapWidth',
+                            120
+                        )
+                    );
+                    stationWrap.appendChild(row);
+                }
+                card.appendChild(stationWrap);
+            }
+        }
+        return card;
     }
     private compileFilterPicker: MountedModalOverlay | null = null;
     private closeCompileFilterPicker(): void {

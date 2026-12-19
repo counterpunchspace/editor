@@ -2554,7 +2554,6 @@ export class GlyphOverviewView {
             if (this.isTileOutlineFresh(tile)) return;
             if (!this.isGlyphHydrated(tile.glyphName)) {
                 this.applyUnhydratedTileAppearance(tile);
-                this.enqueueLinkedOverviewHydration(tile.glyphName);
                 return;
             }
             this.pendingGlyphIds.add(glyphId);
@@ -3368,7 +3367,10 @@ export class GlyphOverviewView {
      * full working tile and not the unhydrated cloud.
      */
     protected shouldAutoHydrateOverviewTiles(): boolean {
-        return window.fontManager?.isLinkedLocalSparseFont?.() === true;
+        return (
+            window.fontManager?.isLinkedLocalSparseFont?.() === true &&
+            !this.isOverviewHidden()
+        );
     }
     protected resetLinkedOverviewHydration(): void {
         if (this.linkedOverviewHydrationTimer !== null) {

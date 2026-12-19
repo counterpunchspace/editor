@@ -317,6 +317,8 @@ pub fn compile_materialized_font(
         .apply(&mut font)
         .map_err(|e| CoreError::Compile(format!("ExpandStrokes failed: {e:?}")))?;
 
+    crate::inktrap::apply_inktraps_to_font(&mut font);
+
     Fip001Boolean
         .apply(&mut font)
         .map_err(|e| CoreError::Compile(format!("Fip001Boolean failed: {e:?}")))?;

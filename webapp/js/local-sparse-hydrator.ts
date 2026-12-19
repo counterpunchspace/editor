@@ -387,6 +387,52 @@ export class LocalSparseHydrator {
         );
     }
 
+    /**
+     * Synchronously hydrate `glyphNames` and their reverse/forward write closure
+     * directly from `SHARED_WORKER_FONT` in shared WASM memory. Used as a
+     * zero-latency safety net before local writes so editing a local sparse font
+     * is never refused for non-resident dependents.
+     */
+    ensureHydratedSync(glyphNames: string[]): string[] {
+        if (this.disposed || this.allHydrated || !glyphNames.length) {
+            return [];
+        }
+        const bridge = window.patchSyncEngine;
+        if (
+            !bridge ||
+            typeof bridge.hydrateLocalGlyphsFromSharedWorker !== 'function'
+        ) {
+            return [];
+        }
+        const closureNames = computeLocalWorkingSetNames(
+            this.bootstrap,
+            glyphNames,
+            undefined,
+            true
+        );
+        const pairs: Array<{ glyphId: string; glyphName: string }> = [];
+        for (const name of closureNames) {
+            const glyphId = this.bootstrap.glyphIdByName.get(name);
+            if (glyphId && this.isGlyphDocumentMissing(bridge, glyphId)) {
+                pairs.push({ glyphId, glyphName: name });
+            }
+        }
+        if (!pairs.length) {
+            return [];
+        }
+        const encodedShards = bridge.hydrateLocalGlyphsFromSharedWorker(pairs);
+        if (!encodedShards?.length) {
+            return [];
+        }
+        const catchUpBatch = encodedShards.map(({ documentId, bytes }) => ({
+            documentId,
+            update: bytes.slice()
+        }));
+        window.windowSync?.broadcastDocumentCatchUpBatch?.(catchUpBatch);
+        broadcastBridgeSparseResidency(bridge, false);
+        return pairs.map((p) => p.glyphName);
+    }
+
     async ensureHydrated(input: {
         text?: string;
         glyphNames?: string[];

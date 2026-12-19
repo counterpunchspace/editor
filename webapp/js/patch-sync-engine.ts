@@ -5623,30 +5623,64 @@ export class PatchSyncEngine {
         newVal?: unknown
     ): void {
         if (!this._sparseSession || path.length === 0) return;
+        const fm =
+            typeof window !== 'undefined' ? window.fontManager : undefined;
+        const isCloud = fm?.currentFont?.isCloudBacked?.() === true;
+        const unavailableSuffix = isCloud
+            ? 'are still on the server'
+            : 'are still loading';
         if (path[0] === 'glyphs' && path[1]) {
             const glyphName = String(path[1]);
-            const blockers = this.listSparseWriteBlockers([glyphName]);
+            let blockers = this.listSparseWriteBlockers([glyphName]);
+            if (blockers.length && fm?.isLocalSparseFont?.() === true) {
+                fm.hydrateLocalGlyphsSyncForWrite?.([glyphName, ...blockers]);
+                blockers = this.listSparseWriteBlockers([glyphName]);
+            }
             if (blockers.length) {
+                if (
+                    fm?.usesLocalSparseHydration?.() ??
+                    fm?.isLocalSparseFont?.()
+                ) {
+                    void fm?.ensureLocalGlyphsHydrated?.([
+                        glyphName,
+                        ...blockers
+                    ]);
+                }
                 throw new Error(
-                    `“${glyphName}” cannot be edited yet: glyphs that depend on it are still on the server (${blockers.slice(0, 5).join(', ')}${blockers.length > 5 ? ', …' : ''}).`
+                    `“${glyphName}” cannot be edited yet: glyphs that depend on it ${unavailableSuffix} (${blockers.slice(0, 5).join(', ')}${blockers.length > 5 ? ', …' : ''}).`
                 );
             }
             return;
         }
-        const { kind, blockerGlyphIds } =
+        let { kind, blockerGlyphIds } =
             this._listSparseKerningWriteBlockerGlyphIds(path, oldVal, newVal);
+        if (blockerGlyphIds.length && fm?.isLocalSparseFont?.() === true) {
+            const names = blockerGlyphIds.map(
+                (id) => this._catalogGlyphName(id) || id
+            );
+            fm.hydrateLocalGlyphsSyncForWrite?.(names);
+            ({ kind, blockerGlyphIds } =
+                this._listSparseKerningWriteBlockerGlyphIds(
+                    path,
+                    oldVal,
+                    newVal
+                ));
+        }
         if (!blockerGlyphIds.length) return;
         const list = blockerGlyphIds.map(
             (id) => this._catalogGlyphName(id) || id
         );
+        if (fm?.usesLocalSparseHydration?.() ?? fm?.isLocalSparseFont?.()) {
+            void fm?.ensureLocalGlyphsHydrated?.(list);
+        }
         if (kind === 'kerning') {
             throw new Error(
-                `Kerning cannot be edited yet: ligature glyphs that depend on this pair are still on the server (${list.slice(0, 5).join(', ')}${list.length > 5 ? ', …' : ''}).`
+                `Kerning cannot be edited yet: ligature glyphs that depend on this pair ${unavailableSuffix} (${list.slice(0, 5).join(', ')}${list.length > 5 ? ', …' : ''}).`
             );
         }
         if (kind === 'kern-groups') {
             throw new Error(
-                `Kerning groups cannot be edited yet: glyphs that depend on them are still on the server (${list.slice(0, 5).join(', ')}${list.length > 5 ? ', …' : ''}).`
+                `Kerning groups cannot be edited yet: glyphs that depend on them ${unavailableSuffix} (${list.slice(0, 5).join(', ')}${list.length > 5 ? ', …' : ''}).`
             );
         }
     }
@@ -8059,21 +8093,60 @@ export class PatchSyncEngine {
         doc: Y.Doc,
         options?: { ignoreCatalogTombstone?: boolean }
     ): string[] {
-        const fontJsonCatalog = this._docView()
-            ? catalogFromCoreJson(this._docView() as Record<string, unknown>)
-                  ?.glyphCatalog
-            : undefined;
-        let catalog = fontJsonCatalog;
-        if (!catalog) {
-            const liveCatalog = this._readTopLevelJsonFromY(
-                CORE_GLYPH_CATALOG_KEY
-            );
-            catalog = isPlainRecord(liveCatalog)
-                ? catalogFromCoreJson({
-                      [CORE_GLYPH_CATALOG_KEY]: liveCatalog
-                  })?.glyphCatalog
-                : undefined;
-        }
+        const readCatalogEntry = (
+            id: string
+        ): { name?: string; deleted?: boolean } | null => {
+            const docView = this._docView() as Record<string, unknown> | null;
+            if (docView) {
+                const topCatalog = docView[CORE_GLYPH_CATALOG_KEY] as
+                    | Record<string, { name?: unknown; deleted?: unknown }>
+                    | undefined;
+                const raw =
+                    topCatalog && typeof topCatalog === 'object'
+                        ? topCatalog[id]
+                        : (
+                              (
+                                  docView.format_specific as
+                                      Record<string, unknown> | undefined
+                              )?.[CLOUD_PLUGIN_OWNED_KEY] as
+                                  | {
+                                        glyphCatalog?: Record<
+                                            string,
+                                            {
+                                                name?: unknown;
+                                                deleted?: unknown;
+                                            }
+                                        >;
+                                    }
+                                  | undefined
+                          )?.glyphCatalog?.[id];
+                if (raw && typeof raw === 'object') {
+                    return {
+                        name:
+                            typeof raw.name === 'string' ? raw.name : undefined,
+                        deleted: raw.deleted === true
+                    };
+                }
+            }
+            const yEntry = this._catalogYEntry(id);
+            if (!yEntry) return null;
+            if (yEntry instanceof Y.Map) {
+                const rawName = yEntry.get('name');
+                return {
+                    name: typeof rawName === 'string' ? rawName : undefined,
+                    deleted: yEntry.get('deleted') === true
+                };
+            }
+            if (typeof yEntry === 'object') {
+                const rec = yEntry as { name?: unknown; deleted?: unknown };
+                return {
+                    name: typeof rec.name === 'string' ? rec.name : undefined,
+                    deleted: rec.deleted === true
+                };
+            }
+            return null;
+        };
+        const catalogEntry = readCatalogEntry(glyphId);
         const unblockFreedNames = (namesToUnblock: Set<string>): string[] => {
             const unblockedNames: string[] = [];
             for (const freedName of namesToUnblock) {
@@ -8081,7 +8154,7 @@ export class PatchSyncEngine {
                 for (const [candidateId, shard] of this._glyphShards) {
                     if (
                         candidateId === glyphId ||
-                        isCatalogTombstone(catalog, candidateId) ||
+                        readCatalogEntry(candidateId)?.deleted === true ||
                         this._pendingDestroyedGlyphIds.has(candidateId)
                     )
                         continue;
@@ -8133,7 +8206,7 @@ export class PatchSyncEngine {
         };
         if (
             (!options?.ignoreCatalogTombstone &&
-                isCatalogTombstone(catalog, glyphId)) ||
+                catalogEntry?.deleted === true) ||
             this._pendingDestroyedGlyphIds.has(glyphId)
         ) {
             return releaseAllOwnedNames();
@@ -8145,7 +8218,6 @@ export class PatchSyncEngine {
         const nameValue = glyphMap.get('name');
         const docName =
             typeof nameValue === 'string' && nameValue ? nameValue : null;
-        const catalogEntry = catalog?.[glyphId];
         const catalogName =
             catalogEntry &&
             catalogEntry.deleted !== true &&
@@ -8181,13 +8253,14 @@ export class PatchSyncEngine {
                 typeof holderDocName === 'string' &&
                 holderDocName.length > 0 &&
                 holderDocName !== name;
+            const holderCatalogEntry = readCatalogEntry(holder);
             const holderRetired =
-                isCatalogTombstone(catalog, holder) ||
+                holderCatalogEntry?.deleted === true ||
                 this._pendingDestroyedGlyphIds.has(holder);
             const catalogPrefersIncoming =
-                catalog?.[glyphId]?.deleted !== true &&
-                catalog?.[glyphId]?.name === name &&
-                (holderRetired || catalog?.[holder]?.name !== name);
+                catalogEntry?.deleted !== true &&
+                catalogEntry?.name === name &&
+                (holderRetired || holderCatalogEntry?.name !== name);
             if (!holderMovedAway && !holderRetired && !catalogPrefersIncoming)
                 blocked = true;
             else {
@@ -10852,14 +10925,25 @@ export class PatchSyncEngine {
         this._remoteAfterSyncBatch = batch;
         // A linked window's commit arrives here as one packet per document;
         // main projects the catalog and font-deps for it once, not per packet.
+        // Also defer `_emitAfterSync` across the whole batch so catch-up
+        // batches rebuild the Font model once instead of once per glyph.
         this._catalogDeferDepth += 1;
+        this.beginDeferredAfterSync();
         try {
             fn();
         } finally {
             this._releaseCatalogDefer();
             this._remoteAfterSyncBatch = null;
-            if (batch.pending)
+            if (batch.pending) {
+                this._afterSyncSkipped = false;
+                this._afterSyncDeferDepth = Math.max(
+                    0,
+                    this._afterSyncDeferDepth - 1
+                );
                 this._runAfterSyncRebuild('remote-update', batch.entries);
+            } else {
+                this.endDeferredAfterSync();
+            }
         }
     }
     /** End one catalog-defer window; the last one writes what was queued. */
@@ -15769,13 +15853,23 @@ export class PatchSyncEngine {
         }
         // Prefer glyphOrder over Y.Map insertion order so newly added glyphs
         // land next to their namesake instead of at the end of the array.
-        const glyphOrder = this.fontMap.get('glyphOrder');
-        const orderedGlyphNames: string[] =
-            glyphOrder instanceof Y.Array
-                ? glyphOrder.toArray().map(String)
-                : [];
+        // Read `fontRecord.glyphOrder` when already synced to avoid marshaling
+        // the entire `Y.Array` across WASM on every newly hydrated glyph.
+        let orderedGlyphNames: string[];
+        if (
+            Array.isArray(fontRecord.glyphOrder) &&
+            fontRecord.glyphOrder.length > 0
+        ) {
+            orderedGlyphNames = fontRecord.glyphOrder as string[];
+        } else {
+            const glyphOrder = this.fontMap.get('glyphOrder');
+            orderedGlyphNames =
+                glyphOrder instanceof Y.Array
+                    ? glyphOrder.toArray().map(String)
+                    : [];
+        }
         if (orderedGlyphNames.length === 0)
-            orderedGlyphNames.push(...this._glyphIdByName.keys());
+            orderedGlyphNames = [...this._glyphIdByName.keys()];
         const glyphOrderIndex = orderedGlyphNames.indexOf(glyphName);
         if (glyphOrderIndex < 0) {
             glyphs.push(glyphSnapshot);

@@ -2526,9 +2526,11 @@ pub fn doc_calculate_outline_compatibility(
     with_doc_mut_result(handle, || "null".to_string(), |doc| {
         let res = doc
             .with_layer(|layer| {
-                layer
-                    .get_glyph(glyph_name)
-                    .map(counterpunch_core::preflight::calculate_outline_compatibility)
+                layer.get_glyph(glyph_name).map(|glyph| {
+                    counterpunch_core::preflight::calculate_outline_compatibility_for_layer(
+                        layer, glyph,
+                    )
+                })
             })
             .map_err(err_to_js)?;
         serde_json::to_string(&res).map_err(err_to_js)
@@ -3881,7 +3883,7 @@ pub fn yrs_glyph_doc_to_rust_doc(
     // `Arc<Glyph>` at `strong_count == 1` during `attach_glyph_format_specific` (zero
     // double-clone!).
     let unified = SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed);
-    let published_pre_strip = if unified {
+    let _published_pre_strip = if unified {
         let stripped = with_doc_mut(doc_handle, |doc| {
             doc.strip_glyph_non_compile_format_specific(glyph_idx)
         })
@@ -4054,7 +4056,7 @@ fn yrs_drawing_to_rust_doc_str(
     .flatten() else {
         return Ok(false);
     };
-    let published_stripped = if unified && stripped_any && fs_ymap.is_some() {
+    let _published_stripped = if unified && stripped_any && fs_ymap.is_some() {
         publish_doc_glyph_to_shared_active_font(doc_handle, glyph_idx)
     } else {
         false

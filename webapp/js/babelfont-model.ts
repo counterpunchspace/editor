@@ -71,6 +71,11 @@ import {
     strokeJoinNameToCode
 } from './path-stroke';
 import { runBridgeTransaction } from './bridge-transaction';
+import {
+    readPathPenData,
+    syncPenPointsForNodeMutation,
+    writePathPenDataToFormatSpecific
+} from './pen-engine';
 
 export {
     FIP001_BOOLEAN_KEY,
@@ -4050,12 +4055,42 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                     closedChange.nextClosed
                 );
             }
+            this._syncPenPointsAfterNodeMutation(
+                oldNodes,
+                closedChange
+                    ? Boolean(closedChange.oldClosed)
+                    : Boolean(this.data.closed),
+                nextNodes,
+                closedChange
+                    ? Boolean(closedChange.nextClosed)
+                    : Boolean(this.data.closed)
+            );
         } catch (error) {
             this.data.nodes = oldNodes;
             if (closedChange) this.data.closed = closedChange.oldClosed;
             this._nodeWrappers = null;
             throw error;
         }
+    }
+    private _syncPenPointsAfterNodeMutation(
+        oldNodes: Babelfont.Node[],
+        oldClosed: boolean,
+        nextNodes: Babelfont.Node[],
+        nextClosed: boolean
+    ): void {
+        const fs = this.data.format_specific as
+            Record<string, unknown> | undefined;
+        const penData = readPathPenData(fs);
+        if (!penData) return;
+        const nextPenData = syncPenPointsForNodeMutation(
+            penData,
+            oldNodes,
+            oldClosed,
+            nextNodes,
+            nextClosed
+        );
+        const nextFs = writePathPenDataToFormatSpecific(fs, nextPenData);
+        setFormatSpecificValue(this, nextFs);
     }
     private _recordNodeSpliceAndRecompute(
         oldNodes: Babelfont.Node[],
@@ -4069,6 +4104,12 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 oldNodes,
                 nodeArray,
                 this
+            );
+            this._syncPenPointsAfterNodeMutation(
+                oldNodes,
+                Boolean(this.data.closed),
+                nodeArray,
+                Boolean(this.data.closed)
             );
         } catch (error) {
             rollback();
@@ -4125,6 +4166,12 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                         }
                         this.data.closed = nextClosed;
                         recordAndMarkDirty(this, 'closed', old, nextClosed);
+                        this._syncPenPointsAfterNodeMutation(
+                            oldNodes,
+                            Boolean(old),
+                            nodesChanged ? normalizedNodes : oldNodes,
+                            nextClosed
+                        );
                     } catch (error) {
                         if (nodesChanged) {
                             this.data.nodes = oldNodes;

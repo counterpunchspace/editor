@@ -4659,6 +4659,7 @@ fn apply_expand_strokes_and_booleans(
     counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
         .apply(font)
         .map_err(|e| JsValue::from_str(&format!("ExpandStrokes failed: {:?}", e)))?;
+    counterpunch_core::inktrap::apply_inktraps_to_font(font);
     if !check_has_boolean || font_has_fip001_boolean(font) {
         Fip001Boolean
             .apply(font)
@@ -6243,6 +6244,7 @@ fn compile_and_splice_mini_font(
     counterpunch_core::expand_strokes::ExpandStrokes::new(Vec::new())
         .apply(&mut mini_font)
         .ok()?;
+    counterpunch_core::inktrap::apply_inktraps_to_font(&mut mini_font);
     drop_incompatible_paths_and_components_inner(&mut mini_font, options).ok()?;
     // Match `apply_filter_pipeline_inner`: run `GlyphsData` unconditionally
     // even when `dont_use_production_names` is true so `Unknown`-category marks
@@ -12377,6 +12379,11 @@ pub fn evaluate_pen_point_handles_json(path_json: &str) -> Result<String, JsValu
 pub fn evaluate_pen_path_json(input_json: &str) -> Result<String, JsValue> {
     counterpunch_core::pen::evaluate_pen_path_json(input_json)
         .map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
+pub fn evaluate_inktraps_json(input_json: &str) -> String {
+    counterpunch_core::inktrap::evaluate_inktraps_json(input_json)
 }
 
 #[wasm_bindgen]

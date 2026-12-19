@@ -4273,6 +4273,12 @@ class FontManager {
         }
         return null;
     }
+    hydrateLocalGlyphsSyncForWrite(names: string[]): string[] {
+        if (!this.localSparseHydrator?.isActive() || !names.length) return [];
+        const hydrated = this.localSparseHydrator.ensureHydratedSync(names);
+        if (hydrated.length) this._sparseHydrationSetVersion += 1;
+        return hydrated;
+    }
     async ensureLocalGlyphsHydrated(names: string[]): Promise<void> {
         if (!names.length) return;
         if (this.localSparseHydrator?.isActive()) {
@@ -5177,13 +5183,11 @@ class FontManager {
                 glyphsToInclude =
                     this.constrainSubsetToHydratedGlyphs(glyphsToInclude);
             }
-            if (
-                !(
-                    subsetAlreadyConstrained &&
-                    recompileSubsetKey !== null &&
-                    recompileSubsetKey === this.editingSubsetSnapshotKey
-                )
-            ) {
+            if (!(
+                subsetAlreadyConstrained &&
+                recompileSubsetKey !== null &&
+                recompileSubsetKey === this.editingSubsetSnapshotKey
+            )) {
                 this.updateEditingSubsetSnapshot(glyphsToInclude);
             }
             this.notifyActiveEditorGlyphRoom();
@@ -5327,15 +5331,17 @@ class FontManager {
                     // PREVIEW_OVERLAY slot holds both (live preview wins per
                     // glyphName/layerId) without compileFilterOverlay wiping
                     // the staged live preview (CW-263).
-                    const materializedLive = materializeMixedFusedPreviewOverlay(
-                        livePreviewForFilterMerge,
-                        (targets) =>
-                            this.collectChangedDrawingUpdatesFromTargets(
-                                targets
-                            ),
-                        (layerData) => this.normalizeDrawingForRust(layerData),
-                        true
-                    );
+                    const materializedLive =
+                        materializeMixedFusedPreviewOverlay(
+                            livePreviewForFilterMerge,
+                            (targets) =>
+                                this.collectChangedDrawingUpdatesFromTargets(
+                                    targets
+                                ),
+                            (layerData) =>
+                                this.normalizeDrawingForRust(layerData),
+                            true
+                        );
                     const filterBase = mergeFusedPreviewOverlay(null, {
                         layerUpdates: compileFilters.drawingUpdates.map(
                             (update) => ({
