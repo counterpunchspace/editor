@@ -35743,7 +35743,7 @@ test.describe('cloud collaboration fuzz', () => {
                         const tre = w.glyphCanvas?.textRunEditor;
                         if (!tre?.hb) return { skipped: true as const };
                         const origText = tre.textBuffer ?? '';
-                        tre.setText('ä');
+                        tre.setTextBuffer?.('ä');
                         await w.fontManager?.recompileEditingFont?.();
                         const shapeÄ = (): string | null => {
                             const b: Uint8Array | null =
@@ -35952,7 +35952,9 @@ test.describe('cloud collaboration fuzz', () => {
                         } finally {
                             await inviteePage.evaluate(async (text) => {
                                 const w = window as any;
-                                w.glyphCanvas?.textRunEditor?.setText?.(text);
+                                w.glyphCanvas?.textRunEditor?.setTextBuffer?.(
+                                    text
+                                );
                                 await w.fontManager?.recompileEditingFont?.();
                             }, iWarm.origText || FUZZ_TEXT);
                         }
