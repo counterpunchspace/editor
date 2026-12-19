@@ -8158,7 +8158,8 @@ test.describe('cloud collaboration fuzz', () => {
                                                 bridge?.listLiveCatalogGlyphNames?.() ??
                                                 [];
                                             const order: string[] =
-                                                font?.glyphOrder ?? [];
+                                                bridge?.getFontJsonSnapshot?.()
+                                                    ?.glyphOrder ?? [];
                                             return {
                                                 inModel: Boolean(g),
                                                 inCatalog:
