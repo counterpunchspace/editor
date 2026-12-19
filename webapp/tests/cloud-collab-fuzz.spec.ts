@@ -34022,7 +34022,31 @@ test.describe('cloud collaboration fuzz', () => {
                     w.currentFontModel.deleteGlyphs([name]);
                     await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                 }, negZeroGlyph);
-                await expectPresence('FH-111 cleanup', [false], [negZeroGlyph]);
+                await expect
+                    .poll(
+                        async () =>
+                            Promise.all(
+                                windows.map((win) =>
+                                    win.page.evaluate(
+                                        (name) =>
+                                            Boolean(
+                                                (
+                                                    window as any
+                                                ).currentFontModel?.findGlyph?.(
+                                                    name
+                                                )
+                                            ),
+                                        negZeroGlyph
+                                    )
+                                )
+                            ),
+                        {
+                            timeout: 20000,
+                            intervals: [25, 50, 100, 200],
+                            message: `FH-111 cleanup: ${negZeroGlyph} deleted across all 5 windows`
+                        }
+                    )
+                    .toEqual(windows.map(() => false));
             }
 
             // FG-1 (CC-1): concurrent os2_panose writes from M and offline O2
