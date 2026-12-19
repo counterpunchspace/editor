@@ -444,4 +444,159 @@ describe('linked-window packets for a document not loaded here', () => {
             sync.destroy?.();
         }
     });
+
+    it('CT-133: catalog tombstone drops deleted glyphs from linked window model even when glyphOrder still lists them and glyph shards are still non-empty', () => {
+        const { PatchSyncEngine } = require('../js/patch-sync-engine');
+        const fontData = {
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    kerning: {}
+                }
+            ],
+            instances: [],
+            glyphs: [
+                {
+                    id: 'g-live',
+                    name: 'a',
+                    codepoints: [97],
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    id: 'g-swap-a',
+                    name: 'fuzz.sparse_swap_a',
+                    codepoints: [],
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 410,
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    id: 'g-swap-b',
+                    name: 'fuzz.sparse_swap_b',
+                    codepoints: [],
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 520,
+                            shapes: []
+                        }
+                    ]
+                }
+            ],
+            glyphCatalog: {
+                'g-live': { glyphId: 'g-live', name: 'a', codepoints: [97] },
+                'g-swap-a': {
+                    glyphId: 'g-swap-a',
+                    name: 'fuzz.sparse_swap_a',
+                    codepoints: []
+                },
+                'g-swap-b': {
+                    glyphId: 'g-swap-b',
+                    name: 'fuzz.sparse_swap_b',
+                    codepoints: []
+                }
+            },
+            features: { features: [], prefixes: {}, classes: {} }
+        };
+
+        const main = new PatchSyncEngine('main-ct133');
+        main.initFromJson(JSON.parse(JSON.stringify(fontData)));
+        const linked = new PatchSyncEngine('linked-ct133');
+        linked.applyDocumentSetState(main.encodeDocumentSet());
+
+        const unloaded = [];
+        linked._workerDocumentUnloadCallback = (ids) => unloaded.push(...ids);
+
+        try {
+            // Confirm both swap glyphs start modeled and resident on linked.
+            expect(
+                linked
+                    .getDocView()
+                    .glyphs.map((g) => g.name)
+                    .sort()
+            ).toEqual(['a', 'fuzz.sparse_swap_a', 'fuzz.sparse_swap_b']);
+            expect(linked.hasResidentGlyphDocument('glyph:g-swap-a')).toBe(
+                true
+            );
+            expect(linked.hasResidentGlyphDocument('glyph:g-swap-b')).toBe(
+                true
+            );
+
+            // Simulate remote catalog:* tombstones arriving while font-core's
+            // glyphOrder still lists fuzz.sparse_swap_a / fuzz.sparse_swap_b
+            // and the glyph shards themselves have not yet received their
+            // deletion deltas (still non-empty in Y.Doc).
+            const relayed = [];
+            main.onLocalUpdate((update, message, _entries, docId) => {
+                relayed.push({ update, message, docId });
+            });
+            main.syncCloudOwnedProjection({
+                glyphCatalog: {
+                    'g-live': {
+                        glyphId: 'g-live',
+                        name: 'a',
+                        codepoints: [97]
+                    },
+                    'g-swap-a': {
+                        glyphId: 'g-swap-a',
+                        name: 'fuzz.sparse_swap_a',
+                        codepoints: [],
+                        deleted: true
+                    },
+                    'g-swap-b': {
+                        glyphId: 'g-swap-b',
+                        name: 'fuzz.sparse_swap_b',
+                        codepoints: [],
+                        deleted: true
+                    }
+                },
+                codepointIndex: { 97: ['g-live'] }
+            });
+            expect(relayed.length).toBeGreaterThan(0);
+            for (const packet of relayed) {
+                linked.applyRemoteUpdate(
+                    packet.update,
+                    undefined,
+                    packet.message ? [packet.message] : undefined,
+                    packet.docId
+                );
+            }
+
+            // Linked model must immediately drop both tombstoned glyphs while
+            // keeping the live glyph intact.
+            expect(linked.getDocView().glyphs.map((g) => g.name)).toEqual([
+                'a'
+            ]);
+            // Tombstoned shards are evicted once no longer modeled.
+            expect(linked.hasResidentGlyphDocument('glyph:g-swap-a')).toBe(
+                false
+            );
+            expect(linked.hasResidentGlyphDocument('glyph:g-swap-b')).toBe(
+                false
+            );
+            expect(unloaded).toEqual(
+                expect.arrayContaining(['glyph:g-swap-a', 'glyph:g-swap-b'])
+            );
+        } finally {
+            main.destroy();
+            linked.destroy();
+        }
+    });
 });

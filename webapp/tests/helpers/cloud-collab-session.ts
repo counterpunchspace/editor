@@ -93,6 +93,11 @@ export async function attachCloudCollabCookies(
     context: BrowserContext,
     session: CloudCollabUserSession
 ): Promise<void> {
+    if (LOCAL_WEBSITE_ORIGIN !== 'https://localhost:8788') {
+        await context.addInitScript((origin) => {
+            (window as any).__COUNTERPUNCH_LOCAL_WEBSITE_URL__ = origin;
+        }, LOCAL_WEBSITE_ORIGIN);
+    }
     await context.addCookies([
         {
             name: 'editor_session',

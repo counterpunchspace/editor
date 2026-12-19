@@ -6127,7 +6127,14 @@ export class PatchSyncEngine {
                 const glyphMapAfter = doc.getMap('glyph');
                 hasGlyphDataAfter =
                     glyphMapAfter instanceof Y.Map && glyphMapAfter.size > 0;
-                if (hadGlyphDataBefore && !hasGlyphDataAfter) {
+                const stillModeled = this._isGlyphModeledInFontJson(
+                    glyphId,
+                    glyphNameBefore
+                );
+                if (
+                    !hasGlyphDataAfter &&
+                    (hadGlyphDataBefore || stillModeled)
+                ) {
                     this._rebuildGlyphNameIndexFromDocs();
                     this._removeEmptiedGlyphFromFontJson(
                         glyphId,
@@ -8236,11 +8243,9 @@ export class PatchSyncEngine {
         const fontRecord = this._docView() as Record<string, unknown> | null;
         if (!fontRecord || !Array.isArray(fontRecord.glyphs)) return;
         const catalog = catalogFromCoreJson(fontRecord)?.glyphCatalog;
-        const glyphOrder = this.fontMap.get('glyphOrder');
-        if (!catalog || !(glyphOrder instanceof Y.Array) || !glyphOrder.length)
-            return;
-        const ordered = new Set(glyphOrder.toArray().map(String));
+        if (!catalog) return;
         const glyphs = fontRecord.glyphs as Unsafe[];
+        const droppedNames: string[] = [];
         for (let index = glyphs.length - 1; index >= 0; index -= 1) {
             const name =
                 typeof glyphs[index]?.name === 'string'
@@ -8249,14 +8254,14 @@ export class PatchSyncEngine {
             const glyphId =
                 (typeof glyphs[index]?.id === 'string' && glyphs[index].id) ||
                 this._glyphIdByName.get(name);
-            if (
-                glyphId &&
-                !ordered.has(name) &&
-                isCatalogTombstone(catalog, String(glyphId))
-            ) {
+            if (glyphId && isCatalogTombstone(catalog, String(glyphId))) {
                 spliceArrayDiscard(glyphs, index, 1);
                 this._invalidateFontJsonGlyphIndex();
+                if (name) droppedNames.push(name);
             }
+        }
+        if (droppedNames.length > 0) {
+            this._noteGlyphModelRebuilt(droppedNames);
         }
     }
     private _dropDeletedGlyphNamesFromIndex(): void {
@@ -14173,7 +14178,15 @@ export class PatchSyncEngine {
                     );
                     this._workerDocumentUnloadCallback?.([evictedDocId]);
                 }
-            } else if (resolvedDocumentId.startsWith('catalog:')) {
+            } else if (
+                resolvedDocumentId.startsWith('catalog:') ||
+                (resolvedDocumentId === FONT_CORE_DOCUMENT_ID &&
+                    effectiveRemoteEntries.some((entry) =>
+                        String(entry.path || '').startsWith(
+                            CORE_GLYPH_CATALOG_KEY
+                        )
+                    ))
+            ) {
                 // PM-153: When catalog:0 marks a resident glyph shard deleted
                 // (including delete+recreate under the same name, where glyphOrder
                 // still contains the name), tear down the tombstoned shard so it
@@ -15084,6 +15097,7 @@ export class PatchSyncEngine {
         };
         for (const glyphName of orderedGlyphNames) {
             const glyphId = this._glyphIdByName.get(glyphName);
+            if (glyphId && isCatalogTombstone(liveCatalog, glyphId)) continue;
             const existingGlyph = needsExistingScan
                 ? findExistingGlyph(glyphName, glyphId)
                 : undefined;
@@ -15138,6 +15152,7 @@ export class PatchSyncEngine {
                     fallbackExisting &&
                     (!existingId ||
                         (!dropGlyphIds.has(existingId) &&
+                            !isCatalogTombstone(liveCatalog, existingId) &&
                             !reconstructedIds.has(existingId)))
                 ) {
                     reconstructed.push({
