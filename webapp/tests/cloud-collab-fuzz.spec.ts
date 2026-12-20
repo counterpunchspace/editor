@@ -39162,7 +39162,8 @@ test.describe('cloud collaboration fuzz', () => {
                                             Number(nodes[ni].x) === 560 &&
                                             Number(nodes[ni].y) === 180
                                         ) {
-                                            path.setNodePosition(ni, 570, 190);
+                                            nodes[ni].x = 570;
+                                            nodes[ni].y = 190;
                                             nudged = true;
                                             break;
                                         }
