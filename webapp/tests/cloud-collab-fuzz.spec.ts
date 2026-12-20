@@ -30834,12 +30834,58 @@ test.describe('cloud collaboration fuzz', () => {
                     // Wait for M's redo (rev N+2) to actually publish and settle
                     // on O2 — otherwise n0X === varSetup.n0X + 10 can match M's
                     // pre-undo rev N and race O2's nudge against M's redo via LWW.
-                    await mainPage.evaluate(async () => {
+                    const mRedoPRev = await mainPage.evaluate(async () => {
                         const b = (window as any).patchSyncEngine;
                         b?._cloudHold?.flushAll?.();
                         await b?.waitForPendingCloudCommits?.();
+                        const docId = b?.glyphDocumentIdForName?.('p');
+                        const glyphId =
+                            typeof docId === 'string' &&
+                            docId.startsWith('glyph:')
+                                ? docId.slice('glyph:'.length)
+                                : null;
+                        return glyphId
+                            ? (b?.getLocalGlyphRevision?.(glyphId) ??
+                                  b?.fontMap
+                                      ?.get?.('glyphRevisions')
+                                      ?.get?.(glyphId) ??
+                                  null)
+                            : null;
                     });
                     await waitForCloudLiveIdle(mainPage);
+                    if (mRedoPRev) {
+                        await expect
+                            .poll(
+                                () =>
+                                    reopenedSecond.evaluate((expectedRev) => {
+                                        const b = (window as any)
+                                            .patchSyncEngine;
+                                        const docId =
+                                            b?.glyphDocumentIdForName?.('p');
+                                        const glyphId =
+                                            typeof docId === 'string' &&
+                                            docId.startsWith('glyph:')
+                                                ? docId.slice('glyph:'.length)
+                                                : null;
+                                        const seen = glyphId
+                                            ? (b?.getLocalGlyphRevision?.(
+                                                  glyphId
+                                              ) ??
+                                              b?.fontMap
+                                                  ?.get?.('glyphRevisions')
+                                                  ?.get?.(glyphId) ??
+                                              null)
+                                            : null;
+                                        return seen === expectedRev;
+                                    }, mRedoPRev),
+                                {
+                                    timeout: 30000,
+                                    intervals: [25, 50, 100],
+                                    message: `FH-41c: O2 received M redo revision ${mRedoPRev} on p before O2 nudge`
+                                }
+                            )
+                            .toBe(true);
+                    }
                     await waitForCloudLiveIdle(reopenedSecond);
 
                     await reopenedSecond.evaluate(
