@@ -5,6 +5,7 @@ import {
     deriveGlyphNamesFromPaths,
     getDrawingTouchKey,
     getPathSegments,
+    historyReplayValue,
     isKerningGroupPath,
     isSidebearingKeyMetadataPath,
     isStationKerningPath,
@@ -14,6 +15,7 @@ import {
     type HistoryStackItem,
     type WorkerReplayTarget
 } from './change-log';
+import { isRecord } from './type-guards';
 import type { CompileEditStamp } from './edit-intent';
 import {
     FONT_DEPS_ENTRY_PATH,
@@ -542,14 +544,47 @@ const OVERVIEW_OUTLINE_UNAFFECTED_STATION_FIELDS = new Set([
     'format_specific'
 ]);
 
-function pathTouchesInktrapFormatSpecific(segments: string[]): boolean {
-    if (segments[0] !== 'format_specific' || segments.length < 2) return false;
-    const rest = segments.slice(1).join('.');
+function formatSpecificObjectTouchesInktrap(value: unknown): boolean {
+    if (!isRecord(value)) return false;
     return (
-        rest === 'com.counterpunch.inktraps' ||
-        rest.startsWith('com.counterpunch.inktraps.') ||
-        rest === 'com.schriftgestalt.Glyphs.userData' ||
-        rest.startsWith('com.schriftgestalt.Glyphs.userData.')
+        Object.prototype.hasOwnProperty.call(
+            value,
+            'com.counterpunch.inktraps'
+        ) ||
+        Object.prototype.hasOwnProperty.call(
+            value,
+            'com.schriftgestalt.Glyphs.userData'
+        )
+    );
+}
+
+function entryTouchesInktrapFormatSpecific(
+    segments: string[],
+    entry: ChangeLogEntry
+): boolean {
+    if (segments[0] !== 'format_specific') return false;
+    if (segments.length >= 2) {
+        const rest = segments.slice(1).join('.');
+        return (
+            rest === 'com.counterpunch.inktraps' ||
+            rest.startsWith('com.counterpunch.inktraps.') ||
+            rest === 'com.schriftgestalt.Glyphs.userData' ||
+            rest.startsWith('com.schriftgestalt.Glyphs.userData.')
+        );
+    }
+    // PM-310: Whole-object `font.format_specific = fs` assignments (including
+    // `setInktrapConfig` and remote `font-core` syncedEntries) emit
+    // `path === 'format_specific'` (`segments.length === 1`). Treat as
+    // inktrap-affecting unless both sides are inspectable objects and neither
+    // carries inktrap keys.
+    const oldVal = historyReplayValue(entry, 'undo');
+    const newVal = historyReplayValue(entry, 'redo');
+    const oldObj = isRecord(oldVal) ? oldVal : null;
+    const newObj = isRecord(newVal) ? newVal : null;
+    if (!oldObj && !newObj) return true;
+    return (
+        formatSpecificObjectTouchesInktrap(oldObj) ||
+        formatSpecificObjectTouchesInktrap(newObj)
     );
 }
 
@@ -569,12 +604,13 @@ export function isOverviewOutlineUnaffectedEntry(
     if (isStationKerningPath(path) || isKerningGroupPath(path)) return true;
     const segments = getPathSegments(path);
     if (!segments.length) return false;
-    // PM-296: Automatic Inktraps settings live under font `format_specific`
-    // (`com.counterpunch.inktraps` / `com.schriftgestalt.Glyphs.userData`) and
-    // directly change compiled glyph outlines on overview & canvas.
+    // PM-296 / PM-310: Automatic Inktraps settings live under font
+    // `format_specific` (`com.counterpunch.inktraps` /
+    // `com.schriftgestalt.Glyphs.userData`) and directly change compiled glyph
+    // outlines on overview & canvas.
     if (
         segments[0] === 'format_specific' &&
-        pathTouchesInktrapFormatSpecific(segments)
+        entryTouchesInktrapFormatSpecific(segments, entry)
     )
         return false;
     if (OVERVIEW_OUTLINE_UNAFFECTED_ROOTS.has(segments[0])) return true;
