@@ -2238,7 +2238,6 @@ pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Resul
     }
 
     if !needs_probe_fallback {
-        let mut live_glyph_count = 0usize;
         let mut live_name_count = 0usize;
         let mut live_nonempty_name_count = 0usize;
         let mut deleted_name_count = 0usize;
@@ -2247,19 +2246,21 @@ pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Resul
                 if is_name {
                     deleted_name_count += 1;
                 }
-            } else {
-                live_glyph_count += 1;
-                if is_name {
-                    live_name_count += 1;
-                    if is_nonempty_str {
-                        live_nonempty_name_count += 1;
-                    }
+            } else if is_name {
+                live_name_count += 1;
+                if is_nonempty_str {
+                    live_nonempty_name_count += 1;
                 }
             }
         }
         if live_name_count <= 1 {
             let has_name = live_nonempty_name_count > 0;
-            let is_complete_deleted_glyph = live_glyph_count == 0 && deleted_name_count > 0;
+            // CT-162: A deleted glyph whose `"name"` was removed concurrently with
+            // another collaborator setting a non-`"name"` key (e.g. `production_name`)
+            // still has a complete, gap-free Yjs state (`deleted_name_count > 0` and
+            // no live `"name"` entry). Requiring `live_glyph_count == 0` falsely
+            // rejected it with `ClockGapError` and permanently stopped the shard.
+            let is_complete_deleted_glyph = live_name_count == 0 && deleted_name_count > 0;
             if !has_name && !is_complete_deleted_glyph {
                 return Err(clock_gap(
                     document_id,
@@ -2290,12 +2291,12 @@ pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Resul
         .and_then(|m| m.get(&txn, "name"))
         .map(|v| matches!(v, Value::Any(Any::String(s)) if !s.is_empty()))
         .unwrap_or(false);
-    let is_empty_map = glyph_map
+    let has_no_live_name = glyph_map
         .as_ref()
-        .map(|m| m.len(&txn) == 0)
-        .unwrap_or(true);
+        .and_then(|m| m.get(&txn, "name"))
+        .is_none();
     let is_complete_deleted_glyph =
-        is_empty_map && txn.store().has_deleted_map_key("glyph", "name");
+        has_no_live_name && txn.store().has_deleted_map_key("glyph", "name");
 
     if !has_name && !is_complete_deleted_glyph {
         return Err(clock_gap(
@@ -3030,6 +3031,60 @@ mod tests {
         assert!(assert_no_pending_state(&txn, "glyph:cw256").is_ok());
         // Now u2 passes structure validation too.
         assert!(validate_update_structure_against_txn(&txn, &u2, "glyph:cw256").is_ok());
+    }
+
+    #[test]
+    fn ct162_complete_deleted_glyph_with_concurrent_surviving_key_passes() {
+        use yrs::updates::decoder::Decode;
+        use yrs::{Map, ReadTxn, StateVector, Transact, Update, WriteTxn};
+
+        // L1 creates glyph with name; M concurrently sets production_name while O2 deletes name.
+        let l1 = doc_with_client(1);
+        {
+            let mut txn = l1.transact_mut();
+            let g = txn.get_or_insert_map("glyph");
+            g.insert(&mut txn, "name", "fuzz.l1add");
+        }
+        let init_state = l1
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+
+        let m = doc_with_client(2);
+        {
+            let mut txn = m.transact_mut();
+            txn.apply_update(Update::decode_v1(&init_state).unwrap());
+            let g = txn.get_or_insert_map("glyph");
+            g.insert(&mut txn, "production_name", "uniE109");
+        }
+        let m_state = m
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+
+        let o2 = doc_with_client(3);
+        {
+            let mut txn = o2.transact_mut();
+            txn.apply_update(Update::decode_v1(&init_state).unwrap());
+            let g = txn.get_or_insert_map("glyph");
+            g.remove(&mut txn, "name");
+        }
+        let o2_state = o2
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+
+        // Merge both into I: `"name"` is deleted, `"production_name"` survives live.
+        let merged = doc_with_client(4);
+        {
+            let mut txn = merged.transact_mut();
+            txn.apply_update(Update::decode_v1(&m_state).unwrap());
+            txn.apply_update(Update::decode_v1(&o2_state).unwrap());
+        }
+        let merged_state = merged
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        assert!(
+            assert_complete_glyph_state_v1(&merged_state, "glyph:ct162").is_ok(),
+            "CT-162: complete gap-free deleted glyph state with concurrent surviving key must pass"
+        );
     }
 }
 
