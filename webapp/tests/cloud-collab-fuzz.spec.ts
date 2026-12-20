@@ -40120,6 +40120,33 @@ test.describe('cloud collaboration fuzz', () => {
                                 afterMixedDigest.outlinesHash,
                                 'FH-91 (CW-186): worker OUTLINE_CACHE hash for l updated after mixed outline + kerning-group commit'
                             ).not.toBe(beforeDigest.outlinesHash);
+                            // FH-91b: wait for all 5 windows to observe the transient
+                            // fuzz_cw186 group before M undoes it; otherwise a peer that
+                            // has not yet received the add matches M's post-undo snapshot
+                            // and can receive the add mid-checkBinaryForWindow.
+                            await expect
+                                .poll(
+                                    async () =>
+                                        Promise.all(
+                                            windows.map((win) =>
+                                                win.page.evaluate(() =>
+                                                    Array.isArray(
+                                                        (window as any)
+                                                            .currentFontModel
+                                                            ?.first_kern_groups
+                                                            ?.fuzz_cw186
+                                                    )
+                                                )
+                                            )
+                                        ),
+                                    {
+                                        timeout: 15000,
+                                        intervals: [25, 50, 100, 200],
+                                        message:
+                                            'FH-91b: all 5 windows observed fuzz_cw186 before undo'
+                                    }
+                                )
+                                .toEqual(windows.map(() => true));
                             await mainPage.evaluate(async () => {
                                 const w = window as any;
                                 await w.patchSyncEngine?.undo?.();
