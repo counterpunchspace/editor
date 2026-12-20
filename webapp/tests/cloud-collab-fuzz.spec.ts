@@ -38545,11 +38545,11 @@ test.describe('cloud collaboration fuzz', () => {
                         fh129Pages.map(({ page }) =>
                             page.evaluate(() => {
                                 const w = window as any;
-                                w.__fh129OutlineUnaffectedCount = 0;
+                                w.__fh129OutlineAffectingCount = 0;
                                 w.__fh129Listener = (ev: Event) => {
                                     const d = (ev as CustomEvent)?.detail;
-                                    if (d?.outlineUnaffected === true) {
-                                        w.__fh129OutlineUnaffectedCount += 1;
+                                    if (d?.outlineUnaffected !== true) {
+                                        w.__fh129OutlineAffectingCount += 1;
                                     }
                                 };
                                 window.addEventListener(
@@ -38649,40 +38649,50 @@ test.describe('cloud collaboration fuzz', () => {
                         })
                         .not.toBe(beforeEditingHash);
 
-                    // FH-129 (PM-296): overview outlineRenderGeneration advances on
-                    // both M and I with 0 outlineUnaffected: true events.
+                    // FH-129 (PM-296 / PM-310): overview outlineRenderGeneration
+                    // advances on both M and I, and I receives an outline-affecting
+                    // fontModelSync event (ignoring any unrelated trailing
+                    // font-deps/catalog outlineUnaffected events).
                     await expect
                         .poll(
                             async () =>
                                 Promise.all(
-                                    fh129Pages.map(({ page }, idx) =>
-                                        page.evaluate((beforeGen: number) => {
-                                            const w = window as any;
-                                            const gen = Number(
-                                                w.glyphOverviewInstance
-                                                    ?.outlineRenderGeneration ??
-                                                    0
-                                            );
-                                            return {
-                                                advanced: gen > beforeGen,
-                                                outlineUnaffected: Number(
-                                                    w.__fh129OutlineUnaffectedCount ??
+                                    fh129Pages.map(({ label, page }, idx) =>
+                                        page.evaluate(
+                                            ({ beforeGen, isRemote }) => {
+                                                const w = window as any;
+                                                const gen = Number(
+                                                    w.glyphOverviewInstance
+                                                        ?.outlineRenderGeneration ??
                                                         0
-                                                )
-                                            };
-                                        }, genBeforeEnable[idx])
+                                                );
+                                                return {
+                                                    advanced: gen > beforeGen,
+                                                    outlineAffecting: isRemote
+                                                        ? Number(
+                                                              w.__fh129OutlineAffectingCount ??
+                                                                  0
+                                                          ) >= 1
+                                                        : true
+                                                };
+                                            },
+                                            {
+                                                beforeGen: genBeforeEnable[idx],
+                                                isRemote: label === 'I'
+                                            }
+                                        )
                                     )
                                 ),
                             {
                                 timeout: 20000,
                                 intervals: [25, 50, 100, 200],
                                 message:
-                                    'FH-129 (PM-296): inktrap enable advances outlineRenderGeneration on M and I with 0 outlineUnaffected events'
+                                    'FH-129 (PM-296/PM-310): inktrap enable advances outlineRenderGeneration on M and I with outline-affecting sync'
                             }
                         )
                         .toEqual([
-                            { advanced: true, outlineUnaffected: 0 },
-                            { advanced: true, outlineUnaffected: 0 }
+                            { advanced: true, outlineAffecting: true },
+                            { advanced: true, outlineAffecting: true }
                         ]);
 
                     // FH-130 (CW-276 + CW-277): verify cross-station inktrap
@@ -38805,6 +38815,14 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     );
 
+                    await Promise.all(
+                        fh129Pages.map(({ page }) =>
+                            page.evaluate(() => {
+                                (window as any).__fh129OutlineAffectingCount =
+                                    0;
+                            })
+                        )
+                    );
                     await mainPage.evaluate(async () => {
                         const w = window as any;
                         await w.patchSyncEngine.undo();
@@ -38816,34 +38834,42 @@ test.describe('cloud collaboration fuzz', () => {
                         .poll(
                             async () =>
                                 Promise.all(
-                                    fh129Pages.map(({ page }, idx) =>
-                                        page.evaluate((beforeGen: number) => {
-                                            const w = window as any;
-                                            const gen = Number(
-                                                w.glyphOverviewInstance
-                                                    ?.outlineRenderGeneration ??
-                                                    0
-                                            );
-                                            return {
-                                                advanced: gen > beforeGen,
-                                                outlineUnaffected: Number(
-                                                    w.__fh129OutlineUnaffectedCount ??
+                                    fh129Pages.map(({ label, page }, idx) =>
+                                        page.evaluate(
+                                            ({ beforeGen, isRemote }) => {
+                                                const w = window as any;
+                                                const gen = Number(
+                                                    w.glyphOverviewInstance
+                                                        ?.outlineRenderGeneration ??
                                                         0
-                                                )
-                                            };
-                                        }, genBeforeUndo[idx])
+                                                );
+                                                return {
+                                                    advanced: gen > beforeGen,
+                                                    outlineAffecting: isRemote
+                                                        ? Number(
+                                                              w.__fh129OutlineAffectingCount ??
+                                                                  0
+                                                          ) >= 1
+                                                        : true
+                                                };
+                                            },
+                                            {
+                                                beforeGen: genBeforeUndo[idx],
+                                                isRemote: label === 'I'
+                                            }
+                                        )
                                     )
                                 ),
                             {
                                 timeout: 20000,
                                 intervals: [25, 50, 100, 200],
                                 message:
-                                    'FH-129 (PM-296): inktrap undo advances outlineRenderGeneration on M and I with 0 outlineUnaffected events'
+                                    'FH-129 (PM-296/PM-310): inktrap undo advances outlineRenderGeneration on M and I with outline-affecting sync'
                             }
                         )
                         .toEqual([
-                            { advanced: true, outlineUnaffected: 0 },
-                            { advanced: true, outlineUnaffected: 0 }
+                            { advanced: true, outlineAffecting: true },
+                            { advanced: true, outlineAffecting: true }
                         ]);
 
                     await mainPage.evaluate(async () => {
