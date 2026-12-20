@@ -39558,6 +39558,13 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                             bridge?._cloudHold?.flushAll?.();
                             await bridge?.waitForPendingCloudCommits?.();
+                            const tre = w.glyphCanvas?.textRunEditor;
+                            w.__fh134OrigText = tre?.textBuffer ?? null;
+                            if (typeof w.__fh134OrigText === 'string') {
+                                tre?.setText?.(
+                                    `${w.__fh134OrigText} /_fh134.trap`
+                                );
+                            }
                             await w.fontManager?.recompileEditingFont?.();
                         });
                         addedFh134Trap = true;
@@ -39647,6 +39654,12 @@ test.describe('cloud collaboration fuzz', () => {
                             await mainPage
                                 .evaluate(async () => {
                                     const w = window as any;
+                                    if (typeof w.__fh134OrigText === 'string') {
+                                        w.glyphCanvas?.textRunEditor?.setText?.(
+                                            w.__fh134OrigText
+                                        );
+                                        delete w.__fh134OrigText;
+                                    }
                                     await w.patchSyncEngine?.undo?.();
                                     w.patchSyncEngine?._cloudHold?.flushAll?.();
                                     await w.patchSyncEngine?.waitForPendingCloudCommits?.();
