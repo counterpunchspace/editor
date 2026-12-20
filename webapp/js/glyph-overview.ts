@@ -301,7 +301,11 @@ class GlyphOverview extends GlyphOverviewView {
         ) {
             return;
         }
-        const drawingContentOnly = detail?.drawingContentOnly === true;
+        const drawingContentOnly =
+            detail?.drawingContentOnly === true &&
+            !window.patchSyncEngine?.hasSparseWorkingSet?.() &&
+            (this.unhydratedTileIds?.size ?? 0) === 0 &&
+            !this.pendingHiddenFontModelSync;
         if (drawingContentOnly) {
             if (
                 this.isOverviewHidden() ||

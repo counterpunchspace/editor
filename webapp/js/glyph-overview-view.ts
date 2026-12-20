@@ -463,12 +463,14 @@ export class GlyphOverviewView {
     }
     protected unregisterTile(glyphId: string, tile: GlyphTile): void {
         this.tiles.delete(glyphId);
+        this.unhydratedTileIds?.delete(glyphId);
         if (this.tilesByGlyphName.get(tile.glyphName) === tile)
             this.tilesByGlyphName.delete(tile.glyphName);
     }
     protected clearTiles(): void {
         this.tiles.clear();
         this.tilesByGlyphName.clear();
+        this.unhydratedTileIds?.clear();
     }
     protected getTileByGlyphName(glyphName: string): GlyphTile | undefined {
         const indexed = this.tilesByGlyphName.get(glyphName);
@@ -3548,11 +3550,17 @@ export class GlyphOverviewView {
             return listed.codepoints;
         return this.getCatalogCodepointsMap().get(glyphName) || [];
     }
+    protected unhydratedTileIds = new Set<string>();
     private setTileHydrationAppearance(
         tile: GlyphTile,
         state: 'unhydrated' | 'hidden-support' | 'hydrated'
     ): void {
-        if (state === 'unhydrated') this.evictTileCache(tile);
+        if (state === 'unhydrated') {
+            this.unhydratedTileIds?.add(tile.glyphId);
+            this.evictTileCache(tile);
+        } else {
+            this.unhydratedTileIds?.delete(tile.glyphId);
+        }
         tile.element.classList.toggle(
             'glyph-tile-unhydrated',
             state === 'unhydrated'

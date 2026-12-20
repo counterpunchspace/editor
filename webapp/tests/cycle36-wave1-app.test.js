@@ -105,6 +105,24 @@ describe('Cycle 36 Wave 1 — App & Memory fixes', () => {
                 cleanup();
             }
         });
+
+        test('PM-311: runs full reconcileTileHydration on drawingContentOnly when any tile is unhydrated', () => {
+            const { stub, cleanup } = createOverviewStub([]);
+            try {
+                stub.unhydratedTileIds.add('idotless');
+                stub.onFontModelSyncBound(
+                    new CustomEvent('fontModelSync', {
+                        detail: { drawingContentOnly: true }
+                    })
+                );
+                flushRaf();
+
+                expect(stub.reconcileTileHydration).toHaveBeenCalledTimes(1);
+                expect(stub.refreshCcmpTiles).toHaveBeenCalledTimes(1);
+            } finally {
+                cleanup();
+            }
+        });
     });
 
     describe('PM-306: GlyphOverviewView.syncGlyphs cleans up latestGlyphRefreshGeneration', () => {
