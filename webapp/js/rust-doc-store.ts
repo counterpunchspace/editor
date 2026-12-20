@@ -189,7 +189,7 @@ function getInternedProxy(
     return obj;
 }
 
-const MAX_DOC_PROXY_CACHE_ENTRIES = 4096;
+const MAX_DOC_PROXY_CACHE_ENTRIES = 2048;
 
 function internProxy(
     handle: number,

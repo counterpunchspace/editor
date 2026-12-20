@@ -1083,7 +1083,7 @@ function makeEmptyHistoryState(): HistoryState {
  * Value history replay writes for `direction`. When either replay payload is
  * present both are authoritative; `oldValue`/`newValue` may be display labels.
  */
-export const COMPACT_REPLAY_JSON_THRESHOLD_BYTES = 2 * 1024;
+export const COMPACT_REPLAY_JSON_THRESHOLD_BYTES = 512;
 
 export type CompactReplayJsonValue = {
     readonly __cpCompactJson: string;

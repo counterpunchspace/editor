@@ -3034,19 +3034,28 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         // synced the touched drawings into the live fontModel in place.
         if (options?.drawingScoped === true && fm.currentFont.fontModel) return;
         const prevModel = fm.currentFont.fontModel;
-        // PM-151 / PM-159: Outline-unaffected metadata/kerning/feature/instance
-        // syncs already patched babelfontData in place (and Font getters read
-        // live from _doc()); skip rebuilding Font.fromData and tag fontModelSync.
-        if (
-            prevModel &&
-            options?.syncedEntries?.length &&
-            !syncedEntriesTouchGlyphTopology(options.syncedEntries) &&
-            !committedEntriesTouchAxes(options.syncedEntries)
-        ) {
+        // PM-151 / PM-159 / PM-304: Outline-unaffected metadata/kerning/feature/
+        // instance/catalog syncs already patched babelfontData in place (and Font
+        // getters read live from _doc()); skip rebuilding Font.fromData and tag
+        // fontModelSync.
+        if (prevModel && options?.syncedEntries?.length) {
             const flatEntries = flattenCommittedSemanticEntries(
                 options.syncedEntries
             );
+            const catalogOnlyNoGlyphMutation =
+                options.catalogMutatedGlyphs !== true &&
+                flatEntries.length > 0 &&
+                flatEntries.every((entry) => {
+                    const segs = getPathSegments(entry.path ?? '');
+                    return (
+                        segs[0] === 'glyphCatalog' ||
+                        segs[0] === 'codepointIndex'
+                    );
+                });
             if (
+                (catalogOnlyNoGlyphMutation ||
+                    (!syncedEntriesTouchGlyphTopology(options.syncedEntries) &&
+                        !committedEntriesTouchAxes(options.syncedEntries))) &&
                 flatEntries.length > 0 &&
                 flatEntries.every(isOverviewOutlineUnaffectedEntry)
             ) {
@@ -3225,6 +3234,15 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         // nothing to refresh or compile. A revision stamp only announces a
         // glyph edit; the glyph’s own packet or its catch-up carries it, and
         // compiling on the stamp alone would build from the old outline.
+        const isCatalogDoc =
+            typeof context.documentId === 'string' &&
+            catalogBucketOfDocument(context.documentId) !== null;
+        const isCloudCatalogEntry = (entry: ChangeLogEntry): boolean => {
+            if (entry.compileChangeSource === 'cloud-catalog' || isCatalogDoc)
+                return true;
+            const root = getPathSegments(entry.path ?? '')[0];
+            return root === 'glyphCatalog' || root === 'codepointIndex';
+        };
         const entries = allEntries.filter(
             (entry) =>
                 entry.path !== FONT_DEPS_ENTRY_PATH &&
@@ -3232,10 +3250,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 !isEditorTabsFormatSpecificPath(entry.path) &&
                 entry.compileChangeSource !== 'editor-tabs' &&
                 entry.compileChangeSource !== 'editor-tabs-passive' &&
-                !(
-                    context.origin === 'local' &&
-                    entry.compileChangeSource === 'cloud-catalog'
-                )
+                !(!context.catalogMutatedGlyphs && isCloudCatalogEntry(entry))
         );
         const skipped = allEntries.length > 0 && entries.length === 0;
         if (!skipped) markAutoQaGlyphsFromCommittedEntries(entries);
@@ -3552,7 +3567,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     (typeof documentId === 'string' &&
                         catalogBucketOfDocument(documentId) !== null))
             ) {
-                if (options?.origin !== 'local')
+                if (
+                    options?.origin !== 'local' &&
+                    bridge.hasSparseWorkingSet?.() === true
+                )
                     window.fontManager?.bumpSparseTopologyVersion?.();
                 latestWorkerForward = Promise.resolve();
                 return;

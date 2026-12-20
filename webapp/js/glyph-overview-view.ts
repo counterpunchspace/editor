@@ -2235,6 +2235,7 @@ export class GlyphOverviewView {
                 this.unregisterTile(previousId, tile);
             }
             this.pendingGlyphIds.delete(previousId);
+            this.latestGlyphRefreshGeneration.delete(previousId);
             removedIds.push(previousId);
         }
         this.totalGlyphDatasetCount = nextGlyphs.length;

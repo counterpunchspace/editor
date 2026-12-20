@@ -393,6 +393,7 @@ pub fn doc_publish_shared_active_font_delta(
     // can detect renames or deletions when `!merge_into_existing` and fall back to full
     // publish instead of leaking ghost glyphs into `SHARED_ACTIVE_FONT`.
     let prev_len = prev.glyphs.len();
+    let prev_header_rev = prev.header_revision;
     let newly_added_count = if !merge_into_existing {
         let mut seen_new: HashSet<&str> = HashSet::new();
         for name in &changed {
@@ -407,6 +408,7 @@ pub fn doc_publish_shared_active_font_delta(
     drop(prev_guard);
     let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::with_capacity(changed.len());
     let mut doc_rev = 0u64;
+    let mut doc_header_rev = 0u64;
     let mut doc_len = 0usize;
     let mut all_found = true;
     DOC_STORE.with(|cell| {
@@ -416,6 +418,7 @@ pub fn doc_publish_shared_active_font_delta(
             return;
         };
         doc_rev = doc.revision;
+        doc_header_rev = doc.header_revision;
         doc_len = doc.glyphs.len();
         for name in &changed {
             if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
@@ -429,7 +432,10 @@ pub fn doc_publish_shared_active_font_delta(
             break;
         }
     });
-    if !all_found || (!merge_into_existing && prev_len + newly_added_count != doc_len) {
+    if !all_found
+        || prev_header_rev != doc_header_rev
+        || (!merge_into_existing && prev_len + newly_added_count != doc_len)
+    {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     }
     let Some(rev) = merge_glyph_arcs_into_shared_active_font(&updated_arcs, true, doc_rev) else {
@@ -6490,5 +6496,49 @@ mod ct4_yrs_ref_tests {
         );
         assert!(doc_close(h1));
         assert!(doc_close(h2));
+    }
+
+    #[test]
+    fn cw282_publish_shared_active_font_delta_falls_back_on_header_revision_drift() {
+        let prev_shared = SHARED_ACTIVE_FONT.swap(None);
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [
+                {"name": "a", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+            ],
+            "format_specific": {}
+        });
+        let doc_h = doc_open_json(font_json.to_string()).unwrap();
+        doc_publish_shared_active_font(doc_h, false).unwrap();
+        let before_header_rev = SHARED_ACTIVE_FONT.load().as_ref().unwrap().header_revision;
+
+        // Mutate top-level format_specific (bumps doc.header_revision) WITHOUT calling full publish,
+        // then call delta publish for glyph "a": CW-282 must detect header_revision drift and fall
+        // back to full publish so SHARED_ACTIVE_FONT.header receives the new format_specific.
+        assert!(
+            doc_set_path_json(
+                doc_h,
+                r#"["format_specific"]"#,
+                r#"{"com.counterpunch.inktraps":{"enabled":true,"angleThreshold":110,"depth":35,"endCapWidth":16}}"#.to_string(),
+            )
+            .unwrap()
+        );
+        doc_publish_shared_active_font_delta(doc_h, r#"["a"]"#, false).unwrap();
+        let after = SHARED_ACTIVE_FONT.load_full().unwrap();
+        assert!(
+            after.header_revision > before_header_rev,
+            "CW-282: header_revision must advance after delta fallback"
+        );
+        assert!(
+            after
+                .header
+                .format_specific
+                .contains_key(counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY),
+            "CW-282: SHARED_ACTIVE_FONT.header must receive updated format_specific"
+        );
+
+        assert!(doc_close(doc_h));
+        SHARED_ACTIVE_FONT.store(prev_shared);
     }
 }

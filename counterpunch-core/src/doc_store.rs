@@ -5345,6 +5345,95 @@ fn push_glyph_slot_array(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) ->
             }
         }
         GlyphSlot::Typed(t) => {
+            // CW-283: Typed in-place push fast paths avoiding full glyph JSON round-trip.
+            match sub {
+                [PathSeg::Key(k)] if k == "codepoints" => {
+                    if let Some(cp) = value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        let g = Arc::make_mut(&mut t.glyph);
+                        g.codepoints.push(cp);
+                        return g.codepoints.len() as i32;
+                    }
+                }
+                [PathSeg::Key(k)] if k == "layers" => {
+                    if let Some(lo) = value.as_object() {
+                        if !guides_have_legacy_shape(lo) {
+                            if let Ok(layer) =
+                                serde_json::from_value::<babelfont::Layer>(value.clone())
+                            {
+                                if layer.shapes.iter().all(is_non_opaque_shape) {
+                                    if lo
+                                        .get("shapes")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|s| shapes_have_explicit_smooth(s).1)
+                                    {
+                                        t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+                                    }
+                                    if lo.contains_key("format_specific") {
+                                        t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                                    }
+                                    let g = Arc::make_mut(&mut t.glyph);
+                                    g.layers.push(layer);
+                                    return g.layers.len() as i32;
+                                }
+                            }
+                        }
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s)]
+                    if k == "layers" && s == "shapes" =>
+                {
+                    if *l < t.glyph.layers.len() {
+                        if let Ok(shape) =
+                            serde_json::from_value::<babelfont::Shape>(value.clone())
+                        {
+                            if is_non_opaque_shape(&shape) {
+                                if value
+                                    .get("nodes")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|nodes| nodes_have_explicit_smooth(nodes).1)
+                                {
+                                    t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+                                }
+                                let shapes = &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes;
+                                shapes.push(shape);
+                                return shapes.len() as i32;
+                            }
+                        }
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s)]
+                    if k == "layers" && s == "anchors" =>
+                {
+                    if *l < t.glyph.layers.len() {
+                        if let Ok(anchor) =
+                            serde_json::from_value::<babelfont::Anchor>(value.clone())
+                        {
+                            let anchors = &mut Arc::make_mut(&mut t.glyph).layers[*l].anchors;
+                            anchors.push(anchor);
+                            return anchors.len() as i32;
+                        }
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s)]
+                    if k == "layers" && s == "guides" =>
+                {
+                    if *l < t.glyph.layers.len()
+                        && !value.as_object().is_some_and(|go| {
+                            go.contains_key("angle")
+                                || go.get("pos").is_some_and(Value::is_array)
+                        })
+                    {
+                        if let Ok(guide) =
+                            serde_json::from_value::<babelfont::Guide>(value.clone())
+                        {
+                            let guides = &mut Arc::make_mut(&mut t.glyph).layers[*l].guides;
+                            guides.push(guide);
+                            return guides.len() as i32;
+                        }
+                    }
+                }
+                _ => {}
+            }
             let mut val = t.to_value();
             let mut cur = &mut val;
             for (i, seg) in sub.iter().enumerate() {
@@ -7970,5 +8059,97 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn cw283_push_glyph_slot_array_typed_fast_paths_preserve_typed_slot() {
+        let mut store = RustDocStore::new();
+        let h = store
+            .open_json(
+                r#"{
+                    "upm": 1000,
+                    "version": [1, 0],
+                    "glyphs": [
+                        {
+                            "name": "a",
+                            "category": "Base",
+                            "codepoints": [97],
+                            "layers": [
+                                {"id": "M1", "width": 500, "shapes": [], "anchors": [], "guides": []}
+                            ]
+                        }
+                    ]
+                }"#,
+            )
+            .unwrap();
+        let doc = store.get_mut(h).unwrap();
+        assert_eq!(doc.typed_glyph_count(), 1);
+
+        // 1. codepoints
+        assert_eq!(
+            doc.array_push(
+                &[PathSeg::Key("glyphs".into()), PathSeg::Index(0), PathSeg::Key("codepoints".into())],
+                serde_json::json!(65),
+            ),
+            2
+        );
+        // 2. layers
+        assert_eq!(
+            doc.array_push(
+                &[PathSeg::Key("glyphs".into()), PathSeg::Index(0), PathSeg::Key("layers".into())],
+                serde_json::json!({"id": "M2", "width": 600, "shapes": []}),
+            ),
+            2
+        );
+        // 3. layers[0].shapes
+        assert_eq!(
+            doc.array_push(
+                &[
+                    PathSeg::Key("glyphs".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("layers".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("shapes".into()),
+                ],
+                serde_json::json!({"closed": true, "nodes": [{"x": 0, "y": 0, "nodetype": "Line", "smooth": false}]}),
+            ),
+            1
+        );
+        // 4. layers[0].anchors
+        assert_eq!(
+            doc.array_push(
+                &[
+                    PathSeg::Key("glyphs".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("layers".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("anchors".into()),
+                ],
+                serde_json::json!({"name": "top", "x": 250, "y": 700}),
+            ),
+            1
+        );
+        // 5. layers[0].guides
+        assert_eq!(
+            doc.array_push(
+                &[
+                    PathSeg::Key("glyphs".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("layers".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("guides".into()),
+                ],
+                serde_json::json!({"name": "cap", "pos": {"x": 0.0, "y": 700.0, "angle": 0.0}}),
+            ),
+            1
+        );
+
+        assert_eq!(doc.typed_glyph_count(), 1, "CW-283: glyph must stay GlyphSlot::Typed");
+        let g = doc.glyphs[0].as_typed_arc().expect("typed glyph");
+        assert_eq!(g.codepoints, vec![97, 65]);
+        assert_eq!(g.layers.len(), 2);
+        assert_eq!(g.layers[0].shapes.len(), 1);
+        assert_eq!(g.layers[0].anchors.len(), 1);
+        assert_eq!(g.layers[0].guides.len(), 1);
     }
 }

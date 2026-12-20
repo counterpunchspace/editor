@@ -38423,8 +38423,10 @@ test.describe('cloud collaboration fuzz', () => {
                 });
                 let addedLShape = false;
                 try {
-                    // Add an L-shaped contour with a 90° concave interior corner on l/M1 & l/M2
-                    // so Automatic Inktraps cuts a real pocket into the compiled editing font.
+                    // Add an L-shaped contour with a 90° concave interior corner on l/M1
+                    // and a topologically identical 6-node obtuse contour (>115°, forces
+                    // CW-276 collapsed slots) on l/M2 so Automatic Inktraps cuts a real
+                    // pocket on M1 while exercising cross-station inktrap compatibility.
                     await mainPage.evaluate(async () => {
                         const w = window as any;
                         const bridge = w.patchSyncEngine;
@@ -38441,15 +38443,30 @@ test.describe('cloud collaboration fuzz', () => {
                         try {
                             for (const drawing of glyph.drawings || []) {
                                 if (drawing.is_background) continue;
+                                const stationId =
+                                    drawing.getStation?.()?.id ??
+                                    drawing.id ??
+                                    '';
+                                const isM2 = stationId === 'M2';
+                                const pts = isM2
+                                    ? ([
+                                          [420, 0],
+                                          [720, 0],
+                                          [720, 180],
+                                          [560, 300],
+                                          [480, 460],
+                                          [420, 460]
+                                      ] as const)
+                                    : ([
+                                          [420, 0],
+                                          [720, 0],
+                                          [720, 180],
+                                          [560, 180],
+                                          [560, 460],
+                                          [420, 460]
+                                      ] as const);
                                 const newPath = drawing.addPath(true);
-                                for (const [x, y] of [
-                                    [420, 0],
-                                    [720, 0],
-                                    [720, 180],
-                                    [560, 180],
-                                    [560, 460],
-                                    [420, 460]
-                                ] as const) {
+                                for (const [x, y] of pts) {
                                     newPath.appendNode(x, y, 'Line', false);
                                 }
                             }
@@ -38462,6 +38479,90 @@ test.describe('cloud collaboration fuzz', () => {
                     });
                     addedLShape = true;
                     const beforeEditingHash = await hashCurrentEditingFont();
+
+                    // FH-130 helper: sample 'l' HarfBuzz outline via a temporary hb
+                    // font at requested wght coordinates (always destroyed in finally).
+                    const sampleLOutlines = async (weights: number[]) =>
+                        mainPage.evaluate((wghts: number[]) => {
+                            const w = window as any;
+                            const bytes: Uint8Array | null =
+                                w.fontManager?.editingFont ?? null;
+                            const hb = w.glyphCanvas?.textRunEditor?.hb;
+                            if (!bytes || !bytes.length || !hb) {
+                                return {
+                                    outlines: Object.fromEntries(
+                                        wghts.map((v) => [v, ''])
+                                    ) as Record<number, string>,
+                                    runnerKind:
+                                        w.fontManager
+                                            ?._editingCompileRunnerState
+                                            ?.kind ?? null
+                                };
+                            }
+                            const blob = hb.createBlob(new Uint8Array(bytes));
+                            const face = hb.createFace(blob, 0);
+                            const hf = hb.createFont(face);
+                            const buf = hb.createBuffer();
+                            const outlines: Record<number, string> = {};
+                            try {
+                                buf.addText('l');
+                                buf.guessSegmentProperties();
+                                hb.shape(hf, buf);
+                                const infos = buf.json();
+                                const gid = infos[0]?.g;
+                                for (const wght of wghts) {
+                                    hf.setVariations({ wght });
+                                    outlines[wght] =
+                                        typeof gid === 'number'
+                                            ? (hf.glyphToPath(gid) ?? '')
+                                            : '';
+                                }
+                            } finally {
+                                buf.destroy();
+                                hf.destroy();
+                                face.destroy();
+                                blob.destroy();
+                            }
+                            return {
+                                outlines,
+                                runnerKind:
+                                    w.fontManager?._editingCompileRunnerState
+                                        ?.kind ?? null
+                            };
+                        }, weights);
+
+                    const preInktrapAt400 = (await sampleLOutlines([400]))
+                        .outlines[400];
+
+                    // FH-129 (PM-296): record fontModelSync events on M and I and
+                    // snapshot overview outlineRenderGeneration before enabling
+                    // Automatic Inktraps (no manual recompileEditingFont call).
+                    const fh129Pages = [
+                        { label: 'M', page: mainPage },
+                        { label: 'I', page: inviteePage }
+                    ] as const;
+                    const genBeforeEnable = await Promise.all(
+                        fh129Pages.map(({ page }) =>
+                            page.evaluate(() => {
+                                const w = window as any;
+                                w.__fh129OutlineUnaffectedCount = 0;
+                                w.__fh129Listener = (ev: Event) => {
+                                    const d = (ev as CustomEvent)?.detail;
+                                    if (d?.outlineUnaffected === true) {
+                                        w.__fh129OutlineUnaffectedCount += 1;
+                                    }
+                                };
+                                window.addEventListener(
+                                    'fontModelSync',
+                                    w.__fh129Listener
+                                );
+                                return Number(
+                                    w.glyphOverviewInstance
+                                        ?.outlineRenderGeneration ?? 0
+                                );
+                            })
+                        )
+                    );
 
                     await mainPage.evaluate(async (cfg) => {
                         const w = window as any;
@@ -38497,7 +38598,6 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         bridge?._cloudHold?.flushAll?.();
                         await bridge?.waitForPendingCloudCommits?.();
-                        await w.fontManager?.recompileEditingFont?.();
                     }, inktrapCfg);
 
                     await expect
@@ -38545,17 +38645,210 @@ test.describe('cloud collaboration fuzz', () => {
                             timeout: 25000,
                             intervals: [50, 100, 200],
                             message:
-                                'FH-123: Automatic Inktraps changed compiled editing font bytes'
+                                'FH-123: Automatic Inktraps changed compiled editing font bytes without manual recompile'
                         })
                         .not.toBe(beforeEditingHash);
+
+                    // FH-129 (PM-296): overview outlineRenderGeneration advances on
+                    // both M and I with 0 outlineUnaffected: true events.
+                    await expect
+                        .poll(
+                            async () =>
+                                Promise.all(
+                                    fh129Pages.map(({ page }, idx) =>
+                                        page.evaluate((beforeGen: number) => {
+                                            const w = window as any;
+                                            const gen = Number(
+                                                w.glyphOverviewInstance
+                                                    ?.outlineRenderGeneration ??
+                                                    0
+                                            );
+                                            return {
+                                                advanced: gen > beforeGen,
+                                                outlineUnaffected: Number(
+                                                    w.__fh129OutlineUnaffectedCount ??
+                                                        0
+                                                )
+                                            };
+                                        }, genBeforeEnable[idx])
+                                    )
+                                ),
+                            {
+                                timeout: 20000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-129 (PM-296): inktrap enable advances outlineRenderGeneration on M and I with 0 outlineUnaffected events'
+                            }
+                        )
+                        .toEqual([
+                            { advanced: true, outlineUnaffected: 0 },
+                            { advanced: true, outlineUnaffected: 0 }
+                        ]);
+
+                    // FH-130 (CW-276 + CW-277): verify cross-station inktrap
+                    // compatibility at wght 400/550/700 and single-station live-drag
+                    // overlay on l/M1 (no double-inktrapping on untouched l/M2).
+                    const afterInktrapSample = await sampleLOutlines([
+                        400, 550, 700
+                    ]);
+                    const at400 = afterInktrapSample.outlines[400];
+                    const at550 = afterInktrapSample.outlines[550];
+                    const at700 = afterInktrapSample.outlines[700];
+                    expect(
+                        {
+                            nonEmpty400: at400.length > 0,
+                            nonEmpty550: at550.length > 0,
+                            nonEmpty700: at700.length > 0,
+                            changed400: at400 !== preInktrapAt400,
+                            interpolates550: at550 !== at400 && at550 !== at700,
+                            notFailedLatched:
+                                afterInktrapSample.runnerKind !==
+                                'failed-latched'
+                        },
+                        'FH-130 (CW-276): inktraps compile across concave M1 + obtuse M2 without latching failure'
+                    ).toEqual({
+                        nonEmpty400: true,
+                        nonEmpty550: true,
+                        nonEmpty700: true,
+                        changed400: true,
+                        interpolates550: true,
+                        notFailedLatched: true
+                    });
+
+                    try {
+                        await mainPage.evaluate(async () => {
+                            const w = window as any;
+                            const glyph = w.currentFontModel?.findGlyph?.('l');
+                            const m1 =
+                                glyph?.findDrawingByStationId?.('M1') ??
+                                glyph?.findDrawingById?.('M1');
+                            if (!m1 || !w.fontManager) return;
+                            const raw = JSON.parse(JSON.stringify(m1.toJSON()));
+                            const shapes = Array.isArray(raw.shapes)
+                                ? raw.shapes
+                                : [];
+                            for (let si = shapes.length - 1; si >= 0; si -= 1) {
+                                const nodes = shapes[si]?.Path?.nodes;
+                                if (Array.isArray(nodes)) {
+                                    const corner = nodes.find(
+                                        (n: any) =>
+                                            Number(n?.x) === 560 &&
+                                            Number(n?.y) === 180
+                                    );
+                                    if (corner) {
+                                        corner.x = 572;
+                                        corner.y = 192;
+                                        break;
+                                    }
+                                }
+                            }
+                            await w.fontManager.stageLiveDragPreviewFromModel(
+                                ['l'],
+                                'M1',
+                                {
+                                    fuseWithNextCompile: true,
+                                    explicitDrawingData: [
+                                        {
+                                            glyphName: 'l',
+                                            layerId: m1.id,
+                                            layerData: raw
+                                        }
+                                    ]
+                                }
+                            );
+                            await w.fontManager.compileEditingFont();
+                        });
+
+                        const overlaySample = await sampleLOutlines([
+                            400, 550, 700
+                        ]);
+                        const overlayAt400 = overlaySample.outlines[400];
+                        const overlayAt550 = overlaySample.outlines[550];
+                        const overlayAt700 = overlaySample.outlines[700];
+                        expect(
+                            {
+                                overlayChanged400: overlayAt400 !== at400,
+                                overlayChanged550: overlayAt550 !== at550,
+                                untouchedM2Exact700: overlayAt700 === at700
+                            },
+                            'FH-130 (CW-277): single-station M1 live-drag overlay updates 400/550 and leaves M2 at 700 bit-identical'
+                        ).toEqual({
+                            overlayChanged400: true,
+                            overlayChanged550: true,
+                            untouchedM2Exact700: true
+                        });
+                    } finally {
+                        await mainPage
+                            .evaluate(async () => {
+                                const w = window as any;
+                                await w.fontManager?.clearLiveDragPreview?.({
+                                    notifyPeers: false,
+                                    recompile: true
+                                });
+                                await w.fontManager?.compileEditingFont?.();
+                            })
+                            .catch(() => {});
+                    }
+
+                    // FH-129 (PM-296): snapshot outlineRenderGeneration before 1st
+                    // undo (undoing inktrap enable, no manual recompileEditingFont).
+                    const genBeforeUndo = await Promise.all(
+                        fh129Pages.map(({ page }) =>
+                            page.evaluate(() =>
+                                Number(
+                                    (window as any).glyphOverviewInstance
+                                        ?.outlineRenderGeneration ?? 0
+                                )
+                            )
+                        )
+                    );
 
                     await mainPage.evaluate(async () => {
                         const w = window as any;
                         await w.patchSyncEngine.undo();
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+
+                    await expect
+                        .poll(
+                            async () =>
+                                Promise.all(
+                                    fh129Pages.map(({ page }, idx) =>
+                                        page.evaluate((beforeGen: number) => {
+                                            const w = window as any;
+                                            const gen = Number(
+                                                w.glyphOverviewInstance
+                                                    ?.outlineRenderGeneration ??
+                                                    0
+                                            );
+                                            return {
+                                                advanced: gen > beforeGen,
+                                                outlineUnaffected: Number(
+                                                    w.__fh129OutlineUnaffectedCount ??
+                                                        0
+                                                )
+                                            };
+                                        }, genBeforeUndo[idx])
+                                    )
+                                ),
+                            {
+                                timeout: 20000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-129 (PM-296): inktrap undo advances outlineRenderGeneration on M and I with 0 outlineUnaffected events'
+                            }
+                        )
+                        .toEqual([
+                            { advanced: true, outlineUnaffected: 0 },
+                            { advanced: true, outlineUnaffected: 0 }
+                        ]);
+
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
                         await w.patchSyncEngine.undo();
                         w.patchSyncEngine?._cloudHold?.flushAll?.();
                         await w.patchSyncEngine?.waitForPendingCloudCommits?.();
-                        await w.fontManager?.recompileEditingFont?.();
                     });
                     addedLShape = false;
                     snapshot = await checkAll(
@@ -38566,6 +38859,23 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     step++;
                 } finally {
+                    await Promise.all(
+                        [mainPage, inviteePage].map((page) =>
+                            page
+                                .evaluate(() => {
+                                    const w = window as any;
+                                    if (w.__fh129Listener) {
+                                        window.removeEventListener(
+                                            'fontModelSync',
+                                            w.__fh129Listener
+                                        );
+                                        delete w.__fh129Listener;
+                                    }
+                                    delete w.__fh129OutlineUnaffectedCount;
+                                })
+                                .catch(() => {})
+                        )
+                    );
                     if (addedLShape) {
                         await mainPage
                             .evaluate(async () => {
@@ -39929,7 +40239,64 @@ test.describe('cloud collaboration fuzz', () => {
                 });
                 if (adieresisId) {
                     let releaseCalled = false;
+                    const fh128LinkedPages = [
+                        { label: 'L1', page: linkedPage },
+                        { label: 'L2', page: inviteeLinkedPage }
+                    ] as const;
                     try {
+                        // FH-128 (CT-140): instrument L1 and L2 before FH-121's
+                        // concurrent M+I edits to count outbound glyph-revisions
+                        // messages and inbound applyGlyphRevisionFeed calls.
+                        await Promise.all(
+                            fh128LinkedPages.map(({ page }) =>
+                                page.evaluate(() => {
+                                    const w = window as any;
+                                    w.__fh128OutboundGlyphRevisions = 0;
+                                    w.__fh128InboundGlyphRevisions = 0;
+                                    const ws = w.windowSync;
+                                    if (
+                                        ws &&
+                                        typeof ws._send === 'function' &&
+                                        !w.__fh128OrigSend
+                                    ) {
+                                        w.__fh128OrigSend = ws._send.bind(ws);
+                                        ws._send = (
+                                            msg: any,
+                                            ...rest: unknown[]
+                                        ) => {
+                                            if (
+                                                msg?.type === 'glyph-revisions'
+                                            ) {
+                                                w.__fh128OutboundGlyphRevisions += 1;
+                                            }
+                                            return w.__fh128OrigSend(
+                                                msg,
+                                                ...rest
+                                            );
+                                        };
+                                    }
+                                    const b = w.patchSyncEngine;
+                                    if (
+                                        b &&
+                                        typeof b.applyGlyphRevisionFeed ===
+                                            'function' &&
+                                        !w.__fh128OrigApplyFeed
+                                    ) {
+                                        w.__fh128OrigApplyFeed =
+                                            b.applyGlyphRevisionFeed.bind(b);
+                                        b.applyGlyphRevisionFeed = (
+                                            ...args: unknown[]
+                                        ) => {
+                                            w.__fh128InboundGlyphRevisions += 1;
+                                            return w.__fh128OrigApplyFeed(
+                                                ...args
+                                            );
+                                        };
+                                    }
+                                })
+                            )
+                        );
+
                         // Hold adieresisId in O2's _glyphRevisionsAwaitingFetch
                         // and record any 'Settle collaborator cascade' commits.
                         await o2Page.evaluate((docId) => {
@@ -40101,7 +40468,85 @@ test.describe('cloud collaboration fuzz', () => {
                             repairedLen: 0,
                             l1CascadeCommits: 0
                         });
+
+                        // FH-128 (CT-140): L1 and L2 must receive inbound
+                        // glyph-revisions feeds from M/I but never echo outbound
+                        // glyph-revisions messages (even when _sendGlyphRevisions
+                        // is called directly).
+                        await expect
+                            .poll(
+                                async () =>
+                                    Promise.all(
+                                        fh128LinkedPages.map(({ page }) =>
+                                            page.evaluate(
+                                                () =>
+                                                    Number(
+                                                        (window as any)
+                                                            .__fh128InboundGlyphRevisions ??
+                                                            0
+                                                    ) >= 1
+                                            )
+                                        )
+                                    ),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100, 200],
+                                    message:
+                                        'FH-128 (CT-140): L1 and L2 received inbound glyph-revisions feeds'
+                                }
+                            )
+                            .toEqual([true, true]);
+                        const fh128Counts = await Promise.all(
+                            fh128LinkedPages.map(({ page }) =>
+                                page.evaluate(() => {
+                                    const w = window as any;
+                                    w.windowSync?._sendGlyphRevisions?.();
+                                    return {
+                                        inbound: Number(
+                                            w.__fh128InboundGlyphRevisions ?? 0
+                                        ),
+                                        outbound: Number(
+                                            w.__fh128OutboundGlyphRevisions ?? 0
+                                        )
+                                    };
+                                })
+                            )
+                        );
+                        for (let i = 0; i < fh128LinkedPages.length; i += 1) {
+                            expect(
+                                fh128Counts[i].inbound,
+                                `FH-128 (CT-140): ${fh128LinkedPages[i].label} received >= 1 inbound glyph-revisions feed`
+                            ).toBeGreaterThanOrEqual(1);
+                            expect(
+                                fh128Counts[i].outbound,
+                                `FH-128 (CT-140): ${fh128LinkedPages[i].label} emitted 0 outbound glyph-revisions messages`
+                            ).toBe(0);
+                        }
                     } finally {
+                        await Promise.all(
+                            fh128LinkedPages.map(({ page }) =>
+                                page
+                                    .evaluate(() => {
+                                        const w = window as any;
+                                        if (w.__fh128OrigSend && w.windowSync) {
+                                            w.windowSync._send =
+                                                w.__fh128OrigSend;
+                                            delete w.__fh128OrigSend;
+                                        }
+                                        if (
+                                            w.__fh128OrigApplyFeed &&
+                                            w.patchSyncEngine
+                                        ) {
+                                            w.patchSyncEngine.applyGlyphRevisionFeed =
+                                                w.__fh128OrigApplyFeed;
+                                            delete w.__fh128OrigApplyFeed;
+                                        }
+                                        delete w.__fh128OutboundGlyphRevisions;
+                                        delete w.__fh128InboundGlyphRevisions;
+                                    })
+                                    .catch(() => {})
+                            )
+                        );
                         if (!releaseCalled) {
                             releaseCalled = true;
                             await o2Page

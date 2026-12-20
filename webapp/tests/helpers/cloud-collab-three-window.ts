@@ -1379,13 +1379,100 @@ export async function waitForSettledCollabWork(
     label: string,
     timeoutMs = 90000
 ): Promise<void> {
-    await expect
-        .poll(() => unsettledCollabWork(pages), {
-            timeout: timeoutMs,
-            intervals: [25, 50, 100, 200],
-            message: `${label}: earlier catch-ups and cascades settle`
-        })
-        .toEqual([]);
+    // FS-48: Event-driven in-page wait across all pages in parallel, woken by
+    // fontModelSync / glyphChanged / cloudConnectionStatusChanged with a 15ms
+    // fallback interval (mirroring FS-36 waitForCloudLiveIdle).
+    const remainingPerPage = await Promise.all(
+        pages.map((page, index) =>
+            page.evaluate(
+                ({ timeout, windowIndex }) => {
+                    const w = window as any;
+                    const readUnsettled = (): string[] => {
+                        const plugin = w.cloudPlugin;
+                        const preview = w.remoteCascadePreview;
+                        const catchUpWork: string[] = [];
+                        const catchUpStates: Map<string, any> | undefined =
+                            plugin?._glyphCatchUpStates;
+                        if (catchUpStates) {
+                            for (const [docId, st] of catchUpStates) {
+                                if (st?.kind === 'in-flight') {
+                                    catchUpWork.push(`catch-up ${docId}`);
+                                    if (st.rerunAfter) {
+                                        catchUpWork.push(
+                                            `catch-up again ${docId}`
+                                        );
+                                    }
+                                } else if (st?.kind === 'rerun-queued') {
+                                    catchUpWork.push(`catch-up again ${docId}`);
+                                } else if (
+                                    st?.kind === 'pending-retry' &&
+                                    (st.queuedForRetry || st.attempts > 0)
+                                ) {
+                                    catchUpWork.push(`catch-up retry ${docId}`);
+                                }
+                            }
+                        }
+                        return [
+                            ...catchUpWork,
+                            ...(preview?.pendingTargets ?? []).map(
+                                (target: {
+                                    glyphName: string;
+                                    layerId: string;
+                                }) =>
+                                    `preview ${target.glyphName}/${target.layerId}`
+                            ),
+                            ...(preview?.pendingChecks ?? []).map(
+                                (glyphName: string) => `check ${glyphName}`
+                            )
+                        ].map((item) => `window ${windowIndex}: ${item}`);
+                    };
+
+                    const initial = readUnsettled();
+                    if (initial.length === 0) {
+                        return initial;
+                    }
+                    return new Promise<string[]>((resolve) => {
+                        let done = false;
+                        const events = [
+                            'fontModelSync',
+                            'glyphChanged',
+                            'cloudConnectionStatusChanged'
+                        ] as const;
+                        const finish = (items: string[]) => {
+                            if (done) return;
+                            done = true;
+                            for (const eventName of events) {
+                                window.removeEventListener(eventName, check);
+                            }
+                            clearInterval(pollTimer);
+                            clearTimeout(timeoutTimer);
+                            resolve(items);
+                        };
+                        const check = () => {
+                            const items = readUnsettled();
+                            if (items.length === 0) {
+                                finish(items);
+                            }
+                        };
+                        for (const eventName of events) {
+                            window.addEventListener(eventName, check);
+                        }
+                        const pollTimer = setInterval(check, 15);
+                        const timeoutTimer = setTimeout(
+                            () => finish(readUnsettled()),
+                            Math.max(100, timeout)
+                        );
+                        check();
+                    });
+                },
+                { timeout: timeoutMs, windowIndex: index }
+            )
+        )
+    );
+    expect(
+        remainingPerPage.flat(),
+        `${label}: earlier catch-ups and cascades settle`
+    ).toEqual([]);
 }
 
 /**

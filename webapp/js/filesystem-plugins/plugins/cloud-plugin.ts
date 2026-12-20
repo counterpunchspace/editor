@@ -1378,14 +1378,16 @@ export class CloudPlugin extends FilesystemPlugin {
         update: Uint8Array,
         collaborationMessage: CollaborationMessageEnvelope,
         documentId: string,
-        replaceId?: string | null
+        replaceId?: string | null,
+        dependsOn?: string[]
     ): Promise<boolean> {
         return this._routeOutboxWrite(documentId, (session) =>
             session.stageHeldUpdate(
                 update,
                 collaborationMessage,
                 documentId,
-                replaceId
+                replaceId,
+                dependsOn
             )
         );
     }

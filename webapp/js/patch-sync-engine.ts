@@ -1,5 +1,18 @@
 import { MAX_YJS_PACKET_BYTES } from './generated/collab-protocol-limits';
 import { isRecord as isPlainRecord } from './type-guards';
+import {
+    collaboratorTouchPathForEntry,
+    conflictTouchPathsForEntry,
+    createHistoryPathOverlapMatcher,
+    drawingSetChangeGlyphName,
+    entryChangesDrawingSet,
+    historyEntryChangesInterpolationStructure,
+    historyPathSegments,
+    historyPathSegmentsOverlap,
+    isBackgroundDrawingEntry,
+    isDrawingPathInGlyphSet
+} from './history-conflict-policy';
+export { historyEntryChangesInterpolationStructure };
 import { fromYDrawingWithoutFormatSpecific } from './yjs-prelim';
 import { parseFeatureVariationGlyphName } from './babelfont-model';
 import * as Y from './rust-yrs';
@@ -223,6 +236,7 @@ import {
     parseKerningKey,
     parseRoomLayout,
     type KerningDirection,
+    catalogBucketOfDocument,
     type RoomLayout
 } from './filesystem-plugins/cloud-room-layout';
 import {
@@ -484,6 +498,8 @@ export type CommittedChangeListener = (
         fromCollaborator?: boolean;
         /** This user's edit relayed from a linked window (main window only). */
         fromLinkedWindow?: boolean;
+        /** True when a catalog sync dropped, aliased, or materialized glyphs in fontRecord.glyphs (PM-304). */
+        catalogMutatedGlyphs?: boolean;
         /**
          * Nothing was written and no packet went anywhere: an edit whose
          * drawings already matched their documents. Listeners refresh
@@ -844,167 +860,6 @@ export type ApplyRemoteUpdateOptions = {
 /** Most recent collaborator-touched paths kept for the undo guard. */
 const MAX_COLLABORATOR_TOUCHES = 2000;
 
-function historyPathSegments(path: string): string[] {
-    return getPathSegments(path)
-        .map((segment) => String(segment))
-        .filter((segment) => segment !== '');
-}
-
-const DRAWING_GEOMETRY_STORAGE_AREAS = new Set([
-    'nodePositionsById',
-    'shapeDataById',
-    'geometryTopology'
-]);
-
-const DRAWING_ALL_GEOMETRY_AREAS = new Set([
-    'shapes',
-    'nodePositionsById',
-    'shapeDataById',
-    'geometryTopology'
-]);
-
-function keyedCollectionPathsOverlap(
-    leftArea: string,
-    rightArea: string,
-    leftSub: string | undefined,
-    rightSub: string | undefined,
-    listKey: string,
-    byIdKey: string,
-    orderKey: string
-): boolean {
-    const isMember = (area: string) =>
-        area === listKey || area === byIdKey || area === orderKey;
-    if (!isMember(leftArea) || !isMember(rightArea)) return false;
-    if (leftArea === orderKey || rightArea === orderKey) return true;
-    if (leftArea !== rightArea) {
-        // Cross-representation: list path vs *ById path.
-        return true;
-    }
-    if (leftArea === listKey && leftSub !== undefined && rightSub !== undefined)
-        return /^\d+$/.test(leftSub) !== /^\d+$/.test(rightSub);
-    return false;
-}
-
-/**
- * Two change paths touch the same data when one contains the other,
- * compared segment by segment: a glyph name is one segment even with dots,
- * so `adieresis` does not contain `adieresis.ss01`.
- *
- * Also detects cross-representation overlaps on the same `(glyph, drawing)`
- * or `features` container:
- * - `geometryTopology` overlaps any geometry key (`shapes`, `nodePositionsById`,
- *   `shapeDataById`, `geometryTopology`).
- * - `shapes` overlaps `nodePositionsById` / `shapeDataById` (while keeping
- *   same-representation disjoint paths like `nodePositionsById.<idA>` vs
- *   `nodePositionsById.<idB>` or `shapes.0` vs `shapes.1` disjoint).
- * - Under `anchors`/`guides` or `features.features`: `*Order` overlaps any
- *   key in that collection, cross-representation (`anchors` vs `anchorsById`,
- *   etc.) overlaps, and a numeric index overlaps a string id (while keeping
- *   same-representation distinct ids or distinct indices disjoint).
- */
-function historyPathSegmentsOverlap(
-    leftSegments: string[],
-    rightSegments: string[]
-): boolean {
-    if (!leftSegments.length || !rightSegments.length) return false;
-    const shared = Math.min(leftSegments.length, rightSegments.length);
-    let prefixMatches = true;
-    for (let index = 0; index < shared; index += 1) {
-        if (leftSegments[index] !== rightSegments[index]) {
-            prefixMatches = false;
-            break;
-        }
-    }
-    if (prefixMatches) return true;
-    if (
-        leftSegments.length >= 5 &&
-        rightSegments.length >= 5 &&
-        leftSegments[0] === 'glyphs' &&
-        rightSegments[0] === 'glyphs' &&
-        leftSegments[1] === rightSegments[1] &&
-        leftSegments[2] === 'layers' &&
-        rightSegments[2] === 'layers' &&
-        leftSegments[3] === rightSegments[3]
-    ) {
-        const leftArea = leftSegments[4];
-        const rightArea = rightSegments[4];
-        if (
-            (leftArea === 'geometryTopology' &&
-                DRAWING_ALL_GEOMETRY_AREAS.has(rightArea)) ||
-            (rightArea === 'geometryTopology' &&
-                DRAWING_ALL_GEOMETRY_AREAS.has(leftArea))
-        )
-            return true;
-        if (
-            (leftArea === 'shapes' &&
-                DRAWING_GEOMETRY_STORAGE_AREAS.has(rightArea)) ||
-            (rightArea === 'shapes' &&
-                DRAWING_GEOMETRY_STORAGE_AREAS.has(leftArea))
-        )
-            return true;
-        if (
-            keyedCollectionPathsOverlap(
-                leftArea,
-                rightArea,
-                leftSegments[5],
-                rightSegments[5],
-                'anchors',
-                'anchorsById',
-                'anchorOrder'
-            ) ||
-            keyedCollectionPathsOverlap(
-                leftArea,
-                rightArea,
-                leftSegments[5],
-                rightSegments[5],
-                'guides',
-                'guidesById',
-                'guideOrder'
-            )
-        )
-            return true;
-    }
-    // `layerOrder` overlaps another `layerOrder` edit, a whole-`layers` list
-    // write (length 3), or a numeric-indexed `layers.<digits>` path whose slot
-    // shifts on reorder. Keyed-by-ID `layers.<drawingId>.*` entries live in a
-    // Y.Map keyed by stable id, so `layerOrder` never shifts them; interpolating
-    // drawing-set vs structural conflicts are guarded separately (with
-    // background-drawing exclusion) by `_collaboratorDrawingSetTouches`.
-    const layersOverlapLayerOrder = (segments: string[]): boolean =>
-        segments[2] === 'layers' &&
-        (segments.length === 3 || /^\d+$/.test(segments[3]));
-    if (
-        leftSegments.length >= 3 &&
-        rightSegments.length >= 3 &&
-        leftSegments[0] === 'glyphs' &&
-        rightSegments[0] === 'glyphs' &&
-        leftSegments[1] === rightSegments[1] &&
-        ((leftSegments[2] === 'layerOrder' &&
-            (rightSegments[2] === 'layerOrder' ||
-                layersOverlapLayerOrder(rightSegments))) ||
-            (rightSegments[2] === 'layerOrder' &&
-                layersOverlapLayerOrder(leftSegments)))
-    )
-        return true;
-    if (
-        leftSegments.length >= 2 &&
-        rightSegments.length >= 2 &&
-        leftSegments[0] === 'features' &&
-        rightSegments[0] === 'features' &&
-        keyedCollectionPathsOverlap(
-            leftSegments[1],
-            rightSegments[1],
-            leftSegments[2],
-            rightSegments[2],
-            'features',
-            'featuresById',
-            'featureOrder'
-        )
-    )
-        return true;
-    return false;
-}
-
 type KerningPairTarget = {
     stationIndex: number;
     kerningField: 'kerning' | 'kerning_rtl';
@@ -1046,461 +901,10 @@ function collectSidebearingKeyMetadataGlyphNames(
     return glyphNames;
 }
 
-const INDEXED_COLLABORATOR_COLLECTION_KEYS = new Set([
-    'shapes',
-    'nodes',
-    'anchors',
-    'guides',
-    'codepoints',
-    'axes',
-    'masters',
-    'instances',
-    'features',
-    'custom_ot_values',
-    'include_paths',
-    'values',
-    'map',
-    'glyphOrder'
-]);
-
-/**
- * Adding or removing an element of an indexed array shifts every later index
- * in that collection. Record the collection path itself so an earlier local
- * history item indexed into the same array is not replayed onto a shifted slot.
- */
-function collaboratorTouchPathForEntry(entry: {
-    op?: string;
-    path?: string;
-}): string {
-    const path = String(entry.path || '');
-    if (!path || (entry.op !== 'add' && entry.op !== 'remove')) return path;
-    const segments = historyPathSegments(path);
-    if (segments.length < 2) return path;
-    const last = segments[segments.length - 1];
-    const collection = segments[segments.length - 2];
-    if (
-        /^\d+$/.test(last) &&
-        INDEXED_COLLABORATOR_COLLECTION_KEYS.has(collection)
-    )
-        return joinPathWithGlyphSeparator(segments.slice(0, -1));
-    return path;
-}
-
-/**
- * Expand a change entry into all paths that guard undo/redo against later
- * conflicting edits: in addition to `collaboratorTouchPathForEntry` (which
- * widens indexed-array add/remove to the parent collection), a rename
- * (`glyphs.<old>:name` or `glyphRenames`) guards the glyph root under both
- * its old and new names so pre-rename edits cannot bypass the overlap check.
- */
-function conflictTouchPathsForEntry(entry: {
-    op?: string;
-    path?: string;
-    newValue?: unknown;
-    replayNewValue?: unknown;
-    glyphRenames?: GlyphRename[];
-}): string[] {
-    const primary = collaboratorTouchPathForEntry(entry);
-    const paths: string[] = primary ? [primary] : [];
-    const segments = primary ? historyPathSegments(primary) : [];
-    if (
-        segments.length === 3 &&
-        segments[0] === 'glyphs' &&
-        segments[2] === 'name' &&
-        segments[1]
-    ) {
-        paths.push(joinPathWithGlyphSeparator(['glyphs', segments[1]]));
-        const targetName =
-            typeof entry.newValue === 'string' && entry.newValue
-                ? entry.newValue
-                : typeof entry.replayNewValue === 'string' &&
-                    entry.replayNewValue
-                  ? entry.replayNewValue
-                  : null;
-        if (targetName && targetName !== segments[1])
-            paths.push(joinPathWithGlyphSeparator(['glyphs', targetName]));
-    }
-    for (const rename of normalizeGlyphRenames(entry.glyphRenames)) {
-        paths.push(joinPathWithGlyphSeparator(['glyphs', rename.oldName]));
-        paths.push(joinPathWithGlyphSeparator(['glyphs', rename.newName]));
-    }
-    return paths;
-}
-/**
- * The glyph whose set of drawings this change path adds, removes or
- * replaces whole (a station drawing, free drawing or variation drawing, or
- * the whole drawing list), or null.
- */
-function drawingSetChangeGlyphName(path: string): string | null {
-    const segments = historyPathSegments(path);
-    if (
-        segments[0] === 'glyphs' &&
-        segments.length >= 3 &&
-        segments.length <= 4 &&
-        segments[2] === 'layers'
-    )
-        return segments[1] ?? null;
-    return null;
-}
-
-/**
- * The glyph whose set of drawings this change entry adds, removes or
- * replaces as a list (`glyphs.<name>:layers`), or null.
- *
- * A 4-segment `glyphs.<name>:layers.<id>` entry with `op === 'replace'` and
- * both `oldValue` and `newValue` present modifies an existing drawing (e.g. a
- * recomposition sparse delta) rather than changing the glyph’s set of drawings.
- */
-function entryChangesDrawingSet(entry: {
-    op?: string;
-    path?: string;
-    oldValue?: unknown;
-    newValue?: unknown;
-    replayOldValue?: unknown;
-    replayNewValue?: unknown;
-}): string | null {
-    const segments = historyPathSegments(String(entry.path || ''));
-    if (segments[0] !== 'glyphs' || segments[2] !== 'layers' || !segments[1])
-        return null;
-    if (segments.length === 3) return segments[1];
-    if (segments.length === 4) {
-        if (entry.op === 'add' || entry.op === 'remove') return segments[1];
-        const oldValue = historyReplayValue(entry as ChangeLogEntry, 'undo');
-        const newValue = historyReplayValue(entry as ChangeLogEntry, 'redo');
-        if (
-            (oldValue == null && newValue != null) ||
-            (oldValue != null && newValue == null)
-        )
-            return segments[1];
-    }
-    return null;
-}
-
 function asPlainRecord(value: unknown): Record<string, unknown> {
     return isPlainRecord(value) ? value : {};
 }
 
-/** What makes a node interpolation-compatible: its type. Null when unknown. */
-function nodeStructureSignature(node: unknown): string | null {
-    if (!isPlainRecord(node)) return null;
-    const nodeType = node.nodetype ?? node.type;
-    return typeof nodeType === 'string' ? nodeType : null;
-}
-
-function nodesStructureSignature(nodes: unknown): string | null {
-    if (!Array.isArray(nodes)) return null;
-    const signatures = nodes.map(nodeStructureSignature);
-    return signatures.every((signature) => signature !== null)
-        ? signatures.join(',')
-        : null;
-}
-
-/**
- * Extract only topology-affecting `format_specific` flags (stroke presence,
- * caps/joins, boolean subtraction) while leaving numeric stroke metrics
- * (`strokeWidth` > 0, `strokeHeight`, `strokePos`) non-structural (CT-54).
- */
-function hasPenFlag(fs: unknown): boolean {
-    if (!isPlainRecord(fs)) return false;
-    if (fs['com.counterpunch.pen']) return true;
-    const glyphsAttr = fs['com.schriftgestalt.Glyphs.attr'];
-    return (
-        isPlainRecord(glyphsAttr) && Boolean(glyphsAttr['com.counterpunch.pen'])
-    );
-}
-
-function shapeFormatSpecificTopologySignature(fs: unknown): string {
-    if (!isPlainRecord(fs)) return '0||||0|0';
-    const strokeSrc = isPlainRecord(fs['com.schriftgestalt.Glyphs.attr'])
-        ? fs['com.schriftgestalt.Glyphs.attr']
-        : fs;
-    const stroked =
-        typeof strokeSrc.strokeWidth === 'number' && strokeSrc.strokeWidth > 0
-            ? '1'
-            : '0';
-    const capStart =
-        strokeSrc.lineCapStart !== undefined && strokeSrc.lineCapStart !== null
-            ? String(strokeSrc.lineCapStart)
-            : '';
-    const capEnd =
-        strokeSrc.lineCapEnd !== undefined && strokeSrc.lineCapEnd !== null
-            ? String(strokeSrc.lineCapEnd)
-            : '';
-    const join =
-        strokeSrc.lineJoin !== undefined && strokeSrc.lineJoin !== null
-            ? String(strokeSrc.lineJoin)
-            : '';
-    const sub = fs['fip001-boolean'] === 'subtraction' ? '1' : '0';
-    const pen = hasPenFlag(fs) ? '1' : '0';
-    return `${stroked}|${capStart}|${capEnd}|${join}|${sub}|${pen}`;
-}
-
-function formatSpecificSubPathChangesTopology(
-    subRest: string[],
-    oldValue: unknown,
-    newValue: unknown,
-    addsOrRemoves: boolean
-): boolean {
-    if (subRest.length === 0) {
-        return (
-            shapeFormatSpecificTopologySignature(oldValue) !==
-            shapeFormatSpecificTopologySignature(newValue)
-        );
-    }
-    const joined = subRest.join('.');
-    if (
-        joined === 'com.counterpunch.pen' ||
-        joined === 'com.schriftgestalt.Glyphs.attr.com.counterpunch.pen'
-    ) {
-        return Boolean(oldValue) !== Boolean(newValue);
-    }
-    if (joined === 'com.schriftgestalt.Glyphs.attr') {
-        return (
-            shapeFormatSpecificTopologySignature(oldValue) !==
-            shapeFormatSpecificTopologySignature(newValue)
-        );
-    }
-    let prop: string | null = null;
-    if (subRest.length === 1) {
-        prop = subRest[0];
-    } else if (joined.startsWith('com.schriftgestalt.Glyphs.attr.')) {
-        const nested = joined.slice('com.schriftgestalt.Glyphs.attr.'.length);
-        if (!nested.includes('.')) prop = nested;
-    }
-    if (!prop) return false;
-    if (prop === 'strokeWidth') {
-        const oldStroked = typeof oldValue === 'number' && oldValue > 0;
-        const newStroked = typeof newValue === 'number' && newValue > 0;
-        return oldStroked !== newStroked;
-    }
-    if (prop === 'fip001-boolean') {
-        return (oldValue === 'subtraction') !== (newValue === 'subtraction');
-    }
-    if (prop === 'lineCapStart' || prop === 'lineCapEnd' || prop === 'lineJoin')
-        return addsOrRemoves || oldValue !== newValue;
-    return false;
-}
-
-/** A path's open/closed state, node types, and topology flags, or a component's glyph. */
-function shapeStructureSignature(shape: unknown): string | null {
-    if (!isPlainRecord(shape)) return null;
-    const fsSig = shapeFormatSpecificTopologySignature(shape.format_specific);
-    if (typeof shape.reference === 'string')
-        return `component:${shape.reference}:fs=${fsSig}`;
-    const nodes = nodesStructureSignature(shape.nodes);
-    return nodes === null
-        ? null
-        : `path:${String(shape.closed)}:${nodes}:fs=${fsSig}`;
-}
-
-function shapesStructureSignature(shapes: unknown): string | null {
-    if (!Array.isArray(shapes)) return null;
-    const signatures = shapes.map(shapeStructureSignature);
-    return signatures.every((signature) => signature !== null)
-        ? signatures.join('|')
-        : null;
-}
-
-/** An anchor's interpolation identity: its name. Null when unknown. */
-function anchorStructureSignature(anchor: unknown): string | null {
-    if (!isPlainRecord(anchor)) return null;
-    return typeof anchor.name === 'string' ? anchor.name : null;
-}
-
-function anchorsStructureSignature(anchors: unknown): string | null {
-    if (!Array.isArray(anchors)) return null;
-    const names = anchors.map(anchorStructureSignature);
-    return names.every((name): name is string => name !== null)
-        ? [...names].sort().join('\0')
-        : null;
-}
-
-/** Signatures differ, or either side cannot be read: count it as changed. */
-function structureSignaturesDiffer(
-    signature: (value: unknown) => string | null,
-    oldValue: unknown,
-    newValue: unknown
-): boolean {
-    const before = signature(oldValue);
-    const after = signature(newValue);
-    return before === null || after === null || before !== after;
-}
-
-/**
- * Whether a history entry changes what interpolation needs to match across
- * a glyph’s drawings: a contour opened or closed, a node inserted, removed
- * or given another type, a shape or component added, removed, reordered or
- * swapped, or an anchor added, removed or renamed (an anchor missing on the
- * default station fails fontc with `BadAnchor { kind: NoDefault }`). Moving
- * points, components or anchors (x/y) does not. A glyph-level entry counts
- * as such a change.
- */
-function isBackgroundDrawingEntry(entry: ChangeLogEntry): boolean {
-    const oldValue = historyReplayValue(entry, 'undo');
-    const newValue = historyReplayValue(entry, 'redo');
-    return (
-        (isPlainRecord(newValue) && newValue.is_background === true) ||
-        (isPlainRecord(oldValue) && oldValue.is_background === true)
-    );
-}
-
-export function historyEntryChangesInterpolationStructure(
-    entry: ChangeLogEntry
-): boolean {
-    const segments = historyPathSegments(String(entry.path || ''));
-    if (segments[0] !== 'glyphs' || segments.length < 2) return false;
-    if (segments.length < 4)
-        return segments.length === 2 || segments[2] === 'layers';
-    if (segments[2] !== 'layers') return false;
-    const addsOrRemoves = entry.op === 'add' || entry.op === 'remove';
-    const oldValue = historyReplayValue(entry, 'undo');
-    const newValue = historyReplayValue(entry, 'redo');
-    if (segments.length === 4) {
-        if (isBackgroundDrawingEntry(entry)) return false;
-        if (addsOrRemoves || !isPlainRecord(oldValue)) return true;
-        if (!isPlainRecord(newValue)) return true;
-        return (
-            structureSignaturesDiffer(
-                shapesStructureSignature,
-                oldValue.shapes ?? [],
-                newValue.shapes ?? []
-            ) ||
-            structureSignaturesDiffer(
-                anchorsStructureSignature,
-                oldValue.anchors ?? [],
-                newValue.anchors ?? []
-            )
-        );
-    }
-    const area = segments[4];
-    const rest = segments.slice(5);
-    if (area === 'geometryTopology') return true;
-    if (area === 'anchors' || area === 'anchorsById') {
-        if (rest.length === 0) {
-            const normalizeAnchorList = (value: unknown) =>
-                area === 'anchorsById' && isPlainRecord(value)
-                    ? Object.values(value)
-                    : value;
-            return (
-                addsOrRemoves ||
-                structureSignaturesDiffer(
-                    anchorsStructureSignature,
-                    normalizeAnchorList(oldValue),
-                    normalizeAnchorList(newValue)
-                )
-            );
-        }
-        if (rest.length === 1) {
-            return (
-                addsOrRemoves ||
-                structureSignaturesDiffer(
-                    anchorStructureSignature,
-                    oldValue,
-                    newValue
-                )
-            );
-        }
-        return (
-            rest.length === 2 &&
-            rest[1] === 'name' &&
-            (addsOrRemoves || oldValue !== newValue)
-        );
-    }
-    if (area === 'shapeDataById') {
-        if (rest.length === 0) return true;
-        if (rest.length === 1) {
-            if (addsOrRemoves) return true;
-            const oldRec = isPlainRecord(oldValue) ? oldValue : null;
-            const newRec = isPlainRecord(newValue) ? newValue : null;
-            return (
-                oldRec?.reference !== newRec?.reference ||
-                shapeFormatSpecificTopologySignature(
-                    oldRec?.format_specific
-                ) !==
-                    shapeFormatSpecificTopologySignature(
-                        newRec?.format_specific
-                    )
-            );
-        }
-        if (rest[1] === 'format_specific') {
-            return formatSpecificSubPathChangesTopology(
-                rest.slice(2),
-                oldValue,
-                newValue,
-                addsOrRemoves
-            );
-        }
-        return (
-            rest.length === 2 &&
-            rest[1] === 'reference' &&
-            (addsOrRemoves || oldValue !== newValue)
-        );
-    }
-    if (area === 'shapes') {
-        if (rest.length === 0) {
-            return (
-                addsOrRemoves ||
-                structureSignaturesDiffer(
-                    shapesStructureSignature,
-                    oldValue,
-                    newValue
-                )
-            );
-        }
-        if (rest.length === 1) {
-            return (
-                addsOrRemoves ||
-                structureSignaturesDiffer(
-                    shapeStructureSignature,
-                    oldValue,
-                    newValue
-                )
-            );
-        }
-        const key = rest[1];
-        if (key === 'format_specific') {
-            return formatSpecificSubPathChangesTopology(
-                rest.slice(2),
-                oldValue,
-                newValue,
-                addsOrRemoves
-            );
-        }
-        if (rest.length === 2) {
-            if (key === 'nodes') {
-                return (
-                    addsOrRemoves ||
-                    structureSignaturesDiffer(
-                        nodesStructureSignature,
-                        oldValue,
-                        newValue
-                    )
-                );
-            }
-            return (
-                (key === 'closed' || key === 'reference') &&
-                (addsOrRemoves || oldValue !== newValue)
-            );
-        }
-        if (key !== 'nodes') return false;
-        if (rest.length === 3) {
-            return (
-                addsOrRemoves ||
-                structureSignaturesDiffer(
-                    nodeStructureSignature,
-                    oldValue,
-                    newValue
-                )
-            );
-        }
-        return (
-            rest.length === 4 &&
-            (rest[3] === 'nodetype' || rest[3] === 'type') &&
-            (addsOrRemoves || oldValue !== newValue)
-        );
-    }
-    return false;
-}
 const GLYPH_REVISION_ORIGIN = 'glyph-revision-signal';
 const DRAWING_EDIT_ORIGIN_PREFIX = 'drawing-edit:';
 
@@ -1693,6 +1097,43 @@ function getChangeLogEntryApproxBytes(
     return total;
 }
 
+function compactChangeLogEntrySide(
+    origValue: unknown,
+    origReplayValue: unknown
+): { value: unknown; replayValue: unknown } {
+    if (origReplayValue !== undefined) {
+        const nextReplay = compactReplayValueIfLarge(
+            origReplayValue,
+            estimateValueApproxBytes(origReplayValue)
+        );
+        if (origValue === origReplayValue) {
+            return { value: nextReplay, replayValue: nextReplay };
+        }
+        if (
+            origValue !== undefined &&
+            origValue !== null &&
+            typeof origValue === 'object' &&
+            !isCompactReplayJsonValue(origValue)
+        ) {
+            return {
+                value: summarizeCollaborationLogValue(origValue),
+                replayValue: nextReplay
+            };
+        }
+        return { value: origValue, replayValue: nextReplay };
+    }
+    if (origValue !== undefined) {
+        return {
+            value: compactReplayValueIfLarge(
+                origValue,
+                estimateValueApproxBytes(origValue)
+            ),
+            replayValue: origReplayValue
+        };
+    }
+    return { value: origValue, replayValue: origReplayValue };
+}
+
 function compactChangeLogEntryForStorage(
     entry: ChangeLogEntry
 ): ChangeLogEntry {
@@ -1701,57 +1142,8 @@ function compactChangeLogEntryForStorage(
     const origOld = entry.oldValue;
     const origNew = entry.newValue;
 
-    let nextReplayOld = origReplayOld;
-    let nextOld = origOld;
-    if (origReplayOld !== undefined) {
-        nextReplayOld = compactReplayValueIfLarge(
-            origReplayOld,
-            estimateValueApproxBytes(origReplayOld)
-        );
-        if (origOld === origReplayOld) {
-            nextOld = nextReplayOld;
-        } else if (
-            origOld !== undefined &&
-            origOld !== null &&
-            typeof origOld === 'object' &&
-            !isCompactReplayJsonValue(origOld) &&
-            estimateValueApproxBytes(origOld) >
-                COMPACT_REPLAY_JSON_THRESHOLD_BYTES
-        ) {
-            nextOld = summarizeCollaborationLogValue(origOld);
-        }
-    } else if (origOld !== undefined) {
-        nextOld = compactReplayValueIfLarge(
-            origOld,
-            estimateValueApproxBytes(origOld)
-        );
-    }
-
-    let nextReplayNew = origReplayNew;
-    let nextNew = origNew;
-    if (origReplayNew !== undefined) {
-        nextReplayNew = compactReplayValueIfLarge(
-            origReplayNew,
-            estimateValueApproxBytes(origReplayNew)
-        );
-        if (origNew === origReplayNew) {
-            nextNew = nextReplayNew;
-        } else if (
-            origNew !== undefined &&
-            origNew !== null &&
-            typeof origNew === 'object' &&
-            !isCompactReplayJsonValue(origNew) &&
-            estimateValueApproxBytes(origNew) >
-                COMPACT_REPLAY_JSON_THRESHOLD_BYTES
-        ) {
-            nextNew = summarizeCollaborationLogValue(origNew);
-        }
-    } else if (origNew !== undefined) {
-        nextNew = compactReplayValueIfLarge(
-            origNew,
-            estimateValueApproxBytes(origNew)
-        );
-    }
+    const oldSide = compactChangeLogEntrySide(origOld, origReplayOld);
+    const newSide = compactChangeLogEntrySide(origNew, origReplayNew);
 
     let nextSemantic = entry.semanticChangeLogEntries;
     if (entry.semanticChangeLogEntries?.length) {
@@ -1765,20 +1157,20 @@ function compactChangeLogEntryForStorage(
     }
 
     if (
-        nextReplayOld === origReplayOld &&
-        nextReplayNew === origReplayNew &&
-        nextOld === origOld &&
-        nextNew === origNew &&
+        oldSide.replayValue === origReplayOld &&
+        newSide.replayValue === origReplayNew &&
+        oldSide.value === origOld &&
+        newSide.value === origNew &&
         nextSemantic === entry.semanticChangeLogEntries
     ) {
         return entry;
     }
     return {
         ...entry,
-        oldValue: nextOld,
-        newValue: nextNew,
-        replayOldValue: nextReplayOld,
-        replayNewValue: nextReplayNew,
+        oldValue: oldSide.value,
+        newValue: newSide.value,
+        replayOldValue: oldSide.replayValue,
+        replayNewValue: newSide.replayValue,
         ...(nextSemantic !== entry.semanticChangeLogEntries
             ? { semanticChangeLogEntries: nextSemantic }
             : {})
@@ -2584,6 +1976,7 @@ export class PatchSyncEngine {
         | ((options?: {
               drawingScoped?: boolean;
               syncedEntries?: ChangeLogEntry[];
+              catalogMutatedGlyphs?: boolean;
           }) => void)
         | null = null;
     /** Nested HTTP hydrate applies one Font.fromData at the end, not per shard. */
@@ -8459,11 +7852,11 @@ export class PatchSyncEngine {
      * tombstone, written later, says it is gone. Drop a tombstoned glyph
      * glyphOrder no longer lists; one an undo restored is back in the order.
      */
-    private _dropTombstonedGlyphsMissingFromOrder(): void {
+    private _dropTombstonedGlyphsMissingFromOrder(): boolean {
         const fontRecord = this._docView() as Record<string, unknown> | null;
-        if (!fontRecord || !Array.isArray(fontRecord.glyphs)) return;
+        if (!fontRecord || !Array.isArray(fontRecord.glyphs)) return false;
         const catalog = catalogFromCoreJson(fontRecord)?.glyphCatalog;
-        if (!catalog) return;
+        if (!catalog) return false;
         const glyphs = fontRecord.glyphs as Unsafe[];
         const droppedNames: string[] = [];
         for (let index = glyphs.length - 1; index >= 0; index -= 1) {
@@ -8482,7 +7875,9 @@ export class PatchSyncEngine {
         }
         if (droppedNames.length > 0) {
             this._noteGlyphModelRebuilt(droppedNames);
+            return true;
         }
+        return false;
     }
     private _dropDeletedGlyphNamesFromIndex(): void {
         if (!this._docView()) return;
@@ -10325,17 +9720,7 @@ export class PatchSyncEngine {
                 : Promise.all(predecessors);
         const written = chained
             .then(() =>
-                (
-                    plugin.stageHeldCloudUpdate as
-                        | ((
-                              u: Uint8Array,
-                              e: CollaborationMessageEnvelope,
-                              d: string,
-                              r?: string | null,
-                              deps?: string[]
-                          ) => Promise<boolean>)
-                        | undefined
-                )?.(
+                plugin.stageHeldCloudUpdate?.(
                     update,
                     envelope,
                     packet.documentId,
@@ -10997,6 +10382,7 @@ export class PatchSyncEngine {
         cb: (options?: {
             drawingScoped?: boolean;
             syncedEntries?: ChangeLogEntry[];
+            catalogMutatedGlyphs?: boolean;
         }) => void
     ): void {
         this._onAfterSync = cb;
@@ -11041,17 +10427,28 @@ export class PatchSyncEngine {
      */
     private _runAfterSyncRebuild(
         cause: GlyphModelRebuildCause,
-        syncedEntries?: ChangeLogEntry[]
+        syncedEntries?: ChangeLogEntry[],
+        catalogMutatedGlyphs?: boolean
     ): void {
         if (!this._onAfterSync) return;
         this._withGlyphModelRebuild(cause, null, () => {
-            this._onAfterSync?.(syncedEntries ? { syncedEntries } : undefined);
+            this._onAfterSync?.(
+                syncedEntries
+                    ? {
+                          syncedEntries,
+                          ...(catalogMutatedGlyphs
+                              ? { catalogMutatedGlyphs: true }
+                              : undefined)
+                      }
+                    : undefined
+            );
             this._noteGlyphModelRebuilt(null);
         });
     }
     private _remoteAfterSyncBatch: {
         pending: boolean;
         entries: ChangeLogEntry[];
+        catalogMutatedGlyphs: boolean;
     } | null = null;
     /**
      * Apply several remote updates in one synchronous batch (a linked-window
@@ -11065,9 +10462,14 @@ export class PatchSyncEngine {
             fn();
             return;
         }
-        const batch: { pending: boolean; entries: ChangeLogEntry[] } = {
+        const batch: {
+            pending: boolean;
+            entries: ChangeLogEntry[];
+            catalogMutatedGlyphs: boolean;
+        } = {
             pending: false,
-            entries: []
+            entries: [],
+            catalogMutatedGlyphs: false
         };
         this._remoteAfterSyncBatch = batch;
         // A linked window's commit arrives here as one packet per document;
@@ -11094,7 +10496,11 @@ export class PatchSyncEngine {
                 if (skippedDuringBatch) {
                     this._runAfterSyncRebuild('remote-update');
                 } else {
-                    this._runAfterSyncRebuild('remote-update', batch.entries);
+                    this._runAfterSyncRebuild(
+                        'remote-update',
+                        batch.entries,
+                        batch.catalogMutatedGlyphs
+                    );
                 }
             } else {
                 this._afterSyncSkipped =
@@ -14370,18 +13776,44 @@ export class PatchSyncEngine {
                     );
                 }
             }
+            const catalogMutatedGlyphs =
+                syncResult?.catalogMutatedGlyphs === true;
             if (this._remoteAfterSyncBatch) {
                 this._remoteAfterSyncBatch.pending = true;
+                if (catalogMutatedGlyphs)
+                    this._remoteAfterSyncBatch.catalogMutatedGlyphs = true;
                 this._remoteAfterSyncBatch.entries.push(
                     ...effectiveRemoteEntries
                 );
             } else
-                this._onAfterSync?.({ syncedEntries: effectiveRemoteEntries });
+                this._onAfterSync?.({
+                    syncedEntries: effectiveRemoteEntries,
+                    ...(catalogMutatedGlyphs
+                        ? { catalogMutatedGlyphs: true }
+                        : undefined)
+                });
+            const isCatalogOrDepsDoc =
+                typeof resolvedDocumentId === 'string' &&
+                (resolvedDocumentId === FONT_DEPS_DOCUMENT_ID ||
+                    catalogBucketOfDocument(resolvedDocumentId) !== null);
             const isPassiveMetadataUpdate =
                 effectiveRemoteEntries.length > 0 &&
                 effectiveRemoteEntries.every(
                     (entry) =>
-                        entry.compileChangeSource === 'editor-tabs-passive'
+                        entry.compileChangeSource === 'editor-tabs-passive' ||
+                        (!catalogMutatedGlyphs &&
+                            (entry.compileChangeSource === 'cloud-catalog' ||
+                                isCatalogOrDepsDoc ||
+                                entry.path === FONT_DEPS_ENTRY_PATH ||
+                                entry.path === CORE_GLYPH_CATALOG_KEY ||
+                                entry.path === CORE_CODEPOINT_INDEX_KEY ||
+                                (typeof entry.path === 'string' &&
+                                    (entry.path.startsWith(
+                                        `${CORE_GLYPH_CATALOG_KEY}.`
+                                    ) ||
+                                        entry.path.startsWith(
+                                            `${CORE_CODEPOINT_INDEX_KEY}.`
+                                        )))))
                 );
             if (!isPassiveMetadataUpdate) this._onDirty?.();
             if (replayEntriesToAppend) {
@@ -14410,6 +13842,9 @@ export class PatchSyncEngine {
                     origin: 'remote',
                     update: firstPart,
                     documentId: resolvedDocumentId,
+                    ...(catalogMutatedGlyphs
+                        ? { catalogMutatedGlyphs: true }
+                        : undefined),
                     ...(options?.fromCollaborator
                         ? { fromCollaborator: true }
                         : undefined),
@@ -14799,6 +14234,7 @@ export class PatchSyncEngine {
     private _syncRemoteJsonFromYDoc(remoteEntries?: ChangeLogEntry[]): {
         wholeGlyphs: Set<string>;
         drawingsByGlyph: Map<string, Set<string>>;
+        catalogMutatedGlyphs?: boolean;
     } {
         if (!this._docView()) {
             return {
@@ -14946,6 +14382,7 @@ export class PatchSyncEngine {
         const patchedWholeGlyphs = new Set<string>(glyphNames);
         for (const glyphName of fallbackGlyphNames)
             patchedWholeGlyphs.add(glyphName);
+        let catalogMutatedGlyphs = false;
         for (const key of topLevelKeys) {
             if (
                 key === 'masters' &&
@@ -14954,7 +14391,8 @@ export class PatchSyncEngine {
                 this._patchKerningPairsFromYDoc(kerningPairTargets)
             )
                 continue;
-            this._syncTopLevelFontKeyFromYDoc(key);
+            if (this._syncTopLevelFontKeyFromYDoc(key))
+                catalogMutatedGlyphs = true;
         }
         if (previousFingerprintSnapshot) {
             this._emitDrawingFingerprintChangedEvents(
@@ -14964,7 +14402,8 @@ export class PatchSyncEngine {
         }
         return {
             wholeGlyphs: patchedWholeGlyphs,
-            drawingsByGlyph
+            drawingsByGlyph,
+            catalogMutatedGlyphs
         };
     }
     /**
@@ -15602,28 +15041,28 @@ export class PatchSyncEngine {
         }
         return true;
     }
-    private _syncTopLevelFontKeyFromYDoc(key: string): void {
-        if (!this._docView()) return;
+    private _syncTopLevelFontKeyFromYDoc(key: string): boolean {
+        if (!this._docView()) return false;
         if (key === 'glyphOrder') {
             this._syncAllGlyphsFromYDoc(false, {
                 preserveDormantExisting: true,
                 preserveLiveExisting: true
             });
-            return;
+            return false;
         }
         if (key === 'glyphs') {
             this._syncAllGlyphsFromYDoc();
-            return;
+            return false;
         }
         const fontRecord = this._docView() as Record<string, unknown>;
         const value = this._readTopLevelJsonFromY(key);
         if (value === undefined) {
             if (key === CORE_CODEPOINT_INDEX_KEY && this.roomLayout) {
                 // Derived in memory from the catalog under layout 2.
-                return;
+                return false;
             }
             delete fontRecord[key];
-            return;
+            return false;
         }
         fontRecord[key] = value;
         if (key === CORE_GLYPH_CATALOG_KEY && this.roomLayout) {
@@ -15632,10 +15071,13 @@ export class PatchSyncEngine {
                 value as Record<string, unknown>
             );
         }
+        let catalogMutatedGlyphs = false;
         if (key === CORE_GLYPH_CATALOG_KEY) {
-            this._dropTombstonedGlyphsMissingFromOrder();
+            if (this._dropTombstonedGlyphsMissingFromOrder())
+                catalogMutatedGlyphs = true;
             this._dropDeletedGlyphNamesFromIndex();
             const aliasedNames = this._aliasResidentGlyphNamesFromCatalog();
+            if (aliasedNames.length > 0) catalogMutatedGlyphs = true;
             const namesToMaterialize = new Set<string>(aliasedNames);
             const liveCatalog = catalogFromCoreJson(fontRecord)?.glyphCatalog;
             if (liveCatalog && Array.isArray(fontRecord.glyphs)) {
@@ -15671,8 +15113,10 @@ export class PatchSyncEngine {
                 if (
                     materializeId &&
                     (!existingGlyph || existingGlyph.id !== materializeId)
-                )
+                ) {
                     this._patchGlyphFromYDoc(materializeName);
+                    catalogMutatedGlyphs = true;
+                }
             }
             // Checkpoint and live font-core applies both land here. The
             // committed-change listener misses a catalog that arrived as a
@@ -15687,6 +15131,7 @@ export class PatchSyncEngine {
                 );
             }
         }
+        return catalogMutatedGlyphs;
     }
     private _readNormalizedGlyphSnapshotFromYDoc(
         glyphName: string,
@@ -20707,30 +20152,6 @@ export class PatchSyncEngine {
         );
         return { structurallyChangedGlyphs, drawingSetChangedGlyphs };
     }
-    private _createHistoryPathOverlapMatcher(
-        paths: string[]
-    ): (otherPath: string, otherSegs?: string[]) => boolean {
-        const pathSet = new Set(paths);
-        const pathSegmentsList = paths.map(historyPathSegments);
-        return (otherPath: string, otherSegs?: string[]): boolean => {
-            if (pathSet.has(otherPath)) return true;
-            const segs = otherSegs ?? historyPathSegments(otherPath);
-            return pathSegmentsList.some((leftSegs) =>
-                historyPathSegmentsOverlap(leftSegs, segs)
-            );
-        };
-    }
-    private _isDrawingPathInGlyphSet(
-        segs: string[],
-        glyphSet: Set<string>
-    ): boolean {
-        return (
-            segs.length >= 3 &&
-            segs[0] === 'glyphs' &&
-            segs[2] === 'layers' &&
-            glyphSet.has(segs[1])
-        );
-    }
     private _historyItemOverlapsLaterCollaboratorEdit(
         item: HistoryStackItem
     ): boolean {
@@ -20763,7 +20184,7 @@ export class PatchSyncEngine {
             return true;
         }
         const eligibleEntries = this._eligibleHistoryEntriesForReplay(item);
-        const matchesPath = this._createHistoryPathOverlapMatcher(
+        const matchesPath = createHistoryPathOverlapMatcher(
             eligibleEntries.flatMap(conflictTouchPathsForEntry)
         );
         for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
@@ -20807,12 +20228,7 @@ export class PatchSyncEngine {
                 const segs = (touch.segments ??= historyPathSegments(
                     touch.path
                 ));
-                if (
-                    !this._isDrawingPathInGlyphSet(
-                        segs,
-                        drawingSetChangedGlyphs
-                    )
-                )
+                if (!isDrawingPathInGlyphSet(segs, drawingSetChangedGlyphs))
                     continue;
                 if (
                     touch.isBackground ||
@@ -20884,7 +20300,7 @@ export class PatchSyncEngine {
             ? [...laterActiveItems, ...changedEarlierItems]
             : laterActiveItems;
         if (!conflictingCandidates.length) return false;
-        const matchesPath = this._createHistoryPathOverlapMatcher(paths);
+        const matchesPath = createHistoryPathOverlapMatcher(paths);
         for (const other of conflictingCandidates) {
             if (
                 other.entries
@@ -20909,7 +20325,7 @@ export class PatchSyncEngine {
                 other.entries.some((otherEntry) => {
                     if (this._isEntryOnBackgroundDrawing(otherEntry, other))
                         return false;
-                    return this._isDrawingPathInGlyphSet(
+                    return isDrawingPathInGlyphSet(
                         historyPathSegments(String(otherEntry.path || '')),
                         drawingSetChangedGlyphs
                     );
@@ -22093,7 +21509,7 @@ export class PatchSyncEngine {
             typeof window !== 'undefined' &&
             window.windowRole?.isLinkedWindow?.() === true
                 ? 768 * 1024
-                : 12 * 1024 * 1024;
+                : 4 * 1024 * 1024;
         if (
             this._changeLog.length <= MAX_CHANGE_LOG_ITEMS &&
             this._changeLogApproxBytes <= MAX_CHANGE_LOG_BYTES

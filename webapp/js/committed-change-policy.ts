@@ -530,8 +530,10 @@ const OVERVIEW_OUTLINE_UNAFFECTED_ROOTS = new Set([
     'note',
     'format_specific',
     'glyphCatalog',
+    'codepointIndex',
     'glyphOrder',
-    'custom_ot_values'
+    'custom_ot_values',
+    FONT_DEPS_ENTRY_PATH
 ]);
 
 const OVERVIEW_OUTLINE_UNAFFECTED_STATION_FIELDS = new Set([

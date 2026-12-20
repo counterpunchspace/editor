@@ -2578,10 +2578,7 @@ export class CloudLiveSession {
                 )
                     return;
                 // A failed open must not lock editing for the session.
-                if (
-                    existingTimer !== null &&
-                    this._timers.has(existingTimer)
-                ) {
+                if (existingTimer !== null && this._timers.has(existingTimer)) {
                     this._transitionWalLoad({
                         kind: 'retry-scheduled',
                         attempts,
@@ -2860,7 +2857,11 @@ export class CloudLiveSession {
             collaborationMessage,
             null
         );
-        if (!packet) return false;
+        if (!packet) {
+            return this._inWalOrder(documentId, undefined, () =>
+                Promise.resolve(this._wal.health === 'ready')
+            );
+        }
         let durable: boolean;
         try {
             durable = await this._inWalOrder(documentId, undefined, () =>
@@ -4992,10 +4993,13 @@ export class CloudLiveSession {
                 // local revision token can still sit on a stale outline
                 // when the peer missed the live update while offline.
                 try {
-                    const succeeded = await this.catchUpDocuments(glyphTargets, {
-                        includeLiveDocuments: true,
-                        matchCoreRevision: false
-                    });
+                    const succeeded = await this.catchUpDocuments(
+                        glyphTargets,
+                        {
+                            includeLiveDocuments: true,
+                            matchCoreRevision: false
+                        }
+                    );
                     settleSucceeded(succeeded);
                 } catch (error) {
                     const partial = catchUpBatchOutcome(error)?.succeeded;

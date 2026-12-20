@@ -1157,6 +1157,13 @@ where
     V: Into<PreviewOverlayLayerRef<'a>>,
     I: IntoIterator<Item = (&'a LayerTarget, V)>,
 {
+    // CW-281: Visual commits with Automatic Inktraps enabled must invalidate
+    // `FILTERED_FONT_CACHE` and run a clean cross-station inktrap pass.
+    if counterpunch_core::inktrap::inktrap_config_from_format_specific(&base_arc.format_specific)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let mut parsed_layers: Vec<(&'a LayerTarget, babelfont::Layer)> = Vec::new();
     for (target, raw_layer) in layer_updates {
         let layer_ref: PreviewOverlayLayerRef<'a> = raw_layer.into();
@@ -13527,6 +13534,139 @@ fn get_or_build_subset_font(
     }
 }
 
+/// CW-280: True when an overlay touches a glyph that already carries `INKTRAP_APPLIED_MARKER`
+/// (from pre-retain helper decomposition) or introduces a `Shape::Component` whose reference
+/// is absent from `subset_font.glyphs` (e.g. a non-retained helper/cutter decomposed by `RetainGlyphs`).
+fn overlay_needs_pre_retain_rebuild(
+    subset_font: &babelfont::Font,
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
+) -> bool {
+    if overlay_layers.is_empty() {
+        return false;
+    }
+    overlay_layers.iter().any(|(target, overlay_layer)| {
+        let has_inktrap_marker = subset_font
+            .glyphs
+            .get(target.glyph_name.as_str())
+            .and_then(|g| {
+                g.format_specific
+                    .get(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER)
+                    .and_then(|v| v.as_bool())
+            })
+            == Some(true);
+        if has_inktrap_marker {
+            return true;
+        }
+        match overlay_layer {
+            PreviewOverlayLayer::Typed(layer) => layer.shapes.iter().any(|s| {
+                matches!(
+                    s,
+                    babelfont::Shape::Component(c) if subset_font.glyphs.get(c.reference.as_str()).is_none()
+                )
+            }),
+            PreviewOverlayLayer::Json(v) => v
+                .get("shapes")
+                .and_then(|s| s.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|sh| {
+                        sh.get("reference")
+                            .and_then(|r| r.as_str())
+                            .is_some_and(|r| subset_font.glyphs.get(r).is_none())
+                    })
+                }),
+        }
+    })
+}
+
+/// CW-280: Build a subset compile font by merging `overlay_layers` BEFORE
+/// `prepare_non_retained_components_before_retain` and `RetainGlyphs`, so overlaid glyphs
+/// referencing non-retained helpers/cutters decompose cleanly without `GlyphNotFound` or
+/// stale pre-inktrapped geometry.
+fn build_subset_font_with_overlay_before_retain(
+    prepared_subset_key: Option<&str>,
+    closure_subset: &[String],
+    strip_dangling_components: bool,
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
+) -> Result<babelfont::Font, JsValue> {
+    if closure_subset.is_empty() {
+        let full = match materialize_for_compile_from_shared() {
+            Some(f) => f,
+            None => get_or_rebuild_font_cache_owned()?,
+        };
+        return prepare_compile_facing_font(full, overlay_layers);
+    }
+
+    // Collect any component references introduced by `overlay_layers` so
+    // `subset_source_font_with_header` includes their transitive component closure
+    // in the pre-retain font before `RetainGlyphs` decomposes them.
+    let mut source_seeds: Vec<String> = closure_subset.to_vec();
+    let mut seed_set: HashSet<String> = closure_subset.iter().cloned().collect();
+    for (_, overlay_layer) in overlay_layers {
+        match overlay_layer {
+            PreviewOverlayLayer::Typed(layer) => {
+                for shape in &layer.shapes {
+                    if let babelfont::Shape::Component(c) = shape {
+                        if seed_set.insert(c.reference.to_string()) {
+                            source_seeds.push(c.reference.to_string());
+                        }
+                    }
+                }
+            }
+            PreviewOverlayLayer::Json(v) => {
+                if let Some(arr) = v.get("shapes").and_then(|s| s.as_array()) {
+                    for sh in arr {
+                        if let Some(r) = sh.get("reference").and_then(|r| r.as_str()) {
+                            if seed_set.insert(r.to_string()) {
+                                source_seeds.push(r.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let features_epoch = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
+    let cached_pruned_features = prepared_subset_key.and_then(|key| {
+        let guard = lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE);
+        guard
+            .as_ref()
+            .filter(|(k, ep, cached_closure, _)| {
+                k == key && *ep == features_epoch && cached_closure.as_slice() == closure_subset
+            })
+            .map(|(_, _, _, f)| Arc::clone(f))
+    });
+
+    if let Some(pruned_features) = cached_pruned_features {
+        let (pre_retain_font, _source_header) =
+            subset_source_font_with_header(&source_seeds, false)?;
+        let mut font = prepare_compile_facing_font(pre_retain_font, overlay_layers)?;
+        prepare_non_retained_components_before_retain(
+            &mut font,
+            closure_subset,
+            strip_dangling_components,
+            false,
+        )?;
+        RetainGlyphs::new(closure_subset.to_vec())
+            .apply(&mut font)
+            .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
+        font.features = (*pruned_features).clone();
+        Ok(font)
+    } else {
+        let (pre_retain_font, source_header) =
+            subset_source_font_with_header(&source_seeds, true)?;
+        let mut font = prepare_compile_facing_font(pre_retain_font, overlay_layers)?;
+        subset_font_using_source_features(
+            &mut font,
+            &source_header.features,
+            closure_subset,
+            strip_dangling_components,
+            false,
+        )?;
+        Ok(font)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_filtered_overlay_fallback(
     prepared_subset_key: &str,
@@ -13550,7 +13690,17 @@ fn build_filtered_overlay_fallback(
                     closure_subset,
                     options.drop_incompatible_paths,
                 )?;
-                prepare_compile_facing_font(subset_owned, overlay_layers)?
+                if overlay_needs_pre_retain_rebuild(&subset_owned, overlay_layers) {
+                    drop(subset_owned);
+                    build_subset_font_with_overlay_before_retain(
+                        Some(prepared_subset_key),
+                        closure_subset,
+                        options.drop_incompatible_paths,
+                        overlay_layers,
+                    )?
+                } else {
+                    prepare_compile_facing_font(subset_owned, overlay_layers)?
+                }
             }
         };
         return apply_filter_pipeline_owned(compile_font, options, false);
@@ -13575,7 +13725,17 @@ fn build_filtered_overlay_fallback(
                             closure_subset,
                             options.drop_incompatible_paths,
                         )?;
-                    prepare_compile_facing_font(Arc::unwrap_or_clone(subset_font), overlay_layers)?
+                    if overlay_needs_pre_retain_rebuild(&subset_font, overlay_layers) {
+                        drop(subset_font);
+                        build_subset_font_with_overlay_before_retain(
+                            Some(prepared_subset_key),
+                            closure_subset,
+                            options.drop_incompatible_paths,
+                            overlay_layers,
+                        )?
+                    } else {
+                        prepare_compile_facing_font(Arc::unwrap_or_clone(subset_font), overlay_layers)?
+                    }
                 }
             };
             apply_filter_pipeline_owned(compile_font, options, false)
@@ -13688,8 +13848,18 @@ fn try_fast_patch_or_build_filtered_overlay(
                     closure_subset,
                     compilation_options.drop_incompatible_paths,
                 )?;
-                let compile_font =
-                    prepare_compile_facing_font(Arc::unwrap_or_clone(subset_font), overlay_layers)?;
+                let compile_font = if overlay_needs_pre_retain_rebuild(&subset_font, overlay_layers)
+                {
+                    drop(subset_font);
+                    build_subset_font_with_overlay_before_retain(
+                        Some(prepared_subset_key),
+                        closure_subset,
+                        compilation_options.drop_incompatible_paths,
+                        overlay_layers,
+                    )?
+                } else {
+                    prepare_compile_facing_font(Arc::unwrap_or_clone(subset_font), overlay_layers)?
+                };
                 if let Some(patched) = try_fast_patch_compiled_ttf_with_gid_map(
                     &compile_font,
                     &dirty_glyph_names,
@@ -37341,6 +37511,161 @@ mod tests {
                 .format_specific
                 .contains_key(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER),
             "CW-279: names_and_features_only must skip apply_expand_strokes_and_booleans"
+        );
+    }
+
+    #[test]
+    fn cw280_overlay_referencing_non_retained_helper_rebuilds_before_retain_without_glyph_not_found() {
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let prev_unified = crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+
+        let mut header = babelfont::Font::new();
+        header.upm = 1000;
+        header.format_specific.insert(
+            counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY.to_string(),
+            serde_json::json!({ "enabled": true, "angleThreshold": 110.0, "depth": 35.0, "endCapWidth": 16.0 }),
+        );
+        let mut master = babelfont::Master::new("Regular", "M1", Default::default());
+        master.location = Default::default();
+        header.masters.push(master);
+
+        let mut helper = babelfont::Glyph::new("_helper");
+        helper.exported = false;
+        let mut hl = babelfont::Layer::new(600.0);
+        hl.id = Some("M1".to_string());
+        hl.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        hl.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            id: None,
+            closed: true,
+            nodes: vec![
+                babelfont::Node { x: 420.0, y: 0.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                babelfont::Node { x: 720.0, y: 0.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                babelfont::Node { x: 720.0, y: 180.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                babelfont::Node { x: 560.0, y: 180.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                babelfont::Node { x: 560.0, y: 460.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+                babelfont::Node { x: 420.0, y: 460.0, nodetype: babelfont::NodeType::Line, smooth: false, id: None, format_specific: Default::default() },
+            ],
+            format_specific: Default::default(),
+        }));
+        helper.layers.push(hl);
+
+        let mut comp = babelfont::Glyph::new("comp");
+        comp.exported = true;
+        let mut cl = babelfont::Layer::new(600.0);
+        cl.id = Some("M1".to_string());
+        cl.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        cl.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            id: None,
+            reference: SmolStr::new_static("_helper"),
+            transform: babelfont::DecomposedAffine::default(),
+            location: Default::default(),
+            format_specific: Default::default(),
+        }));
+        comp.layers.push(cl.clone());
+
+        let mut notdef = babelfont::Glyph::new(".notdef");
+        notdef.exported = true;
+        let mut nl = babelfont::Layer::new(500.0);
+        nl.id = Some("M1".to_string());
+        nl.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        notdef.layers.push(nl);
+
+        let shared = Arc::new(counterpunch_core::doc_store::SharedUnifiedFont {
+            header: Arc::new(header),
+            glyphs: vec![Arc::new(notdef), Arc::new(helper), Arc::new(comp)],
+            glyph_index: Arc::new(HashMap::from([
+                (SmolStr::new_static(".notdef"), 0usize),
+                (SmolStr::new_static("_helper"), 1usize),
+                (SmolStr::new_static("comp"), 2usize),
+            ])),
+            glyph_universe: Arc::new(vec![
+                SmolStr::new_static(".notdef"),
+                SmolStr::new_static("_helper"),
+                SmolStr::new_static("comp"),
+            ]),
+            revision: 1,
+            header_revision: 1,
+        });
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(shared));
+
+        // Simulate live drag overlay on `comp/M1` referencing non-retained `_helper`
+        // (with shifted translation).
+        let mut dragged_cl = cl;
+        if let babelfont::Shape::Component(ref mut c) = dragged_cl.shapes[0] {
+            c.transform.translation = (25.0, 0.0);
+        }
+        let overlay = vec![(
+            LayerTarget {
+                glyph_name: "comp".to_string(),
+                layer_id: "M1".to_string(),
+            },
+            PreviewOverlayLayer::Typed(Arc::new(dragged_cl)),
+        )];
+        let closure = vec!["comp".to_string()];
+        let opts = CompilationOptions::default();
+
+        // Must NOT error with GlyphNotFound when `_helper` is decomposed during RetainGlyphs.
+        let filtered = build_filtered_overlay_fallback(
+            "comp",
+            0,
+            0,
+            &opts,
+            &closure,
+            &overlay,
+            &HashSet::new(),
+            None,
+        )
+        .expect("CW-280: overlay referencing non-retained helper must build cleanly");
+
+        let comp_out = filtered.glyphs.get("comp").unwrap();
+        assert!(
+            comp_out.layers[0]
+                .shapes
+                .iter()
+                .all(|s| matches!(s, babelfont::Shape::Path(_))),
+            "CW-280: non-retained _helper component must be decomposed into Path(s)"
+        );
+        let babelfont::Shape::Path(ref p) = comp_out.layers[0].shapes[0] else {
+            panic!("expected path");
+        };
+        assert!(
+            p.nodes.len() > 6,
+            "CW-280: decomposed _helper path must carry inktraps"
+        );
+
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw281_parse_and_validate_filtered_patches_unified_bails_when_inktraps_enabled() {
+        let mut base = babelfont::Font::new();
+        base.upm = 1000;
+        base.format_specific.insert(
+            counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY.to_string(),
+            serde_json::json!({ "enabled": true, "angleThreshold": 110.0, "depth": 35.0, "endCapWidth": 16.0 }),
+        );
+        let mut g = babelfont::Glyph::new("a");
+        g.exported = true;
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g.layers.push(l.clone());
+        base.glyphs.push(g);
+
+        let target = LayerTarget {
+            glyph_name: "a".to_string(),
+            layer_id: "M1".to_string(),
+        };
+        let res = parse_and_validate_filtered_patches_unified(
+            &base,
+            std::iter::once((&target, PreviewOverlayLayerRef::Typed(&l))),
+            None,
+        )
+        .unwrap();
+        assert!(
+            res.is_none(),
+            "CW-281: parse_and_validate_filtered_patches_unified must return Ok(None) when inktraps are enabled"
         );
     }
 }

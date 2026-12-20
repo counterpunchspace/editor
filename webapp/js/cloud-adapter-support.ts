@@ -1463,7 +1463,9 @@ export async function catchUpCloudDocument(options: {
         ? glyphDocumentInstance(options.bridge, options.documentId)
         : null;
     setAfterLogId(
-        resident ? glyphLogCursorFor(options.bridge, options.documentId) : 0
+        resident && !options.forceBody
+            ? glyphLogCursorFor(options.bridge, options.documentId)
+            : 0
     );
     if (isCollabTraceOn()) {
         recordCollabTrace('log-fetch', [], {
@@ -1636,7 +1638,7 @@ export async function catchUpCloudDocument(options: {
         if (!options.forceBody && revisionSatisfied(expectedRevision, true))
             return true;
         try {
-            if (!resident && !stateNotFound) {
+            if ((!resident || options.forceBody) && !stateNotFound) {
                 // An unloaded document holds neither the room's R2 seed
                 // snapshot (`checkpointLogId === 0`) nor any later checkpoint.
                 // Requesting `/live?afterLogId=0` returns only tail rows when
@@ -1788,7 +1790,11 @@ export async function catchUpCloudDocument(options: {
                 // is durable, so the expected write is in it, whichever
                 // concurrent writer's stamp the document kept. Waiting for
                 // that stamp would hold back every later catch-up.
-                if (resident && Number.isInteger(tailHighWater)) {
+                if (
+                    resident &&
+                    !options.forceBody &&
+                    Number.isInteger(tailHighWater)
+                ) {
                     if (tailHighWater > afterLogId)
                         advanceLogCursor(tailHighWater, false);
                     return true;

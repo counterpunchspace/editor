@@ -280,6 +280,8 @@ class GlyphOverview extends GlyphOverviewView {
         }
     }
 
+    private pendingFullFontModelSync = false;
+
     // A cloud commit fetches or publishes one glyph shard at a time, and
     // each one fires fontModelSync. Every refresh walks all tiles, so
     // refresh once per frame instead of once per shard.
@@ -289,6 +291,7 @@ class GlyphOverview extends GlyphOverviewView {
                 | CustomEvent<{
                       kerningOnly?: boolean;
                       outlineUnaffected?: boolean;
+                      drawingContentOnly?: boolean;
                   }>
                 | undefined
         )?.detail;
@@ -298,9 +301,20 @@ class GlyphOverview extends GlyphOverviewView {
         ) {
             return;
         }
-        if (this.isOverviewHidden()) {
-            this.pendingHiddenFontModelSync = true;
-            return;
+        const drawingContentOnly = detail?.drawingContentOnly === true;
+        if (drawingContentOnly) {
+            if (
+                this.isOverviewHidden() ||
+                this.getSelectedGlyphNames().length === 0
+            ) {
+                return;
+            }
+        } else {
+            if (this.isOverviewHidden()) {
+                this.pendingHiddenFontModelSync = true;
+                return;
+            }
+            this.pendingFullFontModelSync = true;
         }
         if (
             this.fontModelSyncRafId !== null ||
@@ -311,11 +325,22 @@ class GlyphOverview extends GlyphOverviewView {
         const runSync = (): void => {
             this.fontModelSyncRafId = null;
             this.fontModelSyncTimeoutId = null;
+            const runFullSync = this.pendingFullFontModelSync;
+            this.pendingFullFontModelSync = false;
             if (this.isOverviewHidden()) {
-                this.pendingHiddenFontModelSync = true;
+                if (runFullSync) {
+                    this.pendingHiddenFontModelSync = true;
+                }
+                return;
+            }
+            if (!runFullSync) {
+                if (this.getSelectedGlyphNames().length > 0) {
+                    this.updatePropertyPanel();
+                }
                 return;
             }
             if (window.cloudPlugin?.isHydratingOverviewGlyphs?.()) {
+                this.pendingFullFontModelSync = true;
                 this.fontModelSyncTimeoutId = setTimeout(runSync, 50);
                 return;
             }
