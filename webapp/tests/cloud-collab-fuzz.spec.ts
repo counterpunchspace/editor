@@ -38728,7 +38728,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 ? raw.shapes
                                 : [];
                             for (let si = shapes.length - 1; si >= 0; si -= 1) {
-                                const nodes = shapes[si]?.Path?.nodes;
+                                const nodes =
+                                    shapes[si]?.nodes ??
+                                    shapes[si]?.Path?.nodes;
                                 if (Array.isArray(nodes)) {
                                     const corner = nodes.find(
                                         (n: any) =>
