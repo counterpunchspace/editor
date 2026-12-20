@@ -38737,6 +38737,7 @@ test.describe('cloud collaboration fuzz', () => {
                             const shapes = Array.isArray(raw.shapes)
                                 ? raw.shapes
                                 : [];
+                            let mutatedCorner = false;
                             for (let si = shapes.length - 1; si >= 0; si -= 1) {
                                 const nodes =
                                     shapes[si]?.nodes ??
@@ -38750,15 +38751,25 @@ test.describe('cloud collaboration fuzz', () => {
                                     if (corner) {
                                         corner.x = 572;
                                         corner.y = 192;
+                                        mutatedCorner = true;
                                         break;
                                     }
                                 }
                             }
+                            if (!mutatedCorner) {
+                                throw new Error(
+                                    'FH-130: failed to locate (560, 180) corner node in l/M1'
+                                );
+                            }
                             await w.fontManager.stageLiveDragPreviewFromModel(
-                                ['l'],
-                                'M1',
+                                [{ glyphName: 'l', layerId: m1.id }],
+                                m1.id,
                                 {
+                                    dispatchGlyphChanged: false,
                                     fuseWithNextCompile: true,
+                                    layerTargets: [
+                                        { glyphName: 'l', layerId: m1.id }
+                                    ],
                                     explicitDrawingData: [
                                         {
                                             glyphName: 'l',
@@ -38768,7 +38779,17 @@ test.describe('cloud collaboration fuzz', () => {
                                     ]
                                 }
                             );
-                            await w.fontManager.compileEditingFont();
+                            w.fontManager.currentFont?.requestRecompileWithoutDataChange?.(
+                                {
+                                    compileContext: {
+                                        changeSource: 'mouse-drag',
+                                        editType: 'outline',
+                                        dataFreshnessMode:
+                                            'live-drag-worker-preview'
+                                    }
+                                }
+                            );
+                            await w.fontManager.recompileEditingFont();
                         });
 
                         const overlaySample = await sampleLOutlines([
