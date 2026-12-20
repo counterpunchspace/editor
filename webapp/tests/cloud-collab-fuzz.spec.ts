@@ -34623,7 +34623,8 @@ test.describe('cloud collaboration fuzz', () => {
                     await w.fontManager?.recompileEditingFont?.();
                     const recentLog = (bridge?._changeLog ?? []).filter(
                         (entry: any) =>
-                            entry?.label === 'FH-115 edit comp a->o & width 640'
+                            entry?.transactionLabel ===
+                            'FH-115 edit comp a->o & width 640'
                     );
                     const hasCompactJson =
                         JSON.stringify(recentLog).includes('__cpCompactJson');
