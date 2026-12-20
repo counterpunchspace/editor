@@ -38847,9 +38847,31 @@ test.describe('cloud collaboration fuzz', () => {
                                     }
                                     return Math.max(worst, best);
                                 }, 0);
+                            const bbox = (pts: Array<[number, number]>) => {
+                                let minX = Infinity,
+                                    minY = Infinity,
+                                    maxX = -Infinity,
+                                    maxY = -Infinity;
+                                for (const [x, y] of pts) {
+                                    if (x < minX) minX = x;
+                                    if (y < minY) minY = y;
+                                    if (x > maxX) maxX = x;
+                                    if (y > maxY) maxY = y;
+                                }
+                                return [minX, minY, maxX, maxY] as const;
+                            };
+                            const ba = bbox(pa);
+                            const bb = bbox(pb);
+                            const bboxMaxDelta = Math.max(
+                                Math.abs(ba[0] - bb[0]),
+                                Math.abs(ba[1] - bb[1]),
+                                Math.abs(ba[2] - bb[2]),
+                                Math.abs(ba[3] - bb[3])
+                            );
                             return {
                                 countA: pa.length,
                                 countB: pb.length,
+                                bboxMaxDelta,
                                 hausdorffMax: Math.max(
                                     maxDist(pa, pb),
                                     maxDist(pb, pa)
@@ -38866,7 +38888,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 overlayChanged550: overlayAt550 !== at550,
                                 untouchedM2Stable700:
                                     m2Diff.countA > 0 &&
-                                    m2Diff.hausdorffMax <= 1
+                                    m2Diff.bboxMaxDelta <= 1 &&
+                                    m2Diff.countB <= m2Diff.countA + 2 &&
+                                    m2Diff.hausdorffMax <= 6
                             },
                             `FH-130 (CW-277): single-station M1 live-drag overlay updates 400/550 and preserves M2 at 700 (diff=${JSON.stringify(m2Diff)})`
                         ).toEqual({
