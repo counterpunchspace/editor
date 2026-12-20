@@ -9908,9 +9908,10 @@ export class Glyph extends ArrayElementBase {
      */
     removeDrawingById(id: string): void {
         assertModelMutationAllowed();
-        if (!this.data.layers) return;
-        const index = this.data.layers.findIndex((drawing: Unsafe) => {
-            return drawing.id === id;
+        const layers = this.data?.layers;
+        if (!Array.isArray(layers)) return;
+        const index = layers.findIndex((drawing: Unsafe) => {
+            return drawing?.id === id;
         });
         if (index >= 0) this.removeDrawing(index);
     }
@@ -9918,10 +9919,10 @@ export class Glyph extends ArrayElementBase {
      * Find a drawing by ID
      */
     findDrawingById(id: string): Drawing | undefined {
-        const index = this.data.layers.findIndex((l: Unsafe) => l.id === id);
-        return index >= 0
-            ? new Drawing(this.data.layers, index, this)
-            : undefined;
+        const layers = this.data?.layers;
+        if (!Array.isArray(layers)) return undefined;
+        const index = layers.findIndex((l: Unsafe) => l?.id === id);
+        return index >= 0 ? new Drawing(layers, index, this) : undefined;
     }
     /**
      * Rewrite metrics keys and component refs on every stored drawing, including
@@ -10060,8 +10061,10 @@ export class Glyph extends ArrayElementBase {
      * Find a drawing by station ID
      */
     findDrawingByStationId(stationId: string): Drawing | undefined {
-        const index = this.data.layers.findIndex((l: Unsafe) => {
-            const station = l.master;
+        const layers = this.data?.layers;
+        if (!Array.isArray(layers)) return undefined;
+        const index = layers.findIndex((l: Unsafe) => {
+            const station = l?.master;
             if (!station) return false;
             if (typeof station === 'object') {
                 if (
@@ -10077,9 +10080,7 @@ export class Glyph extends ArrayElementBase {
             }
             return false;
         });
-        return index >= 0
-            ? new Drawing(this.data.layers, index, this)
-            : undefined;
+        return index >= 0 ? new Drawing(layers, index, this) : undefined;
     }
     /**
      * Returns True/False based on whether the outline structure (components + paths + anchors) is compatible across all main drawings of this glyph.

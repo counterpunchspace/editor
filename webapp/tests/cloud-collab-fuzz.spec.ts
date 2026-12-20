@@ -20982,6 +20982,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 renTo
                             ]);
                             await w.fontCompilation?.awaitWorkerDocumentSync?.();
+                            const outlinesResp =
+                                await w.fontCompilation?.sendMessage?.({
+                                    type: 'getGlyphOutlines',
+                                    glyphNames: [tombName, renTo, renFrom],
+                                    location: { wght },
+                                    flattenComponents: false
+                                });
                             const font = w.currentFontModel;
                             const tombGlyph = font?.findGlyph?.(tombName);
                             const renToGlyph = font?.findGlyph?.(renTo);
@@ -20990,13 +20997,6 @@ test.describe('cloud collaboration fuzz', () => {
                                 bridge?.fontMap
                                     ?.get?.('glyphOrder')
                                     ?.toArray?.() ?? [];
-                            const outlinesResp =
-                                await w.fontCompilation?.sendMessage?.({
-                                    type: 'getGlyphOutlines',
-                                    glyphNames: [tombName, renTo, renFrom],
-                                    location: { wght },
-                                    flattenComponents: false
-                                });
                             const outlines: Array<{
                                 name: string;
                                 width?: number;
