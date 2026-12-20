@@ -1222,15 +1222,26 @@ export class FontCompilation {
             const glyphRenames = Array.isArray(message.glyphRenames)
                 ? message.glyphRenames
                 : [];
+            if (
+                changedGlyphs.length === 0 &&
+                glyphRenames.length === 0 &&
+                message.invalidateLayoutClosure !== true &&
+                nonGlyphChangeHints.length > 0 &&
+                nonGlyphChangeHints.every((h) => h === 'cache-neutral')
+            ) {
+                return Promise.resolve();
+            }
             const metaChanged =
                 message.invalidateLayoutClosure === true ||
-                nonGlyphChangeHints.length > 0 ||
+                nonGlyphChangeHints.some((h) => h !== 'cache-neutral') ||
                 glyphRenames.length > 0 ||
                 !documentId ||
                 !documentId.startsWith('glyph:');
             return this.syncSharedFont({
                 changedGlyphs,
                 metaChanged,
+                invalidateLayoutClosure:
+                    message.invalidateLayoutClosure === true,
                 skipPublish: message.skipPublish === true
             }).then(() => {});
         }

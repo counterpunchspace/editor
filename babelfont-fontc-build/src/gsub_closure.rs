@@ -15,6 +15,13 @@ use smol_str::SmolStr;
 pub struct GsubClosureGraph {
     names: Vec<SmolStr>,
     name_to_id: HashMap<SmolStr, u32>,
+    /// CW-300: True when the font has non-empty FEA source.
+    has_features: bool,
+    /// CW-300: Glyph names expanded from FEA `GlyphRange` entries (even if not
+    /// yet present in the font when the graph was built).
+    fea_range_names: HashSet<SmolStr>,
+    /// CW-300: Conservatively true if an unparsed/wildcard container was seen.
+    has_unknown_range: bool,
     /// Context-free 1→N direct edges (unconditional SingleSubst / MultipleSubst / AlternateSubst).
     direct_edges: Vec<Vec<u32>>,
     /// Contextual single-substitution rules (non-empty prefix or suffix).
@@ -39,6 +46,16 @@ impl GsubClosureGraph {
     /// build this GSUB closure graph.
     pub fn contains_glyph(&self, name: &str) -> bool {
         self.name_to_id.contains_key(name)
+    }
+
+    /// CW-300: Return true if a glyph named `name` could be referenced by any
+    /// parsed FEA rule or `GlyphRange` in this font (conservatively true if any
+    /// unparsed/wildcard range existed).
+    pub fn may_affect_fea(&self, name: &str) -> bool {
+        self.has_features
+            && (self.has_unknown_range
+                || self.name_to_id.contains_key(name)
+                || self.fea_range_names.contains(name))
     }
 
     /// Build a precomputed closure graph from a font's features and glyph universe.
@@ -70,7 +87,7 @@ impl GsubClosureGraph {
             FeatureFile::new_from_fea(&fea_text, Some(&glyph_names), font.source.clone())
                 .map_err(|e| format!("FEA parse failed: {e}"))?;
 
-        let mut builder = GraphBuilder::new(font, universe_names);
+        let mut builder = GraphBuilder::new(font, universe_names, !fea_text.trim().is_empty());
         builder
             .visit(&mut feature_file)
             .map_err(|e| format!("FEA closure graph build failed: {e}"))?;
@@ -175,6 +192,9 @@ impl GsubClosureGraph {
 struct GraphBuilder {
     names: Vec<SmolStr>,
     name_to_id: HashMap<SmolStr, u32>,
+    has_features: bool,
+    fea_range_names: HashSet<SmolStr>,
+    has_unknown_range: bool,
     direct_edges: Vec<Vec<u32>>,
     contextual_single_rules: Vec<ContextualSingleRule>,
     trigger_rules: Vec<TriggerRule>,
@@ -182,11 +202,14 @@ struct GraphBuilder {
 }
 
 impl GraphBuilder {
-    fn new(font: &Font, universe_names: &[String]) -> Self {
+    fn new(font: &Font, universe_names: &[String], has_features: bool) -> Self {
         let cap = font.glyphs.len() + universe_names.len();
         let mut builder = Self {
             names: Vec::with_capacity(cap),
             name_to_id: HashMap::with_capacity(cap),
+            has_features,
+            fea_range_names: HashSet::new(),
+            has_unknown_range: false,
             direct_edges: Vec::with_capacity(cap),
             contextual_single_rules: Vec::new(),
             trigger_rules: Vec::new(),
@@ -235,19 +258,28 @@ impl GraphBuilder {
                 }
             }
             GlyphContainer::GlyphRange(range) => {
-                // CW-115: Expand FEA glyph ranges by name (`a - c` -> `a`, `b`, `c`)
-                // rather than glyph-order ID intervals.
+                // CW-115 / CW-300: Expand FEA glyph ranges by name (`a - c` -> `a`, `b`, `c`)
+                // and record all expanded names so newly added glyphs inside a range
+                // still trigger FEA invalidation via `may_affect_fea`.
+                let mut any = false;
                 for name in range.glyphset() {
+                    any = true;
+                    self.fea_range_names.insert(SmolStr::from(name.as_str()));
                     if let Some(&id) = self.name_to_id.get(name.as_str()) {
                         out.push(id);
                     }
+                }
+                if !any {
+                    self.has_unknown_range = true;
                 }
             }
             GlyphContainer::GlyphNameOrRange(name) => {
                 let id = self.intern(name);
                 out.push(id);
             }
-            _ => {}
+            _ => {
+                self.has_unknown_range = true;
+            }
         }
     }
 
@@ -410,6 +442,9 @@ impl GraphBuilder {
         GsubClosureGraph {
             names: self.names,
             name_to_id: self.name_to_id,
+            has_features: self.has_features,
+            fea_range_names: self.fea_range_names,
+            has_unknown_range: self.has_unknown_range,
             direct_edges: self.direct_edges,
             contextual_single_rules: self.contextual_single_rules,
             trigger_rules: self.trigger_rules,
@@ -623,5 +658,29 @@ mod tests {
         assert!(closed_a.contains(&SmolStr::from("a.alt")));
         let closed_c = graph.close(&[SmolStr::from("c")].into_iter().collect());
         assert!(closed_c.contains(&SmolStr::from("c.alt")));
+    }
+
+    #[test]
+    fn cw300_may_affect_fea_detects_named_and_range_glyphs_but_skips_unrelated() {
+        let mut font = Font::new();
+        for name in ["a", "c", "a.alt", "c.alt"] {
+            font.glyphs.push(babelfont::Glyph::new(name));
+        }
+        let mut font_val = serde_json::to_value(&font).unwrap();
+        font_val["features"]["features"] = serde_json::json!([
+            ["ss01", { "code": "sub [a - c] by [a.alt - c.alt];", "automatic": false }]
+        ]);
+        let font: Font = serde_json::from_value(font_val).unwrap();
+
+        let graph = GsubClosureGraph::build(&font).expect("graph build should succeed");
+        assert!(graph.may_affect_fea("a"));
+        assert!(
+            graph.may_affect_fea("b"),
+            "CW-300: glyph inside FEA GlyphRange [a - c] must report may_affect_fea = true even if absent at build time"
+        );
+        assert!(
+            !graph.may_affect_fea("z_unrelated"),
+            "CW-300: brand-new glyph outside FEA names and ranges must report may_affect_fea = false"
+        );
     }
 }

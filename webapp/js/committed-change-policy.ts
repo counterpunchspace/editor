@@ -216,6 +216,12 @@ export function shouldInvalidateLayoutClosureForCommittedEntries(
             // formulas. It does not add/remove glyphs from the closed set, so
             // clearing SUBSET_JSON_CACHE would race later editing compiles.
             if (isSidebearingKeyMetadataPath(path)) continue;
+            // PM-332: A pure glyph-root add without component references
+            // introduces an isolated glyph that cannot expand the transitive
+            // closure of any existing subset.
+            if (entry.op === 'add' && getPathSegments(path).length === 2) {
+                continue;
+            }
             return true;
         }
     }
@@ -701,6 +707,18 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
     return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
+function collectComponentRefSetFromGlyph(value: unknown): Set<string> {
+    const refs = new Set<string>();
+    if (!isPlainObject(value) || !Array.isArray(value.layers)) return refs;
+    for (const layer of value.layers) {
+        if (!isPlainObject(layer)) continue;
+        for (const ref of collectComponentRefSetFromShapes(layer.shapes)) {
+            refs.add(ref);
+        }
+    }
+    return refs;
+}
+
 /**
  * Shared inspector for whether a committed entry changed or added component
  * references, backing both `changesComponentReferences` and
@@ -712,6 +730,18 @@ export function inspectComponentReferenceChange(
     const segments = getPathSegments(entry.path);
     const oldVal = unpackReplayValue(entry.replayOldValue ?? entry.oldValue);
     const newVal = unpackReplayValue(entry.replayNewValue ?? entry.newValue);
+    // 2-segment glyph snapshot: glyphs.<name>
+    if (segments.length === 2 && segments[0] === 'glyphs') {
+        const oldRefs = collectComponentRefSetFromGlyph(oldVal);
+        const newRefs = collectComponentRefSetFromGlyph(newVal);
+        const changed = refSetsDiffer(oldRefs, newRefs);
+        const added = isPlainObject(newVal)
+            ? isPlainObject(oldVal)
+                ? hasAddedRef(oldRefs, newRefs)
+                : newRefs.size > 0
+            : false;
+        return { changed, added };
+    }
     // 4-segment drawing snapshot: glyphs.<name>.layers.<id>
     if (
         segments.length === 4 &&

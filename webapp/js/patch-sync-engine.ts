@@ -100,8 +100,8 @@ import {
     type UndoSurfaceAffinity,
     type WorkerReplayTarget,
     type GlyphRename,
-    getActiveHistoryItemsAfter,
-    getEarlierHistoryItemsWithChangedStateSince,
+    getActiveHistoryItemsAfterReadOnly,
+    getEarlierHistoryItemsWithChangedStateSinceReadOnly,
     createLogEntry,
     deriveGlyphName,
     deriveDrawingId,
@@ -2895,6 +2895,17 @@ export class PatchSyncEngine {
             return this._catalogBucketMap(glyphId).get(glyphId);
         const yCatalog = this.fontMap.get(CORE_GLYPH_CATALOG_KEY);
         return yCatalog instanceof Y.Map ? yCatalog.get(glyphId) : undefined;
+    }
+    /** O(1) lookup of a glyph’s catalog generation without serializing the full catalog (PM-333). */
+    private _catalogGenerationForGlyphId(glyphId: string): number | undefined {
+        const entry = this._catalogYEntry(glyphId);
+        const generation =
+            entry instanceof Y.Map
+                ? entry.get('generation')
+                : entry && typeof entry === 'object'
+                  ? (entry as { generation?: unknown }).generation
+                  : undefined;
+        return typeof generation === 'number' ? generation : undefined;
     }
     /** Every catalog entry, as JSON, from whichever store this asset uses. */
     private _readCatalogJson(): Record<string, unknown> | undefined {
@@ -8663,6 +8674,40 @@ export class PatchSyncEngine {
      * first, then any other room it reached. A room that changed without an
      * entry of its own (a revision stamp) is described whole, never skipped.
      */
+    /**
+     * Return true when a `font-core` incremental update only wrote string
+     * entries into `glyphRevisions` (cache-neutral for `SHARED_ACTIVE_FONT`, PM-339).
+     */
+    private _isFontCoreGlyphRevisionsOnlyUpdate(update: YjsUpdate): boolean {
+        if (!update || update.byteLength === 0) return false;
+        try {
+            const inspected = inspectYjsUpdateV1(update);
+            if (
+                inspected.structCount <= 0 ||
+                inspected.deleteRanges.length > 0 ||
+                inspected.parentSubs.length === 0
+            )
+                return false;
+            if (
+                inspected.parentSubs.length === 1 &&
+                inspected.parentSubs[0] === GLYPH_REVISIONS_KEY
+            )
+                return true;
+            let extractedCount = 0;
+            for (const sub of inspected.parentSubs) {
+                const values = extractRootMapStringValuesV1(
+                    update,
+                    GLYPH_REVISIONS_KEY,
+                    sub
+                );
+                if (values.length === 0) return false;
+                extractedCount += values.length;
+            }
+            return extractedCount === inspected.structCount;
+        } catch {
+            return false;
+        }
+    }
     private _emitCanonicalLocalUpdatesSince(
         baselines: Set<string>,
         abandonedReplay?: {
@@ -8718,11 +8763,27 @@ export class PatchSyncEngine {
                 : removedGlyphEntries.length
                   ? removedGlyphEntries
                   : [
-                        this._wholeDocumentEntry(
-                            documentId,
-                            'Undo or redo',
-                            abandonedReplay
+                        documentId === FONT_CORE_DOCUMENT_ID &&
+                        this._isFontCoreGlyphRevisionsOnlyUpdate(
+                            incrementalUpdate
                         )
+                            ? this._createSyntheticLogEntry({
+                                  historyItemId:
+                                      abandonedReplay?.historyItemId ??
+                                      this._createHistoryItemId(),
+                                  historyAction:
+                                      abandonedReplay?.historyAction ??
+                                      'change',
+                                  targetHistoryItemId:
+                                      abandonedReplay?.targetHistoryItemId,
+                                  transactionLabel: 'Undo or redo',
+                                  path: GLYPH_REVISIONS_KEY
+                              })
+                            : this._wholeDocumentEntry(
+                                  documentId,
+                                  'Undo or redo',
+                                  abandonedReplay
+                              )
                     ];
             packets.push({
                 update: incrementalUpdate,
@@ -14878,8 +14939,9 @@ export class PatchSyncEngine {
                 Array.isArray(glyphsProxy) &&
                 getRustDocHandle(glyphsProxy) !== null
             ) {
-                const liveCatalog =
-                    catalogFromCoreJson(fontRecord)?.glyphCatalog;
+                const liveCatalog = this._isApplyingRemote
+                    ? catalogFromCoreJson(fontRecord)?.glyphCatalog
+                    : undefined;
                 const orderedGlyphNames =
                     this._orderedGlyphNamesFromYDoc(liveCatalog);
                 if (glyphsProxy.length === orderedGlyphNames.length) {
@@ -17540,12 +17602,15 @@ export class PatchSyncEngine {
             }
         }
         let renewedGlyphOrder = false;
-        const commitGlyphCatalog =
-            revisionByGlyphId.size > 0
-                ? catalogFromCoreJson(
-                      this._docView() as Record<string, unknown>
-                  )?.glyphCatalog
-                : undefined;
+        const commitTouchesCatalog =
+            revisionByGlyphId.size > 0 &&
+            [...docsTouched].some(
+                (id) =>
+                    id === FONT_CORE_DOCUMENT_ID || id.startsWith('catalog:')
+            );
+        let commitGlyphCatalog:
+            Record<string, { generation?: number }> | undefined;
+        let commitGlyphCatalogLoaded = false;
         this._pushApplyKind(ApplyKind.ManualEmit);
         const writtenDocIds: string[] = [];
         try {
@@ -17568,8 +17633,27 @@ export class PatchSyncEngine {
                         if (stampRevision && glyphIdForDoc) {
                             const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
                             sync.set(GLYPH_SYNC_REVISION_KEY, stampRevision);
-                            const generation =
-                                commitGlyphCatalog?.[glyphIdForDoc]?.generation;
+                            let generation: number | undefined;
+                            if (commitTouchesCatalog) {
+                                if (!commitGlyphCatalogLoaded) {
+                                    commitGlyphCatalogLoaded = true;
+                                    commitGlyphCatalog = catalogFromCoreJson(
+                                        this._docView() as Record<
+                                            string,
+                                            unknown
+                                        >
+                                    )?.glyphCatalog;
+                                }
+                                generation =
+                                    commitGlyphCatalog?.[glyphIdForDoc]
+                                        ?.generation;
+                            }
+                            if (generation == null) {
+                                generation =
+                                    this._catalogGenerationForGlyphId(
+                                        glyphIdForDoc
+                                    );
+                            }
                             if (
                                 generation != null &&
                                 sync.get('generation') !== generation
@@ -18296,16 +18380,13 @@ export class PatchSyncEngine {
         tokens: Array<{ glyphId: string; revision: string }>
     ): void {
         if (!tokens.length) return;
-        const catalog = catalogFromCoreJson(
-            this._docView() as Record<string, unknown>
-        )?.glyphCatalog;
         for (const { glyphId, revision } of tokens) {
             const doc = this._wakeGlyphDoc(glyphId);
             if (!doc) continue;
             doc.transact(() => {
                 const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
                 sync.set(GLYPH_SYNC_REVISION_KEY, revision);
-                const generation = catalog?.[glyphId]?.generation;
+                const generation = this._catalogGenerationForGlyphId(glyphId);
                 // An unchanged value is not written again (no new item).
                 if (generation != null && sync.get('generation') !== generation)
                     sync.set('generation', generation);
@@ -18675,7 +18756,7 @@ export class PatchSyncEngine {
         )
             return;
         written.push(target);
-        syncedTargets?.delete(key);
+        syncedTargets?.add(key);
         if (
             shouldRecordDependent &&
             this._historyReplaySession.kind === 'replaying'
@@ -18791,7 +18872,7 @@ export class PatchSyncEngine {
                 target.glyphName,
                 target.layerId
             );
-            syncedTargets?.delete(`${target.glyphName}\0${target.layerId}`);
+            syncedTargets?.add(`${target.glyphName}\0${target.layerId}`);
             recomposed.push(target);
         }
         return recomposed;
@@ -19657,6 +19738,11 @@ export class PatchSyncEngine {
                 target.glyphName === originatingGlyphName
             )
                 continue;
+            if (
+                closure.mutatedGlyphNames &&
+                !closure.mutatedGlyphNames.has(target.glyphName)
+            )
+                continue;
             const fgDrawing = this._getFontJsonDrawing(
                 target.glyphName,
                 target.layerId
@@ -19683,9 +19769,7 @@ export class PatchSyncEngine {
                 target.glyphName,
                 target.layerId
             );
-            if (changed)
-                syncedTargets?.delete(`${target.glyphName}\0${target.layerId}`);
-            else syncedTargets?.add(`${target.glyphName}\0${target.layerId}`);
+            syncedTargets?.add(`${target.glyphName}\0${target.layerId}`);
             if (
                 changed &&
                 !historyItemWritesDrawing(item, target) &&
@@ -19761,10 +19845,7 @@ export class PatchSyncEngine {
                 documentId,
                 glyphName,
                 drawingId,
-                beforeJson: cloneHistoryValue(yDrawingJson) as Record<
-                    string,
-                    unknown
-                >
+                beforeJson: yDrawingJson
             });
         }
         return true;
@@ -19793,11 +19874,20 @@ export class PatchSyncEngine {
         const logged = this._changeLog[loggedEntryIndex];
         if (!logged || !dependentTargets.length) return;
         const { semanticChangeLogEntries, ...fields } = logged;
+        const firstSemantic = semanticChangeLogEntries?.[0];
+        const dependentCompileChangeSource =
+            fields.compileChangeSource ??
+            firstSemantic?.compileChangeSource ??
+            null;
+        const dependentCompileEditType =
+            fields.compileEditType ?? firstSemantic?.compileEditType ?? null;
         const dependentEntries = normalizeWorkerReplayTargets(
             dependentTargets
         ).map((target) =>
             normalizeChangeLogEntry({
                 ...fields,
+                compileChangeSource: dependentCompileChangeSource,
+                compileEditType: dependentCompileEditType,
                 op: 'set' as ChangeOp,
                 // Colon form: a glyph name may contain dots (`a.ss01`).
                 path: joinPathWithGlyphSeparator([
@@ -20192,7 +20282,7 @@ export class PatchSyncEngine {
         // whose active state flipped since `item` was created (e.g. an earlier
         // `#feature` edit that was undone after a canvas-surface `Edit features`
         // snapshot was undone) invalidates `item`’s captured `replayNewValue`.
-        const laterActiveItems = getActiveHistoryItemsAfter(
+        const laterActiveItems = getActiveHistoryItemsAfterReadOnly(
             this._changeLog,
             direction === 'undo' ? item.transitionSeq : item.createdSeq,
             direction === 'undo' ? 'transitionSeq' : 'createdSeq',
@@ -20200,7 +20290,7 @@ export class PatchSyncEngine {
         );
         const changedEarlierItems =
             direction === 'redo'
-                ? getEarlierHistoryItemsWithChangedStateSince(
+                ? getEarlierHistoryItemsWithChangedStateSinceReadOnly(
                       this._changeLog,
                       item.createdSeq,
                       item.id
@@ -20212,12 +20302,34 @@ export class PatchSyncEngine {
         if (!conflictingCandidates.length) return false;
         const matchesPath = createHistoryPathOverlapMatcher(paths);
         for (const other of conflictingCandidates) {
-            if (
-                other.entries
-                    .flatMap(conflictTouchPathsForEntry)
-                    .some((otherPath) => matchesPath(otherPath))
-            )
-                return true;
+            if (other.touchedPaths?.length) {
+                for (const touchedPath of other.touchedPaths) {
+                    if (touchedPath && matchesPath(touchedPath)) return true;
+                }
+                for (const otherEntry of other.entries) {
+                    const needsExpansion =
+                        otherEntry.op === 'add' ||
+                        otherEntry.op === 'remove' ||
+                        Boolean(otherEntry.glyphRenames?.length) ||
+                        (typeof otherEntry.path === 'string' &&
+                            (otherEntry.path.endsWith(':name') ||
+                                otherEntry.path.endsWith('.name')));
+                    if (!needsExpansion) continue;
+                    for (const otherPath of conflictTouchPathsForEntry(
+                        otherEntry
+                    )) {
+                        if (matchesPath(otherPath)) return true;
+                    }
+                }
+            } else {
+                for (const otherEntry of other.entries) {
+                    for (const otherPath of conflictTouchPathsForEntry(
+                        otherEntry
+                    )) {
+                        if (matchesPath(otherPath)) return true;
+                    }
+                }
+            }
             if (
                 structurallyChangedGlyphs.size > 0 &&
                 other.entries.some((otherEntry) => {

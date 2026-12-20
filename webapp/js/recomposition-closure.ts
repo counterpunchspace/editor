@@ -21,6 +21,7 @@ export type RecompositionClosure = {
     affectedGlyphNames: Set<string>;
     recomposeGlyphNames: Set<string>;
     invalidateGlyphNames: Set<string>;
+    mutatedGlyphNames?: Set<string>;
 };
 export interface DrawingLike {
     id?: string;
@@ -386,7 +387,10 @@ export function computeDrawingRecompositionClosure(opts: {
                           ?.findDrawingById?.(activeDrawingId) ?? null)
                     : null
         });
+    const mutated = new Set<string>();
+    let trackedMutations = false;
     if (geom && fm.rebuildAutomaticCompositesForGlyphs) {
+        trackedMutations = true;
         const sc = ctxs.length === 1 ? ctxs[0] : null;
         for (const g of wrap(() => {
             if (layoutInv.size) fm.invalidateLayoutCachesForGlyphs?.(layoutInv);
@@ -400,18 +404,24 @@ export function computeDrawingRecompositionClosure(opts: {
                       }
                     : {})
             });
-        }))
+        })) {
             recompose.add(g);
+            mutated.add(g);
+        }
     }
-    if (metrics && fm.recomputeMetricsKeys)
+    if (metrics && fm.recomputeMetricsKeys) {
+        trackedMutations = true;
         for (const g of wrap(() =>
             fm.recomputeMetricsKeys!(srcNames, {
                 ...(allowed ? { allowedGlyphNames: allowed } : {}),
                 ...(preserveGlyphNames ? { preserveGlyphNames } : {}),
                 skipInitialAutomaticCompositeRebuild: true
             })
-        ))
+        )) {
             recompose.add(g);
+            mutated.add(g);
+        }
+    }
     if (scope === 'all' && metrics && fm.collectMetricsKeyDependentGlyphs)
         for (const g of fm.collectMetricsKeyDependentGlyphs(srcNames))
             if (!preserveGlyphNames?.has(g)) recompose.add(g);
@@ -469,7 +479,8 @@ export function computeDrawingRecompositionClosure(opts: {
         dependentTargets,
         affectedGlyphNames: new Set([...srcNames, ...recompose, ...invalidate]),
         recomposeGlyphNames: recompose,
-        invalidateGlyphNames: invalidate
+        invalidateGlyphNames: invalidate,
+        ...(trackedMutations ? { mutatedGlyphNames: mutated } : {})
     });
 }
 

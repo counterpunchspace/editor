@@ -181,14 +181,17 @@ fn with_doc_mut_result<R>(
 
 /// CW-128: Atomically merge updated glyph `Arc`s into `SHARED_ACTIVE_FONT` via
 /// `ArcSwapOption::rcu` so concurrent publishes never clobber each other.
-/// CW-291 / CW-295: Patch `SHARED_ACTIVE_FONT` via `rcu` for both glyph
-/// updates/additions and order-preserving glyph deletions (`retain` on
-/// `next.glyphs`, in-place `next.glyph_index` rebuild, prune `glyph_universe`).
+/// CW-291 / CW-295 / CW-299: Patch `SHARED_ACTIVE_FONT` via `rcu` for glyph
+/// updates, order-preserving deletions (`retain`), and indexed insertions
+/// (tail appends in O(1), non-tail undo re-insertions spliced in ascending
+/// `doc_idx` order with in-place `glyph_index` rebuild — zero `Glyph` clones).
 fn patch_shared_active_font_arcs_and_deletions(
     updated_arcs: &[Arc<babelfont::Glyph>],
+    inserted_arcs: &[(usize, Arc<babelfont::Glyph>)],
     deleted_names: &[SmolStr],
     push_to_universe: bool,
     min_revision: u64,
+    meta_revision: Option<u64>,
 ) -> Option<u64> {
     let mut final_rev = None;
     SHARED_ACTIVE_FONT.rcu(|current| {
@@ -225,6 +228,50 @@ fn patch_shared_active_font_arcs_and_deletions(
                 next.glyphs.push(Arc::clone(g_arc));
             }
         }
+        if !inserted_arcs.is_empty() {
+            let mut sorted_inserts: Vec<(usize, &Arc<babelfont::Glyph>)> = inserted_arcs
+                .iter()
+                .map(|(idx, arc)| (*idx, arc))
+                .collect();
+            sorted_inserts.sort_by_key(|(idx, _)| *idx);
+            let mut needs_index_rebuild = false;
+            for (target_idx, g_arc) in sorted_inserts {
+                if !needs_index_rebuild {
+                    if let Some(&existing_idx) = next.glyph_index.get(g_arc.name.as_str()) {
+                        next.glyphs[existing_idx] = Arc::clone(g_arc);
+                        continue;
+                    }
+                } else if let Some(existing) =
+                    next.glyphs.iter_mut().find(|g| g.name == g_arc.name)
+                {
+                    *existing = Arc::clone(g_arc);
+                    continue;
+                }
+                let pos = target_idx.min(next.glyphs.len());
+                if pos == next.glyphs.len() {
+                    next.glyphs.push(Arc::clone(g_arc));
+                    if !needs_index_rebuild {
+                        Arc::make_mut(&mut next.glyph_index).insert(g_arc.name.clone(), pos);
+                    }
+                } else {
+                    next.glyphs.insert(pos, Arc::clone(g_arc));
+                    needs_index_rebuild = true;
+                }
+                if push_to_universe && !next.glyph_universe.iter().any(|n| n == &g_arc.name) {
+                    Arc::make_mut(&mut next.glyph_universe).push(g_arc.name.clone());
+                }
+            }
+            if needs_index_rebuild {
+                let index_mut = Arc::make_mut(&mut next.glyph_index);
+                index_mut.clear();
+                for (idx, g) in next.glyphs.iter().enumerate() {
+                    index_mut.insert(g.name.clone(), idx);
+                }
+            }
+        }
+        if let Some(mr) = meta_revision {
+            next.meta_revision = mr;
+        }
         next.revision = min_revision.max(next.revision + 1);
         final_rev = Some(next.revision);
         Some(Arc::new(next))
@@ -237,7 +284,14 @@ fn merge_glyph_arcs_into_shared_active_font(
     push_to_universe: bool,
     min_revision: u64,
 ) -> Option<u64> {
-    patch_shared_active_font_arcs_and_deletions(updated_arcs, &[], push_to_universe, min_revision)
+    patch_shared_active_font_arcs_and_deletions(
+        updated_arcs,
+        &[],
+        &[],
+        push_to_universe,
+        min_revision,
+        None,
+    )
 }
 
 fn pack_hydrated_glyph_shards(encoded_glyphs: Vec<(String, Vec<u8>)>) -> Vec<u8> {
@@ -417,29 +471,23 @@ pub fn doc_publish_shared_active_font_delta(
     let Some(prev) = prev_guard.as_deref() else {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     };
-    // CT-135 / CW-290 / CW-291: Snapshot `prev` counts & revisions, then split `changed`
-    // into `(updated_arcs, deleted_names)` so pure glyph deletions also take the O(K) rcu
-    // fast path while any `header_revision` or `meta_revision` drift falls back to full publish.
+    // CT-135 / CW-290 / CW-291 / CW-299: Snapshot `prev` counts & revisions, then split
+    // `changed` into `(updated_arcs, inserted_arcs, deleted_names)` so glyph updates,
+    // deletions, tail adds, and non-tail undo re-insertions all take the O(K) rcu fast path.
     let prev_len = prev.glyphs.len();
     let prev_header_rev = prev.header_revision;
     let prev_meta_rev = prev.meta_revision;
-    let mut in_prev: HashSet<String> = HashSet::with_capacity(changed.len());
-    for name in &changed {
-        if prev.glyph_index.contains_key(name.as_str()) {
-            in_prev.insert(name.clone());
-        }
-    }
-    drop(prev_guard);
     let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::with_capacity(changed.len());
+    let mut inserted_arcs: Vec<(usize, Arc<babelfont::Glyph>)> = Vec::new();
     let mut deleted_names: Vec<SmolStr> = Vec::new();
     let mut seen_added: HashSet<String> = HashSet::new();
-    let mut added_doc_indices: Vec<usize> = Vec::new();
     let mut seen_deleted: HashSet<String> = HashSet::new();
     let mut doc_rev = 0u64;
     let mut doc_header_rev = 0u64;
     let mut doc_meta_rev = 0u64;
     let mut doc_len = 0usize;
     let mut all_valid = true;
+    let mut retained_order_matches = true;
     DOC_STORE.with(|cell| {
         let store = cell.borrow();
         let Some(doc) = store.get(handle) else {
@@ -453,16 +501,17 @@ pub fn doc_publish_shared_active_font_delta(
         for name in &changed {
             if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
                 if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
-                    if !in_prev.contains(name.as_str()) && seen_added.insert(name.clone()) {
-                        added_doc_indices.push(idx);
+                    if prev.glyph_index.contains_key(name.as_str()) {
+                        // CW-138: Share exact lossless Arc<Glyph> with DOC_STORE (0 clones).
+                        updated_arcs.push(g_arc);
+                    } else if seen_added.insert(name.clone()) {
+                        inserted_arcs.push((idx, g_arc));
                     }
-                    // CW-138: Share exact lossless Arc<Glyph> with DOC_STORE (0 clones).
-                    updated_arcs.push(g_arc);
                     continue;
                 }
                 all_valid = false;
                 break;
-            } else if in_prev.contains(name.as_str()) {
+            } else if prev.glyph_index.contains_key(name.as_str()) {
                 if seen_deleted.insert(name.clone()) {
                     deleted_names.push(SmolStr::new(name.as_str()));
                 }
@@ -471,29 +520,52 @@ pub fn doc_publish_shared_active_font_delta(
                 break;
             }
         }
+        // CW-299: When `meta_revision` changed (e.g. `glyphOrder` updated alongside
+        // glyph-add/delete/undo) or when non-tail insertions occurred, verify that
+        // every retained glyph from `prev.glyphs` still appears in `doc.glyphs` in
+        // strictly increasing index order. If existing glyphs were reordered, fall
+        // back to full publish.
+        if all_valid
+            && prev_header_rev == doc_header_rev
+            && !merge_into_existing
+            && (prev_meta_rev != doc_meta_rev || !inserted_arcs.is_empty())
+        {
+            let mut last_doc_idx: Option<usize> = None;
+            for g in &prev.glyphs {
+                if seen_deleted.contains(g.name.as_str()) {
+                    continue;
+                }
+                let Some(&doc_idx) = doc.glyph_index.get(g.name.as_str()) else {
+                    retained_order_matches = false;
+                    break;
+                };
+                if last_doc_idx.is_some_and(|prev_i| doc_idx <= prev_i) {
+                    retained_order_matches = false;
+                    break;
+                }
+                last_doc_idx = Some(doc_idx);
+            }
+        }
     });
+    drop(prev_guard);
     let retained_len = prev_len.saturating_sub(deleted_names.len());
     let expected_len = retained_len.saturating_add(seen_added.len());
-    // CW-295: Newly added glyphs are appended at `retained_len + offset` in
-    // `patch_shared_active_font_arcs_and_deletions`; if any addition landed at
-    // a non-tail index in `doc.glyphs` (e.g. undo re-inserting a deleted glyph),
-    // fall back to full publish so `SHARED_ACTIVE_FONT.glyphs` preserves order.
-    let additions_at_tail = added_doc_indices
-        .iter()
-        .enumerate()
-        .all(|(offset, &doc_idx)| doc_idx == retained_len + offset);
+    let meta_drift_disallowed =
+        prev_meta_rev != doc_meta_rev && (merge_into_existing || !retained_order_matches);
     if !all_valid
         || prev_header_rev != doc_header_rev
-        || prev_meta_rev != doc_meta_rev
-        || (!merge_into_existing && (expected_len != doc_len || !additions_at_tail))
+        || meta_drift_disallowed
+        || (!merge_into_existing && (expected_len != doc_len || !retained_order_matches))
     {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     }
     let Some(rev) = patch_shared_active_font_arcs_and_deletions(
         &updated_arcs,
+        &inserted_arcs,
         &deleted_names,
         true,
         doc_rev,
+        Some(doc_meta_rev),
     ) else {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     };
@@ -6949,5 +7021,78 @@ mod ct4_yrs_ref_tests {
         );
         assert!(collected_len > 2);
         assert!(yrs_doc_destroy(h));
+    }
+
+    #[test]
+    fn cw299_tail_add_and_nontail_undo_reinsert_take_delta_rcu_path_and_propagate_meta_revision() {
+        let prev_shared = SHARED_ACTIVE_FONT.swap(None);
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphOrder": ["a", "b", "c", "d"],
+            "glyphs": [
+                {"name": "a", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+                {"name": "b", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 510.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+                {"name": "c", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 520.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+                {"name": "d", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 530.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+            ]
+        });
+        let h = doc_open_json(font_json.to_string()).unwrap();
+        doc_publish_shared_active_font(h, false).unwrap();
+        let initial = SHARED_ACTIVE_FONT.load_full().unwrap();
+        let initial_header_ptr = Arc::as_ptr(&initial.header);
+
+        // 1. Tail glyph-add "e" + glyphOrder update (bumps meta_revision, NOT header_revision):
+        //    must take the delta rcu path (same Arc<header> pointer) and propagate meta_revision.
+        let e_json = serde_json::json!([
+            {"name": "e", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 540.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+        ]);
+        assert!(doc_array_splice_discard(h, r#"["glyphs"]"#, 4, 0, e_json.to_string()).unwrap());
+        assert!(doc_set_path_json(h, r#"["glyphOrder"]"#, r#"["a","b","c","d","e"]"#.to_string()).unwrap());
+        doc_publish_shared_active_font_delta(h, r#"["e"]"#, false).unwrap();
+        let after_add = SHARED_ACTIVE_FONT.load_full().unwrap();
+        assert_eq!(
+            Arc::as_ptr(&after_add.header),
+            initial_header_ptr,
+            "CW-299: tail glyph-add with glyphOrder update must stay on delta rcu path"
+        );
+        assert!(after_add.meta_revision > initial.meta_revision);
+        let names: Vec<&str> = after_add.glyphs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c", "d", "e"]);
+
+        // 2. Delete "b" + update glyphOrder -> delta rcu path preserves order.
+        assert!(doc_array_splice_discard(h, r#"["glyphs"]"#, 1, 1, "[]".to_string()).unwrap());
+        assert!(doc_set_path_json(h, r#"["glyphOrder"]"#, r#"["a","c","d","e"]"#.to_string()).unwrap());
+        doc_publish_shared_active_font_delta(h, r#"["b"]"#, false).unwrap();
+        let after_del = SHARED_ACTIVE_FONT.load_full().unwrap();
+        assert_eq!(Arc::as_ptr(&after_del.header), initial_header_ptr);
+        assert!(after_del.meta_revision > after_add.meta_revision);
+        let names: Vec<&str> = after_del.glyphs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "c", "d", "e"]);
+
+        // 3. Non-tail undo re-insert "b" at index 1 + restore glyphOrder ->
+        //    must STILL take delta rcu path (same Arc<header> pointer), splice "b" at index 1,
+        //    rebuild glyph_index in place, and propagate meta_revision!
+        let b_json = serde_json::json!([
+            {"name": "b", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 510.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+        ]);
+        assert!(doc_array_splice_discard(h, r#"["glyphs"]"#, 1, 0, b_json.to_string()).unwrap());
+        assert!(doc_set_path_json(h, r#"["glyphOrder"]"#, r#"["a","b","c","d","e"]"#.to_string()).unwrap());
+        doc_publish_shared_active_font_delta(h, r#"["b"]"#, false).unwrap();
+        let after_undo = SHARED_ACTIVE_FONT.load_full().unwrap();
+        assert_eq!(
+            Arc::as_ptr(&after_undo.header),
+            initial_header_ptr,
+            "CW-299: non-tail undo re-insert must take delta rcu path without full publish"
+        );
+        assert!(after_undo.meta_revision > after_del.meta_revision);
+        let names: Vec<&str> = after_undo.glyphs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c", "d", "e"]);
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(after_undo.glyph_index.get(*n), Some(&i));
+        }
+
+        assert!(doc_close(h));
+        SHARED_ACTIVE_FONT.store(prev_shared);
     }
 }

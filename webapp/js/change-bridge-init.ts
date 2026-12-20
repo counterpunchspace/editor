@@ -455,9 +455,31 @@ export function buildCascadingRecompositionOperations(
                       ?.findDrawingById(activeDrawingId)
                       ?.getStation?.()?.id ?? undefined)
                 : undefined;
+        // PM-334: Skip re-running Rust cascade recomposition on targets that
+        // `flushDeferredMetricsKeyRecomputes()` just recomposed at transaction
+        // close.
+        const flushedTargets =
+            (
+                fontModel as unknown as {
+                    consumeLastFlushedMetricsKeyTargets?: () => Set<string> | null;
+                }
+            ).consumeLastFlushedMetricsKeyTargets?.() ?? null;
+        const remainingSeedNames = flushedTargets
+            ? seedNames.filter((name) => {
+                  if (flushedTargets.has(`${name}\0*`)) return false;
+                  if (
+                      stationId &&
+                      flushedTargets.has(`${name}\0${stationId}`)
+                  ) {
+                      return false;
+                  }
+                  return true;
+              })
+            : seedNames;
+        if (remainingSeedNames.length === 0) return [];
         const rustRes = runRustRecomposeCascadeWithDiff(
             docHandle,
-            seedNames,
+            remainingSeedNames,
             stationId,
             0
         );
@@ -1831,11 +1853,7 @@ function syncImmediateUndoOutlineDrawingFromModel(
     const drawing = window.fontManager?.currentFont?.fontModel
         ?.findGlyph(glyphName)
         ?.findDrawingById(drawingId);
-    if (
-        drawing?.is_background === true ||
-        drawingId.startsWith('background-') ||
-        drawing?.isAutomaticAlignedDrawing?.() === true
-    )
+    if (drawing?.is_background === true || drawingId.startsWith('background-'))
         return false;
     outlineEditor?.cancelPendingDrawingSwitchAnimation?.();
     if (!outlineEditor.canRefreshSelectedDrawingFromModelExactly?.())
@@ -2556,7 +2574,8 @@ export async function handleCommittedChangeRefresh(
             !requiresBackgroundDrawingRefresh &&
             !committedEntriesTouchAxes(entries) &&
             !entriesTouchMasterLocationOrTopology(entries) &&
-            selectedDrawing?.isAutomaticAlignedDrawing?.() !== true;
+            ((!isRemote && isUndoRedoPacket) ||
+                selectedDrawing?.isAutomaticAlignedDrawing?.() !== true);
         let refreshOptions: Parameters<
             typeof refreshCanvasFromCommittedModelSync
         >[2];
@@ -3114,12 +3133,17 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 options.syncedEntries
             );
             let touchedComponentRefs = false;
+            let touchedMetricsKeyMetadata = false;
             const isDrawingContentOnly =
                 flatEntries.length > 0 &&
                 flatEntries.every((entry) => {
                     if (entry.glyphRenames?.length) return false;
                     const p = entry.path ?? '';
-                    if (!p || isSidebearingKeyMetadataPath(p)) return false;
+                    if (!p) return false;
+                    if (isSidebearingKeyMetadataPath(p)) {
+                        touchedMetricsKeyMetadata = true;
+                        return true;
+                    }
                     const segs = getPathSegments(p);
                     if (
                         segs[0] !== 'glyphs' ||
@@ -3141,6 +3165,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 const changedGlyphNames = collectChangedGlyphNamesFromEntries(
                     options.syncedEntries
                 );
+                if (touchedMetricsKeyMetadata) {
+                    prevModel.invalidateMetricsKeyDependencyEntries?.();
+                }
                 if (
                     touchedComponentRefs &&
                     typeof prevModel.invalidateReverseComponentIndexForGlyphs ===
@@ -3157,9 +3184,18 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                               changedGlyphNames
                           )
                         : [];
+                const metricsDependentGlyphNames =
+                    touchedMetricsKeyMetadata &&
+                    typeof prevModel.collectMetricsKeyDependentGlyphs ===
+                        'function'
+                        ? prevModel.collectMetricsKeyDependentGlyphs(
+                              changedGlyphNames
+                          )
+                        : [];
                 const invalidateNames = new Set<string>([
                     ...changedGlyphNames,
-                    ...dependentGlyphNames
+                    ...dependentGlyphNames,
+                    ...metricsDependentGlyphNames
                 ]);
                 for (const name of invalidateNames) {
                     const glyph = prevModel.findGlyph(name);
@@ -3564,13 +3600,23 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             batch.resolveCompletion(done);
             return done;
         }
-        const effectiveDocumentId = batch.metaChanged
-            ? undefined
-            : (batch.lastGlyphDocumentId ?? batch.lastDocumentId);
+        const batchHints = Array.from(batch.nonGlyphChangeHints);
+        const isGlyphOrderOnlyBatch =
+            batch.changedGlyphs.size > 0 &&
+            batch.glyphRenames.length === 0 &&
+            !batch.invalidateLayoutClosure &&
+            batchHints.length > 0 &&
+            batchHints.every(
+                (h) => h === 'top-level:glyphOrder' || h === 'cache-neutral'
+            );
+        const effectiveDocumentId =
+            batch.metaChanged && !isGlyphOrderOnlyBatch
+                ? undefined
+                : (batch.lastGlyphDocumentId ?? batch.lastDocumentId);
         const tracked = emitWorkerYjsUpdate({
             update: batch.lastUpdate,
             changedGlyphs: Array.from(batch.changedGlyphs),
-            nonGlyphChangeHints: Array.from(batch.nonGlyphChangeHints),
+            nonGlyphChangeHints: batchHints,
             drawingTargets: Array.from(batch.drawingTargets.values()),
             glyphRenames: batch.glyphRenames,
             invalidateLayoutClosure: batch.invalidateLayoutClosure,
@@ -3792,8 +3838,19 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     documentId === FONT_DEPS_DOCUMENT_ID ||
                     (typeof documentId === 'string' &&
                         catalogBucketOfDocument(documentId) !== null);
+                const isGlyphOrderOnlyShard =
+                    changedGlyphs.length > 0 &&
+                    glyphRenames.length === 0 &&
+                    !invalidateLayoutClosure &&
+                    nonGlyphChangeHints.length > 0 &&
+                    nonGlyphChangeHints.every(
+                        (h) =>
+                            h === 'top-level:glyphOrder' ||
+                            h === 'cache-neutral'
+                    );
                 const shardMetaChanged =
                     !isCacheNeutralShard &&
+                    !isGlyphOrderOnlyShard &&
                     (invalidateLayoutClosure ||
                         nonGlyphChangeHints.some(
                             (h) => h !== 'cache-neutral'

@@ -11048,6 +11048,7 @@ export class Font extends ModelBase {
         string,
         Set<string | undefined>
     > | null = null;
+    private _lastFlushedMetricsKeyTargets: Set<string> | null = null;
     deferMetricsKeyRecompute(glyphName: string, stationId?: string): void {
         if (!glyphName) return;
         if (!this._deferredMetricsKeyRecomputes) {
@@ -11064,6 +11065,7 @@ export class Font extends ModelBase {
         const pending = this._deferredMetricsKeyRecomputes;
         if (!pending || pending.size === 0) return;
         this._deferredMetricsKeyRecomputes = null;
+        const flushedKeys = new Set<string>();
         try {
             const byStation = new Map<string | undefined, Set<string>>();
             for (const [glyphName, stationIds] of pending) {
@@ -11074,6 +11076,7 @@ export class Font extends ModelBase {
                         byStation.set(undefined, group);
                     }
                     group.add(glyphName);
+                    flushedKeys.add(`${glyphName}\0*`);
                     continue;
                 }
                 for (const stationId of stationIds) {
@@ -11083,18 +11086,33 @@ export class Font extends ModelBase {
                         byStation.set(stationId, group);
                     }
                     group.add(glyphName);
+                    flushedKeys.add(`${glyphName}\0${stationId ?? '*'}`);
                 }
             }
             for (const [stationId, glyphNames] of byStation) {
                 this.recomputeMetricsKeys(glyphNames, { stationId });
             }
+            this._lastFlushedMetricsKeyTargets =
+                flushedKeys.size > 0 ? flushedKeys : null;
         } finally {
-            this.clearDeferredMetricsKeyRecomputes();
+            (
+                this._deferredMetricsKeyRecomputes as Map<
+                    string,
+                    Set<string | undefined>
+                > | null
+            )?.clear();
+            this._deferredMetricsKeyRecomputes = null;
         }
+    }
+    consumeLastFlushedMetricsKeyTargets(): Set<string> | null {
+        const flushed = this._lastFlushedMetricsKeyTargets;
+        this._lastFlushedMetricsKeyTargets = null;
+        return flushed;
     }
     clearDeferredMetricsKeyRecomputes(): void {
         this._deferredMetricsKeyRecomputes?.clear();
         this._deferredMetricsKeyRecomputes = null;
+        this._lastFlushedMetricsKeyTargets = null;
     }
     private _metricsKeyDependencyLookup: MetricsKeyDependencyLookup | null =
         null;

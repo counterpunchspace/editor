@@ -6359,12 +6359,25 @@ class FontManager {
                         nonGlyphChangeHints.every((h) => h === 'cache-neutral'))
                 )
                     return !isSupersededSession();
+                const isGlyphOrderOnlyBatch =
+                    changedGlyphs.length > 0 &&
+                    glyphRenames.length === 0 &&
+                    !invalidateLayoutClosure &&
+                    nonGlyphChangeHints.length > 0 &&
+                    nonGlyphChangeHints.every(
+                        (h) =>
+                            h === 'top-level:glyphOrder' ||
+                            h === 'cache-neutral'
+                    );
                 const metaChanged =
-                    invalidateLayoutClosure ||
-                    nonGlyphChangeHints.some((h) => h !== 'cache-neutral') ||
-                    glyphRenames.length > 0 ||
-                    !documentId ||
-                    !documentId.startsWith('glyph:');
+                    !isGlyphOrderOnlyBatch &&
+                    (invalidateLayoutClosure ||
+                        nonGlyphChangeHints.some(
+                            (h) => h !== 'cache-neutral'
+                        ) ||
+                        glyphRenames.length > 0 ||
+                        !documentId ||
+                        !documentId.startsWith('glyph:'));
                 // CW-163 / PM-159: Kerning & kerning-group edits can shift
                 // auto-aligned ligature widths/positions (e.g. a_o), so evict
                 // only ligature outlines while keeping simple glyph outlines

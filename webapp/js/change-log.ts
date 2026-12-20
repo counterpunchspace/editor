@@ -1772,6 +1772,25 @@ export function getActiveHistoryItemsAfter(
     seqField: 'transitionSeq' | 'createdSeq',
     excludeId: string
 ): HistoryStackItem[] {
+    return getActiveHistoryItemsAfterReadOnly(
+        entries,
+        afterSeq,
+        seqField,
+        excludeId
+    ).map((item) => stripMutableHistoryItem(item as MutableHistoryStackItem));
+}
+
+/**
+ * Read-only variant of `getActiveHistoryItemsAfter` that returns the cached
+ * items directly without cloning/stripping each `HistoryStackItem`. Callers
+ * MUST NOT mutate the returned items or their arrays.
+ */
+export function getActiveHistoryItemsAfterReadOnly(
+    entries: ChangeLogEntry[],
+    afterSeq: number,
+    seqField: 'transitionSeq' | 'createdSeq',
+    excludeId: string
+): readonly HistoryStackItem[] {
     const state = computeHistoryState(entries);
     const out: HistoryStackItem[] = [];
     for (const itemId of state.orderedItemIds) {
@@ -1783,7 +1802,7 @@ export function getActiveHistoryItemsAfter(
             continue;
         }
         if (item[seqField] > afterSeq) {
-            out.push(stripMutableHistoryItem(item));
+            out.push(item);
         }
     }
     return out;
@@ -1802,6 +1821,22 @@ export function getEarlierHistoryItemsWithChangedStateSince(
     targetCreatedSeq: number,
     excludeId: string
 ): HistoryStackItem[] {
+    return getEarlierHistoryItemsWithChangedStateSinceReadOnly(
+        entries,
+        targetCreatedSeq,
+        excludeId
+    ).map((item) => stripMutableHistoryItem(item as MutableHistoryStackItem));
+}
+
+/**
+ * Read-only variant of `getEarlierHistoryItemsWithChangedStateSince` that
+ * avoids cloning/stripping each `HistoryStackItem` before overlap checks.
+ */
+export function getEarlierHistoryItemsWithChangedStateSinceReadOnly(
+    entries: ChangeLogEntry[],
+    targetCreatedSeq: number,
+    excludeId: string
+): readonly HistoryStackItem[] {
     const state = computeHistoryState(entries);
     const candidates: MutableHistoryStackItem[] = [];
     for (const itemId of state.orderedItemIds) {
@@ -1844,7 +1879,7 @@ export function getEarlierHistoryItemsWithChangedStateSince(
     for (const item of candidates) {
         const wasActive = activeAtTarget.get(item.id) ?? false;
         if (item.isActive !== wasActive) {
-            out.push(stripMutableHistoryItem(item));
+            out.push(item);
         }
     }
     return out;

@@ -3082,9 +3082,17 @@ pub fn sync_shared_font_on_worker(
     if !newly_present_names.is_empty() {
         let graph_opt = lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).clone();
         if let Some(graph) = graph_opt {
-            let missing_from_graph = newly_present_names
-                .iter()
-                .any(|name| !graph.contains_glyph(name.as_str()));
+            let missing_from_graph = newly_present_names.iter().any(|name| {
+                // CW-300: When caller asserts layout closure wasn't invalidated
+                // (`invalidate_layout_closure == Some(false)`), an off-subset brand-new
+                // glyph that is neither named in FEA nor inside any FEA GlyphRange
+                // cannot affect GSUB closure; preserve GSUB/subset/TTF caches.
+                if invalidate_layout_closure == Some(false) && !graph.may_affect_fea(name.as_str())
+                {
+                    return false;
+                }
+                !graph.contains_glyph(name.as_str())
+            });
             if missing_from_graph {
                 clear_subset_and_header_caches();
                 subset_cleared = true;
@@ -15106,6 +15114,40 @@ fn compile_cached_font_from_last_layout_closure_arc(
     let current_cache_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
     let (overlay_layers, overlay_is_compile_filter) =
         snapshot_closure_overlay_layers(current_cache_epoch, &closure_subset);
+
+    // CW-301: Clean steady-state compiles (no overlay layers, no preview kerning
+    // overlay, full outlines) can return cached `LAST_COMPILED_TTF_CACHE` directly
+    // when `subset_key`, `base_font_cache_epoch`, `Clean` overlay kind, and
+    // `options_compile_fp` all match (e.g. after off-subset edits/glyph-adds
+    // reconciled by `reconcile_off_subset_compiled_caches`).
+    if overlay_layers.is_empty()
+        && !compilation_options.skip_outlines
+        && lock_unpoisoned(&PREVIEW_KERNING_OVERLAY).is_none()
+    {
+        let options_fp = options_compile_fingerprint(&compilation_options);
+        let cached_ttf = {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            guard.as_ref().and_then(|entry| {
+                if entry.subset_key.as_str() == prepared_subset_key.as_ref()
+                    && entry.base_font_cache_epoch == current_cache_epoch
+                    && matches!(entry.overlay, CompiledTtfOverlayKind::Clean)
+                    && entry.options_compile_fp == options_fp
+                {
+                    Some(Arc::clone(&entry.ttf_bytes))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(ttf_arc) = cached_ttf {
+            perf_mark(&format!(
+                "{}:compile_cached_font_from_last_layout_closure.ttf_cache.hit{}",
+                PERF_PREFIX,
+                current_perf_trace_suffix()
+            ));
+            return Ok(ttf_arc);
+        }
+    }
 
     let mut overlay_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
     let mut overlay_mutates_anchors = false;
@@ -37837,6 +37879,162 @@ mod tests {
         )];
         assert!(overlay_precheck_needs_pre_retain_unified(&closure, &path_only_overlay));
 
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw300_cw301_off_subset_glyph_add_preserves_caches_and_hits_clean_ttf_fast_path() {
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        reset_ydoc_set();
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "axes": [],
+            "masters": [{
+                "id": "M1",
+                "name": {"dflt": "Regular"},
+                "location": {},
+                "metrics": {
+                    "Ascender": 800,
+                    "Descender": -200,
+                    "CapHeight": 700,
+                    "XHeight": 500
+                }
+            }],
+            "features": {
+                "classes": {},
+                "features": [["ss01", {"code": "sub a by b;", "automatic": false}]],
+                "prefixes": {}
+            },
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]
+                },
+                {
+                    "name": "a",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [97],
+                    "layers": [{
+                        "id": "M1",
+                        "width": 500.0,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "shapes": [{
+                            "nodes": [
+                                {"x": 50.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                {"x": 450.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                {"x": 450.0, "y": 500.0, "nodetype": "Line", "smooth": false},
+                                {"x": 50.0, "y": 500.0, "nodetype": "Line", "smooth": false}
+                            ],
+                            "closed": true
+                        }]
+                    }]
+                },
+                {
+                    "name": "b",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [98],
+                    "layers": [{
+                        "id": "M1",
+                        "width": 500.0,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "shapes": [{
+                            "nodes": [
+                                {"x": 50.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                {"x": 450.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                {"x": 450.0, "y": 700.0, "nodetype": "Line", "smooth": false},
+                                {"x": 50.0, "y": 700.0, "nodetype": "Line", "smooth": false}
+                            ],
+                            "closed": true
+                        }]
+                    }]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+
+        // Prime layout closure for ["a"] (pulls in "b" via `sub a by b;`) and compile cleanly.
+        let _closed = prime_layout_closure_cache("cw300-rev", r#"["a"]"#).unwrap();
+        let opts = CompilationOptions::default();
+        let ttf1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        let ttf1_ptr = Arc::as_ptr(&ttf1);
+        assert!(lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).is_some());
+        assert!(lock_unpoisoned(&SUBSET_HEADER_CACHE).is_some());
+        assert!(lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some());
+
+        // Off-subset glyph-add "z_off" with invalidate_layout_closure = Some(false):
+        // CW-300 must preserve GSUB_CLOSURE_GRAPH_CACHE, SUBSET_HEADER_CACHE, and LAST_COMPILED_TTF_CACHE.
+        let z_json = serde_json::json!([
+            {"name": "z_off", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 400.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+        ]);
+        assert!(
+            crate::model_bridge::doc_array_splice_discard(h, r#"["glyphs"]"#, 3, 0, z_json.to_string())
+                .unwrap()
+        );
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["z_off"]"#, false)
+            .unwrap();
+        sync_shared_font_on_worker(r#"["z_off"]"#, false, Some(false), None, None).unwrap();
+
+        assert!(
+            lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).is_some(),
+            "CW-300: off-subset glyph-add must preserve GSUB_CLOSURE_GRAPH_CACHE"
+        );
+        assert!(
+            lock_unpoisoned(&SUBSET_HEADER_CACHE).is_some(),
+            "CW-300: off-subset glyph-add must preserve SUBSET_HEADER_CACHE"
+        );
+        {
+            let ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            let entry = ttf_guard
+                .as_ref()
+                .expect("CW-300/CW-301: off-subset glyph-add must preserve LAST_COMPILED_TTF_CACHE");
+            assert_eq!(
+                entry.base_font_cache_epoch,
+                FONT_CACHE_EPOCH.load(Ordering::Relaxed)
+            );
+        }
+
+        // CW-301: Recompiling with Clean state must hit LAST_COMPILED_TTF_CACHE directly (zero recompile).
+        let ttf2 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert_eq!(
+            Arc::as_ptr(&ttf2),
+            ttf1_ptr,
+            "CW-301: clean compile after off-subset glyph-add must return cached Arc<Vec<u8>>"
+        );
+        assert_eq!(ttf2.as_slice(), ttf1.as_slice());
+
+        // In-subset edit on "a" must STILL invalidate LAST_COMPILED_TTF_CACHE and recompile.
+        assert!(
+            crate::model_bridge::doc_set_path_json(
+                h,
+                r#"["glyphs",1,"layers",0,"width"]"#,
+                "620".to_string(),
+            )
+            .unwrap()
+        );
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
+            "CW-301: in-subset edit must invalidate LAST_COMPILED_TTF_CACHE"
+        );
+        let _closed2 = prime_layout_closure_cache("cw300-rev-2", r#"["a"]"#).unwrap();
+        let ttf3 = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert_ne!(Arc::as_ptr(&ttf3), ttf1_ptr);
+        assert_ne!(ttf3.as_slice(), ttf1.as_slice());
+
+        assert!(crate::model_bridge::doc_close(h));
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
     }
 }
