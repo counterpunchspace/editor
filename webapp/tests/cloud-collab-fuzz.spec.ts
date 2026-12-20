@@ -39472,7 +39472,7 @@ test.describe('cloud collaboration fuzz', () => {
                             const bridge = w.patchSyncEngine;
                             if (!font || !bridge) return;
                             bridge.beginTransaction(
-                                'FH-134 add _fh134.trap with FreeFloating F1',
+                                'FH-134 add fh134.trap with FreeFloating F1',
                                 null,
                                 {
                                     compileChangeSource: 'outline-edit',
@@ -39480,10 +39480,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                             );
                             try {
-                                const g = font.addGlyph(
-                                    '_fh134.trap',
-                                    [0xe134]
-                                );
+                                const g = font.addGlyph('fh134.trap', [0xe134]);
                                 const addPoly = (
                                     drawing: any,
                                     pts: readonly (readonly [number, number])[]
@@ -39562,7 +39559,7 @@ test.describe('cloud collaboration fuzz', () => {
                             w.__fh134OrigText = tre?.textBuffer ?? null;
                             if (typeof w.__fh134OrigText === 'string') {
                                 tre?.setTextBuffer?.(
-                                    `${w.__fh134OrigText} /_fh134.trap`
+                                    `${w.__fh134OrigText} /fh134.trap `
                                 );
                             }
                             await w.fontManager?.recompileEditingFont?.();
