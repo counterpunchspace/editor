@@ -39480,7 +39480,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                             );
                             try {
-                                const g = font.addGlyph('fh134.trap', [0xe134]);
+                                const g = font.addGlyph('fh134.trap', 'Base');
+                                g.codepoints = [0xe134];
                                 const addPoly = (
                                     drawing: any,
                                     pts: readonly (readonly [number, number])[]
@@ -39587,12 +39588,16 @@ test.describe('cloud collaboration fuzz', () => {
                             const hf = hb.createFont(face);
                             const buf = hb.createBuffer();
                             const outlines: Record<number, string> = {};
+                            let gid: number | null = null;
                             try {
                                 buf.addText(String.fromCodePoint(0xe134));
                                 buf.guessSegmentProperties();
                                 hb.shape(hf, buf);
                                 const infos = buf.json();
-                                const gid = infos[0]?.g;
+                                gid =
+                                    typeof infos[0]?.g === 'number'
+                                        ? infos[0].g
+                                        : null;
                                 for (const wght of [400, 550, 700]) {
                                     hf.setVariations({ wght });
                                     outlines[wght] =
@@ -39607,6 +39612,19 @@ test.describe('cloud collaboration fuzz', () => {
                                 blob.destroy();
                             }
                             return {
+                                gid,
+                                inGlyphNameBuffer: (
+                                    w.glyphCanvas?.textRunEditor
+                                        ?.glyphNameBuffer ?? []
+                                ).includes('fh134.trap'),
+                                axes: (w.currentFontModel?.axes ?? []).map(
+                                    (a: any) => ({
+                                        tag: a.tag,
+                                        min: a.min,
+                                        def: a.default,
+                                        max: a.max
+                                    })
+                                ),
                                 at400: outlines[400] ?? '',
                                 at550: outlines[550] ?? '',
                                 at700: outlines[700] ?? '',
@@ -39617,6 +39635,10 @@ test.describe('cloud collaboration fuzz', () => {
                             {
                                 notFailedLatched:
                                     fh134Sample.runnerKind !== 'failed-latched',
+                                mappedGlyph:
+                                    typeof (fh134Sample as any).gid ===
+                                        'number' &&
+                                    (fh134Sample as any).gid > 0,
                                 nonEmpty400: fh134Sample.at400.length > 0,
                                 nonEmpty550: fh134Sample.at550.length > 0,
                                 nonEmpty700: fh134Sample.at700.length > 0,
@@ -39625,9 +39647,26 @@ test.describe('cloud collaboration fuzz', () => {
                                     fh134Sample.at550 !== fh134Sample.at700 &&
                                     fh134Sample.at400 !== fh134Sample.at700
                             },
-                            'FH-134 (CW-285/289): _fh134.trap with M1/M2/F1 compiles cleanly with distinct non-empty outlines at 400/550/700'
+                            `FH-134 (CW-285/289): fh134.trap with M1/M2/F1 compiles cleanly with distinct non-empty outlines at 400/550/700 (diag: ${JSON.stringify(
+                                {
+                                    gid: (fh134Sample as any).gid,
+                                    inGlyphNameBuffer: (fh134Sample as any)
+                                        .inGlyphNameBuffer,
+                                    axes: (fh134Sample as any).axes,
+                                    len400: fh134Sample.at400.length,
+                                    len550: fh134Sample.at550.length,
+                                    len700: fh134Sample.at700.length,
+                                    eq400_550:
+                                        fh134Sample.at400 === fh134Sample.at550,
+                                    eq550_700:
+                                        fh134Sample.at550 === fh134Sample.at700,
+                                    eq400_700:
+                                        fh134Sample.at400 === fh134Sample.at700
+                                }
+                            )})`
                         ).toEqual({
                             notFailedLatched: true,
+                            mappedGlyph: true,
                             nonEmpty400: true,
                             nonEmpty550: true,
                             nonEmpty700: true,
