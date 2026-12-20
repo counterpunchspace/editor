@@ -1807,7 +1807,19 @@ fn apply_inktraps_to_layer_group(glyph: &mut Glyph, layer_indices: &[usize], cfg
         union_bystanders.extend(byst);
     }
 
-    // Second pass: emit cross-station-synced geometry on every drawing in this group
+    // Second pass: emit cross-station-synced geometry on every drawing in this group.
+    // CW-289: Preserve VF compatibility — if a contour was VF-compatible across all
+    // stations before inktraps, only commit the inktrapped contour when all stations'
+    // resulting `Path`s remain VF-compatible (same `closed` and `NodeType` sequence).
+    let path_vf_compatible = |a: &Path, b: &Path| -> bool {
+        a.closed == b.closed
+            && a.nodes.len() == b.nodes.len()
+            && a.nodes
+                .iter()
+                .zip(b.nodes.iter())
+                .all(|(na, nb)| na.nodetype == nb.nodetype)
+    };
+    let mut candidate_paths: Vec<Vec<Path>> = Vec::with_capacity(prepared.len());
     for item in &prepared {
         let (new_contours, _) = build_trap_geometry_on_contours(
             &item.contours,
@@ -1817,10 +1829,56 @@ fn apply_inktraps_to_layer_group(glyph: &mut Glyph, layer_indices: &[usize], cfg
             &union_bystanders,
             item.params,
         );
+        let layer = &glyph.layers[item.layer_idx];
+        let mut built = Vec::with_capacity(item.shape_indices.len());
+        for (ci, &shape_idx) in item.shape_indices.iter().enumerate() {
+            if let Shape::Path(p) = &layer.shapes[shape_idx] {
+                built.push(segs_to_path(&new_contours[ci], p));
+            }
+        }
+        candidate_paths.push(built);
+    }
+
+    let same_contour_count = prepared.len() > 1
+        && prepared
+            .iter()
+            .all(|item| item.shape_indices.len() == prepared[0].shape_indices.len());
+    let mut skip_contour: Vec<bool> = vec![
+        false;
+        prepared
+            .first()
+            .map_or(0, |item| item.shape_indices.len())
+    ];
+    if same_contour_count {
+        for ci in 0..skip_contour.len() {
+            let orig_compat = prepared.windows(2).all(|w| {
+                match (
+                    &glyph.layers[w[0].layer_idx].shapes[w[0].shape_indices[ci]],
+                    &glyph.layers[w[1].layer_idx].shapes[w[1].shape_indices[ci]],
+                ) {
+                    (Shape::Path(a), Shape::Path(b)) => path_vf_compatible(a, b),
+                    _ => false,
+                }
+            });
+            if orig_compat {
+                let out_compat = candidate_paths
+                    .windows(2)
+                    .all(|w| path_vf_compatible(&w[0][ci], &w[1][ci]));
+                if !out_compat {
+                    skip_contour[ci] = true;
+                }
+            }
+        }
+    }
+
+    for (pi, item) in prepared.iter().enumerate() {
         let layer = &mut glyph.layers[item.layer_idx];
         for (ci, &shape_idx) in item.shape_indices.iter().enumerate() {
+            if same_contour_count && skip_contour[ci] {
+                continue;
+            }
             if let Shape::Path(p) = &mut layer.shapes[shape_idx] {
-                *p = segs_to_path(&new_contours[ci], p);
+                *p = candidate_paths[pi][ci].clone();
             }
         }
     }
@@ -2596,5 +2654,55 @@ mod tests {
             11,
             "CW-285: trailing (1.0, 1.0) vertex edit must still emit after bystander on same segment"
         );
+    }
+
+    #[test]
+    fn cw289_inktrap_preserves_vf_compatibility_when_contours_intersect_only_in_one_station() {
+        let make_rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Shape {
+            Shape::Path(Path {
+                id: None,
+                nodes: vec![
+                    Node { id: None, x: x0, y: y0, nodetype: NodeType::Line, smooth: false, format_specific: Default::default() },
+                    Node { id: None, x: x1, y: y0, nodetype: NodeType::Line, smooth: false, format_specific: Default::default() },
+                    Node { id: None, x: x1, y: y1, nodetype: NodeType::Line, smooth: false, format_specific: Default::default() },
+                    Node { id: None, x: x0, y: y1, nodetype: NodeType::Line, smooth: false, format_specific: Default::default() },
+                ],
+                closed: true,
+                format_specific: Default::default(),
+            })
+        };
+        let mut g = Glyph::new("p");
+        // M1: two intersecting rectangles (creates cross-contour intersection inktraps)
+        let mut l1 = Layer::new(600.0);
+        l1.id = Some("M1".into());
+        l1.master = LayerType::DefaultForMaster("M1".into());
+        l1.shapes.push(make_rect(0.0, 0.0, 200.0, 400.0));
+        l1.shapes.push(make_rect(100.0, 150.0, 350.0, 250.0));
+        // M2: same two rectangles, but disjoint (no intersection)
+        let mut l2 = Layer::new(600.0);
+        l2.id = Some("M2".into());
+        l2.master = LayerType::DefaultForMaster("M2".into());
+        l2.shapes.push(make_rect(0.0, 0.0, 200.0, 400.0));
+        l2.shapes.push(make_rect(260.0, 150.0, 510.0, 250.0));
+        g.layers = vec![l1, l2];
+
+        let cfg = InktrapConfig {
+            enabled: true,
+            angle_threshold: 110.0,
+            depth: 35.0,
+            end_cap_width: 16.0,
+            entry_length: None,
+            stations: Default::default(),
+        };
+        apply_inktraps_to_glyph(&mut g, &cfg);
+
+        for ci in 0..2 {
+            let (Shape::Path(p1), Shape::Path(p2)) = (&g.layers[0].shapes[ci], &g.layers[1].shapes[ci]) else {
+                panic!("expected paths");
+            };
+            let t1: Vec<_> = p1.nodes.iter().map(|n| n.nodetype).collect();
+            let t2: Vec<_> = p2.nodes.iter().map(|n| n.nodetype).collect();
+            assert_eq!(t1, t2, "CW-289: contour {ci} must remain VF-compatible across M1 and M2");
+        }
     }
 }
