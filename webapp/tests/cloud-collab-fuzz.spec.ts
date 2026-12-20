@@ -39611,6 +39611,34 @@ test.describe('cloud collaboration fuzz', () => {
                             await w.fontManager?.recompileEditingFont?.();
                         }, fh127Steps)
                         .catch(() => {});
+                    await expect
+                        .poll(
+                            async () =>
+                                Promise.all(
+                                    windows.map(({ page }) =>
+                                        page.evaluate(() => {
+                                            const g = (
+                                                window as any
+                                            ).currentFontModel?.findGlyph?.(
+                                                'l'
+                                            );
+                                            const fg =
+                                                g?.findDrawingById?.('M1');
+                                            return fg?.shapes?.length ?? 0;
+                                        })
+                                    )
+                                ),
+                            {
+                                timeout: 25000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-127 cleanup: l/M1 pen path undo converged across all 5 windows before Phase 4d-close'
+                            }
+                        )
+                        .toEqual(windows.map(() => fh127Before.fgShapes));
+                    await Promise.all(
+                        windows.map(({ page }) => waitForCloudLiveIdle(page))
+                    );
                 }
             }
 
