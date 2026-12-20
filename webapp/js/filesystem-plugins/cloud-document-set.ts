@@ -1,3 +1,4 @@
+import { cloneJsonValue } from '../babelfont-model';
 import * as Y from '../rust-yrs';
 import { applyUpdateWithIntegrity } from '../yjs-update-integrity';
 import {
@@ -99,10 +100,7 @@ export class CloudDocumentSet {
     readonly layoutDocs = new Map<string, Y.Doc>();
 
     initFromFontJson(fontJson: Record<string, unknown>): CloudOwnedFontData {
-        const w = JSON.parse(JSON.stringify(fontJson)) as Record<
-            string,
-            unknown
-        >;
+        const w = cloneJsonValue(fontJson) as Record<string, unknown>;
         const owned = applyCloudOwnedData(w);
         this.coreDoc.transact(() => {
             const fm = this.coreDoc.getMap('font');

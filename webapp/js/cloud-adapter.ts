@@ -2087,10 +2087,12 @@ export class CloudAdapter {
      * failed.
      */
     private _applyHeldPartOrFail(
-        bytes: Uint8Array | readonly Uint8Array[]
+        bytes: Uint8Array | readonly Uint8Array[],
+        onApplied?: () => void
     ): boolean {
         try {
             this._applyServerStateToBridge(bytes);
+            onApplied?.();
             if (
                 this._shouldReseedWorkerAfterServerState() &&
                 !this._scheduleWorkerBridgeSyncAfterServerState()
@@ -2639,13 +2641,10 @@ export class CloudAdapter {
         let stateApplied = false;
         if (this._bridge) {
             stateApplied = this._applyServerStateToBridge(stateBytes);
-            if (this._shouldReseedWorkerAfterServerState()) {
-                await this._reseedEditingWorkerFromBridgeAfterCheckpoint(
-                    'R2 checkpoint bootstrap'
-                );
-                if (isStale()) return false;
-            }
         }
+        // CT-153: Advance checkpoint/applied log cursors immediately after
+        // bridge apply succeeds (before awaiting worker reseed) so a stale
+        // connect generation or reseed abort never loses the applied cursor.
         if (!this._bridge || stateApplied) {
             this._checkpointLogId = parsedCheckpointLogId;
             if (parsedCheckpointLogId !== null)
@@ -2661,6 +2660,12 @@ export class CloudAdapter {
                 parsedCheckpointLogId,
                 'socket-state-bootstrap'
             );
+            if (this._shouldReseedWorkerAfterServerState()) {
+                await this._reseedEditingWorkerFromBridgeAfterCheckpoint(
+                    'R2 checkpoint bootstrap'
+                );
+                if (isStale()) return false;
+            }
         }
         console.log(
             `CloudAdapter: R2 bootstrap applied ${stateBytes.length} bytes (checkpointLogId=${this._checkpointLogId})`
@@ -3122,14 +3127,25 @@ export class CloudAdapter {
                 }
             }
         } else {
+            let cursorAdvanced = false;
+            const advancePageCursor = options.pageMsg
+                ? () => {
+                      if (cursorAdvanced) return;
+                      cursorAdvanced = true;
+                      this._advanceAppliedLogIdFromPage(options.pageMsg!);
+                  }
+                : undefined;
             if (held && updates.length === 0) {
-                if (!this._applyHeldPartOrFail(held)) return;
+                if (!this._applyHeldPartOrFail(held, advancePageCursor)) return;
             } else if (
-                !this._applySyncUpdateBatch(updatesToApply, options.hasMore)
+                !this._applySyncUpdateBatch(
+                    updatesToApply,
+                    options.hasMore,
+                    advancePageCursor
+                )
             )
                 return;
-            if (options.pageMsg)
-                this._advanceAppliedLogIdFromPage(options.pageMsg);
+            advancePageCursor?.();
         }
         if (options.hasMore) this._sendFollowupSyncRequest();
         else this._finishInitialSyncAfterPages(options.serverStateVector);
@@ -3268,16 +3284,18 @@ export class CloudAdapter {
     }
     private _applySyncUpdateBatch(
         updates: Uint8Array[],
-        pageHasMore: boolean
+        pageHasMore: boolean,
+        onApplied?: () => void
     ): boolean {
         if (!updates.length) {
             return this._applyServerState(new Uint8Array(), {
-                deferWorkerReseed: pageHasMore
+                deferWorkerReseed: pageHasMore,
+                onApplied
             });
         }
         return this._applyServerState(
             updates.length === 1 ? updates[0] : updates,
-            { deferWorkerReseed: pageHasMore }
+            { deferWorkerReseed: pageHasMore, onApplied }
         );
     }
     private async _reseedRoomOnAuthOk(
@@ -3839,7 +3857,7 @@ export class CloudAdapter {
     /** Apply a full-state snapshot received from the server. */
     private _applyServerState(
         update: Uint8Array | readonly Uint8Array[],
-        options?: { deferWorkerReseed?: boolean }
+        options?: { deferWorkerReseed?: boolean; onApplied?: () => void }
     ): boolean {
         const triggerWorkerReseed = (): boolean => {
             if (!this._shouldReseedWorkerAfterServerState()) return true;
@@ -3856,6 +3874,7 @@ export class CloudAdapter {
                 ? update.byteLength
                 : update.reduce((sum, part) => sum + part.byteLength, 0);
         if (totalBytes === 0) {
+            options?.onApplied?.();
             if (!triggerWorkerReseed()) return false;
             this._markInitialServerStateApplied();
             return true;
@@ -3864,6 +3883,7 @@ export class CloudAdapter {
         try {
             const stateApplied = this._applyServerStateToBridge(update);
             if (stateApplied === false) return false;
+            options?.onApplied?.();
             if (!triggerWorkerReseed()) return false;
             this._markInitialServerStateApplied();
             console.log(

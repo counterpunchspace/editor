@@ -181,8 +181,12 @@ fn with_doc_mut_result<R>(
 
 /// CW-128: Atomically merge updated glyph `Arc`s into `SHARED_ACTIVE_FONT` via
 /// `ArcSwapOption::rcu` so concurrent publishes never clobber each other.
-fn merge_glyph_arcs_into_shared_active_font(
+/// CW-291: Patch `SHARED_ACTIVE_FONT` via `rcu` for both glyph updates/additions
+/// and glyph deletions (`swap_remove` on `next.glyphs`, update the single swapped
+/// entry in `next.glyph_index`, prune `glyph_universe`).
+fn patch_shared_active_font_arcs_and_deletions(
     updated_arcs: &[Arc<babelfont::Glyph>],
+    deleted_names: &[SmolStr],
     push_to_universe: bool,
     min_revision: u64,
 ) -> Option<u64> {
@@ -193,6 +197,24 @@ fn merge_glyph_arcs_into_shared_active_font(
             return None;
         };
         let mut next = prev.clone();
+        if !deleted_names.is_empty() {
+            let index_mut = Arc::make_mut(&mut next.glyph_index);
+            let mut deleted_set: HashSet<&str> = HashSet::with_capacity(deleted_names.len());
+            for name in deleted_names {
+                deleted_set.insert(name.as_str());
+                if let Some(idx) = index_mut.remove(name.as_str()) {
+                    next.glyphs.swap_remove(idx);
+                    if idx < next.glyphs.len() {
+                        let swapped_name = next.glyphs[idx].name.clone();
+                        index_mut.insert(swapped_name, idx);
+                    }
+                }
+            }
+            if next.glyph_universe.iter().any(|n| deleted_set.contains(n.as_str())) {
+                Arc::make_mut(&mut next.glyph_universe)
+                    .retain(|n| !deleted_set.contains(n.as_str()));
+            }
+        }
         for g_arc in updated_arcs {
             if let Some(&idx) = next.glyph_index.get(g_arc.name.as_str()) {
                 next.glyphs[idx] = Arc::clone(g_arc);
@@ -210,6 +232,14 @@ fn merge_glyph_arcs_into_shared_active_font(
         Some(Arc::new(next))
     });
     final_rev
+}
+
+fn merge_glyph_arcs_into_shared_active_font(
+    updated_arcs: &[Arc<babelfont::Glyph>],
+    push_to_universe: bool,
+    min_revision: u64,
+) -> Option<u64> {
+    patch_shared_active_font_arcs_and_deletions(updated_arcs, &[], push_to_universe, min_revision)
 }
 
 fn pack_hydrated_glyph_shards(encoded_glyphs: Vec<(String, Vec<u8>)>) -> Vec<u8> {
@@ -389,56 +419,76 @@ pub fn doc_publish_shared_active_font_delta(
     let Some(prev) = prev_guard.as_deref() else {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     };
-    // CT-135: Count unique changed names that are not yet in `prev.glyph_index` so we
-    // can detect renames or deletions when `!merge_into_existing` and fall back to full
-    // publish instead of leaking ghost glyphs into `SHARED_ACTIVE_FONT`.
+    // CT-135 / CW-290 / CW-291: Snapshot `prev` counts & revisions, then split `changed`
+    // into `(updated_arcs, deleted_names)` so pure glyph deletions also take the O(K) rcu
+    // fast path while any `header_revision` or `meta_revision` drift falls back to full publish.
     let prev_len = prev.glyphs.len();
     let prev_header_rev = prev.header_revision;
-    let newly_added_count = if !merge_into_existing {
-        let mut seen_new: HashSet<&str> = HashSet::new();
-        for name in &changed {
-            if !prev.glyph_index.contains_key(name.as_str()) {
-                seen_new.insert(name.as_str());
-            }
+    let prev_meta_rev = prev.meta_revision;
+    let mut in_prev: HashSet<String> = HashSet::with_capacity(changed.len());
+    for name in &changed {
+        if prev.glyph_index.contains_key(name.as_str()) {
+            in_prev.insert(name.clone());
         }
-        seen_new.len()
-    } else {
-        0
-    };
+    }
     drop(prev_guard);
     let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::with_capacity(changed.len());
+    let mut deleted_names: Vec<SmolStr> = Vec::new();
+    let mut seen_added: HashSet<String> = HashSet::new();
+    let mut seen_deleted: HashSet<String> = HashSet::new();
     let mut doc_rev = 0u64;
     let mut doc_header_rev = 0u64;
+    let mut doc_meta_rev = 0u64;
     let mut doc_len = 0usize;
-    let mut all_found = true;
+    let mut all_valid = true;
     DOC_STORE.with(|cell| {
         let store = cell.borrow();
         let Some(doc) = store.get(handle) else {
-            all_found = false;
+            all_valid = false;
             return;
         };
         doc_rev = doc.revision;
         doc_header_rev = doc.header_revision;
+        doc_meta_rev = doc.meta_revision;
         doc_len = doc.glyphs.len();
         for name in &changed {
             if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
                 if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
+                    if !in_prev.contains(name.as_str()) {
+                        seen_added.insert(name.clone());
+                    }
                     // CW-138: Share exact lossless Arc<Glyph> with DOC_STORE (0 clones).
                     updated_arcs.push(g_arc);
                     continue;
                 }
+                all_valid = false;
+                break;
+            } else if in_prev.contains(name.as_str()) {
+                if seen_deleted.insert(name.clone()) {
+                    deleted_names.push(SmolStr::new(name.as_str()));
+                }
+            } else {
+                all_valid = false;
+                break;
             }
-            all_found = false;
-            break;
         }
     });
-    if !all_found
+    let expected_len = prev_len
+        .saturating_add(seen_added.len())
+        .saturating_sub(deleted_names.len());
+    if !all_valid
         || prev_header_rev != doc_header_rev
-        || (!merge_into_existing && prev_len + newly_added_count != doc_len)
+        || prev_meta_rev != doc_meta_rev
+        || (!merge_into_existing && expected_len != doc_len)
     {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     }
-    let Some(rev) = merge_glyph_arcs_into_shared_active_font(&updated_arcs, true, doc_rev) else {
+    let Some(rev) = patch_shared_active_font_arcs_and_deletions(
+        &updated_arcs,
+        &deleted_names,
+        true,
+        doc_rev,
+    ) else {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     };
     Ok(rev as f64)
@@ -668,7 +718,37 @@ fn mutate_yrs_fs_backing_entry(
     });
 }
 
-/// CW-239: Resolve a glyph-level or layer-level `format_specific` path to
+/// CW-292: Resolve `segs[1]` (`PathSeg::Index` OR `PathSeg::Key`) via `doc.resolve_glyph_index`
+/// and return `(glyph_idx, glyph_name, optional_layer_id)`.
+fn doc_resolve_glyph_and_layer_identity(
+    doc_handle: u32,
+    glyph_seg: &PathSeg,
+    layer_idx: Option<usize>,
+) -> Option<(usize, String, Option<String>)> {
+    with_doc(doc_handle, |doc| {
+        let gi = doc.resolve_glyph_index(glyph_seg)?;
+        let slot = doc.glyphs.get(gi)?;
+        let gname = slot.name()?.to_string();
+        let did = match layer_idx {
+            None => None,
+            Some(li) => match slot {
+                counterpunch_core::doc_store::GlyphSlot::Typed(t) => {
+                    t.glyph.layers.get(li).and_then(|l| l.id.clone())
+                }
+                counterpunch_core::doc_store::GlyphSlot::Raw(v) => v
+                    .get("layers")
+                    .and_then(|ls| ls.get(li))
+                    .and_then(|l| l.get("id"))
+                    .and_then(|id| id.as_str())
+                    .map(String::from),
+            },
+        };
+        Some((gi, gname, did))
+    })
+    .flatten()
+}
+
+/// CW-239 / CW-292: Resolve a glyph-level or layer-level `format_specific` path to
 /// `(yrs_handle, Option<drawing_id>, tail_segs)` when backed by `YRS_FS_BACKING`.
 fn resolve_backed_fs_target<'a>(
     handle: u32,
@@ -677,20 +757,20 @@ fn resolve_backed_fs_target<'a>(
     if !doc_has_any_yrs_fs_backing(handle) {
         return None;
     }
-    let (glyph_idx, layer_idx, tail) = match segs {
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(fs), tail @ ..]
+    let (glyph_seg, layer_idx, tail) = match segs {
+        [PathSeg::Key(g), seg1, PathSeg::Key(fs), tail @ ..]
             if g == "glyphs" && fs == "format_specific" =>
         {
-            (*gi, None, tail)
+            (seg1, None, tail)
         }
-        [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs), tail @ ..]
+        [PathSeg::Key(g), seg1, PathSeg::Key(ls), PathSeg::Index(li), PathSeg::Key(fs), tail @ ..]
             if g == "glyphs" && ls == "layers" && fs == "format_specific" =>
         {
-            (*gi, Some(*li), tail)
+            (seg1, Some(*li), tail)
         }
         _ => return None,
     };
-    let (gname, did) = doc_glyph_and_layer_identity(handle, glyph_idx, layer_idx)?;
+    let (_gi, gname, did) = doc_resolve_glyph_and_layer_identity(handle, glyph_seg, layer_idx)?;
     let entry = yrs_fs_backing_entry(handle, &gname)?;
     let backed = match layer_idx {
         None => entry.glyph_backed,
@@ -1058,12 +1138,13 @@ fn prepare_yrs_fs_backing_for_mutation(
                 YRS_FS_BACKING.with(|cell| cell.borrow_mut().retain(|(dh, _), _| *dh != doc_handle));
             }
         }
-        [PathSeg::Key(g), PathSeg::Index(gi), rest @ ..] if g == "glyphs" => {
+        [PathSeg::Key(g), seg1, rest @ ..] if g == "glyphs" => {
             let layer_idx = match rest {
                 [PathSeg::Key(ls), PathSeg::Index(li), ..] if ls == "layers" => Some(*li),
                 _ => None,
             };
-            let Some((gname, did)) = doc_glyph_and_layer_identity(doc_handle, *gi, layer_idx)
+            let Some((gi, gname, did)) =
+                doc_resolve_glyph_and_layer_identity(doc_handle, seg1, layer_idx)
             else {
                 return;
             };
@@ -1088,7 +1169,7 @@ fn prepare_yrs_fs_backing_for_mutation(
                         return;
                     }
                     if !(sub.is_empty() && is_whole_replace_or_delete) {
-                        materialize_single_backed_fs(doc_handle, *gi, None, entry.yrs_handle, None);
+                        materialize_single_backed_fs(doc_handle, gi, None, entry.yrs_handle, None);
                     }
                     mutate_yrs_fs_backing_entry(doc_handle, &gname, |e| {
                         e.glyph_backed = false;
@@ -1099,7 +1180,7 @@ fn prepare_yrs_fs_backing_for_mutation(
                     // materialize backed layers first so untouched layers (and removed
                     // layers returned by `doc_array_splice_json`) retain their >32-key metadata.
                     if !is_whole_replace_or_delete {
-                        materialize_backed_layers_into_doc(doc_handle, *gi, &entry);
+                        materialize_backed_layers_into_doc(doc_handle, gi, &entry);
                     }
                     mutate_yrs_fs_backing_entry(doc_handle, &gname, |e| {
                         e.all_layers_backed = false;
@@ -1123,7 +1204,7 @@ fn prepare_yrs_fs_backing_for_mutation(
                         if entry.is_layer_backed(&lid) {
                             materialize_single_backed_fs(
                                 doc_handle,
-                                *gi,
+                                gi,
                                 Some(*li),
                                 entry.yrs_handle,
                                 Some(&lid),
@@ -1146,7 +1227,7 @@ fn prepare_yrs_fs_backing_for_mutation(
                     if !(sub.is_empty() && is_whole_replace_or_delete) {
                         materialize_single_backed_fs(
                             doc_handle,
-                            *gi,
+                            gi,
                             Some(*li),
                             entry.yrs_handle,
                             Some(&lid),
@@ -1382,32 +1463,41 @@ pub fn doc_set_path_json(handle: u32, path_json: &str, value_json: String) -> Re
     // CW-100: Drop raw JSON string immediately before mutating DOC_STORE.
     drop(value_json);
     prepare_yrs_fs_backing_for_mutation(handle, &segs, true);
-    // CW-245 / CW-266: Also evict/detach any stale backing keyed under the new name or layer id.
+    // CW-245 / CW-266 / CW-292: Also evict/detach any stale backing keyed under the new name or layer id.
     if doc_has_any_yrs_fs_backing(handle) {
         match segs.as_slice() {
-            [PathSeg::Key(g), PathSeg::Index(_), PathSeg::Key(k)]
-                if g == "glyphs" && k == "name" =>
-            {
+            [PathSeg::Key(g), _] if g == "glyphs" => {
+                if let Some(new_name) = val.get("name").and_then(serde_json::Value::as_str) {
+                    YRS_FS_BACKING.with(|cell| {
+                        cell.borrow_mut().remove(&(handle, new_name.to_string()));
+                    });
+                }
+            }
+            [PathSeg::Key(g), _, PathSeg::Key(k)] if g == "glyphs" && k == "name" => {
                 if let Some(new_name) = val.as_str() {
                     YRS_FS_BACKING.with(|cell| {
                         cell.borrow_mut().remove(&(handle, new_name.to_string()));
                     });
                 }
             }
-            [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(_)]
+            [PathSeg::Key(g), seg1, PathSeg::Key(ls), PathSeg::Index(_)]
                 if g == "glyphs" && ls == "layers" =>
             {
                 if let Some(new_id) = val.get("id").and_then(serde_json::Value::as_str) {
-                    if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
+                    if let Some((_, gname, _)) =
+                        doc_resolve_glyph_and_layer_identity(handle, seg1, None)
+                    {
                         mutate_yrs_fs_backing_entry(handle, &gname, |e| e.detach_layer(new_id));
                     }
                 }
             }
-            [PathSeg::Key(g), PathSeg::Index(gi), PathSeg::Key(ls), PathSeg::Index(_), PathSeg::Key(id_k)]
+            [PathSeg::Key(g), seg1, PathSeg::Key(ls), PathSeg::Index(_), PathSeg::Key(id_k)]
                 if g == "glyphs" && ls == "layers" && id_k == "id" =>
             {
                 if let Some(new_id) = val.as_str() {
-                    if let Some((gname, _)) = doc_glyph_and_layer_identity(handle, *gi, None) {
+                    if let Some((_, gname, _)) =
+                        doc_resolve_glyph_and_layer_identity(handle, seg1, None)
+                    {
                         mutate_yrs_fs_backing_entry(handle, &gname, |e| e.detach_layer(new_id));
                     }
                 }
@@ -1416,6 +1506,24 @@ pub fn doc_set_path_json(handle: u32, path_json: &str, value_json: String) -> Re
         }
     }
     with_doc_mut_result(handle, || false, |doc| Ok(doc.set_path(&segs, val)))
+}
+
+/// CW-293: Return sorted unique candidate glyph names referencing any glyph in `targets_json`
+/// via component references or metrics keys (backed by cached `doc.dependency_maps()` plus
+/// zero-drawing glyph-level `format_specific` metrics keys).
+#[wasm_bindgen]
+pub fn doc_referencing_glyph_candidates_json(
+    handle: u32,
+    targets_json: &str,
+) -> Result<String, JsValue> {
+    let targets = parse_string_list_json(targets_json)?;
+    if targets.is_empty() {
+        return Ok("[]".to_string());
+    }
+    let candidates = with_doc_mut_result(handle, Vec::new, |doc| {
+        doc.referencing_glyph_candidates(&targets).map_err(err_to_js)
+    })?;
+    serde_json::to_string(&candidates).map_err(|e| err_to_js(e.to_string()))
 }
 
 #[wasm_bindgen]
@@ -6600,5 +6708,94 @@ mod ct4_yrs_ref_tests {
         assert!(released, "CW-284: reentrant yrs_doc_release_ref must succeed");
         assert!(changed);
         assert!(yrs_doc_destroy(h));
+    }
+
+    #[test]
+    fn cw290_cw291_cw293_delta_publish_delete_and_meta_drift_and_candidates() {
+        let prev_shared = SHARED_ACTIVE_FONT.swap(None);
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphOrder": ["a", "b", "c"],
+            "glyphs": [
+                {"name": "a", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+                {"name": "b", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": [{"reference": "a", "transform": {"translation": [0, 0], "scale": [1, 1], "rotation": 0, "skew": [0, 0], "order": "Glyphs"}}]}]},
+                {"name": "c", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+            ]
+        });
+        let h = doc_open_json(font_json.to_string()).unwrap();
+        doc_publish_shared_active_font(h, false).unwrap();
+
+        // CW-293: referencing candidates via WASM entry point
+        let cands: Vec<String> = serde_json::from_str(
+            &doc_referencing_glyph_candidates_json(h, r#"["a"]"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cands, vec!["b".to_string()]);
+
+        // CW-291: pure glyph deletion via delta publish removes "b" via swap_remove without full rebuild
+        assert!(doc_array_splice_discard(h, r#"["glyphs"]"#, 1, 1, "[]".to_string()).unwrap());
+        doc_publish_shared_active_font_delta(h, r#"["b"]"#, false).unwrap();
+        let after_del = SHARED_ACTIVE_FONT.load_full().unwrap();
+        assert_eq!(after_del.glyphs.len(), 2);
+        assert!(after_del.get_glyph("b").is_none());
+        assert!(after_del.get_glyph("a").is_some());
+        assert!(after_del.get_glyph("c").is_some());
+
+        // CW-290: glyphOrder mutation bumps meta_revision (not header_revision); delta publish falls back to full publish
+        let prev_meta_rev = after_del.meta_revision;
+        assert!(doc_set_path_json(h, r#"["glyphOrder"]"#, r#"["a","c"]"#.to_string()).unwrap());
+        doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
+        let after_meta = SHARED_ACTIVE_FONT.load_full().unwrap();
+        assert!(after_meta.meta_revision > prev_meta_rev);
+
+        assert!(doc_close(h));
+        SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw292_yrs_fs_backing_resolves_glyph_key_segment_and_evicts_whole_glyph_replace() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [
+                {"name": "a", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+            ]
+        });
+        let doc_h = doc_open_json(font_json.to_string()).unwrap();
+        let yrs_h = yrs_doc_create(Some(91.0), false);
+        YRS_FS_BACKING.with(|cell| {
+            cell.borrow_mut().insert(
+                (doc_h, "a".to_string()),
+                YrsFsBackingEntry {
+                    yrs_handle: yrs_h,
+                    glyph_backed: true,
+                    all_layers_backed: false,
+                    backed_layers: HashSet::new(),
+                    detached_layers: HashSet::new(),
+                },
+            );
+        });
+        // Resolve via PathSeg::Key("a") instead of PathSeg::Index(0)
+        let key_segs = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Key("a".into()),
+            PathSeg::Key("format_specific".into()),
+        ];
+        let resolved = resolve_backed_fs_target(doc_h, &key_segs);
+        assert!(resolved.is_some(), "CW-292: PathSeg::Key glyph segment must resolve YRS_FS_BACKING");
+
+        // Whole-glyph replace with same/new name evicts stale backing
+        assert!(
+            doc_set_path_json(
+                doc_h,
+                r#"["glyphs","a"]"#,
+                r#"{"name":"a","category":"Base","exported":true,"layers":[]}"#.to_string(),
+            )
+            .unwrap()
+        );
+        assert!(!doc_has_any_yrs_fs_backing(doc_h), "CW-292: whole-glyph replace must evict backing");
+        assert!(doc_close(doc_h));
+        assert!(yrs_doc_destroy(yrs_h));
     }
 }

@@ -478,8 +478,10 @@ test.describe('cloud collaboration fuzz', () => {
         request
     }) => {
         test.setTimeout(Math.max(3_600_000, (STEPS * 10 + 1200) * 1000));
+        const skipDeterministicOracles =
+            process.env.FUZZ_SKIP_SINGLE_WINDOW_ORACLES === '1';
         console.log(
-            `[fuzz] seed ${SEED}, ${STEPS} steps${STOP_AT ? `, stop at ${STOP_AT}` : ''}`
+            `[fuzz] seed ${SEED}, ${STEPS} steps${STOP_AT ? `, stop at ${STOP_AT}` : ''}${skipDeterministicOracles ? ' (skip-single-window-oracles)' : ''}`
         );
 
         await Promise.all([
@@ -2833,7 +2835,8 @@ test.describe('cloud collaboration fuzz', () => {
                 // transient in-flight reconnect such as 15m 4008 token-expiry
                 // or `transient-hold` / `readyBarrier=running`).
                 const readStateMachineIssues = async (
-                    targetWindows: FuzzWindow[] = windows
+                    targetWindows: FuzzWindow[] = windows,
+                    awaitCleanMs = 0
                 ): Promise<string[]> =>
                     (
                         await Promise.all(
@@ -2843,7 +2846,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 const res = await collectBinaryFacts(win.page, {
                                     skipBinary: true,
                                     onlyStateMachines: {
-                                        expectLinked: isLinked
+                                        expectLinked: isLinked,
+                                        awaitCleanMs
                                     }
                                 });
                                 return (res.stateMachineIssues ?? []).map(
@@ -2909,11 +2913,16 @@ test.describe('cloud collaboration fuzz', () => {
                                 )
                         );
                         await expect
-                            .poll(() => readStateMachineIssues(pollWindows), {
-                                timeout: hasReconnectBarrier ? 30000 : 15000,
-                                intervals: [25, 50, 75, 100, 150],
-                                message: `${label}: explicit state machines did not settle cleanly after transient reconnect`
-                            })
+                            .poll(
+                                () => readStateMachineIssues(pollWindows, 2000),
+                                {
+                                    timeout: hasReconnectBarrier
+                                        ? 30000
+                                        : 15000,
+                                    intervals: [25, 50, 75, 100, 150],
+                                    message: `${label}: explicit state machines did not settle cleanly after transient reconnect`
+                                }
+                            )
                             .toEqual([]);
                     } else {
                         expect(
@@ -8936,6 +8945,48 @@ test.describe('cloud collaboration fuzz', () => {
                             });
 
                         await flushInviteeCatalogHold();
+
+                        // FH-136 Part A (PM-312): verify worker getGlyphOutlines
+                        // reflects swapped widths after awaitWorkerDocumentSync().
+                        const fh136WorkerSwap = await o2Page.evaluate(
+                            async ({ a, b, wght }) => {
+                                const w = window as any;
+                                await w.fontCompilation?.awaitWorkerDocumentSync?.();
+                                const resp =
+                                    await w.fontCompilation?.sendMessage?.({
+                                        type: 'getGlyphOutlines',
+                                        glyphNames: [a, b],
+                                        location: { wght },
+                                        flattenComponents: false
+                                    });
+                                const outlines: Array<{
+                                    name: string;
+                                    width?: number;
+                                }> = JSON.parse(
+                                    String(resp?.outlinesJson || '[]')
+                                );
+                                return {
+                                    widthSwapA:
+                                        outlines.find((o) => o?.name === a)
+                                            ?.width ?? null,
+                                    widthSwapB:
+                                        outlines.find((o) => o?.name === b)
+                                            ?.width ?? null
+                                };
+                            },
+                            {
+                                a: swapA,
+                                b: swapB,
+                                wght: FUZZ_STATIONS[0].wght
+                            }
+                        );
+                        expect(
+                            fh136WorkerSwap,
+                            `FH-136 Part A (PM-312): O2 worker getGlyphOutlines reflects swapped widths (${swapA}=620, ${swapB}=410)`
+                        ).toEqual({
+                            widthSwapA: 620,
+                            widthSwapB: 410
+                        });
                     } finally {
                         holdingB = false;
                         releaseB();
@@ -16210,6 +16261,19 @@ test.describe('cloud collaboration fuzz', () => {
                             core._sendFollowupSyncRequest.bind(core);
                         const origQueueInbound =
                             core._queueInboundUpdate.bind(core);
+                        const origCloseForReconnect =
+                            typeof core._closeForReconnect === 'function'
+                                ? core._closeForReconnect.bind(core)
+                                : null;
+                        const bridge = w.patchSyncEngine;
+                        const origApplyFullState =
+                            typeof bridge?.applyFullState === 'function'
+                                ? bridge.applyFullState.bind(bridge)
+                                : null;
+                        const origApplyCatchUp =
+                            typeof bridge?.applyCatchUp === 'function'
+                                ? bridge.applyCatchUp.bind(bridge)
+                                : null;
                         const origSeedWorker =
                             fc.seedWorkerDocumentSet.bind(fc);
                         const origSeedShared =
@@ -16225,7 +16289,13 @@ test.describe('cloud collaboration fuzz', () => {
                             followupHeld: false,
                             workerReseedsWhileHasMore: 0,
                             workerReseedsAfterFinalPage: 0,
-                            bufferedLiveFramesDuringPaging: 0
+                            bufferedLiveFramesDuringPaging: 0,
+                            fontCoreApplyFullStateArrays: 0,
+                            fontCoreApplyCatchUpCalls: 0,
+                            finalPageThroughLogId: null as number | null,
+                            appliedLogIdBeforeReseedFail: null as number | null,
+                            injectedReseedFail: false,
+                            reconnectReason: null as string | null
                         };
 
                         let resolveFollowup: (() => void) | null = null;
@@ -16243,6 +16313,15 @@ test.describe('cloud collaboration fuzz', () => {
                             core._completeSyncPageUpdates = origComplete;
                             core._sendFollowupSyncRequest = origSendFollowup;
                             core._queueInboundUpdate = origQueueInbound;
+                            if (origCloseForReconnect) {
+                                core._closeForReconnect = origCloseForReconnect;
+                            }
+                            if (bridge && origApplyFullState) {
+                                bridge.applyFullState = origApplyFullState;
+                            }
+                            if (bridge && origApplyCatchUp) {
+                                bridge.applyCatchUp = origApplyCatchUp;
+                            }
                             fc.seedWorkerDocumentSet = origSeedWorker;
                             if (origSeedShared) {
                                 fc.seedWorkerFromSharedMemory = origSeedShared;
@@ -16252,15 +16331,62 @@ test.describe('cloud collaboration fuzz', () => {
                             delete w.__fuzzPagedSyncStats;
                         };
 
+                        if (bridge && origApplyFullState) {
+                            bridge.applyFullState = function (
+                                state: unknown,
+                                ...rest: unknown[]
+                            ) {
+                                if (Array.isArray(state)) {
+                                    stats.fontCoreApplyFullStateArrays += 1;
+                                }
+                                return origApplyFullState(state, ...rest);
+                            };
+                        }
+                        if (bridge && origApplyCatchUp) {
+                            bridge.applyCatchUp = function (
+                                docId: unknown,
+                                ...rest: unknown[]
+                            ) {
+                                if (docId === 'font-core') {
+                                    stats.fontCoreApplyCatchUpCalls += 1;
+                                }
+                                return origApplyCatchUp(docId, ...rest);
+                            };
+                        }
+                        if (origCloseForReconnect) {
+                            core._closeForReconnect = function (
+                                reason: string,
+                                ...rest: unknown[]
+                            ) {
+                                if (
+                                    stats.injectedReseedFail &&
+                                    stats.reconnectReason === null
+                                ) {
+                                    stats.reconnectReason = String(reason);
+                                }
+                                return origCloseForReconnect(reason, ...rest);
+                            };
+                        }
+
                         core._completeSyncPageUpdates = function (
                             updates: unknown,
-                            options: { hasMore?: boolean }
+                            options: {
+                                hasMore?: boolean;
+                                throughLogId?: number | null;
+                            }
                         ) {
                             stats.pagesReceived += 1;
                             if (options?.hasMore === true) {
                                 stats.sawHasMoreTrue = true;
                             } else if (options?.hasMore === false) {
                                 stats.sawFinalPage = true;
+                                if (
+                                    typeof options?.throughLogId === 'number' &&
+                                    stats.finalPageThroughLogId === null
+                                ) {
+                                    stats.finalPageThroughLogId =
+                                        options.throughLogId;
+                                }
                             }
                             return origComplete(updates, options);
                         };
@@ -16288,24 +16414,44 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                             return origQueueInbound(msg);
                         };
-                        const recordWorkerReseed = () => {
+                        const recordWorkerReseed = (): boolean => {
                             if (stats.sawHasMoreTrue && !stats.sawFinalPage) {
                                 stats.workerReseedsWhileHasMore += 1;
                             } else if (stats.sawFinalPage) {
                                 stats.workerReseedsAfterFinalPage += 1;
+                                if (!stats.injectedReseedFail) {
+                                    stats.injectedReseedFail = true;
+                                    stats.appliedLogIdBeforeReseedFail = Number(
+                                        core._appliedLogId ?? 0
+                                    );
+                                    return true;
+                                }
                             }
+                            return false;
                         };
                         fc.seedWorkerDocumentSet = function (
                             ...args: unknown[]
                         ) {
-                            recordWorkerReseed();
+                            if (recordWorkerReseed()) {
+                                return Promise.reject(
+                                    new Error(
+                                        'FH-135 injected one-shot worker reseed failure'
+                                    )
+                                );
+                            }
                             return origSeedWorker(...args);
                         };
                         if (origSeedShared) {
                             fc.seedWorkerFromSharedMemory = function (
                                 ...args: unknown[]
                             ) {
-                                recordWorkerReseed();
+                                if (recordWorkerReseed()) {
+                                    return Promise.reject(
+                                        new Error(
+                                            'FH-135 injected one-shot worker reseed failure'
+                                        )
+                                    );
+                                }
                                 return origSeedShared(...args);
                             };
                         }
@@ -16425,7 +16571,8 @@ test.describe('cloud collaboration fuzz', () => {
                                             : null;
                                     return Boolean(
                                         s?.sawFinalPage &&
-                                        s?.workerReseedsAfterFinalPage >= 1 &&
+                                        s?.injectedReseedFail &&
+                                        s?.workerReseedsAfterFinalPage >= 2 &&
                                         core?.initialSyncState?.kind ===
                                             'synced'
                                     );
@@ -16470,8 +16617,32 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toBe(0);
                     expect(
                         pagedStats!.workerReseedsAfterFinalPage,
-                        'multi-page WS sync (FG-2): exactly one deferred worker reseed after final page'
-                    ).toBe(1);
+                        'multi-page WS sync (FG-2 / FH-135): 1 injected failure + 1 automatic recovery worker reseed after final page'
+                    ).toBe(2);
+                    expect(
+                        pagedStats!.fontCoreApplyFullStateArrays,
+                        'FH-135 (CT-150): multi-update font-core sync pages routed through applyFullState(array)'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        pagedStats!.fontCoreApplyCatchUpCalls,
+                        'FH-135 (CT-150): font-core sync pages did not fall back to applyCatchUp'
+                    ).toBe(0);
+                    expect(
+                        pagedStats!.injectedReseedFail,
+                        'FH-135 (CT-148/149): injected one-shot failure on first final-page worker reseed'
+                    ).toBe(true);
+                    if (pagedStats!.finalPageThroughLogId !== null) {
+                        expect(
+                            pagedStats!.appliedLogIdBeforeReseedFail,
+                            'FH-135 (CT-148/149): _appliedLogId advanced to finalPageThroughLogId before worker reseed failure'
+                        ).toBeGreaterThanOrEqual(
+                            pagedStats!.finalPageThroughLogId
+                        );
+                    }
+                    expect(
+                        pagedStats!.reconnectReason,
+                        'FH-135 (CT-148/149): failed worker reseed triggered worker-rebaseline-failed reconnect'
+                    ).toBe('worker-rebaseline-failed');
 
                     await expect
                         .poll(
@@ -21098,6 +21269,48 @@ test.describe('cloud collaboration fuzz', () => {
                         sparseTombHydrated.workerRenFromPresent,
                         'sparse tombstone/rename (FG-1): O2 worker FONT_CACHE did not resurrect renamed-away fuzz.sparse_ren1'
                     ).toBe(false);
+                    // FH-136 Part B (PM-320): holding a stale Glyph wrapper
+                    // across deleteGlyphs + awaitWorkerDocumentSync must safely
+                    // return undefined / not throw on drawing lookups & removal.
+                    const fh136StaleWrapper = await mainPage.evaluate(
+                        async () => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const glyph = font.addGlyph('_fh136.stale', []);
+                            const staleRef = font.findGlyph('_fh136.stale');
+                            const hadM1Before =
+                                staleRef?.findDrawingById?.('M1') != null;
+                            font.deleteGlyphs(['_fh136.stale']);
+                            bridge?._cloudHold?.flushAll?.();
+                            await bridge?.waitForPendingCloudCommits?.();
+                            await w.fontCompilation?.awaitWorkerDocumentSync?.();
+                            const byId = staleRef.findDrawingById('M1');
+                            const byStation =
+                                staleRef.findDrawingByStationId('M1');
+                            let removeThrew = false;
+                            try {
+                                staleRef.removeDrawingById('M1');
+                            } catch {
+                                removeThrew = true;
+                            }
+                            return {
+                                hadM1Before,
+                                byIdIsUndefined: byId === undefined,
+                                byStationIsUndefined: byStation === undefined,
+                                removeThrew
+                            };
+                        }
+                    );
+                    expect(
+                        fh136StaleWrapper,
+                        'FH-136 Part B (PM-320): stale Glyph wrapper after deleteGlyphs returns undefined and removeDrawingById does not throw'
+                    ).toEqual({
+                        hadM1Before: true,
+                        byIdIsUndefined: true,
+                        byStationIsUndefined: true,
+                        removeThrew: false
+                    });
                     // FG-2 (Cycle 88 / 147a73be): resident sparse glyph delete +
                     // same-name re-add → stale-shard unload_ydoc_documents.
                     // Unlike the evicted check above, glyphId2 is now RESIDENT
@@ -31866,7 +32079,7 @@ test.describe('cloud collaboration fuzz', () => {
             await logWasmPhase('after-Phase-4b');
             // ── Phase 4b-stroke (FH-45): open stroked cubic path across M1/M2,
             // compiled binary parity at M1/M2/wght=550, O2 expandStrokes(), O2 undo, M undo ─
-            {
+            if (!skipDeterministicOracles) {
                 const strokeGlyph = 'm';
                 record(
                     `Phase 4b-stroke (FH-45): M adds open stroked cubic path on ${strokeGlyph} (M1 & M2)`
@@ -33867,7 +34080,7 @@ test.describe('cloud collaboration fuzz', () => {
             }
             // ── Phase 4b-tabs (FH-50): saved editor tabs sync via com.counterpunch.tabs
             // converges across M/L1/O2 and is NOT reverted by undo() ─
-            {
+            if (!skipDeterministicOracles) {
                 const fh50Marker = 'FH50 tabs sync marker';
                 record(
                     'Phase 4b-tabs (FH-50): M flushes saved editor tabs to com.counterpunch.tabs'
@@ -34220,7 +34433,7 @@ test.describe('cloud collaboration fuzz', () => {
             // threshold), converge & verify across all 5 windows, then undo on
             // M and verify all 36 original keys are restored across all 5
             // windows (preserving Phase 5 FH-106).
-            {
+            if (!skipDeterministicOracles) {
                 const fh112Mutated = await mainPage.evaluate(async () => {
                     const w = window as any;
                     const font = w.currentFontModel;
@@ -34413,7 +34626,7 @@ test.describe('cloud collaboration fuzz', () => {
             // explicit -0.0 coords on node and anchor in a committed
             // transaction, verify Object.is(x, 0) && Object.is(y, 0) across
             // all 5 windows, then clean up.
-            {
+            if (!skipDeterministicOracles) {
                 const negZeroGlyph = 'fuzz.negzero';
                 await mainPage.evaluate(async (name) => {
                     const w = window as any;
@@ -34538,7 +34751,7 @@ test.describe('cloud collaboration fuzz', () => {
             // component 'a' -> 'o' & width = 640; verify compact changelog
             // sentinel `{ __cpCompactJson }`, 5-window convergence, undo/redo
             // + compiled outline change, then delete & verify 5-window absence.
-            {
+            if (!skipDeterministicOracles) {
                 const compGlyph = 'fuzz.fh115_comp';
                 const fh115Edit = await mainPage.evaluate(async (name) => {
                     const w = window as any;
@@ -38283,7 +38496,7 @@ test.describe('cloud collaboration fuzz', () => {
             // variation-drawing nudge & L1 base-drawing isolation; verify
             // HarfBuzz shaping at wght:500 switches to variation, undo switches
             // back, and clean up in finally.
-            {
+            if (!skipDeterministicOracles) {
                 record(
                     'variation rules (FH-120): setAxisRules on p + variation nudge + L1 base isolation + HarfBuzz wght:500 switch'
                 );
@@ -38459,7 +38672,7 @@ test.describe('cloud collaboration fuzz', () => {
 
             // FH-123: Automatic Inktraps userData persistence + compile-filter
             // parity across all 5 windows + undo convergence.
-            {
+            if (!skipDeterministicOracles) {
                 const inktrapCfg = {
                     enabled: true,
                     angleThreshold: 110,
@@ -39244,6 +39457,204 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
 
+                    // FH-134 (CW-285 + CW-289): while Automatic Inktraps is
+                    // enabled, add temporary glyph `_fh134.trap` with M1
+                    // (concave corner at segment end t=1.0 + adjacent bystander
+                    // contour), M2 (obtuse corner forcing collapsed (1.0, 1.0)
+                    // vertex trap), and F1 (FreeFloating at wght: 550); assert
+                    // non-empty distinct outlines at 400/550/700, no latched
+                    // failure, and editing === fresh parity, then undo cleanly.
+                    let addedFh134Trap = false;
+                    try {
+                        await mainPage.evaluate(async () => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            if (!font || !bridge) return;
+                            bridge.beginTransaction(
+                                'FH-134 add _fh134.trap with FreeFloating F1',
+                                null,
+                                {
+                                    compileChangeSource: 'outline-edit',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                const g = font.addGlyph(
+                                    '_fh134.trap',
+                                    [0xe134]
+                                );
+                                const addPoly = (
+                                    drawing: any,
+                                    pts: readonly (readonly [number, number])[]
+                                ) => {
+                                    const p = drawing.addPath(true);
+                                    for (const [x, y] of pts) {
+                                        p.appendNode(x, y, 'Line', false);
+                                    }
+                                };
+                                const m1 =
+                                    g.findDrawingByStationId?.('M1') ??
+                                    g.findDrawingById?.('M1');
+                                const m2 =
+                                    g.findDrawingByStationId?.('M2') ??
+                                    g.findDrawingById?.('M2');
+                                if (m1) {
+                                    addPoly(m1, [
+                                        [420, 0],
+                                        [720, 0],
+                                        [720, 180],
+                                        [560, 180],
+                                        [560, 460],
+                                        [420, 460]
+                                    ]);
+                                    addPoly(m1, [
+                                        [565, 180],
+                                        [660, 180],
+                                        [660, 460],
+                                        [565, 460]
+                                    ]);
+                                }
+                                if (m2) {
+                                    addPoly(m2, [
+                                        [420, 0],
+                                        [720, 0],
+                                        [720, 180],
+                                        [560, 300],
+                                        [480, 460],
+                                        [420, 460]
+                                    ]);
+                                    addPoly(m2, [
+                                        [565, 300],
+                                        [660, 300],
+                                        [660, 460],
+                                        [565, 460]
+                                    ]);
+                                }
+                                const f1 = g.addDrawing(
+                                    750,
+                                    {
+                                        type: 'FreeFloating',
+                                        location: { wght: 550 }
+                                    },
+                                    'F1'
+                                );
+                                addPoly(f1, [
+                                    [420, 0],
+                                    [720, 0],
+                                    [720, 180],
+                                    [560, 230],
+                                    [520, 460],
+                                    [420, 460]
+                                ]);
+                                addPoly(f1, [
+                                    [565, 230],
+                                    [660, 230],
+                                    [660, 460],
+                                    [565, 460]
+                                ]);
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            bridge?._cloudHold?.flushAll?.();
+                            await bridge?.waitForPendingCloudCommits?.();
+                            await w.fontManager?.recompileEditingFont?.();
+                        });
+                        addedFh134Trap = true;
+
+                        const fh134Sample = await mainPage.evaluate(() => {
+                            const w = window as any;
+                            const bytes: Uint8Array | null =
+                                w.fontManager?.editingFont ?? null;
+                            const hb = w.glyphCanvas?.textRunEditor?.hb;
+                            const runnerKind =
+                                w.fontManager?._editingCompileRunnerState
+                                    ?.kind ?? null;
+                            if (!bytes || !bytes.length || !hb) {
+                                return {
+                                    at400: '',
+                                    at550: '',
+                                    at700: '',
+                                    runnerKind
+                                };
+                            }
+                            const blob = hb.createBlob(new Uint8Array(bytes));
+                            const face = hb.createFace(blob, 0);
+                            const hf = hb.createFont(face);
+                            const buf = hb.createBuffer();
+                            const outlines: Record<number, string> = {};
+                            try {
+                                buf.addText(String.fromCodePoint(0xe134));
+                                buf.guessSegmentProperties();
+                                hb.shape(hf, buf);
+                                const infos = buf.json();
+                                const gid = infos[0]?.g;
+                                for (const wght of [400, 550, 700]) {
+                                    hf.setVariations({ wght });
+                                    outlines[wght] =
+                                        typeof gid === 'number'
+                                            ? (hf.glyphToPath(gid) ?? '')
+                                            : '';
+                                }
+                            } finally {
+                                buf.destroy();
+                                hf.destroy();
+                                face.destroy();
+                                blob.destroy();
+                            }
+                            return {
+                                at400: outlines[400] ?? '',
+                                at550: outlines[550] ?? '',
+                                at700: outlines[700] ?? '',
+                                runnerKind
+                            };
+                        });
+                        expect(
+                            {
+                                notFailedLatched:
+                                    fh134Sample.runnerKind !== 'failed-latched',
+                                nonEmpty400: fh134Sample.at400.length > 0,
+                                nonEmpty550: fh134Sample.at550.length > 0,
+                                nonEmpty700: fh134Sample.at700.length > 0,
+                                distinct:
+                                    fh134Sample.at400 !== fh134Sample.at550 &&
+                                    fh134Sample.at550 !== fh134Sample.at700 &&
+                                    fh134Sample.at400 !== fh134Sample.at700
+                            },
+                            'FH-134 (CW-285/289): _fh134.trap with M1/M2/F1 compiles cleanly with distinct non-empty outlines at 400/550/700'
+                        ).toEqual({
+                            notFailedLatched: true,
+                            nonEmpty400: true,
+                            nonEmpty550: true,
+                            nonEmpty700: true,
+                            distinct: true
+                        });
+
+                        const fh134Compiled = await readCompiledOutlines(
+                            mainPage,
+                            { skipSeedHash: true }
+                        );
+                        expect(
+                            fh134Compiled.error,
+                            'FH-134 (CW-285/289): editing/fresh compile succeeded'
+                        ).toBeUndefined();
+                        expect(
+                            fh134Compiled.editing,
+                            'FH-134 (CW-285/289): editing worker matches fresh compile for _fh134.trap'
+                        ).toEqual(fh134Compiled.fresh);
+                    } finally {
+                        if (addedFh134Trap) {
+                            await mainPage
+                                .evaluate(async () => {
+                                    const w = window as any;
+                                    await w.patchSyncEngine?.undo?.();
+                                    w.patchSyncEngine?._cloudHold?.flushAll?.();
+                                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                                })
+                                .catch(() => {});
+                        }
+                    }
+
                     // FH-129 (PM-296): snapshot outlineRenderGeneration before 1st
                     // undo (undoing inktrap enable, no manual recompileEditingFont).
                     const genBeforeUndo = await Promise.all(
@@ -39419,7 +39830,7 @@ test.describe('cloud collaboration fuzz', () => {
 
             // FH-127: Copy to Background + Pen 50/50 symmetric corners +
             // Path._syncPenPointsAfterNodeMutation across all 5 windows + undo/redo.
-            {
+            if (!skipDeterministicOracles) {
                 record(
                     'pen + copy-to-background (FH-127): symmetric corner pen path on l/M1 + insertNode penPoints sync + copySelectedShapesToPairedDrawing + 5-window undo/redo'
                 );

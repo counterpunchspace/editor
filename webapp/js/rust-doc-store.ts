@@ -43,6 +43,10 @@ export type RustDocBackend = typeof webWasm & {
         glyphIndex: number
     ): boolean;
     doc_topology_revision?(handle: number): number;
+    doc_referencing_glyph_candidates_json?(
+        handle: number,
+        targetsJson: string
+    ): string;
 };
 
 let cachedBackend: RustDocBackend | null = null;
@@ -339,6 +343,56 @@ export function getRustDocPath(value: unknown): (string | number)[] | null {
         if (Array.isArray(p)) return p as (string | number)[];
     }
     return null;
+}
+
+export function getRustReferencingGlyphCandidates(
+    docRoot: unknown,
+    targets: Iterable<string>
+): Set<string> | null {
+    const handle = getRustDocHandle(docRoot);
+    if (handle === null) return null;
+    try {
+        const backend = getRustDocBackend();
+        if (
+            typeof backend.doc_referencing_glyph_candidates_json !== 'function'
+        ) {
+            return null;
+        }
+        const targetList = Array.from(targets);
+        if (targetList.length === 0) return new Set();
+        const raw = backend.doc_referencing_glyph_candidates_json(
+            handle,
+            JSON.stringify(targetList)
+        );
+        if (typeof raw !== 'string') return null;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return null;
+        return new Set(
+            parsed.filter((name): name is string => typeof name === 'string')
+        );
+    } catch {
+        return null;
+    }
+}
+
+export function getRustGlyphLayerCount(
+    glyphsProxy: unknown,
+    glyphIndex: number
+): number | null {
+    const handle = getRustDocHandle(glyphsProxy);
+    if (handle === null) return null;
+    if (!Number.isInteger(glyphIndex) || glyphIndex < 0) return null;
+    try {
+        const backend = getRustDocBackend();
+        if (typeof backend.doc_array_len !== 'function') return null;
+        const len = backend.doc_array_len(
+            handle,
+            encodePath(['glyphs', glyphIndex, 'layers'])
+        );
+        return typeof len === 'number' && len >= 0 ? len : null;
+    } catch {
+        return null;
+    }
 }
 
 export function getRustDocRevision(handle: number): number {

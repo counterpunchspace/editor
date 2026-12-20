@@ -900,8 +900,7 @@ export async function readFuzzConvergeState(
                 w.__fuzzConvergeDigestCache = digestCache;
                 const bump = () => {
                     const cur = w.__fuzzConvergeDigestCache as
-                        | ConvergeDigestCache
-                        | undefined;
+                        ConvergeDigestCache | undefined;
                     if (cur && cur.bridge === bridge) {
                         cur.mut += 1;
                         cur.lastSnapshot = null;
@@ -1736,8 +1735,7 @@ export async function readFuzzConvergeState(
             awaitHashChange: options?.awaitHashChange ?? null,
             flushPendingChecksWhenMatched:
                 options?.flushPendingChecksWhenMatched === true,
-            retainPostCommitSnapshot:
-                options?.retainPostCommitSnapshot === true
+            retainPostCommitSnapshot: options?.retainPostCommitSnapshot === true
         }
     );
 }
@@ -1751,6 +1749,7 @@ export type FuzzWindowPrepOpenRequest = {
     name: string;
     location: number;
     targetStationId: FuzzStationId;
+    awaitOpenMs?: number;
 };
 
 export type FuzzWindowPrepResult = {
@@ -1858,11 +1857,55 @@ export async function runFuzzWindowPrep(
                         });
                         await canvas.doUIUpdateAsync?.();
                     }
-                    openedSelected =
+                    const readOpenedSelected = (): string | null =>
                         canvas.outlineEditor?.currentGlyphName ===
                         openRequest.name
                             ? canvas.outlineEditor.selectedDrawingId
                             : null;
+                    openedSelected = readOpenedSelected();
+                    const awaitOpenMs = openRequest.awaitOpenMs ?? 0;
+                    if (
+                        openedSelected !== openRequest.targetStationId &&
+                        awaitOpenMs > 0
+                    ) {
+                        // FS-52: Wait in-page for outlineEditor selection to
+                        // settle before falling back to Node-side expect.poll.
+                        openedSelected = await new Promise<string | null>(
+                            (resolve) => {
+                                let done = false;
+                                const events = [
+                                    'editingFontCompiled',
+                                    'fontModelSync',
+                                    'glyphChanged'
+                                ] as const;
+                                const finish = (sel: string | null) => {
+                                    if (done) return;
+                                    done = true;
+                                    for (const ev of events) {
+                                        window.removeEventListener(ev, check);
+                                    }
+                                    clearInterval(pollTimer);
+                                    clearTimeout(timeoutTimer);
+                                    resolve(sel);
+                                };
+                                const check = () => {
+                                    const sel = readOpenedSelected();
+                                    if (sel === openRequest.targetStationId) {
+                                        finish(sel);
+                                    }
+                                };
+                                for (const ev of events) {
+                                    window.addEventListener(ev, check);
+                                }
+                                const pollTimer = setInterval(check, 15);
+                                const timeoutTimer = setTimeout(
+                                    () => finish(readOpenedSelected()),
+                                    Math.max(50, awaitOpenMs)
+                                );
+                                check();
+                            }
+                        );
+                    }
                 }
             }
             if (!collectTrafficState) {
@@ -1956,17 +1999,57 @@ export async function runFuzzWindowPrep(
                 ? ((await session?.settleLiveDocuments?.()) ?? [])
                 : null;
             if (isIdle && unsettledLive && unsettledLive.length > 0) {
-                const settleDeadline = Date.now() + 1500;
-                while (
-                    unsettledLive.length > 0 &&
-                    Date.now() < settleDeadline
-                ) {
-                    await new Promise<void>((resolve) =>
-                        setTimeout(resolve, 20)
+                // FS-52: Event-driven settleLiveDocuments wait woken by
+                // cloudConnectionStatusChanged (15ms fallback).
+                unsettledLive = await new Promise<string[]>((resolve) => {
+                    let done = false;
+                    let inFlight = false;
+                    let rerun = false;
+                    let latest = unsettledLive!;
+                    const finish = (items: string[]) => {
+                        if (done) return;
+                        done = true;
+                        window.removeEventListener(
+                            'cloudConnectionStatusChanged',
+                            trigger
+                        );
+                        clearInterval(pollTimer);
+                        clearTimeout(timeoutTimer);
+                        resolve(items);
+                    };
+                    const runCheck = async () => {
+                        if (done) return;
+                        if (inFlight) {
+                            rerun = true;
+                            return;
+                        }
+                        inFlight = true;
+                        try {
+                            latest =
+                                (await session?.settleLiveDocuments?.()) ?? [];
+                            if (latest.length === 0) {
+                                finish(latest);
+                                return;
+                            }
+                        } finally {
+                            inFlight = false;
+                        }
+                        if (rerun && !done) {
+                            rerun = false;
+                            void runCheck();
+                        }
+                    };
+                    const trigger = () => {
+                        void runCheck();
+                    };
+                    window.addEventListener(
+                        'cloudConnectionStatusChanged',
+                        trigger
                     );
-                    unsettledLive =
-                        (await session?.settleLiveDocuments?.()) ?? [];
-                }
+                    const pollTimer = setInterval(trigger, 15);
+                    const timeoutTimer = setTimeout(() => finish(latest), 1500);
+                    trigger();
+                });
             }
             const bridge = w.changeBridge;
             const liveIds: string[] = session?.liveDocumentIds?.() ?? [];
@@ -2063,7 +2146,8 @@ export async function openFuzzGlyph(
             text: FUZZ_TEXT,
             name: glyphName,
             location: wght,
-            targetStationId: stationId
+            targetStationId: stationId,
+            awaitOpenMs: 1500
         }
     });
     if (selected === stationId) {

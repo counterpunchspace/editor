@@ -38,6 +38,9 @@ pub struct SharedUnifiedFont {
     /// CW-144: Monotonic header revision counter (propagated from `RustDoc::header_revision`)
     /// so `SUBSET_HEADER_CACHE` never relies on raw `Arc::as_ptr` addresses (ABA-free).
     pub header_revision: u64,
+    /// CW-290: Monotonic metadata revision counter (propagated from `RustDoc::meta_revision`,
+    /// including `glyphOrder` / `glyphCatalog` changes) so delta publish detects meta drift.
+    pub meta_revision: u64,
 }
 
 /// Collect `roots` and all transitively referenced component glyphs using `get_glyph`.
@@ -98,6 +101,7 @@ impl SharedUnifiedFont {
             glyph_universe: Arc::new(glyph_universe),
             revision: 1,
             header_revision: 1,
+            meta_revision: 1,
         }
     }
 
@@ -675,6 +679,7 @@ impl FontLayer {
             glyph_universe: Arc::new(glyph_universe),
             revision,
             header_revision: revision,
+            meta_revision: revision,
         }
     }
 

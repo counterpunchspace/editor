@@ -13,6 +13,7 @@ import {
     getRustDocHandle,
     getRustDocPath,
     getRustDocTopologyRevision,
+    getRustReferencingGlyphCandidates,
     openRustDoc,
     registerRustDocForGC,
     retainRustDocToken,
@@ -832,6 +833,7 @@ function clonePlainJsonFast(
         // bigint or other non-JSON primitive: let caller fall back.
         return CLONE_FALLBACK;
     }
+    if (getRustDocHandle(value) !== null) return snapshotRustDocProxy(value);
     if (active.has(value)) return CLONE_FALLBACK;
     if (
         allowToJson &&
@@ -10796,8 +10798,9 @@ function remapFlatKerningPairKeysIfChanged(
     currentKerning: unknown,
     replaceName: (name: string) => string
 ): Record<string, number> | null {
-    if (!currentKerning || typeof currentKerning !== 'object') return null;
-    const entries = Object.entries(currentKerning as Record<string, unknown>);
+    const plainKerning = snapshotIfRustProxy(currentKerning);
+    if (!plainKerning || typeof plainKerning !== 'object') return null;
+    const entries = Object.entries(plainKerning as Record<string, unknown>);
     if (entries.length === 0) return null;
     let changed = false;
     for (const [pair, value] of entries) {
@@ -10822,10 +10825,10 @@ function remapFlatKerningPairKeysIfChanged(
     }
     if (!changed) return null;
     const next = remapFlatKerningPairKeys(
-        flattenKerningMap(currentKerning),
+        flattenKerningMap(plainKerning),
         replaceName
     );
-    return isDeepEqual(currentKerning, next) ? null : next;
+    return isDeepEqual(plainKerning, next) ? null : next;
 }
 
 function filterKerningMapIfChanged(
@@ -10833,8 +10836,9 @@ function filterKerningMapIfChanged(
     removedLeftKeys: ReadonlySet<string>,
     removedRightKeys: ReadonlySet<string>
 ): Record<string, number> | null {
-    if (!currentKerning || typeof currentKerning !== 'object') return null;
-    const entries = Object.entries(currentKerning as Record<string, unknown>);
+    const plainKerning = snapshotIfRustProxy(currentKerning);
+    if (!plainKerning || typeof plainKerning !== 'object') return null;
+    const entries = Object.entries(plainKerning as Record<string, unknown>);
     if (entries.length === 0) return null;
     let changed = false;
     for (const [pair, value] of entries) {
@@ -10856,11 +10860,11 @@ function filterKerningMapIfChanged(
     }
     if (!changed) return null;
     const next = filterKerningMap(
-        currentKerning,
+        plainKerning,
         removedLeftKeys,
         removedRightKeys
     );
-    return isDeepEqual(currentKerning, next) ? null : next;
+    return isDeepEqual(plainKerning, next) ? null : next;
 }
 
 export function normalizeLegacyGlyphsRtlKerning(
@@ -11480,13 +11484,15 @@ export class Font extends ModelBase {
         glyph: Glyph,
         entries: MetricsKeyDependencyEntry[]
     ): void {
+        const glyphLeftKey = glyph.leftMetricsKey;
+        const glyphRightKey = glyph.rightMetricsKey;
         for (const drawing of glyph.drawings || []) {
             if (drawing.is_background) continue;
             for (const side of ['left', 'right'] as SidebearingSide[]) {
                 const key =
                     side === 'left'
-                        ? drawing.leftMetricsKey || glyph.leftMetricsKey
-                        : drawing.rightMetricsKey || glyph.rightMetricsKey;
+                        ? drawing.leftMetricsKey || glyphLeftKey
+                        : drawing.rightMetricsKey || glyphRightKey;
                 if (!key) continue;
                 const parsed = parseMetricsKey(this, key);
                 if ('error' in parsed) continue;
@@ -12253,6 +12259,16 @@ export class Font extends ModelBase {
         targetNames: ReadonlySet<string>,
         extraCandidates?: Iterable<string>
     ): Set<string> {
+        const rustCandidates = getRustReferencingGlyphCandidates(
+            this._doc(),
+            targetNames
+        );
+        if (rustCandidates !== null) {
+            if (extraCandidates) {
+                for (const name of extraCandidates) rustCandidates.add(name);
+            }
+            return rustCandidates;
+        }
         const candidates = new Set<string>();
         const reverseCompIndex = this._ensureReverseComponentIndex();
         const metricsLookup = this._getFullMetricsKeyDependencyLookup();
@@ -12541,7 +12557,7 @@ export class Font extends ModelBase {
         rewriteClassCode: (code: string) => string,
         rewriteFeatureCode: (code: string) => string
     ): void {
-        const raw = this._doc().features;
+        const raw = snapshotIfRustProxy(this._doc().features);
         if (!raw) return;
         const visit = (
             f: typeof raw,
@@ -12559,7 +12575,7 @@ export class Font extends ModelBase {
             if (!changed && d.code && fn(d.code) !== d.code) changed = true;
         });
         if (!changed) return;
-        const oldFeatures = cloneForHistory(raw);
+        const oldFeatures = raw;
         const features = cloneForHistory(raw);
         visit(features, (d, fn) => {
             if (d.code) d.code = fn(d.code);
@@ -14374,7 +14390,22 @@ export class Font extends ModelBase {
                     this._topologyVersion += 1;
                     this._glyphNamesByLengthDesc = null;
                     this._glyphNameSet = null;
-                    this._metricsKeyDependencyEntries = null;
+                    if (this._metricsKeyDependencyEntries !== null) {
+                        this._metricsKeyDependencyEntries =
+                            this._metricsKeyDependencyEntries.filter(
+                                (entry) =>
+                                    !deletedNames.has(entry.glyphName) &&
+                                    !(
+                                        entry.parsed.kind === 'reference' &&
+                                        typeof entry.parsed.glyphName ===
+                                            'string' &&
+                                        deletedNames.has(entry.parsed.glyphName)
+                                    ) &&
+                                    !(
+                                        entry.parsed.referencedGlyphNames || []
+                                    ).some((ref) => deletedNames.has(ref))
+                            );
+                    }
                     this._metricsKeyDependencyLookup = null;
                     for (const name of deletedNames) {
                         this._reverseComponentIndex.delete(name);

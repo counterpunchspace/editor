@@ -34847,6 +34847,7 @@ mod tests {
             glyph_universe: Arc::new(vec![SmolStr::new("A")]),
             revision: 2,
             header_revision: 1,
+            meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
@@ -35079,6 +35080,7 @@ mod tests {
             glyph_universe: Arc::new(vec![SmolStr::new("A")]),
             revision: 2,
             header_revision: 1,
+            meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
@@ -35208,6 +35210,7 @@ mod tests {
             glyph_universe: Arc::new(vec![SmolStr::new("D"), SmolStr::new("A")]),
             revision: 2,
             header_revision: 1,
+            meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
@@ -35287,6 +35290,7 @@ mod tests {
                 glyph_universe: Arc::new(vec![SmolStr::new("B"), SmolStr::new("A")]),
                 revision: 2,
             header_revision: 1,
+            meta_revision: 1,
             };
             crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
             let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
@@ -35404,6 +35408,7 @@ mod tests {
             glyph_universe: Arc::new(vec![SmolStr::new("B"), SmolStr::new("A")]),
             revision: 2,
             header_revision: 1,
+            meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
@@ -35485,6 +35490,7 @@ mod tests {
             ]),
             revision: 2,
             header_revision: 1,
+            meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None, None);
@@ -35545,6 +35551,7 @@ mod tests {
             glyph_universe: Arc::new(vec![SmolStr::new("A")]),
             revision: 1,
             header_revision: 1,
+            meta_revision: 1,
         };
         // FONT_CACHE is intentionally None; path_free_cached_font must succeed directly
         // from SHARED_ACTIVE_FONT with background layers and non-subtraction paths stripped.
@@ -35603,6 +35610,7 @@ mod tests {
             glyph_universe: Arc::new(vec![SmolStr::new("f"), SmolStr::new("f_i")]),
             revision: 2,
             header_revision: 1,
+            meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None, None);
@@ -36015,6 +36023,7 @@ mod tests {
                 glyph_universe: Arc::new(glyph_universe),
                 revision: 1,
             header_revision: 1,
+            meta_revision: 1,
             },
         )));
 
@@ -37526,6 +37535,7 @@ mod tests {
             glyph_universe: Arc::new(vec![SmolStr::new_static("l")]),
             revision: 1,
             header_revision: 1,
+            meta_revision: 1,
         });
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(shared));
 
@@ -37680,6 +37690,7 @@ mod tests {
             ]),
             revision: 1,
             header_revision: 1,
+            meta_revision: 1,
         });
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(shared));
 
@@ -37814,6 +37825,7 @@ mod tests {
             glyph_universe: Arc::new(vec![SmolStr::new_static("comp")]),
             revision: 1,
             header_revision: 1,
+            meta_revision: 1,
         });
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(shared));
         let path_only_overlay = vec![(

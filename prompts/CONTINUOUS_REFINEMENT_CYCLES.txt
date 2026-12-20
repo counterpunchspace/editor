@@ -46,9 +46,9 @@ So the user can work normally on `main` in `/Users/yanone/Code/Counterpunch/edit
   - Launch `/Users/yanone/Code/Counterpunch/dev-servers-refinement.mjs` (logs in `.dev-logs-refinement/`):
     - **Refinement Collab:** `http://localhost:8797` (`--inspector-port 9237 --persist-to .wrangler/state-refinement`)
     - **Refinement Website:** `https://localhost:8798` (`--inspector-port 9238 --persist-to .wrangler/state-refinement --binding ROOM_WORKER_URL=http://localhost:8797`)
-  - **Refinement Editor (served per-run by `fuzz:replay`):** `https://localhost:9102` and `https://localhost:9103` (inside the CORS-allowed `9100..9109` range), invoked with:
-    `CLOUD_COLLAB_WEBSITE_URL=https://localhost:8798 CLOUD_COLLAB_ROOM_URL=http://localhost:8797 npm run fuzz:replay -- ... --port 9102` (and `--port 9103` for the second 2-wide slot).
-- **Adaptive 1-wide / 2-wide concurrency stays on auto:** Check `memory_pressure` before each wave — run **2-wide** (`:9102` + `:9103`) whenever free RAM `>= 40%`, and drop to **1-wide** (`:9102`) if `< 40%`.
+  - **Refinement Editor (served per-run by `fuzz:replay`):** `https://localhost:9102`, `https://localhost:9103`, and `https://localhost:9104` (inside the CORS-allowed `9100..9109` range), invoked with:
+    `CLOUD_COLLAB_WEBSITE_URL=https://localhost:8798 CLOUD_COLLAB_ROOM_URL=http://localhost:8797 npm run fuzz:replay -- ... --port 9102` (and `--port 9103` / `--port 9104` for parallel slots).
+- **Adaptive 1-wide / 2-wide / 3-wide concurrency stays on auto:** Check `memory_pressure` before each wave — run **3-wide** (`:9102` + `:9103` + `:9104`) whenever free RAM `>= 55%` (with no sustained swap thrashing), **2-wide** (`:9102` + `:9103`) when `40% <= free < 55%`, and drop to **1-wide** (`:9102`) if `< 40%`.
 - **Automatic clean-tree two-way sync at every cycle boundary:**
   1. **Start of every cycle (`main` → `refinement/continuous` — always safe):** Run `git merge --no-edit main` inside `editor-refinement` to absorb any new commits on `main` (git only reads `main`’s committed `HEAD`, never uncommitted WIP in `editor/`).
   2. **Hot-file avoidance:** Read `git -C /Users/yanone/Code/Counterpunch/editor status --short` (read-only) at cycle start; skip **Gate B** refactors/simplifications on files the user currently has uncommitted edits in on `main` so future merges stay conflict-free.
@@ -117,9 +117,13 @@ Every proposed change MUST pass one of three strict gates:
 ### Verification, Concurrency & Speed Rules
 
 - **Isolated refinement dev stack:** Keep `/Users/yanone/Code/Counterpunch/dev-servers-refinement.mjs` running on `:8797` (collab) / `:8798` (website) and pass `CLOUD_COLLAB_WEBSITE_URL=https://localhost:8798 CLOUD_COLLAB_ROOM_URL=http://localhost:8797 CLOUD_COLLAB_EXTERNAL_STACK=1` to `fuzz:replay` so refinement runs never collide with `main`’s dev servers (`8000` / `8788` / `8787`).
-- **2-Wide Concurrency Threshold (auto):** Before launching full seeds, check `memory_pressure` and live swapout activity (`ΔSwapouts` from `vm_stat`, NOT sticky total `vm.swapusage` which stays elevated on macOS from historical cold pages):
-  - If **`memory_pressure` free `≥ 40%`** AND **no sustained swap thrashing**: run **2-wide** on `--port 9102` and `--port 9103` (both sharing the isolated `:8797`/`:8798` stack).
+- **Adaptive Concurrency Threshold (auto):** Before launching full seeds, check `memory_pressure` and live swapout activity (`ΔSwapouts` from `vm_stat`, NOT sticky total `vm.swapusage` which stays elevated on macOS from historical cold pages):
+  - If **`memory_pressure` free `≥ 55%`** AND **no sustained swap thrashing**: run **3-wide** on `--port 9102`, `--port 9103`, and `--port 9104` (sharing the isolated `:8797`/`:8798` stack).
+  - If **`40% ≤ free < 55%`** AND **no sustained swap thrashing**: run **2-wide** on `--port 9102` and `--port 9103`.
   - Drop to **solo** (`1` seed at a time on `--port 9102`) only if `memory_pressure` free `< 40%` OR active swap thrashing (`ΔSwapouts` climbing rapidly).
+- **Fast Fuzz Execution Architecture (Zero Assertion Loss on Covered Surfaces):**
+  - **Parallel 5-window binary verification:** `checkAll` runs `checkBinaryForWindow` across all 5 browser pages concurrently via `Promise.all` instead of sequentially.
+  - **Single-window scripted oracle deduplication across seeds:** Seed 1 (`X001`) and any Smoke run (`X000`) execute **100%** of scripted phases including deterministic single-window oracles (inktrap, pen, stroke, tabs, single-window preview/cache checks). Seeds 2–4 (`X002`–`X004`) run with `FUZZ_SKIP_SINGLE_WINDOW_ORACLES=1`, executing all 375 seeded random steps and **all** 5-window collab, offline, reconnect, compaction, rebase, and Phase 5 `counterpunch-py` parity checks without re-running identical deterministic single-window checks 4 extra times.
 - **Fast Rust Dev Builds & Verification Hygiene:**
   - **Hybrid WASM build policy (`dev-fast` for mid-cycle fix loops, full `release` for final 4-seed measurement):**
     - Mid-cycle Rust bugfix iterations & smoke retries: `./build-fontc-wasm.sh --dev --with-node` (`[profile.dev-fast]` + `sccache`, skips `wasm-opt`, ~1 min rebuilds for fast feedback).
@@ -127,18 +131,22 @@ Every proposed change MUST pass one of three strict gates:
     - `counterpunch-py`: `VIRTUAL_ENV=/Users/yanone/Code/Counterpunch/.venv maturin develop --profile dev-fast`.
   - **Batch Rust fixes per wave and rebuild all affected consumers:** Because browser WASM (`babelfont-fontc-build`) and `counterpunch-py` both depend on `counterpunch-core` (including `ydoc.rs`, `ydoc_path.rs`, `session.rs`, recomposition, geometry, metrics, and preflight), changes in `counterpunch-core/src/` require rebuilding **both** WASM (`./build-fontc-wasm.sh --dev`) and `counterpunch-py` (`maturin develop --profile dev-fast`). Edits confined to `babelfont-fontc-build/src/` only need WASM; edits confined to `counterpunch-py/` only need `maturin`; TS-only edits only require `--build-only`.
   - **Fast local repros before the 8-minute smoke:** On any Rust/Python smoke or fuzz failure, add a 1–2s `cargo test --all-features` / `pytest` repro and inspect sibling edge cases in the same file before kicking off the Playwright smoke run.
-- **Build & Smoke Policy:**
-  - **Rust/WASM, `counterpunch-py`, or fuzz spec/helpers (`cloud-collab-fuzz.spec.ts`, `fuzz-binary-checks.ts`) changed:** rebuild affected artifacts + run `--no-build --steps 1` smoke before full seeds.
-  - **TS-only prod changes (no Rust/WASM, no `counterpunch-py`, no fuzz spec/helper changes):** run `--build-only` + Jest, **skip `--steps 1` smoke**, and go straight into 2-wide `4 × 375`.
-  - **Test-only spec edits (zero prod changes):** **skip `--build-only`**; run `--no-build --steps 1` smoke → 2-wide `4 × 375`.
-  - **Frozen-build clean-streak cycles (zero edits):** **skip both `--build-only` and `--steps 1` smoke**; go straight into `--no-build` 2-wide `4 × 375`.
+- **Build & Smoke Policy (with Pre-Fuzz Orthogonal Playwright Gate):**
+  - **After Pre-Fuzz CI + 2-wide Orthogonal Playwright Gate pass:**
+    - **New or edited `FH-*` fuzz oracles / helpers (`cloud-collab-fuzz.spec.ts`, `fuzz-binary-checks.ts`, `helpers/cloud-collab-fuzz.ts`):** run a fast `--no-build --steps 15` mini-smoke (`X000`) first to catch any harness typos before committing to `4 × 375`.
+    - **No fuzz harness edits (prod TS/Rust changes only, already verified by Pre-Fuzz CI + Orthogonal Playwright Gate):** **skip Smoke `X000`** and launch `X001`..`X004` directly (with `FUZZ_SKIP_SINGLE_WINDOW_ORACLES=1` on `X002`–`X004`).
+    - **Test-only spec edits (zero prod changes):** **skip `--build-only`**; run `--no-build --steps 15` mini-smoke → `4 × 375`.
+    - **Frozen-build clean-streak cycles (zero edits):** **skip `--build-only`, Orthogonal Playwright Gate, and Smoke `X000`**; go straight into `--no-build` `4 × 375`.
 - **Never re-run already-green seeds in the same cycle:** Keep parallel slots filled from remaining unrun/failed seeds; once a seed passes in Cycle `N`, never re-run it in Cycle `N`.
 - **Fold rapid audit-caught regressions before burning `4 × 375`:** If a fresh post-commit audit immediately surfaces a `P0`/`P1` on the new commit (or smoke fails fast), fix it before running the full `4 × 375` sweep so we verify one clean build instead of wasting 35–40 minutes on a known-buggy commit.
 - **Watch metrics on Smoke (`X000`) & Cycle end (Metric-Driven Feedback Loop):**
   - Right after Smoke `X000` passes, compare its `commit/undo/redo` timings and WASM phase numbers against the prior cycle’s smoke before committing ~60 minutes to `4 × 375`; if a clear regression appears, investigate and fix it first.
   - At the end of every cycle, compute medians across all 4 × 375 seeds (`s/step`, `commit/undo/redo`, `endHeap`/`peakHeap`/`ΔHeap`, `WASM`/`ΔWASM`) and explicitly feed any regression or dominant bottleneck directly into the next cycle’s auditor prompts.
-- **Pre-Fuzz Normal Test Suites & Orthogonal Playwright Gate (right after Wave 1 builds, BEFORE Smoke / `4 × 375` — exact local mirror of `push.sh` CI so regressions are caught before spending ~60m fuzzing and every completed cycle is immediately push-ready):**
-  - **Every cycle (pre-fuzz):** Run `npm run test:checks --prefix webapp` (exact CI mirror: `test:jest`, `test:tsc`, `test:type-drift`, `test:collab-protocol-bindings`, `test:plugins`, `test:graph-chokepoints`, `check:graph-chokepoints`, `test:release-scripts`), `node scripts/check-plugin-contracts.mjs`, `npm run test:rename-glyphs-wasm --prefix webapp`, `cd babelfont-fontc-build && cargo test --lib -- --test-threads=1`, `npx playwright test --project=chromium` (against the built fuzz webpack output), **and** the 4 orthogonal cloud-collab Playwright specs not fully covered by `cloud-collab-fuzz.spec.ts` (`cloud-collab-quota.spec.ts`, `cloud-collab-p0-integrity.spec.ts`, `cloud-collab-offline-reload.spec.ts`, `cloud-collab-sparse-closure.spec.ts`) against the isolated refinement servers (`:8797`/`:8798`). Fix any real failures or drifted unit-test expectations before starting fuzzing.
+- **Pre-Fuzz Normal Test Suites & 2-Wide Orthogonal Playwright Gate (right after Wave 1 builds, BEFORE Smoke / `4 × 375` — exact local mirror of `push.sh` CI so regressions are caught in ~5m before fuzzing and every completed cycle is immediately push-ready):**
+  - **Every cycle (pre-fuzz):** Run `npm run test:checks --prefix webapp` (exact CI mirror: `test:jest`, `test:tsc`, `test:type-drift`, `test:collab-protocol-bindings`, `test:plugins`, `test:graph-chokepoints`, `check:graph-chokepoints`, `test:release-scripts`), `node scripts/check-plugin-contracts.mjs`, `cd babelfont-fontc-build && cargo test --lib -- --test-threads=1`, **and** run the orthogonal Playwright gate **2-wide** against the built fuzz webpack output and isolated refinement servers (`:8797`/`:8798`):
+    - **Slot 1 (`:9102`):** `cloud-collab-deletion.spec.ts`, `cloud-collab-quota.spec.ts`, `cloud-collab-lifecycle.spec.ts`, `cloud-collab-p0-integrity.spec.ts` (`--project=cloud-collab`, ~1.5m) → `latin-skill.spec.ts` (`--project=chromium --workers=1`, ~3m).
+    - **Slot 2 (`:9103`):** `overlay-settlement-canvas.spec.ts` (`--project=chromium --workers=1`, ~4.8m) in parallel with Slot 1.
+    Fix any real failures or drifted unit-test expectations before starting fuzzing.
   - **Post-fuzz delta check:**
     - If `4/4 × 375` passes with **zero fuzz-caught code changes**, the pre-fuzz gate is already green on the exact final commit — nothing to re-run.
     - If fuzzing catches a bug and requires a code fix, re-run the affected suites (or full gate if core paths changed) on the fix before closing the cycle or merging to `main`.

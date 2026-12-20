@@ -22,19 +22,25 @@ function composeTransforms(...transforms: number[][]): number[] {
     );
 }
 
+function cloneFormatSpecificObject(
+    fs: Record<string, unknown>
+): Record<string, unknown> {
+    return (
+        getRustDocHandle(fs) !== null
+            ? snapshotRustDocProxy(fs)
+            : typeof structuredClone === 'function'
+              ? structuredClone(fs)
+              : JSON.parse(JSON.stringify(fs))
+    ) as Record<string, unknown>;
+}
+
 function cloneNonEmptyFormatSpecific(
     fs: unknown
 ): Record<string, unknown> | undefined {
     if (!fs || typeof fs !== 'object' || Array.isArray(fs)) return undefined;
     if (Object.keys(fs as Record<string, unknown>).length === 0)
         return undefined;
-    return (
-        getRustDocHandle(fs) !== null
-            ? snapshotRustDocProxy(fs)
-            : typeof structuredClone === 'function'
-                ? structuredClone(fs)
-                : JSON.parse(JSON.stringify(fs))
-    ) as Record<string, unknown>;
+    return cloneFormatSpecificObject(fs as Record<string, unknown>);
 }
 
 function transformNode(node: Unsafe, transform: number[]): Unsafe {
@@ -1053,13 +1059,9 @@ export function cloneNodeData<T extends Babelfont.Node>(
     if (fs && typeof fs === 'object' && !Array.isArray(fs)) {
         (
             merged as { format_specific?: Record<string, unknown> }
-        ).format_specific = (
-            getRustDocHandle(fs) !== null
-                ? snapshotRustDocProxy(fs)
-                : typeof structuredClone === 'function'
-                ? structuredClone(fs)
-                : JSON.parse(JSON.stringify(fs))
-        ) as Record<string, unknown>;
+        ).format_specific = cloneFormatSpecificObject(
+            fs as Record<string, unknown>
+        );
     }
     return merged;
 }

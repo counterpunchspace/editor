@@ -28,6 +28,19 @@ import {
     summarizeCollaborationLogValue
 } from './change-log-storage-policy';
 export { estimateValueApproxBytes };
+import {
+    assertDrawingInvariants,
+    coerceFontGlyphSnapshots,
+    coerceGlyphDrawingSnapshots,
+    DrawingInvariantError,
+    indexSnapshotsByKey,
+    normalizeDrawingStationSnapshot,
+    normalizeFontSnapshot,
+    normalizeGlyphSnapshot,
+    prepareNormalizedDrawingSnapshot,
+    type StationNameRecord
+} from './snapshot-normalization-policy';
+export { DrawingInvariantError };
 import { fromYDrawingWithoutFormatSpecific } from './yjs-prelim';
 import { parseFeatureVariationGlyphName } from './babelfont-model';
 import * as Y from './rust-yrs';
@@ -129,6 +142,7 @@ import {
     getRustDocBackend,
     getRustDocHandle,
     getRustDocPath,
+    getRustGlyphLayerCount,
     hydrateLocalGlyphsBatchInRust,
     hydrateLocalGlyphsFromSharedWorkerInRust,
     invalidateGlyphReadWindowEntry,
@@ -679,22 +693,6 @@ export class MetadataFreeRemoteUpdateError extends Error {
 }
 
 /**
- * A drawing read from or written to Yjs lacks a field every drawing must
- * have: a finite `width`, a non-empty string `id`, or a `master` that names
- * an existing station. Nothing fills it in; the document is refused.
- */
-export class DrawingInvariantError extends Error {
-    readonly drawingId: string;
-    constructor(drawingId: string, problem: string, context: string) {
-        super(
-            `[PatchSyncEngine] Drawing ${drawingId || '(no id)'} ${problem} (${context})`
-        );
-        this.name = 'DrawingInvariantError';
-        this.drawingId = drawingId;
-    }
-}
-
-/**
  * A local edit was refused because the font is read-only in this window:
  * the user lost write access (or only ever had read access). Separate from
  * a broken document: nothing is damaged, and edits from collaborators keep
@@ -1171,12 +1169,92 @@ export type CollaboratorTouchSnapshot = {
     stationIdByHistoryEntryId?: Array<[number, string]>;
 };
 
-const utf8Encoder = new TextEncoder();
+function jsonStringByteLength(str: string): number {
+    let bytes = 2; // opening and closing quotes
+    const len = str.length;
+    for (let i = 0; i < len; i += 1) {
+        const code = str.charCodeAt(i);
+        if (code === 0x22 || code === 0x5c) {
+            bytes += 2;
+        } else if (code < 0x20) {
+            bytes +=
+                code === 0x08 ||
+                code === 0x09 ||
+                code === 0x0a ||
+                code === 0x0c ||
+                code === 0x0d
+                    ? 2
+                    : 6;
+        } else if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdbff) {
+            if (i + 1 < len) {
+                const next = str.charCodeAt(i + 1);
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    bytes += 4;
+                    i += 1;
+                    continue;
+                }
+            }
+            bytes += 6;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+            bytes += 6;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
 
-/** UTF-8 size of a value's JSON. */
-function jsonByteLength(value: unknown): number {
-    if (value === undefined) return 0;
-    return utf8Encoder.encode(JSON.stringify(value) ?? '').byteLength;
+/** Zero-allocation UTF-8 size of a value's JSON (CT-156). */
+export function jsonByteLength(value: unknown): number {
+    if (
+        value === undefined ||
+        typeof value === 'function' ||
+        typeof value === 'symbol'
+    )
+        return 0;
+    if (value === null) return 4;
+    const kind = typeof value;
+    if (kind === 'boolean') return value ? 4 : 5;
+    if (kind === 'number') {
+        if (!Number.isFinite(value as number)) return 4;
+        return String(value).length;
+    }
+    if (kind === 'string') return jsonStringByteLength(value as string);
+    if (kind === 'object') {
+        const obj = value as { toJSON?: () => unknown };
+        if (typeof obj.toJSON === 'function')
+            return jsonByteLength(obj.toJSON());
+        if (Array.isArray(value)) {
+            let bytes = 2;
+            for (let i = 0; i < value.length; i += 1) {
+                if (i > 0) bytes += 1;
+                const itemBytes = jsonByteLength(value[i]);
+                bytes += itemBytes === 0 ? 4 : itemBytes;
+            }
+            return bytes;
+        }
+        let bytes = 2;
+        let first = true;
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            if (
+                v === undefined ||
+                typeof v === 'function' ||
+                typeof v === 'symbol'
+            )
+                continue;
+            const vBytes = jsonByteLength(v);
+            if (vBytes === 0) continue;
+            if (!first) bytes += 1;
+            first = false;
+            bytes += jsonStringByteLength(k) + 1 + vBytes;
+        }
+        return bytes;
+    }
+    return 0;
 }
 
 /** Size of the largest single string or number in a value: what Yjs cannot split. */
@@ -2521,7 +2599,9 @@ export class PatchSyncEngine {
             if (layoutDocumentKind(target) === 'kerning') {
                 this._workerDocumentReplaceCallback?.(
                     target,
-                    Y.encodeStateAsUpdate(doc)
+                    this._workerDocumentReplaceLazyState
+                        ? new Uint8Array(0)
+                        : Y.encodeStateAsUpdate(doc)
                 );
             }
         }
@@ -2727,7 +2807,9 @@ export class PatchSyncEngine {
             if (doc) {
                 this._workerDocumentReplaceCallback(
                     documentId,
-                    Y.encodeStateAsUpdate(doc)
+                    this._workerDocumentReplaceLazyState
+                        ? new Uint8Array(0)
+                        : Y.encodeStateAsUpdate(doc)
                 );
             }
         }
@@ -3373,8 +3455,7 @@ export class PatchSyncEngine {
                 clone._docRootView = createRustDocRootView<
                     Record<string, Unsafe>
                 >(clone._docHandle);
-            } else
-                clone._attachDoc(JSON.parse(JSON.stringify(options.fontJson)));
+            } else clone._attachDoc(cloneJsonValue(options.fontJson));
             clone.syncCloudOwnedProjection(options.owned);
             const wroteDeps = clone.syncCompleteFontDepsFromLoadedGlyphs(
                 options.fontJson
@@ -10109,10 +10190,16 @@ export class PatchSyncEngine {
             this._noteGlyphModelRebuilt(null);
         });
     }
+    private _remoteWorkerBatchSeq = 0;
     private _remoteAfterSyncBatch: {
         pending: boolean;
         entries: ChangeLogEntry[];
         catalogMutatedGlyphs: boolean;
+        workerCallbacks: Array<{
+            update: YjsUpdate;
+            entries: ChangeLogEntry[];
+            documentId: string | undefined;
+        }>;
     } | null = null;
     /**
      * Apply several remote updates in one synchronous batch (a linked-window
@@ -10130,10 +10217,16 @@ export class PatchSyncEngine {
             pending: boolean;
             entries: ChangeLogEntry[];
             catalogMutatedGlyphs: boolean;
+            workerCallbacks: Array<{
+                update: YjsUpdate;
+                entries: ChangeLogEntry[];
+                documentId: string | undefined;
+            }>;
         } = {
             pending: false,
             entries: [],
-            catalogMutatedGlyphs: false
+            catalogMutatedGlyphs: false,
+            workerCallbacks: []
         };
         this._remoteAfterSyncBatch = batch;
         // A linked window's commit arrives here as one packet per document;
@@ -10149,6 +10242,31 @@ export class PatchSyncEngine {
         } finally {
             this._releaseCatalogDefer();
             this._remoteAfterSyncBatch = null;
+            // CT-154: Flush queued remote worker callbacks in exact order,
+            // attaching a synthetic `uiBatch` when multiple callbacks were
+            // queued so shared-memory unified mode coalesces them into one
+            // worker sync while non-unified mode delivers each shard intact.
+            if (batch.workerCallbacks.length > 0 && this._yjsWorkerCallback) {
+                const count = batch.workerCallbacks.length;
+                const batchId =
+                    count > 1
+                        ? `remote-batch-${++this._remoteWorkerBatchSeq}`
+                        : null;
+                for (let idx = 0; idx < count; idx += 1) {
+                    const item = batch.workerCallbacks[idx];
+                    this._yjsWorkerCallback(
+                        item.update,
+                        item.entries,
+                        item.documentId,
+                        batchId
+                            ? {
+                                  origin: 'remote',
+                                  uiBatch: { id: batchId, index: idx, count }
+                              }
+                            : { origin: 'remote' }
+                    );
+                }
+            }
             if (batch.pending) {
                 const skippedDuringBatch = this._afterSyncSkipped;
                 this._afterSyncDeferDepth = Math.max(
@@ -13433,13 +13551,28 @@ export class PatchSyncEngine {
                       )
                     : null;
             if (this._yjsWorkerCallback) {
-                for (let i = 0; i < parts.length; i += 1) {
-                    this._yjsWorkerCallback(
-                        parts[i],
-                        i === parts.length - 1 ? effectiveRemoteEntries : [],
-                        resolvedDocumentId,
-                        { origin: 'remote' }
-                    );
+                if (this._remoteAfterSyncBatch) {
+                    for (let i = 0; i < parts.length; i += 1) {
+                        this._remoteAfterSyncBatch.workerCallbacks.push({
+                            update: parts[i],
+                            entries:
+                                i === parts.length - 1
+                                    ? effectiveRemoteEntries
+                                    : [],
+                            documentId: resolvedDocumentId
+                        });
+                    }
+                } else {
+                    for (let i = 0; i < parts.length; i += 1) {
+                        this._yjsWorkerCallback(
+                            parts[i],
+                            i === parts.length - 1
+                                ? effectiveRemoteEntries
+                                : [],
+                            resolvedDocumentId,
+                            { origin: 'remote' }
+                        );
+                    }
                 }
             }
             const catalogMutatedGlyphs =
@@ -14710,59 +14843,74 @@ export class PatchSyncEngine {
     private _syncTopLevelFontKeyFromYDoc(key: string): boolean {
         if (!this._docView()) return false;
         if (key === 'glyphOrder') {
-            if (!this._isApplyingRemote) {
-                const fontRecord = this._docView() as Record<string, unknown>;
-                const glyphsProxy = fontRecord.glyphs;
-                if (
-                    Array.isArray(glyphsProxy) &&
-                    getRustDocHandle(glyphsProxy) !== null
-                ) {
-                    const liveCatalog =
-                        catalogFromCoreJson(fontRecord)?.glyphCatalog;
-                    const orderedGlyphNames =
-                        this._orderedGlyphNamesFromYDoc(liveCatalog);
-                    if (glyphsProxy.length === orderedGlyphNames.length) {
-                        let matches = true;
-                        for (let i = 0; i < orderedGlyphNames.length; i += 1) {
-                            const name = orderedGlyphNames[i];
-                            const g = glyphsProxy[i] as
-                                | {
-                                      name?: unknown;
-                                      id?: unknown;
-                                      layers?: unknown;
-                                  }
-                                | undefined;
-                            if (g?.name !== name) {
+            const fontRecord = this._docView() as Record<string, unknown>;
+            const glyphsProxy = fontRecord.glyphs;
+            if (
+                Array.isArray(glyphsProxy) &&
+                getRustDocHandle(glyphsProxy) !== null
+            ) {
+                const liveCatalog =
+                    catalogFromCoreJson(fontRecord)?.glyphCatalog;
+                const orderedGlyphNames =
+                    this._orderedGlyphNamesFromYDoc(liveCatalog);
+                if (glyphsProxy.length === orderedGlyphNames.length) {
+                    let matches = true;
+                    for (let i = 0; i < orderedGlyphNames.length; i += 1) {
+                        const name = orderedGlyphNames[i];
+                        const g = glyphsProxy[i] as
+                            | {
+                                  name?: unknown;
+                                  id?: unknown;
+                                  layers?: unknown;
+                              }
+                            | undefined;
+                        if (g?.name !== name) {
+                            matches = false;
+                            break;
+                        }
+                        const expectedId = this._glyphIdByName.get(name);
+                        if (
+                            this._isApplyingRemote &&
+                            expectedId &&
+                            isCatalogTombstone(liveCatalog, expectedId)
+                        ) {
+                            matches = false;
+                            break;
+                        }
+                        if (expectedId) {
+                            if (g?.id !== expectedId) {
                                 matches = false;
                                 break;
                             }
-                            const expectedId = this._glyphIdByName.get(name);
-                            if (expectedId) {
-                                if (g?.id !== expectedId) {
-                                    matches = false;
-                                    break;
-                                }
-                                if (
-                                    this._glyphShards.get(expectedId)?.kind ===
-                                        'live' &&
-                                    (!Array.isArray(g?.layers) ||
-                                        g.layers.length === 0)
-                                ) {
-                                    matches = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if (matches) {
                             if (
-                                CORE_GLYPH_CATALOG_KEY in fontRecord ||
-                                Array.isArray(fontRecord.glyphOrder) ||
-                                this.hasSparseWorkingSet()
+                                this._glyphShards.get(expectedId)?.kind ===
+                                'live'
                             ) {
-                                fontRecord.glyphOrder = [...orderedGlyphNames];
+                                const rustLayerCount = getRustGlyphLayerCount(
+                                    glyphsProxy,
+                                    i
+                                );
+                                const hasLayers =
+                                    rustLayerCount !== null
+                                        ? rustLayerCount > 0
+                                        : Array.isArray(g?.layers) &&
+                                          g.layers.length > 0;
+                                if (!hasLayers) {
+                                    matches = false;
+                                    break;
+                                }
                             }
-                            return false;
                         }
+                    }
+                    if (matches) {
+                        if (
+                            CORE_GLYPH_CATALOG_KEY in fontRecord ||
+                            Array.isArray(fontRecord.glyphOrder) ||
+                            this.hasSparseWorkingSet()
+                        ) {
+                            fontRecord.glyphOrder = [...orderedGlyphNames];
+                        }
+                        return false;
                     }
                 }
             }
@@ -20572,83 +20720,32 @@ export class PatchSyncEngine {
         if (this.roomLayout && !nextKeys.has('features'))
             this._layoutDeletePath(['features']);
     }
+    private _snapshotStations(): ReadonlyArray<StationNameRecord> | undefined {
+        const masters = (this._docView() as Unsafe)?.masters;
+        return Array.isArray(masters)
+            ? (masters as ReadonlyArray<StationNameRecord>)
+            : undefined;
+    }
     private _normalizeFontSnapshot(
         fontSnapshot: unknown,
         existingFontSnapshot?: unknown
     ): unknown {
-        if (!isPlainRecord(fontSnapshot)) return fontSnapshot;
-        const existingFontRecord = isPlainRecord(existingFontSnapshot)
-            ? (cloneHistoryValue(existingFontSnapshot) as Record<
-                  string,
-                  unknown
-              >)
-            : {};
-        const normalizedFontRecord = cloneHistoryValue(fontSnapshot) as Record<
-            string,
-            unknown
-        >;
-        if (
-            Object.prototype.hasOwnProperty.call(normalizedFontRecord, 'glyphs')
-        ) {
-            const incomingGlyphs = this._coerceFontGlyphSnapshots(
-                normalizedFontRecord.glyphs
-            );
-            const existingGlyphs = this._coerceFontGlyphSnapshots(
-                existingFontRecord.glyphs
-            );
-            const existingGlyphsByName = this._indexSnapshotsByKey(
-                existingGlyphs,
-                'name'
-            );
-            normalizedFontRecord.glyphs = incomingGlyphs
-                .map((glyph) => {
-                    const glyphName =
-                        glyph && typeof glyph === 'object'
-                            ? String(glyph.name || '')
-                            : '';
-                    if (!glyphName) return null;
-                    return this._normalizeGlyphSnapshot(
-                        glyph,
-                        existingGlyphsByName.get(glyphName)
-                    );
-                })
-                .filter((glyph): glyph is Record<string, unknown> => !!glyph);
-        }
-        return normalizedFontRecord;
+        return normalizeFontSnapshot(
+            fontSnapshot,
+            existingFontSnapshot,
+            this._snapshotStations()
+        );
     }
     private _indexSnapshotsByKey(
         items: Array<Record<string, unknown>>,
         keyField: string
     ): Map<string, Record<string, unknown>> {
-        const byKey = new Map<string, Record<string, unknown>>();
-        for (const item of items) {
-            if (item && typeof item === 'object')
-                byKey.set(String(item[keyField] || ''), item);
-        }
-        return byKey;
+        return indexSnapshotsByKey(items, keyField);
     }
     private _coerceFontGlyphSnapshots(
         glyphsSnapshot: unknown
     ): Array<Record<string, unknown>> {
-        if (Array.isArray(glyphsSnapshot))
-            return glyphsSnapshot.filter(isPlainRecord);
-        if (isPlainRecord(glyphsSnapshot)) {
-            return Object.entries(glyphsSnapshot)
-                .filter(([, glyph]) => !!glyph && typeof glyph === 'object')
-                .map(([glyphName, glyph]) => {
-                    const glyphRecord = cloneHistoryValue(glyph) as Record<
-                        string,
-                        unknown
-                    >;
-                    if (
-                        typeof glyphRecord.name !== 'string' ||
-                        !glyphRecord.name.length
-                    )
-                        glyphRecord.name = glyphName;
-                    return glyphRecord;
-                });
-        }
-        return [];
+        return coerceFontGlyphSnapshots(glyphsSnapshot);
     }
     private _normalizeGlyphSnapshot(
         glyphSnapshot: unknown,
@@ -20660,102 +20757,15 @@ export class PatchSyncEngine {
             cloneExisting?: boolean;
         }
     ): unknown {
-        if (!isPlainRecord(glyphSnapshot)) return glyphSnapshot;
-        const ignoreExisting = options?.ignoreExisting === true;
-        const existingGlyphRecord =
-            !ignoreExisting && isPlainRecord(existingGlyphSnapshot)
-                ? options?.cloneExisting === false
-                    ? existingGlyphSnapshot
-                    : (cloneHistoryValue(existingGlyphSnapshot) as Record<
-                          string,
-                          unknown
-                      >)
-                : {};
-        const incomingGlyphRecord = (
-            options?.cloneIncoming === false
-                ? glyphSnapshot
-                : cloneHistoryValue(glyphSnapshot)
-        ) as Record<string, unknown>;
-        const mergedGlyphRecord = ignoreExisting
-            ? { ...incomingGlyphRecord }
-            : {
-                  ...existingGlyphRecord,
-                  ...incomingGlyphRecord
-              };
-        if (
-            Object.prototype.hasOwnProperty.call(incomingGlyphRecord, 'layers')
-        ) {
-            const incomingDrawings = this._coerceGlyphDrawingSnapshots(
-                incomingGlyphRecord.layers
-            );
-            const existingDrawings = this._coerceGlyphDrawingSnapshots(
-                existingGlyphRecord.layers
-            );
-            const existingDrawingsById = this._indexSnapshotsByKey(
-                existingDrawings,
-                'id'
-            );
-            mergedGlyphRecord.layers = incomingDrawings
-                .map((drawing) => {
-                    const drawingId =
-                        drawing && typeof drawing === 'object'
-                            ? String(drawing.id || '')
-                            : '';
-                    if (!drawingId) {
-                        throw new DrawingInvariantError(
-                            '',
-                            'has no id',
-                            'glyph snapshot'
-                        );
-                    }
-                    return this._normalizeDrawingSnapshot(
-                        drawingId,
-                        drawing,
-                        ignoreExisting
-                            ? undefined
-                            : existingDrawingsById.get(drawingId),
-                        !ignoreExisting,
-                        true,
-                        options?.strictDrawings === true,
-                        true
-                    );
-                })
-                .filter(
-                    (drawing): drawing is Record<string, unknown> => !!drawing
-                );
-        }
-        return mergedGlyphRecord;
+        return normalizeGlyphSnapshot(glyphSnapshot, existingGlyphSnapshot, {
+            ...options,
+            stations: this._snapshotStations()
+        });
     }
     private _coerceGlyphDrawingSnapshots(
         drawingsSnapshot: unknown
     ): Array<Record<string, unknown>> {
-        if (Array.isArray(drawingsSnapshot))
-            return drawingsSnapshot.filter(isPlainRecord);
-        if (isPlainRecord(drawingsSnapshot)) {
-            return Object.entries(drawingsSnapshot)
-                .filter(
-                    ([, drawing]) => !!drawing && typeof drawing === 'object'
-                )
-                .map(([drawingId, drawing]) => {
-                    const drawingRecord = cloneHistoryValue(drawing) as Record<
-                        string,
-                        unknown
-                    >;
-                    // The key never stands in for a missing id.
-                    if (drawingRecord.id !== drawingId) {
-                        throw new DrawingInvariantError(
-                            drawingId,
-                            typeof drawingRecord.id === 'string' &&
-                                drawingRecord.id.length
-                                ? `carries the id ${drawingRecord.id}`
-                                : 'has no id',
-                            'glyph drawings'
-                        );
-                    }
-                    return drawingRecord;
-                });
-        }
-        return [];
+        return coerceGlyphDrawingSnapshots(drawingsSnapshot);
     }
     private _canonicalizeFullStateRawFontJson(): void {
         const fontJson = this._docView() as Unsafe;
@@ -20820,120 +20830,15 @@ export class PatchSyncEngine {
     private _normalizeDrawingStationSnapshot(
         drawingRecord: Record<string, unknown>
     ): void {
-        const normalizeStationValue = (
-            stationValue: unknown
-        ): Record<string, unknown> | null => {
-            if (!stationValue || typeof stationValue !== 'object') {
-                if (typeof stationValue === 'string' && stationValue.length) {
-                    return {
-                        type: 'DefaultForMaster',
-                        master: stationValue
-                    };
-                }
-                return null;
-            }
-            if (Array.isArray(stationValue)) return null;
-            const stationRecord = cloneHistoryValue(stationValue) as Record<
-                string,
-                unknown
-            >;
-            if (stationRecord.type === 'FreeFloating')
-                return { type: 'FreeFloating' };
-            if (
-                (stationRecord.type === 'DefaultForMaster' ||
-                    stationRecord.type === 'AssociatedWithMaster') &&
-                typeof stationRecord.master === 'string' &&
-                stationRecord.master.length
-            ) {
-                return {
-                    type: stationRecord.type,
-                    master: stationRecord.master
-                };
-            }
-            const stationAliases: ReadonlyArray<
-                readonly [string, 'DefaultForMaster' | 'AssociatedWithMaster']
-            > = [
-                ['master', 'DefaultForMaster'],
-                ['DefaultForMaster', 'DefaultForMaster'],
-                ['default_for_master', 'DefaultForMaster'],
-                ['AssociatedWithMaster', 'AssociatedWithMaster'],
-                ['associated_with_master', 'AssociatedWithMaster']
-            ];
-            for (const [key, type] of stationAliases) {
-                const candidate = stationRecord[key];
-                if (typeof candidate === 'string' && candidate.length) {
-                    return { type, master: candidate };
-                }
-            }
-            if ('FreeFloating' in stationRecord)
-                return { type: 'FreeFloating' };
-            return null;
-        };
-        const normalizedStation = normalizeStationValue(drawingRecord.master);
-        // A station link the drawing does not carry is never taken from the
-        // stored drawing: a whole drawing without one, or a delta that
-        // writes a missing or unreadable one, is left as it is and refused
-        // by the invariant checks that follow. A delta that does not touch
-        // `master` never gets here.
-        if (normalizedStation) drawingRecord.master = normalizedStation;
+        normalizeDrawingStationSnapshot(drawingRecord);
     }
-    /**
-     * Every drawing has a finite width, a non-empty string id equal to its
-     * key, and a station reference (`master`) naming a station by id or
-     * marking it a free drawing. A background drawing belongs to the drawing
-     * it is behind and does not interpolate: its reference must be there,
-     * but imported fonts leave its station id empty. Throws
-     * DrawingInvariantError otherwise.
-     */
     private _assertDrawingInvariants(
         drawingId: string,
         record: Record<string, unknown>,
         context: string
     ): void {
-        if (
-            typeof record.width !== 'number' ||
-            !Number.isFinite(record.width)
-        ) {
-            throw new DrawingInvariantError(
-                drawingId,
-                'has no finite width',
-                context
-            );
-        }
-        if (typeof record.id !== 'string' || !record.id.length)
-            throw new DrawingInvariantError(drawingId, 'has no id', context);
-        if (record.id !== drawingId) {
-            throw new DrawingInvariantError(
-                drawingId,
-                `carries the id ${record.id}`,
-                context
-            );
-        }
-        // One rule with the Y.Doc write gate: a background drawing may leave
-        // its station id empty, every other link names its type and station.
-        const isBackground = record.is_background === true;
-        const violation = describeDrawingStationViolation(record.master, {
-            isBackground
-        });
-        if (violation)
-            throw new DrawingInvariantError(drawingId, violation, context);
-        // Whether the station exists is not checked here: it is a fact of
-        // font-core, and adding or removing a station reaches font-core and
-        // each glyph document in separate packets (undo replays them one
-        // document at a time too), so a glyph document can hold a drawing
-        // whose station is not there yet, or not any more. Only an entry
-        // point that makes a new drawing from this window’s own station
-        // list (Glyph.addDrawing) checks it.
+        assertDrawingInvariants(drawingId, record, context);
     }
-    /**
-     * `fromStore`: the snapshot is a whole drawing read from its Yjs
-     * document (a projection into the model). Every top-level key then comes
-     * from it alone: a key the stored drawing no longer has (an undo, redo
-     * or remote update deleted it) is gone from the result too, and nothing
-     * is taken from `existingDrawingSnapshot`. Runtime-only keys
-     * (RESTING_DRAWING_RUNTIME_KEYS) never rest in a drawing either way. A
-     * local write's partial JSON still merges with what is stored.
-     */
     private _normalizeDrawingSnapshot(
         drawingId: string,
         drawingSnapshot: unknown,
@@ -20943,96 +20848,19 @@ export class PatchSyncEngine {
         fromStore = false,
         isIncomingFresh = false
     ): unknown {
-        if (!isPlainRecord(drawingSnapshot)) return drawingSnapshot;
-        if (fromStore) {
-            preserveMissingKeys = false;
-            existingDrawingSnapshot = undefined;
-        }
-        const existingDrawingRecord = isPlainRecord(existingDrawingSnapshot)
-            ? isExistingFresh
-                ? existingDrawingSnapshot
-                : (cloneHistoryValue(existingDrawingSnapshot) as Record<
-                      string,
-                      unknown
-                  >)
-            : {};
-        const incomingDrawingRecord = isIncomingFresh
-            ? (drawingSnapshot as Record<string, unknown>)
-            : (cloneHistoryValue(drawingSnapshot) as Record<string, unknown>);
-        const mergedDrawingRecord = preserveMissingKeys
-            ? {
-                  ...existingDrawingRecord,
-                  ...incomingDrawingRecord
-              }
-            : { ...incomingDrawingRecord };
-        // A drawing's identity comes from the incoming drawing alone, never
-        // from an older copy: a snapshot is a whole drawing, and one without
-        // its width, id or station is refused below, not patched up.
-        for (const key of RESTING_DRAWING_IDENTITY_KEYS as readonly string[]) {
-            if (incomingDrawingRecord[key] === undefined)
-                delete mergedDrawingRecord[key];
-        }
-        this._normalizeDrawingStationSnapshot(mergedDrawingRecord);
-        this._assertDrawingInvariants(
+        const prepared = prepareNormalizedDrawingSnapshot(
             drawingId,
-            mergedDrawingRecord,
-            'projection'
+            drawingSnapshot,
+            existingDrawingSnapshot,
+            preserveMissingKeys,
+            isExistingFresh,
+            fromStore,
+            isIncomingFresh,
+            this._snapshotStations()
         );
-        const drawingStation = mergedDrawingRecord.master;
-        if (
-            isPlainRecord(drawingStation) &&
-            drawingStation.type === 'DefaultForMaster' &&
-            typeof drawingStation.master === 'string' &&
-            typeof mergedDrawingRecord.name === 'string'
-        ) {
-            const stationName = Array.isArray(
-                (this._docView() as Unsafe)?.masters
-            )
-                ? (((this._docView() as Unsafe).masters as Unsafe[]).find(
-                      (station) => station?.id === drawingStation.master
-                  )?.name as string | { dflt?: string } | undefined)
-                : undefined;
-            const normalizedStationName =
-                typeof stationName === 'string'
-                    ? stationName
-                    : stationName && typeof stationName === 'object'
-                      ? String(stationName.dflt || '')
-                      : '';
-            if (
-                !mergedDrawingRecord.name.length ||
-                (normalizedStationName &&
-                    mergedDrawingRecord.name === normalizedStationName)
-            )
-                delete mergedDrawingRecord.name;
-        }
-        for (const [key, value] of Object.entries(mergedDrawingRecord)) {
-            if (value === undefined) delete mergedDrawingRecord[key];
-        }
-        const incomingHasShapes = Object.prototype.hasOwnProperty.call(
-            incomingDrawingRecord,
-            'shapes'
-        );
-        const existingShapes = existingDrawingRecord.shapes;
-        if (
-            preserveMissingKeys &&
-            !incomingHasShapes &&
-            Array.isArray(existingShapes) &&
-            existingShapes.length > 0
-        )
-            mergedDrawingRecord.shapes = existingShapes;
-        if (mergedDrawingRecord.isInterpolated === false)
-            delete mergedDrawingRecord.isInterpolated;
-        // An empty format_specific is the drawing having no format-specific
-        // data, as the stored drawing says it (its empty map is read back
-        // as no key; see fromYDrawingMap). It is not a missing value.
-        const formatSpecific = mergedDrawingRecord[DRAWING_FORMAT_SPECIFIC_KEY];
-        if (
-            isPlainRecord(formatSpecific) &&
-            Object.keys(formatSpecific).length === 0
-        )
-            delete mergedDrawingRecord[DRAWING_FORMAT_SPECIFIC_KEY];
-        return toRestingDrawingJson(mergedDrawingRecord, {
-            existing: preserveMissingKeys ? existingDrawingRecord : undefined,
+        if (!prepared) return drawingSnapshot;
+        return toRestingDrawingJson(prepared.record, {
+            existing: prepared.existing,
             mode: 'replace',
             context: 'history snapshot'
         });

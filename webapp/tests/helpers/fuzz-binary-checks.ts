@@ -570,7 +570,7 @@ export type CollectBinaryFactsOptions = {
      */
     checkStateMachines?: { expectLinked: boolean };
     /** Only evaluate and return `stateMachineIssues` (used by transient-reconnect poll). */
-    onlyStateMachines?: { expectLinked: boolean };
+    onlyStateMachines?: { expectLinked: boolean; awaitCleanMs?: number };
     /**
      * When set on `skipBinary && skipFreshCompile`, wait in-page on
      * `editingFontCompiled` (with a 25ms fallback check) until the shaped
@@ -1796,11 +1796,51 @@ export async function collectBinaryFacts(
                 return problems;
             };
             if (onlyStateMachines) {
+                let issues = readStateMachineIssuesNow(onlyStateMachines);
+                const awaitMs = onlyStateMachines.awaitCleanMs ?? 0;
+                if (issues.length > 0 && awaitMs > 0) {
+                    // FS-51: Event-driven in-page wait for transient state
+                    // machines to settle before returning over CDP.
+                    issues = await new Promise<string[]>((resolve) => {
+                        let done = false;
+                        const events = [
+                            'cloudConnectionStatusChanged',
+                            'editingFontCompiled',
+                            'fontModelSync'
+                        ] as const;
+                        const finish = (current: string[]) => {
+                            if (done) return;
+                            done = true;
+                            for (const ev of events) {
+                                window.removeEventListener(ev, check);
+                            }
+                            clearInterval(pollTimer);
+                            clearTimeout(timeoutTimer);
+                            resolve(current);
+                        };
+                        const check = () => {
+                            const current =
+                                readStateMachineIssuesNow(onlyStateMachines);
+                            if (current.length === 0) finish(current);
+                        };
+                        for (const ev of events) {
+                            window.addEventListener(ev, check);
+                        }
+                        const pollTimer = setInterval(check, 15);
+                        const timeoutTimer = setTimeout(
+                            () =>
+                                finish(
+                                    readStateMachineIssuesNow(onlyStateMachines)
+                                ),
+                            Math.max(50, awaitMs)
+                        );
+                        check();
+                    });
+                }
                 return {
                     model: null,
                     binary: null,
-                    stateMachineIssues:
-                        readStateMachineIssuesNow(onlyStateMachines)
+                    stateMachineIssues: issues
                 } as any;
             }
             const hb = w.glyphCanvas?.textRunEditor?.hb;
