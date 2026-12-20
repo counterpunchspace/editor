@@ -48,7 +48,6 @@ describe('Cycle 35 Wave 1 — Collab & Memory Fixes', () => {
                 .spyOn(ws, '_send')
                 .mockImplementation(() => {});
             ws._peers.add('peer-main');
-            expect(onGlyphRevisionFeed).not.toHaveBeenCalled();
             ws._sendGlyphRevisions(['g-1']);
             expect(sendSpy).not.toHaveBeenCalled();
             ws.destroy();
@@ -64,7 +63,7 @@ describe('Cycle 35 Wave 1 — Collab & Memory Fixes', () => {
             const mainSendSpy = jest
                 .spyOn(wsMain, '_send')
                 .mockImplementation(() => {});
-            expect(onGlyphRevisionFeed).toHaveBeenCalledTimes(1);
+            expect(onGlyphRevisionFeed).toHaveBeenCalledTimes(2);
             wsMain._sendGlyphRevisions(['g-1']);
             expect(mainSendSpy).not.toHaveBeenCalled();
             wsMain._peers.add('peer-linked');

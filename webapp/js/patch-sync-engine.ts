@@ -1113,7 +1113,8 @@ function compactChangeLogEntrySide(
             origValue !== undefined &&
             origValue !== null &&
             typeof origValue === 'object' &&
-            !isCompactReplayJsonValue(origValue)
+            !isCompactReplayJsonValue(origValue) &&
+            estimateValueApproxBytes(origValue) >= 256
         ) {
             return {
                 value: summarizeCollaborationLogValue(origValue),
@@ -10495,12 +10496,14 @@ export class PatchSyncEngine {
                     this._afterSyncDeferDepth > 0 ? skippedBefore : false;
                 if (skippedDuringBatch) {
                     this._runAfterSyncRebuild('remote-update');
-                } else {
+                } else if (batch.catalogMutatedGlyphs) {
                     this._runAfterSyncRebuild(
                         'remote-update',
                         batch.entries,
-                        batch.catalogMutatedGlyphs
+                        true
                     );
+                } else {
+                    this._runAfterSyncRebuild('remote-update', batch.entries);
                 }
             } else {
                 this._afterSyncSkipped =

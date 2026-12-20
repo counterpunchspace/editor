@@ -1058,10 +1058,22 @@ export function recomposeCollaboratorCascade(
         };
         const d = drawing as Record<string, unknown> | null | undefined;
         if (!d || typeof d !== 'object') return 'null';
-        const raw =
+        const hasDirectData =
             (d as { data?: Record<string, unknown> }).data &&
-            typeof (d as { data?: Record<string, unknown> }).data === 'object'
-                ? (d as { data: Record<string, unknown> }).data
+            typeof (d as { data?: Record<string, unknown> }).data === 'object';
+        const hasDirectFields =
+            d.width !== undefined ||
+            d.shapes !== undefined ||
+            d.anchors !== undefined ||
+            d.guides !== undefined ||
+            d.format_specific !== undefined;
+        const raw = hasDirectData
+            ? (d as { data: Record<string, unknown> }).data
+            : hasDirectFields
+              ? d
+              : typeof (d as { toJSON?: () => unknown }).toJSON === 'function'
+                ? ((d as { toJSON: () => Record<string, unknown> }).toJSON() ??
+                  d)
                 : d;
         visit(raw.width ?? d.width, 0);
         visit(raw.shapes ?? d.shapes, 0);

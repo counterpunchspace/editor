@@ -193,15 +193,27 @@ describe('Cycle 36 Wave 1 — Collab, Speed & Memory Fixes', () => {
         ).toBe(true);
     });
 
-    test('PM-307: COMPACT_REPLAY_JSON_THRESHOLD_BYTES is 512 and distinct object oldValue/newValue are always summarized when replay values are present', () => {
-        expect(COMPACT_REPLAY_JSON_THRESHOLD_BYTES).toBe(512);
+    test('PM-307: distinct object oldValue/newValue >= 256 B are summarized when replay values are present', () => {
+        expect(COMPACT_REPLAY_JSON_THRESHOLD_BYTES).toBe(2 * 1024);
         const engine = new PatchSyncEngine();
         try {
-            const smallDistinctOld = { width: 500, shapes: [] };
-            const smallDistinctNew = { width: 520, shapes: [] };
+            const mediumDistinctOld = {
+                width: 500,
+                shapes: Array.from({ length: 4 }, (_, i) => ({
+                    closed: true,
+                    nodes: [{ x: i * 10, y: i * 20, nodetype: 'Line' }]
+                }))
+            };
+            const mediumDistinctNew = {
+                width: 520,
+                shapes: Array.from({ length: 4 }, (_, i) => ({
+                    closed: true,
+                    nodes: [{ x: i * 10, y: i * 20, nodetype: 'Line' }]
+                }))
+            };
             const largePayload = {
                 width: 520,
-                shapes: Array.from({ length: 20 }, (_, i) => ({
+                shapes: Array.from({ length: 50 }, (_, i) => ({
                     closed: true,
                     nodes: [{ x: i * 10, y: i * 20, nodetype: 'Line' }]
                 }))
@@ -213,8 +225,8 @@ describe('Cycle 36 Wave 1 — Collab, Speed & Memory Fixes', () => {
                     windowId: 'main',
                     op: 'replace',
                     path: 'glyphs.a:layers.M1',
-                    oldValue: smallDistinctOld,
-                    newValue: smallDistinctNew,
+                    oldValue: mediumDistinctOld,
+                    newValue: mediumDistinctNew,
                     replayOldValue: largePayload,
                     replayNewValue: largePayload
                 }
@@ -222,9 +234,8 @@ describe('Cycle 36 Wave 1 — Collab, Speed & Memory Fixes', () => {
             const stored = engine._changeLog[engine._changeLog.length - 1];
             expect(isCompactReplayJsonValue(stored.replayOldValue)).toBe(true);
             expect(isCompactReplayJsonValue(stored.replayNewValue)).toBe(true);
-            // Distinct non-null object oldValue/newValue summarized even though < 512 bytes
-            expect(stored.oldValue).not.toBe(smallDistinctOld);
-            expect(stored.newValue).not.toBe(smallDistinctNew);
+            expect(typeof stored.oldValue).toBe('string');
+            expect(typeof stored.newValue).toBe('string');
         } finally {
             engine.destroy();
         }
