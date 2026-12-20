@@ -124,4 +124,95 @@ describe('PM-13: GlyphOverviewView stale batch & fallback generation guards', ()
             container.remove();
         }
     });
+
+    test('PM-340: renderGlyphOutlines drops stale cachedData on offscreen tiles while keeping visible tiles stale-while-revalidate', async () => {
+        const parent = document.createElement('div');
+        document.body.appendChild(parent);
+        const view = new GlyphOverviewView(parent, { mainWindow: false });
+        try {
+            view.container.getBoundingClientRect = () => ({
+                top: 0,
+                bottom: 400,
+                left: 0,
+                right: 600,
+                width: 600,
+                height: 400
+            });
+            view.viewMode = 'grid';
+            view.outlinePaintAllowed = true;
+            view.isOverviewHidden = () => false;
+            view.overviewFontIdentityKey = () => 'font-A';
+            view.isGlyphHydrated = () => true;
+            view.setupLazyLoading = jest.fn();
+            view.updateRenderMetrics = jest.fn();
+
+            const visibleEl = document.createElement('div');
+            visibleEl.getBoundingClientRect = () => ({
+                top: 20,
+                bottom: 100,
+                left: 0,
+                right: 80,
+                width: 80,
+                height: 80
+            });
+            const offscreenEl = document.createElement('div');
+            offscreenEl.getBoundingClientRect = () => ({
+                top: 900,
+                bottom: 980,
+                left: 0,
+                right: 80,
+                width: 80,
+                height: 80
+            });
+            view.container.appendChild(visibleEl);
+            view.container.appendChild(offscreenEl);
+
+            const visibleTile = {
+                glyphId: 'id-a',
+                glyphName: 'a',
+                element: visibleEl,
+                selected: false,
+                lastViewedAt: 0,
+                cachedData: { width: 500, shapes: [] },
+                outlineGeneration: 1
+            };
+            const offscreenTile = {
+                glyphId: 'id-idotless',
+                glyphName: 'idotless',
+                element: offscreenEl,
+                selected: false,
+                lastViewedAt: 0,
+                cachedData: { width: 255, shapes: [] },
+                outlineGeneration: 1
+            };
+            view.outlineRenderGeneration = 1;
+            view.registerTile('id-a', visibleTile);
+            view.registerTile('id-idotless', offscreenTile);
+
+            let observedVisibleCachedDuringBatch;
+            let observedOffscreenCachedDuringBatch;
+            view.processBatchRender = jest.fn(async () => {
+                observedVisibleCachedDuringBatch = visibleTile.cachedData;
+                observedOffscreenCachedDuringBatch = offscreenTile.cachedData;
+            });
+
+            await view.renderGlyphOutlines({ wght: 100, wdth: 100 });
+
+            // Visible tile keeps stale-while-revalidate cachedData until its
+            // queued batch completes (no blank flash), while offscreen tile's
+            // stale cachedData is evicted immediately.
+            expect(observedVisibleCachedDuringBatch).toEqual({
+                width: 500,
+                shapes: []
+            });
+            expect(observedOffscreenCachedDuringBatch).toBeUndefined();
+            expect(offscreenTile.cachedData).toBeUndefined();
+            expect(offscreenTile.outlineGeneration).toBeUndefined();
+            expect(view.pendingGlyphIds.has('id-a')).toBe(true);
+            expect(view.pendingGlyphIds.has('id-idotless')).toBe(false);
+        } finally {
+            view.destroy();
+            parent.remove();
+        }
+    });
 });

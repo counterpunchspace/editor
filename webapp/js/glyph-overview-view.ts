@@ -2573,6 +2573,20 @@ export class GlyphOverviewView {
         let primedCount = this.queueVisibleUncachedTiles();
         if (primedCount === 0)
             primedCount = this.primeInitialVisibleTileBatch();
+        // Drop stale cachedData on offscreen tiles not queued or restored for
+        // this generation so location changes and font-wide updates never leave
+        // stale outlines cached offscreen while keeping visible/overscan tiles
+        // stale-while-revalidate.
+        for (const tile of this.tiles.values()) {
+            if (
+                tile.cachedData !== undefined &&
+                tile.outlineGeneration !== renderGeneration &&
+                !this.pendingGlyphIds.has(tile.glyphId)
+            ) {
+                tile.cachedData = undefined;
+                tile.outlineGeneration = undefined;
+            }
+        }
         if (primedCount > 0) {
             // Wait out any superseded in-flight batch so we don't skip priming.
             while (
