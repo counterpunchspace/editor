@@ -30472,6 +30472,16 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .toBe(varSetup!.n0X + 10);
+                    // Wait for M's redo (rev N+2) to actually publish and settle
+                    // on O2 — otherwise n0X === varSetup.n0X + 10 can match M's
+                    // pre-undo rev N and race O2's nudge against M's redo via LWW.
+                    await mainPage.evaluate(async () => {
+                        const b = (window as any).patchSyncEngine;
+                        b?._cloudHold?.flushAll?.();
+                        await b?.waitForPendingCloudCommits?.();
+                    });
+                    await waitForCloudLiveIdle(mainPage);
+                    await waitForCloudLiveIdle(reopenedSecond);
 
                     await reopenedSecond.evaluate(
                         async ({ drawingId, pathIdx }) => {
