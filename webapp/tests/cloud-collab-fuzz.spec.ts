@@ -8948,7 +8948,7 @@ test.describe('cloud collaboration fuzz', () => {
 
                         // FH-136 Part A (PM-312): verify worker getGlyphOutlines
                         // reflects swapped widths after awaitWorkerDocumentSync().
-                        const fh136WorkerSwap = await o2Page.evaluate(
+                        const fh136WorkerSwap = await ownerSecondPage.evaluate(
                             async ({ a, b, wght }) => {
                                 const w = window as any;
                                 await w.fontCompilation?.awaitWorkerDocumentSync?.();
