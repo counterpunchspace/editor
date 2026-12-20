@@ -709,7 +709,22 @@ test('on-canvas overlay-to-catchup settlement identity across all live edit type
             await page.waitForTimeout(25);
         }
         // Wait for final live-overlay preview compile to present before mouseup
-        // (up to 400ms so kerning GPOS worker round-trips don't race under load).
+        // (including any 1-in-flight coalesced sidebearing/anchor preview gate).
+        await page
+            .waitForFunction(
+                () => {
+                    const oe = (window as any).glyphCanvas?.outlineEditor;
+                    if (!oe) return true;
+                    return (
+                        !oe._sidebearingPreviewGate?.isPending &&
+                        !oe._anchorPreviewGate?.isPending &&
+                        oe._sidebearingDragFrame === null
+                    );
+                },
+                null,
+                { timeout: 1500 }
+            )
+            .catch(() => {});
         await page.waitForTimeout(90);
         let beforeCatchup: CanvasPointSnapshot = await page.evaluate(() =>
             (window as any).__osCaptureCanvas()
