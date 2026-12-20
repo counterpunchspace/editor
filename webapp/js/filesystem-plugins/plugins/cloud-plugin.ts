@@ -463,8 +463,22 @@ export class CloudPlugin extends FilesystemPlugin {
     getGlyphCatchUpState(documentId: string): GlyphCatchUpState | undefined {
         return this._glyphCatchUpStates.get(documentId);
     }
+    /** Delete settled/idle entries from `_glyphCatchUpStates` (PM-318). */
+    private _pruneSettledGlyphCatchUpStates(): void {
+        for (const [docId, state] of this._glyphCatchUpStates) {
+            if (
+                state.kind === 'pending-retry' &&
+                state.attempts === 0 &&
+                !state.forceBody &&
+                !state.queuedForRetry
+            ) {
+                this._glyphCatchUpStates.delete(docId);
+            }
+        }
+    }
     /** Force the next HTTP catch-up for `glyphId` to download the full body. */
     markGlyphCatchUpForceBody(glyphId: string): void {
+        this._pruneSettledGlyphCatchUpStates();
         const docId = glyphDocumentId(glyphId);
         const existing = this._glyphCatchUpStates.get(docId);
         if (existing?.kind === 'terminal') return;
@@ -1227,6 +1241,16 @@ export class CloudPlugin extends FilesystemPlugin {
             !this._writeClosureHydrations.has(glyphName) &&
             now - (this._writeClosureAttemptAt.get(glyphName) ?? 0) > 10000
         ) {
+            // PM-318: Prune expired entries (>10s) and bound map size at 256.
+            for (const [key, ts] of this._writeClosureAttemptAt) {
+                if (now - ts > 10000) this._writeClosureAttemptAt.delete(key);
+            }
+            while (this._writeClosureAttemptAt.size >= 256) {
+                const oldest = this._writeClosureAttemptAt.keys().next().value;
+                if (oldest === undefined) break;
+                this._writeClosureAttemptAt.delete(oldest);
+            }
+            this._pruneSettledGlyphCatchUpStates();
             this._writeClosureHydrations.add(glyphName);
             this._writeClosureAttemptAt.set(glyphName, now);
             void this.ensureSparseHydration({
@@ -1762,6 +1786,7 @@ export class CloudPlugin extends FilesystemPlugin {
                                 changed.push(glyphId);
                             }
                         } else {
+                            this._seenGlyphRevisions.delete(glyphId);
                             seenChanged.add(glyphId);
                             changed.push(glyphId);
                         }
@@ -3829,6 +3854,15 @@ export class CloudPlugin extends FilesystemPlugin {
                             touchedGlyphIds = resolved;
                         }
                     }
+                    if (deletedGlyphIds.length) {
+                        for (const deletedId of deletedGlyphIds) {
+                            this._seenGlyphRevisions.delete(deletedId);
+                            this._glyphCatchUpStates.delete(
+                                glyphDocumentId(deletedId)
+                            );
+                        }
+                    }
+                    this._pruneSettledGlyphCatchUpStates();
                     window.patchSyncEngine?.syncCloudOwnedProjection?.(
                         owned,
                         touchedGlyphIds ? { touchedGlyphIds } : undefined

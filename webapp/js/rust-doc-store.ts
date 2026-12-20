@@ -946,7 +946,7 @@ function readCachedMetaField(
     const raw = backend.doc_get_path_json(handle, JSON.stringify([key]));
     const parsed = raw ? JSON.parse(raw) : undefined;
     win.metaFields.set(key, parsed);
-    if (raw && raw.length > 64 * 1024) {
+    if (raw && raw.length > 16 * 1024) {
         queueMicrotask(() => {
             if (win.metaFields.get(key) === parsed) {
                 win.metaFields.delete(key);
@@ -970,6 +970,8 @@ function stepPlainValue(
     return cur;
 }
 
+const MAX_GLYPH_CODEPOINTS_CACHE = 256;
+
 function readCachedGlyphCodepoints(
     backend: RustDocBackend,
     handle: number,
@@ -979,13 +981,22 @@ function readCachedGlyphCodepoints(
     const cachedGlyph = win.glyphs.get(glyphIdx);
     if (cachedGlyph !== undefined)
         return cachedGlyph.codepoints as number[] | undefined;
-    if (win.glyphCodepoints.has(glyphIdx))
-        return win.glyphCodepoints.get(glyphIdx);
+    if (win.glyphCodepoints.has(glyphIdx)) {
+        const hit = win.glyphCodepoints.get(glyphIdx);
+        // PM-318: promote hit to MRU.
+        win.glyphCodepoints.delete(glyphIdx);
+        win.glyphCodepoints.set(glyphIdx, hit);
+        return hit;
+    }
     const raw = backend.doc_get_path_json(
         handle,
         encodePath(['glyphs', glyphIdx, 'codepoints'])
     );
     const parsed = raw ? (JSON.parse(raw) as number[]) : undefined;
+    if (win.glyphCodepoints.size >= MAX_GLYPH_CODEPOINTS_CACHE) {
+        const oldestKey = win.glyphCodepoints.keys().next().value;
+        if (oldestKey !== undefined) win.glyphCodepoints.delete(oldestKey);
+    }
     win.glyphCodepoints.set(glyphIdx, parsed);
     return parsed;
 }

@@ -5033,7 +5033,7 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                         "shapes" => {
                             if let Some(arr) = value.as_array() {
                                 if let Ok(shapes) =
-                                    serde_json::from_value::<Vec<babelfont::Shape>>(value.clone())
+                                    <Vec<babelfont::Shape> as serde::Deserialize>::deserialize(&value)
                                 {
                                     if shapes.iter().all(is_non_opaque_shape) {
                                         if shapes_have_explicit_smooth(arr).1 {
@@ -5048,7 +5048,7 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                         "anchors" => {
                             if value.is_array() {
                                 if let Ok(anchors) =
-                                    serde_json::from_value::<Vec<babelfont::Anchor>>(value.clone())
+                                    <Vec<babelfont::Anchor> as serde::Deserialize>::deserialize(&value)
                                 {
                                     t.json_flags |= FLAG_EMIT_EMPTY_ANCHORS;
                                     Arc::make_mut(&mut t.glyph).layers[*l].anchors = anchors;
@@ -5060,8 +5060,8 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                             if let Some(arr) = value.as_array() {
                                 if !guides_array_has_legacy_shape(arr) {
                                     if let Ok(guides) =
-                                        serde_json::from_value::<Vec<babelfont::Guide>>(
-                                            value.clone(),
+                                        <Vec<babelfont::Guide> as serde::Deserialize>::deserialize(
+                                            &value,
                                         )
                                     {
                                         t.json_flags |= FLAG_EMIT_EMPTY_GUIDES;
@@ -5103,7 +5103,7 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                 {
                     if *l < t.glyph.layers.len() && *si < t.glyph.layers[*l].shapes.len() {
                         if let Ok(shape) =
-                            serde_json::from_value::<babelfont::Shape>(value.clone())
+                            <babelfont::Shape as serde::Deserialize>::deserialize(&value)
                         {
                             if is_non_opaque_shape(&shape) {
                                 if value
@@ -5128,7 +5128,7 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                     ) {
                         if let Some(arr) = value.as_array() {
                             if let Ok(nodes) =
-                                serde_json::from_value::<Vec<babelfont::Node>>(value.clone())
+                                <Vec<babelfont::Node> as serde::Deserialize>::deserialize(&value)
                             {
                                 if nodes_have_explicit_smooth(arr).1 {
                                     t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
@@ -5233,7 +5233,7 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                         Some(babelfont::Shape::Component(_))
                     ) {
                         if let Ok(decomposed) =
-                            serde_json::from_value::<babelfont::DecomposedAffine>(value.clone())
+                            <babelfont::DecomposedAffine as serde::Deserialize>::deserialize(&value)
                         {
                             if let babelfont::Shape::Component(c) =
                                 &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
@@ -5314,6 +5314,83 @@ fn delete_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg]) -> bool {
                         babelfont::Shape::FormatSpecific(_) => false,
                     };
                 }
+                // CW-288: Typed in-place delete fast paths for optional layer fields,
+                // anchor `format_specific`, and node `format_specific`.
+                [PathSeg::Key(layers), PathSeg::Index(l), PathSeg::Key(field)]
+                    if layers == "layers" && *l < t.glyph.layers.len() =>
+                {
+                    match field.as_str() {
+                        "background_layer_id" => {
+                            if t.glyph.layers[*l].background_layer_id.is_none() {
+                                return false;
+                            }
+                            Arc::make_mut(&mut t.glyph).layers[*l].background_layer_id = None;
+                            return true;
+                        }
+                        "location" => {
+                            if t.glyph.layers[*l].location.is_none() {
+                                return false;
+                            }
+                            Arc::make_mut(&mut t.glyph).layers[*l].location = None;
+                            return true;
+                        }
+                        "smart_component_location" => {
+                            if t.glyph.layers[*l].smart_component_location.is_empty() {
+                                return false;
+                            }
+                            Arc::make_mut(&mut t.glyph).layers[*l]
+                                .smart_component_location
+                                .clear();
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                [PathSeg::Key(layers), PathSeg::Index(l), PathSeg::Key(anchors), PathSeg::Index(a), PathSeg::Key(fs), PathSeg::Key(k)]
+                    if layers == "layers" && anchors == "anchors" && fs == "format_specific" =>
+                {
+                    let has_key = t
+                        .glyph
+                        .layers
+                        .get(*l)
+                        .and_then(|ly| ly.anchors.get(*a))
+                        .is_some_and(|an| an.format_specific.contains_key(k.as_str()));
+                    if !has_key {
+                        return false;
+                    }
+                    return Arc::make_mut(&mut t.glyph).layers[*l].anchors[*a]
+                        .format_specific
+                        .remove(k.as_str())
+                        .is_some();
+                }
+                [PathSeg::Key(layers), PathSeg::Index(l), PathSeg::Key(shapes), PathSeg::Index(s), PathSeg::Key(nodes), PathSeg::Index(n), PathSeg::Key(fs), PathSeg::Key(k)]
+                    if layers == "layers"
+                        && shapes == "shapes"
+                        && nodes == "nodes"
+                        && fs == "format_specific" =>
+                {
+                    let has_key = t
+                        .glyph
+                        .layers
+                        .get(*l)
+                        .and_then(|ly| ly.shapes.get(*s))
+                        .is_some_and(|sh| match sh {
+                            babelfont::Shape::Path(p) => p
+                                .nodes
+                                .get(*n)
+                                .is_some_and(|nd| nd.format_specific.contains_key(k.as_str())),
+                            _ => false,
+                        });
+                    if !has_key {
+                        return false;
+                    }
+                    return match &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*s] {
+                        babelfont::Shape::Path(p) => {
+                            p.nodes[*n].format_specific.remove(k.as_str()).is_some()
+                        }
+                        _ => false,
+                    };
+                }
                 _ => {}
             }
             let mut val = t.to_value();
@@ -5356,21 +5433,14 @@ fn push_glyph_slot_array(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) ->
                 }
                 [PathSeg::Key(k)] if k == "layers" => {
                     if let Some(lo) = value.as_object() {
-                        if !guides_have_legacy_shape(lo) {
+                        if !guides_have_legacy_shape(lo)
+                            && !lo.keys().any(|key| !is_known_babelfont_layer_key(key))
+                        {
                             if let Ok(layer) =
-                                serde_json::from_value::<babelfont::Layer>(value.clone())
+                                <babelfont::Layer as serde::Deserialize>::deserialize(&value)
                             {
                                 if layer.shapes.iter().all(is_non_opaque_shape) {
-                                    if lo
-                                        .get("shapes")
-                                        .and_then(Value::as_array)
-                                        .is_some_and(|s| shapes_have_explicit_smooth(s).1)
-                                    {
-                                        t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
-                                    }
-                                    if lo.contains_key("format_specific") {
-                                        t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
-                                    }
+                                    update_layer_json_flags(lo, &mut t.json_flags);
                                     let g = Arc::make_mut(&mut t.glyph);
                                     g.layers.push(layer);
                                     return g.layers.len() as i32;
@@ -5384,7 +5454,7 @@ fn push_glyph_slot_array(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) ->
                 {
                     if *l < t.glyph.layers.len() {
                         if let Ok(shape) =
-                            serde_json::from_value::<babelfont::Shape>(value.clone())
+                            <babelfont::Shape as serde::Deserialize>::deserialize(&value)
                         {
                             if is_non_opaque_shape(&shape) {
                                 if value
@@ -5401,12 +5471,34 @@ fn push_glyph_slot_array(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) ->
                         }
                     }
                 }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s), PathSeg::Index(si), PathSeg::Key(n)]
+                    if k == "layers" && s == "shapes" && n == "nodes" =>
+                {
+                    if matches!(
+                        t.glyph.layers.get(*l).and_then(|ly| ly.shapes.get(*si)),
+                        Some(babelfont::Shape::Path(_))
+                    ) {
+                        if let Ok(node) =
+                            <babelfont::Node as serde::Deserialize>::deserialize(&value)
+                        {
+                            if value.get("smooth").is_some() {
+                                t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+                            }
+                            if let babelfont::Shape::Path(p) =
+                                &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
+                            {
+                                p.nodes.push(node);
+                                return p.nodes.len() as i32;
+                            }
+                        }
+                    }
+                }
                 [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s)]
                     if k == "layers" && s == "anchors" =>
                 {
                     if *l < t.glyph.layers.len() {
                         if let Ok(anchor) =
-                            serde_json::from_value::<babelfont::Anchor>(value.clone())
+                            <babelfont::Anchor as serde::Deserialize>::deserialize(&value)
                         {
                             let anchors = &mut Arc::make_mut(&mut t.glyph).layers[*l].anchors;
                             anchors.push(anchor);
@@ -5424,7 +5516,7 @@ fn push_glyph_slot_array(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) ->
                         })
                     {
                         if let Ok(guide) =
-                            serde_json::from_value::<babelfont::Guide>(value.clone())
+                            <babelfont::Guide as serde::Deserialize>::deserialize(&value)
                         {
                             let guides = &mut Arc::make_mut(&mut t.glyph).layers[*l].guides;
                             guides.push(guide);
@@ -5495,14 +5587,53 @@ fn splice_glyph_slot_array(
             }
         }
         GlyphSlot::Typed(t) => {
-            // CW-210: Typed in-place splice fast paths avoiding full glyph JSON round-trip.
+            // CW-210 / CW-288: Typed in-place splice fast paths avoiding full glyph JSON round-trip.
             match sub {
-                [PathSeg::Key(k)] if k == "layers" && items.is_empty() && !collect_removed => {
-                    let g = Arc::make_mut(&mut t.glyph);
-                    let s = start.min(g.layers.len());
-                    let end = s.saturating_add(delete_count).min(g.layers.len());
-                    drop(g.layers.drain(s..end));
-                    return Some(Vec::new());
+                [PathSeg::Key(k)] if k == "layers" => {
+                    let mut parsed_layers = Vec::with_capacity(items.len());
+                    let mut all_valid = true;
+                    let mut flags_delta = t.json_flags;
+                    for item in &items {
+                        let Some(lo) = item.as_object() else {
+                            all_valid = false;
+                            break;
+                        };
+                        if guides_have_legacy_shape(lo)
+                            || lo.keys().any(|key| !is_known_babelfont_layer_key(key))
+                        {
+                            all_valid = false;
+                            break;
+                        }
+                        match <babelfont::Layer as serde::Deserialize>::deserialize(item) {
+                            Ok(layer) if layer.shapes.iter().all(is_non_opaque_shape) => {
+                                update_layer_json_flags(lo, &mut flags_delta);
+                                parsed_layers.push(layer);
+                            }
+                            _ => {
+                                all_valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_valid {
+                        t.json_flags = flags_delta;
+                        let g = Arc::make_mut(&mut t.glyph);
+                        let s = start.min(g.layers.len());
+                        let end = s.saturating_add(delete_count).min(g.layers.len());
+                        let removed = if collect_removed {
+                            g.layers
+                                .splice(s..end, parsed_layers)
+                                .map(|ly| {
+                                    serde_json::to_value(TypedLayerSer(&ly, t.json_flags))
+                                        .unwrap_or(Value::Null)
+                                })
+                                .collect()
+                        } else {
+                            drop(g.layers.splice(s..end, parsed_layers));
+                            Vec::new()
+                        };
+                        return Some(removed);
+                    }
                 }
                 [PathSeg::Key(k)] if k == "codepoints" => {
                     let mut parsed_cps = Vec::with_capacity(items.len());
@@ -5526,6 +5657,172 @@ fn splice_glyph_slot_array(
                                 .collect()
                         } else {
                             drop(g.codepoints.splice(s..end, parsed_cps));
+                            Vec::new()
+                        };
+                        return Some(removed);
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(sf)]
+                    if k == "layers" && sf == "shapes" && *l < t.glyph.layers.len() =>
+                {
+                    let mut parsed_shapes = Vec::with_capacity(items.len());
+                    let mut all_valid = true;
+                    let mut emit_smooth = false;
+                    for item in &items {
+                        match <babelfont::Shape as serde::Deserialize>::deserialize(item) {
+                            Ok(shape) if is_non_opaque_shape(&shape) => {
+                                if item
+                                    .get("nodes")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|nodes| nodes_have_explicit_smooth(nodes).1)
+                                {
+                                    emit_smooth = true;
+                                }
+                                parsed_shapes.push(shape);
+                            }
+                            _ => {
+                                all_valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_valid {
+                        if emit_smooth {
+                            t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+                        }
+                        let emit_smooth_false = (t.json_flags & FLAG_EMIT_SMOOTH_FALSE) != 0;
+                        let shapes = &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes;
+                        let s = start.min(shapes.len());
+                        let end = s.saturating_add(delete_count).min(shapes.len());
+                        let removed = if collect_removed {
+                            shapes
+                                .splice(s..end, parsed_shapes)
+                                .map(|sh| {
+                                    serde_json::to_value(TypedShapeSer(&sh, emit_smooth_false))
+                                        .unwrap_or(Value::Null)
+                                })
+                                .collect()
+                        } else {
+                            drop(shapes.splice(s..end, parsed_shapes));
+                            Vec::new()
+                        };
+                        return Some(removed);
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(sf), PathSeg::Index(si), PathSeg::Key(nf)]
+                    if k == "layers"
+                        && sf == "shapes"
+                        && nf == "nodes"
+                        && matches!(
+                            t.glyph.layers.get(*l).and_then(|ly| ly.shapes.get(*si)),
+                            Some(babelfont::Shape::Path(_))
+                        ) =>
+                {
+                    let mut parsed_nodes = Vec::with_capacity(items.len());
+                    let mut all_valid = true;
+                    let mut emit_smooth = false;
+                    for item in &items {
+                        match <babelfont::Node as serde::Deserialize>::deserialize(item) {
+                            Ok(node) => {
+                                if item.get("smooth").is_some() {
+                                    emit_smooth = true;
+                                }
+                                parsed_nodes.push(node);
+                            }
+                            Err(_) => {
+                                all_valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_valid {
+                        if emit_smooth {
+                            t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+                        }
+                        let emit_smooth_false = (t.json_flags & FLAG_EMIT_SMOOTH_FALSE) != 0;
+                        if let babelfont::Shape::Path(p) =
+                            &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
+                        {
+                            let s = start.min(p.nodes.len());
+                            let end = s.saturating_add(delete_count).min(p.nodes.len());
+                            let removed = if collect_removed {
+                                p.nodes
+                                    .splice(s..end, parsed_nodes)
+                                    .map(|nd| {
+                                        serde_json::to_value(TypedNodeSer(&nd, emit_smooth_false))
+                                            .unwrap_or(Value::Null)
+                                    })
+                                    .collect()
+                            } else {
+                                drop(p.nodes.splice(s..end, parsed_nodes));
+                                Vec::new()
+                            };
+                            return Some(removed);
+                        }
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(af)]
+                    if k == "layers" && af == "anchors" && *l < t.glyph.layers.len() =>
+                {
+                    let mut parsed_anchors = Vec::with_capacity(items.len());
+                    let mut all_valid = true;
+                    for item in &items {
+                        match <babelfont::Anchor as serde::Deserialize>::deserialize(item) {
+                            Ok(anchor) => parsed_anchors.push(anchor),
+                            Err(_) => {
+                                all_valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_valid {
+                        let anchors = &mut Arc::make_mut(&mut t.glyph).layers[*l].anchors;
+                        let s = start.min(anchors.len());
+                        let end = s.saturating_add(delete_count).min(anchors.len());
+                        let removed = if collect_removed {
+                            anchors
+                                .splice(s..end, parsed_anchors)
+                                .map(|an| serde_json::to_value(an).unwrap_or(Value::Null))
+                                .collect()
+                        } else {
+                            drop(anchors.splice(s..end, parsed_anchors));
+                            Vec::new()
+                        };
+                        return Some(removed);
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(gf)]
+                    if k == "layers" && gf == "guides" && *l < t.glyph.layers.len() =>
+                {
+                    let mut parsed_guides = Vec::with_capacity(items.len());
+                    let mut all_valid = true;
+                    for item in &items {
+                        if item.as_object().is_some_and(|go| {
+                            go.contains_key("angle")
+                                || go.get("pos").is_some_and(Value::is_array)
+                        }) {
+                            all_valid = false;
+                            break;
+                        }
+                        match <babelfont::Guide as serde::Deserialize>::deserialize(item) {
+                            Ok(guide) => parsed_guides.push(guide),
+                            Err(_) => {
+                                all_valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_valid {
+                        let guides = &mut Arc::make_mut(&mut t.glyph).layers[*l].guides;
+                        let s = start.min(guides.len());
+                        let end = s.saturating_add(delete_count).min(guides.len());
+                        let removed = if collect_removed {
+                            guides
+                                .splice(s..end, parsed_guides)
+                                .map(|gd| serde_json::to_value(gd).unwrap_or(Value::Null))
+                                .collect()
+                        } else {
+                            drop(guides.splice(s..end, parsed_guides));
                             Vec::new()
                         };
                         return Some(removed);
@@ -8151,5 +8448,200 @@ mod tests {
         assert_eq!(g.layers[0].shapes.len(), 1);
         assert_eq!(g.layers[0].anchors.len(), 1);
         assert_eq!(g.layers[0].guides.len(), 1);
+    }
+
+    #[test]
+    fn cw286_and_cw288_push_splice_delete_typed_fast_paths_and_unknown_layer_key_fallback() {
+        let mut store = RustDocStore::new();
+        let h = store
+            .open_json(
+                r#"{
+                    "upm": 1000,
+                    "version": [1, 0],
+                    "glyphs": [
+                        {
+                            "name": "a",
+                            "category": "Base",
+                            "layers": [
+                                {
+                                    "id": "M1",
+                                    "width": 500,
+                                    "background_layer_id": "BG1",
+                                    "location": {"wght": 400.0},
+                                    "smart_component_location": {"width": 100.0},
+                                    "shapes": [
+                                        {
+                                            "closed": true,
+                                            "nodes": [
+                                                {"x": 0, "y": 0, "nodetype": "Line", "smooth": false, "format_specific": {"k": 1}},
+                                                {"x": 100, "y": 0, "nodetype": "Line", "smooth": false}
+                                            ]
+                                        }
+                                    ],
+                                    "anchors": [
+                                        {"name": "top", "x": 50, "y": 700, "format_specific": {"ak": 2}}
+                                    ],
+                                    "guides": [
+                                        {"name": "g1", "pos": {"x": 0.0, "y": 700.0, "angle": 0.0}}
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }"#,
+            )
+            .unwrap();
+        let doc = store.get_mut(h).unwrap();
+        assert_eq!(doc.typed_glyph_count(), 1);
+
+        // CW-288: push node in-place stays Typed
+        assert_eq!(
+            doc.array_push(
+                &[
+                    PathSeg::Key("glyphs".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("layers".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("shapes".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("nodes".into()),
+                ],
+                serde_json::json!({"x": 100, "y": 100, "nodetype": "Line", "smooth": false}),
+            ),
+            3
+        );
+        assert_eq!(doc.typed_glyph_count(), 1);
+
+        // CW-288: splice nodes, shapes, anchors, guides, layers in-place stays Typed
+        let removed_nodes = doc
+            .array_splice(
+                &[
+                    PathSeg::Key("glyphs".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("layers".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("shapes".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("nodes".into()),
+                ],
+                1,
+                1,
+                vec![serde_json::json!({"x": 50, "y": 0, "nodetype": "Line", "smooth": false})],
+            )
+            .unwrap();
+        assert_eq!(removed_nodes.len(), 1);
+        assert_eq!(doc.typed_glyph_count(), 1);
+
+        let removed_anchors = doc
+            .array_splice(
+                &[
+                    PathSeg::Key("glyphs".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("layers".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("anchors".into()),
+                ],
+                0,
+                0,
+                vec![serde_json::json!({"name": "bottom", "x": 50, "y": 0})],
+            )
+            .unwrap();
+        assert!(removed_anchors.is_empty());
+        assert_eq!(doc.typed_glyph_count(), 1);
+
+        let removed_guides = doc
+            .array_splice(
+                &[
+                    PathSeg::Key("glyphs".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("layers".into()),
+                    PathSeg::Index(0),
+                    PathSeg::Key("guides".into()),
+                ],
+                0,
+                1,
+                vec![serde_json::json!({"name": "g2", "pos": {"x": 0.0, "y": 500.0, "angle": 0.0}})],
+            )
+            .unwrap();
+        assert_eq!(removed_guides.len(), 1);
+        assert_eq!(doc.typed_glyph_count(), 1);
+
+        let removed_layers = doc
+            .array_splice(
+                &[PathSeg::Key("glyphs".into()), PathSeg::Index(0), PathSeg::Key("layers".into())],
+                1,
+                0,
+                vec![serde_json::json!({"id": "M2", "width": 600, "shapes": []})],
+            )
+            .unwrap();
+        assert!(removed_layers.is_empty());
+        assert_eq!(doc.typed_glyph_count(), 1);
+
+        // CW-288: delete fast paths stay Typed
+        assert!(doc.delete_path(&[
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("background_layer_id".into()),
+        ]));
+        assert!(doc.delete_path(&[
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("location".into()),
+        ]));
+        assert!(doc.delete_path(&[
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("smart_component_location".into()),
+        ]));
+        assert!(doc.delete_path(&[
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("anchors".into()),
+            PathSeg::Index(1),
+            PathSeg::Key("format_specific".into()),
+            PathSeg::Key("ak".into()),
+        ]));
+        assert!(doc.delete_path(&[
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("shapes".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("nodes".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("format_specific".into()),
+            PathSeg::Key("k".into()),
+        ]));
+        assert_eq!(doc.typed_glyph_count(), 1, "CW-288: all delete fast paths must stay Typed");
+
+        // CW-286: pushing a layer with an unknown key must fall back to Raw and preserve the key
+        assert_eq!(
+            doc.array_push(
+                &[PathSeg::Key("glyphs".into()), PathSeg::Index(0), PathSeg::Key("layers".into())],
+                serde_json::json!({"id": "M3", "width": 700, "shapes": [], "customUnknownKey": 42}),
+            ),
+            3
+        );
+        assert_eq!(doc.typed_glyph_count(), 0, "CW-286: unknown layer key must fall back to Raw");
+        assert_eq!(
+            doc.get_path(&[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(2),
+                PathSeg::Key("customUnknownKey".into()),
+            ])
+            .as_deref(),
+            Some(&serde_json::json!(42))
+        );
     }
 }

@@ -821,6 +821,14 @@ export class GlyphOverviewFilterManager {
             glyphNames === 'all'
                 ? this.getFontGlyphNames()
                 : [...new Set(glyphNames)];
+        if (glyphNames === 'all' && stateByName.size > 0) {
+            const liveNames = new Set(names);
+            for (const existing of stateByName.keys()) {
+                if (!liveNames.has(existing)) {
+                    stateByName.delete(existing);
+                }
+            }
+        }
         for (const glyphName of names) {
             const glyph =
                 typeof font.findGlyph === 'function'

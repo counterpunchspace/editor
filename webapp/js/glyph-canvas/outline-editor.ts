@@ -1414,7 +1414,7 @@ export type TransientKeyboardCommitState =
           pending: PendingTransientKeyboardCommit;
       };
 
-const MAX_DRAWING_SELECTION_STATE_CACHE = 512;
+const MAX_DRAWING_SELECTION_STATE_CACHE = 64;
 
 export function resolveDrawingStationId(
     drawing: Drawing | null | undefined

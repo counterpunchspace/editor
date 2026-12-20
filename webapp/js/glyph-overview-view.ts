@@ -1372,6 +1372,33 @@ export class GlyphOverviewView {
                 return;
             }
         }
+        // PM-314: Reconcile mid-list insertions (e.g. glyph-rename or sorted
+        // glyph-add) in place whenever existing DOM children are a subsequence
+        // of `ordered`, avoiding an `innerHTML = ''` full-container rebuild.
+        if (children.length > 0 && children.length <= ordered.length) {
+            let childIdx = 0;
+            for (
+                let i = 0;
+                i < ordered.length && childIdx < children.length;
+                i += 1
+            ) {
+                if (children[childIdx] === ordered[i]) {
+                    childIdx += 1;
+                }
+            }
+            if (childIdx === children.length) {
+                for (let i = 0; i < ordered.length; i += 1) {
+                    const target = ordered[i];
+                    if (children[i] !== target) {
+                        this.container.insertBefore(
+                            target,
+                            children[i] ?? null
+                        );
+                    }
+                }
+                return;
+            }
+        }
         const fragment = document.createDocumentFragment();
         for (const element of ordered) fragment.appendChild(element);
         this.container.innerHTML = '';

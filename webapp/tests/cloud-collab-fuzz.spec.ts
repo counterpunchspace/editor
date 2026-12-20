@@ -2530,7 +2530,8 @@ test.describe('cloud collaboration fuzz', () => {
                                                     FUZZ_GLYPHS,
                                                     FUZZ_COMPARE_LOCATION,
                                                     {
-                                                        deferFixedOutlinesUntilClean: true
+                                                        deferFixedOutlinesUntilClean: true,
+                                                        awaitCleanMs: 1000
                                                     }
                                                 );
                                             return tileDigest.staleNames;
@@ -4494,33 +4495,22 @@ test.describe('cloud collaboration fuzz', () => {
                         // None of it is the step’s traffic, so wait until every
                         // room the window wants has a synced socket, and read
                         // post-settle live glyphs/meta in the same evaluate.
-                        let postSettle: WindowCollabWorkAndMeta | null = null;
-                        await expect
-                            .poll(
-                                async () => {
-                                    const res =
-                                        await settleLiveAndReadWindowCollabWorkAndMeta(
-                                            fuzzWindow.page,
-                                            {
-                                                includeLive: true,
-                                                wantMainMeta: isMain,
-                                                settleLiveFirst: true
-                                            }
-                                        );
-                                    if (res.meta) {
-                                        postSettle = res.meta;
-                                    }
-                                    return res.unsettledLive;
-                                },
+                        const res =
+                            await settleLiveAndReadWindowCollabWorkAndMeta(
+                                fuzzWindow.page,
                                 {
-                                    timeout: 30000,
-                                    intervals: [25, 50, 100, 200],
-                                    message: `${fuzzWindow.name}: live sockets connected`
+                                    includeLive: true,
+                                    wantMainMeta: isMain,
+                                    settleLiveFirst: true,
+                                    awaitSettledMs: 30000
                                 }
-                            )
-                            .toEqual([]);
+                            );
+                        expect(
+                            res.unsettledLive,
+                            `${fuzzWindow.name}: live sockets connected`
+                        ).toEqual([]);
                         const settledMeta =
-                            postSettle ??
+                            res.meta ??
                             (await readWindowCollabWorkAndMeta(
                                 fuzzWindow.page,
                                 {
@@ -22240,6 +22230,70 @@ test.describe('cloud collaboration fuzz', () => {
                         o2MarkAnchors,
                         'sparse eviction (FG-1): on-demand hydration brought M anchor edit on dieresiscomb cleanly'
                     ).toEqual(mMarkAnchors);
+                    // FH-133 (PM-311): While O2 is still sparse after on-demand
+                    // hydration of dieresiscomb + idieresis, dispatching
+                    // fontModelSync({ drawingContentOnly: true }) must NOT leave
+                    // hydrated tiles stuck in unhydratedTileIds or with
+                    // .glyph-tile-unhydrated, and overview tiles must stay clean.
+                    const fh133State = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        window.dispatchEvent(
+                            new CustomEvent('fontModelSync', {
+                                detail: { drawingContentOnly: true }
+                            })
+                        );
+                        await new Promise<void>((resolve) =>
+                            requestAnimationFrame(() => resolve())
+                        );
+                        const ov = w.glyphOverviewInstance;
+                        const names = ['dieresiscomb', 'idieresis'];
+                        const unhydratedIds: Set<string> | undefined =
+                            ov?.unhydratedTileIds;
+                        return names.map((name) => {
+                            const tile =
+                                ov?.tiles?.get?.(name) ??
+                                ov?.tilesByGlyphName?.get?.(name)?.[0] ??
+                                null;
+                            return {
+                                name,
+                                inUnhydratedSet:
+                                    unhydratedIds?.has?.(name) === true,
+                                hasUnhydratedClass:
+                                    tile?.element?.classList?.contains?.(
+                                        'glyph-tile-unhydrated'
+                                    ) === true
+                            };
+                        });
+                    });
+                    expect(
+                        fh133State,
+                        'FH-133 (PM-311): on-demand hydrated dieresiscomb + idieresis cleared unhydratedTileIds and .glyph-tile-unhydrated'
+                    ).toEqual([
+                        {
+                            name: 'dieresiscomb',
+                            inUnhydratedSet: false,
+                            hasUnhydratedClass: false
+                        },
+                        {
+                            name: 'idieresis',
+                            inUnhydratedSet: false,
+                            hasUnhydratedClass: false
+                        }
+                    ]);
+                    await paintOverviewTiles(o2Page, [
+                        'dieresiscomb',
+                        'idieresis'
+                    ]);
+                    const fh133Digest = await overviewTileDigest(
+                        o2Page,
+                        ['dieresiscomb', 'idieresis'],
+                        FUZZ_COMPARE_LOCATION,
+                        { skipFixedOutlines: true, awaitCleanMs: 1000 }
+                    );
+                    expect(
+                        fh133Digest.staleNames,
+                        'FH-133 (PM-311): overview tiles for on-demand hydrated glyphs have 0 staleNames'
+                    ).toEqual([]);
                     // FH-100 (PM-195): While automatic ligature `a_o` is
                     // evicted on sparse O2, committing `(a, o)` through
                     // `KerningEditorDialog.commitCellValue` must hydrate `a_o`
@@ -38898,6 +38952,140 @@ test.describe('cloud collaboration fuzz', () => {
                             overlayChanged550: true,
                             untouchedM2Stable700: true
                         });
+
+                        // FH-131(b) (CW-281): live-drag worker preview referencing
+                        // a non-exported helper glyph component must compile cleanly
+                        // without latching failure and update wght=400.
+                        let addedFh131Helper = false;
+                        try {
+                            await mainPage.evaluate(async () => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                if (!font || !bridge) return;
+                                bridge.beginTransaction(
+                                    'FH-131 add non-exported helper glyph',
+                                    null,
+                                    {
+                                        compileChangeSource: 'model-edit',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const helper = font.addGlyph(
+                                        '_fh131.helper',
+                                        []
+                                    );
+                                    helper.exported = false;
+                                    for (const drawing of helper.drawings ||
+                                        []) {
+                                        if (drawing.is_background) continue;
+                                        const p = drawing.addPath(true);
+                                        for (const [x, y] of [
+                                            [0, 0],
+                                            [90, 0],
+                                            [90, 90],
+                                            [0, 90]
+                                        ] as const) {
+                                            p.appendNode(x, y, 'Line', false);
+                                        }
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                bridge?._cloudHold?.flushAll?.();
+                                await bridge?.waitForPendingCloudCommits?.();
+                            });
+                            addedFh131Helper = true;
+
+                            await mainPage.evaluate(async () => {
+                                const w = window as any;
+                                const glyph =
+                                    w.currentFontModel?.findGlyph?.('l');
+                                const m1 =
+                                    glyph?.findDrawingByStationId?.('M1') ??
+                                    glyph?.findDrawingById?.('M1');
+                                if (!m1 || !w.fontManager) return;
+                                const raw = JSON.parse(
+                                    JSON.stringify(m1.toJSON())
+                                );
+                                raw.shapes = Array.isArray(raw.shapes)
+                                    ? raw.shapes
+                                    : [];
+                                raw.shapes.push({
+                                    reference: '_fh131.helper',
+                                    transform: [1, 0, 0, 1, 20, 20]
+                                });
+                                await w.fontManager.stageLiveDragPreviewFromModel(
+                                    [{ glyphName: 'l', layerId: m1.id }],
+                                    m1.id,
+                                    {
+                                        dispatchGlyphChanged: false,
+                                        fuseWithNextCompile: true,
+                                        layerTargets: [
+                                            { glyphName: 'l', layerId: m1.id }
+                                        ],
+                                        explicitDrawingData: [
+                                            {
+                                                glyphName: 'l',
+                                                layerId: m1.id,
+                                                layerData: raw
+                                            }
+                                        ]
+                                    }
+                                );
+                                w.fontManager.currentFont?.requestRecompileWithoutDataChange?.(
+                                    {
+                                        compileContext: {
+                                            changeSource: 'mouse-drag',
+                                            editType: 'outline',
+                                            dataFreshnessMode:
+                                                'live-drag-worker-preview'
+                                        }
+                                    }
+                                );
+                                await w.fontManager.recompileEditingFont();
+                            });
+
+                            const helperOverlaySample = await sampleLOutlines([
+                                400
+                            ]);
+                            const helperAt400 =
+                                helperOverlaySample.outlines[400];
+                            expect(
+                                {
+                                    notFailedLatched:
+                                        helperOverlaySample.runnerKind !==
+                                        'failed-latched',
+                                    nonEmpty400: helperAt400.length > 0,
+                                    changed400: helperAt400 !== at400
+                                },
+                                'FH-131(b) (CW-281): live-drag preview with non-exported helper component compiles cleanly and updates wght=400'
+                            ).toEqual({
+                                notFailedLatched: true,
+                                nonEmpty400: true,
+                                changed400: true
+                            });
+                        } finally {
+                            if (addedFh131Helper) {
+                                await mainPage
+                                    .evaluate(async () => {
+                                        const w = window as any;
+                                        const font = w.currentFontModel;
+                                        const bridge = w.patchSyncEngine;
+                                        if (
+                                            font?.findGlyph?.('_fh131.helper')
+                                        ) {
+                                            font.deleteGlyphs([
+                                                '_fh131.helper'
+                                            ]);
+                                            bridge?._cloudHold?.flushAll?.();
+                                            await bridge?.waitForPendingCloudCommits?.();
+                                        }
+                                    })
+                                    .catch(() => {});
+                            }
+                        }
                     } finally {
                         await mainPage
                             .evaluate(async () => {
@@ -38909,6 +39097,114 @@ test.describe('cloud collaboration fuzz', () => {
                                 await w.fontManager?.compileEditingFont?.();
                             })
                             .catch(() => {});
+                    }
+
+                    // FH-131(a) (CW-280): committed outline-edit on l/M1 corner
+                    // while Automatic Inktraps is enabled must update wght 400/550
+                    // with editing === fresh parity, then undo cleanly.
+                    let committedFh131Nudge = false;
+                    try {
+                        await mainPage.evaluate(async () => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const glyph = w.currentFontModel?.findGlyph?.('l');
+                            const m1 =
+                                glyph?.findDrawingByStationId?.('M1') ??
+                                glyph?.findDrawingById?.('M1');
+                            if (!bridge || !m1) return;
+                            bridge.beginTransaction(
+                                'FH-131 nudge l/M1 inktrap corner',
+                                'l',
+                                {
+                                    compileChangeSource: 'outline-edit',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                const shapes = m1.shapes || [];
+                                let nudged = false;
+                                for (
+                                    let si = shapes.length - 1;
+                                    si >= 0;
+                                    si--
+                                ) {
+                                    const path = shapes[si]?.asPath?.();
+                                    const nodes = path?.nodes;
+                                    if (!Array.isArray(nodes)) continue;
+                                    for (let ni = 0; ni < nodes.length; ni++) {
+                                        if (
+                                            Number(nodes[ni].x) === 560 &&
+                                            Number(nodes[ni].y) === 180
+                                        ) {
+                                            path.setNodePosition(ni, 570, 190);
+                                            nudged = true;
+                                            break;
+                                        }
+                                    }
+                                    if (nudged) break;
+                                }
+                                if (!nudged) {
+                                    throw new Error(
+                                        'FH-131(a): failed to locate (560, 180) node on l/M1'
+                                    );
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            bridge?._cloudHold?.flushAll?.();
+                            await bridge?.waitForPendingCloudCommits?.();
+                        });
+                        committedFh131Nudge = true;
+
+                        await expect
+                            .poll(
+                                async () => {
+                                    const s = await sampleLOutlines([
+                                        400, 550, 700
+                                    ]);
+                                    return {
+                                        changed400: s.outlines[400] !== at400,
+                                        changed550: s.outlines[550] !== at550,
+                                        notFailedLatched:
+                                            s.runnerKind !== 'failed-latched'
+                                    };
+                                },
+                                {
+                                    timeout: 20000,
+                                    intervals: [25, 50, 100, 200],
+                                    message:
+                                        'FH-131(a) (CW-280): committed outline-edit updates wght 400/550 without latching failure'
+                                }
+                            )
+                            .toEqual({
+                                changed400: true,
+                                changed550: true,
+                                notFailedLatched: true
+                            });
+
+                        const fh131Compiled = await readCompiledOutlines(
+                            mainPage,
+                            { skipSeedHash: true }
+                        );
+                        expect(
+                            fh131Compiled.error,
+                            'FH-131(a) (CW-280): editing/fresh compile succeeded'
+                        ).toBeUndefined();
+                        expect(
+                            fh131Compiled.editing,
+                            'FH-131(a) (CW-280): editing worker matches fresh compile after inktrap outline-edit'
+                        ).toEqual(fh131Compiled.fresh);
+                    } finally {
+                        if (committedFh131Nudge) {
+                            await mainPage
+                                .evaluate(async () => {
+                                    const w = window as any;
+                                    await w.patchSyncEngine?.undo?.();
+                                    w.patchSyncEngine?._cloudHold?.flushAll?.();
+                                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                                })
+                                .catch(() => {});
+                        }
                     }
 
                     // FH-129 (PM-296): snapshot outlineRenderGeneration before 1st
@@ -39813,40 +40109,59 @@ test.describe('cloud collaboration fuzz', () => {
                 const o2Page = windows[2].page;
                 let adieresisCheck = await o2Page.evaluate(() => {
                     const w = window as any;
-                    const drawing = w.currentFontModel
-                        ?.findGlyph?.('adieresis')
-                        ?.findDrawingById?.('M1');
+                    const glyph = w.currentFontModel?.findGlyph?.('adieresis');
+                    const drawing = glyph?.findDrawingById?.('M1');
+                    const drawingM2 = glyph?.findDrawingById?.('M2');
                     const isAutoAligned =
                         drawing?.isAutomaticAlignedDrawing?.() === true;
+                    const isAutoAlignedM2 =
+                        drawingM2?.isAutomaticAlignedDrawing?.() === true;
                     const refsA = (drawing?.shapes ?? []).some(
                         (shape: any) =>
                             shape?.asComponent?.()?.reference === 'a'
                     );
-                    return { isAutoAligned, refsA };
+                    return { isAutoAligned, isAutoAlignedM2, refsA };
                 });
                 expect(
                     adieresisCheck.refsA,
                     'remote cascade preview (FG-2): adieresis/M1 references base glyph a'
                 ).toBe(true);
-                if (!adieresisCheck.isAutoAligned) {
-                    await applyFuzzEdit(mainPage, {
-                        kind: 'align',
-                        glyph: 'adieresis',
-                        master: 'M1',
-                        automatic: true
-                    });
+                if (
+                    !adieresisCheck.isAutoAligned ||
+                    !adieresisCheck.isAutoAlignedM2
+                ) {
+                    if (!adieresisCheck.isAutoAligned) {
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'align',
+                            glyph: 'adieresis',
+                            master: 'M1',
+                            automatic: true
+                        });
+                    }
+                    if (!adieresisCheck.isAutoAlignedM2) {
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'align',
+                            glyph: 'adieresis',
+                            master: 'M2',
+                            automatic: true
+                        });
+                    }
                     snapshot = await checkAll(
-                        'enable adieresis/M1 automatic alignment for remote cascade preview',
+                        'enable adieresis/M1+M2 automatic alignment for remote cascade preview',
                         { convergeTimeout: 90000, expectChange: true }
                     );
                     adieresisCheck = await o2Page.evaluate(() => {
                         const w = window as any;
-                        const drawing = w.currentFontModel
-                            ?.findGlyph?.('adieresis')
-                            ?.findDrawingById?.('M1');
+                        const glyph =
+                            w.currentFontModel?.findGlyph?.('adieresis');
+                        const drawing = glyph?.findDrawingById?.('M1');
+                        const drawingM2 = glyph?.findDrawingById?.('M2');
                         return {
                             isAutoAligned:
                                 drawing?.isAutomaticAlignedDrawing?.() === true,
+                            isAutoAlignedM2:
+                                drawingM2?.isAutomaticAlignedDrawing?.() ===
+                                true,
                             refsA: (drawing?.shapes ?? []).some(
                                 (shape: any) =>
                                     shape?.asComponent?.()?.reference === 'a'
@@ -39855,8 +40170,9 @@ test.describe('cloud collaboration fuzz', () => {
                     });
                 }
                 expect(
-                    adieresisCheck.isAutoAligned,
-                    'remote cascade preview (FG-2): adieresis/M1 is automatically aligned'
+                    adieresisCheck.isAutoAligned &&
+                        adieresisCheck.isAutoAlignedM2,
+                    'remote cascade preview (FG-2 / FH-132): adieresis/M1 and adieresis/M2 are automatically aligned'
                 ).toBe(true);
 
                 await openFuzzGlyph(o2Page, 'a', 'M1');
@@ -40015,6 +40331,7 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                 };
                 const heldRequests: Array<() => void> = [];
+                const heldRequestPaths: string[] = [];
                 let heldRequestCount = 0;
                 let holdReleased = false;
                 const releaseHeldRequests = () => {
@@ -40031,6 +40348,15 @@ test.describe('cloud collaboration fuzz', () => {
                             !holdReleased
                         ) {
                             heldRequestCount += 1;
+                            try {
+                                heldRequestPaths.push(
+                                    new URL(route.request().url()).pathname
+                                );
+                            } catch {
+                                heldRequestPaths.push(
+                                    String(route.request().url())
+                                );
+                            }
                             await new Promise<void>((resolve) => {
                                 heldRequests.push(resolve);
                             });
@@ -40072,6 +40398,13 @@ test.describe('cloud collaboration fuzz', () => {
                     await applyFuzzEdit(mainPage, {
                         kind: 'width',
                         glyph: 'a',
+                        master: 'M2',
+                        dw: 7
+                    });
+
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'width',
+                        glyph: 'a',
                         master: 'M1',
                         dw: 13
                     });
@@ -40092,6 +40425,11 @@ test.describe('cloud collaboration fuzz', () => {
                                             t.glyphName === 'adieresis' &&
                                             t.layerId === 'M1'
                                     );
+                                    const hasPendingM2 = pendingTargets.some(
+                                        (t) =>
+                                            t.glyphName === 'adieresis' &&
+                                            t.layerId === 'M2'
+                                    );
                                     const modelWidth =
                                         w.currentFontModel
                                             ?.findGlyph?.('adieresis')
@@ -40102,10 +40440,23 @@ test.describe('cloud collaboration fuzz', () => {
                                             'adieresis',
                                             'M1'
                                         )?.width ?? null;
+                                    const modelWidthM2 =
+                                        w.currentFontModel
+                                            ?.findGlyph?.('adieresis')
+                                            ?.findDrawingById?.('M2')?.width ??
+                                        null;
+                                    const ydocWidthM2 =
+                                        w.patchSyncEngine?.readStoredDrawing?.(
+                                            'adieresis',
+                                            'M2'
+                                        )?.width ?? null;
                                     return {
                                         hasPending,
                                         modelWidth,
-                                        ydocWidth
+                                        ydocWidth,
+                                        m2TrackedOrClean:
+                                            hasPendingM2 ||
+                                            modelWidthM2 === ydocWidthM2
                                     };
                                 });
                                 if (
@@ -40141,7 +40492,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 timeout: 20000,
                                 intervals: [25, 50, 100, 200],
                                 message:
-                                    'remote cascade preview (FG-2): O2 held adieresis HTTP catch-up, staged RemoteCascadePreview for adieresis/M1, updated model & editingFont (+13), and left Y.Doc unchanged'
+                                    'remote cascade preview (FG-2 / FH-132): O2 held adieresis HTTP catch-up, staged RemoteCascadePreview for adieresis/M1, tracked or kept clean off-station adieresis/M2, updated model & editingFont (+13), and left Y.Doc unchanged'
                             }
                         )
                         .toEqual({
@@ -40149,6 +40500,7 @@ test.describe('cloud collaboration fuzz', () => {
                             hasPending: true,
                             modelWidth: beforeWidth + 13,
                             ydocWidth: beforeWidth,
+                            m2TrackedOrClean: true,
                             editingChanged: true
                         });
 
@@ -40210,12 +40562,31 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toEqual([]);
 
                     const o2CascadeDrift = await readModelVsDocuments(o2Page, [
-                        ['adieresis', 'M1']
+                        ['adieresis', 'M1'],
+                        ['adieresis', 'M2']
                     ]);
                     expect(
                         o2CascadeDrift[0],
                         'remote cascade preview (FG-2): O2 adieresis/M1 has zero model-vs-document drift'
                     ).not.toContain('DRIFTED');
+                    expect(
+                        o2CascadeDrift[1],
+                        'FH-132 (CT-147): O2 off-station adieresis/M2 has zero model-vs-document drift after catch-up release'
+                    ).not.toContain('DRIFTED');
+                    expect(
+                        {
+                            hitLive: heldRequestPaths.some((p) =>
+                                p.endsWith('/live')
+                            ),
+                            hitState: heldRequestPaths.some((p) =>
+                                p.endsWith('/state')
+                            )
+                        },
+                        `FH-132 (CT-144b): held catch-up for resident adieresis hit /live (not /state); paths=${JSON.stringify(heldRequestPaths)}`
+                    ).toEqual({
+                        hitLive: true,
+                        hitState: false
+                    });
                 } finally {
                     releaseHeldRequests();
                     await o2Page

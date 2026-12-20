@@ -13667,6 +13667,88 @@ fn build_subset_font_with_overlay_before_retain(
     }
 }
 
+/// CW-287: Cheap pre-check before building `subset_owned` in `build_filtered_overlay_fallback`
+/// (unified mode). Returns `true` if any overlay layer references a component outside
+/// `closure_subset` (and `.notdef`) OR if Automatic Inktraps are enabled on `SHARED_ACTIVE_FONT`
+/// and an overlaid glyph directly/transitively references a non-retained component.
+fn overlay_precheck_needs_pre_retain_unified(
+    closure_subset: &[String],
+    overlay_layers: &[(LayerTarget, PreviewOverlayLayer)],
+) -> bool {
+    if overlay_layers.is_empty() || closure_subset.is_empty() {
+        return false;
+    }
+    let retained: HashSet<&str> = closure_subset
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(".notdef"))
+        .collect();
+    for (_, overlay_layer) in overlay_layers {
+        let has_non_retained_ref = match overlay_layer {
+            PreviewOverlayLayer::Typed(layer) => layer.shapes.iter().any(|s| {
+                matches!(
+                    s,
+                    babelfont::Shape::Component(c) if !retained.contains(c.reference.as_str())
+                )
+            }),
+            PreviewOverlayLayer::Json(v) => v
+                .get("shapes")
+                .and_then(|s| s.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|sh| {
+                        sh.get("reference")
+                            .and_then(|r| r.as_str())
+                            .is_some_and(|r| !retained.contains(r))
+                    })
+                }),
+        };
+        if has_non_retained_ref {
+            return true;
+        }
+    }
+    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+    let Some(shared) = shared_guard.as_deref() else {
+        return false;
+    };
+    if counterpunch_core::inktrap::inktrap_config_from_format_specific(
+        &shared.header.format_specific,
+    )
+    .is_none()
+    {
+        return false;
+    }
+    // Check whether any overlaid glyph in `SHARED_ACTIVE_FONT` directly or transitively
+    // references a non-retained component (which would cause `prepare_non_retained_components_before_retain`
+    // to mark the overlaid glyph with `INKTRAP_APPLIED_MARKER`).
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: Vec<&str> = overlay_layers
+        .iter()
+        .map(|(t, _)| t.glyph_name.as_str())
+        .collect();
+    while let Some(name) = queue.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        let Some(glyph) = shared.get_glyph(name) else {
+            continue;
+        };
+        for layer in &glyph.layers {
+            if layer.is_background {
+                continue;
+            }
+            for shape in &layer.shapes {
+                if let babelfont::Shape::Component(c) = shape {
+                    if !retained.contains(c.reference.as_str()) {
+                        return true;
+                    }
+                    queue.push(c.reference.as_str());
+                }
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_filtered_overlay_fallback(
     prepared_subset_key: &str,
@@ -13685,13 +13767,9 @@ fn build_filtered_overlay_fallback(
         let compile_font = match materialized_compile_font {
             Some(font) => font,
             None => {
-                let subset_owned = build_subset_font_from_closure_subset_with_key(
-                    Some(prepared_subset_key),
-                    closure_subset,
-                    options.drop_incompatible_paths,
-                )?;
-                if overlay_needs_pre_retain_rebuild(&subset_owned, overlay_layers) {
-                    drop(subset_owned);
+                // CW-287: Pre-check cheaply against `closure_subset` & `SHARED_ACTIVE_FONT`
+                // so overlays needing pre-retain rebuild skip building & discarding `subset_owned`.
+                if overlay_precheck_needs_pre_retain_unified(closure_subset, overlay_layers) {
                     build_subset_font_with_overlay_before_retain(
                         Some(prepared_subset_key),
                         closure_subset,
@@ -13699,7 +13777,22 @@ fn build_filtered_overlay_fallback(
                         overlay_layers,
                     )?
                 } else {
-                    prepare_compile_facing_font(subset_owned, overlay_layers)?
+                    let subset_owned = build_subset_font_from_closure_subset_with_key(
+                        Some(prepared_subset_key),
+                        closure_subset,
+                        options.drop_incompatible_paths,
+                    )?;
+                    if overlay_needs_pre_retain_rebuild(&subset_owned, overlay_layers) {
+                        drop(subset_owned);
+                        build_subset_font_with_overlay_before_retain(
+                            Some(prepared_subset_key),
+                            closure_subset,
+                            options.drop_incompatible_paths,
+                            overlay_layers,
+                        )?
+                    } else {
+                        prepare_compile_facing_font(subset_owned, overlay_layers)?
+                    }
                 }
             }
         };
@@ -37667,5 +37760,69 @@ mod tests {
             res.is_none(),
             "CW-281: parse_and_validate_filtered_patches_unified must return Ok(None) when inktraps are enabled"
         );
+    }
+
+    #[test]
+    fn cw287_overlay_precheck_detects_non_retained_component_and_inktrap_helper() {
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let closure = vec!["a".to_string(), "comp".to_string()];
+
+        // 1. Plain overlay on retained glyph with no non-retained refs -> false
+        let plain_layer = babelfont::Layer::new(500.0);
+        let plain_overlay = vec![(
+            LayerTarget {
+                glyph_name: "a".to_string(),
+                layer_id: "M1".to_string(),
+            },
+            PreviewOverlayLayer::Typed(Arc::new(plain_layer)),
+        )];
+        assert!(!overlay_precheck_needs_pre_retain_unified(&closure, &plain_overlay));
+
+        // 2. Overlay directly introducing a component outside `closure_subset` -> true
+        let mut comp_layer = babelfont::Layer::new(500.0);
+        comp_layer.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            id: None,
+            reference: SmolStr::new_static("_helper"),
+            transform: babelfont::DecomposedAffine::default(),
+            location: Default::default(),
+            format_specific: Default::default(),
+        }));
+        let comp_overlay = vec![(
+            LayerTarget {
+                glyph_name: "comp".to_string(),
+                layer_id: "M1".to_string(),
+            },
+            PreviewOverlayLayer::Typed(Arc::new(comp_layer.clone())),
+        )];
+        assert!(overlay_precheck_needs_pre_retain_unified(&closure, &comp_overlay));
+
+        // 3. Path-only overlay on `comp`, while `comp` in SHARED_ACTIVE_FONT has a non-retained
+        //    component and inktraps are enabled -> true
+        let mut header = babelfont::Font::new();
+        header.format_specific.insert(
+            counterpunch_core::inktrap::INKTRAP_FORMAT_SPECIFIC_KEY.to_string(),
+            serde_json::json!({ "enabled": true }),
+        );
+        let mut comp_g = babelfont::Glyph::new("comp");
+        comp_g.layers.push(comp_layer);
+        let shared = Arc::new(counterpunch_core::doc_store::SharedUnifiedFont {
+            header: Arc::new(header),
+            glyphs: vec![Arc::new(comp_g)],
+            glyph_index: Arc::new(HashMap::from([(SmolStr::new_static("comp"), 0usize)])),
+            glyph_universe: Arc::new(vec![SmolStr::new_static("comp")]),
+            revision: 1,
+            header_revision: 1,
+        });
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(shared));
+        let path_only_overlay = vec![(
+            LayerTarget {
+                glyph_name: "comp".to_string(),
+                layer_id: "M1".to_string(),
+            },
+            PreviewOverlayLayer::Typed(Arc::new(babelfont::Layer::new(500.0))),
+        )];
+        assert!(overlay_precheck_needs_pre_retain_unified(&closure, &path_only_overlay));
+
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
     }
 }

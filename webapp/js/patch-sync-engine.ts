@@ -13,6 +13,21 @@ import {
     isDrawingPathInGlyphSet
 } from './history-conflict-policy';
 export { historyEntryChangesInterpolationStructure };
+import {
+    changeLogEntryApproxBytesCache,
+    cloneChangeLogEntryForHistoryAction,
+    compactChangeLogEntryForStorage,
+    computeChangeLogTrimCutoff,
+    estimateValueApproxBytes,
+    getChangeLogEntryApproxBytes,
+    getEffectiveEmissionEntries,
+    getSemanticEntriesForHistoryItem,
+    shiftCollaboratorDrawingSetTouchesAfterTrim,
+    shiftCollaboratorTouchesAfterTrim,
+    shiftDroppedCollaboratorTouchSeqAfterTrim,
+    summarizeCollaborationLogValue
+} from './change-log-storage-policy';
+export { estimateValueApproxBytes };
 import { fromYDrawingWithoutFormatSpecific } from './yjs-prelim';
 import { parseFeatureVariationGlyphName } from './babelfont-model';
 import * as Y from './rust-yrs';
@@ -931,358 +946,6 @@ function historyItemWritesDrawing(
 type UndoTarget = {
     glyphName: string | null;
     layerId: string | null;
-};
-
-const changeLogEntryApproxBytesCache = new WeakMap<ChangeLogEntry, number>();
-
-const HEAVY_APPROX_BYTE_KEYS = [
-    'format_specific',
-    'layers',
-    'shapes',
-    'features',
-    'kerning',
-    'glyphs'
-] as const;
-
-function pickStridedIndices(len: number, maxSamples: number): number[] {
-    if (len <= maxSamples) {
-        const out: number[] = [];
-        for (let i = 0; i < len; i += 1) out.push(i);
-        return out;
-    }
-    const indices: number[] = [];
-    const last = len - 1;
-    const step = last / (maxSamples - 1);
-    let prev = -1;
-    for (let s = 0; s < maxSamples; s += 1) {
-        const idx = s === maxSamples - 1 ? last : Math.floor(s * step);
-        if (idx !== prev) {
-            indices.push(idx);
-            prev = idx;
-        }
-    }
-    return indices;
-}
-
-export function estimateValueApproxBytes(
-    value: unknown,
-    depth = 0,
-    budget = { nodes: 256 }
-): number {
-    if (value === null || value === undefined) return 4;
-    const kind = typeof value;
-    if (kind === 'boolean') return 4;
-    if (kind === 'number') return 8;
-    if (kind === 'string') return (value as string).length * 2 + 24;
-    if (kind !== 'object') return 8;
-    if (value instanceof Uint8Array) return value.byteLength + 48;
-    if (value instanceof ArrayBuffer) return value.byteLength + 48;
-    if (Array.isArray(value)) {
-        const len = value.length;
-        if (len === 0) return 64;
-        if (depth >= 8 || budget.nodes <= 0) {
-            return 64 + len * 64;
-        }
-        budget.nodes -= 1;
-        const sampleIndices = pickStridedIndices(len, 16);
-        let sampledBytes = 0;
-        let sampledCount = 0;
-        for (const idx of sampleIndices) {
-            if (sampledCount > 0 && budget.nodes <= 0) break;
-            sampledBytes +=
-                16 + estimateValueApproxBytes(value[idx], depth + 1, budget);
-            sampledCount += 1;
-        }
-        return 64 + Math.round((sampledBytes / sampledCount) * len);
-    }
-    const keys = Object.keys(value as Record<string, unknown>);
-    const keyCount = keys.length;
-    if (keyCount === 0) return 96;
-    const record = value as Record<string, unknown>;
-    if (depth >= 8 || budget.nodes <= 0) {
-        const sampleIndices = pickStridedIndices(keyCount, 32);
-        let fallbackBytes = 0;
-        for (const idx of sampleIndices) {
-            const k = keys[idx];
-            const v = record[k];
-            if (typeof v === 'string') {
-                fallbackBytes += k.length * 2 + 32 + v.length * 2 + 24;
-            } else if (v instanceof Uint8Array || v instanceof ArrayBuffer) {
-                fallbackBytes += k.length * 2 + 32 + v.byteLength + 48;
-            } else {
-                fallbackBytes += 96;
-            }
-        }
-        return (
-            96 + Math.round((fallbackBytes / sampleIndices.length) * keyCount)
-        );
-    }
-    budget.nodes -= 1;
-    const sampledKeySet = new Set<string>();
-    const sampleKeys: string[] = [];
-    for (const k of HEAVY_APPROX_BYTE_KEYS) {
-        if (Object.prototype.hasOwnProperty.call(record, k)) {
-            sampledKeySet.add(k);
-            sampleKeys.push(k);
-        }
-    }
-    const remainingSlots = Math.max(0, 16 - sampleKeys.length);
-    if (remainingSlots > 0) {
-        for (const idx of pickStridedIndices(keyCount, 16)) {
-            if (sampleKeys.length >= 16) break;
-            const k = keys[idx];
-            if (!sampledKeySet.has(k)) {
-                sampledKeySet.add(k);
-                sampleKeys.push(k);
-            }
-        }
-    }
-    let sampledBytes = 0;
-    let sampledCount = 0;
-    for (const k of sampleKeys) {
-        if (sampledCount > 0 && budget.nodes <= 0) break;
-        const childBudget =
-            (k === 'format_specific' || k === 'features' || k === 'layers') &&
-            budget.nodes <= 16
-                ? { nodes: 64 }
-                : budget;
-        sampledBytes +=
-            k.length * 2 +
-            32 +
-            estimateValueApproxBytes(record[k], depth + 1, childBudget);
-        sampledCount += 1;
-    }
-    return 96 + Math.round((sampledBytes / sampledCount) * keyCount);
-}
-
-function estimateChangeLogSnapshotBytes(value: unknown): number {
-    if (isCompactReplayJsonValue(value)) {
-        return value.__cpCompactJson.length * 2 + 128;
-    }
-    return estimateValueApproxBytes(value);
-}
-
-function getChangeLogEntryApproxBytes(
-    entry: ChangeLogEntry,
-    isSubEntry: boolean = false
-): number {
-    const cached = changeLogEntryApproxBytesCache.get(entry);
-    if (cached !== undefined) return cached;
-    let total =
-        (isSubEntry ? 128 : 512) +
-        (entry.path?.length ?? 0) * 2 +
-        (entry.transactionLabel?.length ?? 0) * 2 +
-        (entry.glyphRenames?.length ?? 0) * 128 +
-        (entry.workerReplayTargets?.length ?? 0) * 96;
-    total += estimateChangeLogSnapshotBytes(entry.oldValue);
-    total += estimateChangeLogSnapshotBytes(entry.newValue);
-    if (
-        entry.replayOldValue !== undefined &&
-        entry.replayOldValue !== entry.oldValue
-    ) {
-        total += estimateChangeLogSnapshotBytes(entry.replayOldValue);
-    }
-    if (
-        entry.replayNewValue !== undefined &&
-        entry.replayNewValue !== entry.newValue
-    ) {
-        total += estimateChangeLogSnapshotBytes(entry.replayNewValue);
-    }
-    if (entry.semanticChangeLogEntries?.length) {
-        for (const sub of entry.semanticChangeLogEntries) {
-            total += getChangeLogEntryApproxBytes(sub, true);
-        }
-    }
-    changeLogEntryApproxBytesCache.set(entry, total);
-    return total;
-}
-
-function compactChangeLogEntrySide(
-    origValue: unknown,
-    origReplayValue: unknown
-): { value: unknown; replayValue: unknown } {
-    if (origReplayValue !== undefined) {
-        const nextReplay = compactReplayValueIfLarge(
-            origReplayValue,
-            estimateValueApproxBytes(origReplayValue)
-        );
-        if (origValue === origReplayValue) {
-            return { value: nextReplay, replayValue: nextReplay };
-        }
-        if (
-            origValue !== undefined &&
-            origValue !== null &&
-            typeof origValue === 'object' &&
-            !isCompactReplayJsonValue(origValue) &&
-            estimateValueApproxBytes(origValue) >= 256
-        ) {
-            return {
-                value: summarizeCollaborationLogValue(origValue),
-                replayValue: nextReplay
-            };
-        }
-        return { value: origValue, replayValue: nextReplay };
-    }
-    if (origValue !== undefined) {
-        return {
-            value: compactReplayValueIfLarge(
-                origValue,
-                estimateValueApproxBytes(origValue)
-            ),
-            replayValue: origReplayValue
-        };
-    }
-    return { value: origValue, replayValue: origReplayValue };
-}
-
-function compactChangeLogEntryForStorage(
-    entry: ChangeLogEntry
-): ChangeLogEntry {
-    const origReplayOld = entry.replayOldValue;
-    const origReplayNew = entry.replayNewValue;
-    const origOld = entry.oldValue;
-    const origNew = entry.newValue;
-
-    const oldSide = compactChangeLogEntrySide(origOld, origReplayOld);
-    const newSide = compactChangeLogEntrySide(origNew, origReplayNew);
-
-    let nextSemantic = entry.semanticChangeLogEntries;
-    if (entry.semanticChangeLogEntries?.length) {
-        let semanticChanged = false;
-        const compacted = entry.semanticChangeLogEntries.map((sub) => {
-            const nextSub = compactChangeLogEntryForStorage(sub);
-            if (nextSub !== sub) semanticChanged = true;
-            return nextSub;
-        });
-        if (semanticChanged) nextSemantic = compacted;
-    }
-
-    if (
-        oldSide.replayValue === origReplayOld &&
-        newSide.replayValue === origReplayNew &&
-        oldSide.value === origOld &&
-        newSide.value === origNew &&
-        nextSemantic === entry.semanticChangeLogEntries
-    ) {
-        return entry;
-    }
-    return {
-        ...entry,
-        oldValue: oldSide.value,
-        newValue: newSide.value,
-        replayOldValue: oldSide.replayValue,
-        replayNewValue: newSide.replayValue,
-        ...(nextSemantic !== entry.semanticChangeLogEntries
-            ? { semanticChangeLogEntries: nextSemantic }
-            : {})
-    };
-}
-
-const MAX_COLLAB_LOG_PREVIEW_STRING_LENGTH = 160;
-
-function summarizeCollaborationLogValue(value: unknown): unknown {
-    if (
-        value === undefined ||
-        value === null ||
-        typeof value === 'boolean' ||
-        typeof value === 'number'
-    ) {
-        return value;
-    }
-    if (typeof value === 'string') {
-        if (value.length <= MAX_COLLAB_LOG_PREVIEW_STRING_LENGTH) return value;
-        return `${value.slice(0, MAX_COLLAB_LOG_PREVIEW_STRING_LENGTH)}… (${value.length} chars)`;
-    }
-    if (Array.isArray(value)) {
-        return `[Array(${value.length})]`;
-    }
-    if (isCompactReplayJsonValue(value)) {
-        return `[Compact JSON (${value.__cpCompactJson.length} chars)]`;
-    }
-    if (typeof value === 'object') {
-        const keys = Object.keys(value as Record<string, unknown>);
-        if (keys.length === 0) return '{}';
-        const previewKeys = keys.slice(0, 4).join(', ');
-        const suffix = keys.length > 4 ? ', …' : '';
-        return `{Object(${keys.length} keys: ${previewKeys}${suffix})}`;
-    }
-    return String(value);
-}
-
-function cloneChangeLogEntryForHistoryAction(
-    entry: ChangeLogEntry,
-    historyAction: 'undo' | 'redo',
-    targetHistoryItemId: string | null,
-    timestamp: number,
-    windowId: string,
-    windowRoleLabel: string
-): ChangeLogEntry {
-    const {
-        semanticChangeLogEntries: _semanticChangeLogEntries,
-        oldValue: _oldValue,
-        newValue: _newValue,
-        replayOldValue: _replayOldValue,
-        replayNewValue: _replayNewValue,
-        ...fields
-    } = entry;
-    return normalizeChangeLogEntry({
-        ...fields,
-        oldValue: summarizeCollaborationLogValue(_oldValue),
-        newValue: summarizeCollaborationLogValue(_newValue),
-        replayOldValue: undefined,
-        replayNewValue: undefined,
-        timestamp,
-        windowId,
-        windowRoleLabel,
-        historyAction,
-        targetHistoryItemId,
-        transactionId: null,
-        glyphRenames: glyphRenamesForHistoryAction(
-            fields.glyphRenames,
-            historyAction
-        )
-    });
-}
-
-function getSemanticEntriesForHistoryItem(
-    item: HistoryStackItem | null | undefined,
-    historyAction: 'undo' | 'redo',
-    targetHistoryItemId: string | null,
-    timestamp: number,
-    windowId: string,
-    windowRoleLabel: string
-): ChangeLogEntry[] | null {
-    const sourceEntries = item?.entries?.length
-        ? item.entries[0].semanticChangeLogEntries?.length
-            ? item.entries[0].semanticChangeLogEntries
-            : item.entries
-        : null;
-    if (!sourceEntries?.length) return null;
-    return sourceEntries.map((itemEntry) =>
-        cloneChangeLogEntryForHistoryAction(
-            itemEntry,
-            historyAction,
-            targetHistoryItemId,
-            timestamp,
-            windowId,
-            windowRoleLabel
-        )
-    );
-}
-
-function getEffectiveEmissionEntries(
-    changeLogEntries: ChangeLogEntry[]
-): ChangeLogEntry[] {
-    const semanticEntries = changeLogEntries.flatMap(
-        (entry) => entry.semanticChangeLogEntries ?? []
-    );
-    return semanticEntries.length ? semanticEntries : changeLogEntries;
-}
-
-type HistoryTarget = {
-    type: 'feature' | 'class' | 'prefix';
-    key: string;
-    label: string;
 };
 
 export type TransactionHistoryTarget = {
@@ -15047,6 +14710,34 @@ export class PatchSyncEngine {
     private _syncTopLevelFontKeyFromYDoc(key: string): boolean {
         if (!this._docView()) return false;
         if (key === 'glyphOrder') {
+            if (!this._isApplyingRemote) {
+                const fontRecord = this._docView() as Record<string, unknown>;
+                const glyphsProxy = fontRecord.glyphs;
+                if (
+                    Array.isArray(glyphsProxy) &&
+                    getRustDocHandle(glyphsProxy) !== null
+                ) {
+                    const liveCatalog =
+                        catalogFromCoreJson(fontRecord)?.glyphCatalog;
+                    const orderedGlyphNames =
+                        this._orderedGlyphNamesFromYDoc(liveCatalog);
+                    if (glyphsProxy.length === orderedGlyphNames.length) {
+                        let matches = true;
+                        for (let i = 0; i < orderedGlyphNames.length; i += 1) {
+                            const g = glyphsProxy[i] as
+                                { name?: unknown } | undefined;
+                            if (g?.name !== orderedGlyphNames[i]) {
+                                matches = false;
+                                break;
+                            }
+                        }
+                        if (matches) {
+                            fontRecord.glyphOrder = orderedGlyphNames;
+                            return false;
+                        }
+                    }
+                }
+            }
             this._syncAllGlyphsFromYDoc(false, {
                 preserveDormantExisting: true,
                 preserveLiveExisting: true
@@ -15529,23 +15220,33 @@ export class PatchSyncEngine {
      * The explicit rehydrate below is reserved for bootstrap and rebaseline,
      * never for an ordinary committed update.
      */
-    applyFullState(state: YjsUpdate): void {
+    applyFullState(state: YjsUpdate | readonly YjsUpdate[]): void {
         this._withGlyphModelRebuild('rebaseline', null, () =>
             this._applyFullState(state)
         );
     }
-    private _applyFullState(state: YjsUpdate): void {
+    private _applyFullState(state: YjsUpdate | readonly YjsUpdate[]): void {
         let applied = false;
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
-            applyUpdateWithIntegrity(
-                this.yDoc,
-                state,
-                FONT_CORE_DOCUMENT_ID,
-                SYSTEM_REMOTE_ORIGIN,
-                this._brokenScope
-            );
+            if (state instanceof Uint8Array) {
+                applyUpdateWithIntegrity(
+                    this.yDoc,
+                    state,
+                    FONT_CORE_DOCUMENT_ID,
+                    SYSTEM_REMOTE_ORIGIN,
+                    this._brokenScope
+                );
+            } else if (state.length > 0) {
+                applyUpdatesWithIntegrity(
+                    this.yDoc,
+                    state,
+                    FONT_CORE_DOCUMENT_ID,
+                    SYSTEM_REMOTE_ORIGIN,
+                    this._brokenScope
+                );
+            }
             this._stateLoadedDocumentIds.add(FONT_CORE_DOCUMENT_ID);
             this._rehydrateEntireFontJsonFromYDoc({
                 mergeExistingGlyphs: true
@@ -18499,7 +18200,7 @@ export class PatchSyncEngine {
     }
     private _deriveHistoryTarget(
         path: (string | number)[]
-    ): HistoryTarget | null {
+    ): TransactionHistoryTarget | null {
         if (!this._docView() || path[0] !== 'features' || path.length < 3)
             return null;
         const fontFeatures = (this._docView() as Unsafe).features;
@@ -21513,67 +21214,16 @@ export class PatchSyncEngine {
             window.windowRole?.isLinkedWindow?.() === true
                 ? 768 * 1024
                 : 4 * 1024 * 1024;
-        if (
-            this._changeLog.length <= MAX_CHANGE_LOG_ITEMS &&
-            this._changeLogApproxBytes <= MAX_CHANGE_LOG_BYTES
-        )
-            return;
-        // Only trim entries already emitted to local-update listeners so
-        // pending packet cursors stay intact, and never split a logical
-        // historyItemId group.
-        const maxTrimmable = this._lastLocalUpdateLogIndex;
-        let targetTrim = Math.max(
-            0,
-            this._changeLog.length - MAX_CHANGE_LOG_ENTRIES
+        const cut = computeChangeLogTrimCutoff(
+            this._changeLog,
+            this._changeLogApproxBytes,
+            this._lastLocalUpdateLogIndex,
+            {
+                maxItems: MAX_CHANGE_LOG_ITEMS,
+                maxEntries: MAX_CHANGE_LOG_ENTRIES,
+                maxBytes: MAX_CHANGE_LOG_BYTES
+            }
         );
-        // Count logical history items and approximate retained bytes from the
-        // end so multi-station / composite edits keep up to MAX_CHANGE_LOG_ITEMS
-        // undoable steps within the MAX_CHANGE_LOG_BYTES memory budget.
-        let itemCount = 0;
-        let changeItemCount = 0;
-        let retainedBytes = 0;
-        let lastItemId: string | null | undefined = undefined;
-        let itemCutoff = 0;
-        for (let i = this._changeLog.length - 1; i >= 0; i -= 1) {
-            const entry = this._changeLog[i];
-            const id = entry?.historyItemId ?? null;
-            const isHistoryControl =
-                entry?.historyAction === 'undo' ||
-                entry?.historyAction === 'redo';
-            if (id === null || id !== lastItemId) {
-                itemCount += 1;
-                if (!isHistoryControl) {
-                    changeItemCount += 1;
-                }
-                lastItemId = id;
-                if (itemCount > MAX_CHANGE_LOG_ITEMS) {
-                    itemCutoff = i + 1;
-                    break;
-                }
-            }
-            if (entry) {
-                retainedBytes += getChangeLogEntryApproxBytes(entry);
-                if (
-                    retainedBytes > MAX_CHANGE_LOG_BYTES &&
-                    changeItemCount > 1
-                ) {
-                    itemCutoff = i + 1;
-                    break;
-                }
-            }
-        }
-        targetTrim = Math.max(targetTrim, itemCutoff);
-        if (targetTrim <= 0) return;
-        let cut = Math.min(targetTrim, maxTrimmable);
-        if (cut <= 0) return;
-        const boundaryItemId = this._changeLog[cut]?.historyItemId;
-        if (boundaryItemId) {
-            while (
-                cut > 0 &&
-                this._changeLog[cut - 1]?.historyItemId === boundaryItemId
-            )
-                cut -= 1;
-        }
         if (cut <= 0) return;
         const trimmed = this._changeLog.splice(0, cut);
         for (const removed of trimmed) {
@@ -21593,41 +21243,24 @@ export class PatchSyncEngine {
         );
         this._historyGlyphNames = null;
         if (this._collaboratorTouches.length) {
-            const shifted: Array<{
-                seq: number;
-                path: string;
-                segments?: string[];
-                isBackground?: boolean;
-            }> = [];
-            for (const touch of this._collaboratorTouches) {
-                const nextSeq = touch.seq - cut;
-                if (nextSeq > 0) {
-                    shifted.push({
-                        seq: nextSeq,
-                        path: touch.path,
-                        segments: touch.segments,
-                        ...(touch.isBackground
-                            ? { isBackground: true }
-                            : undefined)
-                    });
-                }
-            }
-            this._collaboratorTouches = shifted;
+            this._collaboratorTouches = shiftCollaboratorTouchesAfterTrim(
+                this._collaboratorTouches,
+                cut
+            );
         }
         if (this._collaboratorDrawingSetTouches.length) {
-            const shifted: Array<{ seq: number; glyphName: string }> = [];
-            for (const touch of this._collaboratorDrawingSetTouches) {
-                const nextSeq = touch.seq - cut;
-                if (nextSeq > 0)
-                    shifted.push({ seq: nextSeq, glyphName: touch.glyphName });
-            }
-            this._collaboratorDrawingSetTouches = shifted;
+            this._collaboratorDrawingSetTouches =
+                shiftCollaboratorDrawingSetTouchesAfterTrim(
+                    this._collaboratorDrawingSetTouches,
+                    cut
+                );
         }
         this._sweepTombstonedDormantShards();
-        if (this._droppedCollaboratorTouchMaxSeq !== null) {
-            const nextSeq = this._droppedCollaboratorTouchMaxSeq - cut;
-            this._droppedCollaboratorTouchMaxSeq = nextSeq > 0 ? nextSeq : null;
-        }
+        this._droppedCollaboratorTouchMaxSeq =
+            shiftDroppedCollaboratorTouchSeqAfterTrim(
+                this._droppedCollaboratorTouchMaxSeq,
+                cut
+            );
     }
     private _appendChangeLogEntry(entry: ChangeLogEntry): void {
         const normalized = compactChangeLogEntryForStorage(

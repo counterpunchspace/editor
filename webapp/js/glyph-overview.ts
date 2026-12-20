@@ -269,11 +269,22 @@ class GlyphOverview extends GlyphOverviewView {
     public override setOutlinePaintAllowed(allowed: boolean): void {
         super.setOutlinePaintAllowed(allowed);
         if (allowed && !this.isOverviewHidden()) {
+            this.flushPendingHiddenGlyphSync();
             if (this.pendingHiddenFontModelSync) {
                 this.pendingHiddenFontModelSync = false;
                 this.onFontModelSyncBound();
             }
+            if (this.pendingHiddenPropertyPanelUpdate) {
+                this.pendingHiddenPropertyPanelUpdate = false;
+                this.updatePropertyPanel();
+            }
             this.flushPendingHiddenFullOutlineRender();
+            if (
+                this.pendingChangedGlyphs.size > 0 ||
+                this.pendingComponentDependentExpansionGlyphs.size > 0
+            ) {
+                this.schedulePendingChangedGlyphRefresh(true);
+            }
             if (this.needsFullViewportRepaint) {
                 this.scheduleViewportPaint();
             }

@@ -2016,41 +2016,54 @@ export class WindowSync {
                     'No font loaded for linked-window worker bootstrap'
                 );
             }
-            const documentSet = transferred.length
-                ? transferred
-                : fontManager?.buildWorkerSeedDocumentSet?.();
-            const seedState = transferred.length
-                ? null
-                : fontManager?.buildWorkerSeedYjsState?.();
-            if (!documentSet?.length && !seedState?.length) {
-                throw new Error(
-                    'Failed to build worker seed Yjs state for linked-window bootstrap'
-                );
-            }
-            if (this._destroyed) return;
-            fontManager?.recordFullFontCrossing?.();
-            if (documentSet?.length) {
-                if (typeof fontCompilation.seedWorkerDocumentSet === 'function')
-                    await fontCompilation.seedWorkerDocumentSet(documentSet);
-                else {
+            if (
+                fontCompilation.isSharedMemoryUnifiedMode?.() === true &&
+                typeof fontCompilation.seedWorkerFromSharedMemory === 'function'
+            ) {
+                if (this._destroyed) return;
+                await fontCompilation.seedWorkerFromSharedMemory();
+            } else {
+                const documentSet = transferred.length
+                    ? transferred
+                    : fontManager?.buildWorkerSeedDocumentSet?.();
+                const seedState = documentSet?.length
+                    ? null
+                    : fontManager?.buildWorkerSeedYjsState?.();
+                if (!documentSet?.length && !seedState?.length) {
+                    throw new Error(
+                        'Failed to build worker seed Yjs state for linked-window bootstrap'
+                    );
+                }
+                if (this._destroyed) return;
+                fontManager?.recordFullFontCrossing?.();
+                if (documentSet?.length) {
+                    if (
+                        typeof fontCompilation.seedWorkerDocumentSet ===
+                        'function'
+                    )
+                        await fontCompilation.seedWorkerDocumentSet(
+                            documentSet
+                        );
+                    else {
+                        await fontCompilation.sendMessage({
+                            type: 'seedYdoc',
+                            documents: documentSet.map(
+                                (document: {
+                                    documentId: string;
+                                    bytes: Uint8Array;
+                                }) => ({
+                                    documentId: document.documentId,
+                                    state: document.bytes
+                                })
+                            )
+                        });
+                    }
+                } else {
                     await fontCompilation.sendMessage({
                         type: 'seedYdoc',
-                        documents: documentSet.map(
-                            (document: {
-                                documentId: string;
-                                bytes: Uint8Array;
-                            }) => ({
-                                documentId: document.documentId,
-                                state: document.bytes
-                            })
-                        )
+                        state: seedState
                     });
                 }
-            } else {
-                await fontCompilation.sendMessage({
-                    type: 'seedYdoc',
-                    state: seedState
-                });
             }
         })()
             .then(() => {

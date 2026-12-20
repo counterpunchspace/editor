@@ -2118,13 +2118,17 @@ function recordMutationAndMarkDirty(
     kind: 'add' | 'remove',
     path: (string | number)[],
     value: unknown,
-    owner?: ModelBase
+    owner?: ModelBase,
+    alreadyCloned = false
 ): void {
     if (isModelRecordingSuppressed(owner)) return;
     const bridge = getPatchSyncEngine();
     const method = kind === 'add' ? 'recordAdd' : 'recordRemove';
     if (bridge && typeof (bridge as any)[method] === 'function') {
-        (bridge as any)[method](path, cloneForHistory(value));
+        (bridge as any)[method](
+            path,
+            alreadyCloned ? value : cloneForHistory(value)
+        );
         return;
     }
     markFontDirty();
@@ -2133,17 +2137,19 @@ function recordMutationAndMarkDirty(
 function recordAddAndMarkDirty(
     path: (string | number)[],
     value: unknown,
-    owner?: ModelBase
+    owner?: ModelBase,
+    alreadyCloned = false
 ): void {
-    recordMutationAndMarkDirty('add', path, value, owner);
+    recordMutationAndMarkDirty('add', path, value, owner, alreadyCloned);
 }
 
 function recordRemoveAndMarkDirty(
     path: (string | number)[],
     oldValue: unknown,
-    owner?: ModelBase
+    owner?: ModelBase,
+    alreadyCloned = false
 ): void {
-    recordMutationAndMarkDirty('remove', path, oldValue, owner);
+    recordMutationAndMarkDirty('remove', path, oldValue, owner, alreadyCloned);
 }
 
 function withBridgeTransaction<T>(
@@ -10785,6 +10791,77 @@ function remapFlatKerningPairKeys(
     return next;
 }
 
+function remapFlatKerningPairKeysIfChanged(
+    currentKerning: unknown,
+    replaceName: (name: string) => string
+): Record<string, number> | null {
+    if (!currentKerning || typeof currentKerning !== 'object') return null;
+    const entries = Object.entries(currentKerning as Record<string, unknown>);
+    if (entries.length === 0) return null;
+    let changed = false;
+    for (const [pair, value] of entries) {
+        if (typeof value !== 'number') {
+            changed = true;
+            break;
+        }
+        const separator = pair.indexOf(':');
+        if (separator < 0) {
+            if (replaceName(pair) !== pair) {
+                changed = true;
+                break;
+            }
+            continue;
+        }
+        const left = pair.slice(0, separator);
+        const right = pair.slice(separator + 1);
+        if (replaceName(left) !== left || replaceName(right) !== right) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return null;
+    const next = remapFlatKerningPairKeys(
+        flattenKerningMap(currentKerning),
+        replaceName
+    );
+    return isDeepEqual(currentKerning, next) ? null : next;
+}
+
+function filterKerningMapIfChanged(
+    currentKerning: unknown,
+    removedLeftKeys: ReadonlySet<string>,
+    removedRightKeys: ReadonlySet<string>
+): Record<string, number> | null {
+    if (!currentKerning || typeof currentKerning !== 'object') return null;
+    const entries = Object.entries(currentKerning as Record<string, unknown>);
+    if (entries.length === 0) return null;
+    let changed = false;
+    for (const [pair, value] of entries) {
+        if (typeof value !== 'number') {
+            changed = true;
+            break;
+        }
+        const separator = pair.indexOf(':');
+        if (separator < 0) {
+            changed = true;
+            break;
+        }
+        const left = pair.slice(0, separator);
+        const right = pair.slice(separator + 1);
+        if (removedLeftKeys.has(left) || removedRightKeys.has(right)) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return null;
+    const next = filterKerningMap(
+        currentKerning,
+        removedLeftKeys,
+        removedRightKeys
+    );
+    return isDeepEqual(currentKerning, next) ? null : next;
+}
+
 export function normalizeLegacyGlyphsRtlKerning(
     data: Babelfont.Font
 ): Babelfont.Font {
@@ -12371,19 +12448,16 @@ export class Font extends ModelBase {
                     }
                 );
                 for (const station of this.stations || []) {
-                    const currentKerning = station.kerning;
-                    const nextKerning = remapFlatKerningPairKeys(
-                        flattenKerningMap(currentKerning),
+                    const nextKerning = remapFlatKerningPairKeysIfChanged(
+                        station.kerning,
                         replaceName
                     );
-                    if (!isDeepEqual(currentKerning, nextKerning))
-                        station.kerning = nextKerning;
-                    const currentRtlKerning = station.kerning_rtl;
-                    const nextRtlKerning = remapFlatKerningPairKeys(
-                        flattenKerningMap(currentRtlKerning),
+                    if (nextKerning !== null) station.kerning = nextKerning;
+                    const nextRtlKerning = remapFlatKerningPairKeysIfChanged(
+                        station.kerning_rtl,
                         replaceName
                     );
-                    if (!isDeepEqual(currentRtlKerning, nextRtlKerning))
+                    if (nextRtlKerning !== null)
                         station.kerning_rtl = nextRtlKerning;
                 }
                 this._updateKerningGroups(
@@ -12400,13 +12474,21 @@ export class Font extends ModelBase {
                     replaceFeatureCode,
                     replaceFeatureCode
                 );
-                const glyphRenames = this._doc().glyphs.flatMap(
-                    (glyphData: Unsafe) => {
-                        const oldName = glyphData.name;
-                        const newName = renames.get(oldName);
-                        if (!newName) return [];
-                        return [{ oldName, newName }];
+                const docGlyphs = this._doc().glyphs;
+                const matchedRenames: Array<{
+                    index: number;
+                    oldName: string;
+                    newName: string;
+                }> = [];
+                for (const [oldName, newName] of renames) {
+                    const idx = this.findGlyphIndex(oldName);
+                    if (idx >= 0) {
+                        matchedRenames.push({ index: idx, oldName, newName });
                     }
+                }
+                matchedRenames.sort((a, b) => a.index - b.index);
+                const glyphRenames = matchedRenames.map(
+                    ({ oldName, newName }) => ({ oldName, newName })
                 );
                 if (isModelTrackChangesEnabled(this)) {
                     const renameBridge = getPatchSyncEngine();
@@ -12420,9 +12502,8 @@ export class Font extends ModelBase {
                         );
                     } else markFontDirty();
                 }
-                for (const glyphData of this._doc().glyphs) {
-                    const newName = renames.get(glyphData.name);
-                    if (newName) glyphData.name = newName;
+                for (const { index, newName } of matchedRenames) {
+                    docGlyphs[index].name = newName;
                 }
                 const rawGlyphOrder = (this._doc() as Unsafe).glyphOrder;
                 if (Array.isArray(rawGlyphOrder)) {
@@ -14035,7 +14116,7 @@ export class Font extends ModelBase {
             }
         });
         try {
-            recordAddAndMarkDirty(['glyphs', name], glyph.toJSON(), this);
+            recordAddAndMarkDirty(['glyphs', name], glyph.toJSON(), this, true);
         } catch (error) {
             this._doc().glyphs.splice(insertIndex, 1);
             this._glyphWrappers = null;
@@ -14200,23 +14281,20 @@ export class Font extends ModelBase {
                         this.second_kern_groups
                     );
                 for (const station of this.stations || []) {
-                    const currentKerning = station.kerning;
-                    const nextKerning = filterKerningMap(
-                        currentKerning,
+                    const nextKerning = filterKerningMapIfChanged(
+                        station.kerning,
                         removedLeftKeys,
                         removedRightKeys
                     );
-                    if (!isDeepEqual(currentKerning, nextKerning))
-                        station.kerning = nextKerning;
+                    if (nextKerning !== null) station.kerning = nextKerning;
                     // RTL kerning pairs use second_kern_groups on the first
                     // side and first_kern_groups on the second side.
-                    const currentRtlKerning = station.kerning_rtl;
-                    const nextRtlKerning = filterKerningMap(
-                        currentRtlKerning,
+                    const nextRtlKerning = filterKerningMapIfChanged(
+                        station.kerning_rtl,
                         removedRightKeys,
                         removedLeftKeys
                     );
-                    if (!isDeepEqual(currentRtlKerning, nextRtlKerning))
+                    if (nextRtlKerning !== null)
                         station.kerning_rtl = nextRtlKerning;
                 }
                 this._updateKerningGroups((groups) => {
@@ -14271,7 +14349,8 @@ export class Font extends ModelBase {
                         recordRemoveAndMarkDirty(
                             ['glyphs', entry.name],
                             entry.data,
-                            this
+                            this,
+                            true
                         );
                     }
                 } catch (error) {

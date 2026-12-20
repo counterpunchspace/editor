@@ -17,6 +17,7 @@ import {
     type WorkerReplayTarget
 } from './change-log';
 import { getRustDocHandle } from './rust-doc-store';
+import { cloneJsonValue } from './babelfont-model';
 
 export type CollaborationChangeDescriptor = {
     path: string;
@@ -624,5 +625,5 @@ function cloneValue<T>(value: T): T {
         return value;
     }
 
-    return JSON.parse(JSON.stringify(value)) as T;
+    return cloneJsonValue(value);
 }

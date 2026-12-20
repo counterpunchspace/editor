@@ -8,6 +8,10 @@ export type CommittedFontSeedSource = {
 export type SeedableFontCompiler = {
     initialize?: () => Promise<boolean>;
     workerDocCacheState?: { kind: string };
+    isSharedMemoryUnifiedMode?: () => boolean;
+    seedWorkerFromSharedMemory?: (options?: {
+        preserveLocalFont?: boolean;
+    }) => Promise<void>;
     seedWorkerDocumentSet?: (
         documents: EncodedFontShard[],
         options?: { preserveLocalFont?: boolean; skipInitAwait?: boolean }
@@ -39,27 +43,35 @@ export async function seedCompilerFromCommittedFont(
     }
 
     for (let attempt = 0; attempt < MAX_REBASELINE_RESEED_ATTEMPTS; attempt++) {
-        const documentSet = source.buildWorkerSeedDocumentSet?.() || null;
-        if (documentSet?.length) {
-            if (typeof compiler.seedWorkerDocumentSet !== 'function') {
-                throw new Error(messages.unavailable);
-            }
-            await compiler.seedWorkerDocumentSet(documentSet, {
-                skipInitAwait: true
-            });
+        if (
+            compiler.isSharedMemoryUnifiedMode?.() === true &&
+            typeof compiler.seedWorkerFromSharedMemory === 'function'
+        ) {
+            await compiler.seedWorkerFromSharedMemory();
         } else {
-            if (
-                typeof compiler.bootstrapWorkerCacheFromFontState !== 'function'
-            ) {
-                throw new Error(messages.unavailable);
+            const documentSet = source.buildWorkerSeedDocumentSet?.() || null;
+            if (documentSet?.length) {
+                if (typeof compiler.seedWorkerDocumentSet !== 'function') {
+                    throw new Error(messages.unavailable);
+                }
+                await compiler.seedWorkerDocumentSet(documentSet, {
+                    skipInitAwait: true
+                });
+            } else {
+                if (
+                    typeof compiler.bootstrapWorkerCacheFromFontState !==
+                    'function'
+                ) {
+                    throw new Error(messages.unavailable);
+                }
+                const state = source.buildWorkerSeedYjsState?.();
+                if (!state?.length) {
+                    throw new Error(messages.noSnapshot);
+                }
+                await compiler.bootstrapWorkerCacheFromFontState(state, {
+                    skipInitAwait: true
+                });
             }
-            const state = source.buildWorkerSeedYjsState?.();
-            if (!state?.length) {
-                throw new Error(messages.noSnapshot);
-            }
-            await compiler.bootstrapWorkerCacheFromFontState(state, {
-                skipInitAwait: true
-            });
         }
         // CW-230: A concurrent CT-186 `resetWorkerDocumentTracking()` (e.g.
         // `font-core` rebaseline/reconnect or multi-glyph rename) cleanly

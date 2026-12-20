@@ -1502,9 +1502,11 @@ fn build_trap_geometry_on_contours(
         }
     }
 
-    // CW-274: For any forced bystander whose pocket key had no pocket emitted in this
-    // station, still emit the span-preserving collapsed bystander slot so VF topology
-    // matches across all stations.
+    // CW-274 / CW-285: For any forced bystander whose pocket key had no pocket emitted in this
+    // station, collect & deterministically sort by `(c_idx, s_idx, key)` and assign `k` disjoint
+    // sub-intervals inside `(0.1..0.9)` when multiple absent forced bystanders target the same
+    // segment, so VF topology matches across all stations without overlapping intervals.
+    let mut absent_forced_by_seg: BTreeMap<(usize, usize), Vec<&TrapKey>> = BTreeMap::new();
     for (key, c_idx, s_idx) in forced_bystanders {
         if pockets.iter().any(|p| &p.key == key) {
             continue;
@@ -1515,17 +1517,35 @@ fn build_trap_geometry_on_contours(
         if seg.is_degenerate() {
             continue;
         }
-        let t0 = 0.35;
-        let t1 = 0.65;
-        let (_, rem) = seg.split(t0);
-        let (mid, _) = rem.split((t1 - t0) / (1.0 - t0));
-        let q1 = seg.eval(t0);
-        let q2 = seg.eval(t1);
-        edits.entry((*c_idx, *s_idx)).or_default().push((
-            t0,
-            t1,
-            vec![Seg::line(q1, q1), mid, Seg::line(q2, q2)],
-        ));
+        absent_forced_by_seg
+            .entry((*c_idx, *s_idx))
+            .or_default()
+            .push(key);
+    }
+    for ((c_idx, s_idx), mut keys) in absent_forced_by_seg {
+        keys.sort();
+        let seg = &contours[c_idx][s_idx];
+        let k = keys.len();
+        for idx in 0..k {
+            let (t0, t1) = if k == 1 {
+                (0.35, 0.65)
+            } else {
+                let slot_w = 0.8 / (k as f64);
+                let start = 0.1 + (idx as f64) * slot_w;
+                let a = start + slot_w * 0.15;
+                let b = start + slot_w * 0.85;
+                (a, b)
+            };
+            let (_, rem) = seg.split(t0);
+            let (mid, _) = rem.split((t1 - t0) / (1.0 - t0).max(1e-9));
+            let q1 = seg.eval(t0);
+            let q2 = seg.eval(t1);
+            edits.entry((c_idx, s_idx)).or_default().push((
+                t0,
+                t1,
+                vec![Seg::line(q1, q1), mid, Seg::line(q2, q2)],
+            ));
+        }
     }
 
     // Splice sorted edits into each segment via De Casteljau subdivision
@@ -1537,12 +1557,21 @@ fn build_trap_geometry_on_contours(
                 new_c.push(*seg);
                 continue;
             };
-            seg_edits.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // CW-285: Tie-break equal `t0` by `t1` so point edits at `t0 == 1.0` stay ordered
+            // cleanly after any interval ending at `t1 == 1.0`.
+            seg_edits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
             let mut cur_seg = Some(*seg);
             let mut cur_t0 = 0.0f64;
 
             for (mut t0, t1, mid_segs) in seg_edits {
-                let Some(cs) = cur_seg else { break };
+                let Some(cs) = cur_seg else {
+                    // CW-285: Trailing point edits at `(1.0, 1.0)` (e.g. collapsed vertex inktrap
+                    // after a bystander edit ending at `t1 = 1.0`) must still be emitted!
+                    if t0 >= 1.0 - 1e-5 && t1 >= 1.0 - 1e-5 {
+                        new_c.extend(mid_segs);
+                    }
+                    continue;
+                };
                 // CW-278: Skip non-point intervals already consumed by an earlier edit
                 // so `cur_t0` remains strictly monotonic and never rewinds backward.
                 if t1 > t0 && t1 <= cur_t0 + 1e-5 {
@@ -1562,8 +1591,11 @@ fn build_trap_geometry_on_contours(
                 };
                 new_c.extend(mid_segs);
                 if t1 >= 1.0 - 1e-5 {
+                    // CW-285: Do not `break` — set `cur_seg = None` and keep iterating so
+                    // trailing `(1.0, 1.0)` point edits still emit `mid_segs`.
                     cur_seg = None;
-                    break;
+                    cur_t0 = 1.0;
+                    continue;
                 }
                 let loc_t1 = ((t1 - t0) / (1.0 - t0).max(1e-9)).clamp(0.0, 1.0);
                 let (_, tail) = rem.split(loc_t1);
@@ -2493,6 +2525,76 @@ mod tests {
         assert!(
             compat.compatible,
             "CW-276: bystander endpoint-in-pocket branch must stay VF-compatible with interior/forced branches"
+        );
+    }
+
+    #[test]
+    fn cw285_multiple_absent_forced_bystanders_and_trailing_point_edit_preserve_vf_topology() {
+        // 1. Two absent forced bystanders targeting the same segment `(0, 0)` must receive
+        //    2 disjoint sub-intervals inside (0.1..0.9) and emit 1 + 2*4 = 9 segments total
+        //    (instead of colliding at (0.35, 0.65) and dropping the second bystander).
+        let bar = poly_path(&[
+            (0.0, 0.0),
+            (400.0, 0.0),
+            (400.0, 100.0),
+            (0.0, 100.0),
+        ]);
+        let contours = vec![path_to_segs(&bar).unwrap()];
+        let polys = vec![contour_to_poly(&contours[0])];
+        let params = EffectiveInktrapParams {
+            angle_threshold: 80.0,
+            max_depth: 35.0,
+            max_cap_width: 14.0,
+            max_entry_length: 48.0,
+        };
+        let mut forced: HashSet<(TrapKey, usize, usize)> = HashSet::new();
+        forced.insert((TrapKey::Vertex { c: 1, s_in: 0, s_out: 1 }, 0, 0));
+        forced.insert((TrapKey::Vertex { c: 1, s_in: 2, s_out: 3 }, 0, 0));
+        let (out_multi, _) = build_trap_geometry_on_contours(
+            &contours,
+            &polys,
+            &[],
+            &HashSet::new(),
+            &forced,
+            params,
+        );
+        // Original contour had 4 segments; segment 0 expanded from 1 -> 9 (+8 segments) => 12 total.
+        assert_eq!(
+            out_multi[0].len(),
+            12,
+            "CW-285: 2 absent forced bystanders on same segment must emit 2 disjoint 4-seg expansions"
+        );
+
+        // 2. Trailing `(1.0, 1.0)` collapsed vertex inktrap edit on segment 0 must NOT be dropped
+        //    when segment 0 also has a bystander edit ending at `t1 = 1.0`.
+        let mut active = HashSet::new();
+        active.insert(TrapKey::Vertex { c: 0, s_in: 0, s_out: 1 });
+        // Station A: no bystander, only collapsed vertex edit at (0, 0)/(0, 1) -> seg 0 gains +2, seg 1 gains +1 => 7 segs.
+        let (out_a, _) = build_trap_geometry_on_contours(
+            &contours,
+            &polys,
+            &[],
+            &active,
+            &HashSet::new(),
+            params,
+        );
+        assert_eq!(out_a[0].len(), 7);
+
+        // Station B: forced bystander on seg 0 (+4 segs) AND collapsed vertex at (0, 0)/(0, 1) (+3 segs) => 11 segs.
+        let mut forced_one = HashSet::new();
+        forced_one.insert((TrapKey::Vertex { c: 1, s_in: 0, s_out: 1 }, 0, 0));
+        let (out_b, _) = build_trap_geometry_on_contours(
+            &contours,
+            &polys,
+            &[],
+            &active,
+            &forced_one,
+            params,
+        );
+        assert_eq!(
+            out_b[0].len(),
+            11,
+            "CW-285: trailing (1.0, 1.0) vertex edit must still emit after bystander on same segment"
         );
     }
 }

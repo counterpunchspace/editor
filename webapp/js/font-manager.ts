@@ -6721,13 +6721,25 @@ class FontManager {
                 );
             }
         }
-        const documentSet = window.patchSyncEngine?.encodeDocumentSet?.();
-        const bridgeState = documentSet?.length
+        if (!fontCompilation) {
+            this.quarantineWorkerMirror(reason);
+            throw new Error(
+                `Cannot rebuild the compile worker’s documents without the editor’s documents (${reason}).`
+            );
+        }
+        const useSharedMemoryRecovery =
+            fontCompilation.isSharedMemoryUnifiedMode?.() === true;
+        const documentSet = useSharedMemoryRecovery
             ? null
-            : window.patchSyncEngine?.encodeBridgeState?.();
+            : window.patchSyncEngine?.encodeDocumentSet?.();
+        const bridgeState =
+            useSharedMemoryRecovery || documentSet?.length
+                ? null
+                : window.patchSyncEngine?.encodeBridgeState?.();
         if (
-            (!documentSet?.length && !bridgeState?.length) ||
-            !fontCompilation
+            !useSharedMemoryRecovery &&
+            !documentSet?.length &&
+            !bridgeState?.length
         ) {
             this.quarantineWorkerMirror(reason);
             throw new Error(
@@ -6735,11 +6747,13 @@ class FontManager {
             );
         }
         try {
-            const recovery = documentSet?.length
-                ? fontCompilation.seedWorkerDocumentSet(documentSet)
-                : fontCompilation.seedWorkerYDocFromState(
-                      bridgeState as Uint8Array
-                  );
+            const recovery = useSharedMemoryRecovery
+                ? fontCompilation.seedWorkerFromSharedMemory()
+                : documentSet?.length
+                  ? fontCompilation.seedWorkerDocumentSet(documentSet)
+                  : fontCompilation.seedWorkerYDocFromState(
+                        bridgeState as Uint8Array
+                    );
             const { epoch: seedEpoch, replaceEpoch: seedReplaceEpoch } =
                 fontCompilation.workerDocCacheState;
             await fontCompilation.trackWorkerDocumentSync(recovery);

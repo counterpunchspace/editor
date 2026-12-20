@@ -569,6 +569,7 @@ export async function overviewTileDigest(
         skipFixedOutlines?: boolean;
         deferFixedOutlinesUntilClean?: boolean;
         onlyFixedOutlines?: boolean;
+        awaitCleanMs?: number;
     }
 ): Promise<{ staleNames: string[]; outlinesHash: string | null }> {
     const raw = await collectBinaryFacts(page, {
@@ -579,7 +580,8 @@ export async function overviewTileDigest(
             skipFixedOutlines: options?.skipFixedOutlines === true,
             deferFixedOutlinesUntilClean:
                 options?.deferFixedOutlinesUntilClean === true,
-            onlyFixedOutlines: options?.onlyFixedOutlines === true
+            onlyFixedOutlines: options?.onlyFixedOutlines === true,
+            awaitCleanMs: options?.awaitCleanMs ?? 0
         }
     });
     return raw.tiles ?? { staleNames: [], outlinesHash: null };
@@ -1277,19 +1279,82 @@ export async function settleLiveAndReadWindowCollabWorkAndMeta(
         includeLive?: boolean;
         wantMainMeta?: boolean;
         settleLiveFirst?: boolean;
+        awaitSettledMs?: number;
     } = {}
 ): Promise<{
     unsettledLive: string[];
     meta: WindowCollabWorkAndMeta | null;
 }> {
     return page.evaluate(
-        async ({ includeLive, wantMainMeta, settleLiveFirst }) => {
+        async ({
+            includeLive,
+            wantMainMeta,
+            settleLiveFirst,
+            awaitSettledMs
+        }) => {
             const w = window as any;
             const plugin = w.cloudPlugin;
             const session = plugin?._liveSession;
             if (settleLiveFirst) {
-                const unsettledLive: string[] =
+                let unsettledLive: string[] =
                     (await session?.settleLiveDocuments?.()) ?? [];
+                if (unsettledLive.length > 0 && awaitSettledMs > 0) {
+                    // FS-49: Wait in-page for live sockets to settle, woken by
+                    // `cloudConnectionStatusChanged` with a 15ms fallback interval.
+                    unsettledLive = await new Promise<string[]>((resolve) => {
+                        let done = false;
+                        let inFlight = false;
+                        let rerun = false;
+                        let latest = unsettledLive;
+                        const finish = (items: string[]) => {
+                            if (done) return;
+                            done = true;
+                            window.removeEventListener(
+                                'cloudConnectionStatusChanged',
+                                trigger
+                            );
+                            clearInterval(pollTimer);
+                            clearTimeout(timeoutTimer);
+                            resolve(items);
+                        };
+                        const runCheck = async () => {
+                            if (done) return;
+                            if (inFlight) {
+                                rerun = true;
+                                return;
+                            }
+                            inFlight = true;
+                            try {
+                                latest =
+                                    (await session?.settleLiveDocuments?.()) ??
+                                    [];
+                                if (latest.length === 0) {
+                                    finish(latest);
+                                    return;
+                                }
+                            } finally {
+                                inFlight = false;
+                            }
+                            if (rerun && !done) {
+                                rerun = false;
+                                void runCheck();
+                            }
+                        };
+                        const trigger = () => {
+                            void runCheck();
+                        };
+                        window.addEventListener(
+                            'cloudConnectionStatusChanged',
+                            trigger
+                        );
+                        const pollTimer = setInterval(trigger, 15);
+                        const timeoutTimer = setTimeout(
+                            () => finish(latest),
+                            Math.max(100, awaitSettledMs)
+                        );
+                        trigger();
+                    });
+                }
                 if (unsettledLive.length > 0) {
                     return { unsettledLive, meta: null };
                 }
@@ -1358,7 +1423,8 @@ export async function settleLiveAndReadWindowCollabWorkAndMeta(
         {
             includeLive: options.includeLive === true,
             wantMainMeta: options.wantMainMeta === true,
-            settleLiveFirst: options.settleLiveFirst !== false
+            settleLiveFirst: options.settleLiveFirst !== false,
+            awaitSettledMs: options.awaitSettledMs ?? 0
         }
     );
 }

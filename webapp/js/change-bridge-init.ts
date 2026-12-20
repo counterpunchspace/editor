@@ -967,36 +967,8 @@ export function recomposeCollaboratorCascade(
     if (!fontModel || !sources.length) return [];
     const sourceKeys = new Set(sources.map(cascadeTargetKey));
     const sourceGlyphNames = new Set(sources.map((s) => s.glyphName));
-    const readDrawingData = (drawing: any): unknown => {
-        if (!drawing) return null;
-        // A drawing that cannot be read throws; reading it as absent would
-        // hide a cascade change.
-        return typeof drawing.toJSON === 'function'
-            ? drawing.toJSON()
-            : drawing;
-    };
     // What the cascade may change, as it is now.
     const candidates = collectDependentGlyphNames(fontModel, sourceGlyphNames);
-    const readDrawingStationId = (
-        drawing: { station?: string | { master?: string } } | null | undefined
-    ): string | null => {
-        const stationRef = drawing?.station;
-        if (typeof stationRef === 'string') return stationRef;
-        return typeof stationRef?.master === 'string'
-            ? stationRef.master
-            : null;
-    };
-    const sourceLayerIds = new Set(sources.map((s) => s.layerId));
-    const sourceStationIds = new Set<string>();
-    let hasUnscopedSource = false;
-    for (const source of sources) {
-        const sourceDrawing = fontModel
-            .findGlyph?.(source.glyphName)
-            ?.findDrawingById?.(source.layerId);
-        const stationId = readDrawingStationId(sourceDrawing);
-        if (stationId) sourceStationIds.add(stationId);
-        else hasUnscopedSource = true;
-    }
     // PM-299: Zero-clone, coordinate-exact streaming dual FNV-1a digest over
     // the drawing's mutable fields (width, shapes/transforms/nodes, anchors,
     // guides, format_specific). Avoids `cloneJsonValue(drawing.toJSON())` deep
@@ -1712,18 +1684,34 @@ export function createRemoteCascadePreviewHost(
             // The preview was recomposed from the base as this window had it
             // then; the base may have changed since without recomposing it.
             // Write what the cascade makes now, not the old preview.
-            const written = bridge.writeLivePreviewDrawings(
-                recomposeForSettle(bridge, targets, sources, stillPending)
+            const toWrite = recomposeForSettle(
+                bridge,
+                targets,
+                sources,
+                stillPending
             );
-            // The rest already match the documents.
-            const unchanged = targets.filter(
-                (target) =>
-                    !written.some(
-                        (done) =>
-                            done.glyphName === target.glyphName &&
-                            done.layerId === target.layerId
-                    )
+            const written = bridge.writeLivePreviewDrawings(toWrite);
+            // CT-151: Revert every drawing touched during preview or settle
+            // recomposition (deduplicated union of `targets` and `toWrite`)
+            // that was not written and is not still pending, so skipped
+            // `builtOnWritten` drawings never strand model drift.
+            const writtenKeys = new Set(written.map(cascadeTargetKey));
+            const stillPendingKeys = new Set(
+                stillPending.map(cascadeTargetKey)
             );
+            const seenUnchangedKeys = new Set<string>();
+            const unchanged: CascadeDrawingTarget[] = [];
+            for (const candidate of [...targets, ...toWrite]) {
+                const key = cascadeTargetKey(candidate);
+                if (
+                    writtenKeys.has(key) ||
+                    stillPendingKeys.has(key) ||
+                    seenUnchangedKeys.has(key)
+                )
+                    continue;
+                seenUnchangedKeys.add(key);
+                unchanged.push(candidate);
+            }
             if (unchanged.length) revert(unchanged);
             return written;
         },
@@ -3460,6 +3448,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     type PendingUnifiedWorkerBatch = {
         seen: number;
         count: number;
+        hasActionableShard: boolean;
         lastUpdate: Uint8Array;
         lastDocumentId?: string;
         lastGlyphDocumentId?: string;
@@ -3570,6 +3559,11 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         const batch = pendingUnifiedWorkerBatches.get(batchId);
         if (!batch) return null;
         pendingUnifiedWorkerBatches.delete(batchId);
+        if (!batch.hasActionableShard) {
+            const done = Promise.resolve();
+            batch.resolveCompletion(done);
+            return done;
+        }
         const effectiveDocumentId = batch.metaChanged
             ? undefined
             : (batch.lastGlyphDocumentId ?? batch.lastDocumentId);
@@ -3586,15 +3580,102 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         batch.resolveCompletion(tracked);
         return tracked;
     };
+    const ensurePendingUnifiedWorkerBatch = (
+        uiBatch: CommittedUiBatch,
+        update: Uint8Array,
+        documentId: string | undefined,
+        hasActionableShard: boolean
+    ): PendingUnifiedWorkerBatch => {
+        let batch = pendingUnifiedWorkerBatches.get(uiBatch.id);
+        if (!batch) {
+            let resolveCompletion!: (p: Promise<void>) => void;
+            const completionPromise = new Promise<void>((resolve, reject) => {
+                resolveCompletion = (p) => {
+                    void p.then(resolve, reject);
+                };
+            });
+            // Prevent unhandled rejection when no caller awaits this batch.
+            completionPromise.catch(() => undefined);
+            batch = {
+                seen: 0,
+                count: uiBatch.count,
+                hasActionableShard,
+                lastUpdate: update,
+                lastDocumentId: documentId,
+                changedGlyphs: new Set(),
+                nonGlyphChangeHints: new Set(),
+                drawingTargets: new Map(),
+                glyphRenames: [],
+                invalidateLayoutClosure: false,
+                metaChanged: false,
+                allLocal: true,
+                microtaskScheduled: false,
+                completionPromise,
+                resolveCompletion
+            };
+            pendingUnifiedWorkerBatches.set(uiBatch.id, batch);
+        }
+        return batch;
+    };
     bridge.setYjsWorkerCallback(
         (update, changeLogEntries, documentId, options) => {
-            // PM-263 / PM-294: In shared-memory unified mode, `font-deps` and
-            // `catalog:N` shards are cloud projections never read by the
-            // compile worker; short-circuit before computing hints or calling
-            // `emitWorkerYjsUpdate`, bumping sparse topology only for non-local
-            // updates (remote catalog updates may change sparse residency).
+            const isSharedMemoryUnified =
+                fontCompilation.isSharedMemoryUnifiedMode?.() === true;
+            // PM-312: Handle multi-document rename batches BEFORE the
+            // `font-deps`/`catalog:N` short-circuit so a rename batch whose
+            // final shard is a catalog/deps document never drops worker sync.
+            if (options?.renameBatch === 'partial') {
+                latestWorkerForward = Promise.resolve();
+                return;
+            }
+            if (options?.renameBatch === 'last') {
+                if (isSharedMemoryUnified) {
+                    const changedGlyphs = deriveGlyphNamesFromPaths(
+                        changeLogEntries.map((e) => e.path).filter(Boolean)
+                    );
+                    const glyphRenames = changeLogEntries.flatMap(
+                        (entry) => entry.glyphRenames
+                    );
+                    latestWorkerForward = emitWorkerYjsUpdate({
+                        update,
+                        changedGlyphs,
+                        nonGlyphChangeHints: ['top-level:glyphOrder'],
+                        drawingTargets: [],
+                        glyphRenames,
+                        invalidateLayoutClosure: true,
+                        documentId: undefined,
+                        skipRestingCheck: options?.origin === 'local'
+                    });
+                } else {
+                    const reseeded =
+                        window.fontManager?.reseedWorkerFromBridge?.(
+                            'multi-document glyph rename commit'
+                        ) ?? Promise.resolve(false);
+                    latestWorkerForward = trackWorkerForward(
+                        reseeded,
+                        'Failed to reseed the compile worker after a multi-document glyph rename'
+                    );
+                    if (
+                        typeof fullFontCompilation.resetWorkerDocumentTracking ===
+                        'function'
+                    )
+                        fullFontCompilation.resetWorkerDocumentTracking();
+                    else
+                        fullFontCompilation.setWorkerCacheDocumentReady?.(
+                            false
+                        );
+                }
+                window.fontManager?.bumpSparseTopologyVersion?.();
+                return;
+            }
+            // PM-263 / PM-294 / PM-312: In shared-memory unified mode,
+            // `font-deps` and `catalog:N` shards are cloud projections never
+            // read by the compile worker; short-circuit before computing hints
+            // or calling `emitWorkerYjsUpdate`, while still accounting for the
+            // shard in `pendingUnifiedWorkerBatches` so `canPipelineCompile`
+            // stays true.
             if (
-                fontCompilation.isSharedMemoryUnifiedMode?.() === true &&
+                isSharedMemoryUnified &&
                 (documentId === FONT_DEPS_DOCUMENT_ID ||
                     (typeof documentId === 'string' &&
                         catalogBucketOfDocument(documentId) !== null))
@@ -3604,32 +3685,34 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     bridge.hasSparseWorkingSet?.() === true
                 )
                     window.fontManager?.bumpSparseTopologyVersion?.();
+                const shortCircuitUiBatch = options?.uiBatch;
+                if (shortCircuitUiBatch && shortCircuitUiBatch.count > 1) {
+                    const batch = ensurePendingUnifiedWorkerBatch(
+                        shortCircuitUiBatch,
+                        update,
+                        documentId,
+                        false
+                    );
+                    batch.seen += 1;
+                    if (options?.origin !== 'local') batch.allLocal = false;
+                    if (batch.seen >= batch.count) {
+                        latestWorkerForward =
+                            flushUnifiedWorkerBatch(shortCircuitUiBatch.id) ??
+                            Promise.resolve();
+                    } else {
+                        latestWorkerForward = batch.completionPromise;
+                        if (!batch.microtaskScheduled) {
+                            batch.microtaskScheduled = true;
+                            const batchId = shortCircuitUiBatch.id;
+                            queueMicrotask(() => {
+                                if (window.patchSyncEngine !== bridge) return;
+                                flushUnifiedWorkerBatch(batchId);
+                            });
+                        }
+                    }
+                    return;
+                }
                 latestWorkerForward = Promise.resolve();
-                return;
-            }
-            // The worker validates a rename against every renamed shard at once,
-            // so a multi-document rename commit reseeds it from the bridge once
-            // all of the commit's packets exist.
-            if (options?.renameBatch === 'partial') {
-                latestWorkerForward = Promise.resolve();
-                return;
-            }
-            if (options?.renameBatch === 'last') {
-                const reseeded =
-                    window.fontManager?.reseedWorkerFromBridge?.(
-                        'multi-document glyph rename commit'
-                    ) ?? Promise.resolve(false);
-                latestWorkerForward = trackWorkerForward(
-                    reseeded,
-                    'Failed to reseed the compile worker after a multi-document glyph rename'
-                );
-                if (
-                    typeof fullFontCompilation.resetWorkerDocumentTracking ===
-                    'function'
-                )
-                    fullFontCompilation.resetWorkerDocumentTracking();
-                else fullFontCompilation.setWorkerCacheDocumentReady?.(false);
-                window.fontManager?.bumpSparseTopologyVersion?.();
                 return;
             }
             // Extract affected glyph names from the change-log entries so Rust can
@@ -3674,41 +3757,14 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             // Y.Docs and read SHARED_ACTIVE_FONT directly. Coalesce multi-shard
             // uiBatch commits into a single worker sync + mirror invalidation.
             const uiBatch = options?.uiBatch;
-            if (
-                fontCompilation.isSharedMemoryUnifiedMode?.() === true &&
-                uiBatch &&
-                uiBatch.count > 1
-            ) {
-                let batch = pendingUnifiedWorkerBatches.get(uiBatch.id);
-                if (!batch) {
-                    let resolveCompletion!: (p: Promise<void>) => void;
-                    const completionPromise = new Promise<void>(
-                        (resolve, reject) => {
-                            resolveCompletion = (p) => {
-                                void p.then(resolve, reject);
-                            };
-                        }
-                    );
-                    // Prevent unhandled rejection when no caller awaits this batch.
-                    completionPromise.catch(() => undefined);
-                    batch = {
-                        seen: 0,
-                        count: uiBatch.count,
-                        lastUpdate: update,
-                        lastDocumentId: documentId,
-                        changedGlyphs: new Set(),
-                        nonGlyphChangeHints: new Set(),
-                        drawingTargets: new Map(),
-                        glyphRenames: [],
-                        invalidateLayoutClosure: false,
-                        metaChanged: false,
-                        allLocal: true,
-                        microtaskScheduled: false,
-                        completionPromise,
-                        resolveCompletion
-                    };
-                    pendingUnifiedWorkerBatches.set(uiBatch.id, batch);
-                }
+            if (isSharedMemoryUnified && uiBatch && uiBatch.count > 1) {
+                const batch = ensurePendingUnifiedWorkerBatch(
+                    uiBatch,
+                    update,
+                    documentId,
+                    true
+                );
+                batch.hasActionableShard = true;
                 batch.seen += 1;
                 batch.lastUpdate = update;
                 batch.lastDocumentId = documentId;

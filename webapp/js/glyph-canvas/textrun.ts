@@ -112,8 +112,8 @@ export type SpaceKeyPreviewState =
     | { kind: 'preview-active' }
     | { kind: 'typed-before-release' };
 
-const MAX_EXPLICIT_GLYPH_OUTLINE_CACHE = 256;
-const MAX_HB_GLYPH_OUTLINE_CACHE = 512;
+const MAX_EXPLICIT_GLYPH_OUTLINE_CACHE = 64;
+const MAX_HB_GLYPH_OUTLINE_CACHE = 128;
 
 export class TextRunEditor {
     featuresManager: FeaturesManager;
@@ -2636,7 +2636,10 @@ export class TextRunEditor {
 
     private resolveGlyphAdvanceFromModel(
         glyphName: string,
-        options?: { preferLiveDrawingData?: boolean; tryMatchingDrawing?: boolean }
+        options?: {
+            preferLiveDrawingData?: boolean;
+            tryMatchingDrawing?: boolean;
+        }
     ): number | null {
         const glyphCanvas = window.glyphCanvas;
         const outlineEditor = glyphCanvas?.outlineEditor;

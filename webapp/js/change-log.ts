@@ -985,7 +985,7 @@ function deriveHistoryItemUndoScope(item: MutableHistoryStackItem): UndoScope {
     if (item.hasGlyphUndoScope) {
         return 'glyph';
     }
-    if (item.drawingIdSet.size !== 1) {
+    if ((item.drawingIdSet?.size ?? 0) !== 1) {
         return 'glyph';
     }
     return 'layer';
@@ -1028,7 +1028,9 @@ function stripMutableHistoryItem(
     // COMPILATION_EDIT_POLICY.md.
     item.touchedPaths = [...item.touchedPathSet];
     item.historyTargetKeys = [...item.historyTargetKeySet];
-    item.workerReplayTargets = [...item.workerReplayTargetMap.values()];
+    item.workerReplayTargets = item.workerReplayTargetMap
+        ? [...item.workerReplayTargetMap.values()]
+        : [];
 
     const {
         glyphNameSet: _glyphNameSet,
@@ -1050,12 +1052,12 @@ function stripMutableHistoryItem(
 
 type MutableHistoryStackItem = HistoryStackItem & {
     glyphNameSet: Set<string>;
-    drawingIdSet: Set<string>;
+    drawingIdSet: Set<string> | null;
     touchedPathSet: Set<string>;
-    touchedDrawingKeySet: Set<string>;
+    touchedDrawingKeySet: Set<string> | null;
     scopeKeys: Set<string>;
     historyTargetKeySet: Set<string>;
-    workerReplayTargetMap: Map<string, WorkerReplayTarget>;
+    workerReplayTargetMap: Map<string, WorkerReplayTarget> | null;
     hasFontUndoScope: boolean;
     hasGlyphUndoScope: boolean;
     hasNonLayerUndoScope: boolean;
@@ -1180,25 +1182,52 @@ export function isSnapshotRootPath(path: string): boolean {
  * on the other). Snapshot roots only replay objects (null/undefined means
  * absent): metadata-only drawing packets carry label strings there instead.
  */
+function compactJsonFirstNonWhitespaceChar(
+    value: CompactReplayJsonValue
+): string {
+    const s = value.__cpCompactJson;
+    for (let i = 0; i < s.length; i += 1) {
+        const ch = s.charCodeAt(i);
+        if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) {
+            return s[i];
+        }
+    }
+    return '';
+}
+
 export function isReplayableHistoryEntry(entry: ChangeLogEntry): boolean {
-    const oldValue = historyReplayValue(entry, 'undo');
-    const newValue = historyReplayValue(entry, 'redo');
+    const rawOld = entry.replayOldValue ?? entry.oldValue;
+    const rawNew = entry.replayNewValue ?? entry.newValue;
     if (entry.op === 'add') {
-        return newValue !== undefined;
+        return rawNew !== undefined;
     }
     if (entry.op === 'remove') {
-        return oldValue !== undefined;
+        return rawOld !== undefined;
     }
     if (isSnapshotRootPath(entry.path)) {
-        const isSnapshot = (value: unknown) =>
-            value === undefined || value === null || typeof value === 'object';
+        const isSnapshot = (value: unknown): boolean => {
+            if (value === undefined || value === null) return true;
+            if (isCompactReplayJsonValue(value)) {
+                const first = compactJsonFirstNonWhitespaceChar(value);
+                return first === '{' || first === '[' || first === 'n';
+            }
+            return typeof value === 'object';
+        };
+        const isNonNullSnapshot = (value: unknown): boolean => {
+            if (value === undefined || value === null) return false;
+            if (isCompactReplayJsonValue(value)) {
+                const first = compactJsonFirstNonWhitespaceChar(value);
+                return first === '{' || first === '[';
+            }
+            return Boolean(value);
+        };
         return (
-            isSnapshot(oldValue) &&
-            isSnapshot(newValue) &&
-            (!!oldValue || !!newValue)
+            isSnapshot(rawOld) &&
+            isSnapshot(rawNew) &&
+            (isNonNullSnapshot(rawOld) || isNonNullSnapshot(rawNew))
         );
     }
-    return oldValue !== undefined || newValue !== undefined;
+    return rawOld !== undefined || rawNew !== undefined;
 }
 
 function processHistoryEntry(
@@ -1223,12 +1252,12 @@ function processHistoryEntry(
                 undoSurfaceAffinity: entry.undoSurfaceAffinity ?? null,
                 touchedPaths: [],
                 glyphNameSet: new Set<string>(),
-                drawingIdSet: new Set<string>(),
+                drawingIdSet: null,
                 touchedPathSet: new Set<string>(),
-                touchedDrawingKeySet: new Set<string>(),
+                touchedDrawingKeySet: null,
                 scopeKeys: new Set<string>(),
                 historyTargetKeySet: new Set<string>(),
-                workerReplayTargetMap: new Map<string, WorkerReplayTarget>(),
+                workerReplayTargetMap: null,
                 hasFontUndoScope: false,
                 hasGlyphUndoScope: false,
                 hasNonLayerUndoScope: false,
@@ -1284,7 +1313,10 @@ function processHistoryEntry(
             item.undoSurfaceAffinity = entry.undoSurfaceAffinity;
         }
         if (entryGlyphName) item.glyphNameSet.add(entryGlyphName);
-        if (entryDrawingId) item.drawingIdSet.add(entryDrawingId);
+        if (entryDrawingId) {
+            if (!item.drawingIdSet) item.drawingIdSet = new Set<string>();
+            item.drawingIdSet.add(entryDrawingId);
+        }
         if (!item.originatingGlyphName && !item.originatingLayerId) {
             if (entry.originatingGlyphName && entry.originatingLayerId) {
                 item.originatingGlyphName = entry.originatingGlyphName;
@@ -1301,7 +1333,11 @@ function processHistoryEntry(
             entryGlyphName,
             entryDrawingId
         );
-        if (touchedDrawingKey) item.touchedDrawingKeySet.add(touchedDrawingKey);
+        if (touchedDrawingKey) {
+            if (!item.touchedDrawingKeySet)
+                item.touchedDrawingKeySet = new Set<string>();
+            item.touchedDrawingKeySet.add(touchedDrawingKey);
+        }
         if (entry.historyTargetKey) {
             item.historyTargetKeySet.add(entry.historyTargetKey);
         }
@@ -1312,8 +1348,16 @@ function processHistoryEntry(
                 target.glyphName,
                 target.layerId
             );
-            if (targetKey && !item.workerReplayTargetMap.has(targetKey)) {
-                item.workerReplayTargetMap.set(targetKey, target);
+            if (targetKey) {
+                if (!item.workerReplayTargetMap) {
+                    item.workerReplayTargetMap = new Map<
+                        string,
+                        WorkerReplayTarget
+                    >();
+                }
+                if (!item.workerReplayTargetMap.has(targetKey)) {
+                    item.workerReplayTargetMap.set(targetKey, target);
+                }
             }
         }
         if (entry.undoScope === 'font') {
@@ -1611,7 +1655,7 @@ function historyItemTouchesCanvasDrawing(
         return true;
     }
     const touchKey = getDrawingTouchKey(glyphName, drawingId);
-    return !!touchKey && item.touchedDrawingKeySet.has(touchKey);
+    return !!touchKey && item.touchedDrawingKeySet?.has(touchKey) === true;
 }
 
 function historyItemMatchesCanvasSurface(

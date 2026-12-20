@@ -3072,6 +3072,7 @@ export class CloudAdapter {
         );
         if (options.framed) {
             let appliedBytes = 0;
+            let stateApplied = true;
             try {
                 if (updatesToApply.length > 0) {
                     if (!this._bridge) {
@@ -3080,19 +3081,31 @@ export class CloudAdapter {
                             'a sync page arrived with no document to apply it to'
                         );
                     }
-                    this._applyServerStateToBridge(
+                    stateApplied = this._applyServerStateToBridge(
                         updatesToApply.length === 1
                             ? updatesToApply[0]
                             : updatesToApply
                     );
-                    for (const part of updatesToApply)
-                        appliedBytes += part.length;
+                    if (stateApplied !== false) {
+                        for (const part of updatesToApply)
+                            appliedBytes += part.length;
+                    }
                 }
             } catch (err) {
                 this._failDocument(toError(err), 'sync-page-failed');
                 return;
             }
+            if (stateApplied === false) return;
             this._markInitialServerStateApplied();
+            // CT-148 / CT-149: Advance `_appliedLogId` right after bridge apply
+            // succeeds (before worker reseed) so a transient worker-rebaseline
+            // failure never replays already-applied rows on reconnect.
+            if (
+                options.throughLogId !== null &&
+                Number.isInteger(options.throughLogId) &&
+                options.throughLogId > 0
+            )
+                this._advanceAppliedLogId(options.throughLogId);
             if (
                 appliedBytes > 0 &&
                 this._documentId === FONT_CORE_DOCUMENT_ID
@@ -3108,12 +3121,6 @@ export class CloudAdapter {
                         return;
                 }
             }
-            if (
-                options.throughLogId !== null &&
-                Number.isInteger(options.throughLogId) &&
-                options.throughLogId > 0
-            )
-                this._advanceAppliedLogId(options.throughLogId);
         } else {
             if (held && updates.length === 0) {
                 if (!this._applyHeldPartOrFail(held)) return;
@@ -3812,13 +3819,7 @@ export class CloudAdapter {
         // before `applyFullState` advances `font-core` without emitting
         // `yjsWorkerCallback` (CT-331).
         window.fullFontCompilation?.resetWorkerDocumentTracking?.();
-        if (update instanceof Uint8Array) {
-            bridge.applyFullState(update);
-        } else if (typeof bridge.applyDocumentCatchUp === 'function') {
-            bridge.applyDocumentCatchUp(this._documentId, update);
-        } else {
-            for (const part of update) bridge.applyFullState(part);
-        }
+        bridge.applyFullState(update);
         reapplyUnsent((row) => {
             bridge.mergeRemoteUpdates?.([row.update]);
         });
@@ -3861,7 +3862,8 @@ export class CloudAdapter {
         }
         if (!this._bridge) return false;
         try {
-            this._applyServerStateToBridge(update);
+            const stateApplied = this._applyServerStateToBridge(update);
+            if (stateApplied === false) return false;
             if (!triggerWorkerReseed()) return false;
             this._markInitialServerStateApplied();
             console.log(
@@ -3902,21 +3904,33 @@ export class CloudAdapter {
         }
         let seedWork: Promise<void>;
         if (fontCompilation.isInitialized) {
-            const seed = this._encodeWorkerBridgeSeed();
-            if (!seed) {
-                this._workerRebaselineState = {
-                    kind: 'idle',
-                    syncGeneration,
-                    needsVisibleRebaseline
-                };
-                fontCompilation.setWorkerCacheDocumentReady?.(false);
-                this._setStatus('error', 'Cloud worker rebaseline failed');
-                console.warn(
-                    'Unable to rebuild Rust worker state after cloud server sync: missing bridge Yjs state'
-                );
-                return false;
+            if (
+                fontCompilation.isSharedMemoryUnifiedMode?.() === true &&
+                typeof fontCompilation.seedWorkerFromSharedMemory === 'function'
+            ) {
+                seedWork = this._sendSharedMemoryWorkerSeed();
+            } else {
+                const seed = this._encodeWorkerBridgeSeed();
+                if (!seed) {
+                    this._workerRebaselineState = {
+                        kind: 'idle',
+                        syncGeneration,
+                        needsVisibleRebaseline
+                    };
+                    fontCompilation.setWorkerCacheDocumentReady?.(false);
+                    this._clearInitialSyncTimeout();
+                    this._closeForReconnect(
+                        'worker-rebaseline-failed',
+                        'error',
+                        'Cloud worker rebaseline failed'
+                    );
+                    console.warn(
+                        'Unable to rebuild Rust worker state after cloud server sync: missing bridge Yjs state'
+                    );
+                    return false;
+                }
+                seedWork = this._sendWorkerBridgeSeed(seed);
             }
-            seedWork = this._sendWorkerBridgeSeed(seed);
         } else {
             seedWork =
                 this._seedWorkerFromBridgeOnceInitialized(syncGeneration);
@@ -3995,6 +4009,13 @@ export class CloudAdapter {
             // A newer sync (or teardown) owns the worker now.
             return;
         }
+        if (
+            fontCompilation.isSharedMemoryUnifiedMode?.() === true &&
+            typeof fontCompilation.seedWorkerFromSharedMemory === 'function'
+        ) {
+            await this._sendSharedMemoryWorkerSeed();
+            return;
+        }
         const seed = this._encodeWorkerBridgeSeed();
         if (!seed) {
             throw new Error(
@@ -4021,6 +4042,19 @@ export class CloudAdapter {
               null);
         if (!documentSet.length && !seedState?.length) return null;
         return { documentSet, seedState };
+    }
+    private async _sendSharedMemoryWorkerSeed(): Promise<void> {
+        const fontCompilation = window.fontCompilation;
+        if (!fontCompilation?.seedWorkerFromSharedMemory) return;
+        const fontManager = window.fontManager as
+            | (typeof window.fontManager & {
+                  acknowledgeWorkerBridgeReseed?: () => void;
+              })
+            | undefined;
+        await fontCompilation.seedWorkerFromSharedMemory();
+        if (typeof fontManager?.acknowledgeWorkerBridgeReseed === 'function')
+            fontManager.acknowledgeWorkerBridgeReseed();
+        else fontCompilation.setWorkerCacheDocumentReady?.(true);
     }
     private async _sendWorkerBridgeSeed(seed: {
         documentSet: Array<{ documentId: string; bytes: Uint8Array }>;
@@ -4067,8 +4101,11 @@ export class CloudAdapter {
             window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         const fontCompilation = window.fontCompilation;
         if (!fontCompilation?.isInitialized || !this._bridge) return;
-        const seed = this._encodeWorkerBridgeSeed();
-        if (!seed) {
+        const useSharedMemory =
+            fontCompilation.isSharedMemoryUnifiedMode?.() === true &&
+            typeof fontCompilation.seedWorkerFromSharedMemory === 'function';
+        const seed = useSharedMemory ? null : this._encodeWorkerBridgeSeed();
+        if (!useSharedMemory && !seed) {
             console.warn(
                 `CloudAdapter: skipping worker reseed after ${reason}: missing bridge Yjs state`
             );
@@ -4077,7 +4114,11 @@ export class CloudAdapter {
         this._pendingWorkerReseed = false;
         const syncGeneration = this._workerRebaselineState.syncGeneration;
         const needsVisibleRebaseline = this.needsVisibleRebaseline;
-        const syncPromise = this._sendWorkerBridgeSeed(seed).catch((error) => {
+        const syncPromise = (
+            useSharedMemory
+                ? this._sendSharedMemoryWorkerSeed()
+                : this._sendWorkerBridgeSeed(seed!)
+        ).catch((error) => {
             fontCompilation.setWorkerCacheDocumentReady?.(false);
             console.warn(
                 `CloudAdapter: failed to reseed Rust worker after ${reason}`,
