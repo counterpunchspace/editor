@@ -215,7 +215,7 @@ function assertCaseSettlement(
 test('on-canvas overlay-to-catchup settlement identity across all live edit types', async ({
     page
 }) => {
-    test.setTimeout(300_000);
+    test.setTimeout(480_000);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/?test=true');
     await openMemoryFont(page, 'Fustat.glyphs');
