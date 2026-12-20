@@ -39023,33 +39023,41 @@ test.describe('cloud collaboration fuzz', () => {
                                 const m1 =
                                     glyph?.findDrawingByStationId?.('M1') ??
                                     glyph?.findDrawingById?.('M1');
-                                if (!m1 || !w.fontManager) return;
-                                const raw = JSON.parse(
-                                    JSON.stringify(m1.toJSON())
+                                const m2 =
+                                    glyph?.findDrawingByStationId?.('M2') ??
+                                    glyph?.findDrawingById?.('M2');
+                                if (!m1 || !m2 || !w.fontManager) return;
+                                const explicitDrawingData = [m1, m2].map(
+                                    (d) => {
+                                        const raw = JSON.parse(
+                                            JSON.stringify(d.toJSON())
+                                        );
+                                        raw.shapes = Array.isArray(raw.shapes)
+                                            ? raw.shapes
+                                            : [];
+                                        raw.shapes.push({
+                                            reference: '_fh131.helper',
+                                            transform: [1, 0, 0, 1, 20, 20]
+                                        });
+                                        return {
+                                            glyphName: 'l',
+                                            layerId: d.id,
+                                            layerData: raw
+                                        };
+                                    }
                                 );
-                                raw.shapes = Array.isArray(raw.shapes)
-                                    ? raw.shapes
-                                    : [];
-                                raw.shapes.push({
-                                    reference: '_fh131.helper',
-                                    transform: [1, 0, 0, 1, 20, 20]
-                                });
+                                const layerTargets = [m1, m2].map((d) => ({
+                                    glyphName: 'l',
+                                    layerId: d.id
+                                }));
                                 await w.fontManager.stageLiveDragPreviewFromModel(
-                                    [{ glyphName: 'l', layerId: m1.id }],
+                                    layerTargets,
                                     m1.id,
                                     {
                                         dispatchGlyphChanged: false,
                                         fuseWithNextCompile: true,
-                                        layerTargets: [
-                                            { glyphName: 'l', layerId: m1.id }
-                                        ],
-                                        explicitDrawingData: [
-                                            {
-                                                glyphName: 'l',
-                                                layerId: m1.id,
-                                                layerData: raw
-                                            }
-                                        ]
+                                        layerTargets,
+                                        explicitDrawingData
                                     }
                                 );
                                 w.fontManager.currentFont?.requestRecompileWithoutDataChange?.(
