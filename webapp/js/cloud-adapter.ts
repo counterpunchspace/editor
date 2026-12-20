@@ -3932,6 +3932,7 @@ export class CloudAdapter {
             } else {
                 const seed = this._encodeWorkerBridgeSeed();
                 if (!seed) {
+                    this._pendingWorkerReseed = true;
                     this._workerRebaselineState = {
                         kind: 'idle',
                         syncGeneration,
@@ -3959,8 +3960,17 @@ export class CloudAdapter {
             if (this._workerRebaselineState.syncGeneration !== syncGeneration)
                 this._scheduleCurrentWorkerBridgeSyncRecovery();
             else {
+                // CT-157: Retain `_pendingWorkerReseed` and close for reconnect
+                // so a failed async worker reseed retries on reconnect even when
+                // `_appliedLogId` already advanced to `throughLogId`.
+                this._pendingWorkerReseed = true;
                 fontCompilation.setWorkerCacheDocumentReady?.(false);
-                this._setStatus('error', 'Cloud worker rebaseline failed');
+                this._clearInitialSyncTimeout();
+                this._closeForReconnect(
+                    'worker-rebaseline-failed',
+                    'error',
+                    'Cloud worker rebaseline failed'
+                );
             }
             console.warn(
                 'Failed to rebuild Rust worker state after cloud server sync',
