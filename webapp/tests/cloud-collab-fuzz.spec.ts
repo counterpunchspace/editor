@@ -41868,6 +41868,7 @@ test.describe('cloud collaboration fuzz', () => {
                         w.__fh138OrigWorkerCb = bridge._yjsWorkerCallback;
                         bridge._yjsWorkerCallback = function (
                             update: unknown,
+                            entries: unknown,
                             docId: unknown,
                             meta: any,
                             ...rest: unknown[]
@@ -41888,6 +41889,7 @@ test.describe('cloud collaboration fuzz', () => {
                             return w.__fh138OrigWorkerCb.call(
                                 this,
                                 update,
+                                entries,
                                 docId,
                                 meta,
                                 ...rest
