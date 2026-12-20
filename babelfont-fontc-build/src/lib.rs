@@ -4688,7 +4688,9 @@ fn drop_incompatible_paths_in_layer_group(
             let Some(other_path) = glyph.layers[idx].paths().nth(path_index) else {
                 return true;
             };
-            if first_path.nodes.len() != other_path.nodes.len() {
+            if first_path.closed != other_path.closed
+                || first_path.nodes.len() != other_path.nodes.len()
+            {
                 return true;
             }
             first_path

@@ -1664,14 +1664,11 @@ fn drawing_station_id(layer: &Layer) -> Option<&str> {
 fn is_interpolating_foreground(layer: &Layer) -> bool {
     !layer.is_background
         && !layer.is_feature_variation()
-        && match &layer.master {
-            LayerType::DefaultForMaster(_) => true,
-            LayerType::AssociatedWithMaster(_) => layer
+        && (matches!(layer.master, LayerType::DefaultForMaster(_))
+            || layer
                 .location
                 .as_ref()
-                .is_some_and(|loc| loc.iter().next().is_some()),
-            LayerType::FreeFloating => false,
-        }
+                .is_some_and(|loc| loc.iter().next().is_some()))
 }
 
 /// Apply automatic inktraps to a single drawing's already-expanded `Path` shapes.
@@ -2704,5 +2701,64 @@ mod tests {
             let t2: Vec<_> = p2.nodes.iter().map(|n| n.nodetype).collect();
             assert_eq!(t1, t2, "CW-289: contour {ci} must remain VF-compatible across M1 and M2");
         }
+    }
+
+    #[test]
+    fn cw289b_free_floating_drawing_with_location_syncs_with_base_masters() {
+        let mut g = Glyph::new("p");
+        let make_l = |x_corner: f64, y_corner: f64| -> Shape {
+            Shape::Path(Path {
+                id: None,
+                nodes: vec![
+                    Node { id: None, x: 420.0, y: 0.0, nodetype: NodeType::Line, smooth: false, format_specific: Default::default() },
+                    Node { id: None, x: 720.0, y: 0.0, nodetype: NodeType::Line, smooth: false, format_specific: Default::default() },
+                    Node { id: None, x: 720.0, y: 180.0, nodetype: NodeType::Line, smooth: false, format_specific: Default::default() },
+                    Node { id: None, x: x_corner, y: y_corner, nodetype: NodeType::Line, smooth: false, format_specific: Default::default() },
+                    Node { id: None, x: 480.0, y: 460.0, nodetype: NodeType::Line, smooth: false, format_specific: Default::default() },
+                    Node { id: None, x: 420.0, y: 460.0, nodetype: NodeType::Line, smooth: false, format_specific: Default::default() },
+                ],
+                closed: true,
+                format_specific: Default::default(),
+            })
+        };
+        let mut l1 = Layer::new(600.0);
+        l1.id = Some("M1".into());
+        l1.master = LayerType::DefaultForMaster("M1".into());
+        l1.shapes.push(make_l(560.0, 180.0));
+
+        let mut l2 = Layer::new(600.0);
+        l2.id = Some("M2".into());
+        l2.master = LayerType::DefaultForMaster("M2".into());
+        l2.shapes.push(make_l(560.0, 300.0));
+
+        let mut free = Layer::new(600.0);
+        free.id = Some("free-500".into());
+        free.master = LayerType::FreeFloating;
+        let mut loc = babelfont::DesignLocation::new();
+        loc.insert(babelfont::Tag::new(b"wght"), babelfont::DesignCoord::new(500.0));
+        free.location = Some(loc);
+        free.shapes.push(make_l(560.0, 290.0));
+
+        g.layers = vec![l1, l2, free];
+        let cfg = InktrapConfig {
+            enabled: true,
+            angle_threshold: 110.0,
+            depth: 35.0,
+            end_cap_width: 16.0,
+            entry_length: None,
+            stations: Default::default(),
+        };
+        apply_inktraps_to_glyph(&mut g, &cfg);
+
+        let types: Vec<Vec<NodeType>> = g
+            .layers
+            .iter()
+            .map(|ly| match &ly.shapes[0] {
+                Shape::Path(p) => p.nodes.iter().map(|n| n.nodetype).collect(),
+                _ => panic!("expected path"),
+            })
+            .collect();
+        assert_eq!(types[0], types[1], "M1 and M2 must match");
+        assert_eq!(types[0], types[2], "CW-289b: FreeFloating drawing with location must stay VF-compatible with M1/M2");
     }
 }
