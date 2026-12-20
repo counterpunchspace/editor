@@ -40377,8 +40377,8 @@ test.describe('cloud collaboration fuzz', () => {
                 if (adieresisId) {
                     let releaseCalled = false;
                     const fh128LinkedPages = [
-                        { label: 'L1', page: linkedPage },
-                        { label: 'L2', page: inviteeLinkedPage }
+                        { label: 'L1', page: windows[1].page },
+                        { label: 'L2', page: windows[4].page }
                     ] as const;
                     try {
                         // FH-128 (CT-140): instrument L1 and L2 before FH-121's
