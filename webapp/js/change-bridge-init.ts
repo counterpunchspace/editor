@@ -1082,7 +1082,10 @@ export function recomposeCollaboratorCascade(
         visit(raw.format_specific ?? d.format_specific, 0);
         return `${h1.toString(16)}:${h2.toString(16)}`;
     };
-    const beforeDigests = new Map<string, string>();
+    const beforeDigests = new Map<
+        string,
+        { target: CascadeDrawingTarget; digest: string }
+    >();
     for (const glyphName of candidates) {
         if (
             sourceGlyphNames.has(glyphName) ||
@@ -1093,17 +1096,14 @@ export function recomposeCollaboratorCascade(
             []) {
             const drawingId = (drawing as { id?: string })?.id;
             if (!drawingId) continue;
-            if (!hasUnscopedSource && !sourceLayerIds.has(drawingId)) {
-                const stationId = readDrawingStationId(
-                    drawing as { station?: string | { master?: string } }
-                );
-                if (stationId && !sourceStationIds.has(stationId)) continue;
-            }
-            const targetKey = cascadeTargetKey({
+            const target: CascadeDrawingTarget = {
                 glyphName,
                 layerId: drawingId
+            };
+            beforeDigests.set(cascadeTargetKey(target), {
+                target,
+                digest: hashCascadeDrawing(drawing)
             });
-            beforeDigests.set(targetKey, hashCascadeDrawing(drawing));
         }
     }
     const tracing = isCollabTraceOn();
@@ -1141,6 +1141,25 @@ export function recomposeCollaboratorCascade(
             }
         }
     }
+    // CT-147: `rebuildAutomaticCompositesForGlyphs` / `recomputeMetricsKeys`
+    // can rebuild other stations of a dependent glyph (e.g. `a_o/M1` while
+    // previewing `a/M2`) using stale sibling components before those siblings
+    // catch up, without including those off-station drawings in
+    // `closure.recomposeTargets`. Revert any such untracked mutation back to
+    // the Y.Doc immediately so it can never strand as permanent model drift.
+    const strayMutated: CascadeDrawingTarget[] = [];
+    for (const [key, entry] of beforeDigests) {
+        if (recomposed.has(key)) continue;
+        const afterDrawing = fontModel
+            .findGlyph?.(entry.target.glyphName)
+            ?.findDrawingById?.(entry.target.layerId);
+        if (hashCascadeDrawing(afterDrawing) !== entry.digest) {
+            strayMutated.push(entry.target);
+        }
+    }
+    if (strayMutated.length) {
+        bridge.revertLivePreviewDrawings?.(strayMutated);
+    }
     const changed = [...recomposed.values()].filter((target) => {
         if (!isGlyphResidentInBridge(bridge, target.glyphName)) return false;
         const key = cascadeTargetKey(target);
@@ -1149,8 +1168,9 @@ export function recomposeCollaboratorCascade(
             ?.findDrawingById?.(target.layerId);
         // A drawing the snapshot missed is kept: better a preview that
         // reverts to the documents than a change nobody tracks.
-        if (!beforeDigests.has(key)) return true;
-        return beforeDigests.get(key) !== hashCascadeDrawing(afterDrawing);
+        const beforeEntry = beforeDigests.get(key);
+        if (!beforeEntry) return true;
+        return beforeEntry.digest !== hashCascadeDrawing(afterDrawing);
     });
     if (sourceDrawingsBefore) {
         // A source drawing that changed here was rewritten from this
