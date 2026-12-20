@@ -277,4 +277,46 @@ describe('Cycle 41 Wave 1 — Peak Commit/Undo/Redo & P1 Bugfixes', () => {
         expect(result).toBe(false);
         expect(getDrawingSpy).not.toHaveBeenCalled();
     });
+
+    test('CT-163: _seedLinkedWorker seeds from shared memory even when fontCompilation is already initialized and fontManager.currentFont is still null', async () => {
+        const { WindowSync } = require('../js/window-sync');
+        const ws = Object.create(WindowSync.prototype);
+        ws._destroyed = false;
+        ws._fullStateBootstrap = {
+            kind: 'receiving',
+            generation: 1,
+            seedDocuments: [],
+            promise: Promise.resolve(),
+            resolve: jest.fn(),
+            reject: jest.fn()
+        };
+        ws._setFullStateBootstrap = (next) => {
+            ws._fullStateBootstrap = next;
+        };
+        ws._resolveFullStateBootstrap = jest.fn(() => {
+            ws._fullStateBootstrap = { kind: 'applied' };
+        });
+
+        const seedFromSharedMemory = jest.fn(async () => undefined);
+        const prevFontCompilation = window.fontCompilation;
+        const prevFontManager = window.fontManager;
+        window.fontCompilation = {
+            isInitialized: true,
+            isSharedMemoryUnifiedMode: () => true,
+            seedWorkerFromSharedMemory: seedFromSharedMemory,
+            setWorkerCacheDocumentReady: jest.fn()
+        };
+        window.fontManager = { currentFont: null };
+
+        try {
+            ws._seedLinkedWorker();
+            await new Promise((r) => setTimeout(r, 0));
+            expect(seedFromSharedMemory).toHaveBeenCalledTimes(1);
+            expect(ws._resolveFullStateBootstrap).toHaveBeenCalledWith(null);
+            expect(ws._fullStateBootstrap.kind).toBe('applied');
+        } finally {
+            window.fontCompilation = prevFontCompilation;
+            window.fontManager = prevFontManager;
+        }
+    });
 });

@@ -2015,11 +2015,6 @@ export class WindowSync {
                 this._fullStateBootstrap.kind === 'receiving'
             )
                 this._fullStateBootstrap.seedDocuments = [];
-            if (!transferred.length && !fontManager?.currentFont) {
-                throw new Error(
-                    'No font loaded for linked-window worker bootstrap'
-                );
-            }
             if (
                 fontCompilation.isSharedMemoryUnifiedMode?.() === true &&
                 typeof fontCompilation.seedWorkerFromSharedMemory === 'function'
@@ -2027,6 +2022,11 @@ export class WindowSync {
                 if (this._destroyed) return;
                 await fontCompilation.seedWorkerFromSharedMemory();
             } else {
+                if (!transferred.length && !fontManager?.currentFont) {
+                    throw new Error(
+                        'No font loaded for linked-window worker bootstrap'
+                    );
+                }
                 const documentSet = transferred.length
                     ? transferred
                     : fontManager?.buildWorkerSeedDocumentSet?.();
