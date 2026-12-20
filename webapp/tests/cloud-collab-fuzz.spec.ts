@@ -16212,6 +16212,10 @@ test.describe('cloud collaboration fuzz', () => {
                             core._queueInboundUpdate.bind(core);
                         const origSeedWorker =
                             fc.seedWorkerDocumentSet.bind(fc);
+                        const origSeedShared =
+                            typeof fc.seedWorkerFromSharedMemory === 'function'
+                                ? fc.seedWorkerFromSharedMemory.bind(fc)
+                                : null;
 
                         const stats = {
                             pagesReceived: 0,
@@ -16240,6 +16244,9 @@ test.describe('cloud collaboration fuzz', () => {
                             core._sendFollowupSyncRequest = origSendFollowup;
                             core._queueInboundUpdate = origQueueInbound;
                             fc.seedWorkerDocumentSet = origSeedWorker;
+                            if (origSeedShared) {
+                                fc.seedWorkerFromSharedMemory = origSeedShared;
+                            }
                             delete w.__fuzzReleaseFollowupSync;
                             delete w.__fuzzRestorePagedSyncHooks;
                             delete w.__fuzzPagedSyncStats;
@@ -16281,16 +16288,27 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                             return origQueueInbound(msg);
                         };
-                        fc.seedWorkerDocumentSet = function (
-                            ...args: unknown[]
-                        ) {
+                        const recordWorkerReseed = () => {
                             if (stats.sawHasMoreTrue && !stats.sawFinalPage) {
                                 stats.workerReseedsWhileHasMore += 1;
                             } else if (stats.sawFinalPage) {
                                 stats.workerReseedsAfterFinalPage += 1;
                             }
+                        };
+                        fc.seedWorkerDocumentSet = function (
+                            ...args: unknown[]
+                        ) {
+                            recordWorkerReseed();
                             return origSeedWorker(...args);
                         };
+                        if (origSeedShared) {
+                            fc.seedWorkerFromSharedMemory = function (
+                                ...args: unknown[]
+                            ) {
+                                recordWorkerReseed();
+                                return origSeedShared(...args);
+                            };
+                        }
                         return true;
                     });
                     expect(
