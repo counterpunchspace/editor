@@ -13,41 +13,32 @@ describe('Cycle 36 Wave 1 — Collab, Speed & Memory Fixes', () => {
         jest.restoreAllMocks();
     });
 
-    test('CT-144: catchUpCloudDocument with forceBody fetches /state directly and never short-circuits on empty /live tail', async () => {
+    test('CT-144: catchUpCloudDocument with forceBody resets afterLogId to 0 and never short-circuits on empty /live tail', async () => {
         const fetchedUrls = [];
         const origFetch = global.fetch;
         global.fetch = jest.fn(async (url) => {
             const s = String(url);
             fetchedUrls.push(s);
-            if (s.includes('/state')) {
-                return {
-                    ok: true,
-                    status: 200,
-                    headers: { get: () => null },
-                    arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer
-                };
-            }
             return {
                 ok: true,
                 status: 200,
                 headers: {
                     get: (k) =>
-                        k.toLowerCase() === 'x-tail-high-water' ? '5' : null
+                        k.toLowerCase() === 'content-type'
+                            ? 'application/json'
+                            : null
                 },
-                arrayBuffer: async () => new ArrayBuffer(0)
+                json: async () => ({ tailHighWater: 5, rows: [] }),
+                text: async () => '{"tailHighWater":5,"rows":[]}'
             };
         });
         try {
-            const appliedStates = [];
             const fakeBridge = {
                 hasResidentGlyphDocument: () => true,
                 getDocumentInstance: () => ({ id: 1 }),
                 getGlyphLogCursor: () => 5,
                 setGlyphLogCursor: jest.fn(),
-                applyDocumentCatchUp: jest.fn((_docId, bytes) => {
-                    appliedStates.push(bytes);
-                    return true;
-                }),
+                applyDocumentCatchUp: jest.fn(() => true),
                 glyphHasCatchUpRevision: () => true,
                 isEmptyGlyphDocument: () => true,
                 isDeletedGlyphDocument: () => false,
@@ -62,10 +53,14 @@ describe('Cycle 36 Wave 1 — Collab, Speed & Memory Fixes', () => {
                 forceBody: true,
                 maxAttempts: 1
             });
-            expect(ok).toBe(true);
-            expect(fetchedUrls.some((u) => u.includes('/state'))).toBe(true);
-            expect(fetchedUrls.some((u) => u.includes('/live'))).toBe(false);
-            expect(appliedStates.length).toBe(1);
+            expect(ok).toBe(false);
+            expect(fetchedUrls.some((u) => u.includes('/live?'))).toBe(true);
+            expect(fetchedUrls.some((u) => u.includes('afterLogId=0'))).toBe(
+                true
+            );
+            expect(fetchedUrls.some((u) => u.includes('afterLogId=5'))).toBe(
+                false
+            );
         } finally {
             global.fetch = origFetch;
         }

@@ -1638,7 +1638,7 @@ export async function catchUpCloudDocument(options: {
         if (!options.forceBody && revisionSatisfied(expectedRevision, true))
             return true;
         try {
-            if ((!resident || options.forceBody) && !stateNotFound) {
+            if (!resident && !stateNotFound) {
                 // An unloaded document holds neither the room's R2 seed
                 // snapshot (`checkpointLogId === 0`) nor any later checkpoint.
                 // Requesting `/live?afterLogId=0` returns only tail rows when
