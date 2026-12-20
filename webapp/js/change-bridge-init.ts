@@ -3134,6 +3134,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             );
             let touchedComponentRefs = false;
             let touchedMetricsKeyMetadata = false;
+            let touchedDrawingSet = false;
             const isDrawingContentOnly =
                 flatEntries.length > 0 &&
                 flatEntries.every((entry) => {
@@ -3152,11 +3153,19 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                         !segs[1]
                     )
                         return false;
+                    // PM-347: Allow drawing add/remove on existing glyphs in
+                    // place (invalidating the glyph's drawing wrapper cache)
+                    // instead of triggering a full Font.fromData() rebuild.
                     if (
                         segs.length === 4 &&
                         (entry.op === 'add' || entry.op === 'remove')
-                    )
-                        return false;
+                    ) {
+                        if (!prevModel.findGlyph(String(segs[1]))) return false;
+                        touchedDrawingSet = true;
+                        touchedComponentRefs = true;
+                        touchedMetricsKeyMetadata = true;
+                        return true;
+                    }
                     if (changesComponentReferences(entry))
                         touchedComponentRefs = true;
                     return true;
@@ -3165,6 +3174,16 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 const changedGlyphNames = collectChangedGlyphNamesFromEntries(
                     options.syncedEntries
                 );
+                if (touchedDrawingSet) {
+                    for (const name of changedGlyphNames) {
+                        const glyph = prevModel.findGlyph(name) as
+                            | ({
+                                  _evictDrawingWrappersCache?: () => void;
+                              } & ReturnType<typeof prevModel.findGlyph>)
+                            | undefined;
+                        glyph?._evictDrawingWrappersCache?.();
+                    }
+                }
                 if (touchedMetricsKeyMetadata) {
                     prevModel.invalidateMetricsKeyDependencyEntries?.();
                 }
@@ -3206,7 +3225,12 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 }
                 window.dispatchEvent(
                     new CustomEvent('fontModelSync', {
-                        detail: { drawingContentOnly: true }
+                        detail: {
+                            drawingContentOnly: true,
+                            ...(touchedDrawingSet
+                                ? { drawingSetChanged: true }
+                                : {})
+                        }
                     })
                 );
                 return;

@@ -1328,7 +1328,14 @@ function processHistoryEntry(
                 item.originatingLayerId = entryDrawingId;
             }
         }
+        const prevTouchedPathSize = item.touchedPathSet.size;
         item.touchedPathSet.add(entry.path);
+        if (
+            item.touchedPathSet.size !== prevTouchedPathSize &&
+            item.touchedPaths.length
+        ) {
+            item.touchedPaths = [];
+        }
         const touchedDrawingKey = getDrawingTouchKey(
             entryGlyphName,
             entryDrawingId
@@ -1802,6 +1809,9 @@ export function getActiveHistoryItemsAfterReadOnly(
             continue;
         }
         if (item[seqField] > afterSeq) {
+            if (item.touchedPaths.length !== item.touchedPathSet.size) {
+                item.touchedPaths = [...item.touchedPathSet];
+            }
             out.push(item);
         }
     }
@@ -1879,6 +1889,9 @@ export function getEarlierHistoryItemsWithChangedStateSinceReadOnly(
     for (const item of candidates) {
         const wasActive = activeAtTarget.get(item.id) ?? false;
         if (item.isActive !== wasActive) {
+            if (item.touchedPaths.length !== item.touchedPathSet.size) {
+                item.touchedPaths = [...item.touchedPathSet];
+            }
             out.push(item);
         }
     }

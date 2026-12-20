@@ -6369,8 +6369,19 @@ class FontManager {
                             h === 'top-level:glyphOrder' ||
                             h === 'cache-neutral'
                     );
+                // PM-346: Decouple `invalidateLayoutClosure` from `metaChanged`
+                // on pure glyph-only batches (e.g. component-swap) so we still
+                // forward `invalidateLayoutClosure` to `syncSharedFont` without
+                // nuking GSUB_CLOSURE_GRAPH_CACHE or doing a full meta publish.
+                const isPureGlyphOnlyBatch =
+                    changedGlyphs.length > 0 &&
+                    glyphRenames.length === 0 &&
+                    nonGlyphChangeHints.every((h) => h === 'cache-neutral') &&
+                    typeof documentId === 'string' &&
+                    documentId.startsWith('glyph:');
                 const metaChanged =
                     !isGlyphOrderOnlyBatch &&
+                    !isPureGlyphOnlyBatch &&
                     (invalidateLayoutClosure ||
                         nonGlyphChangeHints.some(
                             (h) => h !== 'cache-neutral'

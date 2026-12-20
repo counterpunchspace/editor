@@ -216,10 +216,14 @@ export function shouldInvalidateLayoutClosureForCommittedEntries(
             // formulas. It does not add/remove glyphs from the closed set, so
             // clearing SUBSET_JSON_CACHE would race later editing compiles.
             if (isSidebearingKeyMetadataPath(path)) continue;
-            // PM-332: A pure glyph-root add without component references
-            // introduces an isolated glyph that cannot expand the transitive
-            // closure of any existing subset.
-            if (entry.op === 'add' && getPathSegments(path).length === 2) {
+            // PM-332 / PM-343: Pure glyph-root add/remove without component
+            // references cannot expand the transitive closure of any existing
+            // subset (features edits hit line 213; Rust checks subset/topology/FEA
+            // independently).
+            if (
+                (entry.op === 'add' || entry.op === 'remove') &&
+                getPathSegments(path).length === 2
+            ) {
                 continue;
             }
             return true;

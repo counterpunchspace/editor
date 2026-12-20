@@ -11049,6 +11049,12 @@ export class Font extends ModelBase {
         Set<string | undefined>
     > | null = null;
     private _lastFlushedMetricsKeyTargets: Set<string> | null = null;
+    private _lastAutomaticCompositeRebuildUsedRustCascade = false;
+    consumeLastAutomaticCompositeRebuildUsedRustCascade(): boolean {
+        const used = this._lastAutomaticCompositeRebuildUsedRustCascade;
+        this._lastAutomaticCompositeRebuildUsedRustCascade = false;
+        return used;
+    }
     deferMetricsKeyRecompute(glyphName: string, stationId?: string): void {
         if (!glyphName) return;
         if (!this._deferredMetricsKeyRecomputes) {
@@ -11062,6 +11068,7 @@ export class Font extends ModelBase {
         stations.add(stationId);
     }
     flushDeferredMetricsKeyRecomputes(): void {
+        this._lastFlushedMetricsKeyTargets = null;
         const pending = this._deferredMetricsKeyRecomputes;
         if (!pending || pending.size === 0) return;
         this._deferredMetricsKeyRecomputes = null;
@@ -11464,6 +11471,7 @@ export class Font extends ModelBase {
         }
     ): Set<string> {
         const startedAt = performance.now();
+        this._lastAutomaticCompositeRebuildUsedRustCascade = false;
         if (this._docHandle <= 0) return new Set();
         const seeds =
             changedGlyphNames && changedGlyphNames.size > 0
@@ -11481,12 +11489,19 @@ export class Font extends ModelBase {
                       ?.findDrawingById(preferredDrawingId)
                       ?.getStation?.()?.id ?? undefined)
                 : undefined);
-        const rustResult =
-            this._tryRunRustRecomposeCascade(seeds, preferredStationId, {
+        const rawRustResult = this._tryRunRustRecomposeCascade(
+            seeds,
+            preferredStationId,
+            {
                 allowedGlyphNames: options?.allowedGlyphNames,
                 preserveGlyphNames: options?.preserveGlyphNames,
                 skipSelfGlyphNames: options?.skipSelfGlyphNames
-            }) ?? new Set<string>();
+            }
+        );
+        if (rawRustResult !== null) {
+            this._lastAutomaticCompositeRebuildUsedRustCascade = true;
+        }
+        const rustResult = rawRustResult ?? new Set<string>();
         recordCompileBenchRecomposition(
             'rebuild',
             performance.now() - startedAt,
@@ -11990,7 +12005,10 @@ export class Font extends ModelBase {
                 this._tryRunRustRecomposeCascade(seeds, options?.stationId, {
                     allowedGlyphNames: options?.allowedGlyphNames,
                     preserveGlyphNames: options?.preserveGlyphNames,
-                    skipComposites: !!options?.skipAutomaticCompositeRebuild
+                    skipComposites: !!(
+                        options?.skipAutomaticCompositeRebuild ||
+                        options?.skipInitialAutomaticCompositeRebuild
+                    )
                 }) ?? new Set<string>()
             );
         } finally {

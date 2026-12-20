@@ -11023,6 +11023,11 @@ export class PatchSyncEngine {
         }
         if (closing.aborted) {
             this._resetOutermostTransactionState();
+            if (typeof window !== 'undefined') {
+                (
+                    window as Unsafe
+                ).fontManager?.currentFont?.fontModel?.consumeLastFlushedMetricsKeyTargets?.();
+            }
             if (closing.restoreModelOnAbort)
                 this._restoreFontJsonFromCommittedYDoc(closing);
             return null;
@@ -11058,6 +11063,12 @@ export class PatchSyncEngine {
             // Nothing committed, so nothing runs "after the commit": a
             // callback kept here would run after the next, unrelated one.
             throw error;
+        } finally {
+            if (typeof window !== 'undefined') {
+                (
+                    window as Unsafe
+                ).fontManager?.currentFont?.fontModel?.consumeLastFlushedMetricsKeyTargets?.();
+            }
         }
         this._resetOutermostTransactionState();
         for (const callback of closing.afterOutermostCommit) callback();
@@ -13073,7 +13084,10 @@ export class PatchSyncEngine {
                     else this._syncRemoteJsonFromYDoc([entry]);
                     if (dependentTargets.length) {
                         const patchableDependents = dependentTargets.filter(
-                            (target) => this._canPatchDrawingFromYDoc(target)
+                            (target) =>
+                                !syncedTargets.has(
+                                    `${target.glyphName}\0${target.layerId}`
+                                ) && this._canPatchDrawingFromYDoc(target)
                         );
                         if (patchableDependents.length)
                             this._syncJsonFromYDoc(patchableDependents);
@@ -18596,12 +18610,17 @@ export class PatchSyncEngine {
         // first so dependent composites and metrics-key followers settle
         // against the updated origin outline/width rather than the
         // pre-recompose snapshot.
+        const patchedGlyphs = new Set<string>();
         const recomposed = this._recomposeStaleAutomaticDrawingsAfterReplay(
             item,
             syncedTargets
         );
         const originMetricsRecomputed =
-            this._recomputeOriginMetricsKeysAfterReplay(item, syncedTargets);
+            this._recomputeOriginMetricsKeysAfterReplay(
+                item,
+                syncedTargets,
+                patchedGlyphs
+            );
         const settled = resettleDerivedDrawings
             ? this._resettleDerivedDrawingsAfterOriginReplay(
                   item,
@@ -18613,9 +18632,17 @@ export class PatchSyncEngine {
                 item,
                 syncedTargets
             );
+        for (const t of [
+            ...originMetricsRecomputed,
+            ...settled,
+            ...kerningRecomposed
+        ]) {
+            if (t?.glyphName) patchedGlyphs.delete(t.glyphName);
+        }
         const metricsRecomputed = this._recomputeMetricsKeysAfterReplay(
             item,
-            syncedTargets
+            syncedTargets,
+            patchedGlyphs
         );
         return recomposed.length ||
             originMetricsRecomputed.length ||
@@ -18900,7 +18927,8 @@ export class PatchSyncEngine {
     }
     private _recomputeOriginMetricsKeysAfterReplay(
         item: HistoryStackItem,
-        syncedTargets?: Set<string>
+        syncedTargets?: Set<string>,
+        patchedGlyphs?: Set<string>
     ): WorkerReplayTarget[] {
         const prepared = this._prepareMetricsKeyReplay(item);
         if (!prepared) return [];
@@ -18919,8 +18947,12 @@ export class PatchSyncEngine {
         ).filter((target) => target.glyphName && target.layerId);
         if (!originTargets.length) return [];
         if (metadataGlyphNames.size > 0) {
-            for (const glyphName of metadataGlyphNames)
-                this._patchGlyphFromYDoc(glyphName);
+            for (const glyphName of metadataGlyphNames) {
+                if (!patchedGlyphs?.has(glyphName)) {
+                    this._patchGlyphFromYDoc(glyphName);
+                    patchedGlyphs?.add(glyphName);
+                }
+            }
             fontModel.invalidateMetricsKeyDependencyEntries?.();
             if (syncedTargets) {
                 for (const target of originTargets) {
@@ -19008,15 +19040,20 @@ export class PatchSyncEngine {
      */
     private _recomputeMetricsKeysAfterReplay(
         item: HistoryStackItem,
-        syncedTargets?: Set<string>
+        syncedTargets?: Set<string>,
+        patchedGlyphs?: Set<string>
     ): WorkerReplayTarget[] {
         const prepared = this._prepareMetricsKeyReplay(item);
         if (!prepared || !prepared.metadataGlyphNames.size) return [];
         const { fontModel, metadataGlyphNames: metricsKeyGlyphNames } =
             prepared;
-        for (const glyphName of metricsKeyGlyphNames)
-            this._patchGlyphFromYDoc(glyphName);
-        fontModel.invalidateReverseComponentIndex?.();
+        for (const glyphName of metricsKeyGlyphNames) {
+            if (!patchedGlyphs?.has(glyphName)) {
+                this._patchGlyphFromYDoc(glyphName);
+                patchedGlyphs?.add(glyphName);
+            }
+        }
+        fontModel.invalidateMetricsKeyDependencyEntries?.();
         const recomputedGlyphNames: Set<string> = this.runWithoutRecording(
             () =>
                 fontModel.recomputeMetricsKeys(metricsKeyGlyphNames) ??
@@ -19513,12 +19550,15 @@ export class PatchSyncEngine {
         revisionByGlyphId?: Map<string, string>
     ): void {
         const { replayEntries, itemRenames } = prepared;
-        const replayGlyphCatalog =
-            revisionByGlyphId && revisionByGlyphId.size > 0
-                ? catalogFromCoreJson(
-                      this._docView() as Record<string, unknown>
-                  )?.glyphCatalog
-                : undefined;
+        const replayTouchesCatalog =
+            Boolean(revisionByGlyphId && revisionByGlyphId.size > 0) &&
+            prepared.buckets.some(
+                ([id]) =>
+                    id === FONT_CORE_DOCUMENT_ID || id.startsWith('catalog:')
+            );
+        let replayGlyphCatalog:
+            Record<string, { generation?: number }> | undefined;
+        let replayGlyphCatalogLoaded = false;
         if (direction === 'undo')
             this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
         for (const [documentId, entries] of prepared.buckets) {
@@ -19546,8 +19586,24 @@ export class PatchSyncEngine {
                         if (stampRevision && glyphIdForDoc) {
                             const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
                             sync.set(GLYPH_SYNC_REVISION_KEY, stampRevision);
-                            const generation =
-                                replayGlyphCatalog?.[glyphIdForDoc]?.generation;
+                            let generation =
+                                this._catalogGenerationForGlyphId(
+                                    glyphIdForDoc
+                                );
+                            if (generation == null && replayTouchesCatalog) {
+                                if (!replayGlyphCatalogLoaded) {
+                                    replayGlyphCatalogLoaded = true;
+                                    replayGlyphCatalog = catalogFromCoreJson(
+                                        this._docView() as Record<
+                                            string,
+                                            unknown
+                                        >
+                                    )?.glyphCatalog;
+                                }
+                                generation =
+                                    replayGlyphCatalog?.[glyphIdForDoc]
+                                        ?.generation;
+                            }
                             if (
                                 generation != null &&
                                 sync.get('generation') !== generation
@@ -19724,12 +19780,17 @@ export class PatchSyncEngine {
         });
         const originatingGlyphName = item.originatingGlyphName ?? null;
         const derivedTargets: WorkerReplayTarget[] = [];
+        const derivedDrawingByKey = new Map<string, Record<string, unknown>>();
         const seenDerived = new Set<string>();
-        const pushDerivedTarget = (target: WorkerReplayTarget): void => {
+        const pushDerivedTarget = (
+            target: WorkerReplayTarget,
+            drawingJson: Record<string, unknown>
+        ): void => {
             const key = `${target.glyphName}\0${target.layerId}`;
             if (seenDerived.has(key)) return;
             seenDerived.add(key);
             derivedTargets.push(target);
+            derivedDrawingByKey.set(key, drawingJson);
         };
         for (const target of closure.recomposeTargets) {
             if (
@@ -19747,7 +19808,7 @@ export class PatchSyncEngine {
                 target.layerId
             );
             if (!fgDrawing) continue;
-            pushDerivedTarget(target);
+            pushDerivedTarget(target, fgDrawing);
             // Left-sidebearing metrics-key recomposition shifts a foreground
             // drawing’s paired materialized background drawing in lockstep
             // (`translateMaterializedBackgroundDrawingContentsX`), so persist
@@ -19756,19 +19817,27 @@ export class PatchSyncEngine {
                 typeof fgDrawing.background_layer_id === 'string'
                     ? fgDrawing.background_layer_id
                     : null;
-            if (bgId && this._getFontJsonDrawing(target.glyphName, bgId)) {
-                pushDerivedTarget({
-                    glyphName: target.glyphName,
-                    layerId: bgId
-                });
+            const bgDrawing = bgId
+                ? this._getFontJsonDrawing(target.glyphName, bgId)
+                : null;
+            if (bgId && bgDrawing) {
+                pushDerivedTarget(
+                    {
+                        glyphName: target.glyphName,
+                        layerId: bgId
+                    },
+                    bgDrawing
+                );
             }
         }
         for (const target of derivedTargets) {
+            const key = `${target.glyphName}\0${target.layerId}`;
             const changed = this._applySettledDrawingFromFontJson(
                 target.glyphName,
-                target.layerId
+                target.layerId,
+                derivedDrawingByKey.get(key)
             );
-            syncedTargets?.add(`${target.glyphName}\0${target.layerId}`);
+            syncedTargets?.add(key);
             if (
                 changed &&
                 !historyItemWritesDrawing(item, target) &&
@@ -19783,9 +19852,12 @@ export class PatchSyncEngine {
     }
     private _applySettledDrawingFromFontJson(
         glyphName: string,
-        drawingId: string
+        drawingId: string,
+        prefetchedDrawingJson?: Record<string, unknown> | null
     ): boolean {
-        const drawingJson = this._getFontJsonDrawing(glyphName, drawingId);
+        const drawingJson =
+            prefetchedDrawingJson ??
+            this._getFontJsonDrawing(glyphName, drawingId);
         if (!drawingJson) return false;
         const glyphMap = this._glyphMapForName(glyphName);
         const drawingsMap =

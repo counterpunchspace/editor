@@ -54,7 +54,8 @@ describe('Cycle 40 Wave 1 — Peak Commit/Undo/Redo Optimizations', () => {
                 ])
             ).toBe(true);
 
-            // Removing a glyph must still invalidate closure.
+            // PM-343: pure glyph-root removal lets Rust check subset/FEA/topology
+            // instead of eagerly invalidating layout closure.
             expect(
                 shouldInvalidateLayoutClosureForCommittedEntries([
                     {
@@ -64,7 +65,7 @@ describe('Cycle 40 Wave 1 — Peak Commit/Undo/Redo Optimizations', () => {
                         newValue: undefined
                     }
                 ])
-            ).toBe(true);
+            ).toBe(false);
         });
 
         test('fontCompilation.mirrorYjsUpdate skips pure cache-neutral hints and forwards invalidateLayoutClosure', async () => {
@@ -101,7 +102,7 @@ describe('Cycle 40 Wave 1 — Peak Commit/Undo/Redo Optimizations', () => {
             });
             expect(syncSpy).toHaveBeenCalledWith({
                 changedGlyphs: ['a'],
-                metaChanged: true,
+                metaChanged: false,
                 invalidateLayoutClosure: true,
                 skipPublish: true
             });

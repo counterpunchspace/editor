@@ -17,6 +17,10 @@ pub struct GsubClosureGraph {
     name_to_id: HashMap<SmolStr, u32>,
     /// CW-300: True when the font has non-empty FEA source.
     has_features: bool,
+    /// CW-303: Non-comment FEA identifier tokens scanned from `fea_text`
+    /// (covers GSUB, GPOS, markClass, classes, etc. without false-positiving
+    /// on unreferenced glyphs that existed in `name_to_id` at graph build time).
+    fea_referenced_names: HashSet<SmolStr>,
     /// CW-300: Glyph names expanded from FEA `GlyphRange` entries (even if not
     /// yet present in the font when the graph was built).
     fea_range_names: HashSet<SmolStr>,
@@ -48,13 +52,13 @@ impl GsubClosureGraph {
         self.name_to_id.contains_key(name)
     }
 
-    /// CW-300: Return true if a glyph named `name` could be referenced by any
-    /// parsed FEA rule or `GlyphRange` in this font (conservatively true if any
-    /// unparsed/wildcard range existed).
+    /// CW-300 / CW-303: Return true if a glyph named `name` could be referenced
+    /// by any FEA rule, class, GPOS/markClass statement, or `GlyphRange` in this
+    /// font (conservatively true if any unparsed/wildcard range existed).
     pub fn may_affect_fea(&self, name: &str) -> bool {
         self.has_features
             && (self.has_unknown_range
-                || self.name_to_id.contains_key(name)
+                || self.fea_referenced_names.contains(name)
                 || self.fea_range_names.contains(name))
     }
 
@@ -87,7 +91,14 @@ impl GsubClosureGraph {
             FeatureFile::new_from_fea(&fea_text, Some(&glyph_names), font.source.clone())
                 .map_err(|e| format!("FEA parse failed: {e}"))?;
 
-        let mut builder = GraphBuilder::new(font, universe_names, !fea_text.trim().is_empty());
+        let has_features = !fea_text.trim().is_empty();
+        let fea_referenced_names = if has_features {
+            collect_fea_identifier_tokens(&fea_text)
+        } else {
+            HashSet::new()
+        };
+        let mut builder =
+            GraphBuilder::new(font, universe_names, has_features, fea_referenced_names);
         builder
             .visit(&mut feature_file)
             .map_err(|e| format!("FEA closure graph build failed: {e}"))?;
@@ -189,10 +200,44 @@ impl GsubClosureGraph {
     }
 }
 
+/// CW-303: Scan non-comment FEA identifier tokens from `fea_text` in a single
+/// linear pass (<0.05 ms). Covers GSUB, GPOS, `markClass`, glyph classes, and
+/// escaped `\name` identifiers while ignoring `# ...` comments and numbers.
+fn collect_fea_identifier_tokens(fea_text: &str) -> HashSet<SmolStr> {
+    let mut tokens = HashSet::new();
+    for line in fea_text.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && !is_fea_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && is_fea_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if i > start {
+                let tok = code[start..i].trim_start_matches('\\');
+                if !tok.is_empty() && !tok.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                    tokens.insert(SmolStr::from(tok));
+                }
+            }
+        }
+    }
+    tokens
+}
+
+#[inline]
+fn is_fea_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'\\')
+}
+
 struct GraphBuilder {
     names: Vec<SmolStr>,
     name_to_id: HashMap<SmolStr, u32>,
     has_features: bool,
+    fea_referenced_names: HashSet<SmolStr>,
     fea_range_names: HashSet<SmolStr>,
     has_unknown_range: bool,
     direct_edges: Vec<Vec<u32>>,
@@ -202,12 +247,18 @@ struct GraphBuilder {
 }
 
 impl GraphBuilder {
-    fn new(font: &Font, universe_names: &[String], has_features: bool) -> Self {
+    fn new(
+        font: &Font,
+        universe_names: &[String],
+        has_features: bool,
+        fea_referenced_names: HashSet<SmolStr>,
+    ) -> Self {
         let cap = font.glyphs.len() + universe_names.len();
         let mut builder = Self {
             names: Vec::with_capacity(cap),
             name_to_id: HashMap::with_capacity(cap),
             has_features,
+            fea_referenced_names,
             fea_range_names: HashSet::new(),
             has_unknown_range: false,
             direct_edges: Vec::with_capacity(cap),
@@ -443,6 +494,7 @@ impl GraphBuilder {
             names: self.names,
             name_to_id: self.name_to_id,
             has_features: self.has_features,
+            fea_referenced_names: self.fea_referenced_names,
             fea_range_names: self.fea_range_names,
             has_unknown_range: self.has_unknown_range,
             direct_edges: self.direct_edges,
@@ -681,6 +733,37 @@ mod tests {
         assert!(
             !graph.may_affect_fea("z_unrelated"),
             "CW-300: brand-new glyph outside FEA names and ranges must report may_affect_fea = false"
+        );
+    }
+
+    #[test]
+    fn cw303_may_affect_fea_ignores_existing_unreferenced_glyphs_and_comments() {
+        let mut font = Font::new();
+        for name in ["a", "a.alt", "unused_existing", "comment_only", "gpos_target"] {
+            font.glyphs.push(babelfont::Glyph::new(name));
+        }
+        let mut font_val = serde_json::to_value(&font).unwrap();
+        font_val["features"]["features"] = serde_json::json!([
+            ["ss01", { "code": "# comment_only is ignored\nsub a by a.alt;", "automatic": false }],
+            ["kern", { "code": "pos gpos_target a -20;", "automatic": false }]
+        ]);
+        let font: Font = serde_json::from_value(font_val).unwrap();
+
+        let graph = GsubClosureGraph::build(&font).expect("graph build should succeed");
+        assert!(graph.contains_glyph("unused_existing"));
+        assert!(
+            !graph.may_affect_fea("unused_existing"),
+            "CW-303: existing glyph absent from FEA must report may_affect_fea = false"
+        );
+        assert!(
+            !graph.may_affect_fea("comment_only"),
+            "CW-303: glyph mentioned only in FEA comment must report may_affect_fea = false"
+        );
+        assert!(graph.may_affect_fea("a"));
+        assert!(graph.may_affect_fea("a.alt"));
+        assert!(
+            graph.may_affect_fea("gpos_target"),
+            "CW-303: glyph mentioned in GPOS rule must report may_affect_fea = true"
         );
     }
 }

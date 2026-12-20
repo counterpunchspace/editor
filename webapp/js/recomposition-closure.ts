@@ -27,6 +27,7 @@ export interface DrawingLike {
     id?: string;
     getMatchingDrawingOnGlyph?: (g: string) => DrawingLike | null;
     isAutomaticAlignedDrawing?: () => boolean;
+    getStation?: () => { id?: string } | null | undefined;
 }
 export interface GlyphLike {
     name?: string;
@@ -37,6 +38,8 @@ export interface RecordingSuppressor {
     runWithoutRecording?: <T>(fn: () => T) => T;
 }
 export interface FontModelLike {
+    docHandle?: number;
+    consumeLastAutomaticCompositeRebuildUsedRustCascade?: () => boolean;
     findGlyph?: (n: string) => GlyphLike | null | undefined;
     collectComponentDependentGlyphs?: (
         g: Iterable<string>,
@@ -61,6 +64,7 @@ export interface FontModelLike {
             skipAutomaticCompositeRebuild?: boolean;
             skipInitialAutomaticCompositeRebuild?: boolean;
             preserveGlyphNames?: Set<string>;
+            stationId?: string;
         }
     ) => Set<string>;
     collectMetricsKeyDependentGlyphs?: (g: Iterable<string>) => Set<string>;
@@ -389,9 +393,13 @@ export function computeDrawingRecompositionClosure(opts: {
         });
     const mutated = new Set<string>();
     let trackedMutations = false;
+    const singleCtx = ctxs.length === 1 ? ctxs[0] : null;
+    const singleStationId =
+        singleCtx?.sourceDrawing?.getStation?.()?.id ?? undefined;
+    let rustCascadeCoveredMetrics = false;
     if (geom && fm.rebuildAutomaticCompositesForGlyphs) {
         trackedMutations = true;
-        const sc = ctxs.length === 1 ? ctxs[0] : null;
+        const sc = singleCtx;
         for (const g of wrap(() => {
             if (layoutInv.size) fm.invalidateLayoutCachesForGlyphs?.(layoutInv);
             return fm.rebuildAutomaticCompositesForGlyphs!(srcNames, {
@@ -408,13 +416,25 @@ export function computeDrawingRecompositionClosure(opts: {
             recompose.add(g);
             mutated.add(g);
         }
+        // PM-344: On a Rust-backed Font where `rebuildAutomaticCompositesForGlyphs`
+        // actually ran the unified Rust fixpoint cascade (`doc_recompose_cascade_ex`),
+        // both automatic composites and metrics keys for the touched station(s) are
+        // already settled in a single pass.
+        if (
+            fm.consumeLastAutomaticCompositeRebuildUsedRustCascade?.() === true
+        ) {
+            rustCascadeCoveredMetrics = true;
+        }
     }
-    if (metrics && fm.recomputeMetricsKeys) {
+    if (metrics && fm.recomputeMetricsKeys && !rustCascadeCoveredMetrics) {
         trackedMutations = true;
         for (const g of wrap(() =>
             fm.recomputeMetricsKeys!(srcNames, {
                 ...(allowed ? { allowedGlyphNames: allowed } : {}),
                 ...(preserveGlyphNames ? { preserveGlyphNames } : {}),
+                ...(!geom && singleStationId
+                    ? { stationId: singleStationId }
+                    : {}),
                 skipInitialAutomaticCompositeRebuild: true
             })
         )) {
