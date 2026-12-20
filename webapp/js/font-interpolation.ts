@@ -46,17 +46,13 @@ class FontInterpolationManager {
         }
     >;
     requestId: number;
-    currentGlyphRequest: {
-        id: number;
-        glyphName: string;
-        requestKey: string;
-    } | null;
+    currentRequestByGlyph: Map<string, { id: number; requestKey: string }>;
     lastRenderedRequestId: number;
     constructor() {
         this.worker = null;
         this.pendingRequests = new Map();
         this.requestId = 0;
-        this.currentGlyphRequest = null; // Track current glyph being interpolated
+        this.currentRequestByGlyph = new Map(); // Track current request per glyph
         this.lastRenderedRequestId = -1; // Track the last rendered request to discard out-of-order responses
     }
 
@@ -106,11 +102,9 @@ class FontInterpolationManager {
 
         // A new family selection for a glyph must supersede its prior request.
         // Different glyphs can still interpolate concurrently.
-        if (
-            this.currentGlyphRequest &&
-            this.currentGlyphRequest.glyphName === glyphName
-        ) {
-            const oldId = this.currentGlyphRequest.id;
+        const priorForGlyph = this.currentRequestByGlyph.get(glyphName);
+        if (priorForGlyph) {
+            const oldId = priorForGlyph.id;
             const oldRequest = this.pendingRequests.get(oldId);
             if (oldRequest) {
                 // Reject the old request as cancelled
@@ -124,7 +118,7 @@ class FontInterpolationManager {
         const id = this.requestId++;
 
         // Track this as the current request for this glyph and drawing family.
-        this.currentGlyphRequest = { id, glyphName, requestKey };
+        this.currentRequestByGlyph.set(glyphName, { id, requestKey });
 
         return new Promise((resolve, reject) => {
             // Store the promise callbacks
@@ -180,11 +174,10 @@ class FontInterpolationManager {
             if (pending) {
                 // Check if this is still the current request for this glyph family.
                 // Ignore stale responses that arrived after a newer request was made
-                if (
-                    this.currentGlyphRequest &&
-                    this.currentGlyphRequest.glyphName === pending.glyphName &&
-                    this.currentGlyphRequest.id !== data.id
-                ) {
+                const currentForGlyph = this.currentRequestByGlyph.get(
+                    pending.glyphName
+                );
+                if (currentForGlyph && currentForGlyph.id !== data.id) {
                     console.log(
                         '[FontInterpolation]',
                         '⏩ Ignoring stale response for',
@@ -192,7 +185,7 @@ class FontInterpolationManager {
                         '(request',
                         data.id,
                         'superseded by',
-                        this.currentGlyphRequest.id,
+                        currentForGlyph.id,
                         ')'
                     );
                     this.pendingRequests.delete(data.id);
@@ -205,6 +198,9 @@ class FontInterpolationManager {
                 }
 
                 this.pendingRequests.delete(data.id);
+                if (currentForGlyph?.id === data.id) {
+                    this.currentRequestByGlyph.delete(pending.glyphName);
+                }
 
                 if (data.error) {
                     console.error(
@@ -290,7 +286,7 @@ class FontInterpolationManager {
             pending.reject(error);
             this.pendingRequests.delete(id);
         }
-        this.currentGlyphRequest = null;
+        this.currentRequestByGlyph.clear();
         this.lastRenderedRequestId = -1;
     }
 
@@ -306,7 +302,7 @@ class FontInterpolationManager {
             );
             this.pendingRequests.delete(id);
         }
-        this.currentGlyphRequest = null;
+        this.currentRequestByGlyph.clear();
         this.lastRenderedRequestId = -1;
         console.log('[FontInterpolation]', '🔄 Reset request tracking');
     }

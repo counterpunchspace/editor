@@ -47,6 +47,7 @@ export type RustDocBackend = typeof webWasm & {
         handle: number,
         targetsJson: string
     ): string;
+    doc_meta_delete_glyph_hits?(handle: number, namesJson: string): string;
 };
 
 let cachedBackend: RustDocBackend | null = null;
@@ -370,6 +371,56 @@ export function getRustReferencingGlyphCandidates(
         return new Set(
             parsed.filter((name): name is string => typeof name === 'string')
         );
+    } catch {
+        return null;
+    }
+}
+
+export interface RustMetaDeleteGlyphHits {
+    kerningStations: Array<number | string>;
+    rtlKerningStations: Array<number | string>;
+    firstKernGroupsHit: boolean;
+    secondKernGroupsHit: boolean;
+    featuresHit: boolean;
+}
+
+export function getRustMetaDeleteGlyphHits(
+    handle: number,
+    names: Iterable<string>
+): RustMetaDeleteGlyphHits | null {
+    if (!Number.isInteger(handle) || handle <= 0) return null;
+    try {
+        const backend = getRustDocBackend();
+        if (typeof backend.doc_meta_delete_glyph_hits !== 'function') {
+            return null;
+        }
+        const nameList = Array.from(names);
+        const raw = backend.doc_meta_delete_glyph_hits(
+            handle,
+            JSON.stringify(nameList)
+        );
+        if (typeof raw !== 'string') return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        return {
+            kerningStations: Array.isArray(parsed.kerningStations)
+                ? parsed.kerningStations
+                : Array.isArray(parsed.kerning_stations)
+                  ? parsed.kerning_stations
+                  : [],
+            rtlKerningStations: Array.isArray(parsed.rtlKerningStations)
+                ? parsed.rtlKerningStations
+                : Array.isArray(parsed.rtl_kerning_stations)
+                  ? parsed.rtl_kerning_stations
+                  : [],
+            firstKernGroupsHit: Boolean(
+                parsed.firstKernGroupsHit ?? parsed.first_kern_groups_hit
+            ),
+            secondKernGroupsHit: Boolean(
+                parsed.secondKernGroupsHit ?? parsed.second_kern_groups_hit
+            ),
+            featuresHit: Boolean(parsed.featuresHit ?? parsed.features_hit)
+        };
     } catch {
         return null;
     }

@@ -709,22 +709,36 @@ test('on-canvas overlay-to-catchup settlement identity across all live edit type
             await page.waitForTimeout(25);
         }
         // Wait for final live-overlay preview compile to present before mouseup
-        // (including any 1-in-flight coalesced sidebearing/anchor preview gate).
+        // (including any 1-in-flight coalesced sidebearing/outline/anchor preview gate).
         await page
             .waitForFunction(
                 () => {
-                    const oe = (window as any).glyphCanvas?.outlineEditor;
+                    const w = window as any;
+                    const oe = w.glyphCanvas?.outlineEditor;
                     if (!oe) return true;
+                    const ac = w.autoCompileManager?.getStatus?.();
                     return (
                         !oe._sidebearingPreviewGate?.isPending &&
+                        !oe._outlinePreviewGate?.isPending &&
                         !oe._anchorPreviewGate?.isPending &&
-                        oe._sidebearingDragFrame === null
+                        oe._sidebearingDragFrame === null &&
+                        oe._sidebearingPaintFrame === null &&
+                        !oe.liveDragEditFunnel?.hasPendingWork?.() &&
+                        !ac?.isCompiling &&
+                        !ac?.needsRecompile &&
+                        !ac?.loopRunning
                     );
                 },
                 null,
-                { timeout: 1500 }
+                { timeout: 3000 }
             )
             .catch(() => {});
+        await page.evaluate(
+            () =>
+                new Promise<void>((resolve) =>
+                    requestAnimationFrame(() => resolve())
+                )
+        );
         await page.waitForTimeout(90);
         let beforeCatchup: CanvasPointSnapshot = await page.evaluate(() =>
             (window as any).__osCaptureCanvas()

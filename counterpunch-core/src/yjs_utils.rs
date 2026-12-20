@@ -186,13 +186,20 @@ pub fn count_doc_structs<T: ReadTxn>(txn: &T) -> u32 {
     counter.0
 }
 
+/// CT-160: Compute the exact Yjs v1 encoded byte length of `txn` relative to `sv`
+/// without allocating an output `Vec<u8>`.
+pub fn encoded_state_as_update_v1_len<T: ReadTxn>(txn: &T, sv: &StateVector) -> usize {
+    let mut counter = CountingEncoderV1(0);
+    txn.encode_state_as_update(sv, &mut counter);
+    counter.0
+}
+
 /// CW-72: Encode `txn` state diff relative to `sv` into an exact-capacity `Vec<u8>`
 /// using a zero-alloc counting pass followed by a single pre-sized encoding pass.
 pub fn encode_state_as_update_v1_presized<T: ReadTxn>(txn: &T, sv: &StateVector) -> Vec<u8> {
     use yrs::updates::encoder::Encoder;
-    let mut counter = CountingEncoderV1(0);
-    txn.encode_state_as_update(sv, &mut counter);
-    let mut encoder = PreSizedEncoderV1::with_capacity(counter.0);
+    let len = encoded_state_as_update_v1_len(txn, sv);
+    let mut encoder = PreSizedEncoderV1::with_capacity(len);
     txn.encode_state_as_update(sv, &mut encoder);
     encoder.to_vec()
 }

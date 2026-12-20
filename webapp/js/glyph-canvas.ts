@@ -12964,7 +12964,8 @@ function setupFontLoadingListener() {
                             gc.outlineEditor.reapplyLastLiveSidebearingAdvances();
                             gc.outlineEditor.reapplyPendingSidebearingBboxCenterAnchor();
                             gc.outlineEditor.scheduleSidebearingOwnedRepaint({
-                                immediate: true
+                                immediate: true,
+                                incomingRevision: incomingRevision ?? undefined
                             });
                         } else {
                             if (deferredIdleViewLock && didReshapeOutlineOnly)
@@ -12983,7 +12984,9 @@ function setupFontLoadingListener() {
                                     !gc.shouldDeferCanvasPaint()
                             });
                             if (isLivePreview)
-                                gc.outlineEditor.markLiveOutlinePreviewPresented();
+                                gc.outlineEditor.markLiveOutlinePreviewPresented(
+                                    incomingRevision ?? undefined
+                                );
                         }
                         return;
                     }
@@ -13004,7 +13007,9 @@ function setupFontLoadingListener() {
                                 isLivePreview || !gc.shouldDeferCanvasPaint()
                         });
                         if (isLivePreview)
-                            gc.outlineEditor.markLiveAnchorPreviewPresented();
+                            gc.outlineEditor.markLiveAnchorPreviewPresented(
+                                incomingRevision ?? undefined
+                            );
                         return;
                     }
                     if (compilationMode === 'kerning-only') {

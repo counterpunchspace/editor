@@ -424,6 +424,13 @@ impl CloudRoomState {
         self.pending_base_sv.clear();
     }
 
+    /// CT-159: Clear uncommitted push state for a single shard right after the
+    /// server confirms it so retries after a mid-push failure never re-export
+    /// already-accepted shards.
+    pub fn commit_push_shard(&mut self, shard_id: &str) {
+        self.pending_base_sv.remove(shard_id);
+    }
+
     /// Re-hydrate a `babelfont::Font` from the current live `yrs::Doc` shards.
     pub fn hydrate_font(&mut self) -> CoreResult<Font> {
         self.glyph_name_to_shard.clear();
@@ -2633,6 +2640,19 @@ mod stage4b_tests {
         assert!(updates_retry.iter().any(|(id, _)| id == "glyph:g-A"));
         assert!(updates_retry.iter().any(|(id, _)| id == "font-core"));
         assert!(updates_retry.iter().any(|(id, _)| id == "features"));
+
+        // CT-159: Committing only one shard (`glyph:g-A`) before a mid-push failure
+        // means a subsequent retry ONLY re-exports the still-uncommitted shards.
+        state.commit_push_shard("glyph:g-A");
+        let updates_after_partial = state
+            .encode_push_updates(&font, &["A".to_string()], &[], true)
+            .unwrap();
+        assert!(
+            !updates_after_partial.iter().any(|(id, _)| id == "glyph:g-A"),
+            "CT-159: committed shard glyph:g-A must not be re-exported on retry"
+        );
+        assert!(updates_after_partial.iter().any(|(id, _)| id == "font-core"));
+        assert!(updates_after_partial.iter().any(|(id, _)| id == "features"));
 
         // Commit push -> subsequent push with no edits returns empty
         state.commit_push();

@@ -13,6 +13,13 @@ export function clearPathStrokeCaches(): void {
     penPointHandlesCache.clear();
 }
 
+if (
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+) {
+    window.addEventListener('fontLoaded', clearPathStrokeCaches);
+}
+
 export type GlyphsCapCode = 0 | 1 | 2 | 3;
 export type GlyphsJoinCode = 0 | 1 | 2;
 export type StrokeCapStyle = 'butt' | 'round' | 'roundInscribed' | 'square';
@@ -408,7 +415,12 @@ export function expandStrokedPathContours(
                   closed: true as const
               }))
             : null;
-        lruSet(strokeExpansionCache, cacheKey, result, STROKE_CACHE_MAX_ENTRIES);
+        lruSet(
+            strokeExpansionCache,
+            cacheKey,
+            result,
+            STROKE_CACHE_MAX_ENTRIES
+        );
         return result;
     } catch {
         return null;

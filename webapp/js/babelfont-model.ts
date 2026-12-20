@@ -13,6 +13,7 @@ import {
     getRustDocHandle,
     getRustDocPath,
     getRustDocTopologyRevision,
+    getRustMetaDeleteGlyphHits,
     getRustReferencingGlyphCandidates,
     openRustDoc,
     registerRustDocForGC,
@@ -2103,8 +2104,16 @@ function recomputeMetricsKeysForModelDrawing(
     const font =
         glyph instanceof Glyph ? (glyph.parent() as Font | null) : null;
     if (!font || !glyph?.name) return;
+    const stationId = drawing.getStation?.()?.id ?? undefined;
+    // PM-326: Defer per-drawing metrics-key recomputation while inside a
+    // transaction so multi-node contour creation batches into one flush right
+    // before the transaction finalizer instead of recomputing per appendNode().
+    if (bridge?.inTransaction) {
+        font.deferMetricsKeyRecompute(glyph.name, stationId);
+        return;
+    }
     font.recomputeMetricsKeys(new Set([glyph.name]), {
-        stationId: drawing.getStation?.()?.id ?? undefined
+        stationId
     });
 }
 
@@ -11035,6 +11044,58 @@ export class Font extends ModelBase {
      */
     private _metricsKeyDependencyEntries: MetricsKeyDependencyEntry[] | null =
         null;
+    private _deferredMetricsKeyRecomputes: Map<
+        string,
+        Set<string | undefined>
+    > | null = null;
+    deferMetricsKeyRecompute(glyphName: string, stationId?: string): void {
+        if (!glyphName) return;
+        if (!this._deferredMetricsKeyRecomputes) {
+            this._deferredMetricsKeyRecomputes = new Map();
+        }
+        let stations = this._deferredMetricsKeyRecomputes.get(glyphName);
+        if (!stations) {
+            stations = new Set();
+            this._deferredMetricsKeyRecomputes.set(glyphName, stations);
+        }
+        stations.add(stationId);
+    }
+    flushDeferredMetricsKeyRecomputes(): void {
+        const pending = this._deferredMetricsKeyRecomputes;
+        if (!pending || pending.size === 0) return;
+        this._deferredMetricsKeyRecomputes = null;
+        try {
+            const byStation = new Map<string | undefined, Set<string>>();
+            for (const [glyphName, stationIds] of pending) {
+                if (stationIds.has(undefined)) {
+                    let group = byStation.get(undefined);
+                    if (!group) {
+                        group = new Set();
+                        byStation.set(undefined, group);
+                    }
+                    group.add(glyphName);
+                    continue;
+                }
+                for (const stationId of stationIds) {
+                    let group = byStation.get(stationId);
+                    if (!group) {
+                        group = new Set();
+                        byStation.set(stationId, group);
+                    }
+                    group.add(glyphName);
+                }
+            }
+            for (const [stationId, glyphNames] of byStation) {
+                this.recomputeMetricsKeys(glyphNames, { stationId });
+            }
+        } finally {
+            this.clearDeferredMetricsKeyRecomputes();
+        }
+    }
+    clearDeferredMetricsKeyRecomputes(): void {
+        this._deferredMetricsKeyRecomputes?.clear();
+        this._deferredMetricsKeyRecomputes = null;
+    }
     private _metricsKeyDependencyLookup: MetricsKeyDependencyLookup | null =
         null;
     private _topologyVersion: number = 0;
@@ -14291,52 +14352,160 @@ export class Font extends ModelBase {
                         }
                     }
                 );
+                const metaDeleteHits =
+                    this._docHandle > 0
+                        ? getRustMetaDeleteGlyphHits(
+                              this._docHandle,
+                              deletedNames
+                          )
+                        : null;
+                const kerningStationHitSet = metaDeleteHits
+                    ? new Set(metaDeleteHits.kerningStations)
+                    : null;
+                const rtlKerningStationHitSet = metaDeleteHits
+                    ? new Set(metaDeleteHits.rtlKerningStations)
+                    : null;
                 const { removedLeftKeys, removedRightKeys } =
-                    buildAffectedKerningKeys(
-                        deletedNames,
-                        this.first_kern_groups,
-                        this.second_kern_groups
+                    !metaDeleteHits ||
+                    metaDeleteHits.kerningStations.length > 0 ||
+                    metaDeleteHits.rtlKerningStations.length > 0
+                        ? buildAffectedKerningKeys(
+                              deletedNames,
+                              this.first_kern_groups,
+                              this.second_kern_groups
+                          )
+                        : {
+                              removedLeftKeys: new Set<string>(),
+                              removedRightKeys: new Set<string>()
+                          };
+                const deleteMatchingFlatKerningPairs = (
+                    station: Station,
+                    prop: 'kerning' | 'kerning_rtl',
+                    removedLeft: ReadonlySet<string>,
+                    removedRight: ReadonlySet<string>
+                ): void => {
+                    const rawMap = (station as Unsafe).data?.[prop];
+                    const plainKerning = snapshotIfRustProxy(rawMap);
+                    if (!plainKerning || typeof plainKerning !== 'object')
+                        return;
+                    const entries = Object.entries(
+                        plainKerning as Record<string, unknown>
                     );
-                for (const station of this.stations || []) {
-                    const nextKerning = filterKerningMapIfChanged(
-                        station.kerning,
-                        removedLeftKeys,
-                        removedRightKeys
-                    );
-                    if (nextKerning !== null) station.kerning = nextKerning;
+                    if (entries.length === 0) return;
+                    const pairsToDelete: Array<[string, number]> = [];
+                    let hasNonFlat = false;
+                    for (const [pair, value] of entries) {
+                        if (typeof value !== 'number') {
+                            hasNonFlat = true;
+                            break;
+                        }
+                        const separator = pair.indexOf(':');
+                        if (separator < 0) {
+                            hasNonFlat = true;
+                            break;
+                        }
+                        if (
+                            removedLeft.has(pair.slice(0, separator)) ||
+                            removedRight.has(pair.slice(separator + 1))
+                        ) {
+                            pairsToDelete.push([pair, value]);
+                        }
+                    }
+                    if (hasNonFlat) {
+                        const next = filterKerningMap(
+                            plainKerning,
+                            removedLeft,
+                            removedRight
+                        );
+                        if (!isDeepEqual(plainKerning, next)) {
+                            if (prop === 'kerning') station.kerning = next;
+                            else station.kerning_rtl = next;
+                        }
+                        return;
+                    }
+                    if (pairsToDelete.length === 0) return;
+                    const stationPath = station.getPath();
+                    const rawTarget = (station as Unsafe).data[prop] as Record<
+                        string,
+                        number
+                    >;
+                    for (const [pair, oldVal] of pairsToDelete) {
+                        delete rawTarget[pair];
+                        recordRemoveAndMarkDirty(
+                            [...stationPath, prop, pair],
+                            oldVal,
+                            this,
+                            true
+                        );
+                    }
+                };
+                const stations = this.stations || [];
+                for (
+                    let stationIndex = 0;
+                    stationIndex < stations.length;
+                    stationIndex++
+                ) {
+                    const station = stations[stationIndex];
+                    if (
+                        !kerningStationHitSet ||
+                        kerningStationHitSet.has(stationIndex) ||
+                        kerningStationHitSet.has(station.id)
+                    ) {
+                        deleteMatchingFlatKerningPairs(
+                            station,
+                            'kerning',
+                            removedLeftKeys,
+                            removedRightKeys
+                        );
+                    }
                     // RTL kerning pairs use second_kern_groups on the first
                     // side and first_kern_groups on the second side.
-                    const nextRtlKerning = filterKerningMapIfChanged(
-                        station.kerning_rtl,
-                        removedRightKeys,
-                        removedLeftKeys
-                    );
-                    if (nextRtlKerning !== null)
-                        station.kerning_rtl = nextRtlKerning;
-                }
-                this._updateKerningGroups((groups) => {
-                    if (!groups) return groups;
-                    const next: Record<string, string[]> = {};
-                    for (const [groupName, members] of Object.entries(groups)) {
-                        const filtered = members.filter(
-                            (member) => !deletedNames.has(member)
+                    if (
+                        !rtlKerningStationHitSet ||
+                        rtlKerningStationHitSet.has(stationIndex) ||
+                        rtlKerningStationHitSet.has(station.id)
+                    ) {
+                        deleteMatchingFlatKerningPairs(
+                            station,
+                            'kerning_rtl',
+                            removedRightKeys,
+                            removedLeftKeys
                         );
-                        if (filtered.length > 0) next[groupName] = filtered;
                     }
-                    return next;
-                });
-                this._rewriteFeaturesCode(
-                    (code) =>
-                        stripDeletedGlyphTokensFromClassCode(
-                            code,
-                            deletedNames
-                        ),
-                    (code) =>
-                        commentOutFeatureLinesReferencingDeletedGlyphs(
-                            code,
-                            deletedNames
-                        )
-                );
+                }
+                if (
+                    !metaDeleteHits ||
+                    metaDeleteHits.firstKernGroupsHit ||
+                    metaDeleteHits.secondKernGroupsHit
+                ) {
+                    this._updateKerningGroups((groups) => {
+                        if (!groups) return groups;
+                        const next: Record<string, string[]> = {};
+                        for (const [groupName, members] of Object.entries(
+                            groups
+                        )) {
+                            const filtered = members.filter(
+                                (member) => !deletedNames.has(member)
+                            );
+                            if (filtered.length > 0) next[groupName] = filtered;
+                        }
+                        return next;
+                    });
+                }
+                if (!metaDeleteHits || metaDeleteHits.featuresHit) {
+                    this._rewriteFeaturesCode(
+                        (code) =>
+                            stripDeletedGlyphTokensFromClassCode(
+                                code,
+                                deletedNames
+                            ),
+                        (code) =>
+                            commentOutFeatureLinesReferencingDeletedGlyphs(
+                                code,
+                                deletedNames
+                            )
+                    );
+                }
                 // PM-250: Snapshot & splice only the deleted glyphs instead of
                 // cloning and rewriting the entire `glyphs` array.
                 const removedEntries: Array<{

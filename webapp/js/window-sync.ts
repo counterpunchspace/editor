@@ -1376,12 +1376,16 @@ export class WindowSync {
     private _rememberSnapshotDocuments(documents: SnapshotDocument[]): void {
         if (this._fullStateBootstrap.kind !== 'receiving') return;
         const receiving = this._fullStateBootstrap;
+        const isUnified =
+            window.fontCompilation?.isSharedMemoryUnifiedMode?.() === true;
         for (const document of documents) {
-            const bytes = toUint8Array(document.state);
-            receiving.seedDocuments.push({
-                documentId: document.documentId,
-                bytes
-            });
+            if (!isUnified) {
+                const bytes = toUint8Array(document.state);
+                receiving.seedDocuments.push({
+                    documentId: document.documentId,
+                    bytes
+                });
+            }
             if (document.documentId.startsWith('glyph:'))
                 receiving.glyphCount += 1;
         }

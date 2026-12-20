@@ -4130,25 +4130,51 @@ export class CloudAdapter {
         if (this._documentId === FONT_CORE_DOCUMENT_ID)
             window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         const fontCompilation = window.fontCompilation;
-        if (!fontCompilation?.isInitialized || !this._bridge) return;
+        if (!this._bridge) return;
+        const syncGeneration = this._workerRebaselineState.syncGeneration + 1;
+        this._workerRebaselineState.syncGeneration = syncGeneration;
+        const needsVisibleRebaseline = this.needsVisibleRebaseline;
+        if (!fontCompilation?.isInitialized) {
+            this._pendingWorkerReseed = true;
+            if (fontCompilation) {
+                const syncPromise = this._seedWorkerFromBridgeOnceInitialized(
+                    syncGeneration
+                ).catch((error) => {
+                    this._pendingWorkerReseed = true;
+                    fontCompilation.setWorkerCacheDocumentReady?.(false);
+                    console.warn(
+                        `CloudAdapter: failed to reseed Rust worker after ${reason}`,
+                        error
+                    );
+                    throw error;
+                });
+                this._trackWorkerSeedPromise(
+                    syncGeneration,
+                    needsVisibleRebaseline,
+                    syncPromise
+                );
+                await syncPromise;
+            }
+            return;
+        }
         const useSharedMemory =
             fontCompilation.isSharedMemoryUnifiedMode?.() === true &&
             typeof fontCompilation.seedWorkerFromSharedMemory === 'function';
         const seed = useSharedMemory ? null : this._encodeWorkerBridgeSeed();
         if (!useSharedMemory && !seed) {
+            this._pendingWorkerReseed = true;
             console.warn(
                 `CloudAdapter: skipping worker reseed after ${reason}: missing bridge Yjs state`
             );
             return;
         }
         this._pendingWorkerReseed = false;
-        const syncGeneration = this._workerRebaselineState.syncGeneration;
-        const needsVisibleRebaseline = this.needsVisibleRebaseline;
         const syncPromise = (
             useSharedMemory
                 ? this._sendSharedMemoryWorkerSeed()
                 : this._sendWorkerBridgeSeed(seed!)
         ).catch((error) => {
+            this._pendingWorkerReseed = true;
             fontCompilation.setWorkerCacheDocumentReady?.(false);
             console.warn(
                 `CloudAdapter: failed to reseed Rust worker after ${reason}`,

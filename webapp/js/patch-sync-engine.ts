@@ -44,7 +44,11 @@ export { DrawingInvariantError };
 import { fromYDrawingWithoutFormatSpecific } from './yjs-prelim';
 import { parseFeatureVariationGlyphName } from './babelfont-model';
 import * as Y from './rust-yrs';
-import { extractRootMapStringValuesV1, inspectYjsUpdateV1 } from './rust-yrs';
+import {
+    extractRootMapStringValuesV1,
+    getCollectedEncodedByteLength,
+    inspectYjsUpdateV1
+} from './rust-yrs';
 import { assertCompileStamp } from './edit-intent';
 import { rebasePythonExecutionBaseline } from './python-execution-baseline';
 import {
@@ -1102,6 +1106,8 @@ function areCloudOwnedValuesEqual(left: unknown, right: unknown): boolean {
  */
 function collectedEncodedByteLength(doc: Y.Doc): number {
     if (doc.gc) return Y.encodeStateAsUpdate(doc).byteLength;
+    const rustBytes = getCollectedEncodedByteLength(doc);
+    if (rustBytes !== null) return rustBytes;
     const collected = new Y.Doc({ gc: true });
     try {
         Y.applyUpdate(collected, Y.encodeStateAsUpdate(doc));
@@ -3540,10 +3546,7 @@ export class PatchSyncEngine {
                 const existingFeatures = fromYType(
                     this._featuresRoot().get('features')
                 );
-                if (
-                    JSON.stringify(preApplyFeatures) !==
-                    JSON.stringify(existingFeatures)
-                ) {
+                if (!this._isDeepEqual(preApplyFeatures, existingFeatures)) {
                     this._ensureLayoutDoc(FONT_FEATURES_DOCUMENT_ID).transact(
                         () => {
                             if (preApplyFeatures !== undefined) {
@@ -3614,7 +3617,7 @@ export class PatchSyncEngine {
         this.syncCloudOwnedProjection(options.owned);
         const existingDeps = readFontDepsIndex(this.depsDoc.getMap('deps'));
         const desiredDeps = buildFontDepsIndex(options.fontJson);
-        if (JSON.stringify(existingDeps) !== JSON.stringify(desiredDeps))
+        if (!this._isDeepEqual(existingDeps, desiredDeps))
             this.syncCompleteFontDepsFromLoadedGlyphs(options.fontJson);
     }
     /**
@@ -7215,7 +7218,9 @@ export class PatchSyncEngine {
             this._rebuildGlyphNameIndexFromDocs(true);
             this._rehydrateEntireFontJsonFromYDoc();
             this._canonicalizeFullStateRawFontJson();
-            this._evictIdleLiveGlyphDocs(PatchSyncEngine.MAX_LIVE_GLYPH_DOCS);
+            this._evictIdleLiveGlyphDocs(
+                PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
+            );
             this._onAfterSync?.();
             this._onRemoteChange?.([]);
         } finally {
@@ -7252,7 +7257,7 @@ export class PatchSyncEngine {
         this._rebuildGlyphNameIndexFromDocs(true);
         this._rehydrateEntireFontJsonFromYDoc();
         this._canonicalizeFullStateRawFontJson();
-        this._evictIdleLiveGlyphDocs(PatchSyncEngine.MAX_LIVE_GLYPH_DOCS);
+        this._evictIdleLiveGlyphDocs(PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS);
         this._emitAfterSync();
         // Handing out `_docView()` shares `_docHandle` with callers (such as
         // `Font.fromData` in `adoptResidentFont`), so this engine is no longer
@@ -10938,6 +10943,25 @@ export class PatchSyncEngine {
         // and after-commit callbacks so partial mutations never commit.
         if (closing.aborted) {
             this._resetOutermostTransactionState();
+            if (typeof window !== 'undefined') {
+                (
+                    window as Unsafe
+                ).fontManager?.currentFont?.fontModel?.clearDeferredMetricsKeyRecomputes?.();
+            }
+            if (closing.restoreModelOnAbort)
+                this._restoreFontJsonFromCommittedYDoc(closing);
+            return null;
+        }
+        // Flush deferred metrics-key recomputes while the outermost transaction
+        // is still open so any derived sidebearing/shape edits buffer into the
+        // same transaction before `_transactionFinalizer` runs (PM-326).
+        if (typeof window !== 'undefined') {
+            (
+                window as Unsafe
+            ).fontManager?.currentFont?.fontModel?.flushDeferredMetricsKeyRecomputes?.();
+        }
+        if (closing.aborted) {
+            this._resetOutermostTransactionState();
             if (closing.restoreModelOnAbort)
                 this._restoreFontJsonFromCommittedYDoc(closing);
             return null;
@@ -11005,6 +11029,11 @@ export class PatchSyncEngine {
         }
         const closing = this._tx;
         this._resetOutermostTransactionState();
+        if (typeof window !== 'undefined') {
+            (
+                window as Unsafe
+            ).fontManager?.currentFont?.fontModel?.clearDeferredMetricsKeyRecomputes?.();
+        }
         if (closing.restoreModelOnAbort)
             this._restoreFontJsonFromCommittedYDoc(closing);
     }
@@ -17074,10 +17103,11 @@ export class PatchSyncEngine {
                     let replaced = 0;
                     for (const item of size.operations)
                         replaced += jsonByteLength(item.oldValue);
-                    return Math.max(
-                        0,
-                        collectedEncodedByteLength(doc) + size.total - replaced
-                    );
+                    const preWriteBytes = doc.gc
+                        ? this._encodeDocCached(doc).byteLength
+                        : collectedEncodedByteLength(doc);
+                    this._lastEncodedShardBytes.set(documentId, preWriteBytes);
+                    return Math.max(0, preWriteBytes + size.total - replaced);
                 }
             });
             return {

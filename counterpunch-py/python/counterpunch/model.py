@@ -1550,6 +1550,7 @@ class Font(_HandleProxy):
         pushed: list[str] = []
         for shard_id, raw_update in _core.export_cloud_push_updates(self._handle):
             session.push_shard_update(shard_id, bytes(raw_update))
+            _core.commit_cloud_push_shard(self._handle, shard_id)
             pushed.append(shard_id)
         _core.commit_cloud_push(self._handle)
         if pushed:

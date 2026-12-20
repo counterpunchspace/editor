@@ -1006,6 +1006,20 @@ export {
 export type { YrsTransaction as Transaction };
 export type Snapshot = Uint8Array;
 export const emptySnapshot: Snapshot = new Uint8Array([0, 0]);
+export const getCollectedEncodedByteLength = (
+    doc: RustYrsDoc
+): number | null => {
+    try {
+        const backend = b() as ReturnType<typeof b> & {
+            yrs_doc_collected_byte_length?: (handle: number) => number;
+        };
+        if (typeof backend?.yrs_doc_collected_byte_length !== 'function')
+            return null;
+        return backend.yrs_doc_collected_byte_length(doc.handle);
+    } catch {
+        return null;
+    }
+};
 export const encodeStateAsUpdate = (
     d: RustYrsDoc,
     sv?: Uint8Array

@@ -4392,7 +4392,8 @@ test.describe('cloud collaboration fuzz', () => {
                                   text: FUZZ_TEXT,
                                   name: openTarget.glyphName,
                                   location: openTargetWght,
-                                  targetStationId: openTarget.stationId
+                                  targetStationId: openTarget.stationId,
+                                  awaitOpenMs: 1500
                               }
                             : null;
                     const first = await runFuzzWindowPrep(fuzzWindow.page, {
@@ -21310,6 +21311,151 @@ test.describe('cloud collaboration fuzz', () => {
                         byIdIsUndefined: true,
                         byStationIsUndefined: true,
                         removeThrew: false
+                    });
+                    // FH-137 (CW-290 / CW-291 / CW-295):
+                    // (A) Verify O2 worker glyphOrder / getGlyphOutlines has zero
+                    // ghost `fuzz.sparse_ren1` after sparse rename.
+                    // (B) Add `_fh137.del` (width=411) + `_fh137.keep` (width=522),
+                    // delete `_fh137.del`, verify worker `getGlyphOutlines` has
+                    // `_fh137.del` absent and `_fh137.keep` at width=522 with
+                    // order preserved, then clean up `_fh137.keep`.
+                    const fh137PartA = await o2Page.evaluate(
+                        async ({ renFrom, renTo, wght }) => {
+                            const w = window as any;
+                            await w.fontCompilation?.awaitWorkerDocumentSync?.();
+                            const resp = await w.fontCompilation?.sendMessage?.(
+                                {
+                                    type: 'getGlyphOutlines',
+                                    glyphNames: [renFrom, renTo],
+                                    location: { wght },
+                                    flattenComponents: false
+                                }
+                            );
+                            const outlines: Array<{
+                                name: string;
+                                width?: number;
+                            }> = JSON.parse(String(resp?.outlinesJson || '[]'));
+                            return {
+                                hasGhostRenFrom: outlines.some(
+                                    (o) => o?.name === renFrom
+                                ),
+                                renToWidth:
+                                    outlines.find((o) => o?.name === renTo)
+                                        ?.width ?? null
+                            };
+                        },
+                        {
+                            renFrom: sparseRenFrom,
+                            renTo: sparseRenTo,
+                            wght: FUZZ_STATIONS[0].wght
+                        }
+                    );
+                    expect(
+                        fh137PartA,
+                        'FH-137(A) (CW-290): O2 worker has zero ghost fuzz.sparse_ren1 and retains fuzz.sparse_ren2 width 612'
+                    ).toEqual({
+                        hasGhostRenFrom: false,
+                        renToWidth: 612
+                    });
+
+                    const fh137PartB = await mainPage.evaluate(
+                        async ({ wght }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            let addedKeep = false;
+                            try {
+                                bridge.beginTransaction(
+                                    'FH-137 add _fh137.del + _fh137.keep',
+                                    null,
+                                    {
+                                        compileChangeSource: 'model-edit',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const gDel = font.addGlyph(
+                                        '_fh137.del',
+                                        []
+                                    );
+                                    const gKeep = font.addGlyph(
+                                        '_fh137.keep',
+                                        []
+                                    );
+                                    for (const d of gDel.drawings || []) {
+                                        if (!d.is_background) d.width = 411;
+                                    }
+                                    for (const d of gKeep.drawings || []) {
+                                        if (!d.is_background) d.width = 522;
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                addedKeep = true;
+                                bridge?._cloudHold?.flushAll?.();
+                                await bridge?.waitForPendingCloudCommits?.();
+                                await w.fontCompilation?.awaitWorkerDocumentSync?.();
+
+                                font.deleteGlyphs(['_fh137.del']);
+                                bridge?._cloudHold?.flushAll?.();
+                                await bridge?.waitForPendingCloudCommits?.();
+                                await w.fontCompilation?.awaitWorkerDocumentSync?.();
+
+                                const resp =
+                                    await w.fontCompilation?.sendMessage?.({
+                                        type: 'getGlyphOutlines',
+                                        glyphNames: [
+                                            '_fh137.del',
+                                            '_fh137.keep'
+                                        ],
+                                        location: { wght },
+                                        flattenComponents: false
+                                    });
+                                const outlines: Array<{
+                                    name: string;
+                                    width?: number;
+                                }> = JSON.parse(
+                                    String(resp?.outlinesJson || '[]')
+                                );
+                                const glyphOrder: string[] =
+                                    bridge?.fontMap
+                                        ?.get?.('glyphOrder')
+                                        ?.toArray?.() ?? [];
+                                return {
+                                    delPresentInWorker: outlines.some(
+                                        (o) => o?.name === '_fh137.del'
+                                    ),
+                                    keepWorkerWidth:
+                                        outlines.find(
+                                            (o) => o?.name === '_fh137.keep'
+                                        )?.width ?? null,
+                                    orderHasDel:
+                                        glyphOrder.includes('_fh137.del'),
+                                    orderHasKeep:
+                                        glyphOrder.includes('_fh137.keep')
+                                };
+                            } finally {
+                                if (
+                                    addedKeep &&
+                                    font?.findGlyph?.('_fh137.keep')
+                                ) {
+                                    font.deleteGlyphs(['_fh137.keep']);
+                                    bridge?._cloudHold?.flushAll?.();
+                                    await bridge?.waitForPendingCloudCommits?.();
+                                    await w.fontCompilation?.awaitWorkerDocumentSync?.();
+                                }
+                            }
+                        },
+                        { wght: FUZZ_STATIONS[0].wght }
+                    );
+                    expect(
+                        fh137PartB,
+                        'FH-137(B) (CW-291/CW-295): worker removes _fh137.del and preserves _fh137.keep (width=522) and glyphOrder'
+                    ).toEqual({
+                        delPresentInWorker: false,
+                        keepWorkerWidth: 522,
+                        orderHasDel: false,
+                        orderHasKeep: true
                     });
                     // FG-2 (Cycle 88 / 147a73be): resident sparse glyph delete +
                     // same-name re-add → stale-shard unload_ydoc_documents.
@@ -41699,120 +41845,228 @@ test.describe('cloud collaboration fuzz', () => {
                     cachedMainRoomSession
                 );
 
-                // 1. L1 commits 3 rapid ticks inside one edit burst key.
-                //    Ensure L1 is not focused on a different canvas glyph so
-                //    `resolveCommitOriginatingDrawing` attributes the burst to
-                //    `beh-ar/M1` via its paths rather than an unrelated active
-                //    canvas glyph.
-                await focusView(
-                    linkedPage,
-                    'ControlOrMeta+Shift+O',
-                    'view-overview'
-                );
-                await linkedPage.evaluate(
-                    ({ glyphName, baseWidth }) => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const font = w.currentFontModel;
-                        const drawing = font
-                            .findGlyph(glyphName)
-                            .findDrawingById('M1');
-                        const burstKey = `fuzz:width:${glyphName}:M1`;
-                        const secondDrawing = font
-                            .findGlyph('alef-ar')
-                            ?.findDrawingById?.('M1');
-                        const secondBaseWidth = secondDrawing
-                            ? Number(secondDrawing.width)
-                            : null;
-                        for (const delta of [5, 10, 15]) {
-                            bridge.runInEditBurst(burstKey, () => {
-                                bridge.beginTransaction(
-                                    'Fuzz edit burst width',
-                                    null,
-                                    {
-                                        compileChangeSource: 'sidebearing',
-                                        compileEditType: 'sidebearing'
-                                    }
+                // FH-138: Instrument M's _yjsWorkerCallback and syncSharedFont
+                // across L1's 3-tick multi-glyph edit burst to assert remote
+                // uiBatch coalescing (`id.startsWith('remote-batch-')`,
+                // `count >= 2`) and strictly fewer syncSharedFont calls than
+                // raw shard callbacks.
+                await mainPage.evaluate(() => {
+                    const w = window as any;
+                    const bridge = w.patchSyncEngine;
+                    const fc = w.fontCompilation;
+                    w.__fh138Stats = {
+                        rawShardCallbacks: 0,
+                        remoteBatchHits: 0,
+                        maxRemoteBatchCount: 0,
+                        syncSharedFontCalls: 0
+                    };
+                    if (
+                        bridge &&
+                        typeof bridge._yjsWorkerCallback === 'function' &&
+                        !w.__fh138OrigWorkerCb
+                    ) {
+                        w.__fh138OrigWorkerCb = bridge._yjsWorkerCallback;
+                        bridge._yjsWorkerCallback = function (
+                            update: unknown,
+                            docId: unknown,
+                            meta: any,
+                            ...rest: unknown[]
+                        ) {
+                            w.__fh138Stats.rawShardCallbacks += 1;
+                            const uiBatch = meta?.uiBatch;
+                            if (
+                                typeof uiBatch?.id === 'string' &&
+                                uiBatch.id.startsWith('remote-batch-') &&
+                                Number(uiBatch.count) >= 2
+                            ) {
+                                w.__fh138Stats.remoteBatchHits += 1;
+                                w.__fh138Stats.maxRemoteBatchCount = Math.max(
+                                    w.__fh138Stats.maxRemoteBatchCount,
+                                    Number(uiBatch.count)
                                 );
-                                try {
-                                    drawing.width = baseWidth + delta;
-                                    // CT-10 / FH-13: Touch a second glyph inside
-                                    // the held burst so M's subsequent single-glyph
-                                    // commit within 500ms flushes an older held
-                                    // multi-glyph commit ahead of itself.
-                                    if (
-                                        secondDrawing &&
-                                        secondBaseWidth !== null
-                                    ) {
-                                        secondDrawing.width =
-                                            secondBaseWidth +
-                                            (delta === 15 ? 0 : delta);
-                                    }
-                                } finally {
-                                    bridge.endTransaction();
-                                }
-                            });
-                        }
-                    },
-                    { glyphName: burstGlyph, baseWidth: beforeBehWidth }
-                );
+                            }
+                            return w.__fh138OrigWorkerCb.call(
+                                this,
+                                update,
+                                docId,
+                                meta,
+                                ...rest
+                            );
+                        };
+                    }
+                    if (
+                        fc &&
+                        typeof fc.syncSharedFont === 'function' &&
+                        !w.__fh138OrigSyncSharedFont
+                    ) {
+                        w.__fh138OrigSyncSharedFont =
+                            fc.syncSharedFont.bind(fc);
+                        fc.syncSharedFont = function (...args: unknown[]) {
+                            w.__fh138Stats.syncSharedFontCalls += 1;
+                            return w.__fh138OrigSyncSharedFont(...args);
+                        };
+                    }
+                });
 
-                // 2. Wait for M to receive all 3 relayed ticks over BroadcastChannel
-                //    while still holding them in `_cloudHold`.
-                await expect
-                    .poll(
-                        () =>
-                            mainPage.evaluate(
-                                ({ glyphName, expectedWidth, behId }) => {
-                                    const w = window as any;
-                                    const width = Number(
-                                        w.currentFontModel
-                                            ?.findGlyph?.(glyphName)
-                                            ?.findDrawingById?.('M1')?.width ??
-                                            NaN
+                try {
+                    // 1. L1 commits 3 rapid ticks inside one edit burst key.
+                    //    Ensure L1 is not focused on a different canvas glyph so
+                    //    `resolveCommitOriginatingDrawing` attributes the burst to
+                    //    `beh-ar/M1` via its paths rather than an unrelated active
+                    //    canvas glyph.
+                    await focusView(
+                        linkedPage,
+                        'ControlOrMeta+Shift+O',
+                        'view-overview'
+                    );
+                    await linkedPage.evaluate(
+                        ({ glyphName, baseWidth }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const font = w.currentFontModel;
+                            const drawing = font
+                                .findGlyph(glyphName)
+                                .findDrawingById('M1');
+                            const burstKey = `fuzz:width:${glyphName}:M1`;
+                            const secondDrawing = font
+                                .findGlyph('alef-ar')
+                                ?.findDrawingById?.('M1');
+                            const secondBaseWidth = secondDrawing
+                                ? Number(secondDrawing.width)
+                                : null;
+                            for (const delta of [5, 10, 15]) {
+                                bridge.runInEditBurst(burstKey, () => {
+                                    bridge.beginTransaction(
+                                        'Fuzz edit burst width',
+                                        null,
+                                        {
+                                            compileChangeSource: 'sidebearing',
+                                            compileEditType: 'sidebearing'
+                                        }
                                     );
-                                    const holdPending =
-                                        w.patchSyncEngine?._cloudHold?.hasPending?.() ===
-                                        true;
-                                    // FH-21b: Verify all 3 relayed burst ticks
-                                    // for beh-ar are held in _cloudHold.packets
-                                    // (width bursts relay glyph shards only,
-                                    // not font-core) before M flushes them.
-                                    const heldBehPackets = (() => {
-                                        const packets =
-                                            w.patchSyncEngine?._cloudHold
-                                                ?.packets ?? [];
-                                        return Array.isArray(packets)
-                                            ? packets.filter(
-                                                  (pkt: any) =>
-                                                      pkt?.documentId === behId
-                                              ).length
-                                            : 0;
-                                    })();
-                                    return {
-                                        matchedWidth: width === expectedWidth,
-                                        holdPending,
-                                        heldBehPackets: heldBehPackets >= 3
-                                    };
-                                },
-                                {
-                                    glyphName: burstGlyph,
-                                    expectedWidth: beforeBehWidth + 15,
-                                    behId: behDocId
-                                }
-                            ),
-                        {
-                            timeout: 5000,
-                            intervals: [5, 10, 15, 25],
-                            message:
-                                'edit burst (FG-1 / FH-21): M received all 3 relayed burst ticks and held them in _cloudHold'
-                        }
-                    )
-                    .toEqual({
-                        matchedWidth: true,
-                        holdPending: true,
-                        heldBehPackets: true
+                                    try {
+                                        drawing.width = baseWidth + delta;
+                                        // CT-10 / FH-13: Touch a second glyph inside
+                                        // the held burst so M's subsequent single-glyph
+                                        // commit within 500ms flushes an older held
+                                        // multi-glyph commit ahead of itself.
+                                        if (
+                                            secondDrawing &&
+                                            secondBaseWidth !== null
+                                        ) {
+                                            secondDrawing.width =
+                                                secondBaseWidth +
+                                                (delta === 15 ? 0 : delta);
+                                        }
+                                    } finally {
+                                        bridge.endTransaction();
+                                    }
+                                });
+                            }
+                        },
+                        { glyphName: burstGlyph, baseWidth: beforeBehWidth }
+                    );
+
+                    // 2. Wait for M to receive all 3 relayed ticks over BroadcastChannel
+                    //    while still holding them in `_cloudHold`.
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(
+                                    ({ glyphName, expectedWidth, behId }) => {
+                                        const w = window as any;
+                                        const width = Number(
+                                            w.currentFontModel
+                                                ?.findGlyph?.(glyphName)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? NaN
+                                        );
+                                        const holdPending =
+                                            w.patchSyncEngine?._cloudHold?.hasPending?.() ===
+                                            true;
+                                        // FH-21b: Verify all 3 relayed burst ticks
+                                        // for beh-ar are held in _cloudHold.packets
+                                        // (width bursts relay glyph shards only,
+                                        // not font-core) before M flushes them.
+                                        const heldBehPackets = (() => {
+                                            const packets =
+                                                w.patchSyncEngine?._cloudHold
+                                                    ?.packets ?? [];
+                                            return Array.isArray(packets)
+                                                ? packets.filter(
+                                                      (pkt: any) =>
+                                                          pkt?.documentId ===
+                                                          behId
+                                                  ).length
+                                                : 0;
+                                        })();
+                                        return {
+                                            matchedWidth:
+                                                width === expectedWidth,
+                                            holdPending,
+                                            heldBehPackets: heldBehPackets >= 3
+                                        };
+                                    },
+                                    {
+                                        glyphName: burstGlyph,
+                                        expectedWidth: beforeBehWidth + 15,
+                                        behId: behDocId
+                                    }
+                                ),
+                            {
+                                timeout: 5000,
+                                intervals: [5, 10, 15, 25],
+                                message:
+                                    'edit burst (FG-1 / FH-21): M received all 3 relayed burst ticks and held them in _cloudHold'
+                            }
+                        )
+                        .toEqual({
+                            matchedWidth: true,
+                            holdPending: true,
+                            heldBehPackets: true
+                        });
+
+                    const fh138Stats = await mainPage.evaluate(() => {
+                        const s = (window as any).__fh138Stats;
+                        return s ? { ...s } : null;
                     });
+                    expect(
+                        fh138Stats,
+                        'FH-138: collected remote-batch coalescing stats on M'
+                    ).not.toBeNull();
+                    expect(
+                        fh138Stats!.remoteBatchHits,
+                        `FH-138: M received remote-batch uiBatch (count >= 2) during burst; stats=${JSON.stringify(fh138Stats)}`
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        fh138Stats!.maxRemoteBatchCount,
+                        'FH-138: remote-batch uiBatch count >= 2'
+                    ).toBeGreaterThanOrEqual(2);
+                    expect(
+                        fh138Stats!.syncSharedFontCalls,
+                        `FH-138: syncSharedFont calls coalesced strictly below raw shard callbacks (${JSON.stringify(fh138Stats)})`
+                    ).toBeLessThan(fh138Stats!.rawShardCallbacks);
+                } finally {
+                    await mainPage
+                        .evaluate(() => {
+                            const w = window as any;
+                            if (w.__fh138OrigWorkerCb && w.patchSyncEngine) {
+                                w.patchSyncEngine._yjsWorkerCallback =
+                                    w.__fh138OrigWorkerCb;
+                                delete w.__fh138OrigWorkerCb;
+                            }
+                            if (
+                                w.__fh138OrigSyncSharedFont &&
+                                w.fontCompilation
+                            ) {
+                                w.fontCompilation.syncSharedFont =
+                                    w.__fh138OrigSyncSharedFont;
+                                delete w.__fh138OrigSyncSharedFont;
+                            }
+                            delete w.__fh138Stats;
+                        })
+                        .catch(() => {});
+                }
 
                 // 3. M commits an unrelated non-burst edit on a different glyph
                 //    (`o/M1` width +7), flushing L1's held burst ahead of M's
@@ -43250,7 +43504,7 @@ test.describe('cloud collaboration fuzz', () => {
             // Pen glyph `n/M1` until live preview saves, verify inner-fold
             // clamp & Escape cancel revert pen drag state, live preview,
             // editingFont outline, and pendingRemoteRefreshAfterDrag === false.
-            {
+            if (!skipDeterministicOracles) {
                 const fh108Setup = await mainPage.evaluate(async () => {
                     const w = window as any;
                     const gc = w.glyphCanvas;
@@ -43616,7 +43870,7 @@ test.describe('cloud collaboration fuzz', () => {
             // composite cascade -> verify node moved, anchor+guide preserved in
             // model & oe.drawingData, composites recomposed, single-step undo
             // reverts only point nudge, clean up in finally.
-            {
+            if (!skipDeterministicOracles) {
                 record(
                     'keyboard nudge (FH-118): direct model anchor+guide edit on open a/M1 preserved across point-only Shift+ArrowRight nudge + undo'
                 );

@@ -181,9 +181,9 @@ fn with_doc_mut_result<R>(
 
 /// CW-128: Atomically merge updated glyph `Arc`s into `SHARED_ACTIVE_FONT` via
 /// `ArcSwapOption::rcu` so concurrent publishes never clobber each other.
-/// CW-291: Patch `SHARED_ACTIVE_FONT` via `rcu` for both glyph updates/additions
-/// and glyph deletions (`swap_remove` on `next.glyphs`, update the single swapped
-/// entry in `next.glyph_index`, prune `glyph_universe`).
+/// CW-291 / CW-295: Patch `SHARED_ACTIVE_FONT` via `rcu` for both glyph
+/// updates/additions and order-preserving glyph deletions (`retain` on
+/// `next.glyphs`, in-place `next.glyph_index` rebuild, prune `glyph_universe`).
 fn patch_shared_active_font_arcs_and_deletions(
     updated_arcs: &[Arc<babelfont::Glyph>],
     deleted_names: &[SmolStr],
@@ -198,16 +198,14 @@ fn patch_shared_active_font_arcs_and_deletions(
         };
         let mut next = prev.clone();
         if !deleted_names.is_empty() {
-            let index_mut = Arc::make_mut(&mut next.glyph_index);
-            let mut deleted_set: HashSet<&str> = HashSet::with_capacity(deleted_names.len());
-            for name in deleted_names {
-                deleted_set.insert(name.as_str());
-                if let Some(idx) = index_mut.remove(name.as_str()) {
-                    next.glyphs.swap_remove(idx);
-                    if idx < next.glyphs.len() {
-                        let swapped_name = next.glyphs[idx].name.clone();
-                        index_mut.insert(swapped_name, idx);
-                    }
+            let deleted_set: HashSet<&str> = deleted_names.iter().map(|s| s.as_str()).collect();
+            let prev_len = next.glyphs.len();
+            next.glyphs.retain(|g| !deleted_set.contains(g.name.as_str()));
+            if next.glyphs.len() != prev_len {
+                let index_mut = Arc::make_mut(&mut next.glyph_index);
+                index_mut.clear();
+                for (idx, g) in next.glyphs.iter().enumerate() {
+                    index_mut.insert(g.name.clone(), idx);
                 }
             }
             if next.glyph_universe.iter().any(|n| deleted_set.contains(n.as_str())) {
@@ -435,6 +433,7 @@ pub fn doc_publish_shared_active_font_delta(
     let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::with_capacity(changed.len());
     let mut deleted_names: Vec<SmolStr> = Vec::new();
     let mut seen_added: HashSet<String> = HashSet::new();
+    let mut added_doc_indices: Vec<usize> = Vec::new();
     let mut seen_deleted: HashSet<String> = HashSet::new();
     let mut doc_rev = 0u64;
     let mut doc_header_rev = 0u64;
@@ -454,8 +453,8 @@ pub fn doc_publish_shared_active_font_delta(
         for name in &changed {
             if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
                 if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
-                    if !in_prev.contains(name.as_str()) {
-                        seen_added.insert(name.clone());
+                    if !in_prev.contains(name.as_str()) && seen_added.insert(name.clone()) {
+                        added_doc_indices.push(idx);
                     }
                     // CW-138: Share exact lossless Arc<Glyph> with DOC_STORE (0 clones).
                     updated_arcs.push(g_arc);
@@ -473,13 +472,20 @@ pub fn doc_publish_shared_active_font_delta(
             }
         }
     });
-    let expected_len = prev_len
-        .saturating_add(seen_added.len())
-        .saturating_sub(deleted_names.len());
+    let retained_len = prev_len.saturating_sub(deleted_names.len());
+    let expected_len = retained_len.saturating_add(seen_added.len());
+    // CW-295: Newly added glyphs are appended at `retained_len + offset` in
+    // `patch_shared_active_font_arcs_and_deletions`; if any addition landed at
+    // a non-tail index in `doc.glyphs` (e.g. undo re-inserting a deleted glyph),
+    // fall back to full publish so `SHARED_ACTIVE_FONT.glyphs` preserves order.
+    let additions_at_tail = added_doc_indices
+        .iter()
+        .enumerate()
+        .all(|(offset, &doc_idx)| doc_idx == retained_len + offset);
     if !all_valid
         || prev_header_rev != doc_header_rev
         || prev_meta_rev != doc_meta_rev
-        || (!merge_into_existing && expected_len != doc_len)
+        || (!merge_into_existing && (expected_len != doc_len || !additions_at_tail))
     {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     }
@@ -1506,6 +1512,16 @@ pub fn doc_set_path_json(handle: u32, path_json: &str, value_json: String) -> Re
         }
     }
     with_doc_mut_result(handle, || false, |doc| Ok(doc.set_path(&segs, val)))
+}
+
+/// CW-296: Read-only pre-scan of `RustDoc.meta` for glyph deletion cleanup.
+/// Returns `{"kerningStations":[...],"rtlKerningStations":[...],"firstKernGroupsHit":bool,"secondKernGroupsHit":bool,"featuresHit":bool}`.
+#[wasm_bindgen]
+pub fn doc_meta_delete_glyph_hits(handle: u32, names_json: &str) -> Result<String, JsValue> {
+    let names = parse_string_list_json(names_json)?;
+    let removed: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let hits = with_doc(handle, |doc| doc.meta_delete_glyph_hits(&removed)).unwrap_or_default();
+    serde_json::to_string(&hits).map_err(|e| err_to_js(e.to_string()))
 }
 
 /// CW-293: Return sorted unique candidate glyph names referencing any glyph in `targets_json`
@@ -4308,6 +4324,47 @@ pub fn yrs_doc_client_id(handle: u32) -> Result<f64, JsValue> {
     with_yrs_doc(handle, |doc| Ok(doc.client_id() as f64))
 }
 
+/// CT-160: Compute the GC-collected Yjs v1 encoded byte length of `handle`
+/// purely inside WASM (zero JS `Uint8Array` copy, zero JS `Y.Doc` wrapper).
+#[wasm_bindgen]
+pub fn yrs_doc_collected_byte_length(handle: u32) -> Result<u32, JsValue> {
+    use yrs::updates::decoder::Decode;
+    use yrs::updates::encoder::Encode;
+    use yrs::{Doc, Options, ReadTxn, StateVector, Transact, Update};
+
+    let raw = with_yrs_doc(handle, |doc| {
+        let txn = doc.transact();
+        let base = counterpunch_core::yjs_utils::encode_state_as_update_v1_presized(
+            &txn,
+            &StateVector::default(),
+        );
+        if let Some(pending) = txn.store().pending_update() {
+            let pending_bytes = pending.update.encode_v1();
+            if base.len() <= 2 {
+                return Ok(pending_bytes);
+            }
+            return counterpunch_core::yjs_utils::merge_updates_v1(&[&base, &pending_bytes])
+                .map_err(err_to_js);
+        }
+        Ok(base)
+    })?;
+
+    let mut gc_opts = Options::default();
+    gc_opts.skip_gc = false;
+    let gc_doc = Doc::with_options(gc_opts);
+    {
+        let update = Update::decode_v1(&raw).map_err(err_to_js)?;
+        drop(raw);
+        let mut txn = gc_doc.transact_mut();
+        txn.apply_update(update);
+    }
+    let len = counterpunch_core::yjs_utils::encoded_state_as_update_v1_len(
+        &gc_doc.transact(),
+        &StateVector::default(),
+    );
+    Ok(u32::try_from(len).unwrap_or(u32::MAX))
+}
+
 #[wasm_bindgen]
 pub fn yrs_doc_encode_state_v1(handle: u32) -> Result<Vec<u8>, JsValue> {
     use yrs::updates::encoder::Encode;
@@ -6797,5 +6854,100 @@ mod ct4_yrs_ref_tests {
         assert!(!doc_has_any_yrs_fs_backing(doc_h), "CW-292: whole-glyph replace must evict backing");
         assert!(doc_close(doc_h));
         assert!(yrs_doc_destroy(yrs_h));
+    }
+
+    #[test]
+    fn cw295_delta_delete_and_reinsert_preserves_shared_active_font_glyph_order() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [
+                {"name": "a", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+                {"name": "b", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 510.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+                {"name": "c", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 520.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+                {"name": "d", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 530.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+            ]
+        });
+        let h = doc_open_json(font_json.to_string()).unwrap();
+        doc_publish_shared_active_font(h, false).unwrap();
+
+        // Delete "b" (index 1) -> order MUST remain ["a", "c", "d"] (not swap_remove ["a", "d", "c"]).
+        assert!(doc_array_splice_discard(h, r#"["glyphs"]"#, 1, 1, "[]".to_string()).unwrap());
+        doc_publish_shared_active_font_delta(h, r#"["b"]"#, false).unwrap();
+        {
+            let shared = SHARED_ACTIVE_FONT.load_full().expect("shared active font");
+            let names: Vec<&str> = shared.glyphs.iter().map(|g| g.name.as_str()).collect();
+            assert_eq!(names, vec!["a", "c", "d"]);
+            for (i, n) in names.iter().enumerate() {
+                assert_eq!(shared.glyph_index.get(*n), Some(&i));
+            }
+        }
+
+        // Undo / re-insert "b" at index 1 -> non-tail addition falls back to full publish and restores ["a", "b", "c", "d"].
+        let b_json = serde_json::json!([
+            {"name": "b", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 510.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+        ]);
+        assert!(doc_array_splice_discard(h, r#"["glyphs"]"#, 1, 0, b_json.to_string()).unwrap());
+        doc_publish_shared_active_font_delta(h, r#"["b"]"#, false).unwrap();
+        {
+            let shared = SHARED_ACTIVE_FONT.load_full().expect("shared active font");
+            let names: Vec<&str> = shared.glyphs.iter().map(|g| g.name.as_str()).collect();
+            assert_eq!(names, vec!["a", "b", "c", "d"]);
+            for (i, n) in names.iter().enumerate() {
+                assert_eq!(shared.glyph_index.get(*n), Some(&i));
+            }
+        }
+
+        SHARED_ACTIVE_FONT.store(None);
+        assert!(doc_close(h));
+    }
+
+    #[test]
+    fn cw296_doc_meta_delete_glyph_hits_wasm_export() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "first_kern_groups": {"gA": ["a"]},
+            "second_kern_groups": {"gB": ["b"]},
+            "masters": [
+                {"id": "M0", "name": {"dflt": "R"}, "location": {}, "kerning": {"@gA:x": -20}, "kerning_rtl": {}},
+                {"id": "M1", "name": {"dflt": "B"}, "location": {}, "kerning": {}, "kerning_rtl": {"@gB:x": -15}}
+            ],
+            "features": {"classes": {}, "features": [["liga", {"code": "sub a b by ab;"}]], "prefixes": {}},
+            "glyphs": []
+        });
+        let h = doc_open_json(font_json.to_string()).unwrap();
+        let raw = doc_meta_delete_glyph_hits(h, r#"["a"]"#).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["kerningStations"], serde_json::json!([0]));
+        assert_eq!(parsed["rtlKerningStations"], serde_json::json!([]));
+        assert_eq!(parsed["firstKernGroupsHit"], serde_json::json!(true));
+        assert_eq!(parsed["secondKernGroupsHit"], serde_json::json!(false));
+        assert_eq!(parsed["featuresHit"], serde_json::json!(true));
+        assert!(doc_close(h));
+    }
+
+    #[test]
+    fn ct160_yrs_doc_collected_byte_length_shrinks_after_overwrites_on_skip_gc_doc() {
+        use yrs::{Map, Transact, WriteTxn};
+        // Create a skip_gc=true doc so tombstones accumulate on overwrites.
+        let h = yrs_doc_create(Some(77.0), true);
+        with_yrs_doc(h, |doc| {
+            let mut txn = doc.transact_mut();
+            let root = txn.get_or_insert_map("glyph");
+            for i in 0..80 {
+                root.insert(&mut txn, "blob", format!("payload-{i:04}-{}", "x".repeat(40)));
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let raw_len = yrs_doc_encode_state_v1(h).unwrap().len() as u32;
+        let collected_len = yrs_doc_collected_byte_length(h).unwrap();
+        assert!(
+            collected_len < raw_len / 2,
+            "CT-160: GC-collected byte length ({collected_len}) must be much smaller than uncollected skip_gc state ({raw_len})"
+        );
+        assert!(collected_len > 2);
+        assert!(yrs_doc_destroy(h));
     }
 }

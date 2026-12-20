@@ -15,10 +15,51 @@ const PLACEHOLDER_FILL = '188, 188, 188';
 const PLACEHOLDER_STROKE = '72, 72, 72';
 const PLACEHOLDER_STROKE_HOVER = '40, 40, 40';
 
+const MAX_PLACEHOLDER_DRAWINGS = 256;
+const MAX_PLACEHOLDER_HINTED = 512;
+
 const drawings = new Map<string, GlyphDrawing>();
 const hinted = new Set<string>();
 const pending = new Set<string>();
 let lookupTimer: ReturnType<typeof setTimeout> | null = null;
+
+function setBoundedDrawing(name: string, drawing: GlyphDrawing): void {
+    if (drawings.has(name)) drawings.delete(name);
+    drawings.set(name, drawing);
+    while (drawings.size > MAX_PLACEHOLDER_DRAWINGS) {
+        const oldest = drawings.keys().next().value;
+        if (oldest === undefined) break;
+        drawings.delete(oldest);
+    }
+}
+
+function addBoundedHinted(name: string): void {
+    if (hinted.has(name)) hinted.delete(name);
+    hinted.add(name);
+    while (hinted.size > MAX_PLACEHOLDER_HINTED) {
+        const oldest = hinted.values().next().value;
+        if (oldest === undefined) break;
+        hinted.delete(oldest);
+    }
+}
+
+export function clearPlaceholderOutlineCaches(): void {
+    drawings.clear();
+    hinted.clear();
+    pending.clear();
+    revisionCache = null;
+    if (lookupTimer !== null) {
+        clearTimeout(lookupTimer);
+        lookupTimer = null;
+    }
+}
+
+if (
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+) {
+    window.addEventListener('fontLoaded', clearPlaceholderOutlineCaches);
+}
 
 type GlyphPlaceholderStatus = {
     exists: boolean;
@@ -502,9 +543,9 @@ export function rememberPlaceholderDrawing(
     if (!name || !drawing) {
         return;
     }
-    hinted.add(name);
+    addBoundedHinted(name);
     if (drawing.paths?.length) {
-        drawings.set(name, drawing);
+        setBoundedDrawing(name, drawing);
         revisionCache?.glyphs.delete(name);
     }
 }
@@ -567,7 +608,7 @@ async function flushPlaceholderLookups(): Promise<void> {
         found = {};
     }
     for (const name of names) {
-        hinted.add(name);
+        addBoundedHinted(name);
         const direct = found[name];
         if (direct) {
             rememberPlaceholderDrawing(name, direct);

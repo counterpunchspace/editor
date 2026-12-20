@@ -159,6 +159,7 @@ fn export_cloud_push_updates<'py>(
         .collect())
 }
 arena_pyfn!(fn commit_cloud_push(handle: u32) -> ());
+arena_pyfn!(fn commit_cloud_push_shard(handle: u32, shard_id: &str) -> ());
 
 #[pyfunction]
 #[pyo3(signature = (handle, automatics_override=None))]
@@ -753,6 +754,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(apply_cloud_remote_updates, m)?)?;
     m.add_function(wrap_pyfunction!(export_cloud_push_updates, m)?)?;
     m.add_function(wrap_pyfunction!(commit_cloud_push, m)?)?;
+    m.add_function(wrap_pyfunction!(commit_cloud_push_shard, m)?)?;
     m.add_function(wrap_pyfunction!(copy_font, m)?)?;
     m.add_function(wrap_pyfunction!(apply_delta, m)?)?;
     m.add_function(wrap_pyfunction!(drop_font, m)?)?;

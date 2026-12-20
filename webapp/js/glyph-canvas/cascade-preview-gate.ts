@@ -12,6 +12,7 @@ export type CascadePreviewGateState<TEvent = void> =
           timer: ReturnType<typeof setTimeout>;
           dirty: boolean;
           latestEvent: TEvent | null;
+          expectedRevision: number;
       };
 
 export type CascadePreviewGateRelease<TEvent = void> = {
@@ -21,6 +22,7 @@ export type CascadePreviewGateRelease<TEvent = void> = {
 
 export class CascadePreviewGate<TEvent = void> {
     private _state: CascadePreviewGateState<TEvent> = { kind: 'idle' };
+    private _timedOut = false;
 
     get state(): CascadePreviewGateState<TEvent> {
         return this._state;
@@ -30,13 +32,22 @@ export class CascadePreviewGate<TEvent = void> {
         return this._state.kind === 'pending';
     }
 
+    get hasInFlightPreview(): boolean {
+        return this._state.kind === 'pending';
+    }
+
+    get timedOut(): boolean {
+        return this._timedOut;
+    }
+
     get isDirty(): boolean {
         return this._state.kind === 'pending' && this._state.dirty;
     }
 
     arm(
         timeoutMs: number,
-        onTimeout: (coalesced: CascadePreviewGateRelease<TEvent>) => void
+        onTimeout: (coalesced: CascadePreviewGateRelease<TEvent>) => void,
+        expectedRevision = 0
     ): void {
         const prevDirty = this._state.kind === 'pending' && this._state.dirty;
         const prevEvent =
@@ -44,6 +55,13 @@ export class CascadePreviewGate<TEvent = void> {
         if (this._state.kind === 'pending') {
             clearTimeout(this._state.timer);
         }
+        this._timedOut = false;
+        const normalizedExpected =
+            typeof expectedRevision === 'number' &&
+            Number.isFinite(expectedRevision) &&
+            expectedRevision > 0
+                ? expectedRevision
+                : 0;
         const timer = setTimeout(() => {
             if (this._state.kind !== 'pending' || this._state.timer !== timer) {
                 return;
@@ -53,13 +71,15 @@ export class CascadePreviewGate<TEvent = void> {
                 latestEvent: this._state.latestEvent
             };
             this._state = { kind: 'idle' };
+            this._timedOut = true;
             onTimeout(coalesced);
         }, timeoutMs);
         this._state = {
             kind: 'pending',
             timer,
             dirty: prevDirty,
-            latestEvent: prevEvent
+            latestEvent: prevEvent,
+            expectedRevision: normalizedExpected
         };
     }
 
@@ -74,6 +94,32 @@ export class CascadePreviewGate<TEvent = void> {
         return true;
     }
 
+    /**
+     * Release the gate only when `revision` satisfies `expectedRevision`
+     * (or when no `expectedRevision` was armed). Returns `false` and leaves
+     * the gate armed if a stale preview (`revision < expectedRevision`) lands.
+     */
+    releaseIfRevisionAtLeast(revision?: number): boolean {
+        return this.consumeReleaseIfRevisionAtLeast(revision) !== null;
+    }
+
+    consumeReleaseIfRevisionAtLeast(
+        revision?: number
+    ): CascadePreviewGateRelease<TEvent> | null {
+        if (this._state.kind !== 'pending') {
+            return { wasDirty: false, latestEvent: null };
+        }
+        if (
+            this._state.expectedRevision > 0 &&
+            typeof revision === 'number' &&
+            Number.isFinite(revision) &&
+            revision < this._state.expectedRevision
+        ) {
+            return null;
+        }
+        return this.release();
+    }
+
     release(): CascadePreviewGateRelease<TEvent> {
         if (this._state.kind !== 'pending') {
             return { wasDirty: false, latestEvent: null };
@@ -84,6 +130,7 @@ export class CascadePreviewGate<TEvent = void> {
             latestEvent: this._state.latestEvent
         };
         this._state = { kind: 'idle' };
+        this._timedOut = false;
         return result;
     }
 
@@ -92,5 +139,6 @@ export class CascadePreviewGate<TEvent = void> {
             clearTimeout(this._state.timer);
             this._state = { kind: 'idle' };
         }
+        this._timedOut = false;
     }
 }

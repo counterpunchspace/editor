@@ -338,6 +338,21 @@ impl SessionArena {
         Ok(())
     }
 
+    /// CT-159: Mark a single cloud shard as durably pushed without rebasing the
+    /// CoW layer yet (call `commit_cloud_push` after all shards succeed).
+    #[cfg(feature = "ydoc")]
+    pub fn commit_cloud_push_shard(
+        &mut self,
+        handle: FontHandle,
+        shard_id: &str,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_unchecked(handle)?;
+        if let Some(state) = slot.cloud_state.as_mut() {
+            state.commit_push_shard(shard_id);
+        }
+        Ok(())
+    }
+
     /// Save `handle` to `target_path` (full save) or in-place to its opened `source_path`
     /// (performing a sparse package save for `.ufo` / `.designspace` / `.glyphspackage`
     /// so untouched files preserve their bytes and mtimes).

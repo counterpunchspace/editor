@@ -1168,6 +1168,167 @@ impl RustDoc {
         self.cached_dep_maps = Some((self.topology_revision, Arc::clone(&arc)));
         Ok(arc)
     }
+}
+
+/// CW-296: Read-only pre-scan of `RustDoc.meta` for glyph deletion cleanup,
+/// letting JS skip serializing untouched kerning maps, kern groups, or features.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaDeleteGlyphHits {
+    pub kerning_stations: Vec<usize>,
+    pub rtl_kerning_stations: Vec<usize>,
+    pub first_kern_groups_hit: bool,
+    pub second_kern_groups_hit: bool,
+    pub features_hit: bool,
+}
+
+fn scan_kern_groups_for_deleted(
+    groups_val: Option<&Value>,
+    removed: &HashSet<&str>,
+) -> (bool, HashSet<String>) {
+    let mut keys: HashSet<String> = removed.iter().map(|&s| s.to_string()).collect();
+    let mut hit = false;
+    let Some(Value::Object(groups)) = groups_val else {
+        return (false, keys);
+    };
+    for (group_name, members_val) in groups {
+        let Value::Array(members) = members_val else {
+            continue;
+        };
+        if !members
+            .iter()
+            .any(|m| m.as_str().is_some_and(|s| removed.contains(s)))
+        {
+            continue;
+        }
+        hit = true;
+        // Group is emptied iff every member is in `removed`.
+        if members
+            .iter()
+            .all(|m| m.as_str().is_some_and(|s| removed.contains(s)))
+        {
+            let stripped = group_name.strip_prefix('@').unwrap_or(group_name.as_str());
+            keys.insert(format!("@{stripped}"));
+        }
+    }
+    (hit, keys)
+}
+
+fn kerning_map_needs_delete_cleanup(
+    kerning_val: Option<&Value>,
+    left_keys: &HashSet<String>,
+    right_keys: &HashSet<String>,
+) -> bool {
+    let Some(Value::Object(map)) = kerning_val else {
+        return false;
+    };
+    for (key, val) in map {
+        if !val.is_number() {
+            return true;
+        }
+        let Some((left, right)) = key.split_once(':') else {
+            return true;
+        };
+        if left_keys.contains(left) || right_keys.contains(right) {
+            return true;
+        }
+    }
+    false
+}
+
+fn features_code_hits_removed(code: &str, removed: &HashSet<&str>) -> bool {
+    !code.is_empty()
+        && removed
+            .iter()
+            .any(|&name| !name.is_empty() && code.contains(name))
+}
+
+impl RustDoc {
+    /// CW-296: Scan `self.meta` directly in Rust (zero `FontLayer` materialization,
+    /// zero glyph scan) to determine which stations' kerning/RTL-kerning, kern groups,
+    /// and OpenType features need cleanup when deleting `removed`.
+    pub fn meta_delete_glyph_hits(&self, removed: &HashSet<&str>) -> MetaDeleteGlyphHits {
+        let mut out = MetaDeleteGlyphHits::default();
+        if removed.is_empty() {
+            return out;
+        }
+        let (first_hit, removed_left_keys) =
+            scan_kern_groups_for_deleted(self.meta.get("first_kern_groups"), removed);
+        let (second_hit, removed_right_keys) =
+            scan_kern_groups_for_deleted(self.meta.get("second_kern_groups"), removed);
+        out.first_kern_groups_hit = first_hit;
+        out.second_kern_groups_hit = second_hit;
+
+        if let Some(Value::Array(masters)) = self.meta.get("masters") {
+            for (i, master) in masters.iter().enumerate() {
+                if kerning_map_needs_delete_cleanup(
+                    master.get("kerning"),
+                    &removed_left_keys,
+                    &removed_right_keys,
+                ) {
+                    out.kerning_stations.push(i);
+                }
+                // RTL kerning uses second_kern_groups on the first side and
+                // first_kern_groups on the second side.
+                if kerning_map_needs_delete_cleanup(
+                    master.get("kerning_rtl"),
+                    &removed_right_keys,
+                    &removed_left_keys,
+                ) {
+                    out.rtl_kerning_stations.push(i);
+                }
+            }
+        }
+
+        if let Some(Value::Object(features)) = self.meta.get("features") {
+            let mut hit = false;
+            if let Some(Value::Object(classes)) = features.get("classes") {
+                for entry in classes.values() {
+                    if entry
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| features_code_hits_removed(c, removed))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if !hit {
+                if let Some(Value::Array(feat_list)) = features.get("features") {
+                    for pair in feat_list {
+                        if let Some(entry) = pair.as_array().and_then(|a| a.get(1)) {
+                            if entry
+                                .get("code")
+                                .and_then(Value::as_str)
+                                .is_some_and(|c| features_code_hits_removed(c, removed))
+                            {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !hit {
+                if let Some(Value::Object(prefixes)) = features.get("prefixes") {
+                    for entry in prefixes.values() {
+                        if entry
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| features_code_hits_removed(c, removed))
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            out.features_hit = hit;
+        }
+
+        out
+    }
 
     /// CW-293: Return sorted unique glyph names referencing any glyph in `targets`
     /// via component references or metrics keys (backed by cached `dependency_maps()`,
@@ -5520,43 +5681,77 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                         Some(babelfont::Shape::Path(p)) if *ni < p.nodes.len()
                     );
                     if valid {
-                        if let babelfont::Shape::Path(p) =
-                            &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
-                        {
-                            let node = &mut p.nodes[*ni];
-                            match nf.as_str() {
-                                "x" => {
-                                    if let Some(v) = value.as_f64() {
-                                        node.x = RustDoc::canonical_coord(v);
+                        match nf.as_str() {
+                            "x" => {
+                                if let Some(v) = value.as_f64() {
+                                    if let babelfont::Shape::Path(p) =
+                                        &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
+                                    {
+                                        p.nodes[*ni].x = RustDoc::canonical_coord(v);
                                         return true;
                                     }
                                 }
-                                "y" => {
-                                    if let Some(v) = value.as_f64() {
-                                        node.y = RustDoc::canonical_coord(v);
-                                        return true;
-                                    }
-                                }
-                                "smooth" => {
-                                    if let Some(b) = value.as_bool() {
-                                        node.smooth = b;
-                                        return true;
-                                    }
-                                }
-                                "id" => {
-                                    if let Some(s) = value.as_str() {
-                                        node.id = Some(s.to_string());
-                                        return true;
-                                    }
-                                }
-                                "nodetype" => {
-                                    if let Ok(nt) = serde_json::from_value(value.clone()) {
-                                        node.nodetype = nt;
-                                        return true;
-                                    }
-                                }
-                                _ => {}
                             }
+                            "y" => {
+                                if let Some(v) = value.as_f64() {
+                                    if let babelfont::Shape::Path(p) =
+                                        &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
+                                    {
+                                        p.nodes[*ni].y = RustDoc::canonical_coord(v);
+                                        return true;
+                                    }
+                                }
+                            }
+                            "smooth" => {
+                                if let Some(b) = value.as_bool() {
+                                    if let babelfont::Shape::Path(p) =
+                                        &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
+                                    {
+                                        p.nodes[*ni].smooth = b;
+                                        return true;
+                                    }
+                                }
+                            }
+                            "id" => {
+                                if let Some(s) = value.as_str() {
+                                    if let babelfont::Shape::Path(p) =
+                                        &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
+                                    {
+                                        p.nodes[*ni].id = Some(s.to_string());
+                                        return true;
+                                    }
+                                }
+                            }
+                            "nodetype" => {
+                                if let Ok(nt) =
+                                    <babelfont::NodeType as serde::Deserialize>::deserialize(&value)
+                                {
+                                    if let babelfont::Shape::Path(p) =
+                                        &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
+                                    {
+                                        p.nodes[*ni].nodetype = nt;
+                                        return true;
+                                    }
+                                }
+                            }
+                            "format_specific" => {
+                                if value.is_object() {
+                                    if let babelfont::Shape::Path(p) =
+                                        &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
+                                    {
+                                        std::mem::take(&mut p.nodes[*ni].format_specific);
+                                        p.nodes[*ni].format_specific =
+                                            serde_json::from_value::<babelfont::FormatSpecific>(
+                                                value,
+                                            )
+                                            .expect(
+                                                "validated JSON object converts to FormatSpecific",
+                                            );
+                                        return true;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -5564,29 +5759,45 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                     if k == "layers" && a == "anchors" =>
                 {
                     if *l < t.glyph.layers.len() && *ai < t.glyph.layers[*l].anchors.len() {
-                        let anchor = &mut Arc::make_mut(&mut t.glyph).layers[*l].anchors[*ai];
                         match af.as_str() {
                             "x" => {
                                 if let Some(v) = value.as_f64() {
-                                    anchor.x = RustDoc::canonical_coord(v);
+                                    Arc::make_mut(&mut t.glyph).layers[*l].anchors[*ai].x =
+                                        RustDoc::canonical_coord(v);
                                     return true;
                                 }
                             }
                             "y" => {
                                 if let Some(v) = value.as_f64() {
-                                    anchor.y = RustDoc::canonical_coord(v);
+                                    Arc::make_mut(&mut t.glyph).layers[*l].anchors[*ai].y =
+                                        RustDoc::canonical_coord(v);
                                     return true;
                                 }
                             }
                             "name" => {
                                 if let Some(s) = value.as_str() {
-                                    anchor.name = s.to_string();
+                                    Arc::make_mut(&mut t.glyph).layers[*l].anchors[*ai].name =
+                                        s.to_string();
                                     return true;
                                 }
                             }
                             "id" => {
                                 if let Some(s) = value.as_str() {
-                                    anchor.id = Some(s.to_string());
+                                    Arc::make_mut(&mut t.glyph).layers[*l].anchors[*ai].id =
+                                        Some(s.to_string());
+                                    return true;
+                                }
+                            }
+                            "format_specific" => {
+                                if value.is_object() {
+                                    let anchor =
+                                        &mut Arc::make_mut(&mut t.glyph).layers[*l].anchors[*ai];
+                                    std::mem::take(&mut anchor.format_specific);
+                                    anchor.format_specific =
+                                        serde_json::from_value::<babelfont::FormatSpecific>(value)
+                                            .expect(
+                                                "validated JSON object converts to FormatSpecific",
+                                            );
                                     return true;
                                 }
                             }
@@ -5707,29 +5918,6 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                         }
                     }
                 }
-                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s), PathSeg::Index(si), PathSeg::Key(n), PathSeg::Index(ni), PathSeg::Key(fs)]
-                    if k == "layers"
-                        && s == "shapes"
-                        && n == "nodes"
-                        && fs == "format_specific" =>
-                {
-                    if value.is_object()
-                        && matches!(
-                            t.glyph.layers.get(*l).and_then(|ly| ly.shapes.get(*si)),
-                            Some(babelfont::Shape::Path(p)) if *ni < p.nodes.len()
-                        )
-                    {
-                        if let babelfont::Shape::Path(p) =
-                            &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
-                        {
-                            std::mem::take(&mut p.nodes[*ni].format_specific);
-                            p.nodes[*ni].format_specific =
-                                serde_json::from_value::<babelfont::FormatSpecific>(value)
-                                    .expect("validated JSON object converts to FormatSpecific");
-                            return true;
-                        }
-                    }
-                }
                 [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s), PathSeg::Index(si), PathSeg::Key(n), PathSeg::Index(ni), PathSeg::Key(fs), PathSeg::Key(fk)]
                     if k == "layers"
                         && s == "shapes"
@@ -5746,23 +5934,6 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                             p.nodes[*ni].format_specific.insert(fk.clone(), value);
                             return true;
                         }
-                    }
-                }
-                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(a), PathSeg::Index(ai), PathSeg::Key(fs)]
-                    if k == "layers" && a == "anchors" && fs == "format_specific" =>
-                {
-                    if value.is_object()
-                        && t.glyph
-                            .layers
-                            .get(*l)
-                            .is_some_and(|ly| *ai < ly.anchors.len())
-                    {
-                        let anchor = &mut Arc::make_mut(&mut t.glyph).layers[*l].anchors[*ai];
-                        std::mem::take(&mut anchor.format_specific);
-                        anchor.format_specific =
-                            serde_json::from_value::<babelfont::FormatSpecific>(value)
-                                .expect("validated JSON object converts to FormatSpecific");
-                        return true;
                     }
                 }
                 [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(a), PathSeg::Index(ai), PathSeg::Key(fs), PathSeg::Key(fk)]
@@ -9292,5 +9463,163 @@ mod tests {
         assert_eq!(doc.glyph_index.get("tail"), Some(&2));
         assert!(doc.glyph_index.get("comp").is_none());
         assert!(doc.glyph_index.get("mdep").is_none());
+    }
+
+    #[test]
+    fn cw296_meta_delete_glyph_hits_covers_kerning_rtl_groups_and_features() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "first_kern_groups": {
+                "grp_only_a": ["a"],
+                "grp_ab": ["a", "b"]
+            },
+            "second_kern_groups": {
+                "grp_only_c": ["c"]
+            },
+            "masters": [
+                {
+                    "id": "M0",
+                    "name": {"dflt": "Regular"},
+                    "location": {},
+                    "kerning": {"@grp_only_a:x": -20, "x:y": 10},
+                    "kerning_rtl": {"x:y": -5}
+                },
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Bold"},
+                    "location": {},
+                    "kerning": {"@grp_ab:x": -15},
+                    "kerning_rtl": {"@grp_only_c:x": -30}
+                },
+                {
+                    "id": "M2",
+                    "name": {"dflt": "Malformed"},
+                    "location": {},
+                    "kerning": {"badkey": 5},
+                    "kerning_rtl": {"x:y": {"nested": -10}}
+                }
+            ],
+            "features": {
+                "classes": {"cls1": {"code": "x y z"}},
+                "features": [["liga", {"code": "sub a b by a_b;"}]],
+                "prefixes": {"pref": {"code": "# ok"}}
+            },
+            "glyphs": []
+        });
+        let doc = RustDoc::from_json_str(&font_json.to_string()).unwrap();
+
+        // Deleting "a": hits first_kern_groups (empties grp_only_a -> M0 kerning),
+        // does NOT empty grp_ab (so M1 kerning untouched), hits M2 malformed kerning/rtl,
+        // and hits features ("sub a b by a_b;").
+        let del_a: HashSet<&str> = ["a"].into_iter().collect();
+        let hits_a = doc.meta_delete_glyph_hits(&del_a);
+        assert!(hits_a.first_kern_groups_hit);
+        assert!(!hits_a.second_kern_groups_hit);
+        assert_eq!(hits_a.kerning_stations, vec![0, 2]);
+        assert_eq!(hits_a.rtl_kerning_stations, vec![2]);
+        assert!(hits_a.features_hit);
+
+        // Deleting "c": hits second_kern_groups (empties grp_only_c -> M1 kerning_rtl),
+        // does NOT hit features.
+        let del_c: HashSet<&str> = ["c"].into_iter().collect();
+        let hits_c = doc.meta_delete_glyph_hits(&del_c);
+        assert!(!hits_c.first_kern_groups_hit);
+        assert!(hits_c.second_kern_groups_hit);
+        assert_eq!(hits_c.kerning_stations, vec![2]);
+        assert_eq!(hits_c.rtl_kerning_stations, vec![1, 2]);
+        assert!(!hits_c.features_hit);
+
+        // Deleting untouched glyph "z_none": only malformed station M2 hits.
+        let del_none: HashSet<&str> = ["z_none"].into_iter().collect();
+        let hits_none = doc.meta_delete_glyph_hits(&del_none);
+        assert!(!hits_none.first_kern_groups_hit);
+        assert!(!hits_none.second_kern_groups_hit);
+        assert_eq!(hits_none.kerning_stations, vec![2]);
+        assert_eq!(hits_none.rtl_kerning_stations, vec![2]);
+        assert!(!hits_none.features_hit);
+    }
+
+    #[test]
+    fn cw297_node_and_anchor_format_specific_mutate_in_place_without_fallback() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "a",
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": [{
+                        "nodes": [{"x": 10.0, "y": 20.0, "nodetype": "Line", "smooth": false}],
+                        "closed": true
+                    }],
+                    "anchors": [{"name": "top", "x": 250.0, "y": 700.0}]
+                }]
+            }]
+        });
+        let mut doc = RustDoc::from_json_str(&font_json.to_string()).unwrap();
+        assert_eq!(doc.typed_glyph_count(), 1);
+        let ptr_before = Arc::as_ptr(doc.glyphs[0].as_typed_arc().unwrap());
+
+        // Whole-map node.format_specific write must hit the typed in-place fast path
+        // (same Arc allocation when strong_count == 1, no GlyphSlot::from_value rebuild).
+        assert!(doc.set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("shapes".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("nodes".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("format_specific".into()),
+            ],
+            serde_json::json!({"com.counterpunch.nodeTag": 42}),
+        ));
+        let ptr_after_node = Arc::as_ptr(doc.glyphs[0].as_typed_arc().unwrap());
+        assert_eq!(
+            ptr_before, ptr_after_node,
+            "CW-297: node.format_specific must mutate Arc<Glyph> in place without fallback rebuild"
+        );
+
+        // Whole-map anchor.format_specific write must also hit the typed in-place fast path.
+        assert!(doc.set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("anchors".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("format_specific".into()),
+            ],
+            serde_json::json!({"com.counterpunch.anchorTag": "ok"}),
+        ));
+        let ptr_after_anchor = Arc::as_ptr(doc.glyphs[0].as_typed_arc().unwrap());
+        assert_eq!(
+            ptr_before, ptr_after_anchor,
+            "CW-297: anchor.format_specific must mutate Arc<Glyph> in place without fallback rebuild"
+        );
+
+        // Verify values stored cleanly on the typed glyph.
+        let g = doc.glyphs[0].as_typed_arc().unwrap();
+        if let babelfont::Shape::Path(p) = &g.layers[0].shapes[0] {
+            assert_eq!(
+                p.nodes[0].format_specific.get("com.counterpunch.nodeTag"),
+                Some(&serde_json::json!(42))
+            );
+        } else {
+            panic!("expected Path shape");
+        }
+        assert_eq!(
+            g.layers[0].anchors[0]
+                .format_specific
+                .get("com.counterpunch.anchorTag"),
+            Some(&serde_json::json!("ok"))
+        );
     }
 }
