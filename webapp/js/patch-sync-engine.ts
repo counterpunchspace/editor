@@ -14724,15 +14724,43 @@ export class PatchSyncEngine {
                     if (glyphsProxy.length === orderedGlyphNames.length) {
                         let matches = true;
                         for (let i = 0; i < orderedGlyphNames.length; i += 1) {
+                            const name = orderedGlyphNames[i];
                             const g = glyphsProxy[i] as
-                                { name?: unknown } | undefined;
-                            if (g?.name !== orderedGlyphNames[i]) {
+                                | {
+                                      name?: unknown;
+                                      id?: unknown;
+                                      layers?: unknown;
+                                  }
+                                | undefined;
+                            if (g?.name !== name) {
                                 matches = false;
                                 break;
                             }
+                            const expectedId = this._glyphIdByName.get(name);
+                            if (expectedId) {
+                                if (g?.id !== expectedId) {
+                                    matches = false;
+                                    break;
+                                }
+                                if (
+                                    this._glyphShards.get(expectedId)?.kind ===
+                                        'live' &&
+                                    (!Array.isArray(g?.layers) ||
+                                        g.layers.length === 0)
+                                ) {
+                                    matches = false;
+                                    break;
+                                }
+                            }
                         }
                         if (matches) {
-                            fontRecord.glyphOrder = orderedGlyphNames;
+                            if (
+                                CORE_GLYPH_CATALOG_KEY in fontRecord ||
+                                Array.isArray(fontRecord.glyphOrder) ||
+                                this.hasSparseWorkingSet()
+                            ) {
+                                fontRecord.glyphOrder = [...orderedGlyphNames];
+                            }
                             return false;
                         }
                     }
