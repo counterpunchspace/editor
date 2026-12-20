@@ -14939,9 +14939,8 @@ export class PatchSyncEngine {
                 Array.isArray(glyphsProxy) &&
                 getRustDocHandle(glyphsProxy) !== null
             ) {
-                const liveCatalog = this._isApplyingRemote
-                    ? catalogFromCoreJson(fontRecord)?.glyphCatalog
-                    : undefined;
+                const liveCatalog =
+                    catalogFromCoreJson(fontRecord)?.glyphCatalog;
                 const orderedGlyphNames =
                     this._orderedGlyphNamesFromYDoc(liveCatalog);
                 if (glyphsProxy.length === orderedGlyphNames.length) {
