@@ -2867,9 +2867,24 @@ pub fn sync_shared_font_on_worker(
                         must_clear = true;
                         break;
                     }
-                    if collect_component_refs(subset_glyph) != collect_component_refs(new_glyph) {
-                        must_clear = true;
-                        break;
+                    let new_refs = collect_component_refs(new_glyph);
+                    if collect_component_refs(subset_glyph) != new_refs {
+                        // CW-306: Mirror CW-304 on the warm SUBSET_FONT_CACHE path:
+                        // swapping components on an exported glyph to targets already
+                        // exported in `subset_font.glyphs` does not expand the closed
+                        // subset or require non-exported decomposition.
+                        let closed_exported_swap = subset_glyph.exported
+                            && new_glyph.exported
+                            && new_refs.iter().all(|r| {
+                                subset_font
+                                    .glyphs
+                                    .get(r.as_str())
+                                    .is_some_and(|g| g.exported)
+                            });
+                        if !closed_exported_swap {
+                            must_clear = true;
+                            break;
+                        }
                     }
                     let layer_master_or_location_changed = new_glyph.layers.iter().any(|nl| {
                         subset_glyph

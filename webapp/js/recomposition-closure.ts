@@ -263,6 +263,7 @@ export function computeDrawingRecompositionClosure(opts: {
     suppressor?: RecordingSuppressor | null;
     visibleGlyphNames?: Iterable<string>;
     preserveGlyphNames?: Set<string>;
+    onlyMutatedDependents?: boolean;
 }): RecompositionClosure {
     const t0 = performance.now();
     const fin = (c: RecompositionClosure) => {
@@ -280,7 +281,8 @@ export function computeDrawingRecompositionClosure(opts: {
         sourceGlyphName,
         suppressor,
         visibleGlyphNames,
-        preserveGlyphNames
+        preserveGlyphNames,
+        onlyMutatedDependents = false
     } = opts;
     if (!fm)
         return fin({
@@ -442,7 +444,12 @@ export function computeDrawingRecompositionClosure(opts: {
             mutated.add(g);
         }
     }
-    if (scope === 'all' && metrics && fm.collectMetricsKeyDependentGlyphs)
+    if (
+        scope === 'all' &&
+        metrics &&
+        !(onlyMutatedDependents && rustCascadeCoveredMetrics) &&
+        fm.collectMetricsKeyDependentGlyphs
+    )
         for (const g of fm.collectMetricsKeyDependentGlyphs(srcNames))
             if (!preserveGlyphNames?.has(g)) recompose.add(g);
     if (

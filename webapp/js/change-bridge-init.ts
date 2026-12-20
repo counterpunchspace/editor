@@ -3872,9 +3872,16 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                             h === 'top-level:glyphOrder' ||
                             h === 'cache-neutral'
                     );
+                const isPureGlyphOnlyShard =
+                    changedGlyphs.length > 0 &&
+                    glyphRenames.length === 0 &&
+                    nonGlyphChangeHints.every((h) => h === 'cache-neutral') &&
+                    typeof documentId === 'string' &&
+                    documentId.startsWith('glyph:');
                 const shardMetaChanged =
                     !isCacheNeutralShard &&
                     !isGlyphOrderOnlyShard &&
+                    !isPureGlyphOnlyShard &&
                     (invalidateLayoutClosure ||
                         nonGlyphChangeHints.some(
                             (h) => h !== 'cache-neutral'

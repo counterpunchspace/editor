@@ -19776,7 +19776,8 @@ export class PatchSyncEngine {
             activeDrawingId: sourceTarget?.layerId ?? item.originatingLayerId,
             sourceGlyphName:
                 sourceTarget?.glyphName ?? item.originatingGlyphName,
-            suppressor: this
+            suppressor: this,
+            onlyMutatedDependents: true
         });
         const originatingGlyphName = item.originatingGlyphName ?? null;
         const derivedTargets: WorkerReplayTarget[] = [];

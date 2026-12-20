@@ -189,6 +189,7 @@ describe('Cycle 41 Wave 1 — Peak Commit/Undo/Redo & P1 Bugfixes', () => {
         const rustFontModel = {
             docHandle: 42,
             consumeLastAutomaticCompositeRebuildUsedRustCascade: () => true,
+            collectMetricsKeyDependentGlyphs: jest.fn(() => new Set(['z'])),
             findGlyph: (name) => ({
                 name,
                 findDrawingById: (id) => mkDrawing(id, 'M1'),
@@ -203,10 +204,14 @@ describe('Cycle 41 Wave 1 — Peak Commit/Undo/Redo & P1 Bugfixes', () => {
             scope: 'all',
             fontModel: rustFontModel,
             activeDrawingId: 'M1',
-            sourceGlyphName: 'a'
+            sourceGlyphName: 'a',
+            onlyMutatedDependents: true
         });
         expect(rebuildSpy).toHaveBeenCalledTimes(1);
         expect(metricsSpy).not.toHaveBeenCalled();
+        expect(
+            rustFontModel.collectMetricsKeyDependentGlyphs
+        ).not.toHaveBeenCalled();
         expect([...rustClosure.mutatedGlyphNames]).toEqual(['agrave']);
 
         // Sidebearing-only edit (no geom rebuild): recomputeMetricsKeys runs scoped to stationId
