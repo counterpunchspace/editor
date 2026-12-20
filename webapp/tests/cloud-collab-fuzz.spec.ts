@@ -21153,7 +21153,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 tombName,
                                 renTo
                             ]);
-                            await w.fontCompilation?.awaitWorkerDocumentSync?.();
+                            await (w.fontCompilation?.awaitWorkerDocumentReadyForCompile?.() ??
+                                w.fontCompilation?.awaitWorkerDocumentSync?.());
                             const outlinesResp =
                                 await w.fontCompilation?.sendMessage?.({
                                     type: 'getGlyphOutlines',
@@ -21609,7 +21610,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 keepIds.push(tombId3);
                             }
                             bridge?.unloadCleanGlyphDocuments?.(keepIds);
-                            await w.fontCompilation?.awaitWorkerDocumentSync?.();
+                            await (w.fontCompilation?.awaitWorkerDocumentReadyForCompile?.() ??
+                                w.fontCompilation?.awaitWorkerDocumentSync?.());
                             // FH-97 (PM-190): verify dormant tombstoned shards
                             // were swept cleanly by unloadCleanGlyphDocuments.
                             let sweepableDormantTombstones = 0;
