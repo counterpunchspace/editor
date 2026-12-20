@@ -39102,9 +39102,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         if (
                                             font?.findGlyph?.('_fh131.helper')
                                         ) {
-                                            font.deleteGlyphs([
-                                                '_fh131.helper'
-                                            ]);
+                                            bridge?.undo?.();
                                             bridge?._cloudHold?.flushAll?.();
                                             await bridge?.waitForPendingCloudCommits?.();
                                         }
