@@ -39561,7 +39561,7 @@ test.describe('cloud collaboration fuzz', () => {
                             const tre = w.glyphCanvas?.textRunEditor;
                             w.__fh134OrigText = tre?.textBuffer ?? null;
                             if (typeof w.__fh134OrigText === 'string') {
-                                tre?.setText?.(
+                                tre?.setTextBuffer?.(
                                     `${w.__fh134OrigText} /_fh134.trap`
                                 );
                             }
@@ -39655,7 +39655,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 .evaluate(async () => {
                                     const w = window as any;
                                     if (typeof w.__fh134OrigText === 'string') {
-                                        w.glyphCanvas?.textRunEditor?.setText?.(
+                                        w.glyphCanvas?.textRunEditor?.setTextBuffer?.(
                                             w.__fh134OrigText
                                         );
                                         delete w.__fh134OrigText;
