@@ -35033,7 +35033,7 @@ test.describe('cloud collaboration fuzz', () => {
             // in both Font model and RustDocStore when syncGlyphFromJson throws
             // ReadOnlyFontError, and non-finite lsb/rsb writes leave width,
             // sidebearings, and nodes finite and free of -0.0.
-            {
+            if (!skipDeterministicOracles) {
                 record(
                     'outline-editor (FH-116): deleteDrawingById ReadOnly rollback + non-finite lsb/rsb guard'
                 );
@@ -35232,7 +35232,7 @@ test.describe('cloud collaboration fuzz', () => {
             // deferred sync + tile DOM identity preservation on reveal +
             // 36+36 format_specific keys surviving deleteGlyphs (spliceArrayDiscard)
             // and undo resurrection across all 5 windows.
-            {
+            if (!skipDeterministicOracles) {
                 const offloadGlyph = 'fuzz.fh117_offload';
                 record(
                     `glyph lifecycle (FH-117): hidden-overview sync + 36+36 format_specific delete/undo on ${offloadGlyph}`
