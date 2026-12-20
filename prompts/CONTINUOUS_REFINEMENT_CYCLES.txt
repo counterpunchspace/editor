@@ -46,9 +46,9 @@ So the user can work normally on `main` in `/Users/yanone/Code/Counterpunch/edit
   - Launch `/Users/yanone/Code/Counterpunch/dev-servers-refinement.mjs` (logs in `.dev-logs-refinement/`):
     - **Refinement Collab:** `http://localhost:8797` (`--inspector-port 9237 --persist-to .wrangler/state-refinement`)
     - **Refinement Website:** `https://localhost:8798` (`--inspector-port 9238 --persist-to .wrangler/state-refinement --binding ROOM_WORKER_URL=http://localhost:8797`)
-  - **Refinement Editor (served per-run by `fuzz:replay`):** `https://localhost:9102`, `https://localhost:9103`, and `https://localhost:9104` (inside the CORS-allowed `9100..9109` range), invoked with:
-    `CLOUD_COLLAB_WEBSITE_URL=https://localhost:8798 CLOUD_COLLAB_ROOM_URL=http://localhost:8797 npm run fuzz:replay -- ... --port 9102` (and `--port 9103` / `--port 9104` for parallel slots).
-- **Adaptive 1-wide / 2-wide / 3-wide concurrency stays on auto:** Check `memory_pressure` before each wave — run **3-wide** (`:9102` + `:9103` + `:9104`) whenever free RAM `>= 55%` (with no sustained swap thrashing), **2-wide** (`:9102` + `:9103`) when `40% <= free < 55%`, and drop to **1-wide** (`:9102`) if `< 40%`.
+  - **Refinement Editor (served per-run by `fuzz:replay`):** `https://localhost:9102` and `https://localhost:9103` (inside the CORS-allowed `9100..9109` range), invoked with:
+    `CLOUD_COLLAB_WEBSITE_URL=https://localhost:8798 CLOUD_COLLAB_ROOM_URL=http://localhost:8797 npm run fuzz:replay -- ... --port 9102` (and `--port 9103` for the second parallel slot).
+- **Adaptive 1-wide / 2-wide concurrency stays on auto:** Check `memory_pressure` before each wave — run **2-wide** (`:9102` + `:9103`) whenever free RAM `>= 40%` (with no sustained swap thrashing), and drop to **1-wide** (`:9102`) if `< 40%`. (Do not run 3-wide: 15 simultaneous Chromium tabs saturate CPU and slow per-seed wall time from ~24m to ~40m.)
 - **Automatic clean-tree two-way sync at every cycle boundary:**
   1. **Start of every cycle (`main` → `refinement/continuous` — always safe):** Run `git merge --no-edit main` inside `editor-refinement` to absorb any new commits on `main` (git only reads `main`’s committed `HEAD`, never uncommitted WIP in `editor/`).
   2. **Hot-file avoidance:** Read `git -C /Users/yanone/Code/Counterpunch/editor status --short` (read-only) at cycle start; skip **Gate B** refactors/simplifications on files the user currently has uncommitted edits in on `main` so future merges stay conflict-free.
@@ -118,8 +118,7 @@ Every proposed change MUST pass one of three strict gates:
 
 - **Isolated refinement dev stack:** Keep `/Users/yanone/Code/Counterpunch/dev-servers-refinement.mjs` running on `:8797` (collab) / `:8798` (website) and pass `CLOUD_COLLAB_WEBSITE_URL=https://localhost:8798 CLOUD_COLLAB_ROOM_URL=http://localhost:8797 CLOUD_COLLAB_EXTERNAL_STACK=1` to `fuzz:replay` so refinement runs never collide with `main`’s dev servers (`8000` / `8788` / `8787`).
 - **Adaptive Concurrency Threshold (auto):** Before launching full seeds, check `memory_pressure` and live swapout activity (`ΔSwapouts` from `vm_stat`, NOT sticky total `vm.swapusage` which stays elevated on macOS from historical cold pages):
-  - If **`memory_pressure` free `≥ 55%`** AND **no sustained swap thrashing**: run **3-wide** on `--port 9102`, `--port 9103`, and `--port 9104` (sharing the isolated `:8797`/`:8798` stack).
-  - If **`40% ≤ free < 55%`** AND **no sustained swap thrashing**: run **2-wide** on `--port 9102` and `--port 9103`.
+  - If **`memory_pressure` free `≥ 40%`** AND **no sustained swap thrashing**: run **2-wide** on `--port 9102` and `--port 9103` (sharing the isolated `:8797`/`:8798` stack). (Stay at 2-wide rather than 3-wide: 15 simultaneous Chromium tabs saturate CPU and worsen total wall time.)
   - Drop to **solo** (`1` seed at a time on `--port 9102`) only if `memory_pressure` free `< 40%` OR active swap thrashing (`ΔSwapouts` climbing rapidly).
 - **Fast Fuzz Execution Architecture (Zero Assertion Loss on Covered Surfaces):**
   - **Parallel 5-window binary verification:** `checkAll` runs `checkBinaryForWindow` across all 5 browser pages concurrently via `Promise.all` instead of sequentially.
