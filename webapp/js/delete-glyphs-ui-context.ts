@@ -39,7 +39,7 @@ export function glyphStackReferencesDeletedGlyph(
 
 export function applyGlyphDeleteUiContext(
     deletedNames: ReadonlySet<string>,
-    _codepointsByDeletedName: ReadonlyMap<string, readonly number[]>
+    codepointsByDeletedName: ReadonlyMap<string, readonly number[]>
 ): void {
     if (deletedNames.size === 0) {
         return;
@@ -47,16 +47,20 @@ export function applyGlyphDeleteUiContext(
 
     const canvas = window.glyphCanvas;
     const outlineEditor = canvas?.outlineEditor;
+    const stackReferencesDeleted = Boolean(
+        outlineEditor &&
+        glyphStackReferencesDeletedGlyph(
+            outlineEditor.glyphStack || '',
+            deletedNames
+        )
+    );
     const editingDeletedGlyph =
         !!outlineEditor?.active &&
         (isDeletedGlyphName(
             outlineEditor.currentGlyphName || '',
             deletedNames
         ) ||
-            glyphStackReferencesDeletedGlyph(
-                outlineEditor.glyphStack || '',
-                deletedNames
-            ));
+            stackReferencesDeleted);
 
     if (
         editingDeletedGlyph &&
@@ -65,9 +69,45 @@ export function applyGlyphDeleteUiContext(
         canvas.exitGlyphEditMode();
     }
 
-    // Keep the text buffer unchanged so missing glyphs render as .notdef.
+    // PM-354: Only reshape the live text run and schedule a full canvas UI
+    // update when the deleted glyph(s) or their codepoints actually appear in
+    // the active text run or editor stack.
     const textRun = canvas?.textRunEditor;
-    if (textRun) {
+    let affectsTextRun = editingDeletedGlyph || stackReferencesDeleted;
+    if (!affectsTextRun && textRun) {
+        const glyphNameBuffer = (
+            textRun as { glyphNameBuffer?: readonly string[] }
+        ).glyphNameBuffer;
+        if (
+            Array.isArray(glyphNameBuffer) &&
+            glyphNameBuffer.some((g) => isDeletedGlyphName(g, deletedNames))
+        ) {
+            affectsTextRun = true;
+        }
+    }
+    if (!affectsTextRun && textRun && codepointsByDeletedName.size > 0) {
+        const textBuffer = (textRun as { textBuffer?: string }).textBuffer;
+        if (typeof textBuffer === 'string' && textBuffer.length > 0) {
+            const deletedCodepoints = new Set<number>();
+            for (const codepoints of codepointsByDeletedName.values()) {
+                for (const cp of codepoints) {
+                    deletedCodepoints.add(cp);
+                }
+            }
+            if (deletedCodepoints.size > 0) {
+                for (const ch of textBuffer) {
+                    const cp = ch.codePointAt(0);
+                    if (cp !== undefined && deletedCodepoints.has(cp)) {
+                        affectsTextRun = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep the text buffer unchanged so missing glyphs render as .notdef.
+    if (textRun && affectsTextRun) {
         textRun.shapeText?.();
         textRun.call?.('textchanged', { programmatic: true });
     }
@@ -93,9 +133,11 @@ export function applyGlyphDeleteUiContext(
         );
     }
 
-    if (typeof canvas?.doUIUpdateAsync === 'function') {
-        void canvas.doUIUpdateAsync();
-    } else {
-        canvas?.doUIUpdate?.();
+    if (affectsTextRun) {
+        if (typeof canvas?.doUIUpdateAsync === 'function') {
+            void canvas.doUIUpdateAsync();
+        } else {
+            canvas?.doUIUpdate?.();
+        }
     }
 }

@@ -142,6 +142,7 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
     beforeEach(() => {
         jest.clearAllMocks();
         CloudAdapter.__control.connectImpl = null;
+        publishCloudDocumentUpdate.mockReset();
         publishCloudDocumentUpdate.mockResolvedValue(true);
     });
 

@@ -65,7 +65,6 @@ import {
     drawingSnapshotTouchesCascade,
     entriesTouchMasterLocationOrTopology,
     entriesTouchMasters,
-    entriesTouchOnlyGlyphs,
     entryChangesGlyphListIdentity,
     flattenCommittedSemanticEntries,
     hasLocalLiveAdvancePreview,
@@ -334,6 +333,32 @@ export function getCommittedChangeRefreshPromise(): Promise<void> {
 }
 
 /**
+ * PM-355: True when every entry in a committed batch touches only glyph paths
+ * (`glyphs.<name>...`) or `glyphOrder` (with no glyph renames), so off-subset
+ * glyph-add / glyph-delete commits can set `skipLayerDataFetch: true` when
+ * unrelated to the active edited/root glyph.
+ */
+export function entriesTouchOnlyGlyphsOrGlyphOrder(
+    entries: ChangeLogEntry[]
+): boolean {
+    if (entries.length === 0) return false;
+    return entries.every((entry) => {
+        if (entry.glyphRenames?.length) return false;
+        if (entry.semanticChangeLogEntries?.length) {
+            return entriesTouchOnlyGlyphsOrGlyphOrder(
+                entry.semanticChangeLogEntries
+            );
+        }
+        const path = entry.path ?? '';
+        if (path === 'glyphOrder' || path.startsWith('glyphOrder.')) {
+            return true;
+        }
+        const segments = getPathSegments(path);
+        return segments.length >= 2 && segments[0] === 'glyphs';
+    });
+}
+
+/**
  * PM-350: Decide whether a worker Yjs update must bump `sparseTopologyVersion`.
  * When the only reason is `invalidateLayoutClosure` on a pure `glyph:*` shard
  * (no renames, no topology non-glyph hints), check whether every added
@@ -352,6 +377,8 @@ export function shouldBumpSparseTopologyVersionForWorkerUpdate(params: {
     invalidateLayoutClosure: boolean;
     glyphRenamesLength: number;
     hasTopologyNonGlyphHint: boolean;
+    origin?: CommittedChangeOrigin;
+    nonGlyphChangeHints?: readonly string[];
 }): boolean {
     const {
         bridge,
@@ -359,9 +386,42 @@ export function shouldBumpSparseTopologyVersionForWorkerUpdate(params: {
         changeLogEntries,
         invalidateLayoutClosure,
         glyphRenamesLength,
-        hasTopologyNonGlyphHint
+        hasTopologyNonGlyphHint,
+        origin,
+        nonGlyphChangeHints
     } = params;
-    if (glyphRenamesLength > 0 || hasTopologyNonGlyphHint) return true;
+    if (glyphRenamesLength > 0) return true;
+    if (hasTopologyNonGlyphHint) {
+        // PM-353: Local pure glyph-delete (+ glyphOrder) cannot introduce
+        // unloaded glyphs or expand sparse dependencies, so skip bumping
+        // sparseTopologyVersion (preventing a phantom sparse-hydration storm).
+        // Remote deletes/adds, renames, feature edits, and catalog/font-deps
+        // changes still bump.
+        const isPureLocalGlyphDeleteAndOrder =
+            origin === 'local' &&
+            !invalidateLayoutClosure &&
+            Array.isArray(nonGlyphChangeHints) &&
+            nonGlyphChangeHints.length > 0 &&
+            nonGlyphChangeHints.every(
+                (h) => h === 'top-level:glyphOrder' || h === 'cache-neutral'
+            ) &&
+            changeLogEntries.length > 0 &&
+            changeLogEntries.every((entry) => {
+                if (entry.glyphRenames?.length) return false;
+                const path = typeof entry.path === 'string' ? entry.path : '';
+                if (!path || path === FONT_DEPS_ENTRY_PATH) return false;
+                if (path === 'glyphOrder' || path.startsWith('glyphOrder.')) {
+                    return true;
+                }
+                const segments = getPathSegments(path);
+                return (
+                    segments.length === 2 &&
+                    segments[0] === 'glyphs' &&
+                    entry.op === 'remove'
+                );
+            });
+        if (!isPureLocalGlyphDeleteAndOrder) return true;
+    }
     if (!invalidateLayoutClosure) return false;
     if (typeof documentId !== 'string' || !documentId.startsWith('glyph:')) {
         return true;
@@ -2597,7 +2657,7 @@ export async function handleCommittedChangeRefresh(
         let isUnrelatedGlyphOnlyCommit = false;
         if (
             changedGlyphNames.size > 0 &&
-            entriesTouchOnlyGlyphs(entries) &&
+            entriesTouchOnlyGlyphsOrGlyphOrder(entries) &&
             (!!selectedGlyphName || !!openRootGlyphName)
         ) {
             const directlyTouchesEdited =
@@ -3876,7 +3936,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     changeLogEntries,
                     invalidateLayoutClosure,
                     glyphRenamesLength: glyphRenames.length,
-                    hasTopologyNonGlyphHint
+                    hasTopologyNonGlyphHint,
+                    origin: options?.origin,
+                    nonGlyphChangeHints
                 })
             ) {
                 window.fontManager?.bumpSparseTopologyVersion?.();

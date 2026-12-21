@@ -3703,6 +3703,7 @@ class FontManager {
     private _catalogCountCache: {
         docHandle: number;
         metaRevision: number;
+        hydratedCount: number;
         count: number;
     } | null = null;
     getHydratedGlyphNames(): string[] {
@@ -3791,29 +3792,53 @@ class FontManager {
         const fontJson = this.currentFont?.babelfontData as
             Record<string, unknown> | undefined;
         const docHandle = getRustDocHandle(fontJson);
+        const bridge = window.patchSyncEngine;
+        const catalogObject =
+            fontJson?.glyphCatalog &&
+            typeof fontJson.glyphCatalog === 'object' &&
+            !Array.isArray(fontJson.glyphCatalog)
+                ? (fontJson.glyphCatalog as Record<string, unknown>)
+                : null;
+        // PM-353: Skip tombstoned or locally emptied glyph shards so a local
+        // glyph-delete does not briefly make total > resident and trigger a
+        // phantom sparse-hydration storm before catalog projection finishes.
+        // Unloaded glyphs in genuine sparse rooms have _hasHeldGlyphDoc === false
+        // (so both checks return false) and remain counted in total.
+        const isGlyphIdDeletedOrEmptied = (glyphId: string): boolean => {
+            if (!glyphId) return false;
+            const docId = `glyph:${glyphId}`;
+            if (bridge?.isDeletedGlyphDocument?.(docId) === true) return true;
+            if (bridge?.isEmptyGlyphDocument?.(docId) === true) return true;
+            const catEntry = catalogObject?.[glyphId];
+            return (
+                !!catEntry &&
+                typeof catEntry === 'object' &&
+                (catEntry as { deleted?: unknown }).deleted === true
+            );
+        };
         let catalogCount = 0;
         const countActiveCatalogGlyphs = (): number => {
-            const catalogObject =
-                fontJson?.glyphCatalog &&
-                typeof fontJson.glyphCatalog === 'object' &&
-                !Array.isArray(fontJson.glyphCatalog)
-                    ? (fontJson.glyphCatalog as Record<string, unknown>)
-                    : null;
-            return catalogObject
-                ? Object.values(catalogObject).filter(
-                      (entry) =>
-                          !!entry &&
-                          typeof entry === 'object' &&
-                          (entry as { deleted?: unknown }).deleted !== true
-                  ).length
-                : 0;
+            if (!catalogObject) return 0;
+            let count = 0;
+            for (const [glyphId, entry] of Object.entries(catalogObject)) {
+                if (
+                    entry &&
+                    typeof entry === 'object' &&
+                    (entry as { deleted?: unknown }).deleted !== true &&
+                    !isGlyphIdDeletedOrEmptied(glyphId)
+                ) {
+                    count += 1;
+                }
+            }
+            return count;
         };
         if (docHandle !== null && docHandle > 0) {
             const metaRevision = getRustDocMetaRevision(docHandle);
             if (
                 this._catalogCountCache &&
                 this._catalogCountCache.docHandle === docHandle &&
-                this._catalogCountCache.metaRevision === metaRevision
+                this._catalogCountCache.metaRevision === metaRevision &&
+                this._catalogCountCache.hydratedCount === hydratedCount
             ) {
                 catalogCount = this._catalogCountCache.count;
             } else {
@@ -3821,14 +3846,26 @@ class FontManager {
                 this._catalogCountCache = {
                     docHandle,
                     metaRevision,
+                    hydratedCount,
                     count: catalogCount
                 };
             }
         } else {
             catalogCount = countActiveCatalogGlyphs();
         }
-        const tokenCount =
-            window.patchSyncEngine?.listGlyphRevisionTokens?.()?.length ?? 0;
+        const rawTokens = bridge?.listGlyphRevisionTokens?.();
+        let tokenCount = 0;
+        if (Array.isArray(rawTokens)) {
+            for (const token of rawTokens) {
+                if (
+                    token &&
+                    typeof token.glyphId === 'string' &&
+                    !isGlyphIdDeletedOrEmptied(token.glyphId)
+                ) {
+                    tokenCount += 1;
+                }
+            }
+        }
         const yGlyphOrder =
             window.patchSyncEngine?.fontMap?.get?.('glyphOrder');
         const coreOrderCount = Array.isArray(yGlyphOrder)
