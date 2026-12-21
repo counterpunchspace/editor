@@ -2065,7 +2065,7 @@ function findNextOnCurveNodeIndex(
     return null;
 }
 
-const ONE_SIDED_SMOOTH_MAX_ANGLE_ERROR_RADIANS = (6 * Math.PI) / 180;
+export const ONE_SIDED_SMOOTH_MAX_ANGLE_ERROR_RADIANS = (6 * Math.PI) / 180;
 
 function getOutgoingSegmentDirectionAtNode(
     descriptor: PathSegmentDescriptor | null,

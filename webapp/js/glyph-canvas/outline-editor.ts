@@ -24,16 +24,24 @@ import {
 } from './drawing-writeback-policy';
 import {
     alignHandleAlongDirection,
+    applyProportionalNudgePlan,
     canOnCurvePointBeSmooth,
     canSlideSmoothOnCurveFromContour,
+    captureProportionalNudgePlan,
+    cloneBabelfontNode,
+    computeBalancedPenCurveHandles,
+    computeClosingCurveHandles,
+    computePreviewAdjustedPrevCurveForLine,
     constrainOffsetToAxis,
     createAffineScaleAboutPoint,
     createContourLookup,
+    findNearestCurveExtremum,
     findSmoothHandleTriplet,
     getAdjacentNodeIndices,
     getAltAnchorMoveDelta,
     getAngleBetweenVectors,
     getAxisAlignedHandleDirection,
+    getContourTipIndex,
     getEditableContour,
     getNearestAxisDirectionWithinThreshold,
     getNeighborNodeIndex,
@@ -48,13 +56,16 @@ import {
     realignSmoothHandles,
     realignSmoothHandlesForToggle,
     resolveSmoothAnchorHandles,
+    resolveSmoothOnCurveAltLine,
     snapOffCurveHandleToAnchorAxis,
     snapSmoothHandlePairToAxis,
     snapSmoothHandleTripletToAxis,
     snapToggleSmoothedTripletToAxisWhenEligible,
     splitPreviewSegment,
     TOGGLE_SMOOTH_AXIS_SNAP_MAX_ANGLE_RADIANS,
-    type EditableContour
+    type AdjustedPrevCurvePreview,
+    type EditableContour,
+    type ProportionalNudgeDragPlan
 } from './contour-handle-geometry';
 import { fontInterpolation } from '../font-interpolation';
 import { GlyphCanvas } from '../glyph-canvas';
@@ -489,7 +500,41 @@ type ActivePathDrawingSession = {
     startedFromExistingPath: boolean;
     originNodeIndex: number;
     segmentCount: number;
+    outgoingHandle?: { x: number; y: number } | null;
+    /** When true, clicking the last curve node broke smoothness so the next straight line leaves the previous curve untouched. */
+    breakSmoothAtTip?: boolean;
 };
+
+export type CommandPathPreview =
+    | {
+          kind: 'line';
+          start: { x: number; y: number };
+          end: { x: number; y: number };
+          /** Live smooth-adjusted previous curve when continuing a plain-clicked curve with a straight line. */
+          adjustedPrevCurve?: {
+              tipIndex: number;
+              handle2Index: number;
+              prevStart: { x: number; y: number };
+              prevHandle1: { x: number; y: number };
+              adjustedHandle2: { x: number; y: number };
+          } | null;
+      }
+    | {
+          kind: 'curve';
+          tipIndex: number;
+          tipSmooth: boolean;
+          start: { x: number; y: number };
+          handle1: { x: number; y: number };
+          handle2: { x: number; y: number };
+          end: { x: number; y: number };
+      }
+    | {
+          kind: 'handle-pull';
+          tipIndex: number;
+          tipSmooth: boolean;
+          anchor: { x: number; y: number };
+          outgoingHandle: { x: number; y: number };
+      };
 
 type OpenPathEndpointRef = {
     shapeIndex: number;
@@ -879,18 +924,7 @@ export class OutlineEditor {
         clientX: number;
         clientY: number;
     } | null = null;
-    private _proportionalNudgeDrag: {
-        totalDeltaX: number;
-        totalDeltaY: number;
-        entries: Array<{
-            contourIndex: number;
-            nodeIndex: number;
-            startPos: { x: number; y: number; smooth?: boolean };
-            prevSeg: PenNudgeSegmentSnapshot | null;
-            nextSeg: PenNudgeSegmentSnapshot | null;
-            rigidHandles: Array<{ nodeIndex: number; x: number; y: number }>;
-        }>;
-    } | null = null;
+    private _proportionalNudgeDrag: ProportionalNudgeDragPlan | null = null;
     hoveredTransientAnchor: TransientAnchor | null = null;
     selectedTransientAnchor: TransientAnchor | null = null;
     private _transientAnchors: TransientAnchor[] = [];
@@ -1342,6 +1376,31 @@ export class OutlineEditor {
     private pendingGlyphSwitchSourceDrawingKey: string | null = null;
     private pendingGlyphSwitchSourceDrawing: any | null = null;
     private activePathDrawingSession: ActivePathDrawingSession | null = null;
+    private _penDrawHandleDrag: {
+        session: ActivePathDrawingSession;
+        nodeIndex: number;
+        anchor: { x: number; y: number };
+        incomingHandleIndex: number | null;
+        /** Forward direction of a preceding straight line so pulled curve handles come out smooth and angled. */
+        incomingLineDirection: { x: number; y: number } | null;
+        /** True when dragging out a single free corner handle from an already-materialized end node. */
+        freeCornerHandle: boolean;
+        startClientX: number;
+        startClientY: number;
+        hasDragged: boolean;
+    } | null = null;
+    private _activePathDrawingUndoStack: Array<{
+        pathExistedBefore: boolean;
+        shapeIndex: number;
+        pathIndex: number;
+        drawingNodes: Array<{
+            drawing: Drawing;
+            nodes: Babelfont.Node[];
+        }>;
+        session: ActivePathDrawingSession | null;
+        selectedNodeIndex: number | null;
+        tipSmooth: boolean | null;
+    }> = [];
     private suppressSelectedEndpointCommandSeedUntilCommandRelease: boolean = false;
     private pendingCommandPathEdit: PendingCommandPathEdit | null = null;
     private canvasContextMenuTippy: TippyInstance | null = null;
@@ -10701,9 +10760,8 @@ export class OutlineEditor {
         this._resetDragInteractionState();
         this.pendingRemoteRefreshAfterDrag = false;
         this._pointDragPreserveHandlePositions = false;
-        this.activePathDrawingSession = null;
+        this.resetActivePathDrawingState(true);
         this.suppressSelectedEndpointCommandSeedUntilCommandRelease = false;
-        this.pendingCommandPathEdit = null;
         this.resetMarqueeSelection();
         this.drawingDataDirty = false;
         this.notifyEditToolsChanged();
@@ -10786,6 +10844,7 @@ export class OutlineEditor {
                 highlightedTool,
                 cmdKeyPressed: this.cmdKeyPressed,
                 altKeyPressed: this.altKeyPressed,
+                shiftKeyPressed: this.shiftKeyPressed,
                 hoveringCuttableNode: this.isCuttablePoint(
                     this.hoveredPointIndex
                 ),
@@ -10972,6 +11031,10 @@ export class OutlineEditor {
         }
         // Priority -1: Exit stack preview mode if active (handled in glyph-canvas.ts)
         // This is checked before reaching here
+        if (this.abortActivePathDrawingSession()) {
+            e.preventDefault();
+            return;
+        }
         e.preventDefault();
         console.log(
             'Escape pressed. Component stack depth:',
@@ -11295,15 +11358,18 @@ export class OutlineEditor {
         const isHoveringOtherGlyph =
             this.hoveredGlyphIndex >= 0 &&
             this.hoveredGlyphIndex !== selectedGlyphIndex;
-        const isCmdClick = this.isPlainCommandPointer(e);
+        const isCmdInsertClick =
+            isPointerCommandModifier(e) && !e.altKey && !this.altKeyPressed;
         const isInsertToolClick =
             this.activeEditTool === 'insert' &&
             !e.metaKey &&
             !e.ctrlKey &&
             !e.altKey &&
-            !this.altKeyPressed &&
-            !e.shiftKey;
-        if ((isCmdClick || isInsertToolClick) && this.hoveredAddPointPreview) {
+            !this.altKeyPressed;
+        if (
+            (isCmdInsertClick || isInsertToolClick) &&
+            this.hoveredAddPointPreview
+        ) {
             void this.commitHoveredAddPointPreview().then(() => {
                 if (isInsertToolClick && !this.cmdKeyPressed)
                     this.finalizePendingCommandPathEdit();
@@ -11468,9 +11534,30 @@ export class OutlineEditor {
                     p.nodeIndex === hoveredPoint.nodeIndex
             );
             const isInSelection = existingIndex >= 0;
-            // Cmd+Alt: proportional curve nudge for multi-node selections or
-            // non-slideable curve-adjacent on-curve nodes; slides a single
-            // smooth node between two curves along the combined curve.
+            // Alt+Shift: slide a single smooth node between two curves along
+            // the combined curve.
+            if (
+                this.isAltShiftPointer(e) &&
+                this.canSlideSmoothPointOnCurve(hoveredPoint)
+            ) {
+                this.selectedPoints = [{ ...hoveredPoint }];
+                this.selectedAnchors = [];
+                this.selectedComponents = [];
+                this.isDraggingPoint = true;
+                this.isSlidingSmoothPointAlongCurve = true;
+                this._metricsKeyInteractionSide = null;
+                this.lastPointDragShiftKey = e.shiftKey;
+                this._pointDragPreserveHandlePositions = false;
+                this.beginPointerDragTransaction(e, {
+                    dragType: 'slide-point',
+                    label: 'Move point along curve',
+                    compileChangeSource: 'mouse-drag-outline',
+                    preDragDesc: this._buildNodeDesc()
+                });
+                return;
+            }
+            // Cmd+Alt: proportional curve nudge (matching Glyphs) for single
+            // or multi-node selections adjacent to curves.
             if (this.isCommandAltPointer(e)) {
                 if (
                     isInSelection &&
@@ -11485,23 +11572,6 @@ export class OutlineEditor {
                     this.beginPointerDragTransaction(e, {
                         dragType: 'point',
                         label: 'Nudge curve',
-                        compileChangeSource: 'mouse-drag-outline',
-                        preDragDesc: this._buildNodeDesc()
-                    });
-                    return;
-                }
-                if (this.canSlideSmoothPointOnCurve(hoveredPoint)) {
-                    this.selectedPoints = [{ ...hoveredPoint }];
-                    this.selectedAnchors = [];
-                    this.selectedComponents = [];
-                    this.isDraggingPoint = true;
-                    this.isSlidingSmoothPointAlongCurve = true;
-                    this._metricsKeyInteractionSide = null;
-                    this.lastPointDragShiftKey = e.shiftKey;
-                    this._pointDragPreserveHandlePositions = false;
-                    this.beginPointerDragTransaction(e, {
-                        dragType: 'slide-point',
-                        label: 'Move point along curve',
                         compileChangeSource: 'mouse-drag-outline',
                         preDragDesc: this._buildNodeDesc()
                     });
@@ -12405,7 +12475,6 @@ export class OutlineEditor {
         const sortByDist = (arr: SnapCandidate[]) =>
             arr.sort((a, b) => distFn(a) - distFn(b));
         const includeGeneralSnapCandidates = isNodeSnappingEnabled();
-        const drawingTip = this.getCommandPathPreviewEndpointPoint();
         // Origin: always first so snapping back to start is never blocked.
         const originCandidate: SnapCandidate = {
             x: originCandidatePosition?.x ?? anchor.x,
@@ -12432,12 +12501,6 @@ export class OutlineEditor {
                     if (!contour) return;
                     contour.nodes.forEach((node, ni) => {
                         if (!isOnCurveNode(node)) return;
-                        if (
-                            drawingTip &&
-                            drawingTip.contourIndex === ci &&
-                            drawingTip.nodeIndex === ni
-                        )
-                            return;
                         const c: SnapCandidate = {
                             x: node.x,
                             y: node.y,
@@ -12864,6 +12927,71 @@ export class OutlineEditor {
         }
         return { snappedX, snappedY, xSource, ySource };
     }
+    private _resolveDrawingSnapState(
+        rawPoint: { x: number; y: number },
+        referencePoint: { x: number; y: number } | null,
+        originPoint: { x: number; y: number } | null,
+        shiftKey: boolean,
+        allowCloseTargetSnap: boolean = true
+    ): {
+        naturalPos: { x: number; y: number };
+        cache: SnapCandidateCache;
+        resolved: {
+            snappedX: number;
+            snappedY: number;
+            xSource: SnapCandidate | null;
+            ySource: SnapCandidate | null;
+        };
+    } {
+        let lockedAxis: 'x' | 'y' | null = null;
+        let naturalPos: { x: number; y: number };
+        if (shiftKey && referencePoint) {
+            const dx = rawPoint.x - referencePoint.x;
+            const dy = rawPoint.y - referencePoint.y;
+            const constrained = constrainOffsetToAxis(dx, dy);
+            lockedAxis = Math.abs(dx) >= Math.abs(dy) ? 'y' : 'x';
+            naturalPos = {
+                x: Math.round(referencePoint.x + constrained.x),
+                y: Math.round(referencePoint.y + constrained.y)
+            };
+        } else {
+            naturalPos = {
+                x: Math.round(rawPoint.x),
+                y: Math.round(rawPoint.y)
+            };
+        }
+        const cache = this._buildSnapCandidateCache(
+            naturalPos,
+            isNodeSnappingEnabled() && Boolean(originPoint),
+            originPoint || undefined,
+            true
+        );
+        let resolved = this._resolveSnappedPosition(
+            naturalPos.x,
+            naturalPos.y,
+            cache,
+            originPoint || null
+        );
+        if (allowCloseTargetSnap) {
+            resolved = this._applyCloseTargetSnap(
+                naturalPos.x,
+                naturalPos.y,
+                resolved
+            );
+        }
+        if (lockedAxis === 'y' && referencePoint) {
+            const lockedY = Math.round(referencePoint.y);
+            if (resolved.snappedY !== lockedY) {
+                resolved = { ...resolved, snappedY: lockedY, ySource: null };
+            }
+        } else if (lockedAxis === 'x' && referencePoint) {
+            const lockedX = Math.round(referencePoint.x);
+            if (resolved.snappedX !== lockedX) {
+                resolved = { ...resolved, snappedX: lockedX, xSource: null };
+            }
+        }
+        return { naturalPos, cache, resolved };
+    }
     /**
      * Snap a command-path drawing point against the same node and vertical
      * metric and glyph-edge candidates used for dragging existing points, without adding a
@@ -12874,23 +13002,17 @@ export class OutlineEditor {
             x: number;
             y: number;
         },
-        originPoint?: { x: number; y: number } | null
+        originPoint?: { x: number; y: number } | null,
+        referencePoint?: { x: number; y: number } | null,
+        shiftKey: boolean = false,
+        allowCloseTargetSnap: boolean = true
     ): { x: number; y: number } {
-        const cache = this._buildSnapCandidateCache(
+        const { resolved } = this._resolveDrawingSnapState(
             point,
-            Boolean(originPoint),
-            originPoint || undefined,
-            true
-        );
-        const resolved = this._applyCloseTargetSnap(
-            Math.round(point.x),
-            Math.round(point.y),
-            this._resolveSnappedPosition(
-                Math.round(point.x),
-                Math.round(point.y),
-                cache,
-                originPoint || null
-            )
+            referencePoint || null,
+            originPoint || null,
+            shiftKey,
+            allowCloseTargetSnap
         );
         return {
             x: resolved.snappedX,
@@ -12908,34 +13030,18 @@ export class OutlineEditor {
         const node = contour?.nodes?.[session.originNodeIndex];
         return node ? { x: node.x, y: node.y } : null;
     }
-    /**
-     * Build snap visualization state for the current command-path preview.
-     */
-    private _getCommandPathPreviewSnapVisualizationState(): SnapVisualizationState | null {
-        if (!this.active || this.isPreviewMode || !this.isPenDrawArmed())
-            return null;
-        const { glyphX, glyphY } = this.transformMouseToComponentSpace();
-        const naturalPos = {
-            x: Math.round(glyphX),
-            y: Math.round(glyphY)
-        };
-        const originPos = this.getCommandPathOriginPoint();
-        const cache = this._buildSnapCandidateCache(
-            naturalPos,
-            isNodeSnappingEnabled() && Boolean(originPos),
-            originPos || undefined,
-            true
-        );
-        const resolved = this._applyCloseTargetSnap(
-            naturalPos.x,
-            naturalPos.y,
-            this._resolveSnappedPosition(
-                naturalPos.x,
-                naturalPos.y,
-                cache,
-                null
-            )
-        );
+    private _buildSnapVisualizationFromResolved(
+        cache: SnapCandidateCache,
+        resolved: {
+            snappedX: number;
+            snappedY: number;
+            xSource: SnapCandidate | null;
+            ySource: SnapCandidate | null;
+        },
+        naturalPos: { x: number; y: number },
+        originPos: { x: number; y: number } | null,
+        includeCloseTargets: boolean
+    ): SnapVisualizationState {
         const snapTarget =
             resolved.xSource || resolved.ySource
                 ? {
@@ -12952,11 +13058,59 @@ export class OutlineEditor {
             snapTarget,
             naturalPos,
             originPos,
-            closeTargets: this._withCloseTargetActivity(
-                this._collectOpenContourCloseTargets(),
-                snapTarget
-            )
+            closeTargets: includeCloseTargets
+                ? this._withCloseTargetActivity(
+                      this._collectOpenContourCloseTargets(),
+                      snapTarget
+                  )
+                : []
         };
+    }
+    /**
+     * Build snap visualization state for the current command-path preview.
+     */
+    private _getCommandPathPreviewSnapVisualizationState(): SnapVisualizationState | null {
+        if (!this.active || this.isPreviewMode || !this.isPenDrawArmed())
+            return null;
+        const { glyphX, glyphY } = this.transformMouseToComponentSpace();
+        if (this._penDrawHandleDrag?.hasDragged) {
+            const drag = this._penDrawHandleDrag;
+            const lockToStraightLine = Boolean(
+                drag.incomingLineDirection && !this.altKeyPressed
+            );
+            if (lockToStraightLine) return null;
+            const { naturalPos, cache, resolved } =
+                this._resolveDrawingSnapState(
+                    { x: glyphX, y: glyphY },
+                    drag.anchor,
+                    null,
+                    this.shiftKeyPressed,
+                    false
+                );
+            return this._buildSnapVisualizationFromResolved(
+                cache,
+                resolved,
+                naturalPos,
+                drag.anchor,
+                false
+            );
+        }
+        const startPos = this.getCommandPathPreviewStartPoint();
+        const originPos = this.getCommandPathOriginPoint();
+        const { naturalPos, cache, resolved } = this._resolveDrawingSnapState(
+            { x: glyphX, y: glyphY },
+            startPos,
+            originPos,
+            this.shiftKeyPressed,
+            true
+        );
+        return this._buildSnapVisualizationFromResolved(
+            cache,
+            resolved,
+            naturalPos,
+            originPos,
+            true
+        );
     }
     /**
      * Return the active snap visualization state for dragging or command-path preview.
@@ -13019,45 +13173,33 @@ export class OutlineEditor {
         this._smoothOnCurveAltDragConstraint = null;
         const selected = this.getSingleSelectedEditableContour();
         if (!selected) return;
-        const { contourIndex, nodeIndex, contour } = selected;
-        const node = contour.nodes[nodeIndex];
-        if (!node || !isOnCurveNode(node) || !node.smooth) return;
-        const { prevIndex, nextIndex } = getAdjacentNodeIndices(
-            contour,
-            nodeIndex
+        const line = resolveSmoothOnCurveAltLine(
+            selected.contour,
+            selected.nodeIndex
         );
-        if (prevIndex === null || nextIndex === null) return;
-        const prevNode = contour.nodes[prevIndex];
-        const nextNode = contour.nodes[nextIndex];
-        let linePointX: number;
-        let linePointY: number;
-        let directionX: number;
-        let directionY: number;
-        if (isOffCurveNode(prevNode) && isOffCurveNode(nextNode)) {
-            linePointX = prevNode.x;
-            linePointY = prevNode.y;
-            directionX = nextNode.x - prevNode.x;
-            directionY = nextNode.y - prevNode.y;
-        } else if (isOffCurveNode(prevNode) && isOnCurveNode(nextNode)) {
-            linePointX = prevNode.x;
-            linePointY = prevNode.y;
-            directionX = nextNode.x - prevNode.x;
-            directionY = nextNode.y - prevNode.y;
-        } else if (isOnCurveNode(prevNode) && isOffCurveNode(nextNode)) {
-            linePointX = prevNode.x;
-            linePointY = prevNode.y;
-            directionX = nextNode.x - prevNode.x;
-            directionY = nextNode.y - prevNode.y;
-        } else return;
-        if (directionX === 0 && directionY === 0) return;
+        if (!line) return;
         this._smoothOnCurveAltDragConstraint = {
-            contourIndex,
-            nodeIndex,
-            linePointX,
-            linePointY,
-            directionX,
-            directionY
+            contourIndex: selected.contourIndex,
+            nodeIndex: selected.nodeIndex,
+            ...line
         };
+    }
+    private _finalizeMidDragNodeConstraintMove(
+        node: Babelfont.Node,
+        beforeX: number,
+        beforeY: number,
+        lastGlyphX: number,
+        lastGlyphY: number
+    ): void {
+        const appliedDeltaX = node.x - beforeX;
+        const appliedDeltaY = node.y - beforeY;
+        if (appliedDeltaX !== 0 || appliedDeltaY !== 0) {
+            this._hasMoved = true;
+            this.updatePointDragDeltaX(appliedDeltaX);
+            this.applyMetricsKeysToCurrentEditedDrawing();
+        }
+        this.lastGlyphX = lastGlyphX;
+        this.lastGlyphY = lastGlyphY;
     }
     /**
      * Shared body for both alt-drag constraint re-application methods.
@@ -13096,16 +13238,14 @@ export class OutlineEditor {
             this.altKeyPressed,
             !this.altKeyPressed
         );
-        const appliedDeltaX = node.x - beforeX;
-        const appliedDeltaY = node.y - beforeY;
-        if (appliedDeltaX !== 0 || appliedDeltaY !== 0) {
-            this._hasMoved = true;
-            this.updatePointDragDeltaX(appliedDeltaX);
-            this.applyMetricsKeysToCurrentEditedDrawing();
-        }
         const recalc = this.transformMouseToComponentSpace();
-        this.lastGlyphX = recalc.glyphX;
-        this.lastGlyphY = recalc.glyphY;
+        this._finalizeMidDragNodeConstraintMove(
+            node,
+            beforeX,
+            beforeY,
+            recalc.glyphX,
+            recalc.glyphY
+        );
     }
     /**
      * Re-evaluate the active off-curve drag at the current pointer when Alt
@@ -13157,15 +13297,13 @@ export class OutlineEditor {
             node.y = Math.round(glyphY);
             realignOppositeSmoothHandle(contour, nodeIndex);
         }
-        const appliedDeltaX = node.x - beforeX;
-        const appliedDeltaY = node.y - beforeY;
-        if (appliedDeltaX !== 0 || appliedDeltaY !== 0) {
-            this._hasMoved = true;
-            this.updatePointDragDeltaX(appliedDeltaX);
-            this.applyMetricsKeysToCurrentEditedDrawing();
-        }
-        this.lastGlyphX = glyphX;
-        this.lastGlyphY = glyphY;
+        this._finalizeMidDragNodeConstraintMove(
+            node,
+            beforeX,
+            beforeY,
+            glyphX,
+            glyphY
+        );
     }
     /**
      * Arm Alt/Option+drag duplication when dragging components or complete
@@ -13419,6 +13557,10 @@ export class OutlineEditor {
         return { deltaX: adjustedDeltaX, deltaY: adjustedDeltaY };
     }
     onMouseMove(e: MouseEvent) {
+        if (this._penDrawHandleDrag) {
+            this.handlePenDrawHandleDragMove(e);
+            return;
+        }
         if (this.isMarqueeSelecting) {
             const rect = this.canvas!.getBoundingClientRect();
             this.glyphCanvas.mouseX = e.clientX - rect.left;
@@ -14161,6 +14303,7 @@ export class OutlineEditor {
         this._lastResizePointerClient = null;
         this._pendingAltDuplicateDrag = null;
         this._proportionalNudgeDrag = null;
+        this._penDrawHandleDrag = null;
         this.resetDragTeardownFlags();
         this.hoveredResizeHandle = null;
         this._resetDragInteractionState(true);
@@ -14432,6 +14575,10 @@ export class OutlineEditor {
     async onMouseUp(e: MouseEvent): Promise<void> {
         this._pointerReleaseGeneration =
             (this._pointerReleaseGeneration ?? 0) + 1;
+        if (this._penDrawHandleDrag) {
+            this.finishPenDrawHandleDrag();
+            return;
+        }
         if (this._activeDragCommitPromise) {
             await this._activeDragCommitPromise;
             return;
@@ -15144,6 +15291,7 @@ export class OutlineEditor {
             (Boolean(this.draggingPenPoint) ||
                 Boolean(this.activePenDrag) ||
                 Boolean(this.activePenThicknessDrag) ||
+                Boolean(this._penDrawHandleDrag) ||
                 (this._interactionState?.kind ?? 'idle') !== 'idle')
         );
     }
@@ -16270,30 +16418,53 @@ export class OutlineEditor {
         let bestPreview: HoveredAddPointPreview | null = null;
         const bestHit = this.findClosestPathSegmentHit();
         if (bestHit) {
-            const [leftPoints, rightPoints] = splitPreviewSegment(
-                bestHit.descriptor.points,
-                bestHit.projection.t
-            );
-            bestPreview = {
-                shapeIndex: bestHit.shapeIndex,
-                pathIndex: bestHit.pathIndex,
-                segmentId: bestHit.descriptor.segmentId,
-                t: bestHit.projection.t,
-                point: {
-                    x: bestHit.projection.x,
-                    y: bestHit.projection.y
-                },
-                segments: [
-                    {
-                        type: bestHit.descriptor.type,
-                        points: leftPoints
+            let insertT = bestHit.projection.t;
+            let insertX = bestHit.projection.x;
+            let insertY = bestHit.projection.y;
+            let canInsert = true;
+            if (
+                this.shiftKeyPressed &&
+                (bestHit.descriptor.type === 'cubic' ||
+                    bestHit.descriptor.type === 'quadratic')
+            ) {
+                const extremum = findNearestCurveExtremum(
+                    bestHit.descriptor.points,
+                    bestHit.projection.t
+                );
+                if (extremum) {
+                    insertT = extremum.t;
+                    insertX = extremum.x;
+                    insertY = extremum.y;
+                } else {
+                    canInsert = false;
+                }
+            }
+            if (canInsert) {
+                const [leftPoints, rightPoints] = splitPreviewSegment(
+                    bestHit.descriptor.points,
+                    insertT
+                );
+                bestPreview = {
+                    shapeIndex: bestHit.shapeIndex,
+                    pathIndex: bestHit.pathIndex,
+                    segmentId: bestHit.descriptor.segmentId,
+                    t: insertT,
+                    point: {
+                        x: insertX,
+                        y: insertY
                     },
-                    {
-                        type: bestHit.descriptor.type,
-                        points: rightPoints
-                    }
-                ]
-            };
+                    segments: [
+                        {
+                            type: bestHit.descriptor.type,
+                            points: leftPoints
+                        },
+                        {
+                            type: bestHit.descriptor.type,
+                            points: rightPoints
+                        }
+                    ]
+                };
+            }
         }
         if (
             !hoveredAddPointPreviewsEqual(
@@ -16397,25 +16568,14 @@ export class OutlineEditor {
         if (!pressed) {
             this.suppressSelectedEndpointCommandSeedUntilCommandRelease = false;
             this.hoveredAddPointPreview = null;
-            const stickyPenSession =
-                this.activeEditTool === 'pen'
-                    ? this.activePathDrawingSession
-                    : null;
-            this.finalizePendingCommandPathEdit();
-            if (stickyPenSession)
-                this.activePathDrawingSession = stickyPenSession;
+            const keepStickyPenSession =
+                this.activeEditTool === 'pen' &&
+                Boolean(this.activePathDrawingSession);
+            if (!keepStickyPenSession) {
+                this.finalizePendingCommandPathEdit();
+            }
         }
         this.syncModifierFocusAndHover(pressed, refreshHover, true);
-        if (
-            pressed &&
-            this.altKeyPressed &&
-            this.isDraggingPoint &&
-            !this.isSlidingSmoothPointAlongCurve &&
-            this.tryBeginAlongCurveSlideFromCurrentSelection()
-        ) {
-            this.notifyEditToolsChanged();
-            return;
-        }
         this.notifyEditToolsChanged();
     }
     setAltKeyPressed(pressed: boolean): void {
@@ -16426,7 +16586,8 @@ export class OutlineEditor {
         if (this.isDraggingPoint && !this.isSlidingSmoothPointAlongCurve) {
             if (
                 pressed &&
-                this.cmdKeyPressed &&
+                this.shiftKeyPressed &&
+                !this.cmdKeyPressed &&
                 this.tryBeginAlongCurveSlideFromCurrentSelection()
             ) {
                 this.notifyEditToolsChanged();
@@ -16447,7 +16608,12 @@ export class OutlineEditor {
         }
         if (!pressed) {
             this.hoveredCommandCurvePreview = null;
-            this.finalizePendingCommandPathEdit();
+            const keepStickyPenSession =
+                this.activeEditTool === 'pen' &&
+                Boolean(this.activePathDrawingSession);
+            if (!keepStickyPenSession) {
+                this.finalizePendingCommandPathEdit();
+            }
         }
         this.syncModifierFocusAndHover(pressed, true, false);
         this.notifyEditToolsChanged();
@@ -16456,6 +16622,15 @@ export class OutlineEditor {
         if (this.shiftKeyPressed === pressed) return;
         this.shiftKeyPressed = pressed;
         if (this.isDraggingPoint && !this.isSlidingSmoothPointAlongCurve) {
+            if (
+                pressed &&
+                this.altKeyPressed &&
+                !this.cmdKeyPressed &&
+                this.tryBeginAlongCurveSlideFromCurrentSelection()
+            ) {
+                this.notifyEditToolsChanged();
+                return;
+            }
             this._applyCurrentShiftHandleConstraintState();
         }
         if (this.isResizingSelection && this._lastResizePointerClient) {
@@ -16467,6 +16642,7 @@ export class OutlineEditor {
             });
         }
         if (this.active && !this.isPreviewMode) {
+            this.updateHoveredAddPointPreview();
             if (this.isPenEditModifier()) {
                 this.updateHoveredPenEditTarget();
             } else {
@@ -16475,6 +16651,7 @@ export class OutlineEditor {
             }
             this.glyphCanvas.updateCursorStyle();
             this.glyphCanvas.render();
+            this.notifyEditToolsChanged();
         }
     }
     isPenEditModifier(e?: {
@@ -17564,12 +17741,9 @@ export class OutlineEditor {
             cornerCut
         };
     }
-    async setSelectedPenPointCornerCut(enabled: boolean): Promise<void> {
-        if (!this.checkOutlineWriteAllowed('Toggle corner cut')) return;
-        const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        const targets = this.resolveSelectedPenPointTargets();
-        if (!currentDrawingData?.shapes || targets.length === 0) return;
-
+    private groupPenPointTargetsByContour(
+        targets: ReadonlyArray<{ contourIndex: number; pointId: string }>
+    ): Map<number, Set<string>> {
         const byContour = new Map<number, Set<string>>();
         for (const t of targets) {
             let ids = byContour.get(t.contourIndex);
@@ -17579,6 +17753,15 @@ export class OutlineEditor {
             }
             ids.add(t.pointId);
         }
+        return byContour;
+    }
+    async setSelectedPenPointCornerCut(enabled: boolean): Promise<void> {
+        if (!this.checkOutlineWriteAllowed('Toggle corner cut')) return;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const targets = this.resolveSelectedPenPointTargets();
+        if (!currentDrawingData?.shapes || targets.length === 0) return;
+
+        const byContour = this.groupPenPointTargetsByContour(targets);
 
         let changed = false;
         for (const [ci, ids] of byContour.entries()) {
@@ -17617,15 +17800,7 @@ export class OutlineEditor {
         if (!currentDrawingData?.shapes || targets.length === 0) return;
 
         const clamped = clampPenTension(Math.round(value * 100) / 100);
-        const byContour = new Map<number, Set<string>>();
-        for (const t of targets) {
-            let ids = byContour.get(t.contourIndex);
-            if (!ids) {
-                ids = new Set();
-                byContour.set(t.contourIndex, ids);
-            }
-            ids.add(t.pointId);
-        }
+        const byContour = this.groupPenPointTargetsByContour(targets);
 
         let changed = false;
         for (const [ci, ids] of byContour.entries()) {
@@ -17973,7 +18148,7 @@ export class OutlineEditor {
             !e.shiftKey
         );
     }
-    /** Cmd/Ctrl+Alt/Option: slide a smooth node along the combined curve. */
+    /** Cmd/Ctrl+Alt/Option: proportional curve nudge. */
     private isCommandAltPointer(e: MouseEvent): boolean {
         return (
             isPointerCommandModifier(e) &&
@@ -17981,27 +18156,52 @@ export class OutlineEditor {
             !e.shiftKey
         );
     }
+    /** Alt/Option+Shift (without Cmd/Ctrl): slide a smooth node along the combined curve. */
+    private isAltShiftPointer(e: MouseEvent): boolean {
+        return (
+            (e.altKey || this.altKeyPressed) &&
+            (e.shiftKey || this.shiftKeyPressed) &&
+            !isPointerCommandModifier(e) &&
+            !this.cmdKeyPressed
+        );
+    }
     private handleCommandPathGesture(e: MouseEvent): boolean {
         const isCmdClick = this.isPlainCommandPointer(e);
+        const isCmdShiftDrawClick =
+            isPointerCommandModifier(e) &&
+            e.shiftKey &&
+            !e.altKey &&
+            !this.altKeyPressed &&
+            !this.hoveredAddPointPreview &&
+            !this.hoveredPenTarget &&
+            !this.hoveredPenAddPreview &&
+            Boolean(this.getCommandPathPreviewSeed());
         const isPenToolClick =
             this.activeEditTool === 'pen' &&
             !e.metaKey &&
             !e.ctrlKey &&
-            !e.altKey &&
-            !e.shiftKey;
-        if (!isCmdClick && !isPenToolClick) return false;
-        if (isCmdClick) this.setCommandKeyPressed(true, false);
-        if (this.tryHandleActivePathDrawingSessionClick()) return true;
+            !e.altKey;
+        if (!isCmdClick && !isCmdShiftDrawClick && !isPenToolClick)
+            return false;
+        if (isCmdClick || isCmdShiftDrawClick)
+            this.setCommandKeyPressed(true, false);
+        if (this.tryHandleActivePathDrawingSessionClick(e)) return true;
         const selectedEndpointSeed = this.getSelectedOpenPathEndpointSeed();
         if (
             selectedEndpointSeed &&
             this.isCommandPathCloseTarget(selectedEndpointSeed)
         )
             return this.closeActivePathDrawingSession(selectedEndpointSeed);
+        if (selectedEndpointSeed && this.isHoveredCommandContinueEndpoint()) {
+            return this.handleActivePathDrawingTipClick(
+                selectedEndpointSeed,
+                e
+            );
+        }
         // Cmd keeps combined draw+insert; sticky pen only draws.
         if (isCmdClick && this.hoveredAddPointPreview) return false;
         if (!this.isNeutralCommandCanvasTarget()) return false;
-        return this.beginCommandPathDrawing();
+        return this.beginCommandPathDrawing(e);
     }
     private handleAltCurveConversionGesture(e: MouseEvent): boolean {
         const isAltClick = e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey;
@@ -18035,14 +18235,72 @@ export class OutlineEditor {
             this.hoveredPointIndex === null
         );
     }
-    private tryHandleActivePathDrawingSessionClick(): boolean {
+    private tryHandleActivePathDrawingSessionClick(e?: MouseEvent): boolean {
         const session = this.activePathDrawingSession;
         if (!session) return false;
         if (this.isCommandPathCloseTarget(session))
             return this.closeActivePathDrawingSession(session);
+        // Clicking the current drawing tip turns off smoothness on a curve tip
+        // (so a plain click lets the user continue with a straight line) and
+        // arms a handle drag so click+drag pulls a new curve handle out of the
+        // already-materialized end node instead of moving it.
+        if (this.isHoveredCommandContinueEndpoint()) {
+            return this.handleActivePathDrawingTipClick(session, e);
+        }
         if (!this.isNeutralCommandCanvasTarget()) return false;
         const { glyphX, glyphY } = this.transformMouseToComponentSpace();
-        return this.appendLineToPathSession(session, { x: glyphX, y: glyphY });
+        if (session.outgoingHandle) {
+            return this.appendCurveToPathSession(
+                session,
+                { x: glyphX, y: glyphY },
+                e
+            );
+        }
+        return this.appendLineToPathSession(
+            session,
+            { x: glyphX, y: glyphY },
+            e
+        );
+    }
+    private handleActivePathDrawingTipClick(
+        session: ActivePathDrawingSession,
+        e?: MouseEvent
+    ): boolean {
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const contour = getEditableContour(
+            currentDrawingData?.shapes?.[session.shapeIndex]
+        );
+        if (!contour?.nodes.length) return false;
+        const tipIndex =
+            session.edge === 'start' ? 0 : contour.nodes.length - 1;
+        const tipNode = contour.nodes[tipIndex];
+        if (!tipNode) return false;
+        const incomingIdx =
+            session.edge === 'start' ? tipIndex + 1 : tipIndex - 1;
+        const hasIncomingCurve = Boolean(
+            contour.nodes[incomingIdx] &&
+            isOffCurveNode(contour.nodes[incomingIdx])
+        );
+        if (session.outgoingHandle || hasIncomingCurve) {
+            this._pushActivePathDrawingUndoSnapshot(
+                session,
+                this.activePathDrawingSession === session ? session : null
+            );
+            session.outgoingHandle = null;
+            session.breakSmoothAtTip = true;
+            tipNode.smooth = false;
+        }
+        this._penDrawHandleDrag = null;
+        this.armPenDrawHandleDrag(
+            session,
+            tipIndex,
+            { x: tipNode.x, y: tipNode.y },
+            null,
+            e,
+            true
+        );
+        this.glyphCanvas.render();
+        return true;
     }
     private isCommandPathCloseTarget(
         session: ActivePathDrawingSession
@@ -18053,13 +18311,24 @@ export class OutlineEditor {
             if (targetEndpoint.pathIndex !== session.pathIndex) return true;
             return targetEndpoint.edge !== session.edge;
         }
-        return (
-            session.segmentCount > 1 &&
-            targetEndpoint.pathIndex === session.pathIndex &&
-            targetEndpoint.nodeIndex === session.originNodeIndex
-        );
+        if (
+            targetEndpoint.pathIndex !== session.pathIndex ||
+            targetEndpoint.nodeIndex !== session.originNodeIndex
+        )
+            return false;
+        if (session.segmentCount > 1) return true;
+        if (session.segmentCount >= 1) {
+            if (session.outgoingHandle) return true;
+            const contour = getEditableContour(
+                this.getCurrentDrawingDataFromStack()?.shapes?.[
+                    session.shapeIndex
+                ]
+            );
+            if (contour?.nodes.some((n) => isOffCurveNode(n))) return true;
+        }
+        return false;
     }
-    private beginCommandPathDrawing(): boolean {
+    private beginCommandPathDrawing(e?: MouseEvent): boolean {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!currentDrawingData || !currentDrawingModel) return false;
@@ -18077,9 +18346,13 @@ export class OutlineEditor {
         const seed = this.getSelectedOpenPathEndpointSeed();
         if (seed) {
             const { glyphX, glyphY } = this.transformMouseToComponentSpace();
-            return this.appendLineToPathSession(seed, { x: glyphX, y: glyphY });
+            return this.appendLineToPathSession(
+                seed,
+                { x: glyphX, y: glyphY },
+                e
+            );
         }
-        return this.startNewPathDrawingSession();
+        return this.startNewPathDrawingSession(e);
     }
     private ensureCanvasContextMenu(): TippyInstance | null {
         if (this.canvasContextMenuTippy) return this.canvasContextMenuTippy;
@@ -19070,6 +19343,480 @@ export class OutlineEditor {
             end: snappedEnd
         };
     }
+    getCommandPathPreview(): CommandPathPreview | null {
+        if (this._penDrawHandleDrag?.hasDragged) {
+            const out = this._penDrawHandleDrag.session.outgoingHandle;
+            if (out) {
+                const contour = getEditableContour(
+                    this.getCurrentDrawingDataFromStack()?.shapes?.[
+                        this._penDrawHandleDrag.session.shapeIndex
+                    ]
+                );
+                const tipNode =
+                    contour?.nodes?.[this._penDrawHandleDrag.nodeIndex];
+                return {
+                    kind: 'handle-pull',
+                    tipIndex: this._penDrawHandleDrag.nodeIndex,
+                    tipSmooth: Boolean(tipNode?.smooth),
+                    anchor: this._penDrawHandleDrag.anchor,
+                    outgoingHandle: out
+                };
+            }
+        }
+        const line = this.getCommandPathPreviewLine();
+        if (!line) return null;
+        const session = this.getCommandPathPreviewSeed();
+        const endpoint = this.getCommandPathPreviewEndpointPoint();
+        if (session && this.isCommandPathCloseTarget(session)) {
+            const targetEndpoint = this.getHoveredOpenPathEndpointRef();
+            const closingCurve = targetEndpoint
+                ? this._resolveClosingCurveHandles(session, targetEndpoint)
+                : null;
+            if (closingCurve) {
+                return {
+                    kind: 'curve',
+                    tipIndex: endpoint?.nodeIndex ?? 0,
+                    tipSmooth: true,
+                    start: line.start,
+                    handle1: closingCurve.handle1,
+                    handle2: closingCurve.handle2,
+                    end: closingCurve.end
+                };
+            }
+        }
+        const outgoingHandle =
+            this.activePathDrawingSession?.outgoingHandle ?? null;
+        if (outgoingHandle) {
+            const contour = endpoint
+                ? getEditableContour(
+                      this.getCurrentDrawingDataFromStack()?.shapes?.[
+                          endpoint.contourIndex
+                      ]
+                  )
+                : null;
+            const tipNode = endpoint
+                ? contour?.nodes?.[endpoint.nodeIndex]
+                : null;
+            const { handle1, handle2 } = computeBalancedPenCurveHandles(
+                line.start,
+                outgoingHandle,
+                line.end
+            );
+            return {
+                kind: 'curve',
+                tipIndex: endpoint?.nodeIndex ?? 0,
+                tipSmooth: Boolean(tipNode?.smooth ?? true),
+                start: line.start,
+                handle1,
+                handle2,
+                end: line.end
+            };
+        }
+        return {
+            kind: 'line',
+            start: line.start,
+            end: line.end,
+            adjustedPrevCurve: this._computePreviewAdjustedPrevCurveForLine(
+                line.start,
+                line.end
+            )
+        };
+    }
+    private _computePreviewAdjustedPrevCurveForLine(
+        tip: { x: number; y: number },
+        nextPoint: { x: number; y: number }
+    ): AdjustedPrevCurvePreview | null {
+        const session = this.getCommandPathPreviewSeed();
+        if (!session) return null;
+        const viewportScale = Math.max(
+            this.glyphCanvas.viewportManager?.scale ?? 1,
+            0.001
+        );
+        // Keep a small screen-space safety perimeter around the tip node so
+        // aiming back to click the node does not reflow the last curve.
+        const distScreenPx =
+            Math.hypot(nextPoint.x - tip.x, nextPoint.y - tip.y) *
+            viewportScale;
+        if (distScreenPx < 18) return null;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const contour = getEditableContour(
+            currentDrawingData?.shapes?.[session.shapeIndex]
+        );
+        return computePreviewAdjustedPrevCurveForLine(
+            contour,
+            session.edge,
+            tip,
+            nextPoint,
+            Boolean(session.breakSmoothAtTip)
+        );
+    }
+    private resetActivePathDrawingState(clearPendingEdit = false): void {
+        this._penDrawHandleDrag = null;
+        this.activePathDrawingSession = null;
+        this._activePathDrawingUndoStack = [];
+        if (clearPendingEdit) {
+            this.pendingCommandPathEdit = null;
+        }
+    }
+    private mutateDrawingAndLinkedPaths(
+        drawingModel: Drawing,
+        pathIndex: number,
+        mutatePath: (path: Path, isPrimary: boolean) => void
+    ): void {
+        const linkedDrawings = drawingModel._getLinkedDrawings?.() || [];
+        withSuppressedModelRecording(() => {
+            const activePath = drawingModel.paths?.[pathIndex];
+            if (activePath) mutatePath(activePath, true);
+            for (const linkedDrawing of linkedDrawings) {
+                const linkedPath = linkedDrawing.paths?.[pathIndex];
+                if (linkedPath) mutatePath(linkedPath, false);
+            }
+        });
+    }
+    /**
+     * Abort an active path drawing session at the last materialized node
+     * without exiting outline edit mode.
+     */
+    abortActivePathDrawingSession(): boolean {
+        if (!this.activePathDrawingSession && !this._penDrawHandleDrag)
+            return false;
+        const session =
+            this.activePathDrawingSession || this._penDrawHandleDrag?.session;
+        if (session) {
+            session.outgoingHandle = null;
+            // Open path endpoints are never smooth once drawing stops there.
+            const currentDrawingData = this.getCurrentDrawingDataFromStack();
+            const contour = getEditableContour(
+                currentDrawingData?.shapes?.[session.shapeIndex]
+            );
+            const tipIdx = getContourTipIndex(contour, session.edge);
+            if (contour && tipIdx >= 0 && contour.nodes[tipIdx]) {
+                contour.nodes[tipIdx].smooth = false;
+            }
+        }
+        this.resetActivePathDrawingState(false);
+        this.finalizePendingCommandPathEdit();
+        this.selectedPoints = [];
+        if (this.cmdKeyPressed) {
+            this.suppressSelectedEndpointCommandSeedUntilCommandRelease = true;
+        }
+        this.performHitDetection(null);
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
+        return true;
+    }
+    private _pushActivePathDrawingUndoSnapshot(
+        session: ActivePathDrawingSession,
+        sessionToRestore: ActivePathDrawingSession | null
+    ): void {
+        const currentDrawingModel = this.getCurrentDrawingModel();
+        if (!currentDrawingModel) return;
+        const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
+        const drawingNodes: Array<{
+            drawing: Drawing;
+            nodes: Babelfont.Node[];
+        }> = [];
+        for (const drawing of [currentDrawingModel, ...linkedDrawings]) {
+            const path = drawing.paths?.[session.pathIndex];
+            if (path) {
+                drawingNodes.push({
+                    drawing,
+                    nodes: path.nodes.map((node: Babelfont.Node) =>
+                        cloneBabelfontNode(node)
+                    )
+                });
+            }
+        }
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const contour = getEditableContour(
+            currentDrawingData?.shapes?.[session.shapeIndex]
+        );
+        const resolvedTipIdx = getContourTipIndex(contour, session.edge);
+        const tipIndex = resolvedTipIdx >= 0 ? resolvedTipIdx : null;
+        const tipSmooth =
+            tipIndex !== null && contour?.nodes?.[tipIndex]
+                ? Boolean(contour.nodes[tipIndex].smooth)
+                : null;
+        this._activePathDrawingUndoStack.push({
+            pathExistedBefore: true,
+            shapeIndex: session.shapeIndex,
+            pathIndex: session.pathIndex,
+            drawingNodes,
+            session: sessionToRestore
+                ? {
+                      ...sessionToRestore,
+                      outgoingHandle: sessionToRestore.outgoingHandle
+                          ? { ...sessionToRestore.outgoingHandle }
+                          : null
+                  }
+                : null,
+            selectedNodeIndex: tipIndex,
+            tipSmooth
+        });
+    }
+    /**
+     * Undo the most recent step of the active path drawing session without
+     * recording anything in the global undo history.
+     */
+    undoActivePathDrawingStep(): boolean {
+        if (!this.activePathDrawingSession && !this._penDrawHandleDrag)
+            return false;
+        const snapshot = this._activePathDrawingUndoStack.pop();
+        if (!snapshot) return false;
+        const currentDrawingModel = this.getCurrentDrawingModel();
+        if (!currentDrawingModel) return false;
+        this._penDrawHandleDrag = null;
+        if (!this.checkOutlineWriteAllowed('Draw path')) return false;
+        withSuppressedModelRecording(() => {
+            if (!snapshot.pathExistedBefore) {
+                const linkedDrawings =
+                    currentDrawingModel._getLinkedDrawings?.() || [];
+                for (const drawing of [
+                    currentDrawingModel,
+                    ...linkedDrawings
+                ]) {
+                    if (snapshot.shapeIndex < (drawing.shapes?.length ?? 0)) {
+                        drawing.removeShape(snapshot.shapeIndex);
+                    }
+                }
+            } else {
+                for (const entry of snapshot.drawingNodes) {
+                    const targetPath =
+                        entry.drawing.paths?.[snapshot.pathIndex];
+                    if (targetPath) {
+                        targetPath.nodes = entry.nodes.map((node) => ({
+                            ...node
+                        }));
+                    }
+                }
+            }
+        });
+        if (!snapshot.session) {
+            this.resetActivePathDrawingState(
+                Boolean(
+                    this.pendingCommandPathEdit &&
+                    !this.pendingCommandPathEdit.didConvertLine
+                )
+            );
+            if (!snapshot.pathExistedBefore) {
+                this.syncCurrentExactDrawingDataFromModel();
+            } else {
+                this.syncCurrentContourDataFromModel(
+                    snapshot.pathIndex,
+                    snapshot.shapeIndex
+                );
+            }
+            this.selectedPoints =
+                snapshot.selectedNodeIndex !== null
+                    ? [
+                          {
+                              contourIndex: snapshot.shapeIndex,
+                              nodeIndex: snapshot.selectedNodeIndex
+                          }
+                      ]
+                    : [];
+            this.clearNonPointSelection();
+            this.performHitDetection(null);
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+            this.queueStructuralOutlineCompileFromModel(
+                'undoing path drawing start'
+            );
+            return true;
+        }
+        this.activePathDrawingSession = {
+            ...snapshot.session,
+            outgoingHandle: snapshot.session.outgoingHandle
+                ? { ...snapshot.session.outgoingHandle }
+                : null
+        };
+        this.syncCurrentContourDataFromModel(
+            snapshot.session.pathIndex,
+            snapshot.session.shapeIndex
+        );
+        if (
+            snapshot.selectedNodeIndex !== null &&
+            snapshot.tipSmooth !== null
+        ) {
+            const contour = getEditableContour(
+                this.getCurrentDrawingDataFromStack()?.shapes?.[
+                    snapshot.session.shapeIndex
+                ]
+            );
+            if (contour?.nodes?.[snapshot.selectedNodeIndex]) {
+                contour.nodes[snapshot.selectedNodeIndex].smooth =
+                    snapshot.tipSmooth;
+            }
+        }
+        const restoredSelectedPoint =
+            snapshot.selectedNodeIndex !== null
+                ? {
+                      contourIndex: snapshot.session.shapeIndex,
+                      nodeIndex: snapshot.selectedNodeIndex
+                  }
+                : undefined;
+        this.refreshAfterCommandPathEdit(
+            'undoing path drawing step',
+            restoredSelectedPoint
+        );
+        return true;
+    }
+    private armPenDrawHandleDrag(
+        session: ActivePathDrawingSession,
+        nodeIndex: number,
+        anchor: { x: number; y: number },
+        incomingHandleIndex: number | null,
+        e?: MouseEvent,
+        freeCornerHandle: boolean = false
+    ): void {
+        if (!e) return;
+        let incomingLineDirection: { x: number; y: number } | null = null;
+        if (incomingHandleIndex === null && !freeCornerHandle) {
+            const currentDrawingData = this.getCurrentDrawingDataFromStack();
+            const contour = getEditableContour(
+                currentDrawingData?.shapes?.[session.shapeIndex]
+            );
+            const prevIdx =
+                session.edge === 'start' ? nodeIndex + 1 : nodeIndex - 1;
+            const prevNode = contour?.nodes?.[prevIdx];
+            if (prevNode && isOnCurveNode(prevNode)) {
+                const dx = anchor.x - prevNode.x;
+                const dy = anchor.y - prevNode.y;
+                if (Math.hypot(dx, dy) > 1e-4) {
+                    incomingLineDirection = { x: dx, y: dy };
+                }
+            }
+        }
+        this._penDrawHandleDrag = {
+            session,
+            nodeIndex,
+            anchor: { x: anchor.x, y: anchor.y },
+            incomingHandleIndex,
+            incomingLineDirection,
+            freeCornerHandle,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            hasDragged: false
+        };
+    }
+    private handlePenDrawHandleDragMove(e: MouseEvent): void {
+        const drag = this._penDrawHandleDrag;
+        if (!drag) return;
+        const rect = this.canvas?.getBoundingClientRect();
+        if (rect) {
+            this.glyphCanvas.mouseX = e.clientX - rect.left;
+            this.glyphCanvas.mouseY = e.clientY - rect.top;
+        }
+        if (!drag.hasDragged) {
+            const distPx = Math.hypot(
+                e.clientX - drag.startClientX,
+                e.clientY - drag.startClientY
+            );
+            if (distPx < 3) return;
+            if (drag.freeCornerHandle && !drag.session.outgoingHandle) {
+                this._pushActivePathDrawingUndoSnapshot(
+                    drag.session,
+                    this.activePathDrawingSession === drag.session
+                        ? drag.session
+                        : null
+                );
+            }
+            drag.hasDragged = true;
+            drag.session.breakSmoothAtTip = false;
+            if (this.activePathDrawingSession !== drag.session) {
+                this.activePathDrawingSession = drag.session;
+            }
+        }
+        const { glyphX, glyphY } = this.transformMouseToComponentSpace();
+        let outX = Math.round(glyphX);
+        let outY = Math.round(glyphY);
+        const lockToStraightLine = Boolean(
+            drag.incomingLineDirection && !e.altKey
+        );
+        if (lockToStraightLine && drag.incomingLineDirection) {
+            // Pull the curve handle smoothly out along the preceding straight
+            // line's direction (forward only, never inverting into the line).
+            const dirLen = Math.hypot(
+                drag.incomingLineDirection.x,
+                drag.incomingLineDirection.y
+            );
+            const ux = drag.incomingLineDirection.x / dirLen;
+            const uy = drag.incomingLineDirection.y / dirLen;
+            const proj = Math.max(
+                0,
+                (glyphX - drag.anchor.x) * ux + (glyphY - drag.anchor.y) * uy
+            );
+            outX = Math.round(drag.anchor.x + ux * proj);
+            outY = Math.round(drag.anchor.y + uy * proj);
+        } else {
+            const snapped = this._snapPointForDrawing(
+                { x: glyphX, y: glyphY },
+                null,
+                drag.anchor,
+                Boolean(e.shiftKey || this.shiftKeyPressed),
+                false
+            );
+            outX = Math.round(snapped.x);
+            outY = Math.round(snapped.y);
+        }
+        drag.session.outgoingHandle = { x: outX, y: outY };
+        // Reflect smooth state live on the active tip while dragging out a
+        // smooth curve from a straight line or continuing from a curve.
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const contour = getEditableContour(
+            currentDrawingData?.shapes?.[drag.session.shapeIndex]
+        );
+        const anchorNode = contour?.nodes?.[drag.nodeIndex];
+        if (anchorNode) {
+            // Show smooth immediately when pulling a curve handle (from the
+            // start node, out of a straight line, or continuing from a curve),
+            // unless Alt broke free from a straight line or we are dragging a
+            // single free handle out of an already-materialized end node.
+            const brokeFromStraightLine = Boolean(
+                drag.incomingLineDirection && e.altKey
+            );
+            anchorNode.smooth =
+                !brokeFromStraightLine && !drag.freeCornerHandle;
+        }
+        // Mirror the incoming handle across the newly placed node so the join
+        // stays smooth everywhere while continuing into another curve.
+        if (drag.incomingHandleIndex !== null) {
+            const mirrorX = Math.round(2 * drag.anchor.x - outX);
+            const mirrorY = Math.round(2 * drag.anchor.y - outY);
+            const incoming = contour?.nodes?.[drag.incomingHandleIndex];
+            if (incoming) {
+                incoming.x = mirrorX;
+                incoming.y = mirrorY;
+            }
+            const currentDrawingModel = this.getCurrentDrawingModel();
+            if (currentDrawingModel) {
+                this.mutateDrawingAndLinkedPaths(
+                    currentDrawingModel,
+                    drag.session.pathIndex,
+                    (modelPath) => {
+                        const modelNode =
+                            modelPath.nodes?.[drag.incomingHandleIndex!];
+                        if (modelNode) {
+                            modelNode.x = mirrorX;
+                            modelNode.y = mirrorY;
+                        }
+                    }
+                );
+            }
+        }
+        this.glyphCanvas.render();
+    }
+    private finishPenDrawHandleDrag(): void {
+        const drag = this._penDrawHandleDrag;
+        this._penDrawHandleDrag = null;
+        if (!drag) return;
+        if (drag.hasDragged && drag.incomingHandleIndex !== null) {
+            this.queueStructuralOutlineCompileFromModel(
+                'adjusting pen curve handle'
+            );
+        }
+        this.glyphCanvas.render();
+    }
     getCommandPathPreviewContourIndex(): number | null {
         return this.getCommandPathPreviewSeed()?.shapeIndex ?? null;
     }
@@ -19085,7 +19832,7 @@ export class OutlineEditor {
         if (!this.cmdKeyPressed && !this.isCutArmed()) return false;
         return this.isCuttablePoint(this.hoveredPointIndex);
     }
-    private startNewPathDrawingSession(): boolean {
+    private startNewPathDrawingSession(e?: MouseEvent): boolean {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!currentDrawingData || !currentDrawingModel) return false;
@@ -19099,8 +19846,21 @@ export class OutlineEditor {
         const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
         let activePath = null;
         if (!this.checkOutlineWriteAllowed('Draw path')) return false;
+        const preAddPathIndex = currentDrawingModel.paths.length;
+        const preAddShapeIndex = currentDrawingModel.shapes?.length || 0;
         const previousSelectedDrawingId = this.selectedDrawingId;
         const previousGlyphStack = this.glyphStack;
+        this._activePathDrawingUndoStack = [
+            {
+                pathExistedBefore: false,
+                shapeIndex: preAddShapeIndex,
+                pathIndex: preAddPathIndex,
+                drawingNodes: [],
+                session: null,
+                selectedNodeIndex: null,
+                tipSmooth: null
+            }
+        ];
         withSuppressedModelRecording(() => {
             activePath = currentDrawingModel.addPath(false);
             activePath?._appendLine(snappedStart);
@@ -19125,7 +19885,8 @@ export class OutlineEditor {
             edge: 'end',
             startedFromExistingPath: false,
             originNodeIndex: 0,
-            segmentCount: 0
+            segmentCount: 0,
+            outgoingHandle: null
         };
         if (currentDrawingModel.is_background) {
             // Materializing a virtual background replaces its synthetic ID with
@@ -19141,6 +19902,7 @@ export class OutlineEditor {
                     this.notifyGlyphStackChanged();
                 }
                 this.activePathDrawingSession = null;
+                this._penDrawHandleDrag = null;
                 this.pendingCommandPathEdit = null;
                 recoverRefusedEdit(this, error, {
                     rethrowInTransaction: true,
@@ -19149,6 +19911,13 @@ export class OutlineEditor {
                 return false;
             }
         } else this.syncCurrentContourDataFromModel(pathIndex, shapeIndex);
+        this.armPenDrawHandleDrag(
+            this.activePathDrawingSession,
+            0,
+            snappedStart,
+            null,
+            e
+        );
         this.refreshAfterCommandPathEdit('starting command path drawing', {
             contourIndex: shapeIndex,
             nodeIndex: 0
@@ -19214,46 +19983,186 @@ export class OutlineEditor {
     }
     private appendLineToPathSession(
         session: ActivePathDrawingSession,
-        point: { x: number; y: number }
+        point: { x: number; y: number },
+        e?: MouseEvent
     ): boolean {
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!currentDrawingModel) return false;
         const activePath = currentDrawingModel.paths?.[session.pathIndex];
         if (!activePath) return false;
-        const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
+        const origin = this.getCommandPathOriginPoint(session);
+        const tip = this.getCommandPathPreviewStartPoint();
         const snappedPoint = this._snapPointForDrawing(
             point,
-            this.getCommandPathOriginPoint(session)
+            origin,
+            tip,
+            Boolean(e?.shiftKey || this.shiftKeyPressed),
+            true
         );
         snappedPoint.x = Math.round(snappedPoint.x);
         snappedPoint.y = Math.round(snappedPoint.y);
         let insertedNodeIndex: number | null = null;
+        const shouldSmoothPreviousCurveTip = !session.breakSmoothAtTip;
         if (!this.checkOutlineWriteAllowed('Draw path')) return false;
-        withSuppressedModelRecording(() => {
-            insertedNodeIndex = activePath._appendLine(
-                snappedPoint,
-                session.edge
-            );
-            for (const linkedDrawing of linkedDrawings) {
-                const linkedPath = linkedDrawing.paths?.[session.pathIndex];
-                linkedPath?._appendLine(snappedPoint, session.edge);
+        this._pushActivePathDrawingUndoSnapshot(
+            session,
+            this.activePathDrawingSession === session ? session : null
+        );
+        this.mutateDrawingAndLinkedPaths(
+            currentDrawingModel,
+            session.pathIndex,
+            (path, isPrimary) => {
+                const idx = path._appendLine(snappedPoint, session.edge, {
+                    smoothPreviousCurveTip: shouldSmoothPreviousCurveTip
+                });
+                if (isPrimary) insertedNodeIndex = idx;
             }
-        });
+        );
         if (insertedNodeIndex === null) return false;
         this.notePendingCommandPathEdit('draw');
         this.activePathDrawingSession = {
             ...session,
-            segmentCount: session.segmentCount + 1
+            segmentCount: session.segmentCount + 1,
+            outgoingHandle: null,
+            breakSmoothAtTip: false
         };
         this.syncCurrentContourDataFromModel(
             session.pathIndex,
             session.shapeIndex
+        );
+        this.armPenDrawHandleDrag(
+            this.activePathDrawingSession,
+            insertedNodeIndex,
+            snappedPoint,
+            null,
+            e
         );
         this.refreshAfterCommandPathEdit('extending command path drawing', {
             contourIndex: session.shapeIndex,
             nodeIndex: insertedNodeIndex
         });
         return true;
+    }
+    private appendCurveToPathSession(
+        session: ActivePathDrawingSession,
+        point: { x: number; y: number },
+        e?: MouseEvent
+    ): boolean {
+        const outgoingHandle = session.outgoingHandle;
+        if (!outgoingHandle) {
+            return this.appendLineToPathSession(session, point, e);
+        }
+        const currentDrawingModel = this.getCurrentDrawingModel();
+        if (!currentDrawingModel) return false;
+        const activePath = currentDrawingModel.paths?.[session.pathIndex];
+        if (!activePath) return false;
+        const start = this.getCommandPathPreviewStartPoint();
+        if (!start) return false;
+        const origin = this.getCommandPathOriginPoint(session);
+        const snappedPoint = this._snapPointForDrawing(
+            point,
+            origin,
+            start,
+            Boolean(e?.shiftKey || this.shiftKeyPressed),
+            true
+        );
+        snappedPoint.x = Math.round(snappedPoint.x);
+        snappedPoint.y = Math.round(snappedPoint.y);
+        const { handle1, handle2 } = computeBalancedPenCurveHandles(
+            start,
+            outgoingHandle,
+            snappedPoint
+        );
+        let result: {
+            insertedNodeIndex: number;
+            incomingHandleIndex: number;
+        } | null = null;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const contour = getEditableContour(
+            currentDrawingData?.shapes?.[session.shapeIndex]
+        );
+        const tipIndex = getContourTipIndex(contour, session.edge);
+        const smoothPreviousTip = Boolean(
+            tipIndex >= 0 && contour?.nodes?.[tipIndex]?.smooth
+        );
+        if (!this.checkOutlineWriteAllowed('Draw path')) return false;
+        this._pushActivePathDrawingUndoSnapshot(
+            session,
+            this.activePathDrawingSession === session ? session : null
+        );
+        this.mutateDrawingAndLinkedPaths(
+            currentDrawingModel,
+            session.pathIndex,
+            (path, isPrimary) => {
+                const res = path._appendCurve(
+                    handle1,
+                    handle2,
+                    snappedPoint,
+                    session.edge,
+                    { smoothPreviousTip }
+                );
+                if (isPrimary) result = res;
+            }
+        );
+        const appended = result as {
+            insertedNodeIndex: number;
+            incomingHandleIndex: number;
+        } | null;
+        if (!appended) return false;
+        this.notePendingCommandPathEdit('draw');
+        // Clear outgoingHandle so a plain click ends the curve right here;
+        // if the user drags before releasing, armPenDrawHandleDrag sets a new
+        // outgoingHandle and mirrors incomingHandleIndex smoothly.
+        this.activePathDrawingSession = {
+            ...session,
+            segmentCount: session.segmentCount + 1,
+            outgoingHandle: null
+        };
+        this.syncCurrentContourDataFromModel(
+            session.pathIndex,
+            session.shapeIndex
+        );
+        this.armPenDrawHandleDrag(
+            this.activePathDrawingSession,
+            appended.insertedNodeIndex,
+            snappedPoint,
+            appended.incomingHandleIndex,
+            e
+        );
+        this.refreshAfterCommandPathEdit('extending command path curve', {
+            contourIndex: session.shapeIndex,
+            nodeIndex: appended.insertedNodeIndex
+        });
+        return true;
+    }
+    /**
+     * Resolve balanced, smooth closing-curve handles when closing/connecting
+     * onto `targetEndpoint`. Triggers either when an outgoing handle is active
+     * OR when the incoming segment at the current tip is already a curve and
+     * the target endpoint starts with a curve (or on a 1-curve 2-node contour).
+     */
+    private _resolveClosingCurveHandles(
+        session: ActivePathDrawingSession,
+        targetEndpoint: OpenPathEndpointRef
+    ): {
+        handle1: { x: number; y: number };
+        handle2: { x: number; y: number };
+        end: { x: number; y: number };
+    } | null {
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        return computeClosingCurveHandles(
+            getEditableContour(
+                currentDrawingData?.shapes?.[session.shapeIndex]
+            ),
+            session.edge,
+            session.segmentCount,
+            session.outgoingHandle ?? null,
+            getEditableContour(
+                currentDrawingData?.shapes?.[targetEndpoint.shapeIndex]
+            ),
+            targetEndpoint.nodeIndex,
+            targetEndpoint.edge
+        );
     }
     private closeActivePathDrawingSession(
         session: ActivePathDrawingSession
@@ -19265,9 +20174,46 @@ export class OutlineEditor {
             currentDrawingData?.shapes?.[session.shapeIndex]
         );
         if (!contour?.nodes.length) return false;
+        const closingCurve = this._resolveClosingCurveHandles(
+            session,
+            targetEndpoint
+        );
+        if (closingCurve) {
+            const currentDrawingModel = this.getCurrentDrawingModel();
+            const activePath = currentDrawingModel?.paths?.[session.pathIndex];
+            if (
+                currentDrawingModel &&
+                activePath &&
+                this.checkOutlineWriteAllowed('Draw path')
+            ) {
+                this.mutateDrawingAndLinkedPaths(
+                    currentDrawingModel,
+                    session.pathIndex,
+                    (path) => {
+                        path._appendCurve(
+                            closingCurve.handle1,
+                            closingCurve.handle2,
+                            closingCurve.end,
+                            session.edge,
+                            { smoothPreviousTip: true }
+                        );
+                    }
+                );
+                this._penDrawHandleDrag = null;
+                this.syncCurrentContourDataFromModel(
+                    session.pathIndex,
+                    session.shapeIndex
+                );
+            }
+        }
+        const refreshedDrawingData = this.getCurrentDrawingDataFromStack();
+        const refreshedContour = getEditableContour(
+            refreshedDrawingData?.shapes?.[session.shapeIndex]
+        );
+        if (!refreshedContour?.nodes.length) return false;
         const sourceEndpoint = this.getOpenPathEndpointRef(
             session.shapeIndex,
-            session.edge === 'start' ? 0 : contour.nodes.length - 1
+            session.edge === 'start' ? 0 : refreshedContour.nodes.length - 1
         );
         if (!sourceEndpoint) return false;
         return this.completeOpenPathEndpointConnection(
@@ -19739,8 +20685,7 @@ export class OutlineEditor {
     }
     private finalizePendingCommandPathEdit(): void {
         const pendingEdit = this.pendingCommandPathEdit;
-        this.activePathDrawingSession = null;
-        this.pendingCommandPathEdit = null;
+        this.resetActivePathDrawingState(true);
         if (!pendingEdit) return;
         const label = pendingEdit.didDraw
             ? pendingEdit.didConvertLine
@@ -19924,100 +20869,12 @@ export class OutlineEditor {
         );
     }
     private _captureProportionalNudgeDrag(points: Point[]): boolean {
-        this._proportionalNudgeDrag = null;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        if (!currentDrawingData?.shapes?.length || !points.length) return false;
-        const getContourData = createContourLookup(currentDrawingData.shapes);
-        const selectedOnCurveKeys = new Set<string>();
-        const onCurvePoints: Point[] = [];
-        for (const pt of points) {
-            const contour = getContourData(pt.contourIndex);
-            const node = contour?.nodes?.[pt.nodeIndex];
-            if (!contour || !node || !isOnCurveNode(node)) continue;
-            const key = `${pt.contourIndex}:${pt.nodeIndex}`;
-            if (selectedOnCurveKeys.has(key)) continue;
-            selectedOnCurveKeys.add(key);
-            onCurvePoints.push({ ...pt });
-        }
-        if (onCurvePoints.length === 0) return false;
-        let hasAnyCurveSegment = false;
-        const entries: NonNullable<
-            OutlineEditor['_proportionalNudgeDrag']
-        >['entries'] = [];
-        for (const pt of onCurvePoints) {
-            const contour = getContourData(pt.contourIndex)!;
-            const node = contour.nodes[pt.nodeIndex];
-            const rawPrev = captureAdjacentCurveNudgeSegment(
-                contour.nodes,
-                contour.closed,
-                pt.nodeIndex,
-                -1
-            );
-            const rawNext = captureAdjacentCurveNudgeSegment(
-                contour.nodes,
-                contour.closed,
-                pt.nodeIndex,
-                1
-            );
-            const rigidHandles: Array<{
-                nodeIndex: number;
-                x: number;
-                y: number;
-            }> = [];
-            let prevSeg: PenNudgeSegmentSnapshot | null = null;
-            if (rawPrev) {
-                if (
-                    selectedOnCurveKeys.has(
-                        `${pt.contourIndex}:${rawPrev.anchorIndex}`
-                    )
-                ) {
-                    rigidHandles.push({
-                        nodeIndex: rawPrev.nearIndex,
-                        x: rawPrev.nearStart.x,
-                        y: rawPrev.nearStart.y
-                    });
-                } else {
-                    prevSeg = rawPrev;
-                    hasAnyCurveSegment = true;
-                }
-            }
-            let nextSeg: PenNudgeSegmentSnapshot | null = null;
-            if (rawNext) {
-                if (
-                    selectedOnCurveKeys.has(
-                        `${pt.contourIndex}:${rawNext.anchorIndex}`
-                    )
-                ) {
-                    rigidHandles.push({
-                        nodeIndex: rawNext.nearIndex,
-                        x: rawNext.nearStart.x,
-                        y: rawNext.nearStart.y
-                    });
-                } else {
-                    nextSeg = rawNext;
-                    hasAnyCurveSegment = true;
-                }
-            }
-            entries.push({
-                contourIndex: pt.contourIndex,
-                nodeIndex: pt.nodeIndex,
-                startPos: {
-                    x: node.x,
-                    y: node.y,
-                    smooth: Boolean(node.smooth)
-                },
-                prevSeg,
-                nextSeg,
-                rigidHandles
-            });
-        }
-        if (!hasAnyCurveSegment) return false;
-        this._proportionalNudgeDrag = {
-            totalDeltaX: 0,
-            totalDeltaY: 0,
-            entries
-        };
-        return true;
+        this._proportionalNudgeDrag = captureProportionalNudgePlan(
+            currentDrawingData?.shapes,
+            points
+        );
+        return this._proportionalNudgeDrag !== null;
     }
     private _applyProportionalNudgeDragDelta(
         deltaX: number,
@@ -20026,40 +20883,12 @@ export class OutlineEditor {
         const drag = this._proportionalNudgeDrag;
         if (!drag || (deltaX === 0 && deltaY === 0)) return;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        if (!currentDrawingData?.shapes) return;
-        drag.totalDeltaX += deltaX;
-        drag.totalDeltaY += deltaY;
-        const getContourData = createContourLookup(currentDrawingData.shapes);
-        for (const entry of drag.entries) {
-            const contour = getContourData(entry.contourIndex);
-            if (!contour) continue;
-            const node = contour.nodes[entry.nodeIndex];
-            if (node) {
-                node.x = entry.startPos.x + drag.totalDeltaX;
-                node.y = entry.startPos.y + drag.totalDeltaY;
-            }
-            applyInterpolatedNudgeSegment(
-                contour.nodes,
-                entry.prevSeg,
-                entry.startPos,
-                drag.totalDeltaX,
-                drag.totalDeltaY
-            );
-            applyInterpolatedNudgeSegment(
-                contour.nodes,
-                entry.nextSeg,
-                entry.startPos,
-                drag.totalDeltaX,
-                drag.totalDeltaY
-            );
-            for (const rigid of entry.rigidHandles) {
-                const handle = contour.nodes[rigid.nodeIndex];
-                if (handle) {
-                    handle.x = rigid.x + drag.totalDeltaX;
-                    handle.y = rigid.y + drag.totalDeltaY;
-                }
-            }
-        }
+        applyProportionalNudgePlan(
+            currentDrawingData?.shapes,
+            drag,
+            deltaX,
+            deltaY
+        );
     }
     private canSlideSmoothPointOnCurve(point: Point): boolean {
         const path = this.getPathModelForContour(point.contourIndex);

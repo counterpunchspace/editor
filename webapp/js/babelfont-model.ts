@@ -4637,7 +4637,8 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
     }
     _appendLine(
         point: { x: number; y: number },
-        edge: 'start' | 'end' = 'end'
+        edge: 'start' | 'end' = 'end',
+        options?: { smoothPreviousCurveTip?: boolean }
     ): number | null {
         return this.withDrawingFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
@@ -4650,6 +4651,43 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             if (this.closed) return null;
             const nodeArray = this.getMutableNodeArray();
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
+            const smoothPreviousCurveTip = Boolean(
+                options?.smoothPreviousCurveTip
+            );
+            const alignHandleOppositeLine = (
+                anchor: Babelfont.Node,
+                handle: Babelfont.Node,
+                lineEnd: { x: number; y: number }
+            ): void => {
+                const handleLen = Math.hypot(
+                    handle.x - anchor.x,
+                    handle.y - anchor.y
+                );
+                const dirX = anchor.x - lineEnd.x;
+                const dirY = anchor.y - lineEnd.y;
+                const dirLen = Math.hypot(dirX, dirY);
+                if (handleLen < 1e-4 || dirLen < 1e-4) return;
+                handle.x = Math.round(anchor.x + (dirX / dirLen) * handleLen);
+                handle.y = Math.round(anchor.y + (dirY / dirLen) * handleLen);
+            };
+            const isCollinearWithinSmoothAngle = (
+                anchor: Babelfont.Node,
+                handle: Babelfont.Node,
+                lineEnd: { x: number; y: number }
+            ): boolean => {
+                const hx = handle.x - anchor.x;
+                const hy = handle.y - anchor.y;
+                const hLen = Math.hypot(hx, hy);
+                const dx = anchor.x - lineEnd.x;
+                const dy = anchor.y - lineEnd.y;
+                const dLen = Math.hypot(dx, dy);
+                if (hLen < 1e-4 || dLen < 1e-4) return false;
+                const cos = Math.max(
+                    -1,
+                    Math.min(1, (hx * dx + hy * dy) / (hLen * dLen))
+                );
+                return Math.acos(cos) <= (6 * Math.PI) / 180;
+            };
             let nextNodes: Babelfont.Node[];
             let insertedNodeIndex: number;
             if (!nodeArray.length) {
@@ -4662,22 +4700,50 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 ];
                 insertedNodeIndex = 0;
             } else if (edge === 'start') {
+                const rest = nodeArray
+                    .slice(1)
+                    .map((node) => cloneNodeData(node));
+                const oldStart = cloneNodeData(nodeArray[0], {
+                    nodetype: 'Line' as Babelfont.NodeType,
+                    smooth: false
+                });
+                if (
+                    rest.length > 0 &&
+                    rest[0].nodetype === 'OffCurve' &&
+                    (smoothPreviousCurveTip ||
+                        isCollinearWithinSmoothAngle(oldStart, rest[0], point))
+                ) {
+                    alignHandleOppositeLine(oldStart, rest[0], point);
+                    oldStart.smooth = true;
+                }
                 nextNodes = [
                     {
                         x: point.x,
                         y: point.y,
                         nodetype: 'Move' as Babelfont.NodeType
                     },
-                    cloneNodeData(nodeArray[0], {
-                        nodetype: 'Line' as Babelfont.NodeType,
-                        smooth: false
-                    }),
-                    ...nodeArray.slice(1).map((node) => cloneNodeData(node))
+                    oldStart,
+                    ...rest
                 ];
                 insertedNodeIndex = 0;
             } else {
+                const cloned = nodeArray.map((node) => cloneNodeData(node));
+                if (
+                    cloned.length >= 2 &&
+                    cloned[cloned.length - 2].nodetype === 'OffCurve'
+                ) {
+                    const prevTip = cloned[cloned.length - 1];
+                    const prevHandle = cloned[cloned.length - 2];
+                    if (
+                        smoothPreviousCurveTip ||
+                        isCollinearWithinSmoothAngle(prevTip, prevHandle, point)
+                    ) {
+                        alignHandleOppositeLine(prevTip, prevHandle, point);
+                        prevTip.smooth = true;
+                    }
+                }
                 nextNodes = [
-                    ...nodeArray.map((node) => cloneNodeData(node)),
+                    ...cloned,
                     {
                         x: point.x,
                         y: point.y,
@@ -4688,6 +4754,124 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             }
             this._commitNodes(oldNodes, nextNodes);
             return insertedNodeIndex;
+        });
+    }
+    _appendCurve(
+        handle1: { x: number; y: number },
+        handle2: { x: number; y: number },
+        point: { x: number; y: number },
+        edge: 'start' | 'end' = 'end',
+        options?: { smoothPreviousTip?: boolean }
+    ): { insertedNodeIndex: number; incomingHandleIndex: number } | null {
+        return this.withDrawingFingerprintChangeEvent(() => {
+            assertModelMutationAllowed();
+            if (
+                !handle1 ||
+                !handle2 ||
+                !point ||
+                !Number.isFinite(handle1.x) ||
+                !Number.isFinite(handle1.y) ||
+                !Number.isFinite(handle2.x) ||
+                !Number.isFinite(handle2.y) ||
+                !Number.isFinite(point.x) ||
+                !Number.isFinite(point.y)
+            )
+                return null;
+            if (this.closed) return null;
+            const nodeArray = this.getMutableNodeArray();
+            if (!nodeArray.length) return null;
+            const oldNodes = nodeArray.map((node) => cloneNodeData(node));
+            const smoothPreviousTip = Boolean(options?.smoothPreviousTip);
+            const alignOppositeHandle = (
+                anchor: Babelfont.Node,
+                oldHandle: Babelfont.Node,
+                newHandle: { x: number; y: number }
+            ): void => {
+                const oldLen = Math.hypot(
+                    oldHandle.x - anchor.x,
+                    oldHandle.y - anchor.y
+                );
+                const dirX = anchor.x - newHandle.x;
+                const dirY = anchor.y - newHandle.y;
+                const dirLen = Math.hypot(dirX, dirY);
+                if (oldLen < 1e-4 || dirLen < 1e-4) return;
+                oldHandle.x = Math.round(anchor.x + (dirX / dirLen) * oldLen);
+                oldHandle.y = Math.round(anchor.y + (dirY / dirLen) * oldLen);
+            };
+            let nextNodes: Babelfont.Node[];
+            let insertedNodeIndex: number;
+            let incomingHandleIndex: number;
+            if (edge === 'start') {
+                const rest = nodeArray
+                    .slice(1)
+                    .map((node) => cloneNodeData(node));
+                const clonedOldStart = cloneNodeData(nodeArray[0], {
+                    nodetype: 'Curve' as Babelfont.NodeType,
+                    smooth: smoothPreviousTip && nodeArray.length > 1
+                });
+                if (
+                    smoothPreviousTip &&
+                    rest.length > 0 &&
+                    rest[0].nodetype === 'OffCurve'
+                ) {
+                    alignOppositeHandle(clonedOldStart, rest[0], handle1);
+                }
+                nextNodes = [
+                    {
+                        x: point.x,
+                        y: point.y,
+                        nodetype: 'Move' as Babelfont.NodeType
+                    },
+                    {
+                        x: handle2.x,
+                        y: handle2.y,
+                        nodetype: 'OffCurve' as Babelfont.NodeType
+                    },
+                    {
+                        x: handle1.x,
+                        y: handle1.y,
+                        nodetype: 'OffCurve' as Babelfont.NodeType
+                    },
+                    clonedOldStart,
+                    ...rest
+                ];
+                insertedNodeIndex = 0;
+                incomingHandleIndex = 1;
+            } else {
+                const cloned = nodeArray.map((node) => cloneNodeData(node));
+                if (smoothPreviousTip && cloned.length > 1) {
+                    const prevTip = cloned[cloned.length - 1];
+                    const prevNeighbor = cloned[cloned.length - 2];
+                    if (prevTip && prevTip.nodetype !== 'Move') {
+                        prevTip.smooth = true;
+                        if (prevNeighbor?.nodetype === 'OffCurve') {
+                            alignOppositeHandle(prevTip, prevNeighbor, handle1);
+                        }
+                    }
+                }
+                nextNodes = [
+                    ...cloned,
+                    {
+                        x: handle1.x,
+                        y: handle1.y,
+                        nodetype: 'OffCurve' as Babelfont.NodeType
+                    },
+                    {
+                        x: handle2.x,
+                        y: handle2.y,
+                        nodetype: 'OffCurve' as Babelfont.NodeType
+                    },
+                    {
+                        x: point.x,
+                        y: point.y,
+                        nodetype: 'Curve' as Babelfont.NodeType
+                    }
+                ];
+                insertedNodeIndex = nextNodes.length - 1;
+                incomingHandleIndex = nextNodes.length - 2;
+            }
+            this._commitNodes(oldNodes, nextNodes);
+            return { insertedNodeIndex, incomingHandleIndex };
         });
     }
     private _mutateClosedPathState(
@@ -4730,7 +4914,51 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                         ? false
                         : Boolean(nextNodes[0].smooth)
             });
-            return nextNodes;
+            let promoted = promoteNodeToSmoothWhenEligible(nextNodes, 0, true);
+            const lastIdx = promoted.length - 1;
+            promoted = promoteNodeToSmoothWhenEligible(promoted, lastIdx, true);
+            const alignCollinearHandle = (
+                anchor: Babelfont.Node,
+                handle: Babelfont.Node,
+                oppositePoint: Babelfont.Node
+            ): void => {
+                const hLen = Math.hypot(
+                    handle.x - anchor.x,
+                    handle.y - anchor.y
+                );
+                const dx = anchor.x - oppositePoint.x;
+                const dy = anchor.y - oppositePoint.y;
+                const dLen = Math.hypot(dx, dy);
+                if (hLen < 1e-4 || dLen < 1e-4) return;
+                handle.x = Math.round(anchor.x + (dx / dLen) * hLen);
+                handle.y = Math.round(anchor.y + (dy / dLen) * hLen);
+            };
+            if (
+                promoted[lastIdx]?.smooth &&
+                lastIdx >= 1 &&
+                promoted[lastIdx - 1]?.nodetype === 'OffCurve' &&
+                promoted[0]
+            ) {
+                alignCollinearHandle(
+                    promoted[lastIdx],
+                    promoted[lastIdx - 1],
+                    promoted[0]
+                );
+            }
+            if (
+                promoted[0]?.smooth &&
+                promoted.length >= 2 &&
+                promoted[1]?.nodetype === 'OffCurve' &&
+                promoted[lastIdx] &&
+                promoted[lastIdx].nodetype !== 'OffCurve'
+            ) {
+                alignCollinearHandle(
+                    promoted[0],
+                    promoted[1],
+                    promoted[lastIdx]
+                );
+            }
+            return promoted;
         });
     }
     /**

@@ -11,8 +11,14 @@ import {
     isCurveNode,
     isOffCurveNode,
     isOnCurveNode,
-    lerpPoint
+    lerpPoint,
+    ONE_SIDED_SMOOTH_MAX_ANGLE_ERROR_RADIANS
 } from '../glyph-path-geometry';
+import {
+    applyInterpolatedNudgeSegment,
+    captureAdjacentCurveNudgeSegment,
+    type PenNudgeSegmentSnapshot
+} from '../pen-engine';
 import type { Transform } from './viewport';
 
 export type EditableContour = {
@@ -72,6 +78,34 @@ export function splitPreviewSegment(
             y
         }))
     ];
+}
+
+/**
+ * Find the interior horizontal or vertical extremum (`0 < t < 1`) on a cubic
+ * or quadratic Bézier segment closest to `pointerT`. Returns `null` if the
+ * segment is a line or has no interior extrema.
+ */
+export function findNearestCurveExtremum(
+    points: Array<{ x: number; y: number }>,
+    pointerT: number
+): { t: number; x: number; y: number } | null {
+    if (points.length < 3) return null;
+    const curve = new Bezier(points);
+    const extremaValues = curve
+        .extrema()
+        .values.filter((value) => value > 0.001 && value < 0.999);
+    if (!extremaValues.length) return null;
+    let bestT = extremaValues[0];
+    let bestDiff = Math.abs(bestT - pointerT);
+    for (let i = 1; i < extremaValues.length; i++) {
+        const diff = Math.abs(extremaValues[i] - pointerT);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            bestT = extremaValues[i];
+        }
+    }
+    const pt = curve.get(bestT);
+    return { t: bestT, x: pt.x, y: pt.y };
 }
 
 export function projectPointOntoLine(
@@ -279,18 +313,38 @@ export function getAltAnchorMoveDelta(
     );
 }
 
-export function getOffCurveDragConstraintReference(
+export function getContourTipIndex(
+    contour: EditableContour | null | undefined,
+    edge: 'start' | 'end'
+): number {
+    if (!contour?.nodes.length) return -1;
+    return edge === 'start' ? 0 : contour.nodes.length - 1;
+}
+
+export function cloneBabelfontNode(node: Babelfont.Node): Babelfont.Node {
+    return {
+        x: node.x,
+        y: node.y,
+        nodetype: node.nodetype,
+        smooth: Boolean(node.smooth),
+        ...(node.format_specific
+            ? { format_specific: { ...node.format_specific } }
+            : {})
+    };
+}
+
+/**
+ * Resolve the single adjacent on-curve anchor for an off-curve handle.
+ * Returns null if neither or both neighbors are on-curve.
+ */
+export function getOffCurveAdjacentAnchor(
     contour: EditableContour,
     offcurveIndex: number
 ): {
-    anchorX: number;
-    anchorY: number;
-    directionX: number;
-    directionY: number;
-    anchorIsSmooth: boolean;
+    anchor: Babelfont.Node;
+    anchorIndex: number;
+    stepToOpposite: -1 | 1;
 } | null {
-    const offcurve = contour.nodes[offcurveIndex];
-    if (!isOffCurveNode(offcurve)) return null;
     const prevIndex = getNeighborNodeIndex(
         offcurveIndex,
         -1,
@@ -307,11 +361,32 @@ export function getOffCurveDragConstraintReference(
     const nextNode = nextIndex !== null ? contour.nodes[nextIndex] : null;
     const prevIsOnCurve = isOnCurveNode(prevNode);
     const nextIsOnCurve = isOnCurveNode(nextNode);
-    // Cubic handles have exactly one adjacent on-curve anchor. If both sides
-    // are on-curve, there is no single anchor to constrain against here.
     if (prevIsOnCurve === nextIsOnCurve) return null;
     const anchor = prevIsOnCurve ? prevNode : nextNode;
-    if (!anchor) return null;
+    const anchorIndex = prevIsOnCurve ? prevIndex : nextIndex;
+    if (!anchor || anchorIndex === null) return null;
+    return {
+        anchor,
+        anchorIndex,
+        stepToOpposite: prevIsOnCurve ? -1 : 1
+    };
+}
+
+export function getOffCurveDragConstraintReference(
+    contour: EditableContour,
+    offcurveIndex: number
+): {
+    anchorX: number;
+    anchorY: number;
+    directionX: number;
+    directionY: number;
+    anchorIsSmooth: boolean;
+} | null {
+    const offcurve = contour.nodes[offcurveIndex];
+    if (!isOffCurveNode(offcurve)) return null;
+    const adjacent = getOffCurveAdjacentAnchor(contour, offcurveIndex);
+    if (!adjacent) return null;
+    const { anchor, anchorIndex, stepToOpposite } = adjacent;
     const anchorIsSmooth = Boolean(anchor.smooth);
     let directionX = offcurve.x - anchor.x;
     let directionY = offcurve.y - anchor.y;
@@ -319,8 +394,6 @@ export function getOffCurveDragConstraintReference(
     // the opposite neighbor across the smooth anchor.
     if (directionX === 0 && directionY === 0) {
         if (!anchorIsSmooth) return null;
-        const anchorIndex = prevIsOnCurve ? prevIndex! : nextIndex!;
-        const stepToOpposite = prevIsOnCurve ? -1 : 1;
         const oppositeIndex = getNeighborNodeIndex(
             anchorIndex,
             stepToOpposite,
@@ -763,25 +836,9 @@ export function snapOffCurveHandleToAnchorAxis(
             pointerY
         );
     }
-    const prevIndex = getNeighborNodeIndex(
-        offcurveIndex,
-        -1,
-        contour.nodes.length,
-        contour.closed
-    );
-    const nextIndex = getNeighborNodeIndex(
-        offcurveIndex,
-        1,
-        contour.nodes.length,
-        contour.closed
-    );
-    const prevNode = prevIndex !== null ? contour.nodes[prevIndex] : null;
-    const nextNode = nextIndex !== null ? contour.nodes[nextIndex] : null;
-    const prevIsOnCurve = isOnCurveNode(prevNode);
-    const nextIsOnCurve = isOnCurveNode(nextNode);
-    if (prevIsOnCurve === nextIsOnCurve) return false;
-    const anchor = prevIsOnCurve ? prevNode : nextNode;
-    if (!anchor) return false;
+    const adjacent = getOffCurveAdjacentAnchor(contour, offcurveIndex);
+    if (!adjacent) return false;
+    const { anchor } = adjacent;
     const deltaX = pointerX - anchor.x;
     const deltaY = pointerY - anchor.y;
     if (deltaX === 0 && deltaY === 0) return false;
@@ -844,4 +901,384 @@ export function projectAltDragDelta(
     )
         return { deltaX: pointerX - node.x, deltaY: pointerY - node.y };
     return currentDelta;
+}
+
+/**
+ * Compute balanced cubic Bézier handles `(handle1, handle2)` for a curve drawn
+ * from `start` with an active `outgoingHandle` to a target endpoint `end`
+ * (used both for live implied single-click preview and plain-click commit).
+ *
+ * - For axis-aligned outgoing handles aiming into a quarter-turn box, finds
+ *   the orthogonal corner `Q` and places both handles at the same clamped
+ *   tension ratio `k ∈ [0.48, 0.78]` so over-pulled handles self-balance.
+ * - For general diagonal directions, applies exact quadratic-to-cubic degree
+ *   elevation (`2/3` along each leg) with extreme over-pulls clamped.
+ */
+export function computeBalancedPenCurveHandles(
+    start: { x: number; y: number },
+    outgoingHandle: { x: number; y: number },
+    end: { x: number; y: number }
+): {
+    handle1: { x: number; y: number };
+    handle2: { x: number; y: number };
+} {
+    const outDx = outgoingHandle.x - start.x;
+    const outDy = outgoingHandle.y - start.y;
+    const outLen = Math.hypot(outDx, outDy);
+    const chordDx = end.x - start.x;
+    const chordDy = end.y - start.y;
+    const chordLen = Math.hypot(chordDx, chordDy);
+
+    if (outLen < 1e-4 || chordLen < 1e-4) {
+        return {
+            handle1: {
+                x: Math.round(lerpPoint(start, end, 1 / 3).x),
+                y: Math.round(lerpPoint(start, end, 1 / 3).y)
+            },
+            handle2: {
+                x: Math.round(lerpPoint(start, end, 2 / 3).x),
+                y: Math.round(lerpPoint(start, end, 2 / 3).y)
+            }
+        };
+    }
+
+    const forwardDot = chordDx * outDx + chordDy * outDy;
+    const isNearlyHorizontal = Math.abs(outDy) <= Math.abs(outDx) * 0.08;
+    const isNearlyVertical = Math.abs(outDx) <= Math.abs(outDy) * 0.08;
+
+    if (
+        forwardDot > 1e-4 &&
+        ((isNearlyHorizontal && Math.abs(chordDy) > 1) ||
+            (isNearlyVertical && Math.abs(chordDx) > 1))
+    ) {
+        const corner = isNearlyHorizontal
+            ? { x: end.x, y: start.y }
+            : { x: start.x, y: end.y };
+        const leg1Len = Math.hypot(corner.x - start.x, corner.y - start.y);
+        if (leg1Len > 1e-4) {
+            const k = Math.max(0.48, Math.min(0.78, outLen / leg1Len));
+            const h1 = lerpPoint(start, corner, k);
+            const h2 = lerpPoint(end, corner, k);
+            return {
+                handle1: { x: Math.round(h1.x), y: Math.round(h1.y) },
+                handle2: { x: Math.round(h2.x), y: Math.round(h2.y) }
+            };
+        }
+    }
+
+    // General diagonal / non-orthogonal case: clamp extreme beginner over-pulls
+    // and degree-elevate the quadratic (start, Q, end) into a balanced cubic.
+    const maxOutLen = Math.max(chordLen * 1.25, 1);
+    const clampedScale = outLen > maxOutLen ? maxOutLen / outLen : 1;
+    const quadControl = {
+        x: start.x + outDx * clampedScale,
+        y: start.y + outDy * clampedScale
+    };
+    const h1 = lerpPoint(start, quadControl, 2 / 3);
+    const h2 = lerpPoint(end, quadControl, 2 / 3);
+    return {
+        handle1: { x: Math.round(h1.x), y: Math.round(h1.y) },
+        handle2: { x: Math.round(h2.x), y: Math.round(h2.y) }
+    };
+}
+
+/**
+ * Resolve the handle-to-handle tangent line for a smooth on-curve point so
+ * Alt/Option+drag can freeze its off-curve handles and slide only the anchor.
+ */
+export function resolveSmoothOnCurveAltLine(
+    contour: EditableContour,
+    nodeIndex: number
+): {
+    linePointX: number;
+    linePointY: number;
+    directionX: number;
+    directionY: number;
+} | null {
+    const node = contour.nodes[nodeIndex];
+    if (!node || !isOnCurveNode(node) || !node.smooth) return null;
+    const { prevIndex, nextIndex } = getAdjacentNodeIndices(contour, nodeIndex);
+    if (prevIndex === null || nextIndex === null) return null;
+    const prevNode = contour.nodes[prevIndex];
+    const nextNode = contour.nodes[nextIndex];
+    if (!prevNode || !nextNode) return null;
+    if (!isOffCurveNode(prevNode) && !isOffCurveNode(nextNode)) return null;
+    const directionX = nextNode.x - prevNode.x;
+    const directionY = nextNode.y - prevNode.y;
+    if (directionX === 0 && directionY === 0) return null;
+    return {
+        linePointX: prevNode.x,
+        linePointY: prevNode.y,
+        directionX,
+        directionY
+    };
+}
+
+export interface AdjustedPrevCurvePreview {
+    tipIndex: number;
+    handle2Index: number;
+    prevStart: { x: number; y: number };
+    prevHandle1: { x: number; y: number };
+    adjustedHandle2: { x: number; y: number };
+}
+
+/**
+ * Compute how the incoming curve's second handle at an open contour's drawing
+ * tip should smoothly align to a previewed straight continuation line.
+ */
+export function computePreviewAdjustedPrevCurveForLine(
+    contour: EditableContour | null | undefined,
+    edge: 'start' | 'end',
+    tip: { x: number; y: number },
+    nextPoint: { x: number; y: number },
+    breakSmoothAtTip: boolean,
+    maxCollinearAngleRad: number = ONE_SIDED_SMOOTH_MAX_ANGLE_ERROR_RADIANS
+): AdjustedPrevCurvePreview | null {
+    if (!contour || contour.closed || contour.nodes.length < 4) return null;
+    const step = edge === 'start' ? 1 : -1;
+    const tipIndex = getContourTipIndex(contour, edge);
+    const h2Idx = tipIndex + step;
+    const h1Idx = tipIndex + step * 2;
+    const prevStartIdx = tipIndex + step * 3;
+    const h2 = contour.nodes[h2Idx];
+    const h1 = contour.nodes[h1Idx];
+    const prevStart = contour.nodes[prevStartIdx];
+    if (
+        !h2 ||
+        !h1 ||
+        !prevStart ||
+        !isOffCurveNode(h2) ||
+        !isOffCurveNode(h1) ||
+        !isOnCurveNode(prevStart)
+    )
+        return null;
+    const hx = h2.x - tip.x;
+    const hy = h2.y - tip.y;
+    const handleLen = Math.hypot(hx, hy);
+    const dirX = tip.x - nextPoint.x;
+    const dirY = tip.y - nextPoint.y;
+    const dirLen = Math.hypot(dirX, dirY);
+    if (handleLen < 1e-4 || dirLen < 1e-4) return null;
+    if (breakSmoothAtTip) {
+        const cos = Math.max(
+            -1,
+            Math.min(1, (hx * dirX + hy * dirY) / (handleLen * dirLen))
+        );
+        if (Math.acos(cos) > maxCollinearAngleRad) return null;
+    }
+    return {
+        tipIndex,
+        handle2Index: h2Idx,
+        prevStart: { x: prevStart.x, y: prevStart.y },
+        prevHandle1: { x: h1.x, y: h1.y },
+        adjustedHandle2: {
+            x: Math.round(tip.x + (dirX / dirLen) * handleLen),
+            y: Math.round(tip.y + (dirY / dirLen) * handleLen)
+        }
+    };
+}
+
+/**
+ * Resolve balanced, smooth closing-curve handles when closing or connecting an
+ * open contour onto `targetContour[targetNodeIndex]`.
+ */
+export function computeClosingCurveHandles(
+    contour: EditableContour | null | undefined,
+    edge: 'start' | 'end',
+    segmentCount: number,
+    outgoingHandle: { x: number; y: number } | null,
+    targetContour: EditableContour | null | undefined,
+    targetNodeIndex: number,
+    targetEdge: 'start' | 'end'
+): {
+    handle1: { x: number; y: number };
+    handle2: { x: number; y: number };
+    end: { x: number; y: number };
+} | null {
+    if (!contour?.nodes.length || !targetContour?.nodes.length) return null;
+    const tipIndex = getContourTipIndex(contour, edge);
+    const tipNode = contour.nodes[tipIndex];
+    const targetNode = targetContour.nodes[targetNodeIndex];
+    if (!tipNode || !targetNode) return null;
+
+    const targetNeighborIdx =
+        targetEdge === 'start' ? targetNodeIndex + 1 : targetNodeIndex - 1;
+    const targetNeighbor = targetContour.nodes[targetNeighborIdx] ?? null;
+    const targetHasOutgoingCurve = Boolean(
+        targetNeighbor && isOffCurveNode(targetNeighbor)
+    );
+
+    let effectiveOutgoing = outgoingHandle;
+    if (!effectiveOutgoing) {
+        const tipIncomingIdx = edge === 'start' ? tipIndex + 1 : tipIndex - 1;
+        const tipIncoming = contour.nodes[tipIncomingIdx] ?? null;
+        const tipHasIncomingCurve = Boolean(
+            tipIncoming && isOffCurveNode(tipIncoming)
+        );
+        if (
+            tipHasIncomingCurve &&
+            tipIncoming &&
+            (targetHasOutgoingCurve || segmentCount === 1)
+        ) {
+            effectiveOutgoing = {
+                x: 2 * tipNode.x - tipIncoming.x,
+                y: 2 * tipNode.y - tipIncoming.y
+            };
+        }
+    }
+    if (!effectiveOutgoing) return null;
+
+    const { handle1, handle2 } = computeBalancedPenCurveHandles(
+        { x: tipNode.x, y: tipNode.y },
+        effectiveOutgoing,
+        { x: targetNode.x, y: targetNode.y }
+    );
+    if (targetNeighbor) {
+        const h2Len = Math.hypot(
+            handle2.x - targetNode.x,
+            handle2.y - targetNode.y
+        );
+        const dirX = targetNode.x - targetNeighbor.x;
+        const dirY = targetNode.y - targetNeighbor.y;
+        const dirLen = Math.hypot(dirX, dirY);
+        if (h2Len > 1e-4 && dirLen > 1e-4) {
+            handle2.x = Math.round(targetNode.x + (dirX / dirLen) * h2Len);
+            handle2.y = Math.round(targetNode.y + (dirY / dirLen) * h2Len);
+        }
+    }
+    return {
+        handle1,
+        handle2,
+        end: { x: targetNode.x, y: targetNode.y }
+    };
+}
+
+export interface ProportionalNudgeDragEntry {
+    contourIndex: number;
+    nodeIndex: number;
+    startPos: { x: number; y: number; smooth: boolean };
+    prevSeg: PenNudgeSegmentSnapshot | null;
+    nextSeg: PenNudgeSegmentSnapshot | null;
+    rigidHandles: Array<{ nodeIndex: number; x: number; y: number }>;
+}
+
+export interface ProportionalNudgeDragPlan {
+    totalDeltaX: number;
+    totalDeltaY: number;
+    entries: ProportionalNudgeDragEntry[];
+}
+
+/**
+ * Snapshot curve segments adjacent to selected on-curve points so
+ * Cmd/Ctrl+Alt/Option+drag can nudge them proportionally without distortion.
+ */
+export function captureProportionalNudgePlan(
+    shapes: Babelfont.Shape[] | undefined,
+    points: ReadonlyArray<{ contourIndex: number; nodeIndex: number }>
+): ProportionalNudgeDragPlan | null {
+    if (!shapes?.length || !points.length) return null;
+    const getContourData = createContourLookup(shapes);
+    const selectedOnCurveKeys = new Set<string>();
+    const onCurvePoints: Array<{ contourIndex: number; nodeIndex: number }> =
+        [];
+    for (const pt of points) {
+        const contour = getContourData(pt.contourIndex);
+        const node = contour?.nodes?.[pt.nodeIndex];
+        if (!contour || !node || !isOnCurveNode(node)) continue;
+        const key = `${pt.contourIndex}:${pt.nodeIndex}`;
+        if (selectedOnCurveKeys.has(key)) continue;
+        selectedOnCurveKeys.add(key);
+        onCurvePoints.push({ ...pt });
+    }
+    if (onCurvePoints.length === 0) return null;
+    let hasAnyCurveSegment = false;
+    const entries: ProportionalNudgeDragEntry[] = [];
+    for (const pt of onCurvePoints) {
+        const contour = getContourData(pt.contourIndex)!;
+        const node = contour.nodes[pt.nodeIndex];
+        const rigidHandles: Array<{ nodeIndex: number; x: number; y: number }> =
+            [];
+        const classifySide = (
+            direction: -1 | 1
+        ): PenNudgeSegmentSnapshot | null => {
+            const raw = captureAdjacentCurveNudgeSegment(
+                contour.nodes,
+                contour.closed,
+                pt.nodeIndex,
+                direction
+            );
+            if (!raw) return null;
+            if (
+                selectedOnCurveKeys.has(`${pt.contourIndex}:${raw.anchorIndex}`)
+            ) {
+                rigidHandles.push({
+                    nodeIndex: raw.nearIndex,
+                    x: raw.nearStart.x,
+                    y: raw.nearStart.y
+                });
+                return null;
+            }
+            hasAnyCurveSegment = true;
+            return raw;
+        };
+        entries.push({
+            contourIndex: pt.contourIndex,
+            nodeIndex: pt.nodeIndex,
+            startPos: {
+                x: node.x,
+                y: node.y,
+                smooth: Boolean(node.smooth)
+            },
+            prevSeg: classifySide(-1),
+            nextSeg: classifySide(1),
+            rigidHandles
+        });
+    }
+    if (!hasAnyCurveSegment) return null;
+    return { totalDeltaX: 0, totalDeltaY: 0, entries };
+}
+
+/**
+ * Apply an incremental proportional curve nudge delta to the contour nodes.
+ */
+export function applyProportionalNudgePlan(
+    shapes: Babelfont.Shape[] | undefined,
+    plan: ProportionalNudgeDragPlan,
+    deltaX: number,
+    deltaY: number
+): void {
+    if (!shapes?.length || (deltaX === 0 && deltaY === 0)) return;
+    plan.totalDeltaX += deltaX;
+    plan.totalDeltaY += deltaY;
+    const getContourData = createContourLookup(shapes);
+    for (const entry of plan.entries) {
+        const contour = getContourData(entry.contourIndex);
+        if (!contour) continue;
+        const node = contour.nodes[entry.nodeIndex];
+        if (node) {
+            node.x = entry.startPos.x + plan.totalDeltaX;
+            node.y = entry.startPos.y + plan.totalDeltaY;
+        }
+        applyInterpolatedNudgeSegment(
+            contour.nodes,
+            entry.prevSeg,
+            entry.startPos,
+            plan.totalDeltaX,
+            plan.totalDeltaY
+        );
+        applyInterpolatedNudgeSegment(
+            contour.nodes,
+            entry.nextSeg,
+            entry.startPos,
+            plan.totalDeltaX,
+            plan.totalDeltaY
+        );
+        for (const rigid of entry.rigidHandles) {
+            const handle = contour.nodes[rigid.nodeIndex];
+            if (handle) {
+                handle.x = rigid.x + plan.totalDeltaX;
+                handle.y = rigid.y + plan.totalDeltaY;
+            }
+        }
+    }
 }

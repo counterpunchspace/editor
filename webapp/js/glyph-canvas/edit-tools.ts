@@ -91,6 +91,7 @@ export function resolvePointerBadge(options: {
     highlightedTool: EditToolId;
     cmdKeyPressed: boolean;
     altKeyPressed: boolean;
+    shiftKeyPressed?: boolean;
     hoveringCuttableNode: boolean;
     hoveringSlideableSmoothNode: boolean;
     hoveringProportionalNudgeNode?: boolean;
@@ -98,14 +99,16 @@ export function resolvePointerBadge(options: {
     hoveringCurveSegment: boolean;
     hoveringCommandContinueEndpoint: boolean;
 }): EditToolPointerBadge | null {
-    // Cmd+Alt slides a smooth node along the combined curve. Cut is Cmd alone.
+    // Alt+Shift slides a smooth node along the combined curve.
     if (
-        options.cmdKeyPressed &&
+        !options.cmdKeyPressed &&
         options.altKeyPressed &&
+        options.shiftKeyPressed &&
         options.hoveringSlideableSmoothNode
     ) {
         return 'slide';
     }
+    // Cmd+Alt performs proportional curve nudge on curve-adjacent on-curve nodes.
     if (
         options.cmdKeyPressed &&
         options.altKeyPressed &&
@@ -122,6 +125,15 @@ export function resolvePointerBadge(options: {
     }
 
     // The held shortcut targets this kind of element, but this one cannot take it.
+    if (
+        !options.cmdKeyPressed &&
+        options.altKeyPressed &&
+        options.shiftKeyPressed &&
+        options.hoveringOnCurveNode &&
+        !options.hoveringCommandContinueEndpoint
+    ) {
+        return 'blocked';
+    }
     if (
         options.cmdKeyPressed &&
         options.altKeyPressed &&

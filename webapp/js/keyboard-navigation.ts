@@ -1639,10 +1639,13 @@ import {
 
             consumeEvent(event);
 
+            const oe = window.glyphCanvas?.outlineEditor;
+            if (!shiftKey && oe?.undoActivePathDrawingStep?.()) {
+                return;
+            }
+
             const bridge = window.patchSyncEngine;
             if (!bridge) return;
-
-            const oe = window.glyphCanvas?.outlineEditor;
             const {
                 rootGlyphName: effectiveRootGlyphName,
                 undoGlyphName,

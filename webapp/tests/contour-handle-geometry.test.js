@@ -7,9 +7,11 @@ const {
     alignHandleAlongDirection,
     canOnCurvePointBeSmooth,
     canSlideSmoothOnCurveFromContour,
+    computeBalancedPenCurveHandles,
     constrainOffsetToAxis,
     createAffineScaleAboutPoint,
     createContourLookup,
+    findNearestCurveExtremum,
     findSmoothHandleTriplet,
     getAdjacentNodeIndices,
     getAltAnchorMoveDelta,
@@ -350,5 +352,58 @@ describe('contour-handle-geometry (PM-331)', () => {
             snapOffCurveHandleToAnchorAxis(lineSmoothContour, 2, 120, 60)
         ).toBe(false);
         expect(lineSmoothContour.nodes[2]).toMatchObject({ x: 90, y: 90 });
+    });
+
+    test('computeBalancedPenCurveHandles balances quarter-turns, clamps over-pulls, and degree-elevates diagonals', () => {
+        // Vertical outgoing handle (60% of 100u leg) to horizontal extremum
+        const q = computeBalancedPenCurveHandles(
+            { x: 0, y: 0 },
+            { x: 0, y: 60 },
+            { x: 100, y: 100 }
+        );
+        expect(q.handle1).toEqual({ x: 0, y: 60 });
+        expect(q.handle2).toEqual({ x: 40, y: 100 });
+
+        // Beginner over-pull (200u past 100u corner) clamps to 0.78 tension on both legs
+        const over = computeBalancedPenCurveHandles(
+            { x: 0, y: 0 },
+            { x: 0, y: 200 },
+            { x: 100, y: 100 }
+        );
+        expect(over.handle1).toEqual({ x: 0, y: 78 });
+        expect(over.handle2).toEqual({ x: 22, y: 100 });
+
+        // Diagonal handle degree-elevates at 2/3 along each leg
+        const diag = computeBalancedPenCurveHandles(
+            { x: 0, y: 0 },
+            { x: 60, y: 90 },
+            { x: 180, y: 30 }
+        );
+        expect(diag.handle1).toEqual({ x: 40, y: 60 });
+        expect(diag.handle2).toEqual({ x: 100, y: 70 });
+    });
+
+    test('findNearestCurveExtremum finds closest interior extremum and returns null when none exist', () => {
+        // Symmetric arch from (0,0) to (100,0) with top y-extremum at t = 0.5, (50, 75)
+        const arch = [
+            { x: 0, y: 0 },
+            { x: 0, y: 100 },
+            { x: 100, y: 100 },
+            { x: 100, y: 0 }
+        ];
+        const ext = findNearestCurveExtremum(arch, 0.2);
+        expect(ext).not.toBeNull();
+        expect(ext.t).toBeCloseTo(0.5, 4);
+        expect(ext.x).toBeCloseTo(50, 4);
+        expect(ext.y).toBeCloseTo(75, 4);
+
+        // Monotonic quarter-turn from (0,0) to (100,100) has no interior extrema
+        const monotonic = [
+            { x: 0, y: 0 },
+            { x: 0, y: 60 },
+            { x: 40, y: 100 },
+            { x: 100, y: 100 }
+        ];
+        expect(findNearestCurveExtremum(monotonic, 0.5)).toBeNull();
     });
 });

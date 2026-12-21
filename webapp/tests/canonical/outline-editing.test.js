@@ -1137,6 +1137,1940 @@ describe('Outline Editing canonical behavior', () => {
         }
     });
 
+    test('Pen click+drag implies balanced curve preview, plain click ends curve cleanly, click+drag continues, and Escape aborts at last node', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Balanced Pen Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 100, glyphY: 0 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // 1. Click P0 (100, 0) and drag up to (100, 60) to pull outgoing handle
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 10,
+                clientY: 10,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 100, glyphY: 60 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 10,
+                clientY: 70,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(canvas.outlineEditor.getCommandPathPreview()).toEqual({
+                kind: 'handle-pull',
+                tipIndex: 0,
+                tipSmooth: true,
+                anchor: { x: 100, y: 0 },
+                outgoingHandle: { x: 100, y: 60 }
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 10,
+                clientY: 70,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // 2. Move to P1 (200, 100): live preview implies balanced cubic curve
+            pointer = { glyphX: 200, glyphY: 100 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            const preview1 = canvas.outlineEditor.getCommandPathPreview();
+            expect(preview1).toEqual({
+                kind: 'curve',
+                tipIndex: 0,
+                tipSmooth: true,
+                start: { x: 100, y: 0 },
+                handle1: { x: 100, y: 60 },
+                handle2: { x: 140, y: 100 },
+                end: { x: 200, y: 100 }
+            });
+
+            // 3. Click+drag at P1 (200, 100) to (260, 100) -> continues smooth curve!
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 110,
+                clientY: 110,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 260, glyphY: 100 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 170,
+                clientY: 110,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 170,
+                clientY: 110,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            // Incoming handle at node 2 mirrored across (200, 100) -> (140, 100)
+            expect(bound.drawing.paths[0].nodes[2]).toMatchObject({
+                x: 140,
+                y: 100,
+                nodetype: 'OffCurve'
+            });
+
+            // 4. Move to P2 (300, 0) and plain-click (no drag) -> commits exact balanced curve & ends curve!
+            pointer = { glyphX: 300, glyphY: 0 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            const preview2 = canvas.outlineEditor.getCommandPathPreview();
+            expect(preview2?.kind).toBe('curve');
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 210,
+                clientY: 10,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 210,
+                clientY: 10,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            const nodes = bound.drawing.paths[0].nodes;
+            expect(nodes).toHaveLength(7); // Move + 2 OffCurve + Curve + 2 OffCurve + Curve
+            expect(nodes[3].smooth).toBe(true);
+            expect(nodes[4]).toMatchObject({
+                x: 260,
+                y: 100,
+                nodetype: 'OffCurve'
+            });
+            expect(nodes[5]).toMatchObject({
+                x: 300,
+                y: 60,
+                nodetype: 'OffCurve'
+            });
+            expect(nodes[6]).toMatchObject({ x: 300, y: 0, nodetype: 'Curve' });
+
+            // 5. Next hover immediately previews a clean straight line (no retract click needed)
+            // plus the live smooth-adjusted previous curve!
+            pointer = { glyphX: 300, glyphY: -100 };
+            expect(canvas.outlineEditor.getCommandPathPreview()).toEqual({
+                kind: 'line',
+                start: { x: 300, y: 0 },
+                end: { x: 300, y: -100 },
+                adjustedPrevCurve: {
+                    tipIndex: 6,
+                    handle2Index: 5,
+                    prevStart: { x: 200, y: 100 },
+                    prevHandle1: { x: 260, y: 100 },
+                    adjustedHandle2: { x: 300, y: 60 }
+                }
+            });
+
+            // 6. Escape aborts drawing at the last materialized node without exiting edit mode
+            const aborted =
+                canvas.outlineEditor.abortActivePathDrawingSession();
+            expect(aborted).toBe(true);
+            expect(canvas.outlineEditor.active).toBe(true);
+            expect(canvas.outlineEditor.getCommandPathPreview()).toBeNull();
+            expect(bound.drawing.paths[0].nodes).toHaveLength(7);
+
+            pointerSpy.mockRestore();
+        } finally {
+            finalizeSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('continuing a plain-clicked curve with a straight line or curve realigns the previous handle smoothly', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Auto-Smooth Continuation Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 0, glyphY: 0 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // Start at (0,0) and drag diagonally to (60,90)
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 0,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 60, glyphY: 90 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 60,
+                clientY: 90,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 60,
+                clientY: 90,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Plain-click P1 (180, 30): guessed incoming handle is diagonal (100, 70)
+            pointer = { glyphX: 180, glyphY: 30 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 180,
+                clientY: 30,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 180,
+                clientY: 30,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            const h2Before = bound.drawing.paths[0].nodes[2];
+            expect(h2Before).toMatchObject({ x: 100, y: 70 });
+            const lenBefore = Math.hypot(h2Before.x - 180, h2Before.y - 30);
+
+            // Continue with a straight vertical stem down to P2 (180, -100):
+            // P1 becomes smooth and its incoming handle rotates straight up (x = 180, y > 30)
+            pointer = { glyphX: 180, glyphY: -100 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 180,
+                clientY: -100,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 180,
+                clientY: -100,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            const nodes = bound.drawing.paths[0].nodes;
+            expect(nodes[3].smooth).toBe(true);
+            expect(nodes[2].x).toBe(180);
+            expect(nodes[2].y).toBeGreaterThan(30);
+            expect(Math.hypot(nodes[2].x - 180, nodes[2].y - 30)).toBeCloseTo(
+                lenBefore,
+                0
+            );
+
+            // Also verify _appendCurve realigns an unaligned previous handle smoothly
+            const path2 = bound.drawing.addPath(false);
+            path2._appendLine({ x: 0, y: 0 });
+            path2._appendCurve(
+                { x: 0, y: 60 },
+                { x: 60, y: 80 }, // diagonal incoming handle at (100, 100)
+                { x: 100, y: 100 }
+            );
+            path2._appendCurve(
+                { x: 160, y: 100 }, // horizontal outgoing handle
+                { x: 200, y: 60 },
+                { x: 200, y: 0 },
+                'end',
+                { smoothPreviousTip: true }
+            );
+            // Old incoming handle at index 2 must now be horizontal (y = 100, x < 100)
+            expect(path2.nodes[3].smooth).toBe(true);
+            expect(path2.nodes[2].y).toBe(100);
+            expect(path2.nodes[2].x).toBeLessThan(100);
+
+            pointerSpy.mockRestore();
+        } finally {
+            finalizeSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('pulling a curve handle out of an angled straight line stays smooth along the line angle', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Angled Straight-to-Curve Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 0, glyphY: 0 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // Click P0 (0, 0)
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 0,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 0,
+                clientY: 0,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Click P1 (100, 100) [45° straight line] and drag off-angle to (200, 120)
+            pointer = { glyphX: 100, glyphY: 100 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 100,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 200, glyphY: 120 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 200,
+                clientY: 120,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Outgoing handle must be projected onto the 45° straight line (outX === outY > 100)
+            const pullPreview = canvas.outlineEditor.getCommandPathPreview();
+            expect(pullPreview?.kind).toBe('handle-pull');
+            expect(pullPreview.outgoingHandle.x).toBe(
+                pullPreview.outgoingHandle.y
+            );
+            expect(pullPreview.outgoingHandle.x).toBeGreaterThan(100);
+            expect(
+                canvas.outlineEditor.drawingData.shapes[0].nodes[1].smooth
+            ).toBe(true);
+
+            // Holding Alt breaks free from the straight line into a corner
+            canvas.outlineEditor.onMouseMove({
+                clientX: 200,
+                clientY: 120,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+            const freePreview = canvas.outlineEditor.getCommandPathPreview();
+            expect(freePreview.outgoingHandle).toEqual({ x: 200, y: 120 });
+            expect(
+                canvas.outlineEditor.drawingData.shapes[0].nodes[1].smooth
+            ).toBe(false);
+
+            pointerSpy.mockRestore();
+        } finally {
+            finalizeSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('closing a contour with a curve works on a 1-curve contour and makes both joins smooth', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'O',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Close With Curve Test' } }
+        });
+        window.currentFontModel = font;
+        const glyph = font.findGlyph('O');
+        const drawing = glyph.findDrawingById('layer-1');
+        const drawingSpy = jest
+            .spyOn(canvas.outlineEditor, 'getCurrentDrawingModel')
+            .mockReturnValue(drawing);
+        const glyphSpy = jest
+            .spyOn(canvas.outlineEditor, 'getCurrentGlyphModel')
+            .mockReturnValue(glyph);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, drawing.toJSON());
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 100, glyphY: 200 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // 1. Click P0 (100, 200) and drag up to (100, 320)
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 200,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 100, glyphY: 320 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 100,
+                clientY: 320,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 100,
+                clientY: 320,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // 2. Plain-click P1 (300, 200) -> 1 curve segment exists, outgoingHandle is null
+            pointer = { glyphX: 300, glyphY: 200 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 300,
+                clientY: 200,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 300,
+                clientY: 200,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(drawing.paths[0].nodes).toHaveLength(4);
+
+            // 3. Hover P0 (node 0) to close: preview must be a smooth closing curve!
+            pointer = { glyphX: 100, glyphY: 200 };
+            canvas.outlineEditor.hoveredPointIndex = {
+                contourIndex: 0,
+                nodeIndex: 0
+            };
+            const closePreview = canvas.outlineEditor.getCommandPathPreview();
+            expect(closePreview?.kind).toBe('curve');
+            expect(closePreview.end).toEqual({ x: 100, y: 200 });
+
+            // 4. Click P0 to close: contour closes with 2 curves and BOTH on-curve nodes smooth!
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 200,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            const closedPath = drawing.paths[0];
+            expect(closedPath.closed).toBe(true);
+            const onCurveNodes = closedPath.nodes.filter(
+                (n) => n.nodetype !== 'OffCurve'
+            );
+            expect(onCurveNodes).toHaveLength(2);
+            expect(onCurveNodes[0].smooth).toBe(true);
+            expect(onCurveNodes[1].smooth).toBe(true);
+
+            pointerSpy.mockRestore();
+        } finally {
+            finalizeSpy.mockRestore();
+            drawingSpy.mockRestore();
+            glyphSpy.mockRestore();
+        }
+    });
+
+    test('Cmd+Shift locks curve node insertion preview to the nearest extremum', () => {
+        // Symmetric arch with top extremum at t=0.5, (50, 75)
+        activateEditableDrawing(canvas, {
+            width: 500,
+            shapes: [
+                {
+                    nodes: [
+                        { x: 0, y: 0, nodetype: 'Move', smooth: false },
+                        { x: 0, y: 100, nodetype: 'OffCurve', smooth: false },
+                        { x: 100, y: 100, nodetype: 'OffCurve', smooth: false },
+                        { x: 100, y: 0, nodetype: 'Curve', smooth: false }
+                    ],
+                    closed: false
+                }
+            ],
+            anchors: [],
+            guides: []
+        });
+        canvas.canvas.focus();
+        const matchesSpy = jest
+            .spyOn(canvas.canvas, 'matches')
+            .mockReturnValue(true);
+        // Hover near t ≈ 0.25 on the left side of the arch
+        const pointerSpy = jest
+            .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+            .mockReturnValue({ glyphX: 16, glyphY: 56 });
+
+        try {
+            canvas.outlineEditor.setCommandKeyPressed(true, false);
+            canvas.outlineEditor.updateHoveredAddPointPreview();
+            expect(canvas.outlineEditor.hoveredAddPointPreview).not.toBeNull();
+            expect(canvas.outlineEditor.hoveredAddPointPreview.t).toBeLessThan(
+                0.4
+            );
+
+            // Pressing Shift locks the preview node onto the top extremum (t = 0.5, 50, 75)
+            canvas.outlineEditor.setShiftKeyPressed(true);
+            expect(canvas.outlineEditor.hoveredAddPointPreview).not.toBeNull();
+            expect(canvas.outlineEditor.hoveredAddPointPreview.t).toBeCloseTo(
+                0.5,
+                3
+            );
+            expect(
+                canvas.outlineEditor.hoveredAddPointPreview.point.x
+            ).toBeCloseTo(50, 2);
+            expect(
+                canvas.outlineEditor.hoveredAddPointPreview.point.y
+            ).toBeCloseTo(75, 2);
+        } finally {
+            pointerSpy.mockRestore();
+            matchesSpy.mockRestore();
+        }
+    });
+
+    test('clicking the last curve node turns off smoothness and keeps a safety perimeter that avoids reflowing the curve', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Break Smooth Tip Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.viewportManager.scale = 1;
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 0, glyphY: 0 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // Start at (0,0) and drag up to (0,60), then plain-click P1 (100,100)
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 0,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 0, glyphY: 60 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 0,
+                clientY: 60,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 0,
+                clientY: 60,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            pointer = { glyphX: 100, glyphY: 100 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 100,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 100,
+                clientY: 100,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(bound.drawing.paths[0].nodes[2]).toMatchObject({
+                x: 40,
+                y: 100
+            });
+
+            // Inside the 18px safety perimeter around P1 (100, 100): does NOT reflow the last curve
+            pointer = { glyphX: 108, glyphY: 92 };
+            const nearPreview = canvas.outlineEditor.getCommandPathPreview();
+            expect(nearPreview?.kind).toBe('line');
+            expect(nearPreview.adjustedPrevCurve).toBeNull();
+
+            // Click P1 (node 3) again to break smoothness
+            pointer = { glyphX: 100, glyphY: 100 };
+            canvas.outlineEditor.hoveredPointIndex = {
+                contourIndex: 0,
+                nodeIndex: 3
+            };
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 100,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Now moving far away still does NOT reflow the last curve
+            pointer = { glyphX: 100, glyphY: 0 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            const brokenPreview = canvas.outlineEditor.getCommandPathPreview();
+            expect(brokenPreview?.kind).toBe('line');
+            expect(brokenPreview.adjustedPrevCurve).toBeNull();
+
+            // Clicking P2 (100, 0) appends a straight line in any direction without changing H2 or marking P1 smooth
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            const nodes = bound.drawing.paths[0].nodes;
+            expect(nodes[3].smooth).toBe(false);
+            expect(nodes[2]).toMatchObject({ x: 40, y: 100 });
+            expect(nodes[4]).toMatchObject({ x: 100, y: 0, nodetype: 'Line' });
+
+            pointerSpy.mockRestore();
+        } finally {
+            finalizeSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('node snapping while drawing includes all on-curve nodes of the currently drawn contour including the tip', async () => {
+        localStorage.setItem('editorNodeSnapping', 'true');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Active Contour Snap Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.viewportManager.scale = 1;
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 100, glyphY: 50 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // Place P0 (100, 50)
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 50,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 100,
+                clientY: 50,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Place P1 (240, 180) — P1 is now the live drawing tip
+            pointer = { glyphX: 240, glyphY: 180 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 240,
+                clientY: 180,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 240,
+                clientY: 180,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Move near P1's Y (182) and P0's X (102) within SNAP_DISTANCE_PX (3):
+            // must snap to BOTH P0.x=100 and P1.y=180 (the live drawing tip).
+            pointer = { glyphX: 102, glyphY: 182 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            const preview = canvas.outlineEditor.getCommandPathPreview();
+            expect(preview?.kind).toBe('line');
+            expect(preview.end).toEqual({ x: 100, y: 180 });
+
+            // Clicking at (102, 182) commits P2 at the snapped coordinates (100, 180).
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 102,
+                clientY: 182,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 102,
+                clientY: 182,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(bound.drawing.paths[0].nodes[2]).toMatchObject({
+                x: 100,
+                y: 180
+            });
+
+            pointerSpy.mockRestore();
+        } finally {
+            finalizeSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('pulling a curve handle while drawing actually snaps to the last node matching snap visualization', async () => {
+        localStorage.setItem('editorNodeSnapping', 'true');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Curve Handle Snap Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.viewportManager.scale = 1;
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 100, glyphY: 50 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // Click P0 (100, 50) and drag up nearly vertically to (102, 130)
+            // within SNAP_DISTANCE_PX (3) of P0.x=100: handle MUST snap to x=100.
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 50,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 102, glyphY: 130 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 102,
+                clientY: 130,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            const preview = canvas.outlineEditor.getCommandPathPreview();
+            expect(preview?.kind).toBe('handle-pull');
+            expect(preview.outgoingHandle).toEqual({ x: 100, y: 130 });
+            expect(
+                canvas.outlineEditor.getSnapVisualizationState()?.snapTarget
+                    ?.snappedX
+            ).toBe(100);
+
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 102,
+                clientY: 130,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            pointerSpy.mockRestore();
+        } finally {
+            finalizeSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('holding Shift while drawing constrains both preview and committed point to 90° axes of the last node for lines and curves', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Shift Axis Draw Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.viewportManager.scale = 1;
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 100, glyphY: 50 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // Start at P0 (100, 50)
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 50,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 100,
+                clientY: 50,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Hold Shift for a straight line to (240, 80) -> preview & commit lock to (240, 50)
+            canvas.outlineEditor.setShiftKeyPressed(true);
+            pointer = { glyphX: 240, glyphY: 80 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            const linePreview = canvas.outlineEditor.getCommandPathPreview();
+            expect(linePreview?.kind).toBe('line');
+            expect(linePreview.end).toEqual({ x: 240, y: 50 });
+
+            // Click and drag up from P1 (240, 50) to pull a curve handle
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 240,
+                clientY: 80,
+                detail: 1,
+                shiftKey: true,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(bound.drawing.paths[0].nodes[1]).toMatchObject({
+                x: 240,
+                y: 50
+            });
+            canvas.outlineEditor.setShiftKeyPressed(false);
+            pointer = { glyphX: 240, glyphY: 130 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 240,
+                clientY: 130,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 240,
+                clientY: 130,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Now drawing a curve from P1 (240, 50): hold Shift and aim at (270, 210)
+            // -> preview & commit MUST lock to vertical axis (240, 210) of last node P1!
+            canvas.outlineEditor.setShiftKeyPressed(true);
+            pointer = { glyphX: 270, glyphY: 210 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            const curvePreview = canvas.outlineEditor.getCommandPathPreview();
+            expect(curvePreview?.kind).toBe('curve');
+            expect(curvePreview.end).toEqual({ x: 240, y: 210 });
+
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 270,
+                clientY: 210,
+                detail: 1,
+                shiftKey: true,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 270,
+                clientY: 210,
+                shiftKey: true,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            const nodes = bound.drawing.paths[0].nodes;
+            expect(nodes[nodes.length - 1]).toMatchObject({
+                x: 240,
+                y: 210,
+                nodetype: 'Curve'
+            });
+
+            canvas.outlineEditor.setShiftKeyPressed(false);
+            pointerSpy.mockRestore();
+        } finally {
+            canvas.outlineEditor.setShiftKeyPressed(false);
+            finalizeSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('dragging an already-materialized end node while drawing pulls a new curve handle instead of moving the node', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Pull Handle From End Node Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.viewportManager.scale = 1;
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 0, glyphY: 0 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // Plain-click P0 (0, 0) then plain-click P1 (100, 0) to materialize a straight line
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 0,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 0,
+                clientY: 0,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            pointer = { glyphX: 100, glyphY: 0 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 100,
+                clientY: 0,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Now hover the already-materialized end node P1 (node 1) and click+drag out to (160, 40)
+            pointer = { glyphX: 100, glyphY: 0 };
+            canvas.outlineEditor.hoveredPointIndex = {
+                contourIndex: 0,
+                nodeIndex: 1
+            };
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 160, glyphY: 40 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 160,
+                clientY: 40,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // P1 must NOT have moved; instead a single free handle was pulled to (160, 40)
+            // without turning P1 smooth.
+            expect(bound.drawing.paths[0].nodes[1]).toMatchObject({
+                x: 100,
+                y: 0
+            });
+            const pullPreview = canvas.outlineEditor.getCommandPathPreview();
+            expect(pullPreview?.kind).toBe('handle-pull');
+            expect(pullPreview.anchor).toEqual({ x: 100, y: 0 });
+            expect(pullPreview.outgoingHandle).toEqual({ x: 160, y: 40 });
+            expect(pullPreview.tipSmooth).toBe(false);
+
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 160,
+                clientY: 40,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Next click at (200, 100) draws a curve from P1 and keeps P1 a corner (not smooth)
+            pointer = { glyphX: 200, glyphY: 100 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            const curvePreview = canvas.outlineEditor.getCommandPathPreview();
+            expect(curvePreview?.kind).toBe('curve');
+            expect(curvePreview.start).toEqual({ x: 100, y: 0 });
+            expect(curvePreview.tipSmooth).toBe(false);
+
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 200,
+                clientY: 100,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 200,
+                clientY: 100,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(bound.drawing.paths[0].nodes[1].smooth).toBeFalsy();
+            expect(bound.drawing.paths[0].nodes[4]).toMatchObject({
+                x: 200,
+                y: 100,
+                nodetype: 'Curve'
+            });
+
+            pointerSpy.mockRestore();
+        } finally {
+            finalizeSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('cancelling smoothness on a curve tip turns it back smooth when the next straight line stays collinear within angle heuristic', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Broken Tip Collinear Smooth Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.viewportManager.scale = 1;
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 0, glyphY: 0 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // Start at (0,0), drag up to (0,60), plain-click P1 (100,100) -> H2 is (40,100) (horizontal right)
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 0,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 0, glyphY: 60 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 0,
+                clientY: 60,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 0,
+                clientY: 60,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            pointer = { glyphX: 100, glyphY: 100 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 100,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 100,
+                clientY: 100,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Click P1 (node 3) again to break smoothness
+            pointer = { glyphX: 100, glyphY: 100 };
+            canvas.outlineEditor.hoveredPointIndex = {
+                contourIndex: 0,
+                nodeIndex: 3
+            };
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 100,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 100,
+                clientY: 100,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Aim nearly straight ahead (200, 105) -> ~2.9° from H2->P1 (within 6° heuristic):
+            // preview and commit turn P1 back into a smooth node!
+            pointer = { glyphX: 200, glyphY: 105 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            const collinearPreview =
+                canvas.outlineEditor.getCommandPathPreview();
+            expect(collinearPreview?.kind).toBe('line');
+            expect(collinearPreview.adjustedPrevCurve).not.toBeNull();
+
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 200,
+                clientY: 105,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 200,
+                clientY: 105,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(bound.drawing.paths[0].nodes[3].smooth).toBe(true);
+
+            pointerSpy.mockRestore();
+        } finally {
+            finalizeSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('Cmd+Z while drawing a contour undoes steps locally without writing to history', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Drawing Step Undo Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const commitSpy = jest
+            .spyOn(canvas.outlineEditor, 'commitStructuralOutlineChange')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.viewportManager.scale = 1;
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 0, glyphY: 0 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // Step 1: P0 (0,0) with outgoing handle (0,60)
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 0,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 0, glyphY: 60 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 0,
+                clientY: 60,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 0,
+                clientY: 60,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Step 2: curve to P1 (100,100)
+            pointer = { glyphX: 100, glyphY: 100 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 100,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 100,
+                clientY: 100,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Step 3: straight line to P2 (200,100)
+            pointer = { glyphX: 200, glyphY: 100 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 200,
+                clientY: 100,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 200,
+                clientY: 100,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(bound.drawing.paths[0].nodes.length).toBe(5);
+
+            // Pressing and releasing Cmd while using Cmd+Z in sticky Pen mode
+            // must NOT commit the unfinished contour to history.
+            canvas.outlineEditor.setCommandKeyPressed(true);
+            expect(canvas.outlineEditor.undoActivePathDrawingStep()).toBe(true);
+            canvas.outlineEditor.setCommandKeyPressed(false);
+            expect(commitSpy).not.toHaveBeenCalled();
+            expect(bound.drawing.paths[0].nodes.length).toBe(4);
+
+            // Second Cmd+Z undoes the curve segment P0->P1 and restores P0's outgoing handle
+            expect(canvas.outlineEditor.undoActivePathDrawingStep()).toBe(true);
+            expect(bound.drawing.paths[0].nodes.length).toBe(1);
+            pointer = { glyphX: 100, glyphY: 100 };
+            const restoredPreview =
+                canvas.outlineEditor.getCommandPathPreview();
+            expect(restoredPreview?.kind).toBe('curve');
+            expect(restoredPreview?.start).toEqual({ x: 0, y: 0 });
+
+            // Third Cmd+Z removes the contour completely and clears pending history
+            expect(canvas.outlineEditor.undoActivePathDrawingStep()).toBe(true);
+            expect(bound.drawing.paths.length).toBe(0);
+            expect(canvas.outlineEditor.activePathDrawingSession).toBeNull();
+            expect(canvas.outlineEditor.undoActivePathDrawingStep()).toBe(
+                false
+            );
+            expect(commitSpy).not.toHaveBeenCalled();
+
+            pointerSpy.mockRestore();
+        } finally {
+            commitSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('closing a contour with a straight line after a curve promotes the last curve node to smooth when collinear', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: {
+                family_name: { en: 'Close Straight After Curve Smooth Test' }
+            }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const finalizeSpy = jest
+            .spyOn(canvas.outlineEditor, 'finalizePendingCommandPathEdit')
+            .mockImplementation(() => undefined);
+
+        try {
+            activateEditableDrawing(canvas, bound.drawing.toJSON());
+            canvas.viewportManager.scale = 1;
+            canvas.outlineEditor.setActiveEditTool('pen');
+
+            let pointer = { glyphX: 0, glyphY: 0 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            // P0 (0, 0) -> straight line to P1 (0, 100) and drag up to (0, 160)
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 0,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 0,
+                clientY: 0,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            pointer = { glyphX: 0, glyphY: 100 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 0,
+                clientY: 100,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 0, glyphY: 160 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 0,
+                clientY: 160,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 0,
+                clientY: 160,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Curve to P2 (100, 100) with handle pulled down to (100, 40) -> H2 at (100, 160),
+            // then click P2 again to cancel outgoing handle so we close with a straight line P2 -> P0?
+            // Better: curve to P2 (100, 0) with H2 collinear with P2 -> P0 (horizontal left):
+            // Place P2 at (100, 0) and drag left to (40, 0) so H2 is at (160, 0) -> H2->P2 is (-60, 0),
+            // which is collinear with closing straight line P2 (100,0) -> P0 (0,0) = (-100, 0)!
+            pointer = { glyphX: 100, glyphY: 0 };
+            canvas.outlineEditor.hoveredPointIndex = null;
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 40, glyphY: 0 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 40,
+                clientY: 0,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 40,
+                clientY: 0,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Click P2 again to retract outgoing handle so closing into P0 is a straight line
+            pointer = { glyphX: 100, glyphY: 0 };
+            canvas.outlineEditor.hoveredPointIndex = {
+                contourIndex: 0,
+                nodeIndex: 4
+            };
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 100,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 100,
+                clientY: 0,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Click P0 (0, 0) to close with a straight line P2 (100,0) -> P0 (0,0)
+            pointer = { glyphX: 0, glyphY: 0 };
+            canvas.outlineEditor.hoveredPointIndex = {
+                contourIndex: 0,
+                nodeIndex: 0
+            };
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 0,
+                clientY: 0,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 0,
+                clientY: 0,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            const path = bound.drawing.paths[0];
+            expect(path.closed).toBe(true);
+            // Last node of the curve (P2) must be promoted to smooth because H2->P2 aligns with P2->P0
+            expect(path.nodes[path.nodes.length - 1].smooth).toBe(true);
+
+            pointerSpy.mockRestore();
+        } finally {
+            finalizeSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
     function beginTransientAnchorDrag(anchor) {
         canvas.outlineEditor.hoveredTransientAnchor = { ...anchor };
         canvas.outlineEditor._transientAnchors = [{ ...anchor }];
@@ -1812,9 +3746,9 @@ describe('Outline Editing canonical behavior', () => {
             clientX: 10,
             clientY: 20,
             detail: 1,
-            shiftKey: false,
+            shiftKey: true,
             altKey: true,
-            metaKey: true,
+            metaKey: false,
             ctrlKey: false
         });
 
@@ -1832,7 +3766,44 @@ describe('Outline Editing canonical behavior', () => {
         cutSpy.mockRestore();
     });
 
-    test('tracked Alt blocks cmd cut and slides even when the click omits altKey', () => {
+    test('cmd+alt on a single smooth node between two curves starts proportional curve nudge instead of sliding', () => {
+        activateEditableDrawing(
+            canvas,
+            makeOpenTripletDrawing({ smooth: true })
+        );
+        canvas.outlineEditor.hoveredPointIndex = {
+            contourIndex: 0,
+            nodeIndex: 3
+        };
+        window.changeBridge = {
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            syncGlyphFromJson: jest.fn()
+        };
+
+        canvas.outlineEditor.onSingleClick({
+            clientX: 10,
+            clientY: 20,
+            detail: 1,
+            shiftKey: false,
+            altKey: true,
+            metaKey: true,
+            ctrlKey: false
+        });
+
+        expect(canvas.outlineEditor.isSlidingSmoothPointAlongCurve).toBe(false);
+        expect(canvas.outlineEditor.isDraggingPoint).toBe(true);
+        expect(window.changeBridge.beginTransaction).toHaveBeenCalledWith(
+            'Nudge curve',
+            null,
+            expect.objectContaining({
+                compileChangeSource: 'mouse-drag-outline',
+                compileEditType: null
+            })
+        );
+    });
+
+    test('tracked Alt+Shift slides even when the click omits altKey', () => {
         activateEditableDrawing(
             canvas,
             makeOpenTripletDrawing({ smooth: true })
@@ -1842,7 +3813,8 @@ describe('Outline Editing canonical behavior', () => {
             nodeIndex: 3
         };
         canvas.outlineEditor.altKeyPressed = true;
-        canvas.outlineEditor.cmdKeyPressed = true;
+        canvas.outlineEditor.shiftKeyPressed = true;
+        canvas.outlineEditor.cmdKeyPressed = false;
         window.changeBridge = {
             beginTransaction: jest.fn(),
             endTransaction: jest.fn(),
@@ -1854,14 +3826,16 @@ describe('Outline Editing canonical behavior', () => {
             clientX: 10,
             clientY: 20,
             detail: 1,
-            shiftKey: false,
+            shiftKey: true,
             altKey: false,
-            metaKey: true,
+            metaKey: false,
             ctrlKey: false
         });
 
         expect(cutSpy).not.toHaveBeenCalled();
         expect(canvas.outlineEditor.isSlidingSmoothPointAlongCurve).toBe(true);
+        canvas.outlineEditor.altKeyPressed = false;
+        canvas.outlineEditor.shiftKeyPressed = false;
         cutSpy.mockRestore();
     });
 
@@ -3960,15 +5934,13 @@ describe('Outline Editing canonical behavior', () => {
             expect.objectContaining({
                 naturalPos: { x: 118, y: 88 },
                 snapTarget: expect.objectContaining({
+                    xSource: expect.objectContaining({ x: 120 }),
                     ySource: expect.objectContaining({ y: 90 }),
+                    snappedX: 120,
                     snappedY: 90
                 })
             })
         );
-        expect(
-            canvas.outlineEditor.getSnapVisualizationState()?.snapTarget
-                ?.snappedX
-        ).not.toBe(120);
 
         pointerSpy.mockRestore();
     });

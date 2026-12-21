@@ -142,8 +142,9 @@ describe('edit-tools helpers', () => {
         expect(
             resolvePointerBadge({
                 highlightedTool: 'select',
-                cmdKeyPressed: true,
+                cmdKeyPressed: false,
                 altKeyPressed: true,
+                shiftKeyPressed: true,
                 hoveringCuttableNode: true,
                 hoveringSlideableSmoothNode: true,
                 hoveringOnCurveNode: true,
@@ -151,6 +152,21 @@ describe('edit-tools helpers', () => {
                 hoveringCommandContinueEndpoint: false
             })
         ).toBe('slide');
+
+        expect(
+            resolvePointerBadge({
+                highlightedTool: 'select',
+                cmdKeyPressed: true,
+                altKeyPressed: true,
+                shiftKeyPressed: false,
+                hoveringCuttableNode: true,
+                hoveringSlideableSmoothNode: true,
+                hoveringProportionalNudgeNode: true,
+                hoveringOnCurveNode: true,
+                hoveringCurveSegment: false,
+                hoveringCommandContinueEndpoint: false
+            })
+        ).toBeNull();
 
         expect(
             resolvePointerBadge({

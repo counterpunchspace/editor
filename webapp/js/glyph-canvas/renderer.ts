@@ -160,7 +160,7 @@ function collectDuplicateNodePositionKeys(
     if (!Array.isArray(shapes)) return new Set();
     for (const shape of shapes) {
         if ('reference' in shape) continue;
-        const nodes = getNodesFromShape(shape);
+        let nodes = getNodesFromShape(shape);
         if (!nodes?.length) continue;
         for (const node of nodes) {
             const key = getNodePositionKey(node.x, node.y);
@@ -1994,26 +1994,7 @@ export class GlyphCanvasRenderer {
         }
         const renderedFillContours =
             fillContours.length > 0 && getInktrapConfig().enabled
-                ? applyInktrapsToContours(
-                      fillContours.map((c) => ({
-                          nodes: c.nodes.map((n) => ({
-                              x: n.x,
-                              y: n.y,
-                              nodetype: n.nodetype,
-                              smooth: Boolean(n.smooth)
-                          })),
-                          closed: c.closed
-                      })),
-                      undefined,
-                      (
-                          this.glyphCanvas?.outlineEditor as
-                              | {
-                                    getCurrentDrawingStationId?: () =>
-                                        string | null;
-                                }
-                              | undefined
-                      )?.getCurrentDrawingStationId?.() ?? null
-                  )
+                ? this.applyInktrapsToContourList(fillContours)
                 : fillContours;
         for (const contour of renderedFillContours) {
             if (!contour.nodes.length) continue;
@@ -2025,6 +2006,27 @@ export class GlyphCanvasRenderer {
         }
         this.ctx.fill();
         this.ctx.restore();
+    }
+    private applyInktrapsToContourList(
+        contours: Array<{ nodes: Babelfont.Node[]; closed: boolean }>
+    ) {
+        return applyInktrapsToContours(
+            contours.map((c) => ({
+                nodes: c.nodes.map((n) => ({
+                    x: n.x,
+                    y: n.y,
+                    nodetype: n.nodetype,
+                    smooth: Boolean(n.smooth)
+                })),
+                closed: c.closed
+            })),
+            undefined,
+            (
+                this.glyphCanvas?.outlineEditor as
+                    | { getCurrentDrawingStationId?: () => string | null }
+                    | undefined
+            )?.getCurrentDrawingStationId?.() ?? null
+        );
     }
     /**
      * Unified method to draw a hover label/tooltip with consistent styling.
@@ -2855,26 +2857,7 @@ export class GlyphCanvasRenderer {
         }
         const finalContours =
             inktrapsActive && collectedContours.length > 0
-                ? applyInktrapsToContours(
-                      collectedContours.map((c) => ({
-                          nodes: c.nodes.map((n) => ({
-                              x: n.x,
-                              y: n.y,
-                              nodetype: n.nodetype,
-                              smooth: Boolean(n.smooth)
-                          })),
-                          closed: c.closed
-                      })),
-                      undefined,
-                      (
-                          this.glyphCanvas?.outlineEditor as
-                              | {
-                                    getCurrentDrawingStationId?: () =>
-                                        string | null;
-                                }
-                              | undefined
-                      )?.getCurrentDrawingStationId?.() ?? null
-                  )
+                ? this.applyInktrapsToContourList(collectedContours)
                 : collectedContours;
         for (const contour of finalContours) {
             if (!contour.nodes.length) continue;
@@ -4185,7 +4168,7 @@ export class GlyphCanvasRenderer {
             if (currentDrawingData && currentDrawingData.shapes) {
                 // Calculate bounds from all contours
                 currentDrawingData.shapes.forEach((shape) => {
-                    const nodes = getNodesFromShape(shape);
+                    let nodes = getNodesFromShape(shape);
                     if (nodes && nodes.length > 0) {
                         nodes.forEach(({ x, y }: { x: number; y: number }) => {
                             minX = Math.min(minX, x);
@@ -4626,7 +4609,7 @@ export class GlyphCanvasRenderer {
             return;
         }
         // Handle Path object from to_dict() - nodes might be in shape.Path.nodes
-        const nodes = getNodesFromShape(shape);
+        let nodes = getNodesFromShape(shape);
         if (!nodes || nodes.length === 0) return;
         const addPointPreview =
             !isInterpolated &&
@@ -4644,6 +4627,48 @@ export class GlyphCanvasRenderer {
                 : null;
         const segmentPreview = addPointPreview || commandCurvePreview;
         const closed = getClosedFromOutlineShape(shape);
+        const commandPathPreview =
+            !isInterpolated &&
+            this.glyphCanvas.outlineEditor.getCommandPathPreviewContourIndex() ===
+                contourIndex
+                ? this.glyphCanvas.outlineEditor.getCommandPathPreview()
+                : null;
+        // Apply live drawing preview overrides (smooth tip state & aligned
+        // previous curve handle) directly to the rendered node copy so the
+        // actual contour, handles, and smooth node chrome update seamlessly
+        // without drawing a doubled curve.
+        if (commandPathPreview) {
+            if (
+                commandPathPreview.kind === 'line' &&
+                commandPathPreview.adjustedPrevCurve
+            ) {
+                const adj = commandPathPreview.adjustedPrevCurve;
+                nodes = nodes.map((n, idx) => {
+                    if (idx === adj.handle2Index) {
+                        return {
+                            ...n,
+                            x: adj.adjustedHandle2.x,
+                            y: adj.adjustedHandle2.y
+                        };
+                    }
+                    if (idx === adj.tipIndex) {
+                        return { ...n, smooth: true };
+                    }
+                    return n;
+                });
+            } else if (
+                (commandPathPreview.kind === 'curve' ||
+                    commandPathPreview.kind === 'handle-pull') &&
+                commandPathPreview.tipSmooth &&
+                nodes[commandPathPreview.tipIndex]
+            ) {
+                nodes = nodes.map((n, idx) =>
+                    idx === commandPathPreview.tipIndex
+                        ? { ...n, smooth: true }
+                        : n
+                );
+            }
+        }
         const addPointPreviewDescriptor = segmentPreview
             ? Drawing.getPathSegmentDescriptors({ nodes, closed }).find(
                   (descriptor) =>
@@ -4859,26 +4884,123 @@ export class GlyphCanvasRenderer {
             });
         }
         const startIdx = this.getPathStartIndex(nodes);
-        const commandPathPreviewLine =
-            !isInterpolated &&
-            this.glyphCanvas.outlineEditor.getCommandPathPreviewContourIndex() ===
-                contourIndex
-                ? this.glyphCanvas.outlineEditor.getCommandPathPreviewLine()
-                : null;
-        if (commandPathPreviewLine) {
+        if (commandPathPreview) {
             this.ctx.save();
-            this.ctx.beginPath();
-            this.ctx.strokeStyle = colors.NODE_HOVERED;
-            this.ctx.lineWidth = 1 * invScale;
-            this.ctx.moveTo(
-                commandPathPreviewLine.start.x,
-                commandPathPreviewLine.start.y
-            );
-            this.ctx.lineTo(
-                commandPathPreviewLine.end.x,
-                commandPathPreviewLine.end.y
-            );
-            this.ctx.stroke();
+            const handleDotRadius = 3 * invScale;
+            if (commandPathPreview.kind === 'line') {
+                this.ctx.beginPath();
+                this.ctx.strokeStyle = colors.NODE_HOVERED;
+                this.ctx.lineWidth = 1 * invScale;
+                this.ctx.moveTo(
+                    commandPathPreview.start.x,
+                    commandPathPreview.start.y
+                );
+                this.ctx.lineTo(
+                    commandPathPreview.end.x,
+                    commandPathPreview.end.y
+                );
+                this.ctx.stroke();
+            } else if (commandPathPreview.kind === 'curve') {
+                // Draw implied balanced preview handles first (faint dashed arms + dots)
+                this.ctx.save();
+                this.ctx.strokeStyle = colors.NODE_HOVERED;
+                this.ctx.lineWidth = 1 * invScale;
+                this.ctx.globalAlpha = 0.65;
+                this.ctx.setLineDash([3 * invScale, 3 * invScale]);
+                this.ctx.beginPath();
+                this.ctx.moveTo(
+                    commandPathPreview.start.x,
+                    commandPathPreview.start.y
+                );
+                this.ctx.lineTo(
+                    commandPathPreview.handle1.x,
+                    commandPathPreview.handle1.y
+                );
+                this.ctx.moveTo(
+                    commandPathPreview.end.x,
+                    commandPathPreview.end.y
+                );
+                this.ctx.lineTo(
+                    commandPathPreview.handle2.x,
+                    commandPathPreview.handle2.y
+                );
+                this.ctx.stroke();
+                this.ctx.setLineDash([]);
+                this.ctx.fillStyle = colors.NODE_HOVERED;
+                for (const h of [
+                    commandPathPreview.handle1,
+                    commandPathPreview.handle2
+                ]) {
+                    this.ctx.beginPath();
+                    this.ctx.arc(h.x, h.y, handleDotRadius, 0, Math.PI * 2);
+                    this.ctx.fill();
+                }
+                this.ctx.restore();
+
+                // Draw the implied balanced cubic curve
+                this.ctx.beginPath();
+                this.ctx.strokeStyle = colors.NODE_HOVERED;
+                this.ctx.lineWidth = 1.25 * invScale;
+                this.ctx.moveTo(
+                    commandPathPreview.start.x,
+                    commandPathPreview.start.y
+                );
+                this.ctx.bezierCurveTo(
+                    commandPathPreview.handle1.x,
+                    commandPathPreview.handle1.y,
+                    commandPathPreview.handle2.x,
+                    commandPathPreview.handle2.y,
+                    commandPathPreview.end.x,
+                    commandPathPreview.end.y
+                );
+                this.ctx.stroke();
+
+                // Draw implied smooth node circle at the preview endpoint
+                const previewNodeRadius =
+                    this.getNodeChromeFontRadius(invScale) *
+                    APP_SETTINGS.OUTLINE_EDITOR.NODE_SMOOTH_SIZE_RATIO;
+                this.ctx.save();
+                this.ctx.beginPath();
+                this.ctx.arc(
+                    commandPathPreview.end.x,
+                    commandPathPreview.end.y,
+                    previewNodeRadius,
+                    0,
+                    Math.PI * 2
+                );
+                this.ctx.fillStyle = isDarkTheme ? '#1e1e1e' : '#ffffff';
+                this.ctx.fill();
+                this.ctx.strokeStyle = colors.NODE_HOVERED;
+                this.ctx.lineWidth =
+                    APP_SETTINGS.OUTLINE_EDITOR.NODE_CHROME_STROKE_WIDTH *
+                    invScale;
+                this.ctx.stroke();
+                this.ctx.restore();
+            } else if (commandPathPreview.kind === 'handle-pull') {
+                // Active outgoing handle being pulled from the last placed node
+                this.ctx.strokeStyle = colors.NODE_HOVERED;
+                this.ctx.lineWidth = 1 * invScale;
+                this.ctx.beginPath();
+                this.ctx.moveTo(
+                    commandPathPreview.anchor.x,
+                    commandPathPreview.anchor.y
+                );
+                this.ctx.lineTo(
+                    commandPathPreview.outgoingHandle.x,
+                    commandPathPreview.outgoingHandle.y
+                );
+                this.ctx.stroke();
+                this.ctx.fillStyle = colors.NODE_HOVERED;
+                this.ctx.beginPath();
+                this.ctx.arc(
+                    commandPathPreview.outgoingHandle.x,
+                    commandPathPreview.outgoingHandle.y,
+                    handleDotRadius,
+                    0,
+                    Math.PI * 2
+                );
+                this.ctx.fill();
+            }
             this.ctx.restore();
         }
         const minZoomForHandles =
@@ -6717,7 +6839,7 @@ export class GlyphCanvasRenderer {
             if (!drawingData || !drawingData.shapes) return;
             drawingData.shapes.forEach((shape: any) => {
                 if ('Component' in shape) return; // Only process paths, not components
-                const nodes = getNodesFromShape(shape);
+                let nodes = getNodesFromShape(shape);
                 if (nodes && nodes.length > 0) {
                     // Find first on-curve point (origin)
                     for (let i = 0; i < nodes.length; i++) {

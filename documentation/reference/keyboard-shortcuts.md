@@ -52,7 +52,7 @@ Each view title bar shows the same shortcut.
 ### Outline editing
 
 - Double-click a component — enter nested component editing in place
-- `Esc` — exit nested component editing, or exit live interpolation to the last selected drawing
+- `Esc` — finish/abort an active Pen drawing session at the last placed node, exit nested component editing, or exit live interpolation to the last selected drawing
 - `Cmd/Ctrl+Left` / `Cmd/Ctrl+Right` — go to the previous or next glyph, as the text cursor would
 - `Cmd/Ctrl+Up` / `Cmd/Ctrl+Down` — cycle drawings
 - `Cmd/Ctrl+A` — select all objects on the current drawing
@@ -74,13 +74,14 @@ Each view title bar shows the same shortcut.
 - `C` — convert tool
 - Cut has no letter shortcut; choose it in the Editor title bar
 - After the tools feel familiar, hold `Cmd/Ctrl` in empty space to draw a contour, or on a selected open end to continue it (same as Pen / Insert without switching tools)
-- `Cmd/Ctrl+Click` on a segment inserts a point; on an on-curve point it cuts the path open. Those gestures run only when Alt/Option is not also held. On macOS, `Ctrl+Click` opens the context menu
+- `Cmd/Ctrl+Click` on a segment inserts a point (`Cmd/Ctrl+Shift+Click` on a curve locks to the nearest horizontal or vertical extremum); on an on-curve point it cuts the path open. Those gestures run only when Alt/Option is not also held. On macOS, `Ctrl+Click` opens the context menu
 - `Shift+Click` on a node, segment, anchor, or component adds or removes it from the selection
 - Drag one open end onto another to join or close
 - `Alt/Option+Click` on a straight segment converts it to a curve. Over a curve the pointer shows a blocked badge, because the shortcut is held but cannot convert that segment
 - Double-click an on-curve point or press `Enter` with on-curve point(s) selected to toggle smooth and corner
 - `Alt/Option` slides a smooth on-curve point along its handles; on a corner on-curve point it moves the node freely while handles stay put; on any off-curve handle (smooth or corner) it locks the handle to its original direction from the anchor; on complete contour(s) or component(s) it duplicates the selection while dragging (and places copies at the same offset in linked drawings)
-- `Cmd/Ctrl+Alt/Option` drag on a single smooth on-curve point between two curves slides it along the combined curve (slide badge follows the pointer); on a multi-node selection or corner/one-sided curve node it performs a proportional curve nudge
+- `Alt/Option+Shift` drag on a single smooth on-curve point between two curves slides it along the combined curve (slide badge follows the pointer)
+- `Cmd/Ctrl+Alt/Option` drag on any curve-adjacent on-curve point or multi-node selection performs a proportional curve nudge (matching Glyphs)
 - `Shift` while dragging locks a selection to horizontal or vertical from where the drag started, or snaps a single off-curve handle to horizontal or vertical relative to its anchor (aligning the opposite handle on a smooth triplet)
 - `Shift` / `Alt/Option` while dragging a selection resize handle scales proportionally / from the center
 - `Cmd/Ctrl+Alt/Option+S` — stack preview
