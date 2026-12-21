@@ -256,7 +256,7 @@ describe('Outline Editing canonical behavior', () => {
         canvas.destroy();
     });
 
-    test('shift-constrained smooth off-curve dragging moves the handle on one axis from its start', () => {
+    test('shift-constrained smooth off-curve dragging snaps the triplet to horizontal or vertical around the anchor', () => {
         const saveDrawingDataSpy = jest
             .spyOn(canvas.outlineEditor, 'saveDrawingData')
             .mockResolvedValue(undefined);
@@ -299,6 +299,7 @@ describe('Outline Editing canonical behavior', () => {
                 metaKey: false,
                 ctrlKey: false
             });
+            // Pointer closer to horizontal from anchor (60, 60): dx=50, dy=40
             pointer = { glyphX: 110, glyphY: 100 };
             canvas.outlineEditor.onMouseMove({
                 clientX: 12,
@@ -309,10 +310,826 @@ describe('Outline Editing canonical behavior', () => {
                 ctrlKey: false
             });
 
-            const draggedHandle =
-                canvas.outlineEditor.drawingData.shapes[0].nodes[4];
-            expect(draggedHandle.x).toBe(80);
-            expect(draggedHandle.y).not.toBe(60);
+            const nodes = canvas.outlineEditor.drawingData.shapes[0].nodes;
+            expect(nodes[4].x).toBe(110);
+            expect(nodes[4].y).toBe(60);
+            expect(nodes[2].y).toBeCloseTo(60, 6);
+
+            // Pointer closer to vertical from anchor (60, 60): dx=10, dy=50
+            pointer = { glyphX: 70, glyphY: 110 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 13,
+                clientY: 23,
+                shiftKey: true,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            expect(nodes[4].x).toBe(60);
+            expect(nodes[4].y).toBe(110);
+            expect(nodes[2].x).toBeCloseTo(60, 6);
+            expect(nodes[2].y).toBeCloseTo(40, 6);
+
+            pointerSpy.mockRestore();
+        } finally {
+            saveDrawingDataSpy.mockRestore();
+        }
+    });
+
+    test('alt-constrained smooth off-curve dragging locks handle direction, clamps at anchor, and restores on mid-drag re-press', () => {
+        const saveDrawingDataSpy = jest
+            .spyOn(canvas.outlineEditor, 'saveDrawingData')
+            .mockResolvedValue(undefined);
+
+        try {
+            activateEditableDrawing(
+                canvas,
+                makeOpenTripletDrawing({ smooth: true })
+            );
+            canvas.outlineEditor.hoveredPointIndex = {
+                contourIndex: 0,
+                nodeIndex: 4
+            };
+            window.changeBridge = {
+                beginTransaction: jest.fn(),
+                endTransaction: jest.fn(),
+                syncGlyphFromJson: jest.fn()
+            };
+
+            let pointer = { glyphX: 80, glyphY: 60 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            canvas.outlineEditor.onSingleClick({
+                clientX: 10,
+                clientY: 20,
+                detail: 1,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+            canvas.outlineEditor.onMouseMove({
+                clientX: 11,
+                clientY: 21,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Drag diagonally with Alt held: stays on original horizontal ray
+            pointer = { glyphX: 100, glyphY: 95 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 12,
+                clientY: 22,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            const nodes = canvas.outlineEditor.drawingData.shapes[0].nodes;
+            expect(nodes[4].x).toBeCloseTo(100, 6);
+            expect(nodes[4].y).toBeCloseTo(60, 6);
+            expect(nodes[2].x).toBeCloseTo(40, 6);
+            expect(nodes[2].y).toBeCloseTo(60, 6);
+
+            // Drag past the anchor (60, 60) with Alt held: clamps at anchor
+            // without flipping the opposite handle.
+            pointer = { glyphX: 20, glyphY: 95 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 13,
+                clientY: 23,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(nodes[4].x).toBeCloseTo(60, 6);
+            expect(nodes[4].y).toBeCloseTo(60, 6);
+            expect(nodes[2].x).toBeCloseTo(40, 6);
+            expect(nodes[2].y).toBeCloseTo(60, 6);
+
+            // Release Alt: rotates freely and opposite handle follows.
+            pointer = { glyphX: 80, glyphY: 100 };
+            canvas.outlineEditor.setAltKeyPressed(false);
+            canvas.outlineEditor.onMouseMove({
+                clientX: 14,
+                clientY: 24,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(nodes[4].y).toBeGreaterThan(60);
+            expect(nodes[2].y).toBeLessThan(60);
+
+            // Re-press Alt mid-drag: snaps both handles back to original ray.
+            canvas.outlineEditor.setAltKeyPressed(true);
+            expect(nodes[4].y).toBeCloseTo(60, 6);
+            expect(nodes[2].x).toBeCloseTo(40, 6);
+            expect(nodes[2].y).toBeCloseTo(60, 6);
+
+            pointerSpy.mockRestore();
+        } finally {
+            saveDrawingDataSpy.mockRestore();
+        }
+    });
+
+    test('multi-point arrow nudge realigns opposite smooth handles', () => {
+        const saveDrawingDataSpy = jest
+            .spyOn(canvas.outlineEditor, 'saveDrawingData')
+            .mockResolvedValue(undefined);
+
+        try {
+            activateEditableDrawing(
+                canvas,
+                makeOpenTripletDrawing({ smooth: true })
+            );
+            // Select the right handle of the smooth triplet + an unrelated handle
+            canvas.outlineEditor.selectedPoints = [
+                { contourIndex: 0, nodeIndex: 1 },
+                { contourIndex: 0, nodeIndex: 4 }
+            ];
+
+            canvas.outlineEditor.moveSelectedPoints(0, 20, false);
+
+            const nodes = canvas.outlineEditor.drawingData.shapes[0].nodes;
+            // node 4 moved from (80, 60) to (80, 80); anchor is (60, 60);
+            // opposite handle node 2 must realign along (-20, -20).
+            expect(nodes[4]).toMatchObject({ x: 80, y: 80 });
+            const dxIn = nodes[3].x - nodes[2].x;
+            const dyIn = nodes[3].y - nodes[2].y;
+            const dxOut = nodes[4].x - nodes[3].x;
+            const dyOut = nodes[4].y - nodes[3].y;
+            expect(dxIn * dyOut - dyIn * dxOut).toBeCloseTo(0, 4);
+            expect(nodes[2].y).toBeLessThan(60);
+        } finally {
+            saveDrawingDataSpy.mockRestore();
+        }
+    });
+
+    test('Enter key toggles smooth state on selected on-curve nodes', async () => {
+        const saveDrawingDataSpy = jest
+            .spyOn(canvas.outlineEditor, 'saveDrawingData')
+            .mockResolvedValue(undefined);
+
+        try {
+            activateEditableDrawing(
+                canvas,
+                makeOpenTripletDrawing({ smooth: false })
+            );
+            canvas.outlineEditor.selectedPoints = [
+                { contourIndex: 0, nodeIndex: 3 }
+            ];
+
+            const preventDefault = jest.fn();
+            await canvas.outlineEditor.onKeyDown({
+                key: 'Enter',
+                code: 'Enter',
+                metaKey: false,
+                ctrlKey: false,
+                altKey: false,
+                shiftKey: false,
+                repeat: false,
+                preventDefault
+            });
+
+            expect(preventDefault).toHaveBeenCalled();
+            expect(
+                canvas.outlineEditor.drawingData.shapes[0].nodes[3].smooth
+            ).toBe(true);
+
+            await canvas.outlineEditor.onKeyDown({
+                key: 'Enter',
+                code: 'Enter',
+                metaKey: false,
+                ctrlKey: false,
+                altKey: false,
+                shiftKey: false,
+                repeat: false,
+                preventDefault
+            });
+            expect(
+                canvas.outlineEditor.drawingData.shapes[0].nodes[3].smooth
+            ).toBe(false);
+        } finally {
+            saveDrawingDataSpy.mockRestore();
+        }
+    });
+
+    test('pressing Shift mid-drag on an off-curve handle snaps it to H/V immediately', () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const saveDrawingDataSpy = jest
+            .spyOn(canvas.outlineEditor, 'saveDrawingData')
+            .mockResolvedValue(undefined);
+
+        try {
+            activateEditableDrawing(
+                canvas,
+                makeOpenTripletDrawing({ smooth: true })
+            );
+            canvas.outlineEditor.hoveredPointIndex = {
+                contourIndex: 0,
+                nodeIndex: 4
+            };
+            window.changeBridge = {
+                beginTransaction: jest.fn(),
+                endTransaction: jest.fn(),
+                syncGlyphFromJson: jest.fn()
+            };
+
+            let pointer = { glyphX: 80, glyphY: 60 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            canvas.outlineEditor.onSingleClick({
+                clientX: 10,
+                clientY: 20,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            canvas.outlineEditor.onMouseMove({
+                clientX: 11,
+                clientY: 21,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            // Drag diagonally without Shift: handle rotates off-axis
+            pointer = { glyphX: 70, glyphY: 110 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 12,
+                clientY: 22,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            const nodes = canvas.outlineEditor.drawingData.shapes[0].nodes;
+            expect(nodes[4].x).toBe(70);
+            expect(nodes[4].y).toBe(110);
+
+            // Press Shift mid-drag without moving mouse: snaps to vertical from anchor (60, 60)
+            canvas.outlineEditor.setShiftKeyPressed(true);
+            expect(nodes[4].x).toBe(60);
+            expect(nodes[4].y).toBe(110);
+            expect(nodes[2].x).toBeCloseTo(60, 6);
+            expect(nodes[2].y).toBeCloseTo(40, 6);
+
+            // Release Shift mid-drag: returns to pointer position
+            canvas.outlineEditor.setShiftKeyPressed(false);
+            expect(nodes[4].x).toBe(70);
+            expect(nodes[4].y).toBe(110);
+
+            pointerSpy.mockRestore();
+        } finally {
+            saveDrawingDataSpy.mockRestore();
+        }
+    });
+
+    test('bounding-box resize supports Shift (proportional) and Alt (from center)', () => {
+        const saveDrawingDataSpy = jest
+            .spyOn(canvas.outlineEditor, 'saveDrawingData')
+            .mockResolvedValue(undefined);
+
+        try {
+            activateEditableDrawing(canvas, {
+                width: 520,
+                shapes: [
+                    {
+                        nodes: [
+                            { x: 100, y: 100, nodetype: 'Line', smooth: false },
+                            { x: 300, y: 100, nodetype: 'Line', smooth: false },
+                            { x: 300, y: 200, nodetype: 'Line', smooth: false },
+                            { x: 100, y: 200, nodetype: 'Line', smooth: false }
+                        ],
+                        closed: true
+                    }
+                ],
+                anchors: [],
+                guides: []
+            });
+            canvas.outlineEditor.selectedPoints = [
+                { contourIndex: 0, nodeIndex: 0 },
+                { contourIndex: 0, nodeIndex: 1 },
+                { contourIndex: 0, nodeIndex: 2 },
+                { contourIndex: 0, nodeIndex: 3 }
+            ];
+            const topRightHandle = canvas.outlineEditor
+                .getVisibleSelectionResizeHandles()
+                .find((h) => h.xRole === 1 && h.yRole === 1);
+            expect(topRightHandle).toBeDefined();
+            canvas.outlineEditor.hoveredResizeHandle = topRightHandle;
+
+            const offsetX = topRightHandle.x - topRightHandle.actualX;
+            const offsetY = topRightHandle.y - topRightHandle.actualY;
+            let pointer = {
+                glyphX: 300 + offsetX,
+                glyphY: 200 + offsetY
+            };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            canvas.outlineEditor.onSingleClick({
+                clientX: 10,
+                clientY: 20,
+                detail: 1,
+                shiftKey: false,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Shift: drag corner to (500, 220) -> scaleX=2.0 dominates -> uniform 2x
+            pointer = { glyphX: 500 + offsetX, glyphY: 220 + offsetY };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 20,
+                clientY: 30,
+                shiftKey: true,
+                altKey: false,
+                metaKey: false,
+                ctrlKey: false
+            });
+            const nodes = canvas.outlineEditor.drawingData.shapes[0].nodes;
+            expect(nodes[0]).toMatchObject({ x: 100, y: 100 });
+            expect(nodes[2].x).toBeCloseTo(500, 5);
+            expect(nodes[2].y).toBeCloseTo(300, 5);
+
+            // Alt (from center (200, 150)): drag corner to (400, 250) -> 2x around center
+            pointer = { glyphX: 400 + offsetX, glyphY: 250 + offsetY };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 25,
+                clientY: 35,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+            expect(nodes[0].x).toBeCloseTo(0, 5);
+            expect(nodes[0].y).toBeCloseTo(50, 5);
+            expect(nodes[2].x).toBeCloseTo(400, 5);
+            expect(nodes[2].y).toBeCloseTo(250, 5);
+
+            pointerSpy.mockRestore();
+        } finally {
+            saveDrawingDataSpy.mockRestore();
+        }
+    });
+
+    test('Alt+drag on a full contour duplicates it and offsets the duplicate in linked drawings', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                },
+                {
+                    id: 'm2',
+                    name: { en: 'Bold' },
+                    location: { wght: 700 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 500,
+                            shapes: [
+                                {
+                                    nodes: [
+                                        {
+                                            x: 0,
+                                            y: 0,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        },
+                                        {
+                                            x: 100,
+                                            y: 0,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        },
+                                        {
+                                            x: 100,
+                                            y: 100,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        },
+                                        {
+                                            x: 0,
+                                            y: 100,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        }
+                                    ],
+                                    closed: true
+                                }
+                            ],
+                            anchors: [],
+                            guides: []
+                        },
+                        {
+                            id: 'layer-2',
+                            master: { type: 'DefaultForMaster', master: 'm2' },
+                            width: 550,
+                            shapes: [
+                                {
+                                    nodes: [
+                                        {
+                                            x: 10,
+                                            y: 0,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        },
+                                        {
+                                            x: 140,
+                                            y: 0,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        },
+                                        {
+                                            x: 140,
+                                            y: 120,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        },
+                                        {
+                                            x: 10,
+                                            y: 120,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        }
+                                    ],
+                                    closed: true
+                                }
+                            ],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Alt Duplicate Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const drawing1 = bound.drawing;
+        const drawing2 = bound.glyph.findDrawingById('layer-2');
+        const linkedSpy = jest
+            .spyOn(drawing1, '_getLinkedDrawings')
+            .mockReturnValue([drawing2]);
+        const commitSpy = jest
+            .spyOn(canvas.outlineEditor, 'commitStructuralOutlineChange')
+            .mockImplementation(() => undefined);
+        const saveDrawingDataSpy = jest
+            .spyOn(canvas.outlineEditor, 'saveDrawingData')
+            .mockResolvedValue(undefined);
+
+        try {
+            activateEditableDrawing(canvas, drawing1.toJSON());
+            // Select all nodes of contour 0
+            canvas.outlineEditor.selectedPoints = [
+                { contourIndex: 0, nodeIndex: 0 },
+                { contourIndex: 0, nodeIndex: 1 },
+                { contourIndex: 0, nodeIndex: 2 },
+                { contourIndex: 0, nodeIndex: 3 }
+            ];
+            canvas.outlineEditor.hoveredPointIndex = {
+                contourIndex: 0,
+                nodeIndex: 0
+            };
+
+            let pointer = { glyphX: 0, glyphY: 0 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 10,
+                clientY: 20,
+                detail: 1,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+            // Plain Alt+click without moving must not duplicate yet
+            expect(canvas.outlineEditor.drawingData.shapes).toHaveLength(1);
+            expect(drawing2.shapes).toHaveLength(1);
+
+            canvas.outlineEditor.onMouseMove({
+                clientX: 11,
+                clientY: 21,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 200, glyphY: 50 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 210,
+                clientY: 70,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Active drawing has original at (0,0) and duplicate at (200,50)
+            expect(canvas.outlineEditor.drawingData.shapes).toHaveLength(2);
+            expect(
+                canvas.outlineEditor.drawingData.shapes[0].nodes[0]
+            ).toMatchObject({ x: 0, y: 0 });
+            expect(
+                canvas.outlineEditor.drawingData.shapes[1].nodes[0]
+            ).toMatchObject({ x: 200, y: 50 });
+
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 210,
+                clientY: 70,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            // Linked drawing2 has its original at (10,0) and its duplicate offset by (+200, +50) -> (210, 50)
+            expect(drawing2.shapes).toHaveLength(2);
+            const origLinked = drawing2.shapes[0].asPath().nodes;
+            const dupLinked = drawing2.shapes[1].asPath().nodes;
+            expect(origLinked[0]).toMatchObject({ x: 10, y: 0 });
+            expect(dupLinked[0]).toMatchObject({ x: 210, y: 50 });
+            expect(dupLinked[2]).toMatchObject({ x: 340, y: 170 });
+            expect(commitSpy).toHaveBeenCalledWith(
+                'Duplicate selection',
+                expect.objectContaining({ reuseTransaction: true })
+            );
+
+            pointerSpy.mockRestore();
+        } finally {
+            saveDrawingDataSpy.mockRestore();
+            commitSpy.mockRestore();
+            linkedSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('Alt+drag on a component duplicates it and offsets the duplicate in linked drawings', async () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const font = new Font({
+            upm: 1000,
+            axes: [
+                {
+                    name: { en: 'Weight' },
+                    tag: 'wght',
+                    min: 100,
+                    default: 400,
+                    max: 900
+                }
+            ],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: { wght: 400 },
+                    metrics: {}
+                },
+                {
+                    id: 'm2',
+                    name: { en: 'Bold' },
+                    location: { wght: 700 },
+                    metrics: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 500,
+                            shapes: [
+                                {
+                                    reference: 'B',
+                                    transform: {
+                                        translation: [20, 10],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0],
+                                        tcenter: [0, 0]
+                                    }
+                                }
+                            ],
+                            anchors: [],
+                            guides: []
+                        },
+                        {
+                            id: 'layer-2',
+                            master: { type: 'DefaultForMaster', master: 'm2' },
+                            width: 550,
+                            shapes: [
+                                {
+                                    reference: 'B',
+                                    transform: {
+                                        translation: [35, 15],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0],
+                                        tcenter: [0, 0]
+                                    }
+                                }
+                            ],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'Alt Duplicate Component Test' } }
+        });
+        window.currentFontModel = font;
+        const bound = bindActiveGlyphModel(canvas, font);
+        const drawing1 = bound.drawing;
+        const drawing2 = bound.glyph.findDrawingById('layer-2');
+        const linkedSpy = jest
+            .spyOn(drawing1, '_getLinkedDrawings')
+            .mockReturnValue([drawing2]);
+        const commitSpy = jest
+            .spyOn(canvas.outlineEditor, 'commitStructuralOutlineChange')
+            .mockImplementation(() => undefined);
+        const saveDrawingDataSpy = jest
+            .spyOn(canvas.outlineEditor, 'saveDrawingData')
+            .mockResolvedValue(undefined);
+
+        try {
+            activateEditableDrawing(canvas, drawing1.toJSON());
+            canvas.outlineEditor.hoveredComponentIndex = 0;
+
+            let pointer = { glyphX: 20, glyphY: 10 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            await canvas.outlineEditor.onSingleClick({
+                clientX: 10,
+                clientY: 20,
+                detail: 1,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+            canvas.outlineEditor.onMouseMove({
+                clientX: 11,
+                clientY: 21,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+            pointer = { glyphX: 120, glyphY: 40 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 110,
+                clientY: 50,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+            await canvas.outlineEditor.onMouseUp({
+                clientX: 110,
+                clientY: 50,
+                shiftKey: false,
+                altKey: true,
+                metaKey: false,
+                ctrlKey: false
+            });
+
+            expect(drawing2.shapes).toHaveLength(2);
+            expect(
+                drawing2.shapes[0].asComponent().transform.translation
+            ).toEqual([35, 15]);
+            expect(
+                drawing2.shapes[1].asComponent().transform.translation
+            ).toEqual([135, 45]);
+
+            pointerSpy.mockRestore();
+        } finally {
+            saveDrawingDataSpy.mockRestore();
+            commitSpy.mockRestore();
+            linkedSpy.mockRestore();
+            bound.restore();
+        }
+    });
+
+    test('Cmd+Alt+drag performs proportional curve nudge on corner nodes and multi-node selections', () => {
+        localStorage.setItem('editorNodeSnapping', 'false');
+        const saveDrawingDataSpy = jest
+            .spyOn(canvas.outlineEditor, 'saveDrawingData')
+            .mockResolvedValue(undefined);
+
+        try {
+            // Single corner node adjacent to a cubic curve:
+            // anchor (0,0), far (0,60), near (40,100), moving corner (100,100)
+            activateEditableDrawing(canvas, {
+                width: 600,
+                shapes: [
+                    {
+                        nodes: [
+                            { x: 0, y: 0, nodetype: 'Move', smooth: false },
+                            {
+                                x: 0,
+                                y: 60,
+                                nodetype: 'OffCurve',
+                                smooth: false
+                            },
+                            {
+                                x: 40,
+                                y: 100,
+                                nodetype: 'OffCurve',
+                                smooth: false
+                            },
+                            { x: 100, y: 100, nodetype: 'Curve', smooth: false }
+                        ],
+                        closed: false
+                    }
+                ],
+                anchors: [],
+                guides: []
+            });
+            canvas.outlineEditor.hoveredPointIndex = {
+                contourIndex: 0,
+                nodeIndex: 3
+            };
+            let pointer = { glyphX: 100, glyphY: 100 };
+            const pointerSpy = jest
+                .spyOn(canvas.outlineEditor, 'transformMouseToComponentSpace')
+                .mockImplementation(() => pointer);
+
+            canvas.outlineEditor.onSingleClick({
+                clientX: 10,
+                clientY: 20,
+                detail: 1,
+                shiftKey: false,
+                altKey: true,
+                metaKey: true,
+                ctrlKey: false
+            });
+            canvas.outlineEditor.onMouseMove({
+                clientX: 11,
+                clientY: 21,
+                shiftKey: false,
+                altKey: true,
+                metaKey: true,
+                ctrlKey: false
+            });
+            // Move corner from (100, 100) to (200, 100) -> 2x X span
+            pointer = { glyphX: 200, glyphY: 100 };
+            canvas.outlineEditor.onMouseMove({
+                clientX: 110,
+                clientY: 21,
+                shiftKey: false,
+                altKey: true,
+                metaKey: true,
+                ctrlKey: false
+            });
+
+            const nodes = canvas.outlineEditor.drawingData.shapes[0].nodes;
+            expect(nodes[3]).toMatchObject({ x: 200, y: 100 });
+            // Near handle relative X was -60 -> scaled 2x to -120 -> 200 - 120 = 80
+            expect(nodes[2].x).toBeCloseTo(80, 4);
+            expect(nodes[2].y).toBeCloseTo(100, 4);
+            // Far handle relative X was 0 -> stays at (0, 60)
+            expect(nodes[1].x).toBeCloseTo(0, 4);
+            expect(nodes[1].y).toBeCloseTo(60, 4);
 
             pointerSpy.mockRestore();
         } finally {

@@ -78,10 +78,11 @@ Each view title bar shows the same shortcut.
 - `Shift+Click` on a node, segment, anchor, or component adds or removes it from the selection
 - Drag one open end onto another to join or close
 - `Alt/Option+Click` on a straight segment converts it to a curve. Over a curve the pointer shows a blocked badge, because the shortcut is held but cannot convert that segment
-- Double-click an on-curve point to toggle smooth and corner
-- `Alt/Option` slides a smooth on-curve point along its handles; on a corner on-curve point it moves the node freely while handles stay put
-- `Cmd/Ctrl+Alt/Option` drag on a smooth on-curve point slides it along the combined curve; the slide badge follows the pointer while that point is hovered
-- `Shift` while dragging locks the whole selection to horizontal or vertical from where the drag started, including when `Shift` is pressed mid-drag
+- Double-click an on-curve point or press `Enter` with on-curve point(s) selected to toggle smooth and corner
+- `Alt/Option` slides a smooth on-curve point along its handles; on a corner on-curve point it moves the node freely while handles stay put; on any off-curve handle (smooth or corner) it locks the handle to its original direction from the anchor; on complete contour(s) or component(s) it duplicates the selection while dragging (and places copies at the same offset in linked drawings)
+- `Cmd/Ctrl+Alt/Option` drag on a single smooth on-curve point between two curves slides it along the combined curve (slide badge follows the pointer); on a multi-node selection or corner/one-sided curve node it performs a proportional curve nudge
+- `Shift` while dragging locks a selection to horizontal or vertical from where the drag started, or snaps a single off-curve handle to horizontal or vertical relative to its anchor (aligning the opposite handle on a smooth triplet)
+- `Shift` / `Alt/Option` while dragging a selection resize handle scales proportionally / from the center
 - `Cmd/Ctrl+Alt/Option+S` — stack preview
 - `Cmd/Ctrl+Alt/Option+G` — guidelines
 - `Cmd/Ctrl+Alt/Option+L` — link or unlink drawings

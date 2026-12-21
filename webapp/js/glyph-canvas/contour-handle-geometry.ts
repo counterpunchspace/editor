@@ -287,6 +287,7 @@ export function getOffCurveDragConstraintReference(
     anchorY: number;
     directionX: number;
     directionY: number;
+    anchorIsSmooth: boolean;
 } | null {
     const offcurve = contour.nodes[offcurveIndex];
     if (!isOffCurveNode(offcurve)) return null;
@@ -310,15 +311,35 @@ export function getOffCurveDragConstraintReference(
     // are on-curve, there is no single anchor to constrain against here.
     if (prevIsOnCurve === nextIsOnCurve) return null;
     const anchor = prevIsOnCurve ? prevNode : nextNode;
-    if (!anchor || anchor.smooth) return null;
-    const directionX = offcurve.x - anchor.x;
-    const directionY = offcurve.y - anchor.y;
-    if (directionX === 0 && directionY === 0) return null;
+    if (!anchor) return null;
+    const anchorIsSmooth = Boolean(anchor.smooth);
+    let directionX = offcurve.x - anchor.x;
+    let directionY = offcurve.y - anchor.y;
+    // If a smooth handle starts collapsed on its anchor, recover its ray from
+    // the opposite neighbor across the smooth anchor.
+    if (directionX === 0 && directionY === 0) {
+        if (!anchorIsSmooth) return null;
+        const anchorIndex = prevIsOnCurve ? prevIndex! : nextIndex!;
+        const stepToOpposite = prevIsOnCurve ? -1 : 1;
+        const oppositeIndex = getNeighborNodeIndex(
+            anchorIndex,
+            stepToOpposite,
+            contour.nodes.length,
+            contour.closed
+        );
+        const oppositeNode =
+            oppositeIndex !== null ? contour.nodes[oppositeIndex] : null;
+        if (!oppositeNode) return null;
+        directionX = anchor.x - oppositeNode.x;
+        directionY = anchor.y - oppositeNode.y;
+        if (directionX === 0 && directionY === 0) return null;
+    }
     return {
         anchorX: anchor.x,
         anchorY: anchor.y,
         directionX,
-        directionY
+        directionY,
+        anchorIsSmooth
     };
 }
 
@@ -596,7 +617,9 @@ export function findSmoothHandleTriplet(
     isAnchorMatch: (node: Babelfont.Node) => boolean
 ): {
     offcurve: Babelfont.Node;
+    neighborIndex: number;
     neighborNode: Babelfont.Node;
+    oppositeIndex: number;
     oppositeNode: Babelfont.Node;
 } | null {
     const offcurve = contour.nodes[offcurveIndex];
@@ -620,7 +643,9 @@ export function findSmoothHandleTriplet(
         if (oppositeIndex === null || oppositeIndex === offcurveIndex) continue;
         return {
             offcurve,
+            neighborIndex,
             neighborNode,
+            oppositeIndex,
             oppositeNode: contour.nodes[oppositeIndex]
         };
     }
@@ -697,7 +722,7 @@ export function snapSmoothHandleTripletToAxis(
     const triplet = findSmoothHandleTriplet(
         contour,
         offcurveIndex,
-        isCurveNode
+        isOnCurveNode
     );
     if (!triplet || !isOffCurveNode(triplet.oppositeNode)) return false;
     return snapSmoothHandlePairToAxis(
@@ -707,6 +732,63 @@ export function snapSmoothHandleTripletToAxis(
         pointerX,
         pointerY
     );
+}
+
+/**
+ * Snap a dragged off-curve handle to horizontal or vertical relative to its
+ * adjacent on-curve anchor. On a smooth curve–curve triplet, also aligns the
+ * opposite handle to the same axis. On a smooth node adjacent to a straight
+ * line, leaves the handle bound to the straight line.
+ */
+export function snapOffCurveHandleToAnchorAxis(
+    contour: EditableContour,
+    offcurveIndex: number,
+    pointerX: number,
+    pointerY: number
+): boolean {
+    const offcurve = contour.nodes[offcurveIndex];
+    if (!isOffCurveNode(offcurve)) return false;
+    const smoothTriplet = findSmoothHandleTriplet(
+        contour,
+        offcurveIndex,
+        isOnCurveNode
+    );
+    if (smoothTriplet) {
+        if (!isOffCurveNode(smoothTriplet.oppositeNode)) return false;
+        return snapSmoothHandlePairToAxis(
+            smoothTriplet.neighborNode,
+            smoothTriplet.offcurve,
+            smoothTriplet.oppositeNode,
+            pointerX,
+            pointerY
+        );
+    }
+    const prevIndex = getNeighborNodeIndex(
+        offcurveIndex,
+        -1,
+        contour.nodes.length,
+        contour.closed
+    );
+    const nextIndex = getNeighborNodeIndex(
+        offcurveIndex,
+        1,
+        contour.nodes.length,
+        contour.closed
+    );
+    const prevNode = prevIndex !== null ? contour.nodes[prevIndex] : null;
+    const nextNode = nextIndex !== null ? contour.nodes[nextIndex] : null;
+    const prevIsOnCurve = isOnCurveNode(prevNode);
+    const nextIsOnCurve = isOnCurveNode(nextNode);
+    if (prevIsOnCurve === nextIsOnCurve) return false;
+    const anchor = prevIsOnCurve ? prevNode : nextNode;
+    if (!anchor) return false;
+    const deltaX = pointerX - anchor.x;
+    const deltaY = pointerY - anchor.y;
+    if (deltaX === 0 && deltaY === 0) return false;
+    const constrained = constrainOffsetToAxis(deltaX, deltaY);
+    offcurve.x = anchor.x + constrained.x;
+    offcurve.y = anchor.y + constrained.y;
+    return true;
 }
 
 export function createContourLookup(
@@ -736,18 +818,21 @@ export function projectAltDragDelta(
     allowPointerFallback: boolean,
     pointerX: number | undefined,
     pointerY: number | undefined,
-    currentDelta: { deltaX: number; deltaY: number }
+    currentDelta: { deltaX: number; deltaY: number },
+    clampNonNegative: boolean = false
 ): { deltaX: number; deltaY: number } {
     if (constrainWithAltModifier) {
-        const projected = projectDeltaOntoDirection(
-            targetX - originX,
-            targetY - originY,
-            directionX,
-            directionY
-        );
+        const directionLengthSquared =
+            directionX * directionX + directionY * directionY;
+        if (!directionLengthSquared) return { deltaX: 0, deltaY: 0 };
+        let scale =
+            ((targetX - originX) * directionX +
+                (targetY - originY) * directionY) /
+            directionLengthSquared;
+        if (clampNonNegative && scale < 0) scale = 0;
         return {
-            deltaX: originX + projected.deltaX - node.x,
-            deltaY: originY + projected.deltaY - node.y
+            deltaX: originX + directionX * scale - node.x,
+            deltaY: originY + directionY * scale - node.y
         };
     }
     if (

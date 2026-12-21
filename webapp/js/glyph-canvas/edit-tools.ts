@@ -93,6 +93,7 @@ export function resolvePointerBadge(options: {
     altKeyPressed: boolean;
     hoveringCuttableNode: boolean;
     hoveringSlideableSmoothNode: boolean;
+    hoveringProportionalNudgeNode?: boolean;
     hoveringOnCurveNode: boolean;
     hoveringCurveSegment: boolean;
     hoveringCommandContinueEndpoint: boolean;
@@ -104,6 +105,13 @@ export function resolvePointerBadge(options: {
         options.hoveringSlideableSmoothNode
     ) {
         return 'slide';
+    }
+    if (
+        options.cmdKeyPressed &&
+        options.altKeyPressed &&
+        options.hoveringProportionalNudgeNode
+    ) {
+        return null;
     }
     if (
         options.cmdKeyPressed &&

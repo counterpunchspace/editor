@@ -1615,11 +1615,102 @@ export function computePenThicknessAdjust(
 }
 
 export interface PenNudgeSegmentSnapshot {
+    anchorIndex: number;
     anchor: { x: number; y: number; smooth?: boolean };
     nearIndex: number;
     nearStart: { x: number; y: number };
     farIndex: number | null;
     farStart: { x: number; y: number } | null;
+}
+
+/**
+ * Capture an adjacent cubic or quadratic curve segment snapshot for
+ * box-proportional (interpolated) curve nudging when the on-curve node at
+ * `nodeIndex` moves. Returns `null` if the neighbor in `dir` is not an
+ * off-curve handle or if the segment cannot resolve a distinct far anchor.
+ */
+export function captureAdjacentCurveNudgeSegment(
+    nodes: ReadonlyArray<{
+        x: number;
+        y: number;
+        nodetype?: string;
+        smooth?: boolean;
+    }>,
+    closed: boolean,
+    nodeIndex: number,
+    dir: -1 | 1
+): PenNudgeSegmentSnapshot | null {
+    const n = nodes.length;
+    if (n < 2) return null;
+    const stepIdx = (base: number, offset: number): number | null => {
+        const idx = base + offset;
+        if (closed) return ((idx % n) + n) % n;
+        return idx >= 0 && idx < n ? idx : null;
+    };
+    const isOff = (nd: { nodetype?: string } | undefined): boolean =>
+        nd?.nodetype === 'OffCurve';
+
+    const i1 = stepIdx(nodeIndex, dir);
+    if (i1 === null || !isOff(nodes[i1])) return null;
+    const i2 = stepIdx(nodeIndex, dir * 2);
+    if (i2 === null) return null;
+    let farIndex: number | null = null;
+    let anchorIndex: number | null = null;
+    if (isOff(nodes[i2])) {
+        farIndex = i2;
+        anchorIndex = stepIdx(nodeIndex, dir * 3);
+    } else {
+        anchorIndex = i2;
+    }
+    if (
+        anchorIndex === null ||
+        anchorIndex === nodeIndex ||
+        isOff(nodes[anchorIndex])
+    ) {
+        return null;
+    }
+    const anc = nodes[anchorIndex];
+    const near = nodes[i1];
+    const far = farIndex !== null ? nodes[farIndex] : null;
+    return {
+        anchorIndex,
+        anchor: {
+            x: anc.x,
+            y: anc.y,
+            smooth: Boolean(anc.smooth)
+        },
+        nearIndex: i1,
+        nearStart: { x: near.x, y: near.y },
+        farIndex,
+        farStart: far ? { x: far.x, y: far.y } : null
+    };
+}
+
+/**
+ * Apply a pre-captured `PenNudgeSegmentSnapshot` to a mutable node array for
+ * a cumulative `(dx, dy)` offset from `movingStart`.
+ */
+export function applyInterpolatedNudgeSegment(
+    nodes: Array<{ x: number; y: number }>,
+    seg: PenNudgeSegmentSnapshot | null,
+    movingStart: { x: number; y: number; smooth?: boolean },
+    dx: number,
+    dy: number
+): void {
+    if (!seg) return;
+    const nudged = computeInterpolatedNudgeHandles(seg, movingStart, dx, dy);
+    const near = nodes[seg.nearIndex];
+    if (near) {
+        near.x = nudged.near.x;
+        near.y = nudged.near.y;
+    }
+    if (seg.farIndex !== null && nudged.far) {
+        const far = nodes[seg.farIndex];
+        if (far) {
+            far.x = nudged.far.x;
+            far.y = nudged.far.y;
+        }
+    }
 }
 
 /**

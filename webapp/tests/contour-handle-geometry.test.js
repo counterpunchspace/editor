@@ -28,6 +28,7 @@ const {
     realignOppositeSmoothHandle,
     realignSmoothHandles,
     realignSmoothHandlesForToggle,
+    snapOffCurveHandleToAnchorAxis,
     snapSmoothHandlePairToAxis,
     snapSmoothHandleTripletToAxis,
     splitPreviewSegment,
@@ -247,7 +248,8 @@ describe('contour-handle-geometry (PM-331)', () => {
             anchorX: 0,
             anchorY: 0,
             directionX: 40,
-            directionY: 0
+            directionY: 0,
+            anchorIsSmooth: false
         });
         expect(getAltAnchorMoveDelta(sharpContour, 0, 12, 34)).toEqual({
             deltaX: 12,
@@ -260,5 +262,93 @@ describe('contour-handle-geometry (PM-331)', () => {
             1
         );
         expect(node.x).toBeCloseTo(0, 6);
+    });
+
+    test('getOffCurveDragConstraintReference supports smooth anchors and zero-length smooth handles', () => {
+        const smoothContour = {
+            closed: true,
+            nodes: [
+                { x: 60, y: 40, nodetype: 'OffCurve' },
+                { x: 100, y: 60, nodetype: 'Curve', smooth: true },
+                { x: 140, y: 80, nodetype: 'OffCurve' },
+                { x: 180, y: 100, nodetype: 'OffCurve' },
+                { x: 200, y: 100, nodetype: 'Curve' }
+            ]
+        };
+        expect(getOffCurveDragConstraintReference(smoothContour, 2)).toEqual({
+            anchorX: 100,
+            anchorY: 60,
+            directionX: 40,
+            directionY: 20,
+            anchorIsSmooth: true
+        });
+
+        // Collapsed (zero-length) handle on a smooth anchor recovers direction
+        // from the opposite handle across the smooth anchor.
+        smoothContour.nodes[2].x = 100;
+        smoothContour.nodes[2].y = 60;
+        expect(getOffCurveDragConstraintReference(smoothContour, 2)).toEqual({
+            anchorX: 100,
+            anchorY: 60,
+            directionX: 40,
+            directionY: 20,
+            anchorIsSmooth: true
+        });
+    });
+
+    test('projectAltDragDelta clamps to anchor when clampNonNegative is true', () => {
+        const handle = { x: 140, y: 60, nodetype: 'OffCurve' };
+        const clamped = projectAltDragDelta(
+            handle,
+            50,
+            90,
+            100,
+            60,
+            40,
+            0,
+            true,
+            false,
+            undefined,
+            undefined,
+            { deltaX: 0, deltaY: 0 },
+            true
+        );
+        expect(handle.x + clamped.deltaX).toBeCloseTo(100, 6);
+        expect(handle.y + clamped.deltaY).toBeCloseTo(60, 6);
+    });
+
+    test('snapOffCurveHandleToAnchorAxis snaps smooth triplets and corner handles, skips straight-line smooth', () => {
+        const cornerContour = {
+            closed: false,
+            nodes: [
+                { x: 100, y: 100, nodetype: 'Move', smooth: false },
+                { x: 130, y: 120, nodetype: 'OffCurve' },
+                { x: 180, y: 120, nodetype: 'OffCurve' },
+                { x: 200, y: 100, nodetype: 'Curve', smooth: false }
+            ]
+        };
+        expect(snapOffCurveHandleToAnchorAxis(cornerContour, 1, 160, 115)).toBe(
+            true
+        );
+        expect(cornerContour.nodes[1]).toMatchObject({ x: 160, y: 100 });
+        expect(snapOffCurveHandleToAnchorAxis(cornerContour, 1, 110, 170)).toBe(
+            true
+        );
+        expect(cornerContour.nodes[1]).toMatchObject({ x: 100, y: 170 });
+
+        const lineSmoothContour = {
+            closed: false,
+            nodes: [
+                { x: 0, y: 0, nodetype: 'Move', smooth: false },
+                { x: 60, y: 60, nodetype: 'Line', smooth: true },
+                { x: 90, y: 90, nodetype: 'OffCurve' },
+                { x: 120, y: 90, nodetype: 'OffCurve' },
+                { x: 150, y: 60, nodetype: 'Curve', smooth: false }
+            ]
+        };
+        expect(
+            snapOffCurveHandleToAnchorAxis(lineSmoothContour, 2, 120, 60)
+        ).toBe(false);
+        expect(lineSmoothContour.nodes[2]).toMatchObject({ x: 90, y: 90 });
     });
 });

@@ -48,6 +48,7 @@ import {
     realignSmoothHandles,
     realignSmoothHandlesForToggle,
     resolveSmoothAnchorHandles,
+    snapOffCurveHandleToAnchorAxis,
     snapSmoothHandlePairToAxis,
     snapSmoothHandleTripletToAxis,
     snapToggleSmoothedTripletToAxisWhenEligible,
@@ -107,6 +108,8 @@ import {
     type PenPointData,
     MAX_PEN_ANGLE_DEG,
     PEN_TENSION_BASE_SCREEN_PX,
+    applyInterpolatedNudgeSegment,
+    captureAdjacentCurveNudgeSegment,
     clampPenTension,
     computeCenterTripletShift,
     computeCornerCutDrag,
@@ -856,6 +859,7 @@ export class OutlineEditor {
         anchorY: number;
         directionX: number;
         directionY: number;
+        anchorIsSmooth: boolean;
     } | null = null;
     private _smoothOnCurveAltDragConstraint: {
         contourIndex: number;
@@ -864,6 +868,28 @@ export class OutlineEditor {
         linePointY: number;
         directionX: number;
         directionY: number;
+    } | null = null;
+    private _pendingAltDuplicateDrag: {
+        sourceShapeIndices: number[];
+        duplicated: boolean;
+        totalDeltaX: number;
+        totalDeltaY: number;
+    } | null = null;
+    private _lastResizePointerClient: {
+        clientX: number;
+        clientY: number;
+    } | null = null;
+    private _proportionalNudgeDrag: {
+        totalDeltaX: number;
+        totalDeltaY: number;
+        entries: Array<{
+            contourIndex: number;
+            nodeIndex: number;
+            startPos: { x: number; y: number; smooth?: boolean };
+            prevSeg: PenNudgeSegmentSnapshot | null;
+            nextSeg: PenNudgeSegmentSnapshot | null;
+            rigidHandles: Array<{ nodeIndex: number; x: number; y: number }>;
+        }>;
     } | null = null;
     hoveredTransientAnchor: TransientAnchor | null = null;
     selectedTransientAnchor: TransientAnchor | null = null;
@@ -10766,6 +10792,9 @@ export class OutlineEditor {
                 hoveringSlideableSmoothNode: this.hoveredPointIndex
                     ? this.canSlideSmoothPointOnCurve(this.hoveredPointIndex)
                     : false,
+                hoveringProportionalNudgeNode: this.hoveredPointIndex
+                    ? this.canProportionalNudgePoint(this.hoveredPointIndex)
+                    : false,
                 hoveringOnCurveNode: this.isHoveredOnCurveNode(),
                 hoveringCurveSegment:
                     this.hoveredPathSegment?.type === 'cubic' ||
@@ -11433,40 +11462,74 @@ export class OutlineEditor {
             this.selectedSidebearingHandle = null;
             this.selectedTransientAnchor = null;
             const hoveredPoint = this.hoveredPointIndex;
-            // Cmd+Alt slides a smooth node along the combined curve. Cut is
-            // Cmd without Alt, so a held Alt must win even when the click
-            // event itself omits altKey.
-            if (
-                this.isCommandAltPointer(e) &&
-                this.canSlideSmoothPointOnCurve(hoveredPoint)
-            ) {
-                this.selectedPoints = [{ ...hoveredPoint }];
-                this.selectedAnchors = [];
-                this.selectedComponents = [];
-                this.isDraggingPoint = true;
-                this.isSlidingSmoothPointAlongCurve = true;
-                this._metricsKeyInteractionSide = null;
-                this.lastPointDragShiftKey = e.shiftKey;
-                this._pointDragPreserveHandlePositions = false;
-                this.beginPointerDragTransaction(e, {
-                    dragType: 'slide-point',
-                    label: 'Move point along curve',
-                    compileChangeSource: 'mouse-drag-outline',
-                    preDragDesc: this._buildNodeDesc()
-                });
-                return;
-            }
-            if (
-                this.isPlainCommandPointer(e) &&
-                this.cutPathAtNode(hoveredPoint)
-            )
-                return;
             const existingIndex = this.selectedPoints.findIndex(
                 (p) =>
                     p.contourIndex === hoveredPoint.contourIndex &&
                     p.nodeIndex === hoveredPoint.nodeIndex
             );
             const isInSelection = existingIndex >= 0;
+            // Cmd+Alt: proportional curve nudge for multi-node selections or
+            // non-slideable curve-adjacent on-curve nodes; slides a single
+            // smooth node between two curves along the combined curve.
+            if (this.isCommandAltPointer(e)) {
+                if (
+                    isInSelection &&
+                    this.selectedPoints.length > 1 &&
+                    this._captureProportionalNudgeDrag(this.selectedPoints)
+                ) {
+                    this.isDraggingPoint = true;
+                    this._metricsKeyInteractionSide = null;
+                    this._pointDragDeltaX = 0;
+                    this.lastPointDragShiftKey = e.shiftKey;
+                    this._pointDragPreserveHandlePositions = false;
+                    this.beginPointerDragTransaction(e, {
+                        dragType: 'point',
+                        label: 'Nudge curve',
+                        compileChangeSource: 'mouse-drag-outline',
+                        preDragDesc: this._buildNodeDesc()
+                    });
+                    return;
+                }
+                if (this.canSlideSmoothPointOnCurve(hoveredPoint)) {
+                    this.selectedPoints = [{ ...hoveredPoint }];
+                    this.selectedAnchors = [];
+                    this.selectedComponents = [];
+                    this.isDraggingPoint = true;
+                    this.isSlidingSmoothPointAlongCurve = true;
+                    this._metricsKeyInteractionSide = null;
+                    this.lastPointDragShiftKey = e.shiftKey;
+                    this._pointDragPreserveHandlePositions = false;
+                    this.beginPointerDragTransaction(e, {
+                        dragType: 'slide-point',
+                        label: 'Move point along curve',
+                        compileChangeSource: 'mouse-drag-outline',
+                        preDragDesc: this._buildNodeDesc()
+                    });
+                    return;
+                }
+                if (this._captureProportionalNudgeDrag([hoveredPoint])) {
+                    this.selectedPoints = [{ ...hoveredPoint }];
+                    this.selectedAnchors = [];
+                    this.selectedComponents = [];
+                    this.isDraggingPoint = true;
+                    this._metricsKeyInteractionSide = null;
+                    this._pointDragDeltaX = 0;
+                    this.lastPointDragShiftKey = e.shiftKey;
+                    this._pointDragPreserveHandlePositions = false;
+                    this.beginPointerDragTransaction(e, {
+                        dragType: 'point',
+                        label: 'Nudge curve',
+                        compileChangeSource: 'mouse-drag-outline',
+                        preDragDesc: this._buildNodeDesc()
+                    });
+                    return;
+                }
+            }
+            if (
+                this.isPlainCommandPointer(e) &&
+                this.cutPathAtNode(hoveredPoint)
+            )
+                return;
             const currentDrawingData = this.getCurrentDrawingDataFromStack();
             const contour = getEditableContour(
                 currentDrawingData?.shapes?.[hoveredPoint.contourIndex]
@@ -11531,6 +11594,7 @@ export class OutlineEditor {
                 this._pointDragPreserveHandlePositions = false;
                 this._captureSmoothOnCurveAltDragConstraint();
                 this._captureOffCurveAltDragConstraint();
+                this._capturePendingAltDuplicateDrag(e);
                 this.beginPointerDragTransaction(e, {
                     dragType: 'point',
                     label: 'Drag point',
@@ -11561,6 +11625,7 @@ export class OutlineEditor {
                     this.isDraggingComponent = true;
                     this._metricsKeyInteractionSide = null;
                     this._componentDragDeltaX = 0;
+                    this._capturePendingAltDuplicateDrag(e);
                     this.beginPointerDragTransaction(e, {
                         dragType: 'component',
                         label: 'Drag component',
@@ -13063,6 +13128,227 @@ export class OutlineEditor {
         );
     }
     /**
+     * Re-evaluate an active single off-curve handle drag immediately when
+     * Shift is pressed or released mid-drag.
+     */
+    private _applyCurrentShiftHandleConstraintState(): void {
+        if (
+            !this.isDraggingPoint ||
+            this.isSlidingSmoothPointAlongCurve ||
+            this.altKeyPressed ||
+            this.selectedPoints.length !== 1
+        )
+            return;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (!currentDrawingData?.shapes) return;
+        const { contourIndex, nodeIndex } = this.selectedPoints[0];
+        const contour = getEditableContour(
+            currentDrawingData.shapes[contourIndex]
+        );
+        const node = contour?.nodes[nodeIndex];
+        if (!contour || !node || !isOffCurveNode(node)) return;
+        const { glyphX, glyphY } = this.transformMouseToComponentSpace();
+        const beforeX = node.x;
+        const beforeY = node.y;
+        if (this.shiftKeyPressed) {
+            snapOffCurveHandleToAnchorAxis(contour, nodeIndex, glyphX, glyphY);
+        } else {
+            node.x = Math.round(glyphX);
+            node.y = Math.round(glyphY);
+            realignOppositeSmoothHandle(contour, nodeIndex);
+        }
+        const appliedDeltaX = node.x - beforeX;
+        const appliedDeltaY = node.y - beforeY;
+        if (appliedDeltaX !== 0 || appliedDeltaY !== 0) {
+            this._hasMoved = true;
+            this.updatePointDragDeltaX(appliedDeltaX);
+            this.applyMetricsKeysToCurrentEditedDrawing();
+        }
+        this.lastGlyphX = glyphX;
+        this.lastGlyphY = glyphY;
+    }
+    /**
+     * Arm Alt/Option+drag duplication when dragging components or complete
+     * contours (never partial node selections, which use Alt for handle lock /
+     * moving nodes without handles).
+     */
+    private _capturePendingAltDuplicateDrag(e: MouseEvent): void {
+        this._pendingAltDuplicateDrag = null;
+        if (!e.altKey || e.metaKey || e.ctrlKey) return;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (!currentDrawingData?.shapes?.length) return;
+        const sourceIndices = new Set<number>();
+        if (this.isDraggingComponent) {
+            for (const compIndex of this.selectedComponents) {
+                const shape = currentDrawingData.shapes[compIndex];
+                if (
+                    Number.isInteger(compIndex) &&
+                    shape &&
+                    ('reference' in shape || 'Component' in shape)
+                ) {
+                    sourceIndices.add(compIndex);
+                }
+            }
+        } else if (this.isDraggingPoint) {
+            const pointsByContour = new Map<number, Set<number>>();
+            for (const pt of this.selectedPoints) {
+                let set = pointsByContour.get(pt.contourIndex);
+                if (!set) {
+                    set = new Set<number>();
+                    pointsByContour.set(pt.contourIndex, set);
+                }
+                set.add(pt.nodeIndex);
+            }
+            if (pointsByContour.size === 0) return;
+            for (const [contourIndex, selectedSet] of pointsByContour) {
+                const contour = getEditableContour(
+                    currentDrawingData.shapes[contourIndex]
+                );
+                if (!contour || contour.nodes.length < 2) return;
+                let onCurveCount = 0;
+                for (let i = 0; i < contour.nodes.length; i++) {
+                    if (!isOnCurveNode(contour.nodes[i])) continue;
+                    onCurveCount++;
+                    if (!selectedSet.has(i)) return;
+                }
+                if (onCurveCount < 2) return;
+                sourceIndices.add(contourIndex);
+            }
+            for (const compIndex of this.selectedComponents) {
+                const shape = currentDrawingData.shapes[compIndex];
+                if (
+                    Number.isInteger(compIndex) &&
+                    shape &&
+                    ('reference' in shape || 'Component' in shape)
+                ) {
+                    sourceIndices.add(compIndex);
+                }
+            }
+        }
+        if (sourceIndices.size === 0) return;
+        this._pendingAltDuplicateDrag = {
+            sourceShapeIndices: [...sourceIndices].sort((a, b) => a - b),
+            duplicated: false,
+            totalDeltaX: 0,
+            totalDeltaY: 0
+        };
+    }
+    /**
+     * Materialize the Alt/Option+drag duplicate on the first drag movement so
+     * a plain Alt+click never creates stray copies. Originals stay in place
+     * while the selection switches to the newly appended duplicates.
+     */
+    private _materializePendingAltDuplicateDrag(): boolean {
+        const pending = this._pendingAltDuplicateDrag;
+        if (!pending || pending.duplicated) return false;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const currentDrawingModel = this.getCurrentDrawingModel();
+        if (!currentDrawingData?.shapes || !currentDrawingModel) return false;
+        if (!this.checkOutlineWriteAllowed('Duplicate selection')) {
+            this._pendingAltDuplicateDrag = null;
+            return false;
+        }
+        const indexMap = new Map<number, number>();
+        withSuppressedModelRecording(() => {
+            for (const sourceIndex of pending.sourceShapeIndices) {
+                const rawShape = currentDrawingData.shapes?.[sourceIndex];
+                const modelShape = currentDrawingModel.shapes?.[sourceIndex];
+                if (!rawShape || !modelShape) continue;
+                const shapesBefore = currentDrawingData.shapes!.length;
+                const clonedForModel = cloneJsonValue(
+                    modelShape.toJSON()
+                ) as Babelfont.Shape;
+                const addedShape = currentDrawingModel.addShape(clonedForModel);
+                if (currentDrawingData.shapes!.length === shapesBefore) {
+                    const clonedForData = cloneJsonValue(
+                        addedShape.toJSON()
+                    ) as Babelfont.Shape;
+                    currentDrawingData.shapes!.push(clonedForData);
+                }
+                const newIndex = currentDrawingData.shapes!.length - 1;
+                indexMap.set(sourceIndex, newIndex);
+            }
+        });
+        if (indexMap.size === 0) {
+            this._pendingAltDuplicateDrag = null;
+            return false;
+        }
+        // Remap selection onto the newly duplicated shapes.
+        const nextPoints: Point[] = [];
+        for (const [sourceIndex, newIndex] of indexMap) {
+            const contour = getEditableContour(
+                currentDrawingData.shapes[newIndex]
+            );
+            if (!contour) continue;
+            for (
+                let nodeIndex = 0;
+                nodeIndex < contour.nodes.length;
+                nodeIndex++
+            ) {
+                nextPoints.push({ contourIndex: newIndex, nodeIndex });
+            }
+        }
+        if (nextPoints.length > 0) this.selectedPoints = nextPoints;
+        this.selectedComponents = this.selectedComponents.map(
+            (idx) => indexMap.get(idx) ?? idx
+        );
+        // Clear single-node Alt constraints so duplicated contours drag rigidly.
+        this._pointDragPreserveHandlePositions = false;
+        this._smoothOnCurveAltDragConstraint = null;
+        this._offCurveAltDragConstraint = null;
+        pending.duplicated = true;
+        return true;
+    }
+    /**
+     * Duplicate the source shapes into every linked drawing and offset them by
+     * the same drag delta so they do not sit obscured on top of existing shapes.
+     */
+    private _propagateAltDuplicateToLinkedDrawings(
+        sourceShapeIndices: number[],
+        deltaX: number,
+        deltaY: number
+    ): void {
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx || !ctx.linkedDrawings.length) return;
+        withSuppressedModelRecording(() => {
+            for (const linkedDrawing of ctx.linkedDrawings) {
+                for (const sourceIndex of sourceShapeIndices) {
+                    const sourceShape = linkedDrawing.shapes?.[sourceIndex];
+                    if (!sourceShape) continue;
+                    const cloned = cloneJsonValue(
+                        sourceShape.toJSON()
+                    ) as Babelfont.Shape;
+                    if (
+                        'nodes' in cloned &&
+                        Array.isArray((cloned as Babelfont.Path).nodes)
+                    ) {
+                        for (const node of (cloned as Babelfont.Path).nodes) {
+                            node.x += deltaX;
+                            node.y += deltaY;
+                        }
+                    } else if ('reference' in cloned) {
+                        const comp = cloned as Babelfont.Component & {
+                            transform?: number[] | Babelfont.DecomposedAffine;
+                        };
+                        if (!comp.transform) {
+                            comp.transform = identityDecomposed();
+                        }
+                        if (Array.isArray(comp.transform)) {
+                            comp.transform[4] += deltaX;
+                            comp.transform[5] += deltaY;
+                        } else {
+                            if (!comp.transform.translation)
+                                comp.transform.translation = [0, 0];
+                            comp.transform.translation[0] += deltaX;
+                            comp.transform.translation[1] += deltaY;
+                        }
+                    }
+                    linkedDrawing.addShape(cloned);
+                }
+            }
+        });
+    }
+    /**
      * Compute snap-adjusted deltas for a point drag frame.
      *
      * Uses the absolute offset from drag-start (tracked with _snapDragStart*)
@@ -13242,11 +13528,20 @@ export class OutlineEditor {
             preDragDesc: this.buildSelectionResizeDescription(bounds)
         });
     }
-    private handleSelectionResizeDrag(e: MouseEvent): void {
+    private handleSelectionResizeDrag(e: {
+        clientX: number;
+        clientY: number;
+        shiftKey: boolean;
+        altKey: boolean;
+    }): void {
         const snapshot = this.selectionResizeSnapshot;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!snapshot || !currentDrawingData) return;
+        this._lastResizePointerClient = {
+            clientX: e.clientX,
+            clientY: e.clientY
+        };
         const rect = this.canvas!.getBoundingClientRect();
         this.glyphCanvas.mouseX = e.clientX - rect.left;
         this.glyphCanvas.mouseY = e.clientY - rect.top;
@@ -13256,38 +13551,61 @@ export class OutlineEditor {
         const actualGlyphY =
             glyphY - (snapshot.handle.y - snapshot.handle.actualY);
         const startBounds = snapshot.bounds;
+        const scaleFromCenter = e.altKey;
+        const lockAspectRatio = e.shiftKey;
         const widthDenominator = startBounds.maxX - startBounds.minX;
         const heightDenominator = startBounds.maxY - startBounds.minY;
         const fixedX =
-            snapshot.handle.xRole === 1
-                ? startBounds.minX
-                : snapshot.handle.xRole === -1
-                  ? startBounds.maxX
-                  : startBounds.centerX;
+            scaleFromCenter || snapshot.handle.xRole === 0
+                ? startBounds.centerX
+                : snapshot.handle.xRole === 1
+                  ? startBounds.minX
+                  : startBounds.maxX;
         const fixedY =
-            snapshot.handle.yRole === 1
-                ? startBounds.minY
-                : snapshot.handle.yRole === -1
-                  ? startBounds.maxY
-                  : startBounds.centerY;
+            scaleFromCenter || snapshot.handle.yRole === 0
+                ? startBounds.centerY
+                : snapshot.handle.yRole === 1
+                  ? startBounds.minY
+                  : startBounds.maxY;
+        const xSpan = scaleFromCenter ? widthDenominator / 2 : widthDenominator;
+        const ySpan = scaleFromCenter
+            ? heightDenominator / 2
+            : heightDenominator;
         const degenerateX =
-            snapshot.handle.xRole !== 0 &&
-            Math.abs(widthDenominator) < 0.000001;
+            snapshot.handle.xRole !== 0 && Math.abs(xSpan) < 0.000001;
         const degenerateY =
-            snapshot.handle.yRole !== 0 &&
-            Math.abs(heightDenominator) < 0.000001;
-        const scaleX =
+            snapshot.handle.yRole !== 0 && Math.abs(ySpan) < 0.000001;
+        let scaleX =
             snapshot.handle.xRole === 0 || degenerateX
                 ? 1
                 : snapshot.handle.xRole === 1
-                  ? (actualGlyphX - fixedX) / widthDenominator
-                  : (fixedX - actualGlyphX) / widthDenominator;
-        const scaleY =
+                  ? (actualGlyphX - fixedX) / xSpan
+                  : (fixedX - actualGlyphX) / xSpan;
+        let scaleY =
             snapshot.handle.yRole === 0 || degenerateY
                 ? 1
                 : snapshot.handle.yRole === 1
-                  ? (actualGlyphY - fixedY) / heightDenominator
-                  : (fixedY - actualGlyphY) / heightDenominator;
+                  ? (actualGlyphY - fixedY) / ySpan
+                  : (fixedY - actualGlyphY) / ySpan;
+        if (lockAspectRatio) {
+            if (
+                snapshot.handle.xRole !== 0 &&
+                snapshot.handle.yRole !== 0 &&
+                !degenerateX &&
+                !degenerateY
+            ) {
+                const uniformMagnitude =
+                    Math.abs(scaleX - 1) >= Math.abs(scaleY - 1)
+                        ? Math.abs(scaleX)
+                        : Math.abs(scaleY);
+                scaleX = (scaleX < 0 ? -1 : 1) * uniformMagnitude;
+                scaleY = (scaleY < 0 ? -1 : 1) * uniformMagnitude;
+            } else if (snapshot.handle.xRole === 0 && !degenerateY) {
+                scaleX = Math.abs(scaleY);
+            } else if (snapshot.handle.yRole === 0 && !degenerateX) {
+                scaleY = Math.abs(scaleX);
+            }
+        }
         const translateX =
             snapshot.handle.xRole === 0 || !degenerateX
                 ? 0
@@ -13581,24 +13899,80 @@ export class OutlineEditor {
         // Track whether any actual movement occurred (to avoid spurious undo entries)
         if (effectiveDeltaX !== 0 || effectiveDeltaY !== 0)
             this._hasMoved = true;
+        // Materialize Alt/Option+drag duplication on the first real movement
+        // so originals stay put and the newly created copies follow the pointer.
+        if (
+            this._pendingAltDuplicateDrag &&
+            !this._pendingAltDuplicateDrag.duplicated &&
+            (this.isDraggingComponent
+                ? deltaX !== 0 || deltaY !== 0
+                : effectiveDeltaX !== 0 || effectiveDeltaY !== 0)
+        ) {
+            this._materializePendingAltDuplicateDrag();
+        }
+        const isAltDuplicatingDrag = Boolean(
+            this._pendingAltDuplicateDrag?.duplicated
+        );
+        if (isAltDuplicatingDrag && this._pendingAltDuplicateDrag) {
+            this._pendingAltDuplicateDrag.totalDeltaX += this
+                .isDraggingComponent
+                ? deltaX
+                : effectiveDeltaX;
+            this._pendingAltDuplicateDrag.totalDeltaY += this
+                .isDraggingComponent
+                ? deltaY
+                : effectiveDeltaY;
+        }
         // Update all selected items
         this._updateDraggedGuide(deltaX, deltaY);
         this._updateDraggedComponents(deltaX, deltaY);
         if (this.isSlidingSmoothPointAlongCurve) {
             if (this.slideSelectedSmoothPointAlongCurve(glyphX, glyphY))
                 this._hasMoved = true;
+        } else if (this._proportionalNudgeDrag) {
+            this._applyProportionalNudgeDragDelta(
+                effectiveDeltaX,
+                effectiveDeltaY
+            );
+            this.updatePointDragDeltaX(effectiveDeltaX);
         } else {
+            const snapHandleToAxis =
+                e.shiftKey && !e.altKey && !isAltDuplicatingDrag;
+            const singleHandleBefore =
+                snapHandleToAxis && this.selectedPoints.length === 1
+                    ? (() => {
+                          const pt = this.selectedPoints[0];
+                          const c = getEditableContour(
+                              this.getCurrentDrawingDataFromStack()?.shapes?.[
+                                  pt.contourIndex
+                              ]
+                          );
+                          const n = c?.nodes?.[pt.nodeIndex];
+                          return n && isOffCurveNode(n)
+                              ? { x: n.x, y: n.y, node: n }
+                              : null;
+                      })()
+                    : null;
             this._updateDraggedPoints(
                 effectiveDeltaX,
                 effectiveDeltaY,
-                this._pointDragPreserveHandlePositions ||
-                    (e.altKey && !this._smoothOnCurveAltDragConstraint),
-                false,
-                glyphX,
-                glyphY,
-                e.altKey,
+                isAltDuplicatingDrag
+                    ? false
+                    : this._pointDragPreserveHandlePositions ||
+                          (e.altKey && !this._smoothOnCurveAltDragConstraint),
+                snapHandleToAxis,
+                snapHandleToAxis ? rawPointer.glyphX : glyphX,
+                snapHandleToAxis ? rawPointer.glyphY : glyphY,
+                isAltDuplicatingDrag ? false : e.altKey,
                 false
             );
+            if (
+                singleHandleBefore &&
+                (singleHandleBefore.node.x !== singleHandleBefore.x ||
+                    singleHandleBefore.node.y !== singleHandleBefore.y)
+            ) {
+                this._hasMoved = true;
+            }
             this.updatePointDragDeltaX(effectiveDeltaX);
         }
         this._updateDraggedAnchors(effectiveDeltaX, effectiveDeltaY);
@@ -13784,6 +14158,9 @@ export class OutlineEditor {
         this._hasMoved = false;
         this._preDragDesc = null;
         this.selectionResizeSnapshot = null;
+        this._lastResizePointerClient = null;
+        this._pendingAltDuplicateDrag = null;
+        this._proportionalNudgeDrag = null;
         this.resetDragTeardownFlags();
         this.hoveredResizeHandle = null;
         this._resetDragInteractionState(true);
@@ -14183,8 +14560,12 @@ export class OutlineEditor {
         this._pointDragPreserveHandlePositions = false;
         this._offCurveAltDragConstraint = null;
         this._smoothOnCurveAltDragConstraint = null;
+        const altDuplicateDrag = this._pendingAltDuplicateDrag;
+        this._pendingAltDuplicateDrag = null;
+        this._proportionalNudgeDrag = null;
         const selectionResizeSnapshot = this.selectionResizeSnapshot;
         this.selectionResizeSnapshot = null;
+        this._lastResizePointerClient = null;
         this.resetDragGestureState();
         this._lastDragSaveTime = 0;
         this._lastPropertyPanelUpdateTime = 0;
@@ -14464,7 +14845,23 @@ export class OutlineEditor {
                                                       .side
                                               )
                                             : 'Drag';
-                        if (
+                        if (altDuplicateDrag?.duplicated) {
+                            this._propagateAltDuplicateToLinkedDrawings(
+                                altDuplicateDrag.sourceShapeIndices,
+                                altDuplicateDrag.totalDeltaX,
+                                altDuplicateDrag.totalDeltaY
+                            );
+                            this.commitStructuralOutlineChange(
+                                'Duplicate selection',
+                                {
+                                    reuseTransaction: true,
+                                    layerTargets:
+                                        this.getCurrentGlyphStructuralDrawingTargets(),
+                                    compileChangeSource: 'mouse-drag-outline'
+                                }
+                            );
+                            syncedToYDoc = true;
+                        } else if (
                             isNoOpDragByDescription &&
                             !hasMetricsKeySideChange
                         ) {
@@ -16040,6 +16437,14 @@ export class OutlineEditor {
             this._applyCurrentSmoothOnCurveAltConstraintState();
             this._applyCurrentOffCurveAltConstraintState();
         }
+        if (this.isResizingSelection && this._lastResizePointerClient) {
+            this.handleSelectionResizeDrag({
+                clientX: this._lastResizePointerClient.clientX,
+                clientY: this._lastResizePointerClient.clientY,
+                shiftKey: this.shiftKeyPressed,
+                altKey: this.altKeyPressed
+            });
+        }
         if (!pressed) {
             this.hoveredCommandCurvePreview = null;
             this.finalizePendingCommandPathEdit();
@@ -16050,6 +16455,17 @@ export class OutlineEditor {
     setShiftKeyPressed(pressed: boolean): void {
         if (this.shiftKeyPressed === pressed) return;
         this.shiftKeyPressed = pressed;
+        if (this.isDraggingPoint && !this.isSlidingSmoothPointAlongCurve) {
+            this._applyCurrentShiftHandleConstraintState();
+        }
+        if (this.isResizingSelection && this._lastResizePointerClient) {
+            this.handleSelectionResizeDrag({
+                clientX: this._lastResizePointerClient.clientX,
+                clientY: this._lastResizePointerClient.clientY,
+                shiftKey: this.shiftKeyPressed,
+                altKey: this.altKeyPressed
+            });
+        }
         if (this.active && !this.isPreviewMode) {
             if (this.isPenEditModifier()) {
                 this.updateHoveredPenEditTarget();
@@ -16556,65 +16972,21 @@ export class OutlineEditor {
             let startNextSeg: PenNudgeSegmentSnapshot | null = null;
             if (pRec && skeletonNodeIndex !== null) {
                 const nodes = pRec.nodes;
-                const n = nodes.length;
                 const closedPath = Boolean(pRec.closed);
                 const nd = nodes[skeletonNodeIndex];
                 startNodePos = { x: nd.x, y: nd.y, smooth: Boolean(nd.smooth) };
-
-                const stepIdx = (
-                    base: number,
-                    offset: number
-                ): number | null => {
-                    const idx = base + offset;
-                    if (closedPath) return ((idx % n) + n) % n;
-                    return idx >= 0 && idx < n ? idx : null;
-                };
-
-                const captureAdjSeg = (
-                    dir: -1 | 1
-                ): PenNudgeSegmentSnapshot | null => {
-                    const i1 = stepIdx(skeletonNodeIndex, dir);
-                    if (
-                        i1 === null ||
-                        !isOffCurveNodeType(nodes[i1].nodetype)
-                    ) {
-                        return null;
-                    }
-                    const i2 = stepIdx(skeletonNodeIndex, dir * 2);
-                    if (i2 === null) return null;
-                    let farIndex: number | null = null;
-                    let anchorIdx: number | null = null;
-                    if (isOffCurveNodeType(nodes[i2].nodetype)) {
-                        farIndex = i2;
-                        anchorIdx = stepIdx(skeletonNodeIndex, dir * 3);
-                    } else {
-                        anchorIdx = i2;
-                    }
-                    if (
-                        anchorIdx === null ||
-                        anchorIdx === skeletonNodeIndex ||
-                        isOffCurveNodeType(nodes[anchorIdx].nodetype)
-                    ) {
-                        return null;
-                    }
-                    const anc = nodes[anchorIdx];
-                    const near = nodes[i1];
-                    const far = farIndex !== null ? nodes[farIndex] : null;
-                    return {
-                        anchor: {
-                            x: anc.x,
-                            y: anc.y,
-                            smooth: Boolean(anc.smooth)
-                        },
-                        nearIndex: i1,
-                        nearStart: { x: near.x, y: near.y },
-                        farIndex,
-                        farStart: far ? { x: far.x, y: far.y } : null
-                    };
-                };
-
-                startPrevSeg = captureAdjSeg(-1);
-                startNextSeg = captureAdjSeg(1);
+                startPrevSeg = captureAdjacentCurveNudgeSegment(
+                    nodes,
+                    closedPath,
+                    skeletonNodeIndex,
+                    -1
+                );
+                startNextSeg = captureAdjacentCurveNudgeSegment(
+                    nodes,
+                    closedPath,
+                    skeletonNodeIndex,
+                    1
+                );
             }
 
             const startInnerFoldLimit = pRec
@@ -16835,31 +17207,20 @@ export class OutlineEditor {
                     nd.x = drag.startNodePos.x + dx;
                     nd.y = drag.startNodePos.y + dy;
                 }
-                const applySegNudge = (
-                    seg: PenNudgeSegmentSnapshot | null
-                ): void => {
-                    if (!seg || !drag.startNodePos) return;
-                    const nudged = computeInterpolatedNudgeHandles(
-                        seg,
-                        drag.startNodePos,
-                        dx,
-                        dy
-                    );
-                    const near = pRec.nodes[seg.nearIndex];
-                    if (near) {
-                        near.x = nudged.near.x;
-                        near.y = nudged.near.y;
-                    }
-                    if (seg.farIndex !== null && nudged.far) {
-                        const far = pRec.nodes[seg.farIndex];
-                        if (far) {
-                            far.x = nudged.far.x;
-                            far.y = nudged.far.y;
-                        }
-                    }
-                };
-                applySegNudge(drag.startPrevSeg);
-                applySegNudge(drag.startNextSeg);
+                applyInterpolatedNudgeSegment(
+                    pRec.nodes,
+                    drag.startPrevSeg,
+                    drag.startNodePos,
+                    dx,
+                    dy
+                );
+                applyInterpolatedNudgeSegment(
+                    pRec.nodes,
+                    drag.startNextSeg,
+                    drag.startNodePos,
+                    dx,
+                    dy
+                );
             };
 
             if (drag.part === 'tensionIn' || drag.part === 'tensionOut') {
@@ -19540,6 +19901,166 @@ export class OutlineEditor {
             return shape.asPath();
         return null;
     }
+    private canProportionalNudgePoint(point: Point): boolean {
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        const contour = getEditableContour(
+            currentDrawingData?.shapes?.[point.contourIndex]
+        );
+        const node = contour?.nodes?.[point.nodeIndex];
+        if (!contour || !node || !isOnCurveNode(node)) return false;
+        return Boolean(
+            captureAdjacentCurveNudgeSegment(
+                contour.nodes,
+                contour.closed,
+                point.nodeIndex,
+                -1
+            ) ||
+            captureAdjacentCurveNudgeSegment(
+                contour.nodes,
+                contour.closed,
+                point.nodeIndex,
+                1
+            )
+        );
+    }
+    private _captureProportionalNudgeDrag(points: Point[]): boolean {
+        this._proportionalNudgeDrag = null;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (!currentDrawingData?.shapes?.length || !points.length) return false;
+        const getContourData = createContourLookup(currentDrawingData.shapes);
+        const selectedOnCurveKeys = new Set<string>();
+        const onCurvePoints: Point[] = [];
+        for (const pt of points) {
+            const contour = getContourData(pt.contourIndex);
+            const node = contour?.nodes?.[pt.nodeIndex];
+            if (!contour || !node || !isOnCurveNode(node)) continue;
+            const key = `${pt.contourIndex}:${pt.nodeIndex}`;
+            if (selectedOnCurveKeys.has(key)) continue;
+            selectedOnCurveKeys.add(key);
+            onCurvePoints.push({ ...pt });
+        }
+        if (onCurvePoints.length === 0) return false;
+        let hasAnyCurveSegment = false;
+        const entries: NonNullable<
+            OutlineEditor['_proportionalNudgeDrag']
+        >['entries'] = [];
+        for (const pt of onCurvePoints) {
+            const contour = getContourData(pt.contourIndex)!;
+            const node = contour.nodes[pt.nodeIndex];
+            const rawPrev = captureAdjacentCurveNudgeSegment(
+                contour.nodes,
+                contour.closed,
+                pt.nodeIndex,
+                -1
+            );
+            const rawNext = captureAdjacentCurveNudgeSegment(
+                contour.nodes,
+                contour.closed,
+                pt.nodeIndex,
+                1
+            );
+            const rigidHandles: Array<{
+                nodeIndex: number;
+                x: number;
+                y: number;
+            }> = [];
+            let prevSeg: PenNudgeSegmentSnapshot | null = null;
+            if (rawPrev) {
+                if (
+                    selectedOnCurveKeys.has(
+                        `${pt.contourIndex}:${rawPrev.anchorIndex}`
+                    )
+                ) {
+                    rigidHandles.push({
+                        nodeIndex: rawPrev.nearIndex,
+                        x: rawPrev.nearStart.x,
+                        y: rawPrev.nearStart.y
+                    });
+                } else {
+                    prevSeg = rawPrev;
+                    hasAnyCurveSegment = true;
+                }
+            }
+            let nextSeg: PenNudgeSegmentSnapshot | null = null;
+            if (rawNext) {
+                if (
+                    selectedOnCurveKeys.has(
+                        `${pt.contourIndex}:${rawNext.anchorIndex}`
+                    )
+                ) {
+                    rigidHandles.push({
+                        nodeIndex: rawNext.nearIndex,
+                        x: rawNext.nearStart.x,
+                        y: rawNext.nearStart.y
+                    });
+                } else {
+                    nextSeg = rawNext;
+                    hasAnyCurveSegment = true;
+                }
+            }
+            entries.push({
+                contourIndex: pt.contourIndex,
+                nodeIndex: pt.nodeIndex,
+                startPos: {
+                    x: node.x,
+                    y: node.y,
+                    smooth: Boolean(node.smooth)
+                },
+                prevSeg,
+                nextSeg,
+                rigidHandles
+            });
+        }
+        if (!hasAnyCurveSegment) return false;
+        this._proportionalNudgeDrag = {
+            totalDeltaX: 0,
+            totalDeltaY: 0,
+            entries
+        };
+        return true;
+    }
+    private _applyProportionalNudgeDragDelta(
+        deltaX: number,
+        deltaY: number
+    ): void {
+        const drag = this._proportionalNudgeDrag;
+        if (!drag || (deltaX === 0 && deltaY === 0)) return;
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (!currentDrawingData?.shapes) return;
+        drag.totalDeltaX += deltaX;
+        drag.totalDeltaY += deltaY;
+        const getContourData = createContourLookup(currentDrawingData.shapes);
+        for (const entry of drag.entries) {
+            const contour = getContourData(entry.contourIndex);
+            if (!contour) continue;
+            const node = contour.nodes[entry.nodeIndex];
+            if (node) {
+                node.x = entry.startPos.x + drag.totalDeltaX;
+                node.y = entry.startPos.y + drag.totalDeltaY;
+            }
+            applyInterpolatedNudgeSegment(
+                contour.nodes,
+                entry.prevSeg,
+                entry.startPos,
+                drag.totalDeltaX,
+                drag.totalDeltaY
+            );
+            applyInterpolatedNudgeSegment(
+                contour.nodes,
+                entry.nextSeg,
+                entry.startPos,
+                drag.totalDeltaX,
+                drag.totalDeltaY
+            );
+            for (const rigid of entry.rigidHandles) {
+                const handle = contour.nodes[rigid.nodeIndex];
+                if (handle) {
+                    handle.x = rigid.x + drag.totalDeltaX;
+                    handle.y = rigid.y + drag.totalDeltaY;
+                }
+            }
+        }
+    }
     private canSlideSmoothPointOnCurve(point: Point): boolean {
         const path = this.getPathModelForContour(point.contourIndex);
         if (typeof path?._canSlideSmoothOnCurve === 'function')
@@ -20208,6 +20729,10 @@ export class OutlineEditor {
             )
         );
         const smoothAnchorsToRealign = new Set<string>();
+        const movedOffCurveHandles: Array<{
+            contourIndex: number;
+            nodeIndex: number;
+        }> = [];
         for (const { contourIndex, nodeIndex } of this.selectedPoints) {
             const contour = getContourData(contourIndex);
             const node = contour?.nodes[nodeIndex];
@@ -20283,12 +20808,27 @@ export class OutlineEditor {
                     allowPointerFallback,
                     pointerX,
                     pointerY,
-                    adjustedDelta
+                    adjustedDelta,
+                    this._offCurveAltDragConstraint.anchorIsSmooth
                 );
             }
-            if (adjustedDelta.deltaX === 0 && adjustedDelta.deltaY === 0)
+            if (adjustedDelta.deltaX === 0 && adjustedDelta.deltaY === 0) {
+                if (
+                    isOffCurveNode(node) &&
+                    constrainWithAltModifier &&
+                    this._offCurveAltDragConstraint &&
+                    contourIndex ===
+                        this._offCurveAltDragConstraint.contourIndex &&
+                    nodeIndex === this._offCurveAltDragConstraint.nodeIndex
+                ) {
+                    movedOffCurveHandles.push({ contourIndex, nodeIndex });
+                }
                 continue;
+            }
             moveNodeByDelta(node, adjustedDelta.deltaX, adjustedDelta.deltaY);
+            if (isOffCurveNode(node)) {
+                movedOffCurveHandles.push({ contourIndex, nodeIndex });
+            }
             if (
                 isOnCurveNode(node) &&
                 node.smooth &&
@@ -20359,23 +20899,68 @@ export class OutlineEditor {
             const contour = getContourData(contourIndex);
             if (contour) realignSmoothHandles(contour, anchorIndex);
         }
-        if (this.selectedPoints.length === 1) {
+        const dualMovedSmoothAnchors = new Set<string>();
+        for (const { contourIndex, nodeIndex } of movedOffCurveHandles) {
+            const contour = getContourData(contourIndex);
+            if (!contour) continue;
+            const triplet = findSmoothHandleTriplet(
+                contour,
+                nodeIndex,
+                isOnCurveNode
+            );
+            if (!triplet) continue;
+            if (isOffCurveNode(triplet.oppositeNode)) {
+                if (
+                    selectedPointKeys.has(
+                        `${contourIndex}:${triplet.oppositeIndex}`
+                    )
+                ) {
+                    dualMovedSmoothAnchors.add(
+                        `${contourIndex}:${triplet.neighborIndex}`
+                    );
+                    continue;
+                }
+                if (
+                    constrainWithAltModifier &&
+                    this._offCurveAltDragConstraint &&
+                    contourIndex ===
+                        this._offCurveAltDragConstraint.contourIndex &&
+                    nodeIndex === this._offCurveAltDragConstraint.nodeIndex
+                ) {
+                    alignHandleAlongDirection(
+                        triplet.neighborNode,
+                        triplet.oppositeNode,
+                        -this._offCurveAltDragConstraint.directionX,
+                        -this._offCurveAltDragConstraint.directionY
+                    );
+                    continue;
+                }
+            }
+            realignOppositeSmoothHandle(contour, nodeIndex);
+        }
+        for (const anchorKey of dualMovedSmoothAnchors) {
+            const [contourIndexString, anchorIndexString] =
+                anchorKey.split(':');
+            const contourIndex = Number(contourIndexString);
+            const anchorIndex = Number(anchorIndexString);
+            const contour = getContourData(contourIndex);
+            if (contour) realignSmoothHandles(contour, anchorIndex);
+        }
+        if (
+            this.selectedPoints.length === 1 &&
+            snapSmoothHandleTriplet &&
+            pointerX !== undefined &&
+            pointerY !== undefined
+        ) {
             const { contourIndex, nodeIndex } = this.selectedPoints[0];
             const contour = getContourData(contourIndex);
             if (contour) {
-                realignOppositeSmoothHandle(contour, nodeIndex);
-                if (
-                    snapSmoothHandleTriplet &&
-                    pointerX !== undefined &&
-                    pointerY !== undefined
-                ) {
-                    snapSmoothHandleTripletToAxis(
-                        contour,
-                        nodeIndex,
-                        pointerX,
-                        pointerY
-                    );
-                }
+                snapOffCurveHandleToAnchorAxis(
+                    contour,
+                    nodeIndex,
+                    pointerX,
+                    pointerY
+                );
             }
         }
     }
@@ -21303,6 +21888,22 @@ export class OutlineEditor {
                 });
                 return;
             }
+        }
+        // Handle Enter/Return to toggle smooth ↔ corner on selected on-curve nodes.
+        if (
+            e.key === 'Enter' &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey &&
+            !e.shiftKey &&
+            !e.repeat &&
+            this.selectedDrawingId &&
+            !this.isPreviewMode &&
+            this.selectedPoints.length > 0
+        ) {
+            e.preventDefault();
+            this.togglePointSmoothSelection(this.selectedPoints);
+            return;
         }
         // Handle Delete/Backspace for structural selection deletion.
         if (e.key === 'Delete' || e.key === 'Backspace') {
