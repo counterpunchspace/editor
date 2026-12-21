@@ -139,8 +139,21 @@ jobs:
                   path: release-notes.md
                   overwrite: true
 
-    cutover:
+    # Build all PyPI wheels before deploying anything to production so a wheel
+    # build failure or runner timeout can never leave production deployed with
+    # a red workflow run.
+    pypi-build:
         needs: certify
+        if: ${{ !inputs.services }}
+        uses: ./.github/workflows/pypi-release.yml
+        with:
+            release_tag: ${{ needs.certify.outputs.VERSION }}
+            commit_sha: ${{ needs.certify.outputs.COMMIT_SHA }}
+            publish: false
+
+    cutover:
+        needs: [certify, pypi-build]
+        if: ${{ !failure() && !cancelled() && needs.certify.result == 'success' && (needs.pypi-build.result == 'success' || needs.pypi-build.result == 'skipped') }}
         uses: ./.github/workflows/composed-cutover.yml
         with:
             target: production
@@ -217,10 +230,11 @@ jobs:
                   echo "https://editor.counterpunch.space"
 
     pypi-release:
-        needs: [certify, cutover, github-release]
+        needs: [certify, pypi-build, cutover, github-release]
         if: ${{ !inputs.dry_run && !inputs.services }}
         uses: ./.github/workflows/pypi-release.yml
         with:
             release_tag: ${{ needs.certify.outputs.VERSION }}
             commit_sha: ${{ needs.certify.outputs.COMMIT_SHA }}
             publish: true
+            skip_build: true

@@ -67,8 +67,21 @@ jobs:
                   path: release-notes.md
                   overwrite: true
 
-    cutover:
+    # Build all PyPI wheels before deploying anything to Cloudflare so a wheel
+    # build failure or runner timeout can never leave preview deployed with a
+    # red workflow run.
+    pypi-build:
         needs: prepare
+        if: ${{ !inputs.services }}
+        uses: ./.github/workflows/pypi-release.yml
+        with:
+            release_tag: ${{ needs.prepare.outputs.TAG }}
+            commit_sha: ${{ needs.prepare.outputs.COMMIT_SHA }}
+            publish: false
+
+    cutover:
+        needs: [prepare, pypi-build]
+        if: ${{ !failure() && !cancelled() && needs.prepare.result == 'success' && (needs.pypi-build.result == 'success' || needs.pypi-build.result == 'skipped') }}
         uses: ./.github/workflows/composed-cutover.yml
         with:
             target: preview
@@ -147,10 +160,11 @@ jobs:
                   echo "https://preview.rooms.counterpunch.space"
 
     pypi-prerelease:
-        needs: [prepare, cutover, github-prerelease]
+        needs: [prepare, pypi-build, cutover, github-prerelease]
         if: ${{ !inputs.dry_run && !inputs.services }}
         uses: ./.github/workflows/pypi-release.yml
         with:
             release_tag: ${{ needs.prepare.outputs.TAG }}
             commit_sha: ${{ needs.prepare.outputs.COMMIT_SHA }}
             publish: true
+            skip_build: true

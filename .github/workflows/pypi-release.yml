@@ -17,6 +17,11 @@ on:
         required: false
         type: boolean
         default: true
+      skip_build:
+        description: Skip building wheels and publish wheels-* artifacts already built earlier in this run
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*.*.*'
@@ -61,7 +66,7 @@ jobs:
 
   build-linux:
     needs: resolve-version
-    if: needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
+    if: inputs.skip_build != true && (needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -76,6 +81,9 @@ jobs:
         with:
           ref: ${{ needs.resolve-version.outputs.commit_ref }}
           fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pypi-linux-${{ matrix.target }}
       - name: Stamp package version
         if: needs.resolve-version.outputs.should_publish == 'true'
         run: node scripts/stamp-pypi-version.mjs "${{ needs.resolve-version.outputs.release_tag }}" --apply
@@ -92,39 +100,51 @@ jobs:
 
   build-macos:
     needs: resolve-version
-    if: needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
+    if: inputs.skip_build != true && (needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch')
+    # Build both macOS architectures on a single macos-latest runner so we never
+    # contend for two concurrent macOS runners (which can exceed GitHub's 15m
+    # macOS queue limit and get auto-cancelled).
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve-version.outputs.commit_ref }}
           fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pypi-macos
       - name: Stamp package version
         if: needs.resolve-version.outputs.should_publish == 'true'
         run: node scripts/stamp-pypi-version.mjs "${{ needs.resolve-version.outputs.release_tag }}" --apply
-      - uses: PyO3/maturin-action@v1
+      - name: Build macOS arm64 wheel
+        uses: PyO3/maturin-action@v1
         with:
           working-directory: counterpunch-py
-          target: ${{ matrix.target }}
+          target: aarch64-apple-darwin
+          args: --release --out dist
+      - name: Build macOS x86_64 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: counterpunch-py
+          target: x86_64-apple-darwin
           args: --release --out dist
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos-${{ matrix.target }}
+          name: wheels-macos
           path: counterpunch-py/dist
 
   build-windows:
     needs: resolve-version
-    if: needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
+    if: inputs.skip_build != true && (needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve-version.outputs.commit_ref }}
           fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pypi-windows-x64
       - name: Stamp package version
         if: needs.resolve-version.outputs.should_publish == 'true'
         run: node scripts/stamp-pypi-version.mjs "${{ needs.resolve-version.outputs.release_tag }}" --apply
@@ -140,7 +160,7 @@ jobs:
 
   build-sdist:
     needs: resolve-version
-    if: needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
+    if: inputs.skip_build != true && (needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -162,7 +182,16 @@ jobs:
 
   publish:
     needs: [resolve-version, build-linux, build-macos, build-windows, build-sdist]
-    if: (github.event_name == 'push' || inputs.publish == true) && needs.resolve-version.outputs.should_publish == 'true'
+    if: >-
+      !failure() && !cancelled() &&
+      (github.event_name == 'push' || inputs.publish == true) &&
+      needs.resolve-version.outputs.should_publish == 'true' &&
+      (inputs.skip_build == true || (
+        needs.build-linux.result == 'success' &&
+        needs.build-macos.result == 'success' &&
+        needs.build-windows.result == 'success' &&
+        needs.build-sdist.result == 'success'
+      ))
     runs-on: ubuntu-latest
     environment:
       name: pypi
