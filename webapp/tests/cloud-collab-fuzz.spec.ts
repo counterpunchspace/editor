@@ -6054,20 +6054,42 @@ test.describe('cloud collaboration fuzz', () => {
                                     continue;
                                 }
                                 const layer = key.slice(prefix.length);
+                                const isFreeDrawing =
+                                    layerMeta[layer]?.[0] === 'FreeFloating';
                                 const leftKey =
                                     parseMetricsKey(layerMeta[layer]?.[4]) ??
                                     glyphLeftKey;
                                 const rightKey =
                                     parseMetricsKey(layerMeta[layer]?.[5]) ??
                                     glyphRightKey;
+                                // FH-141: A FreeFloating drawing interpolates
+                                // its metrics-key source across the source
+                                // glyph’s station drawings, so any changed
+                                // drawing on the source glyph cascades to it.
+                                const sourceChangedForLayer = (
+                                    sourceGlyph: string
+                                ): boolean => {
+                                    if (
+                                        changedLayers.has(
+                                            `${sourceGlyph}/${layer}`
+                                        )
+                                    ) {
+                                        return true;
+                                    }
+                                    if (!isFreeDrawing) return false;
+                                    const sourcePrefix = `${sourceGlyph}/`;
+                                    for (const changedKey of changedLayers) {
+                                        if (changedKey.startsWith(sourcePrefix))
+                                            return true;
+                                    }
+                                    return false;
+                                };
                                 const leftHit =
                                     !!leftKey &&
-                                    changedLayers.has(`${leftKey[0]}/${layer}`);
+                                    sourceChangedForLayer(leftKey[0]);
                                 const rightHit =
                                     !!rightKey &&
-                                    changedLayers.has(
-                                        `${rightKey[0]}/${layer}`
-                                    );
+                                    sourceChangedForLayer(rightKey[0]);
                                 if (!leftHit && !rightHit) {
                                     continue;
                                 }
