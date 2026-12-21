@@ -70,7 +70,7 @@ function themedHandbookImageSrc(src: string): string {
     if (/^(https?:|data:)/i.test(canonical)) {
         return canonical;
     }
-    if (!/\.(png|jpe?g|webp|gif)$/i.test(canonical)) {
+    if (!/\.(png|jpe?g|webp|gif|svg)$/i.test(canonical)) {
         return canonical;
     }
     return isLightAppTheme() ? canonical : darkHandbookImageSrc(canonical);

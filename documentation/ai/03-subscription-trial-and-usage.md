@@ -1,11 +1,9 @@
 # Subscription and usage
 
-AI features depend on sign-in, plan, and current usage. Knowing those states makes it faster to see why the assistant is missing.
+The AI assistant requires a signed-in Counterpunch account (free or paid).
 
-You need a signed-in account, either free or paid. The Assistant view can show remaining usage and warn when the balance is low or empty. When you hit a limit, assistant actions pause until you manage the account.
+- **Check your balance**: Your remaining credit quota is shown in the Assistant view and in Preferences (`Cmd/Ctrl+,`).
+- **Low or empty balance**: The Assistant warns when your balance is low and pauses once you hit your limit. Follow the account link in Preferences or the Assistant panel to manage your plan.
+- **Assistant missing?** Confirm that you are signed in, your account is active, and you have credits remaining.
 
-If the assistant disappears unexpectedly, confirm you are logged in, the plan is active, and usage remains. Account management links in the app go to subscription status.
-
-The credit quota is reviewable in the settings panel (`Cmd/Ctrl+,`).
-
-Sign-in and access problems overlap with [Common problems](../troubleshooting/common-problems.md). How the assistant works is in [AI assistant](01-ai-assistant-overview.md).
+Related: [AI assistant](01-ai-assistant-overview.md) and [Common problems](../troubleshooting/common-problems.md).

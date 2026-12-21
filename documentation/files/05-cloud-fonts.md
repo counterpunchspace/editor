@@ -1,81 +1,42 @@
 # Cloud fonts
 
-A font can live on **this computer**, in **browser storage**, or in the **cloud** (signed in, on Counterpunch’s servers). See [The launcher and where fonts live](01-files-view-basics.md).
+A **cloud font** is hosted on Counterpunch’s servers so you and invited teammates can edit the same font together in real time. Local fonts stay strictly on your computer until you explicitly choose **File → Save As… → Cloud** or open a cloud font you were invited to.
 
-A local font stays on your computer. It is uploaded only when you save it to the cloud with **Save As**, or when you open a cloud font you were invited to. After that, you and invited people can edit it together.
+## Signing in and plan limits
 
-You must be signed in. Logging in from the launcher or from Save As asks for your email and sends you a 6-digit code; paste it into the dialog and you are signed in without leaving the editor, so open fonts stay open. The owner’s plan limits how many cloud fonts and glyphs that account can host (Basic: one font and 1 000 glyphs).
+You need a Counterpunch account to save or open cloud fonts. Signing in from the launcher or **Save As** sends a 6-digit code to your email — paste it right inside the dialog without leaving the editor or closing your open fonts.
 
-## How a cloud font is stored
+How many cloud fonts and glyphs a font can have depends on the **owner’s** plan (for example, Basic includes 1 cloud font up to 1,000 glyphs).
 
-A `.glyphs` or `.babelfont` file is one package. A cloud font is stored in three kinds of pieces so people can work on it live without sending the whole font on every edit.
+## Saving, opening, and inviting collaborators
 
-**Core** is the shared font: family name, features, kerning, and the list of glyphs. Everyone who is connected stays on this shared part.
-
-**Glyphs** are the outlines. Each glyph is stored on its own, so moving a point in `a` does not rewrite `b`.
-
-**Dependencies** record how glyphs use each other — for example a component that points at another glyph. The editor needs this map to know which glyphs to load together.
-
-Each of those pieces has a **5 MiB** size cap. When any piece gets close to that cap (about three-quarters of 5 MiB), the editor shows a warning. Save As or an edit that would go over is refused; nothing is silently cut off.
-
-## Saving and opening
-
-Choose **File → Save As…** and pick **Cloud**. Save As shows whether your plan has room before you save. Counterpunch uploads the font and checks it before it becomes the live copy. The launcher lists your cloud fonts. Opening one loads those pieces and stays connected so other people’s edits appear.
-
-You can still **Save As** to this computer or browser storage. That copy is local again and does not stay in sync with the cloud font.
-
-You can cancel an upload or open in progress. You stay on the font you already had.
-
-## Collaboration
-
-The owner invites people as **editor** or **viewer**. Editors can change the font; viewers can only look. Up to **32** people can be connected at once. If the owner revokes access or deletes the font, you stop being able to write.
-
-Extra windows in the same browser share Main’s cloud connection. See [Editing in multiple windows](04-editing-in-multiple-windows.md).
+- **Upload a font**: Choose **File → Save As…**, pick **Cloud**, and Counterpunch uploads and verifies your font before opening it live. You can always export a local backup later with **Save As → This computer**.
+- **Invite teammates**: The owner can invite up to **32 simultaneous collaborators** as either **editor** (can edit) or **viewer** (read-only). Extra linked windows in your own browser share your Main window’s connection.
+- **How it stays fast**: Cloud fonts are split into three parts — **Core** (names, features, kerning, glyph list), individual **Glyphs** (so editing `a` never rewrites `b`), and **Dependencies** (how components reference each other). Each part has a **5 MiB** limit, with a warning at 75%.
 
 ## Working offline
 
-If your internet connection drops while a cloud font is open, you can keep working for a while.
+If your internet drops while editing a cloud font, you can keep working safely:
 
-**The first 5 minutes.** A few seconds after the connection drops, a yellow bar appears at the bottom of the window: “You’re offline.” You can keep editing. Every edit is saved in this browser right away, so it is safe even if you close the tab or the browser crashes. When you’re back online, your edits are sent to the cloud and the bar disappears.
+- **First 5 minutes (yellow bar — “You’re offline”)**: Keep editing normally. Every change is saved locally in your browser (safe even across crashes) and syncs automatically when you reconnect.
+- **After 5 minutes (red bar — “Editing is paused”)**: Editing pauses to prevent long offline conflicts while teammates continue working. When your connection returns, the window reloads and sends the edits you made before the pause.
 
-**After 5 minutes.** The bar turns red: “Editing is paused.” You can still look at the font, but not change it. When the connection comes back, the window reloads by itself and sends the edits you made before the pause.
+### If two people edit at the same time
 
-Why pause at all? While you are offline, the people you work with keep editing. The longer you work apart, the more likely it is that you both change the same thing.
+- Changes to **different things** (you move a point in `a`, a teammate kerns `AV`) are **both kept**.
+- Changes to the **exact same thing** (same point, width, kerning pair, feature, or adding/deleting points in the same drawing) keep **one version** chosen consistently so everyone sees the exact same font. Agreeing on who edits which glyphs avoids surprises.
 
-### When you and others changed the same thing
+## When a cloud font is read-only
 
-When you reconnect, your edits are combined with everything others changed while you were away.
+A cloud font opens or switches to read-only if:
 
-- **Changes to different things are all kept.** If you moved a point in `a` and someone else kerned `A` and `V`, both changes stay.
-- **If you both changed the same thing, only one change is kept.** That can be the same point, the same width, the same kerning pair or the same OpenType feature.
-- **The same goes for the shape of a glyph.** If you both added or deleted points or contours in the same drawing, only one of your versions of that drawing is kept, together with the point moves that belong to it.
-- **Which change is kept is decided at random**, not by who edited last. Everyone ends up with the same font, so nobody keeps seeing a different version.
+- you are a **viewer**, or your invite was revoked/expired
+- you have been offline for more than 5 minutes
+- your browser storage is full and cannot save unsent edits locally
+- the server is catching up after a large burst of edits, or the editor needs an update reload
 
-The same rule applies when two people online change the same thing at the same moment. Online, edits reach each other within about a second, so this rarely happens.
+The title bar always shows your connection status (**Connected** means all local edits have reached the cloud).
 
-To avoid surprises, agree with the people you work with on who edits which glyphs, especially when one of you is on an unreliable connection. The **What if others edit too?** link in the bar explains this in short.
+## Privacy and deleting
 
-### Edits that haven’t reached the cloud yet
-
-The title bar shows when edits are still waiting to be sent. **Connected** means your copy has caught up, not only that you are online. Edits waiting in this browser are not on your other computers until they have been sent.
-
-If this browser cannot store unsent edits, for example because its storage is full, the font stays **read-only**. After a crash, opening the font again sends what this browser had saved.
-
-## Read-only and updates
-
-The font stays read-only until the reason clears:
-
-- you are a viewer
-- you have been offline for more than 5 minutes (see [Working offline](#working-offline))
-- your invite was revoked or expired
-- this browser cannot store unsent edits
-- the server is still catching up after a large burst of edits
-- the owner must republish the font after a required update
-
-If the editor asks you to reload for a newer version, do that, then open the font again.
-
-## Privacy and deletion
-
-Cloud fonts travel over a secure connection. They are stored with our hosting provider so live editing can work. That is not end-to-end encryption: the service has to hold the font to share it. Invited people see the live font while they have access. Details are in Help → Privacy Policy in the editor. Accounts and login on the website have a [separate website privacy policy](https://counterpunch.space/privacy).
-
-Export a local copy before you delete. Deletion stops live access and removes the stored font as part of that process.
+Cloud fonts travel over HTTPS and are stored on Counterpunch’s hosting provider so live collaboration works (not end-to-end encrypted). Always export a local copy with **Save As** before deleting a cloud font. See **Help → Privacy Policy** for details.

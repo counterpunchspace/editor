@@ -1,13 +1,17 @@
 # Safety and review
 
-Treat assistant output as something you authorized with the pen toggle, not as an unsupervised design pass. The assistant does not save files. With **Assistant editing** off, it cannot mutate the font or rewrite the Script Editor. With editing on, Python it executes can change the font immediately, and Script Editor buffer edits still wait for you to Save or Run.
+Think of the AI assistant as a helper that works strictly within the permission you grant with the **pen toggle** (**Assistant editing**):
 
-Before a broad operation, save the font and turn editing on only for that prompt. Confirm whether the task should inspect, draft a script, or change data. Name glyph ranges, drawings, axis values, or naming patterns.
+- **With editing off**, it can only inspect and explain — it cannot modify your font or your scripts.
+- **With editing on**, it can run Python against your open font or update an unsaved Script Editor buffer, and it **never** saves files on its own.
 
-While Assistant is focused, `Cmd/Ctrl+Z` undoes assistant-produced font edits on the automation undo surface without switching views. Script Editor buffer edits can be reverted from the chat action when the buffer has not changed since, or from the Script Editor recovery controls.
+## Good habits for safe editing
 
-Ask for one change at a time. If the result is wrong, undo, then tighten the prompt. You can still ask it to explain the intended change before it writes code.
+1. **Save first**: Press `Cmd/Ctrl+S` before asking for a wide change across many glyphs.
+2. **Keep requests small**: Ask for one clear operation at a time and name the exact glyphs, stations, or ranges.
+3. **Ask for a plan first**: If you are unsure, leave editing off and ask *“What would you change?”* before turning editing on.
+4. **Undo immediately if needed**: Press `Cmd/Ctrl+Z` while the Assistant view is focused to revert its font changes in one step. Script Editor edits can also be reverted right from the chat or Script Editor controls.
 
-The assistant sends your prompt and a compact editor-state summary to the AI service, not a complete font file. Cloud fonts are stored separately when you Save As to Cloud or accept an invite. See [Cloud fonts](../files/05-cloud-fonts.md) and Help → Privacy Policy in the editor.
+For what data is sent, see **Help → Privacy Policy** in the editor and [Cloud fonts](../files/05-cloud-fonts.md).
 
-Related: [AI assistant](01-ai-assistant-overview.md), [Script editor](../python/02-script-editor-workflow.md).
+Related: [AI assistant](01-ai-assistant-overview.md) and [Script editor](../python/02-script-editor-workflow.md).

@@ -1,13 +1,15 @@
 # Writing general scripts
 
-Use a general-purpose Python script for a reusable font operation that you run from the Script Editor. Save it in `Counterpunch/Scripts` when you want to keep it. A general script may inspect or modify the active font. A glyph overview filter only describes glyphs for Overview.
+Save reusable Python scripts in `Counterpunch/Scripts` inside your Settings Folder. General scripts can inspect or edit your font (unlike Overview filters, which are read-only).
 
-Counterpunch already provides the font API. Start with `Font()`, which does not need to be imported:
+## Your first script
+
+Start with `Font()` — no import needed:
 
 ```python
 # Report glyph and station counts
 #
-# Prints the font's glyphs and stations
+# Prints the font’s glyphs and stations
 #
 # Keywords: glyphs, stations
 
@@ -16,84 +18,55 @@ print(f'Glyphs: {len(font.glyphs)}')
 print(f'Stations: {len(font.stations)}')
 ```
 
-`Font()` returns the current open font and raises when none is open. In outline editing, `Glyph()` and `Drawing()` return the glyph and drawing being edited. `Station()` returns the selected station, or `None` when the current location is not at a station. Use the [Python API](06-python-api.md) when you need an exact property or method.
+In outline editing, `Glyph()` and `Drawing()` give you the active glyph and drawing. `Station()` gives you the active station (or `None` in an interpolated view). See the [Python API](06-python-api.md) for all available properties and methods.
 
-## Working with other open fonts
+## Script header format
 
-Every font opens in its own window. `OtherFonts()` returns the fonts of Counterpunch's other windows, so one script can compare or copy between them:
+The top comment block appears in **Tools → Run Python Script** (`Cmd/Ctrl+R`):
+
+- **Line 1**: Short title (also used as the default `.py` filename)
+- **Following lines**: Brief description
+- **`Keywords:` line**: Comma-separated tags (choose from: `glyphs`, `drawings`, `paths`, `nodes`, `anchors`, `components`, `metrics`, `names`, `stations`, `unicode`, `kerning`, `groups`, `features`, `guidelines`)
+
+## Working across multiple open fonts
+
+Use `OtherFonts()` to read or edit fonts open in other Counterpunch windows:
 
 ```python
-# Compare glyph sets with the other open fonts
+# Compare glyph sets with other open fonts
 #
-# Lists glyphs the other fonts have and this one doesn't
+# Lists glyphs present in other open fonts but missing here
 #
-# Keywords: compare, glyphs
+# Keywords: glyphs
 
 font = Font()
 names = {glyph.name for glyph in font.glyphs}
 for other in OtherFonts():
     missing = [g.name for g in other.glyphs if g.name not in names]
-    print(f'{other.info.familyName}: {len(missing)} glyphs not in {font.info.familyName}')
+    print(f'{other.info.familyName}: {len(missing)} extra glyphs')
 ```
 
-Changes to another font work like changes to `Font()`. That font's window records them, so `Cmd/Ctrl+Z` there undoes them, and it saves and recompiles them with its font. A window the browser reopened by itself after a restart isn't linked yet and is missing from the list; open its font again from the launcher.
+Edits made to another open font are recorded in that font’s own undo history and trigger its own recompile and save indicator.
 
-Keep a script self-contained and focused on one operation. Start with a small read-only report. Before a script changes font data, save the font and make the intended change clear in its header. Font manipulation can be undone with `Cmd/Ctrl+Z` while Scripts, Konsole, or Assistant is focused. Those views use the automation undo surface.
+## Tips for clean scripts
 
-Use `print()` for results, counts, skipped items, and next steps.
-
-When a requested script or export finishes and you want an OS notification even if the editor is in the background, call `Notification()`. The first call may ask the browser for permission. Use it for work the user asked to run, not as automatic confirmation of routine edits.
-
-```python
-Notification('Kerning report finished', 'Wrote 12 pairs')
-```
+- **Print a summary**: Use `print()` to report counts, skipped items, or missing glyphs so you always know what happened.
+- **Let errors show**: Avoid wrapping everything in `try/except` that hides tracebacks while developing — the error message tells you which line needs fixing.
+- **Optional notifications**: For a long-running script, call `Notification('Report finished', 'Checked 420 glyphs')` to post an OS notification when it completes.
+- **Undo**: Press `Cmd/Ctrl+Z` while Scripts, Konsole, or Assistant is focused to undo a script’s changes in one step.
 
 ```python
 # List glyphs without Unicode values
 #
-# Walks the font's glyph list and prints glyphs
-# without a Unicode value
+# Prints every glyph in the font that has no Unicode codepoint
 #
 # Keywords: glyphs, unicode
 
 font = Font()
-missing_unicode = [glyph.name for glyph in font.glyphs if not glyph.codepoints]
-
-print(f'{len(missing_unicode)} glyphs have no Unicode value:')
-for glyph_name in missing_unicode:
-    print(glyph_name)
+missing = [g.name for g in font.glyphs if not g.codepoints]
+print(f'{len(missing)} unencoded glyphs:')
+for name in missing:
+    print(' ', name)
 ```
 
-When an operation can fail for an expected reason, report that reason. Do not catch broad errors just to hide a traceback. The Script Editor traceback is useful while you are developing.
-
-```python
-# Report a required glyph width
-#
-# Finds glyph A and prints its width
-#
-# Keywords: metrics
-
-font = Font()
-glyph_name = 'A'
-glyph = font.glyphs.findGlyph(glyph_name)
-
-if glyph is None:
-    print(f'Glyph not found: {glyph_name}')
-else:
-    print(f'{glyph_name} width: {glyph.width}')
-```
-
-The file header is shown in the Run Python Script dialog. The first commented line is a short title and becomes the suggested file name with a `.py` suffix. Optional following lines are the description. An optional `Keywords:` line is a comma-separated list shown as a keyword cloud.
-
-Choose keywords from this set when they describe the actual target of the script: glyphs, drawings, paths, nodes, anchors, components, metrics, names, stations, unicode, kerning, groups, features, guidelines. If glyphs are only used to loop, omit them. Do not remove keywords a user added. Update the header if the purpose of the script changes.
-
-```python
-# Update glyphs
-#
-# This script updates the selected glyphs
-# and prints a summary.
-#
-# Keywords: metrics
-```
-
-With **Assistant editing** on, the assistant can read and edit the unsaved Script Editor buffer. It never runs the script or saves it. Review the buffer, then use Save and Run in the Script Editor.
+With **Assistant editing** turned on, the AI assistant can draft scripts straight into the Script Editor for you to review, save, and run.

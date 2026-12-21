@@ -1,22 +1,26 @@
 # Python in Counterpunch
 
-Counterpunch includes an embedded Python runtime (Pyodide) so you can automate font work without switching tools or exporting intermediate data. Scripts see the currently open font. You can test an idea, inspect the result, and iterate in the same session as the outlines.
+Counterpunch includes a built-in Python runtime (Pyodide) right inside the browser, so you can inspect your font, automate repetitive edits, or build custom QA checks without leaving the editor.
 
-The Python environment is good for repeating edits consistently, automating cleanup, and querying the font model. The runtime stays in the browser. Konsole is for immediate exploration. Scripts is for code you intend to reuse. Overview filters are a separate kind of file; they only classify glyphs.
-
-These helpers are already in scope and do not need to be imported:
-
-```python
-font = Font()      # open font; fails if none is open
-others = OtherFonts()  # fonts open in Counterpunch's other windows
-glyph = Glyph()    # glyph being edited in edit mode
-drawing = Drawing()  # drawing being edited in edit mode
-station = Station()  # selected station in edit or text mode
-Notification('Title', 'Optional body')  # OS notification
-```
-
-`OtherFonts()` returns the fonts open in Counterpunch's other windows as a list, empty when no other font is open. `Glyph()` and `Drawing()` raise when outline editing is inactive. `Station()` uses the active drawing’s station in outline mode, or the selected station in text mode. `Notification(title, body="")` posts an OS notification. The first call may ask the browser for permission.
+- **Konsole** (`Cmd/Ctrl+Shift+K`) is best for quick one-line checks and experiments.
+- **Scripts** (`Cmd/Ctrl+Shift+Y`) is for saving and running reusable scripts from your Settings Folder.
+- **Overview filters** are small Python files that group and highlight glyphs in Glyph Overview.
 
 ![Scripts view next to Konsole](images/python-views.png)
 
-The object model is documented in [Python API](06-python-api.md). Start writing in [Script editor](02-script-editor-workflow.md). Quick commands are in [Konsole](03-konsole-quick-tasks.md). Plugins and extra packages are in [Installing plugins and packages](07-installing-plugins-and-packages.md). For running the same API and compiler outside the browser, see [Standalone Python API & CLI](08-standalone-python-and-cli.md).
+## Built-in shortcuts (no import needed)
+
+These helpers are always ready to use:
+
+```python
+font = Font()        # the open font in this window
+others = OtherFonts() # list of fonts open in other Counterpunch windows
+glyph = Glyph()      # active glyph (while in outline editing)
+drawing = Drawing()  # active drawing (while in outline editing)
+station = Station()  # active station (in edit or text mode)
+Notification('Done', 'Updated 12 glyphs')  # post an OS notification
+```
+
+> `Glyph()` and `Drawing()` only work while you are in outline editing. `Notification()` may ask your browser for permission the first time you call it.
+
+Next: [Script editor](02-script-editor-workflow.md), [Konsole](03-konsole-quick-tasks.md), [Python API](06-python-api.md), [Installing plugins and packages](07-installing-plugins-and-packages.md), or [Standalone Python API & CLI](08-standalone-python-and-cli.md) for running the same API outside the browser.

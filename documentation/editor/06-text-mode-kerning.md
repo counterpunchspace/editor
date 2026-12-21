@@ -1,48 +1,42 @@
 # Text-mode kerning
 
-Counterpunch edits kerning in text mode, with the caret between two glyphs, so pair work stays next to the shaped text. Group membership is visible, and you can switch between glyph-level and group-level kerning. Edits apply to the currently selected station; the current location must be exactly at that station.
+**Kerning** adjusts the space between specific pairs of letters — such as tucking `V` closer to `A` in `AV`. In Counterpunch, you kern directly in **text mode** by placing the text cursor between two letters so you can judge spacing inside real words.
 
-## Where to edit
+Kerning is stored per **station**, so make sure your axis sliders are sitting on a station (not an interpolated view) before editing.
 
-Switch the Editor to text mode and put the caret between two glyphs. The property panel shows:
+![Kerning the AV pair in text mode using Alt/Option+Arrow keys with live kerning-group chips](images/text-kerning.webp)
 
-- **First (RKG)** for the first glyph in a kerning pair, and a hint that that glyph’s right kerning group (RKG) is used here. (LKG for RTL text)
-- **Second (LKG)** for the second glyph in a kerning pair, and a hint that that glyph’s left kerning group (LKG) is used here. (RKG for RTL text)
-- an inline kerning value in the center
-- chips for the base glyph and any kerning group on each side; a placeholder `+` chip stands in when that side has no group
+## Reading the kerning panel
 
-The same kerning groups appear in edit mode for the current glyph's LKG and RKG. In RTL text, First/Second colors swap so First stays LSB orange.
+Switch to **text mode** (`T` or `Esc`) and click between two glyphs. The bottom property panel shows:
 
-When the current location is not at a station the operands still show, but kerning is read-only until you choose a station.
+- **First** (left side of the panel): the first glyph in reading order and its kerning group. In left-to-right (LTR) text this uses the glyph’s right kerning group (**RKG**, blue). In right-to-left (RTL) text this uses its left kerning group (**LKG**, orange).
+- **Kerning value** (center): the active adjustment in font units. Negative numbers tighten the pair; positive numbers open it; clearing the field deletes the pair.
+- **Second** (right side of the panel): the second glyph in reading order and its kerning group (**LKG** in LTR; **RKG** in RTL).
 
-## Property Panel for LTR and RTL kerning
+> **LTR vs. RTL:** Even in right-to-left text (such as Arabic or Hebrew), the panel always displays **First** on the left and **Second** on the right — matching how OpenType stores kerning in logical reading order.
 
-The property panel shows a preview of how a kerning pair would be defined in the OpenType features in the end.
+## Glyph pairs vs. kerning groups
 
-LTR text is naturally defined as left glyph first, right glyph second.
+To avoid kerning every accented letter separately (`A`, `Á`, `Ä`, `À`), put glyphs with matching side shapes into a **kerning group**:
 
-Kerning for RTL text is also defined as first glyph -> second glyph in logical order, which means that the first glyph is the visually right glyph and the second glyph is the visually left glyph of the kerning pair, while the property panel still defined them as first on the left, second on the right, as defined in the data.
+- Click the **`+`** chip on either side to add the glyph to a kerning group (each glyph can belong to one group per side; click **`×`** to remove it).
+- Counterpunch automatically picks an existing glyph-to-glyph or glyph-to-group exception if one exists, otherwise the group-to-group pair. Click any chip to switch between kerning the whole group or making a single-glyph exception.
 
-**Font → Kerning Editor…** opens a table of all defined pairs (LTR or RTL) with values per station. Opening it from text mode selects the active First/Second chips from the panel and scrolls that row into view. Select a row to delete it from every station, or edit individual cells. Undo restores previous values and the table UI state.
+## Adjusting values and shortcuts
 
-## Pair choice and groups
+You can type a number directly into the center field, or keep your eyes on the letters and nudge from the keyboard:
 
-Counterpunch prefers an existing glyph-to-glyph or glyph-to-group pair when one is defined, otherwise a group pair. Click a different chip to override. The active pair is the selected chips plus the inline preview.
+| Shortcut | Change |
+| --- | --- |
+| `Alt/Option + Left` / `Right` | ±1 unit |
+| `Alt/Option + Shift + Left` / `Right` | ±10 units |
+| `Alt/Option + Shift + Cmd/Ctrl + Left` / `Right` | ±100 units |
 
-A glyph may belong to one kerning group per side. Click the placeholder `+` to add the current glyph to a group on that side; `x` removes it. The placeholder is gone once that side has a group.
+Changes update live as you tap and commit automatically after a brief pause. Every other occurrence of that pair in your text updates right after compile.
 
-The group definition UI with the chips and the plus/remove buttons is in preparation of a future extension that allows to define multiple kerning groups per glyph.
+## Viewing all kerning pairs
 
-## Values and shortcuts
+Open **Font → Kerning Editor…** to see every kerning pair in a spreadsheet table with columns for each station. If you open it from text mode, it automatically jumps to the pair under your cursor. You can edit values directly or delete a pair across all stations, with full undo support.
 
-Type a number in the inline field. Negative values tighten, positive values open, an empty field clears the pair. The overlay updates from the active pair.
-
-Arrow nudges and field arrows update the active pair immediately, then commit after a short idle (same delay as keyboard outline edits). Other matching pairs in the text refresh after compile.
-
-- `Alt/Option+Left` / `Alt/Option+Right` change the value by 1
-- add `Shift` for 10
-- add `Cmd/Ctrl` with Shift for 100
-
-A practical loop: type a short proof, put the caret in the pair, check whether it is a glyph or group pair, switch chips if needed, nudge with `Alt/Option+Arrow`, and add a group only when that side has none yet.
-
-Related: [Glyph editor](01-glyph-editor.md), [Sidebearing arithmetics](04-sidebearing-arithmetics.md), [Keyboard shortcuts](../reference/keyboard-shortcuts.md).
+Related: [Glyph editor](01-glyph-editor.md), [Sidebearing arithmetics](04-sidebearing-arithmetics.md), and [Keyboard shortcuts](../reference/keyboard-shortcuts.md).

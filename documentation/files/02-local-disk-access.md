@@ -1,28 +1,31 @@
 # Fonts on this computer
 
-Counterpunch opens fonts from your disk with your system's file picker and saves back to the same file, like a desktop app. It uses the browser's File System Access API, so it needs Chrome, Edge or another Chromium browser. Other browsers can still use the cloud and browser storage.
+Counterpunch opens fonts straight from your computer and saves back to the exact same file, just like a native desktop app. This requires **Chrome**, **Edge**, or another Chromium browser (other browsers can still use Cloud and Browser storage).
 
-## Opening a font
+## Opening a local font
 
-In the launcher, click **Open…** and pick a `.glyphs`, `.babelfont`, `.designspace`, `.vfj`, `.sfd` or `.ttf` file. You can also drop files or folders on the launcher, or install Counterpunch as an app and open fonts from your file manager.
+- **Single-file fonts** (`.glyphs`, `.babelfont`, `.designspace`, `.vfj`, `.sfd`, `.ttf`): Click **Open…** in the launcher and pick the file, or drag and drop it onto the launcher.
+- **Folder-based fonts** (`.ufo` and `.glyphspackage`): On Windows, Linux, and Macs without Glyphs installed, click **Choose its folder…** under **Open…** and pick the `.ufo` or `.glyphspackage` folder itself (or a parent folder containing your fonts).
 
-`.ufo` and `.glyphspackage` are folders. On Windows, Linux, and Macs without Glyphs, the file picker can't select them: click **Choose its folder…** under **Open…** instead and pick the `.ufo` or `.glyphspackage` itself, or a folder that contains fonts to choose from.
+If you install Counterpunch as a desktop app (PWA), you can also open font files directly from Finder or File Explorer.
 
-## The folder step
+## Why Counterpunch sometimes asks for the parent folder
 
-Browsers only let Counterpunch read what you pick yourself. Two kinds of fonts need the folder they are in:
+For security, browsers only let an app read files you explicitly approve. Two cases require access to the folder containing your font:
 
-- On a Mac with Glyphs installed, `.ufo` and `.glyphspackage` show as single files. The browser then can't see inside them.
-- A `.designspace` refers to UFOs next to it.
+- On macOS with Glyphs installed, `.ufo` and `.glyphspackage` appear as single files in the picker, which hides the files inside them from the browser.
+- A `.designspace` file references neighboring `.ufo` folders next to it.
 
-Counterpunch then asks for the folder that contains the font. Click **Choose folder**: the picker opens in the right place, and you confirm without selecting anything. It asks once per folder.
+When that happens, Counterpunch asks you to click **Choose folder** — the picker opens in the right folder already, so just confirm it once.
 
-## Access after a restart
+## Permissions after restarting your browser
 
-Browsers forget file access when they restart. Installed as an app, Counterpunch keeps it. Otherwise, a font window asks with **Allow access** the first time you open the font again.
+Browsers forget disk permissions when you quit them (installing Counterpunch as a desktop app avoids this). When you reopen a recent font after a restart, click **Allow access** in the font window to reconnect it.
 
-## Saving
+## Saving and hot-reload
 
-`Cmd/Ctrl+S` writes back to the file you opened. **File → Save As…** can save to **This computer**: for files the system's save dialog asks where; for `.ufo`, `.glyphspackage` and `.designspace` you pick a folder and Counterpunch creates the font inside it.
+- **`Cmd/Ctrl+S`** saves back to the file or folder you opened.
+- **File → Save As…** (`Cmd/Ctrl+Shift+S`) lets you save a new copy to **This computer** (for folder formats like `.ufo`, `.glyphspackage`, or `.designspace`, pick the parent folder where Counterpunch should create it).
+- In **Chrome**, if another app or Git edits your font on disk, Counterpunch detects the change and reloads it automatically.
 
-Chrome notices when another app changes the font's files and reloads them. The Settings Folder is separate; see [Project and settings folders](../getting-started/04-project-and-settings-folders.md). Recovery notes are in [Common problems](../troubleshooting/common-problems.md).
+Related: [Settings Folder and fonts on disk](../getting-started/04-project-and-settings-folders.md) and [Common problems](../troubleshooting/common-problems.md).

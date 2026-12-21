@@ -104,7 +104,7 @@
             "children": [
                 {
                     "id": "migrate/glyphs",
-                    "title": "Glyphs.app",
+                    "title": "Migrating from Glyphs.app",
                     "kind": "page",
                     "path": "migrate/01-glyphs.md"
                 }

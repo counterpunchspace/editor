@@ -1,64 +1,117 @@
 # Outline drawing
 
-Start with the drawing tools in the Editor title bar. Click a tool, then click on the canvas. The letter shortcuts `T`, `V`, `P`, `I`, and `C` select the same tools. Enter a glyph first (`Cmd/Ctrl+Enter` or double-click an outline). The tools other than Text stay unavailable until you are in outline editing.
+Double-click any glyph on the canvas (or press `Cmd/Ctrl+Enter`) to enter outline editing. The drawing tools appear in the Editor title bar — click a tool or press its single-letter shortcut (`T`, `V`, `P`, `I`, `C`).
 
 ![Drawing tools in the Editor title bar](images/edit-tools.png)
 
-## Tools
+## The drawing tools
 
-- **Text** (`T`) leaves outline editing and returns to the text run.
-- **Select** (`V`) clicks and drags points, handles, components, and other objects. Entering a glyph always starts on Select.
-- **Pen** (`P`) draws a new contour point by point, or continues from a selected open end. Click places a straight segment; click-and-drag pulls out a curve handle. Pulling a curve handle out of a straight line keeps it smooth along that line’s angle (hold `Alt/Option` to break into a corner); clicking and dragging an already-placed end node pulls out a single free handle while keeping that node a corner. While a curve is in progress, the live preview already shows the balanced single-click curve and its implied handles: plain-clicking commits that balanced curve and ends the curve (so the next click starts a straight segment with no handle retraction needed), while clicking and dragging continues smoothly into another curve. Continuing from a curve end with a straight line previews (outside a small safety perimeter around the node) and commits the last curve handle aligned smoothly to the new line; click that last curve node again to turn off smoothness and draw a straight line in any direction without changing the previous curve (if the line still runs straight within 6°, the node turns smooth again). Continuing with a curve realigns the previous handle opposite the new outgoing handle. Press `Cmd/Ctrl+Z` while drawing to undo steps of the in-progress contour locally without adding anything to the global history, and press `Esc` to stop drawing at the last placed node without leaving outline editing. Click the first point to close (with a smooth closing curve when curving into the start point, including a two-node oval), or connect to another open end to join two contours. While Pen is active, drawing can continue beyond the current glyph width; nearby glyphs are ignored so they do not steal the gesture.
-- **Insert** (`I`) clicks a segment to add a node. It is enabled when the drawing has path segments. The hover preview is a smooth node on a curve and a corner square on a straight segment. Hold `Shift` while inserting on a curve (`Shift` with Insert or `Cmd/Ctrl+Shift+Click`) to lock the node to the curve’s nearest horizontal or vertical extremum.
-- **Convert** (`C`) clicks a straight segment to turn it into a curve. It is enabled when the drawing has straight segments.
-- **Cut** (toolbar only) clicks an on-curve node to open the contour there. Click a segment to insert a node at that point and cut in the same step. It is enabled when the drawing has contours.
+| Tool | Shortcut | What it does |
+| --- | --- | --- |
+| **Text** | `T` | Leaves outline editing and returns to typing text. |
+| **Select** | `V` | Selects and moves points, handles, segments, anchors, and components. Entering a glyph always starts here. |
+| **Pen** | `P` | Draws new contours point by point, or continues from a selected open end. |
+| **Insert** | `I` | Adds a new node onto an existing line or curve segment. |
+| **Convert** | `C` | Turns a straight line segment into a curve with two handles. |
+| **Cut** | *(toolbar)* | Opens a closed contour at a node, or splits an open contour into two. |
 
-Pen only draws. Insert only inserts. Convert only converts. Cut only cuts. Switch back to Select when you want to move points.
+Each sticky tool does one job. Switch back to **Select** (`V`) whenever you want to move points.
 
-## Select, move, and measure
+## Drawing with the Pen tool (`P`)
 
-With Select, click a point, then drag. Handles appear on curve points. Make small moves first so you can tell whether you changed one segment or the whole rhythm. Click a line or curve (away from its ends) to select that segment’s two on-curve nodes. Double-click selects the whole contour. Shift-click a segment to add or remove it: a neighbor already selected adds or removes only the new end node; a segment between two selected neighbors adds or removes both of its nodes and leaves the outer nodes selected. `Shift` does the same add/remove on nodes, anchors, and components. Nodes, anchors, and path segments are picked before component fills. An anchor that sits on a node keeps a slightly larger pick ring around that node so the outer chrome is clickable.
+The Pen tool lets you draw both straight lines and smooth Bézier curves without fiddling with handle retraction.
 
-Right-click a component and choose **Decompose** to replace it with the transformed outlines in that same place. Linked drawings get the same action on the matching component; a background drawing stays local. Automatic vs manual placement is in [Automatic composition](07-automatic-composition.md).
+![Drawing straight lines, pulling curve handles, committing balanced curves with a single click, and closing smoothly with the Pen tool](images/pen-drawing.webp)
 
-**Subtract** in the property panel marks selected paths as cutters (`fip001-boolean`). They punch a hole in everything below them in shape order; paths drawn later sit on top. Nodes stay editable. Cutter strokes are dashed. Cutter fill uses the same transparency as path fill (**Fill** in Editing View → View) and covers the whole cutter except where a later solid covers it. Solids below a cutter drop fill in the overlap, matching the compiled hole. Glyph overview tiles punch the same holes. Compile flattens any glyph that uses a cutter (including through components) and runs the same boolean. Linked drawings get the flag at the same shape indexes.
+- **Straight lines**: Click to place corner points one after another.
+- **Curves**: Click and drag to pull out a curve handle. As you move your pointer, Counterpunch shows a **live balanced-curve preview** with both handles already balanced for you.
+  - **Plain click** to end the curve right there with balanced handles — your next click starts a straight line automatically, with no handle retraction needed.
+  - **Click and drag** to keep curving smoothly into the next segment.
+- **Smooth transitions**:
+  - Pulling a curve handle out of a straight line keeps it aligned along that line’s angle (hold **`Alt/Option`** to break into a sharp corner).
+  - Continuing from a curve into a straight line automatically aligns the previous curve handle so the join stays smooth. To break smoothness and go in any direction, **click the last curve node once** (a small safety zone around that node keeps the curve from jumping while you aim; if your straight line still runs within 6° of the curve, it stays smooth).
+  - Click and drag an already-placed open end node to pull out a single free handle while keeping that node a corner.
+- **Undo, finish, and close**:
+  - Press **`Cmd/Ctrl+Z`** while drawing to step backward one point at a time without cluttering your global undo history.
+  - Press **`Esc`** to stop drawing at the last placed node while staying in outline editing.
+  - Click the first point of the contour to close it (with a smooth closing curve if you are curving in, including a two-node oval), or click another open end to join two contours.
 
-With two or more closed paths selected, the same panel shows Union, Difference, Intersection, and Exclusion. Those rewrite the selected paths. Difference keeps the lowest path in shape order and subtracts the others. Linked drawings get the same operation. If the results would no longer match across those drawings, the editor asks before applying.
+While Pen is active, you can draw past the glyph’s sidebearings without accidentally clicking neighboring letters.
 
-**Stroke** in the property panel turns any selected open or closed path into a live stroked path using native Glyphs 3 stroke attributes. Unstroked paths show only the **Stroke** checkbox. Checking it reveals **W** and **H** (stroke width and optional vertical height, linked by default for a circular nib), **Pos** (alignment: outside, center, or inside), **Join** (miter, round, or bevel), and for open paths **Start** and **End** caps (butt, round, round inscribed, or square — linked by default, or unlinked for different caps at each end). The skeleton stays editable while the live stroke previews on the canvas, in overview tiles, and in compiled fonts — including variable fonts where stroke width or height varies across stations without removing overlaps. Click **Expand** to convert a stroked path into regular editable contours (`Cmd/Ctrl+Z` undoes it).
+## Insert (`I`), Convert (`C`), and Cut
 
-**Pen** in the property panel turns any selected open or closed path into a variable-width skeleton stroke (mutually exclusive with **Stroke**). Enabling **Pen** places pen points on every skeleton node using a thickness inferred from the drawing’s `wght` value while keeping the skeleton editable as a normal path. Hold `Shift+Cmd/Ctrl` to drag outer diamond handles (width and tilt, with `Alt` locking angle), drag center dots to shift left/right balance, drag purple tension knobs to sculpt curve fullness, or drag empty canvas space to adjust X/Y weight across the glyph. See [Pen paths](08-pen-paths.md) for the full guide and illustrations.
+![Inserting a node snapped to a curve extremum, converting a straight segment to a curve, and cutting a contour open](images/insert-convert-cut.webp)
 
-Right-click selected shapes and open **Arrange** for **Bring Forward**, **Send Backward**, **Bring to Front**, and **Send to Back**. The same actions move mixed path and component selections together, including on linked drawings.
+- **Insert (`I`)**: Hover any segment to preview the new point (circle on a curve, square on a straight line) and click to insert it. Hold **`Shift`** while inserting on a curve (`Shift` with Insert, or `Cmd/Ctrl+Shift+Click`) to snap the new node to the curve’s nearest horizontal or vertical extremum.
+- **Convert (`C`)**: Click any straight segment to turn it into a cubic curve with two handles.
+- **Cut**: Click an on-curve node to open a closed contour there (or split an open contour into two). Click anywhere on a segment to insert a node and cut in one step.
 
-Hold Tab in outline mode, then drag, to measure a custom distance.
+## Selecting, moving, and shaping
 
-## Curves and smooth points
+With **Select** (`V`), click a point or drag a marquee around several points, then drag to move them.
 
-Double-click an on-curve point in a curve, or press `Enter` with on-curve point(s) selected, to toggle smooth and corner. Hold Shift while dragging a selection to lock the move to horizontal or vertical, measured from where the drag started (pressing Shift mid-drag snaps onto that line). While dragging a single off-curve handle, Shift snaps the handle to horizontal or vertical relative to its anchor and aligns the opposite handle on a smooth triplet (including when Shift is pressed or released mid-drag). While dragging a selection’s bounding-box resize handle, hold Shift for proportional scaling and Alt/Option to scale from the center. Hold Alt/Option while dragging complete contour(s) or component(s) to duplicate them in place; in linked drawings, the new copies are placed at the same offset so they do not sit hidden on top of the originals. Hold Alt/Option while dragging a smooth on-curve point to slide it along its handle axis while the handles stay put. Hold Alt/Option while dragging a corner on-curve point (including one with a curve on only one side) to move it freely while its handles stay put. Hold `Alt/Option+Shift` and drag a smooth on-curve point to slide it along the two neighboring curves as one. While that point is hovered, a slide badge follows the pointer. Hold `Cmd/Ctrl+Alt/Option` and drag any curve-adjacent on-curve node or multi-node selection to perform a proportional curve nudge (matching Glyphs), scaling adjacent handles proportionally so curves keep their fullness. Hold Alt/Option while dragging any off-curve handle (on a smooth or corner node) to keep it on its original direction from the on-curve point; on a smooth node, the opposite handle stays aligned and the handle stops cleanly at the anchor instead of flipping. Moving multiple handles together (by drag or arrow keys) keeps their opposite smooth handles aligned.
+- **Selecting segments & contours**: Click the middle of a segment to select its two end nodes; double-click to select the whole contour. Hold **`Shift`** while clicking any node, segment, anchor, or component to add or remove it from the selection.
+- **Stacking order & picking**: Nodes, anchors, and segments are always picked before component fills. If an anchor sits right on a node, it gets a slightly wider pick ring so you can still grab it. Right-click selected shapes and choose **Arrange** to bring them forward or send them backward.
+- **Components**: Right-click a component and choose **Decompose** to convert it into editable outlines in place (this also applies to linked drawings, while background drawings stay local). See [Automatic composition](07-automatic-composition.md).
+- **Measure**: Hold **`Tab`** and drag anywhere in outline mode to measure a custom distance.
 
-Open contour ends are always corners.
+## Editing curves and smooth points
+
+Double-click any on-curve point on a curve — or press **`Enter`** with on-curve points selected — to toggle between **smooth** (circle) and **corner** (square). Open contour ends are always corners.
+
+![Key curve-editing gestures: toggling smooth and corner, snapping handles with Shift, locking handle angle with Alt/Option, and proportional curve nudging with Cmd/Ctrl+Alt/Option](images/curve-editing.webp)
+
+| Action | Gesture | What happens |
+| --- | --- | --- |
+| **Toggle smooth / corner** | Double-click node or `Enter` | Switches between smooth (aligned handles) and corner (independent handles). |
+| **Lock drag to H / V** | `Shift + Drag` selection | Locks movement horizontally or vertically from where the drag started. |
+| **Snap handle to H / V** | `Shift + Drag` single handle | Snaps the handle to horizontal or vertical relative to its anchor and keeps the opposite smooth handle aligned. |
+| **Lock handle direction** | `Alt/Option + Drag` handle | Slides the handle along its original angle without tilting it (and stops cleanly at the anchor instead of flipping). |
+| **Slide smooth node on handles** | `Alt/Option + Drag` smooth node | Slides the node along its handle axis while both handles stay fixed. |
+| **Move corner without handles** | `Alt/Option + Drag` corner node | Moves the corner node freely while its handles stay put. |
+| **Slide node along curve** | `Alt/Option+Shift + Drag` smooth node | Slides a smooth node along the two neighboring curves as one continuous curve (a slide badge follows the pointer). |
+| **Proportional curve nudge** | `Cmd/Ctrl+Alt/Option + Drag` node(s) | Moves curve-adjacent nodes while scaling adjacent handles proportionally so curves keep their fullness (matches Glyphs). |
+| **Duplicate while dragging** | `Alt/Option + Drag` contour(s) or component(s) | Duplicates complete contours or components in place (and places copies at the same offset in linked drawings). |
+| **Resize box modifiers** | `Shift` / `Alt/Option` on resize handle | `Shift` scales proportionally; `Alt/Option` scales from the center. |
+
+Moving multiple handles together (by drag or arrow keys) keeps their opposite smooth handles aligned.
+
+## Path booleans, Strokes, and Pen paths
+
+Select one or more paths and use the property panel for non-destructive and destructive shape tools:
+
+- **Subtract (cutter)**: Marks a selected path as a non-destructive hole cutter (`fip001-boolean`) shown with a dashed stroke. It punches through all shapes below it in shape order while staying fully editable — in the Editor, Overview tiles, and compiled fonts.
+- **Union, Difference, Intersection, Exclusion**: Appear when two or more closed paths are selected and combine them permanently (**Difference** keeps the lowest path and subtracts the others). If an operation would break compatibility across linked drawings, Counterpunch asks first.
+- **Stroke**: Turns any open or closed path into a live uniform stroke (Glyphs 3 attributes) with configurable **W** / **H** (width and height), **Pos** (outside, center, inside), **Join** (miter, round, bevel), and **Start** / **End** caps. Click **Expand** to convert the live stroke into normal outlines.
+- **Pen**: Turns any open or closed path into a variable-width calligraphic skeleton stroke (mutually exclusive with **Stroke**). See [Pen paths](08-pen-paths.md) for the complete guide.
 
 ## Contour direction
 
-In Counterpunch, outer contours run counter-clockwise and counters run clockwise. This is the same for every glyph, whether its curves are TrueType (quadratic) or PostScript (cubic). TrueType fonts store contours the other way round, so Counterpunch reverses them when it opens a `.ttf` and reverses them back when it exports a TrueType font. Draw every contour in the Counterpunch direction and the exported font comes out right.
+In Counterpunch, **outer contours run counter-clockwise** and **inner counters (holes) run clockwise** — for both cubic and quadratic curves. (TrueType `.ttf` files use the opposite direction; Counterpunch flips them automatically on import and export.)
 
-When a glyph has a contour that runs the wrong way, the **QA** warning appears in the property panel. Hover it to see how many contours and drawings are affected. To fix a contour, right-click it and choose **Reverse path direction**. To find every glyph with this or another Auto QA warning, choose the **Auto QA Issues** filter in the glyph overview, under **Debugging**.
+![Outer contours run counter-clockwise and inner counters run clockwise](images/contour-direction.png)
 
-## Snapping
+If a contour runs the wrong way, a **QA** badge appears in the property panel. Right-click the contour and choose **Reverse path direction** to fix it, or use the **Auto QA Issues** filter in Overview to find every affected glyph at once.
 
-Node snapping is off by default. Turn it on from Editing View → View → Node Snapping. Drawing (including pulling out free curve handles) and dragging then snap to all on-curve points in the glyph and neighbours (including every node of the contour you are currently drawing), the dragged point’s original position, glyph edges, and vertical metric lines. Hold `Shift` while drawing to constrain both the live preview and the new point to the 90° horizontal or vertical axis of the last node, whether you are drawing a straight line or a curve. Off-curve handles can snap to those targets while dragged, and are never targets themselves. Orange snap markers and guides draw fainter than the rest of the outline chrome. Open contour ends keep a red close/join bullseye even when Node Snapping is off: both ends of other open contours, and the start of the contour you are drawing when you hover it. The point you just placed is not a close/join target. Two nodes on the same spot get a red circle; inspect whether that overlap is intentional.
+## Node snapping and axis constraints
 
-A short practice: open `O`, `H`, or `n`; choose Pen; draw a short open contour; continue it and close it; switch to Insert and add a point; switch to Convert and turn a straight into a curve; switch to Cut and open the contour at a node; double-click an on-curve point to toggle smooth.
+Node snapping is off by default; turn it on in **Editing View → View → Node Snapping**.
 
-## Modifier shortcuts
+![Dragging a node with Node Snapping enabled shows orange alignment guides and red close/join targets](images/node-snapping.webp)
 
-When the tools feel familiar, you can keep Select active and hold modifiers instead of switching tools. These are the same actions as Pen, Insert, and Convert, without clicking the toolbar. Cut stays a toolbar tool.
+- When on, dragging and drawing (including pulling free curve handles) snap to all on-curve points in the glyph, neighboring glyphs, every node of the contour you are currently drawing, the drag’s starting position, glyph edges, and vertical metrics. Faint orange guides show active snaps.
+- Hold **`Shift`** while drawing to constrain both the preview and the placed point to the 90° horizontal or vertical axis of the previous node (for both lines and curves).
+- Open contour ends always show a **red close/join bullseye** when hovered — even when Node Snapping is off. Two nodes stacked on the exact same coordinate show a red overlap circle.
 
-Hold `Cmd/Ctrl` in empty glyph space to draw, or on a selected open end to continue that contour. `Cmd/Ctrl+Click` on a segment inserts a point (the hover preview is a smooth node on a curve and a corner square on a line); on an on-curve point it cuts the contour open (the cut badge appears while that node is hovered). Neither insert nor cut runs while Alt/Option is also held. `Cmd/Ctrl` never adds to or removes from the selection; use `Shift+Click` or a `Shift` marquee for that. On macOS, `Ctrl+Click` opens the context menu and does not draw, insert, or cut. Guideline and sidebearing handles stay a plain-click drag; holding `Cmd/Ctrl` still places a point next to them. `Alt/Option+Click` on a straight segment converts it to a curve. Drag one open end onto another to join or close.
+## Fast modifier shortcuts (without switching tools)
 
-While `Cmd/Ctrl` is held, the toolbar highlights Pen, or Insert when an add-point preview is showing. While `Alt/Option` is held over a straight segment, it highlights Convert. Over a curve the pointer shows a blocked badge instead. The same badge appears for `Cmd/Ctrl` on an on-curve node that cannot be cut, for `Alt/Option+Shift` on an on-curve node that cannot slide along the combined curve, and for `Cmd/Ctrl+Alt/Option` on an on-curve node with no adjacent curves to nudge. A selected open end does not show it, because `Cmd/Ctrl` continues that path. Releasing the modifier returns the highlight to the sticky tool. Sticky Pen, Insert, Convert, and Cut stay single-purpose; the `Cmd/Ctrl` hold is what combines draw and insert by hover.
+Once the tools feel familiar, you can stay on **Select** (`V`) and hold modifier keys instead of switching tools:
 
-Cutting a closed contour creates a new start and end at that point. Cutting an already open contour at another point splits it into two open contours.
+- **`Cmd/Ctrl`** in empty space (or on a selected open end) acts like **Pen**.
+- **`Cmd/Ctrl+Click`** on a segment acts like **Insert** (add `Shift` on a curve to snap to extremes); on an on-curve node it acts like **Cut**. *(On macOS, `Ctrl+Click` opens the context menu instead.)*
+- **`Alt/Option+Click`** on a straight segment acts like **Convert**.
+- **Drag one open end onto another** to join or close contours.
 
-Sidebearings are in [Sidebearing arithmetics](04-sidebearing-arithmetics.md). Shortcuts are in [Keyboard shortcuts](../reference/keyboard-shortcuts.md).
+While you hold a modifier, the matching tool lights up in the title bar. If an action isn’t possible under your pointer (such as `Alt/Option` over an already-curved segment), a small blocked badge lets you know.
+
+Related: [Sidebearing arithmetics](04-sidebearing-arithmetics.md), [Pen paths](08-pen-paths.md), and [Keyboard shortcuts](../reference/keyboard-shortcuts.md).

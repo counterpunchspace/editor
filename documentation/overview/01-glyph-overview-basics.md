@@ -1,11 +1,35 @@
 # Glyph overview
 
-Overview is the high-level inspection surface: many glyphs at once, rather than one outline. Alternate between micro-editing in the Editor and macro-inspection here when you are checking consistency, finding outliers, or planning a pass.
+While the Editor focuses on one word or glyph at a time, **Overview** (`Cmd/Ctrl+Shift+O`) shows your entire font as a grid of glyph tiles. Use it to scan for consistency, find missing characters, check spacing groups, or organize your glyph set.
 
 ![Glyph Overview grid with search](images/overview.png)
 
-Search by name (`Cmd/Ctrl+F` focuses the search field), change tile size to balance scanning and detail, and select one or more glyphs. Tiles punch subtraction cutters the same way the Editor does, so holes in outlines stay visible at a glance. The bottom property panel shows LKG, LSB, Name, Unicode, RSB, and RKG. Multi-select can show several kerning-group chips per side; `+` appears while any selected glyph still lacks a group on that side, and only those empty sides are filled. Double-click a glyph tile to edit that glyph in the Editor. `Cmd/Ctrl+D` duplicates the glyph selection. `Cmd/Ctrl+Shift+F` renames it. Delete or Backspace deletes it after confirm.
+## Searching, selecting, and editing
 
-Use **Font → Manage Languages…** to pick the languages, regional letter shapes, and shared extras (figures, fractions, small caps, Arabic joining styles) your font supports. Your ticked languages are saved in the font; whenever a chosen language has missing characters (for example after a language definition update), a notification dot appears on the **Font** menu, **Manage Languages…**, and the affected writing script in the sidebar so you can add them in one click. Use **Font → Manage Character Sets…** (`Cmd/Ctrl+Shift+G`) to browse character sets and add individual glyphs. Both dialogs share the per-font **How new composite letters are built** preference (**On-the-fly Composition (ccmp)** vs **Components**), which applies only to newly added composite letters and leaves existing glyphs untouched.
+- **Search**: Press `Cmd/Ctrl+F` to filter by glyph name.
+- **Resize tiles**: Adjust the tile size slider to switch between a wide bird’s-eye view and larger detail.
+- **Open a glyph**: Double-click any tile to open it in the Editor.
+- **Batch actions**: Select one or more tiles to duplicate (`Cmd/Ctrl+D`), rename (`Cmd/Ctrl+Shift+F`), cut (`Cmd/Ctrl+X`), or delete (`Delete` / `Backspace`, with a confirmation dialog).
 
-Narrowing the list with scripts is in [Code-driven filters](02-code-driven-filters.md). Drawing is in [Glyph editor](../editor/01-glyph-editor.md).
+Tiles render subtracting cutter paths the same way the Editor does, so holes in outlines look accurate at a glance.
+
+## Spacing and kerning groups in the property panel
+
+At the bottom of Overview, the property panel shows the selected glyph’s key spacing fields:
+
+- **LSB** and **RSB** — left and right sidebearings (the space on each side of the glyph)
+- **LKG** and **RKG** — left and right kerning groups
+- **Name** and **Unicode** — the glyph name and assigned character code
+
+When you select multiple glyphs at once, the panel shows all kerning groups used across the selection. Click **`+`** to assign a group to any selected glyphs that do not have one on that side yet.
+
+## Adding languages and characters
+
+Counterpunch gives you two tools in the **Font** menu for growing your character set:
+
+- **Font → Manage Languages…**: Pick the languages, regional letter shapes, and extras (figures, fractions, small caps, Arabic joining styles) you want your font to support. Counterpunch saves your chosen languages with the font and shows a notification dot whenever a required character is missing, so you can add it in one click.
+- **Font → Manage Character Sets…** (`Cmd/Ctrl+Shift+G`): Browse character sets and add individual glyphs by name, character, or Unicode codepoint.
+
+Both dialogs share the per-font **How new composite letters are built** setting — choose **On-the-fly Composition (`ccmp`)** or **Components** for newly added accented letters. Changing this setting never alters glyphs you have already drawn.
+
+Next: [Code-driven user filters](02-code-driven-filters.md) to narrow the grid, or [Glyph editor](../editor/01-glyph-editor.md) to start drawing.

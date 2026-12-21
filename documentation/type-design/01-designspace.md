@@ -2,7 +2,7 @@
 
 A variable font is not one design but a continuous range of designs. You draw a few of them by hand, and the font computes (interpolates) everything in between. This page explains the words Counterpunch uses for the parts of that system and how they differ. The same words appear in the interface, in the handbook and in the Python API.
 
-![A designspace box with three axes: weight, width and optical size. Light, the default station, sits at one corner. Bold, Wide and Display sit one step away from it along each axis. Each station has a drawing at the same location. The four remaining corners, such as Bold Wide, are shown in gray as stations a designer would usually draw too. A free drawing for Regular sits on the weight axis between Light and Bold.](images/designspace.svg)
+![A designspace box with three axes: weight, width and optical size. Light, the default station, sits at one corner. Bold, Wide and Display sit one step away from it along each axis. Each station has a drawing at the same location. The four remaining corners, such as Bold Wide, are shown in gray as stations a designer would usually draw too. A free drawing for Regular sits on the weight axis between Light and Bold.](images/designspace.png)
 
 ## Designspace and axes
 

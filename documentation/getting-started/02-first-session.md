@@ -1,16 +1,16 @@
 # Your first session
 
-The first session is a reliable editing loop, not every panel at once: open a font, make a small visible edit, confirm it, and save. Once that loop feels familiar, the rest of the application is easier to learn.
+The best way to learn Counterpunch is one simple loop: open a font, make a small edit, see the result live, and save. Once that feels natural, the rest of the workspace is easy to explore.
 
-Use Chrome if you can. See [Before you begin](00-before-you-begin.md) for browser and PWA notes.
+Use **Chrome** if you can (see [Before you begin](00-before-you-begin.md)). You can use the built-in sample font or any `.glyphs`, `.glyphspackage`, `.ufo`, `.designspace`, or `.babelfont` source on your computer.
 
-Have a sample `.glyphs`, `.glyphspackage`, `.ufo`, `.designspace`, or `.babelfont` source ready if you want to save back to the same format. Counterpunch can also open `.vfj`, `.sfd` and `.ttf`; those open for editing but do not save in place yet.
+## Step by step
 
-1. Open Counterpunch. The launcher opens first. For work you want to keep, click **Open…** and pick a source on your disk; see [Fonts on this computer](../files/02-local-disk-access.md).
-2. The font opens in its own window. When it loads, switch to the **Editor** with `Cmd/Ctrl+Shift+E`.
-3. Pick a simple glyph such as H. Move one point a little and confirm the outline updates.
-4. Save with `Cmd/Ctrl+S`. The font name in the toolbar shows a dot when there are unsaved changes.
+1. **Open a font.** In the launcher, click **Open sample font** to try Fustat right away, or click **Open…** to pick a font file from your computer (see [Fonts on this computer](../files/02-local-disk-access.md)).
+2. **Focus the Editor.** Each font opens in its own window. Press `Cmd/Ctrl+Shift+E` (or click the **Editor** area) to focus the canvas.
+3. **Edit a glyph.** Double-click a simple letter such as **H** or **O** to enter outline editing. Click a point, drag it slightly, and watch the outline update live. Press `Cmd/Ctrl+Z` if you want to undo it.
+4. **Save your work.** Press `Cmd/Ctrl+S`. A small dot next to the font name in the toolbar tells you when there are unsaved changes.
 
 ![Font name and unsaved-change indicator in the toolbar](../files/images/save.png)
 
-Keep the first edits small so you can tell whether the workflow is working. If a panel is unfamiliar, ignore it for now and come back via the [Workspace tour](03-workspace-tour.md).
+Keep your first edits small and ignore unfamiliar panels for now. When you are ready to explore the rest of the screen, continue with the [Workspace tour](03-workspace-tour.md).

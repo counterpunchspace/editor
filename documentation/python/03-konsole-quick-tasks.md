@@ -1,9 +1,9 @@
 # Konsole
 
-Konsole is a Python prompt on the current font. It is the fastest place for a one-line inspection, a tiny prototype, or a sanity check before you commit the same idea to a script.
+**Konsole** (`Cmd/Ctrl+Shift+K`) is an interactive Python prompt connected straight to your open font. Use it to check a property, test a one-liner, or read `print()` output from your scripts.
 
-Use it to print one property, try a small transform, or verify an assumption about the object model. Long or reusable work belongs in the Script editor, including multi-step production logic that you will run again.
+- Type any expression (like `len(Font().glyphs)`) and press `Enter` to see the result immediately.
+- Press `Cmd/Ctrl+K` to clear the Konsole output.
+- Press `Cmd/Ctrl+Z` while Konsole is focused to undo font edits made by your commands.
 
-`Cmd/Ctrl+K` clears Konsole output. Font undo from this view uses the automation undo surface, same as Scripts.
-
-Move a command that worked into [Script editor](02-script-editor-workflow.md) when you want to keep it. Session-only packages use `await micropip.install(...)`; lasting plugin wheels are in [Installing plugins and packages](07-installing-plugins-and-packages.md). If a command fails, [Common problems](../troubleshooting/common-problems.md) has a short recovery path.
+Once a snippet works and you want to keep it, move it into the [Script editor](02-script-editor-workflow.md). Need a package just for this session? Run `await micropip.install("package-name")` — see [Installing plugins and packages](07-installing-plugins-and-packages.md).

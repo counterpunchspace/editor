@@ -1,23 +1,30 @@
 # Common problems
 
-When something fails, identify the category, apply the shortest reliable fix, and confirm the app is healthy before you continue designing.
+Quick fixes for the most common snags.
 
-## App does not start
+## The app won’t load
 
-Browser compatibility, missing cross-origin isolation, or WebAssembly memory limits can block the first load. Refresh once. Use a current Chrome or Edge build. Try a smaller font if memory is tight. SharedArrayBuffer is required.
+Refresh once and make sure you are using a current version of **Chrome** or **Edge** (Counterpunch needs WebAssembly and `SharedArrayBuffer`). If a very large font runs low on memory, close unused tabs and try again.
 
 ## A font on disk asks for access again
 
-Browsers forget file access when they restart, unless Counterpunch is installed as an app. The font window shows **Allow access**; click it and allow editing. If a `.ufo`, `.glyphspackage` or `.designspace` asks for its folder, choose the folder it is in and confirm. Details are in [Fonts on this computer](../files/02-local-disk-access.md).
+Browsers forget disk permissions when you quit them unless Counterpunch is installed as a desktop app (PWA). Click **Allow access** in the font window and confirm. If a `.ufo`, `.glyphspackage`, or `.designspace` asks for its parent folder, click **Choose folder** and confirm once. See [Fonts on this computer](../files/02-local-disk-access.md).
 
-## Script or filter fails
+## A Python script or Overview filter fails
 
-Usually a syntax error, an unexpected property, or calling `Glyph()` / `Drawing()` outside outline editing. Shrink the test, read the first line of the error, and try the same call in Konsole. Filters must not edit the font.
+Common causes are a syntax typo, a misspelled property name, or calling `Glyph()` / `Drawing()` when you are in text mode instead of outline editing. Read the first line of the error message and test a smaller snippet in [Konsole](../python/03-konsole-quick-tasks.md). Remember that Overview filters must be read-only and never edit the font.
 
-## AI assistant is unavailable
+## The AI assistant is unavailable
 
-You may be signed out, missing the Advanced plan or trial, or out of usage. Confirm login, check subscription in account management, and read any usage warning. See [Subscription and usage](../ai/03-subscription-trial-and-usage.md).
+Check that you are signed in and have remaining credits in Preferences (`Cmd/Ctrl+,`). See [Subscription and usage](../ai/03-subscription-trial-and-usage.md).
 
-## Cloud font is read-only or will not sync
+## A cloud font is read-only or won’t sync
 
-Viewers, revoked invites, this browser being unable to store unsent edits, the server still catching up, and a required update all leave a cloud font read-only. Check the title-bar connection reason. Sign in again if the session expired. Update the editor if it asks for a reload. Pending edits live in this browser until they sync; another device will not have them. See [Cloud fonts](../files/05-cloud-fonts.md).
+Check the status badge in the title bar. Common reasons include:
+
+- you are a **viewer** (or your invite expired)
+- you were offline for more than 5 minutes
+- your browser storage is full and cannot save unsent edits
+- Counterpunch needs a reload to finish an update
+
+Sign in again if your session expired, or reload if prompted. Unsent edits stay safely in your browser until you reconnect. See [Cloud fonts](../files/05-cloud-fonts.md).

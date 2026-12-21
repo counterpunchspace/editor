@@ -1,13 +1,16 @@
 # Script editor
 
-The Scripts view is where one-off experiments become reusable procedures. Encode intent once and run it with consistency, instead of repeating the same manual action across many glyphs.
+Use **Scripts** (`Cmd/Ctrl+Shift+Y`) to write, save, and re-run Python scripts stored in your Settings Folder (`Counterpunch/Scripts`).
 
-Write a small read-only report first. Run it with `Cmd/Ctrl+Alt/Option+R` and read the output. Check the Editor or Overview if the script should have changed outlines. Save the font before a script that modifies data. Keep one purpose per file, and keep versions if you are iterating on a destructive approach.
+## A safe workflow
 
-`print()` counts, skips, and errors so you can see what happened. File headers (title, description, `Keywords:`) appear in the Run Python Script dialog.
+1. **Start read-only**: Print what your script finds (`print()` output appears in Konsole) before changing any outlines or metrics.
+2. **Run your script**: Press `Cmd/Ctrl+Alt/Option+R` (or click **Run**).
+3. **Save before big edits**: Press `Cmd/Ctrl+S` on your font before running a script that modifies many glyphs.
+4. **Undo cleanly**: While Scripts, Konsole, or Assistant is focused, `Cmd/Ctrl+Z` undoes the script’s font changes in one step.
 
-While Scripts, Konsole, or Assistant is focused, `Cmd/Ctrl+Z` undoes those font edits on the automation undo surface.
+Adding a short comment header (title, description, and `Keywords:`) at the top of a script makes it searchable in **Tools → Run Python Script** (`Cmd/Ctrl+R`).
 
-With **Assistant editing** on (pen button in the Assistant title bar), the assistant can create or replace text in the unsaved Script Editor buffer. It does not run or save that file. You review, then Save or Run yourself.
+With **Assistant editing** turned on, the AI assistant can draft or update code inside an unsaved Script Editor buffer — it never runs or saves the file until you review it yourself.
 
-Authoring rules are in [Writing general scripts](04-writing-general-scripts.md). Quick experiments belong in [Konsole](03-konsole-quick-tasks.md). Review habits for generated code are in [Safety and review](../ai/02-ai-safety-and-review.md).
+Next: [Writing general scripts](04-writing-general-scripts.md), [Konsole](03-konsole-quick-tasks.md), and [Safety and review](../ai/02-ai-safety-and-review.md).

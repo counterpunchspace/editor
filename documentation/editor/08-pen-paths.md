@@ -2,7 +2,7 @@
 
 A **pen path** lets you draw a letter as a single centerline skeleton and shape its stroke width, calligraphic angle, and curve fullness live — without manually drawing and synchronizing two parallel outlines. The skeleton stays a regular editable path, while Counterpunch builds the filled outline on the fly for the canvas, bounding boxes, sidebearings, preview, and exported fonts.
 
-![Anatomy of a pen path showing skeleton nodes, outer diamond pen handles, tension rails, and optional bare interior nodes](images/pen-anatomy.svg)
+![Anatomy of a pen path showing skeleton nodes, outer diamond pen handles, tension rails, and optional bare interior nodes](images/pen-anatomy.png)
 
 ## Enable or revert
 
@@ -23,8 +23,6 @@ You never edit the expanded outline directly; you shape the skeleton and its pen
 ## Editing pen points
 
 Hold **`Shift+Cmd`** on macOS (**`Shift+Ctrl`** on Windows/Linux) to work with pen points without interfering with normal skeleton editing. A compact live HUD pill follows the pointer while you drag and disappears as soon as you release.
-
-![Four pen path editing gestures: outer diamond drag with angle fence, center balance drag with 50/50 detent, tension rail drag, and canvas-wide X/Y weight adjustment](images/pen-gestures.svg)
 
 | Gesture | What it does |
 | --- | --- |

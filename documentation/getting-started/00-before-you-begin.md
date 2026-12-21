@@ -1,46 +1,40 @@
 # Before you begin
 
-Counterpunch is a font studio that runs in the browser. There is no install, download, or local server. Open [editor.counterpunch.space](https://editor.counterpunch.space) (or [preview.editor.counterpunch.space](https://preview.editor.counterpunch.space) for preview versions) and the studio loads in the browser.
+Counterpunch is a font studio that runs right in your browser. There is nothing to download, install, or configure. Open [editor.counterpunch.space](https://editor.counterpunch.space) (or [preview.editor.counterpunch.space](https://preview.editor.counterpunch.space) to try upcoming builds) and start working immediately.
 
-**Local fonts stay on your computer.** Opening a disk file, editing, compiling, and running scripts does not upload that font. Nothing is uploaded unless you explicitly save or share a **cloud font**. Cloud storage, invites, offline pending sync, read-only states, and forced migrations are in [Cloud fonts](../files/05-cloud-fonts.md). Help → Privacy Policy in the editor describes what the app stores. The [website privacy policy](https://counterpunch.space/privacy) covers accounts and this site.
-
-That architecture means you can start immediately on macOS, Windows, or Linux, pick up updates without a separate installer, and keep source files private by default.
+**Your local fonts stay on your computer.** Opening a file from disk, editing outlines, compiling previews, and running Python scripts all happen locally in your browser. Nothing is uploaded unless you explicitly save or share a **cloud font** (see [Cloud fonts](../files/05-cloud-fonts.md)). For privacy details, open **Help → Privacy Policy** in the editor or read the [website privacy policy](https://counterpunch.space/privacy).
 
 ## Recommended browser: Chrome
 
-**Chrome** (or **Chromium**) is the recommended browser. It has the most complete support for the File System Access API, which Counterpunch needs to read and write files on your disk.
+**Chrome** (or any Chromium browser such as **Edge**) gives you the best experience because it supports the File System Access API, which lets Counterpunch read and save files directly on your computer.
 
-Chrome can watch the fonts you open from your disk and refresh Counterpunch when their files change — for example after an edit in another app, a script, or version control. Other browsers may require a manual refresh.
+- **Chrome / Chromium** *(recommended)*: Full local file access plus automatic reload when another app or Git changes your font files on disk.
+- **Edge and Safari**: Good alternatives if you work entirely inside Counterpunch and do not need automatic reload from disk.
+- **Firefox**: Not recommended. Firefox cannot access local folders, which you need for saving fonts to disk and for storing scripts, filters, and plugins.
 
-If you only ever work inside Counterpunch and do not need that hot-reload, **Edge** and **Safari** are the next-best options.
+Counterpunch is built for **desktop computers** (macOS, Windows, or Linux) and is not optimized for phones or tablets.
 
-Use **Firefox** only if you don’t need file system access at all. However, plugins, glyph filters, and reusable Python scripts need to be stored on your disk, so Firefox is **not recommended**.
+## Install as a desktop app (optional)
 
-Counterpunch is currently **not optimized for mobile operating systems**. Use a desktop computer.
+You can install Counterpunch as a **Progressive Web App (PWA)** using Chrome’s address-bar install icon (or the browser’s **Install** menu item). Installing it gives you:
 
+- a dedicated window without browser tabs or an address bar
+- an app icon in your dock or applications menu
+- the ability to open font files straight from your file manager
+- persistent disk permissions across restarts (browsers otherwise ask you to confirm access again)
 
-## Install as a Progressive Web App
+Once installed, you can open and edit local fonts, run Python, and compile previews completely offline. Only cloud fonts, GitHub saves, and the AI assistant need an internet connection.
 
-A Progressive Web App is a website that can be installed and launched like a regular application in your operating system. Installing Counterpunch from Chrome’s address-bar install icon (or the browser menu’s Install command) gives you:
+> The editor’s built-in Python runs in a browser sandbox, separate from any Python installed on your computer. For local command-line scripting, see [Standalone Python API & CLI](../python/08-standalone-python-and-cli.md).
 
-- a dedicated window without browser tabs and address bar
-- a dock or applications-menu icon
-- the ability to open supported font files from the desktop
+## First launch and automatic updates
 
-Once installed, you can open and edit fonts on disk, run Python, and compile previews without a network. The AI assistant still needs a connection and a signed-in account.
+When you open Counterpunch, you start in the **launcher**, where you can create a new font or open an existing one (see [The launcher and where fonts live](../files/01-files-view-basics.md)). On your first visit, Counterpunch also asks you to pick a **Settings Folder** for your scripts, filters, and plugins (see [Settings Folder and fonts on disk](04-project-and-settings-folders.md)).
 
-Even though now locally installed, the editor’s Python environment will not be able to access your computer’s normal Python environment. It’s still separate from that in a browser sandbox.
+Counterpunch caches a local copy of itself so it opens fast and works offline. **Automatic updates** are on by default in Preferences (`Cmd/Ctrl+,`):
 
-## First launch and updates
-
-Counterpunch starts with the launcher, where you start a new font or open one; see [The launcher and where fonts live](../files/01-files-view-basics.md). On first visit it also asks for a Settings Folder for your scripts, filters and plugins; see [Settings Folder and fonts on disk](04-project-and-settings-folders.md). Browsers ask again for file access after a restart, unless Counterpunch is installed as an app. This is a result of the editor not being a native OS app.
-
-Counterpunch keeps a local copy so it starts quickly and works offline. **Automatic updates** are turned on by default in Preferences (the gear, or `Cmd/Ctrl+,`):
-
-- **Fresh start or reloading your last window:** When no other Counterpunch window is open, opening Counterpunch — or reloading your last open window — checks for a newer version, shows an update message in the loading screen, and opens straight into the latest version. When you are offline, it starts immediately with the cached copy.
-- **While other windows are open:** A new version downloads in the background and waits so your open windows stay on the same version. Newly opened tabs keep that running version until you close all windows, reload the last remaining window, or click **Update** in Preferences or in the launcher. Clicking **Update** moves all open windows to the new version; any window with unsaved changes keeps them and offers a reload once you have saved.
-- **Turning automatic updates off:** Switch **Automatic updates** off in Preferences if you never want Counterpunch to update on its own — even after closing all windows or restarting your browser. You can still update any time using **Check for updates** in Preferences.
-
-Open Preferences to see your installed version, read what’s new, or change your update setting. That behaviour is the same in the browser and in the installed app.
+- **When starting fresh:** Opening Counterpunch with no other windows open (or reloading your last open window) checks for an update and loads the latest version automatically. Offline, it opens your cached copy right away.
+- **While you are working:** Updates download quietly in the background so your open windows stay on the same version. Click **Update** in Preferences or the launcher whenever you are ready; windows with unsaved changes wait until you save.
+- **Manual updates only:** Turn **Automatic updates** off in Preferences if you prefer to update only when you click **Check for updates**.
 
 Continue with [What is Counterpunch?](01-what-is-counterpunch.md).

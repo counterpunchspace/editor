@@ -1,29 +1,30 @@
 # Settings Folder and fonts on disk
 
-Counterpunch opens fonts from anywhere on your disk with your system's file picker; there is no project folder to set up. See [Fonts on this computer](../files/02-local-disk-access.md).
+You do not need a special project folder for your fonts — Counterpunch opens font files from anywhere on your computer using your system’s normal file picker (see [Fonts on this computer](../files/02-local-disk-access.md)).
 
-The **Settings Folder** is the one folder Counterpunch asks for. It holds app files: scripts, glyph filters, and plugins. It needs the browser's File System Access permission, which Chrome may ask to confirm again after a restart. Firefox cannot keep this folder.
+Counterpunch only asks for one local folder: your **Settings Folder**. This folder stores your reusable app files (Python scripts, custom glyph filters, and installed plugins) on disk.
 
-**Browser storage** is a separate place, not a disk folder: in-browser storage for throwaway work. It is not the Settings Folder.
+> **Settings Folder vs. Browser storage:** Your Settings Folder is a real folder on your computer. **Browser storage** is separate — it lives inside your browser for quick throwaway experiments and is not a folder on disk.
 
-## Settings Folder
+## Setting up your Settings Folder
 
-This is one folder for the whole app, not per font. Open Settings (`Cmd/Ctrl+,`) and use **Choose Folder** (or **Change Folder**). Plugin Manager also asks if none is connected.
+You set one Settings Folder for the whole app, not one per font:
 
-Counterpunch creates three subfolders:
+1. Open Preferences (`Cmd/Ctrl+,`) and click **Choose Folder** (or **Change Folder**). You will also be prompted if you open the Plugin Manager without one.
+2. Pick or create a dedicated empty folder — for example, a folder named `Counterpunch` in your Documents directory. Avoid pointing it at a folder full of font sources.
 
-- `Scripts` — reusable Python
-- `Filters` — glyph overview filters
-- `Plugins` — installed plugin wheels
+Counterpunch creates three subfolders inside it:
 
-A dedicated folder named `Counterpunch` is a good choice. Do not point Settings at a folder of font sources.
+- `Scripts` — your reusable Python scripts
+- `Filters` — your custom Glyph Overview filters
+- `Plugins` — installed plugin `.whl` files
 
-After a reload, scripts, filters, and plugin wheels in that folder are available again once permission is granted.
+Everything in those folders stays on your disk and reloads automatically next time you open Counterpunch.
 
-Plugins and packages are in [Installing plugins and packages](../python/07-installing-plugins-and-packages.md). Filters are in [Code-driven user filters](../overview/02-code-driven-filters.md).
+## If browser access expires
 
-## If access expires
+Browsers forget disk permissions after a restart unless you install Counterpunch as a desktop app. If your scripts or plugins stop appearing after a restart, open **Preferences → Change Folder** (or **Plugin Manager → Connect Folder**), pick the same folder, and confirm write access.
 
-Settings → **Change Folder** (or Plugin Manager → **Connect Folder**) restores the Settings Folder. Pick the same folder and confirm write access.
+Firefox does not support local folder access, so use Chrome or Edge if you want a Settings Folder.
 
-Then continue with [Your first session](02-first-session.md).
+Related: [Installing plugins and packages](../python/07-installing-plugins-and-packages.md), [Code-driven user filters](../overview/02-code-driven-filters.md), and [Your first session](02-first-session.md).

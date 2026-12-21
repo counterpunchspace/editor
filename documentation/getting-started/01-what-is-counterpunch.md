@@ -1,13 +1,20 @@
 # What is Counterpunch
 
-Counterpunch is a browser-native type design environment. Visual editing, live compilation, Python, and an AI assistant share one workspace, so you do not have to split inspection, drawing, and automation across disconnected tools.
+Counterpunch is a browser-based font editor where drawing, live font compilation, Python scripting, and an AI assistant all live in one workspace.
 
-You can open existing sources, draw and refine outlines, build variable fonts with axes and stations, write OpenType feature code, space and kern in context, and run scripts on the live font model. The compile-and-shape loop stays in the same window as the canvas.
-
-Counterpunch is unique in that it generates an authoritative OpenType font after each edit which is immediately shaped and displayed using Harfbuzz, the leading text shaping engine. It removes the edit-compile-test cycle of established font editors, so **you are always looking at a completely functional font**. If the font behaves correctly in Counterpunch, it’s a correct font!
-
-It is meant for first edits as well as production work. Beginners can make a controlled change and see the result immediately. Intermediate designers can move from static files into interpolation. People who already script will find Python and the assistant next to the outlines they are changing.
+In traditional font editors, you draw outlines in one step and export to test your font in another. Counterpunch compiles a real OpenType font after every edit and shapes it live on the canvas with an industry-standard OpenType text shaper. **You are always looking at a working font** — if your letters, accents, kerning, and OpenType features look right in Counterpunch, they will work right when you export.
 
 ![Counterpunch workspace after a font is open](images/workspace.png)
 
-The two local folders are in [Project and settings folders](04-project-and-settings-folders.md). Start a session with [Your first session](02-first-session.md). The [Workspace tour](03-workspace-tour.md) names each view. Browser setup is in [Before you begin](00-before-you-begin.md).
+## Who it is for
+
+- **Beginners**: Open a sample font, move a few points, and see the compiled letter update live without setting up a complex toolchain.
+- **Type designers**: Build static or variable fonts with axes, stations, sidebearing formulas, automatic composites, and OpenType features.
+- **Scripters and teams**: Run Python directly on the live font, ask the AI assistant to draft scripts or filters, or collaborate in real time on cloud fonts.
+
+## Where to go next
+
+- [Your first session](02-first-session.md) — open a font, make one edit, and save.
+- [Workspace tour](03-workspace-tour.md) — learn what each panel does.
+- [Settings Folder and fonts on disk](04-project-and-settings-folders.md) — set up your local folder for scripts and plugins.
+- [Before you begin](00-before-you-begin.md) — browser choice and installing as a desktop app.

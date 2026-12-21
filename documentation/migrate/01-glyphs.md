@@ -1,13 +1,25 @@
-# Glyphs.app
+# Migrating from Glyphs.app
 
-Glyphs.app usually does not save whether a component is automatically aligned. In Glyphs, composites often line up because matching anchors exist, not because the file stores an alignment flag. When Counterpunch opens that file, those components arrive as manual placements.
+Counterpunch opens `.glyphs` and `.glyphspackage` files directly (both Glyphs 3 and Glyphs 4) and saves back in the same format. Because Glyphs handles a few things implicitly — especially component alignment — Counterpunch includes a helper to make the transition smooth.
 
-**Font → Convert to Counterpunch** offers three options: **Rename glyphs**, **Automatic components** and **Automatic OpenType features**. Rename glyphs gives encoded glyphs their Counterpunch names, lets variants and ligatures follow, and lets skills fix legacy names such as `fathatan-ar` (`fathaTanween-ar`). Automatic OpenType features removes every feature marked automatic and replaces it with the features Counterpunch generates; it also switches on **Counterpunch manages automatic features** in the Features panel. Each option shows a preview of its outcome.
+## Font → Convert to Counterpunch
 
-Automatic components looks for glyphs where Counterpunch's composition engine can place every component — by the current anchor rules, as unattached non-mark bases (ligatures, including LTR kerning between them), or as a single non-mark component — and where that placement matches the stored positions **and width** on every drawing of the glyph. Only then does it mark those components automatic. If any drawing would move, if the derived advance would differ from the stored width (typical for tabular figures whose slot was widened by hand), or if a component has no matching anchors for the engine (and is not that ligature or single non-mark case), the glyph stays manual.
+After opening a Glyphs file, run **Font → Convert to Counterpunch**. It shows a preview of every change before applying and offers three optional steps:
 
-This preserves your glyph structure while allowing as many components as possible to become automatic.
+1. **Rename glyphs**: Updates legacy glyph names to Counterpunch’s standard names (such as `fathatan-ar` → `fathaTanween-ar`) and updates variants and ligatures to match.
+2. **Automatic components**: Turns **Auto Align** on for composites where Counterpunch’s composition engine reproduces the exact same component positions **and** advance width on every drawing. Any glyph that would shift — such as a tabular figure widened by hand or a custom manual placement — is left untouched as manual.
+3. **Automatic OpenType features**: Replaces Glyphs-marked automatic feature blocks with Counterpunch’s generated features and turns on **Counterpunch manages automatic features**.
 
-It keeps composites that Glyphs auto-aligned by anchors, without breaking composites that were placed by hand or that use attachment types Counterpunch does not yet compose.
+## Terminology differences
 
-What the engine can attach today is in [Automatic composition](../editor/07-automatic-composition.md). Open and save details are in [Open, save, and file formats](../files/03-open-save-formats.md).
+Your `.glyphs` files keep their original format and names; only the labels inside Counterpunch differ:
+
+| Glyphs.app | Counterpunch |
+| --- | --- |
+| Master | **Station** |
+| Master layer | **Drawing** |
+| Brace layer | **Free drawing** |
+| Bracket layer | **Variation** |
+| Instance | **Instance** |
+
+Related: [Automatic composition](../editor/07-automatic-composition.md), [Designspace, stations and drawings](../type-design/01-designspace.md), and [Open, save, and file formats](../files/03-open-save-formats.md).

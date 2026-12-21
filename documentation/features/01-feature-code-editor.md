@@ -1,17 +1,35 @@
 # Feature code editor
 
-OpenType feature code lives in Font Info on the **Features** tab (alongside General, Names, Axes, Stations, Instances, and Custom OT Values). The editor is more than a text buffer: it combines syntax-aware editing with shaping preview, glyph search, and feature-order visualization so you can see how code affects rendering.
+OpenType feature code controls how letters substitute and position themselves — for example ligatures (`fi`), small caps (`smcp`), or contextual alternates. You edit it in **Font Info** (`Cmd/Ctrl+Shift+I`) on the **Features** tab.
 
-Write substitutions, positioning rules, class definitions, prefixes, and feature blocks there. Search for a glyph name to highlight every use in rules and classes. That is the fastest way to see the substitution and positioning chain for a character, check class membership, and find a bad reference without scanning the whole file.
+Unlike a plain text box, the Features editor gives you syntax highlighting, live glyph search, tag validation, and a feature-order viewer so you can see exactly how text engines apply your rules.
 
-The **Prefixes**, **Classes** and **Features** headings in the sidebar each have a **+** button that adds an item and a **−** button that deletes the selected one. Right-click an item for **Rename…**, **Duplicate** and **Delete…**. You can also rename an item with a double-click, or by selecting it and pressing Enter. Each of these changes is one undo step.
+## Managing prefixes, classes, and features
 
-Prefix and class names follow the feature-file rules: they start with a letter, “_” or “.”, and contain only letters, digits, “_”, “.” and “-”. Two classes, or two prefixes, can’t share a name. When you rename a class that other code uses, the editor offers to update every `@name` reference in your prefixes, classes and features in the same step. Comments are left as they are.
+The sidebar groups your code into **Prefixes**, **Classes**, and **Features**:
 
-A feature’s tag is its name, such as `liga` or `ss01`. When you add or rename a feature, type a tag or pick one from the list of registered tags. The field checks the tag as you type. A tag longer than 4 characters, or with characters other than letters, digits, “_”, “.” and “-”, can’t be used. A lowercase tag that isn’t in the OpenType registry, or a deprecated one, shows a warning and offers the closest registered tag when there is one; you can still use it. A tag with an uppercase letter, such as `ABCD`, is a custom feature. A font can have several features with the same tag, so a tag already in use isn’t flagged. A feature whose tag has a warning or an error also shows an icon in the list and a note above its code.
+- Click **`+`** next to a heading to add a new item, or **`−`** to delete the selected one.
+- Right-click any item to **Rename…**, **Duplicate**, or **Delete…** (or double-click / press `Enter` to rename). Every action is a single undo step.
+- **Search by glyph name**: Type a glyph name in the search field to highlight every rule and class that mentions it — the fastest way to trace why a letter behaves the way it does.
 
-You can edit code only when an item is selected and it isn’t marked as automatic. With nothing selected, as in a new font, or with automatic code selected, the code is read-only. The **Automatically Generated** switch appears only for code that Counterpunch writes, such as the `ccmp` and `smcp` blocks from a skill; turn it off to edit the code. Code that only the source file marks as automatic (Glyphs.app does this) shows a note instead: Glyphs rebuilds that code when it opens the file, and Counterpunch doesn’t. **Keep my code** removes the mark, so that you can edit the code and Glyphs keeps your version. To mark code as automatic for Glyphs, right-click it and choose **Mark as automatic for Glyphs**. Deleting a generated block while Counterpunch manages automatic features asks first, because Counterpunch would add it again after the next glyph change, and offers to turn **Automatically Generated** off instead.
+### Naming rules
 
-The sidebar shaper control chooses an engine such as HarfBuzz and shows the order that engine will apply features. Different shapers can order features differently. Use that list when text does not look the same across environments, or when you suspect a feature-order conflict.
+- **Prefixes and classes** must start with a letter, `_`, or `.`, and use only letters, digits, `_`, `.`, and `-`. Names must be unique. When you rename a class, Counterpunch offers to update every `@class` reference across your code automatically (leaving comments untouched).
+- **Feature tags** are 1–4 characters (such as `liga` or `ss01`). Type a tag or pick from the registered OpenType list. Counterpunch checks your tag as you type and warns about typos or deprecated tags while still allowing custom uppercase tags (such as `ABCD`). Multiple blocks can share the same tag.
 
-A debugging loop that works: search the problematic glyph, check the active shaper and feature order, verify classes, then try another shaper if the issue looks platform-specific. If a compile error appears, the message usually names a line. Fix that line, compile again, then search the glyph you were shaping.
+## Automatic vs. manual code
+
+Code is editable only when an item is selected and is **not** marked automatic:
+
+- **Counterpunch-generated features** (such as `ccmp` or `smcp` built by a writing script skill) show an **Automatically Generated** switch. Turn it off if you want to take over and edit the code by hand. If you try to delete a generated block while automatic management is on, Counterpunch warns you and offers to turn off automatic generation instead.
+- **Glyphs.app automatic features** show a note explaining that Glyphs rebuilds that code on open, while Counterpunch leaves it alone. Click **Keep my code** to remove the automatic flag and edit it freely. To re-enable the flag for Glyphs, right-click the item and choose **Mark as automatic for Glyphs**.
+
+## Testing and debugging
+
+Use the sidebar **shaper** control to inspect the order in which a text engine (such as HarfBuzz) applies your features. Different shapers can run features in slightly different orders.
+
+A reliable debugging loop:
+
+1. Search for the glyph that is misbehaving.
+2. Check its classes and the active feature order.
+3. If a compile error appears, fix the line named in the error message and check the live preview again.

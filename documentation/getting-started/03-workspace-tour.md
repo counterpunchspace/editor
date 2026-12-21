@@ -1,20 +1,26 @@
 # Workspace tour
 
-Counterpunch splits work into focused views so you are not staring at every control at once. Learning what each view is for makes switching faster and reduces accidental edits.
+Counterpunch organizes your work into focused views that you can open, resize, or collapse at any time. Knowing what each view does keeps the screen calm and helps you jump straight to the right tool.
 
-![Labeled main views in the Counterpunch workspace](images/workspace.png)
+![Map of the main views in the Counterpunch workspace](images/workspace-map.png)
 
-- **Font Info** (`Cmd/Ctrl+Shift+I`) holds General, Names, Axes, Stations, Instances, Custom OT Values, and OpenType Features.
-- **Overview** (`Cmd/Ctrl+Shift+O`) shows all glyphs at once for scanning and selection. Glyph filters allow to look at a shorter selection only.
-- **Editor** (`Cmd/Ctrl+Shift+E`) is the main drawing canvas. You start by typing text and double-click on glyphs to edit them.
-- **Assistant** (`Cmd/Ctrl+Shift+A`) inspects the font, drafts scripts and glyph filters, and can change font data (if you allow it).
-- **Scripts** (`Cmd/Ctrl+Shift+Y`) is for editing reusable Python scripts and glyph filters.
-- **Konsole** (`Cmd/Ctrl+Shift+K`) is an interactive Python prompt and `print()` statements are also printed here.
-- **History** (`Cmd/Ctrl+Shift+H`) lists edits for the current undo surface.
-- **Docs** (`Cmd/Ctrl+Shift+D`) is this handbook in a column on the left. Help → Documentation also opens it.
+## The views
 
-`Cmd/Ctrl+Escape` closes the focused panel.
+| View | Shortcut | What it is for |
+| --- | --- | --- |
+| **Editor** | `Cmd/Ctrl+Shift+E` | The main canvas. Type text to proof and kern, or double-click any glyph to edit its outlines. |
+| **Overview** | `Cmd/Ctrl+Shift+O` | A grid of all glyphs in the font for scanning, searching, filtering, and batch actions. |
+| **Font Info** | `Cmd/Ctrl+Shift+I` | Font-wide settings: General, Names, Axes, Stations, Instances, Custom OT Values, and OpenType Features. |
+| **History** | `Cmd/Ctrl+Shift+H` | The list of recent edits for the active view. |
+| **Docs** | `Cmd/Ctrl+Shift+D` | This handbook, docked on the left (also under **Help → Documentation**). |
+| **Assistant** | `Cmd/Ctrl+Shift+A` | An AI helper that inspects the font, drafts Python scripts and filters, and can edit font data when you allow it. |
+| **Scripts** | `Cmd/Ctrl+Shift+Y` | A code editor for writing and running reusable Python scripts and glyph filters. |
+| **Konsole** | `Cmd/Ctrl+Shift+K` | An interactive Python prompt for quick one-line checks and `print()` output. |
 
-Each view title bar shows its shortcut. Click a collapsed title to open that view. Begin in the Editor for visual feedback, use Overview when you need to jump between glyphs, and open the Font Info panel only when you need to edit features or metadata. Scripts and Assistant can wait until basic editing is comfortable.
+Press `Cmd/Ctrl+Escape` to close the currently focused panel. Click any collapsed panel title to open it again.
 
-Drawing is in [Glyph editor](../editor/01-glyph-editor.md). Feature code is in [Feature code editor](../features/01-feature-code-editor.md). Shortcuts are listed under [Keyboard shortcuts](../reference/keyboard-shortcuts.md).
+## A simple way to start
+
+Begin with **Editor** and **Overview**. Open **Font Info** when you need to adjust family names, variable axes, or OpenType features. **Scripts**, **Konsole**, and **Assistant** can wait until basic drawing feels comfortable.
+
+Continue with [Glyph editor](../editor/01-glyph-editor.md), [Feature code editor](../features/01-feature-code-editor.md), or [Keyboard shortcuts](../reference/keyboard-shortcuts.md).
