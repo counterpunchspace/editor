@@ -4635,7 +4635,7 @@ fn apply_yrs_updates_with_integrity_inner(
         String,
     > = Ok(Ok(()));
     let mut any_changed = false;
-    let initial_sv = doc.transact().state_vector();
+    let mut revs: Vec<String> = Vec::new();
     let mut txn = Some(doc.transact_mut());
     for buf in iter {
         let buf_len = buf.len();
@@ -4687,8 +4687,23 @@ fn apply_yrs_updates_with_integrity_inner(
             ));
             break;
         }
-        if active_txn.state_vector() != part_before_sv || !active_txn.delete_set().is_empty() {
+        let sv_changed = active_txn.state_vector() != part_before_sv;
+        if sv_changed || !active_txn.delete_set().is_empty() {
             any_changed = true;
+        }
+        // CT-164: Extract `"sync"/"revision"` tokens BEFORE `txn.take()` commits
+        // and runs yrs GC; otherwise losing-LWW revision writes on `skip_gc: false`
+        // glyph docs are turned into `BlockCell::GC` and missed, stranding them in
+        // `_glyphRevisionsAwaitingFetch`.
+        if sv_changed {
+            for rev in active_txn
+                .store()
+                .extract_root_map_string_values_since("sync", "revision", &part_before_sv)
+            {
+                if !revs.contains(&rev) {
+                    revs.push(rev);
+                }
+            }
         }
         // CW-161: Commit and reopen the yrs transaction after large (>128 KiB)
         // updates so yrs runs transaction GC between >1 MiB parts.
@@ -4697,12 +4712,6 @@ fn apply_yrs_updates_with_integrity_inner(
         }
     }
     txn.take();
-    let revs = {
-        let final_txn = doc.transact();
-        final_txn
-            .store()
-            .extract_root_map_string_values_since("sync", "revision", &initial_sv)
-    };
     with_yrs_entry_mut(handle, |entry| {
         entry.last_sync_revisions = revs;
         Ok(())
@@ -7094,5 +7103,55 @@ mod ct4_yrs_ref_tests {
 
         assert!(doc_close(h));
         SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn ct164_losing_lww_sync_revision_captured_before_gc_in_integrity_apply() {
+        use yrs::{Map, Options, ReadTxn, StateVector, Transact, WriteTxn};
+
+        // Higher client_id (200) writes sync.revision first; lower client_id (100)
+        // concurrently writes sync.revision (loses Y.Map LWW and gets GC'd on commit).
+        let make_doc = |client_id: u64| {
+            let mut opts = Options::default();
+            opts.client_id = client_id;
+            opts.skip_gc = false;
+            yrs::Doc::with_options(opts)
+        };
+        let high = make_doc(200);
+        {
+            let mut txn = high.transact_mut();
+            let sync = txn.get_or_insert_map("sync");
+            sync.insert(&mut txn, "revision", "winner:200");
+        }
+        let high_update = high
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+
+        let low = make_doc(100);
+        {
+            let mut txn = low.transact_mut();
+            let sync = txn.get_or_insert_map("sync");
+            sync.insert(&mut txn, "revision", "loser:100");
+        }
+        let low_update = low
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+
+        let h = yrs_doc_create(Some(300.0), false);
+        yrs_doc_apply_update_with_integrity(h, high_update, "glyph:ct164").unwrap();
+        let revs_high: Vec<String> =
+            serde_json::from_str(&yrs_doc_take_last_sync_revisions_json(h).unwrap()).unwrap();
+        assert_eq!(revs_high, vec!["winner:200"]);
+
+        // Applying the losing-LWW update must STILL capture `"loser:100"` before GC!
+        yrs_doc_apply_update_with_integrity(h, low_update, "glyph:ct164").unwrap();
+        let revs_low: Vec<String> =
+            serde_json::from_str(&yrs_doc_take_last_sync_revisions_json(h).unwrap()).unwrap();
+        assert_eq!(
+            revs_low,
+            vec!["loser:100"],
+            "CT-164: losing-LWW sync.revision must be extracted before txn.take() runs GC"
+        );
+        assert!(yrs_doc_destroy(h));
     }
 }
