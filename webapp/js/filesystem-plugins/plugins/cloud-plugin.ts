@@ -2698,7 +2698,8 @@ export class CloudPlugin extends FilesystemPlugin {
             abortController
         };
         this._overviewHydrationState = hydratingState;
-        const hydrate = (async () => {
+        let residencyChanged = false;
+        const hydrate = (async (): Promise<string[]> => {
             const loaded: string[] = [];
             try {
                 while (queued.length) {
@@ -2717,13 +2718,20 @@ export class CloudPlugin extends FilesystemPlugin {
                     const text = batch
                         .map((entry) => entry.text || '')
                         .join('');
-                    loaded.push(
-                        ...(await this._hydrateOverviewGlyphs({
-                            text,
-                            glyphNames,
-                            purpose
-                        }))
-                    );
+                    this._lastOverviewHydrationChangedResidency = null;
+                    const batchLoaded = await this._hydrateOverviewGlyphs({
+                        text,
+                        glyphNames,
+                        purpose
+                    });
+                    if (
+                        this._lastOverviewHydrationChangedResidency === true ||
+                        (this._lastOverviewHydrationChangedResidency === null &&
+                            batchLoaded.length > 0)
+                    ) {
+                        residencyChanged = true;
+                    }
+                    loaded.push(...batchLoaded);
                 }
                 return [...new Set(loaded)];
             } finally {
@@ -2738,24 +2746,25 @@ export class CloudPlugin extends FilesystemPlugin {
             }
         })();
         hydratingState.promise = hydrate;
-        window.dispatchEvent(
-            new CustomEvent(CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT)
-        );
         try {
             return await hydrate;
         } finally {
-            if (generation === this._hydrationGeneration)
-                window.dispatchEvent(new CustomEvent('fontModelSync'));
-            window.dispatchEvent(
-                new CustomEvent(CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT)
-            );
+            if (residencyChanged) {
+                if (generation === this._hydrationGeneration)
+                    window.dispatchEvent(new CustomEvent('fontModelSync'));
+                window.dispatchEvent(
+                    new CustomEvent(CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT)
+                );
+            }
         }
     }
+    private _lastOverviewHydrationChangedResidency: boolean | null = null;
     private async _hydrateOverviewGlyphs(input: {
         text?: string;
         glyphNames?: string[];
         purpose?: 'ui' | 'compile';
     }): Promise<string[]> {
+        this._lastOverviewHydrationChangedResidency = false;
         const assetId = this.activeAssetId;
         const bridge = window.patchSyncEngine;
         const hydrationGeneration = this._hydrationGeneration;
@@ -2907,6 +2916,7 @@ export class CloudPlugin extends FilesystemPlugin {
             )
                 return false;
             bridge.replaceSparseWorkingGlyphIds?.(mergedWorkingIds);
+            this._lastOverviewHydrationChangedResidency = true;
             window.dispatchEvent(new CustomEvent('fontModelSync'));
             return true;
         };
@@ -3249,17 +3259,27 @@ export class CloudPlugin extends FilesystemPlugin {
                         }
                     }
                 }
-                bridge.unloadCleanGlyphDocuments([
+                const unloaded = bridge.unloadCleanGlyphDocuments([
                     ...alreadyKept,
                     ...unfetchedRevisionIds
                 ]);
+                if (Array.isArray(unloaded) && unloaded.length > 0) {
+                    this._lastOverviewHydrationChangedResidency = true;
+                }
             }
             if (isCurrent()) {
-                this._sparsePreviewOnly =
+                const nextPreviewOnly =
                     isSparseSession && result.previewOnly === true;
+                if (this._sparsePreviewOnly !== nextPreviewOnly) {
+                    this._lastOverviewHydrationChangedResidency = true;
+                }
+                this._sparsePreviewOnly = nextPreviewOnly;
                 broadcastBridgeSparseResidency(bridge, this._sparsePreviewOnly);
             }
             const changedNames = [...new Set(loadedNames)];
+            if (changedNames.length > 0) {
+                this._lastOverviewHydrationChangedResidency = true;
+            }
             if (!changedNames.length) {
                 return result.workingIds
                     .map((id) => idToName.get(id))

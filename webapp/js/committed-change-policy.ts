@@ -817,6 +817,173 @@ export function addsComponentReferences(entry: ChangeLogEntry): boolean {
     return inspectComponentReferenceChange(entry).added;
 }
 
+/**
+ * PM-350: Inspect committed entries to determine whether they only touch
+ * non-topology paths (or add statically extractable component references).
+ *
+ * Returns:
+ * - `null` if ANY entry invalidates layout closure / sparse topology for a
+ *   reason other than adding statically extractable component references on a
+ *   glyph (e.g. `features.*`, `axes.*`, `masters.*`, glyph-level metadata like
+ *   `codepoints`/`exported`/`category`/`production_name`/`name`, or opaque
+ *   component-reference payloads). Callers MUST bump sparse topology version.
+ * - `string[]` (deduplicated, possibly empty) of newly added component
+ *   reference glyph names when no other topology-invalidating change occurred.
+ */
+export function collectAddedComponentReferencesForSparseTopology(
+    entries: readonly ChangeLogEntry[]
+): string[] | null {
+    const addedRefs = new Set<string>();
+    for (const entry of flattenCommittedSemanticEntries([...entries])) {
+        const path = typeof entry.path === 'string' ? entry.path : '';
+        if (!path) continue;
+        const hasReplayTargets =
+            normalizeWorkerReplayTargets(entry.workerReplayTargets).length > 0;
+        if (
+            entry.transactionLabel === 'Reinterpolate drawing batch sync' &&
+            hasReplayTargets
+        )
+            continue;
+        const segments = getPathSegments(path);
+        const root = segments[0];
+        if (
+            root === 'features' ||
+            root === 'axes' ||
+            root === 'masters' ||
+            path === 'features' ||
+            path.startsWith('features.')
+        ) {
+            return null;
+        }
+        if (root !== 'glyphs') {
+            continue;
+        }
+        const oldVal = unpackReplayValue(
+            entry.replayOldValue ?? entry.oldValue
+        );
+        const newVal = unpackReplayValue(
+            entry.replayNewValue ?? entry.newValue
+        );
+        if (path.includes('.layers.') || path.includes(':layers.')) {
+            // 4-segment drawing snapshot: glyphs.<name>.layers.<id>
+            if (segments.length === 4 && segments[2] === 'layers') {
+                if (isPlainObject(newVal)) {
+                    const oldRefs = collectComponentRefSetFromShapes(
+                        isPlainObject(oldVal) ? oldVal.shapes : undefined
+                    );
+                    const newRefs = collectComponentRefSetFromShapes(
+                        newVal.shapes
+                    );
+                    for (const ref of newRefs) {
+                        if (!isPlainObject(oldVal) || !oldRefs.has(ref)) {
+                            addedRefs.add(ref);
+                        }
+                    }
+                } else if (newVal !== undefined && newVal !== null) {
+                    return null;
+                }
+                continue;
+            }
+            const shapeContainerIndex = segments.findIndex(
+                (segment) =>
+                    segment === 'shapes' || segment === DRAWING_SHAPE_DATA_KEY
+            );
+            if (shapeContainerIndex < 0) continue;
+            const tail = segments.slice(shapeContainerIndex + 1);
+            // 5-segment shapes array replacement: glyphs.<name>.layers.<id>.shapes
+            if (tail.length === 0) {
+                if (Array.isArray(newVal)) {
+                    const oldRefs = collectComponentRefSetFromShapes(oldVal);
+                    const newRefs = collectComponentRefSetFromShapes(newVal);
+                    for (const ref of newRefs) {
+                        if (!Array.isArray(oldVal) || !oldRefs.has(ref)) {
+                            addedRefs.add(ref);
+                        }
+                    }
+                } else if (newVal !== undefined && newVal !== null) {
+                    return null;
+                }
+                continue;
+            }
+            // Single shape entry: shapes.<idx> or shapeDataById.<id>
+            if (tail.length === 1) {
+                const oldRef = getComponentRefFromShape(oldVal);
+                const newRef = getComponentRefFromShape(newVal);
+                if (newRef !== null && newRef !== oldRef) {
+                    addedRefs.add(newRef);
+                } else if (
+                    newVal !== undefined &&
+                    newVal !== null &&
+                    !isPlainObject(newVal)
+                ) {
+                    return null;
+                }
+                continue;
+            }
+            // Nested shape property: e.g. shapes.<idx>.reference or shapes.<idx>.Component.reference
+            if (
+                tail.length >= 2 &&
+                tail
+                    .slice(1)
+                    .some(
+                        (segment) =>
+                            segment === 'reference' || segment === 'Component'
+                    )
+            ) {
+                const last = tail[tail.length - 1];
+                if (
+                    last === 'reference' &&
+                    typeof newVal === 'string' &&
+                    newVal.length > 0
+                ) {
+                    if (newVal !== oldVal) addedRefs.add(newVal);
+                    continue;
+                }
+                if (
+                    last === 'Component' &&
+                    isPlainObject(newVal) &&
+                    typeof newVal.reference === 'string' &&
+                    newVal.reference.length > 0
+                ) {
+                    const oldCompRef =
+                        isPlainObject(oldVal) &&
+                        typeof oldVal.reference === 'string'
+                            ? oldVal.reference
+                            : null;
+                    if (newVal.reference !== oldCompRef) {
+                        addedRefs.add(newVal.reference);
+                    }
+                    continue;
+                }
+                // Cannot statically extract the added reference name.
+                return null;
+            }
+            continue;
+        }
+        // Glyph-level / glyph-root paths (non-layer)
+        if (isSidebearingKeyMetadataPath(path)) continue;
+        if (
+            (entry.op === 'add' || entry.op === 'remove') &&
+            segments.length === 2
+        ) {
+            if (entry.op === 'add') {
+                if (isPlainObject(newVal)) {
+                    for (const ref of collectComponentRefSetFromGlyph(newVal)) {
+                        addedRefs.add(ref);
+                    }
+                } else if (newVal !== undefined && newVal !== null) {
+                    return null;
+                }
+            }
+            continue;
+        }
+        // Any other glyph-level metadata (codepoints, exported, category,
+        // production_name, name, etc.) invalidates sparse topology.
+        return null;
+    }
+    return [...addedRefs];
+}
+
 /** Detect Font Info / model axis topology edits that require slider rebuild. */
 export function committedEntriesTouchAxes(entries: ChangeLogEntry[]): boolean {
     return flattenCommittedSemanticEntries(entries).some((entry) => {

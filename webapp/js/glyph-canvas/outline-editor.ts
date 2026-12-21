@@ -21983,6 +21983,25 @@ export class OutlineEditor {
         ) {
             this.applyExactSelectedDrawingData(exactDrawingData, null);
             this.finalizeFetchedDrawingData(glyphName, skipRender);
+            // PM-352: When exact model data already covers a non-composite
+            // selected drawing, return immediately instead of awaiting a
+            // redundant `fontInterpolation.interpolateGlyph(...)` queued behind
+            // `compileEditingCached` on `fontc-worker`.
+            const hasComponentShapes =
+                Array.isArray(exactDrawingData?.shapes) &&
+                exactDrawingData.shapes.some((shape: any) =>
+                    Boolean(
+                        shape &&
+                        typeof shape === 'object' &&
+                        ('reference' in shape || 'Component' in shape)
+                    )
+                );
+            if (
+                !hasComponentShapes &&
+                this.canRefreshSelectedDrawingFromModelExactly()
+            ) {
+                return;
+            }
         }
         if (this.getRootDrawingModel()?.is_background) return;
         try {

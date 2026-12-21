@@ -55,6 +55,7 @@ import { readCommittedCompileStamp } from './edit-intent';
 import {
     addsComponentReferences,
     changesComponentReferences,
+    collectAddedComponentReferencesForSparseTopology,
     collectCascadeTriggerSourceTargets,
     collectChangedGlyphNamesFromEntries,
     collectNonGlyphChangeHints,
@@ -330,6 +331,58 @@ export function trackWorkerForward(
 /** Return the completion promise for all packets enqueued so far. */
 export function getCommittedChangeRefreshPromise(): Promise<void> {
     return committedChangeRefreshQueue;
+}
+
+/**
+ * PM-350: Decide whether a worker Yjs update must bump `sparseTopologyVersion`.
+ * When the only reason is `invalidateLayoutClosure` on a pure `glyph:*` shard
+ * (no renames, no topology non-glyph hints), check whether every added
+ * component reference is already resident; if so, skip the bump so subsequent
+ * compiles do not re-run sparse hydration / topology rebuild.
+ */
+export function shouldBumpSparseTopologyVersionForWorkerUpdate(params: {
+    bridge: {
+        hasSparseWorkingSet?: () => boolean;
+        glyphDocumentIdForName?: (glyphName: string) => string | null;
+        hasResidentGlyphDocument?: (documentId: string) => boolean;
+        isSparseWorkingGlyphName?: (glyphName: string) => boolean;
+    };
+    documentId: string | undefined;
+    changeLogEntries: ChangeLogEntry[];
+    invalidateLayoutClosure: boolean;
+    glyphRenamesLength: number;
+    hasTopologyNonGlyphHint: boolean;
+}): boolean {
+    const {
+        bridge,
+        documentId,
+        changeLogEntries,
+        invalidateLayoutClosure,
+        glyphRenamesLength,
+        hasTopologyNonGlyphHint
+    } = params;
+    if (glyphRenamesLength > 0 || hasTopologyNonGlyphHint) return true;
+    if (!invalidateLayoutClosure) return false;
+    if (typeof documentId !== 'string' || !documentId.startsWith('glyph:')) {
+        return true;
+    }
+    const addedRefs =
+        collectAddedComponentReferencesForSparseTopology(changeLogEntries);
+    if (addedRefs === null) return true;
+    const isSparse = bridge.hasSparseWorkingSet?.() === true;
+    for (const ref of addedRefs) {
+        if (isSparse) {
+            const docId = bridge.glyphDocumentIdForName?.(ref);
+            const resident =
+                typeof docId === 'string' &&
+                bridge.hasResidentGlyphDocument?.(docId) === true &&
+                bridge.isSparseWorkingGlyphName?.(ref) !== false;
+            if (!resident) return true;
+        } else if (!window.currentFontModel?.findGlyph?.(ref)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 export function buildCascadingRecompositionOperations(
@@ -3817,9 +3870,14 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 ) ||
                 changeLogEntries.some((e) => e.path === FONT_DEPS_ENTRY_PATH);
             if (
-                invalidateLayoutClosure ||
-                glyphRenames.length > 0 ||
-                hasTopologyNonGlyphHint
+                shouldBumpSparseTopologyVersionForWorkerUpdate({
+                    bridge,
+                    documentId,
+                    changeLogEntries,
+                    invalidateLayoutClosure,
+                    glyphRenamesLength: glyphRenames.length,
+                    hasTopologyNonGlyphHint
+                })
             ) {
                 window.fontManager?.bumpSparseTopologyVersion?.();
             }
