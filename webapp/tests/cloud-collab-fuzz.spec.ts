@@ -6054,8 +6054,33 @@ test.describe('cloud collaboration fuzz', () => {
                                     continue;
                                 }
                                 const layer = key.slice(prefix.length);
+                                const layerKind = layerMeta[layer]?.[0];
                                 const isFreeDrawing =
-                                    layerMeta[layer]?.[0] === 'FreeFloating';
+                                    layerKind === 'FreeFloating';
+                                // FH-143: setDirectSidebearing('left', ...)
+                                // shifts a drawing's paired background drawing
+                                // in lockstep so it stays aligned with the
+                                // foreground outline.
+                                if (layerKind === 'background') {
+                                    const pairedFg = layerMeta[layer]?.[3];
+                                    if (
+                                        typeof pairedFg === 'string' &&
+                                        metricsKeyDependentSides.get(
+                                            `${glyph}/${pairedFg}`
+                                        )?.left
+                                    ) {
+                                        if (
+                                            !metricsKeyDependentSides.has(key)
+                                        ) {
+                                            metricsKeyDependentSides.set(key, {
+                                                left: true,
+                                                right: false
+                                            });
+                                            dependentChanged = true;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 const leftKey =
                                     parseMetricsKey(layerMeta[layer]?.[4]) ??
                                     glyphLeftKey;
