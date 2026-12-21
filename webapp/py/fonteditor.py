@@ -379,7 +379,10 @@ class LiveMapProxy(_AttrMappingProxy):
 
 class LiveListProxy(MutableSequence):
     def __init__(self, js_array): self._js_array = js_array
-    def __len__(self): return int(self._js_array.length)
+    def __len__(self):
+        if self._js_array is None or _is_js_null_or_undefined(self._js_array):
+            return 0
+        return int(self._js_array.length)
 
     def __getitem__(self, index):
         if isinstance(index, slice):
@@ -509,7 +512,10 @@ class ModelObjectProxy:
         if cls == 'Font' and name == 'glyphs': return GlyphListProxy(getattr(self._js_obj, 'glyphs'), self._js_obj)
         del_method = _DELETABLE_LIST_ATTRS.get((cls, name))
         if del_method:
-            return DeletableListProxy(getattr(self._js_obj, name), lambda idx: getattr(self._js_obj, del_method)(idx))
+            raw_list = getattr(self._js_obj, name, None)
+            if raw_list is None or _is_js_null_or_undefined(raw_list):
+                return []
+            return DeletableListProxy(raw_list, lambda idx: getattr(self._js_obj, del_method)(idx))
         if cls == 'Glyph' and name == 'anchors':
             try: raw_anchors = getattr(self._js_obj, 'anchors', None)
             except AttributeError: raw_anchors = None
