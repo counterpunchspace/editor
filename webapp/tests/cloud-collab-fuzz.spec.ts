@@ -43041,6 +43041,20 @@ test.describe('cloud collaboration fuzz', () => {
                         const w = window as any;
                         w.patchSyncEngine?._cloudHold?.flushAll?.();
                         await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        // FH-140: Drain FH-218’s Delete-guide canvas refresh
+                        // and editing-font compile before taking fh101Baseline
+                        // so a queued fetchDrawingData cannot run
+                        // protectPendingPreviewBeforeReload mid-FH-101 and
+                        // auto-commit the preview being discarded.
+                        await w.getCommittedChangeRefreshPromise?.();
+                        await w.fontManager?.awaitWorkerCacheUpdate?.();
+                        const deadline = Date.now() + 3000;
+                        while (
+                            w.fontManager?.isCompiling &&
+                            Date.now() < deadline
+                        ) {
+                            await new Promise((r) => setTimeout(r, 15));
+                        }
                     });
                     // FH-101 (46f8ed9cc): Verify sender-side authoritative
                     // editingFont revert on discarded keyboard preview: nudge
