@@ -3540,13 +3540,7 @@ mod tests {
         ]);
         let mut txn = doc.transact_mut();
         let error = write_drawing(&mut txn, &glyph, &layers, "L0", &drawing).unwrap_err();
-        assert!(
-            error
-                .as_string()
-                .unwrap_or_default()
-                .contains("appears twice"),
-            "{error:?}"
-        );
+        assert!(error.contains("appears twice"), "{error:?}");
     }
 
     #[test]
@@ -3630,7 +3624,7 @@ mod tests {
                 glyph_map.insert(&mut txn, "layers", MapPrelim::<Any>::new());
             let layer_map: yrs::MapRef =
                 layers_map.insert(&mut txn, "brace-1", MapPrelim::<Any>::new());
-            fill_json_map(
+            counterpunch_core::ydoc_write::fill_json_map(
                 &mut txn,
                 &layer_map,
                 font_json["glyphs"][0]["layers"][2].as_object().unwrap(),

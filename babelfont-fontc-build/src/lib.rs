@@ -21899,7 +21899,7 @@ mod tests {
         // Cached save exports complete font directly from FONT_CACHE
         let glyphs_src = save_cached_font_as_glyphs().unwrap();
         assert!(glyphs_src.contains("glyphname = Aacute"));
-        let babelfont_out = export_cached_font_as_babelfont_json().unwrap();
+        let babelfont_out: String = export_cached_font_as_babelfont_json().unwrap().into();
         let parsed_out: serde_json::Value = serde_json::from_str(&babelfont_out).unwrap();
         assert_eq!(parsed_out["glyphs"].as_array().unwrap().len(), 2);
 
