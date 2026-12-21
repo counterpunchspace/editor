@@ -165,6 +165,7 @@ describe('Cycle 43 Wave 1 — Final < 100ms Commit Peak Pass', () => {
             }));
             oe.applyExactSelectedDrawingData = jest.fn();
             oe.finalizeFetchedDrawingData = jest.fn();
+            oe.isEditingComponent = jest.fn(() => false);
             oe.canRefreshSelectedDrawingFromModelExactly = jest.fn(() => true);
             oe.getRootDrawingModel = jest.fn(() => ({ is_background: false }));
             oe.getUserspaceLocationForDrawing = jest.fn(() => ({ wght: 400 }));
@@ -175,6 +176,54 @@ describe('Cycle 43 Wave 1 — Final < 100ms Commit Peak Pass', () => {
             expect(oe.applyExactSelectedDrawingData).toHaveBeenCalledTimes(1);
             expect(oe.finalizeFetchedDrawingData).toHaveBeenCalledTimes(1);
             expect(interpSpy).not.toHaveBeenCalled();
+        });
+
+        test('PM-356: OutlineEditor.fetchDrawingData still interpolates composite root when editing a non-composite child component', async () => {
+            const interpSpy = jest
+                .spyOn(fontInterpolation, 'interpolateGlyph')
+                .mockResolvedValue(null);
+            const oe = Object.create(OutlineEditor.prototype);
+            oe.active = true;
+            oe.selectedDrawingId = 'M1';
+            Object.defineProperty(oe, 'draggingSomething', {
+                value: false,
+                configurable: true
+            });
+            Object.defineProperty(oe, 'isDragCommitInFlight', {
+                value: false,
+                configurable: true
+            });
+            oe._drawingDataFetchGeneration = 0;
+            oe._keyboardPreviewCommitState = {
+                kind: 'idle',
+                guard: null,
+                sidebearingActive: false
+            };
+            oe._interpolationRequestState = {
+                kind: 'idle',
+                generation: 0,
+                bboxCenterAnchorScreen: null
+            };
+            oe.resolveExactDrawingTarget = jest.fn(() => ({
+                glyphName: 'aacute',
+                selectionGlyphName: 'a'
+            }));
+            oe.getExactDrawingDataForSelection = jest.fn(() => ({
+                id: 'M1',
+                width: 500,
+                shapes: []
+            }));
+            oe.applyExactSelectedDrawingData = jest.fn();
+            oe.finalizeFetchedDrawingData = jest.fn();
+            oe.isEditingComponent = jest.fn(() => true);
+            oe.canRefreshSelectedDrawingFromModelExactly = jest.fn(() => true);
+            oe.getRootDrawingModel = jest.fn(() => ({ is_background: false }));
+            oe.getUserspaceLocationForDrawing = jest.fn(() => ({ wght: 400 }));
+            oe.getRootFeatureVariationDrawingIds = jest.fn(() => null);
+
+            await oe.fetchDrawingData(true, 'aacute');
+
+            expect(interpSpy).toHaveBeenCalledTimes(1);
         });
     });
 });

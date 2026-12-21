@@ -21997,6 +21997,7 @@ export class OutlineEditor {
                     )
                 );
             if (
+                !this.isEditingComponent() &&
                 !hasComponentShapes &&
                 this.canRefreshSelectedDrawingFromModelExactly()
             ) {
