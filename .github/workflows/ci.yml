@@ -192,6 +192,9 @@ jobs:
                   cp "/tmp/${archive}/wasm-pack" "$HOME/.cargo/bin/wasm-pack"
                   "$HOME/.cargo/bin/wasm-pack" --version
 
+            - name: Build or restore fontc WASM
+              uses: ./.github/actions/build-wasm
+
             - name: Generate Rust WASM test fixture
               run: node webapp/compilation-test/compile-test.mjs webapp/examples/Fustat.glyphs
 

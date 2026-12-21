@@ -162,6 +162,23 @@ if [ $? -eq 0 ]; then
     # Copy the built files to our wasm-dist directory in webapp
     mkdir -p "$WEBAPP_DIR/wasm-dist"
     cp -r pkg/* "$WEBAPP_DIR/wasm-dist/"
+    cat > "$WEBAPP_DIR/wasm-dist/package.json" <<'EOF'
+{
+  "name": "babelfont-fontc-web",
+  "type": "module",
+  "version": "0.1.0",
+  "files": [
+    "babelfont_fontc_web_bg.wasm",
+    "babelfont_fontc_web.js",
+    "babelfont_fontc_web.d.ts"
+  ],
+  "main": "babelfont_fontc_web.js",
+  "types": "babelfont_fontc_web.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}
+EOF
 
     # Also build a standard (non-shared-memory) Node-target WASM bundle for Jest
     # unit/integration tests when --with-node is passed (or BUILD_NODE_WASM=1).

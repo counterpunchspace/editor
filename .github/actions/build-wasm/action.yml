@@ -4,12 +4,14 @@ description: Restore webapp/wasm-dist from GitHub Actions cache or build it via 
 runs:
     using: composite
     steps:
-        - name: Cache webapp/wasm-dist
+        - name: Cache webapp/wasm-dist and wasm-dist-node
           id: wasm-cache
           uses: actions/cache@v4
           with:
-              path: webapp/wasm-dist
-              key: wasm-dist-${{ runner.os }}-${{ hashFiles('babelfont-fontc-build/**', 'counterpunch-core/**', 'Cargo.toml', 'Cargo.lock', 'build-fontc-wasm.sh') }}
+              path: |
+                  webapp/wasm-dist
+                  webapp/wasm-dist-node
+              key: wasm-dist-v2-${{ runner.os }}-${{ hashFiles('babelfont-fontc-build/**', 'counterpunch-core/**', 'Cargo.toml', 'Cargo.lock', 'build-fontc-wasm.sh') }}
 
         - name: Set up Rust nightly with WASM target and rust-src
           if: steps.wasm-cache.outputs.cache-hit != 'true'
@@ -64,7 +66,7 @@ runs:
           shell: bash
           run: |
               export PATH="$HOME/.cargo/bin:$PATH"
-              ./build-fontc-wasm.sh
+              ./build-fontc-wasm.sh --with-node
 
         - name: Verify webapp/wasm-dist artifacts
           shell: bash
@@ -73,4 +75,7 @@ runs:
               test -s webapp/wasm-dist/babelfont_fontc_web_bg.wasm
               test -s webapp/wasm-dist/babelfont_fontc_web.js
               test -s webapp/wasm-dist/babelfont_fontc_web.d.ts
-              ls -lh webapp/wasm-dist/
+              test -s webapp/wasm-dist/package.json
+              test -s webapp/wasm-dist-node/babelfont_fontc_web.js
+              test -s webapp/wasm-dist-node/babelfont_fontc_web_bg.wasm
+              ls -lh webapp/wasm-dist/ webapp/wasm-dist-node/
