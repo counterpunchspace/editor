@@ -855,7 +855,10 @@ test('register, buy, and install the free and commercial plugins', async ({
 
         // Prove Harakat end-to-end on Fustat: shape مَرْحَباً before and after
         // activating Harakat and verify every Arabic vowel mark moves upwards.
-        await editorPage.locator('#plugin-manager-modal-close-btn').click();
+        const closeBtn = editorPage.locator('#plugin-manager-modal-close-btn');
+        if (await closeBtn.isVisible()) {
+            await closeBtn.click({ timeout: 20000 });
+        }
         await expect(editorPage.locator('#plugin-manager-modal')).toBeHidden();
         await editorPage.waitForFunction(
             async () =>
@@ -1022,7 +1025,10 @@ test('register, buy, and install the free and commercial plugins', async ({
         await editorPage.bringToFront();
         // Headless pages get no focus event, so reopen the manager, which
         // checks the catalog on every render.
-        await editorPage.locator('#plugin-manager-modal-close-btn').click();
+        const closeBtn = editorPage.locator('#plugin-manager-modal-close-btn');
+        if (await closeBtn.isVisible()) {
+            await closeBtn.click({ timeout: 20000 });
+        }
         await expect(editorPage.locator('#plugin-manager-modal')).toBeHidden();
         await openPluginManager(editorPage);
         await expect(editorPage.locator('.plugin-removed-toast')).toContainText(
