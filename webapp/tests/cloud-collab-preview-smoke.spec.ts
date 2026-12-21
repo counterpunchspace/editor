@@ -166,55 +166,104 @@ test('a new account saves a font, invites a second account, and a nudge syncs be
             true
         );
 
-        const ownerPage = await ownerContext.newPage();
-        const ownerErrors = uncaughtErrors(ownerPage);
-        await ownerPage.goto('/?test=true&examples=collab-fixtures');
-        await waitForCanvasReady(ownerPage);
-        await openMemoryFont(ownerPage, 'bbox.glyphs');
-        await waitForOpenSessionReady(ownerPage, 'bbox.glyphs');
-        await waitForBridgeReady(ownerPage);
-        const assetId = await saveCurrentFontToCloud(
-            ownerPage,
-            `Preview smoke ${Date.now()}`
-        );
-        await waitForCloudLiveIdle(ownerPage);
+        const ownerSecondContext = await browser.newContext({
+            baseURL: editorOrigin,
+            storageState: path.join(sessionsDir, 'owner.json')
+        });
+        try {
+            const ownerPage = await ownerContext.newPage();
+            const ownerErrors = uncaughtErrors(ownerPage);
+            await ownerPage.goto('/?test=true&examples=collab-fixtures');
+            await waitForCanvasReady(ownerPage);
+            await openMemoryFont(ownerPage, 'bbox.glyphs');
+            await waitForOpenSessionReady(ownerPage, 'bbox.glyphs');
+            await waitForBridgeReady(ownerPage);
+            const assetId = await saveCurrentFontToCloud(
+                ownerPage,
+                `Preview smoke ${Date.now()}`
+            );
+            await waitForCloudLiveIdle(ownerPage);
 
-        const invite = await ownerPage.evaluate(
-            async ({ email, id }) =>
-                (window as any).cloudPlugin.inviteUser(email, 'editor', id),
-            { email: inviteeEmail, id: assetId }
-        );
-        expect(invite.inviteUrl).toContain('token=');
+            let peerPage;
+            let peerErrors: string[];
+            if (limits.maxInvitesPerAsset === 0) {
+                // Free Trial is solo-only: confirm invites are refused, then
+                // verify live cloud sync across two independent browser sessions
+                // of the same owner account.
+                const inviteError = await ownerPage.evaluate(
+                    async ({ email, id }) => {
+                        try {
+                            await (window as any).cloudPlugin.inviteUser(
+                                email,
+                                'editor',
+                                id
+                            );
+                            return null;
+                        } catch (error) {
+                            return error instanceof Error
+                                ? error.message
+                                : String(error);
+                        }
+                    },
+                    { email: inviteeEmail, id: assetId }
+                );
+                expect(inviteError).toContain('Invite limit reached');
 
-        const acceptPage = await inviteeContext.newPage();
-        const editorHref = await acceptCloudInviteAndGetEditorHref(
-            acceptPage,
-            invite.inviteUrl
-        );
-        const inviteePage = await inviteeContext.newPage();
-        const inviteeErrors = uncaughtErrors(inviteePage);
-        await gotoEditorPage(inviteePage, editorHrefWithTestMode(editorHref));
-        await waitForCanvasReady(inviteePage);
-        await waitForOpenSessionReady(inviteePage, assetId);
-        await waitForBridgeReady(inviteePage);
-        await waitForCloudLiveIdle(inviteePage);
+                peerPage = await ownerSecondContext.newPage();
+                peerErrors = uncaughtErrors(peerPage);
+                await gotoEditorPage(
+                    peerPage,
+                    `${editorOrigin}/?test=true&file=${encodeURIComponent(`cloud://${assetId}`)}`
+                );
+            } else {
+                const invite = await ownerPage.evaluate(
+                    async ({ email, id }) =>
+                        (window as any).cloudPlugin.inviteUser(
+                            email,
+                            'editor',
+                            id
+                        ),
+                    { email: inviteeEmail, id: assetId }
+                );
+                expect(invite.inviteUrl).toContain('token=');
 
-        await alignEditorCanvas(ownerPage, 'A', {});
-        await alignEditorCanvas(inviteePage, 'A', {});
-        const before = await glyphNodeX(ownerPage, 'A');
-        await nudgeGlyphNode(ownerPage, 'A', 7, 'Preview smoke nudge');
-        await waitForCloudLiveIdle(ownerPage);
-        await expect
-            .poll(async () => glyphNodeX(inviteePage, 'A'), {
-                timeout: 120000
-            })
-            .toBe(before + 7);
+                const acceptPage = await inviteeContext.newPage();
+                const editorHref = await acceptCloudInviteAndGetEditorHref(
+                    acceptPage,
+                    invite.inviteUrl
+                );
+                peerPage = await inviteeContext.newPage();
+                peerErrors = uncaughtErrors(peerPage);
+                await gotoEditorPage(
+                    peerPage,
+                    editorHrefWithTestMode(editorHref)
+                );
+            }
 
-        await ownerPage.evaluate(async (id) => {
-            await (window as any).cloudPlugin.deleteAsset(id);
-        }, assetId);
-        expect(ownerErrors).toEqual([]);
-        expect(inviteeErrors).toEqual([]);
+            await waitForCanvasReady(peerPage);
+            await waitForOpenSessionReady(peerPage, assetId);
+            await waitForBridgeReady(peerPage);
+            await waitForCloudLiveIdle(peerPage);
+
+            await alignEditorCanvas(ownerPage, 'A', {});
+            await alignEditorCanvas(peerPage, 'A', {});
+            const before = await glyphNodeX(ownerPage, 'A');
+            await nudgeGlyphNode(ownerPage, 'A', 7, 'Preview smoke nudge');
+            await waitForCloudLiveIdle(ownerPage);
+            await expect
+                .poll(async () => glyphNodeX(peerPage, 'A'), {
+                    timeout: 120000
+                })
+                .toBe(before + 7);
+
+            await ownerPage.evaluate(async (id) => {
+                await (window as any).cloudPlugin.deleteAsset(id);
+            }, assetId);
+            expect(ownerErrors).toEqual([]);
+            expect(peerErrors).toEqual([]);
+        } finally {
+            await ownerSecondContext.close();
+        }
     } finally {
         await ownerContext.close();
         await inviteeContext.close();
