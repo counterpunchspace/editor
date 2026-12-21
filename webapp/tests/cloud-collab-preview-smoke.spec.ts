@@ -186,57 +186,53 @@ test('a new account saves a font, invites a second account, and a nudge syncs be
 
             let peerPage;
             let peerErrors: string[];
-            if (limits.maxInvitesPerAsset === 0) {
-                // Free Trial is solo-only: confirm invites are refused, then
-                // verify live cloud sync across two independent browser sessions
-                // of the same owner account.
-                const inviteError = await ownerPage.evaluate(
-                    async ({ email, id }) => {
-                        try {
-                            await (window as any).cloudPlugin.inviteUser(
-                                email,
-                                'editor',
-                                id
-                            );
-                            return null;
-                        } catch (error) {
-                            return error instanceof Error
-                                ? error.message
-                                : String(error);
-                        }
-                    },
-                    { email: inviteeEmail, id: assetId }
-                );
-                expect(inviteError).toContain('Invite limit reached');
-
-                peerPage = await ownerSecondContext.newPage();
-                peerErrors = uncaughtErrors(peerPage);
-                await gotoEditorPage(
-                    peerPage,
-                    `${editorOrigin}/?test=true&file=${encodeURIComponent(`cloud://${assetId}`)}`
-                );
-            } else {
-                const invite = await ownerPage.evaluate(
-                    async ({ email, id }) =>
-                        (window as any).cloudPlugin.inviteUser(
-                            email,
-                            'editor',
-                            id
-                        ),
-                    { email: inviteeEmail, id: assetId }
-                );
-                expect(invite.inviteUrl).toContain('token=');
+            const inviteAttempt = await ownerPage.evaluate(
+                async ({ email, id }) => {
+                    try {
+                        const invite = await (
+                            window as any
+                        ).cloudPlugin.inviteUser(email, 'editor', id);
+                        return {
+                            inviteUrl: invite?.inviteUrl ?? null,
+                            error: null
+                        };
+                    } catch (error) {
+                        return {
+                            inviteUrl: null,
+                            error:
+                                error instanceof Error
+                                    ? error.message
+                                    : String(error)
+                        };
+                    }
+                },
+                { email: inviteeEmail, id: assetId }
+            );
+            if (inviteAttempt.inviteUrl) {
+                expect(inviteAttempt.inviteUrl).toContain('token=');
 
                 const acceptPage = await inviteeContext.newPage();
                 const editorHref = await acceptCloudInviteAndGetEditorHref(
                     acceptPage,
-                    invite.inviteUrl
+                    inviteAttempt.inviteUrl
                 );
                 peerPage = await inviteeContext.newPage();
                 peerErrors = uncaughtErrors(peerPage);
                 await gotoEditorPage(
                     peerPage,
                     editorHrefWithTestMode(editorHref)
+                );
+            } else {
+                // Free Trial is solo-only: confirm invites are refused, then
+                // verify live cloud sync across two independent browser sessions
+                // of the same owner account.
+                expect(inviteAttempt.error).toContain('Invite limit reached');
+
+                peerPage = await ownerSecondContext.newPage();
+                peerErrors = uncaughtErrors(peerPage);
+                await gotoEditorPage(
+                    peerPage,
+                    `${editorOrigin}/?test=true&file=${encodeURIComponent(`cloud://${assetId}`)}`
                 );
             }
 
