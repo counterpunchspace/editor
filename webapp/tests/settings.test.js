@@ -85,7 +85,7 @@ describe('settings bootstrap', () => {
         expect(collab.CHECKPOINT_DELTA_BYTES_THRESHOLD).toBe(
             collab.MAX_YJS_PACKET_BYTES
         );
-        expect(collab.CHECKPOINT_DELTA_ROWS_THRESHOLD).toBe(64);
+        expect(collab.CHECKPOINT_DELTA_ROWS_THRESHOLD).toBe(256);
         // Never below one packet, so a full write always fits the tail.
         expect(collab.MAX_DIRTY_HARD_BYTES).toBe(1048576);
         expect(collab.MAX_DIRTY_HARD_BYTES).toBeGreaterThanOrEqual(
