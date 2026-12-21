@@ -194,7 +194,8 @@ function getInternedProxy(
     return obj;
 }
 
-const MAX_DOC_PROXY_CACHE_ENTRIES = 2048;
+const MAX_DOC_PROXY_CACHE_ENTRIES = 4096;
+const DOC_PROXY_CACHE_EVICT_TARGET = 3072;
 
 function internProxy(
     handle: number,
@@ -217,23 +218,22 @@ function internProxy(
                 cache.delete(candidateKey);
             }
         }
-        // Only if still at capacity, evict the oldest deep entry (path depth > 2),
-        // keeping shallow root/glyph proxies pinned to avoid churn. If no deep
-        // entry exists (e.g. >4096 live glyphs), fall back to evicting the oldest
-        // entry so cache.size stays strictly bounded at MAX_DOC_PROXY_CACHE_ENTRIES.
-        if (cache.size >= MAX_DOC_PROXY_CACHE_ENTRIES) {
-            let evicted = false;
+        // Amortized O(1) eviction: when still above the low-water mark, batch-
+        // evict the oldest deep entries (path depth > 2) down to
+        // DOC_PROXY_CACHE_EVICT_TARGET so subsequent internProxy calls do not
+        // re-scan the entire cache on every single proxy creation. Fall back to
+        // oldest entries if shallow entries alone exceed the target.
+        if (cache.size > DOC_PROXY_CACHE_EVICT_TARGET) {
             for (const candidateKey of cache.keys()) {
+                if (cache.size <= DOC_PROXY_CACHE_EVICT_TARGET) break;
                 if (isDeepProxyCacheKey(candidateKey)) {
                     deleteProxyCacheEntry(cache, candidateKey);
-                    evicted = true;
-                    break;
                 }
             }
-            if (!evicted) {
-                const oldestKey = cache.keys().next().value;
-                if (oldestKey !== undefined) {
-                    deleteProxyCacheEntry(cache, oldestKey);
+            if (cache.size > DOC_PROXY_CACHE_EVICT_TARGET) {
+                for (const candidateKey of cache.keys()) {
+                    if (cache.size <= DOC_PROXY_CACHE_EVICT_TARGET) break;
+                    deleteProxyCacheEntry(cache, candidateKey);
                 }
             }
         }
@@ -1051,7 +1051,7 @@ function readCachedMetaField(
     const raw = backend.doc_get_path_json(handle, JSON.stringify([key]));
     const parsed = raw ? JSON.parse(raw) : undefined;
     win.metaFields.set(key, parsed);
-    if (raw && raw.length > 16 * 1024) {
+    if (raw && raw.length > 64 * 1024) {
         queueMicrotask(() => {
             if (win.metaFields.get(key) === parsed) {
                 win.metaFields.delete(key);
@@ -1075,7 +1075,7 @@ function stepPlainValue(
     return cur;
 }
 
-const MAX_GLYPH_CODEPOINTS_CACHE = 256;
+const MAX_GLYPH_CODEPOINTS_CACHE = 4096;
 
 function readCachedGlyphCodepoints(
     backend: RustDocBackend,

@@ -40,7 +40,12 @@ describe('Cycle 18 Wave 1 Collab & Memory fixes', () => {
             upm: 1000,
             axes: [],
             masters: [
-                { id: 'M1', name: { dflt: 'Regular' }, location: {}, kerning: {} }
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    kerning: {}
+                }
             ],
             instances: [],
             glyphs: [

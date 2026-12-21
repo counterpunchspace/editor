@@ -252,7 +252,10 @@ sub be-cy by be-cy.alt;
                 fm.getGlyphResidency();
                 hydratedSpy.mockClear();
 
-                const first = fm.constrainSubsetToHydratedGlyphs(['a', 'missing']);
+                const first = fm.constrainSubsetToHydratedGlyphs([
+                    'a',
+                    'missing'
+                ]);
                 expect(first).toEqual(['a']);
                 expect(hydratedSpy).toHaveBeenCalledTimes(1);
 
@@ -270,7 +273,10 @@ sub be-cy by be-cy.alt;
                 fm.bumpSparseTopologyVersion();
                 fm.getGlyphResidency();
                 hydratedSpy.mockClear();
-                const third = fm.constrainSubsetToHydratedGlyphs(['a', 'missing']);
+                const third = fm.constrainSubsetToHydratedGlyphs([
+                    'a',
+                    'missing'
+                ]);
                 expect(third).toEqual(['a']);
                 expect(hydratedSpy).toHaveBeenCalledTimes(1);
             } finally {

@@ -8772,8 +8772,9 @@ describe('automatic composite recomposition on removeShape and component.referen
         expect(font.findGlyph('A').drawings[0].width).toBe(500);
         expect(font.findGlyph('B').drawings[0].width).toBe(600);
 
-        const handle =
-            font.findGlyph('A').drawings[0]._getRustDocAddress().handle;
+        const handle = font
+            .findGlyph('A')
+            .drawings[0]._getRustDocAddress().handle;
         const backend = getRustDocBackend();
         expect(handle).not.toBeNull();
         // Mutate glyph B directly in Rust (R0 -> R1) without touching read window.
@@ -8832,9 +8833,24 @@ describe('automatic composite recomposition on removeShape and component.referen
                                     id: 'path-orig',
                                     closed: false,
                                     nodes: [
-                                        { id: 'n0', x: 0, y: 0, nodetype: 'Move' },
-                                        { id: 'n1', x: 100, y: 0, nodetype: 'Line' },
-                                        { id: 'n2', x: 200, y: 0, nodetype: 'Line' }
+                                        {
+                                            id: 'n0',
+                                            x: 0,
+                                            y: 0,
+                                            nodetype: 'Move'
+                                        },
+                                        {
+                                            id: 'n1',
+                                            x: 100,
+                                            y: 0,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'n2',
+                                            x: 200,
+                                            y: 0,
+                                            nodetype: 'Line'
+                                        }
                                     ]
                                 }
                             ],

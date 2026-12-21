@@ -103,7 +103,9 @@ describe('Cycle 32 Wave 1 App fixes (PM-262, PM-265, PM-266)', () => {
         const rootView = createRustDocRootView(handle);
         const font = new Font(rootView);
         const drawing = font.findGlyph('a').findDrawingById('M1');
-        const expected = computeDrawingFingerprintFromJson(raw.glyphs[0].layers[0]);
+        const expected = computeDrawingFingerprintFromJson(
+            raw.glyphs[0].layers[0]
+        );
 
         const stringifySpy = jest.spyOn(JSON, 'stringify');
         const actual = drawing.fingerprint;
@@ -181,7 +183,9 @@ describe('Cycle 32 Wave 1 App fixes (PM-262, PM-265, PM-266)', () => {
         expect(beginTransaction).toHaveBeenCalledWith(
             'Decompose component',
             null,
-            expect.objectContaining({ compileChangeSource: 'component-property' })
+            expect.objectContaining({
+                compileChangeSource: 'component-property'
+            })
         );
         expect(endTransaction).toHaveBeenCalledTimes(1);
         expect(abortTransaction).not.toHaveBeenCalled();

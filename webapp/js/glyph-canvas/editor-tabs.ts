@@ -1167,12 +1167,11 @@ export class EditorTabsController {
         // fonts so pan/zoom doesn't churn `font-core` Y.Doc commits every 800ms.
         const isCloudBacked = Boolean(
             window.fontManager?.currentFont?.isCloudBacked?.() ||
-                (
-                    window.cloudPlugin as
-                        | { getActiveAssetId?: () => string | null }
-                        | undefined
-                )?.getActiveAssetId?.() ||
-                engine?.isCloudBacked
+            (
+                window.cloudPlugin as
+                    { getActiveAssetId?: () => string | null } | undefined
+            )?.getActiveAssetId?.() ||
+            engine?.isCloudBacked
         );
         if (isCloudBacked && !markDirty && !options?.force) {
             return false;

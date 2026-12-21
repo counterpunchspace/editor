@@ -950,9 +950,7 @@ export async function waitForOpenSessionReady(
                 ).length;
                 const startupBlocked =
                     window.autoCompileManager?.getStatus?.()?.isStartupBlocked;
-                return (
-                    startupReleasedMarkCount > 0 && startupBlocked === false
-                );
+                return startupReleasedMarkCount > 0 && startupBlocked === false;
             },
             expectedFilename,
             { timeout: Math.max(filenameTimeoutMs, 20000), polling: 25 }

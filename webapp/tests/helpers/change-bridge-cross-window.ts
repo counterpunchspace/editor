@@ -131,7 +131,8 @@ export async function setupEditTextMode(
 
 export async function waitForWindowSyncReady(page: Page): Promise<void> {
     await page.waitForFunction(() => !!(window as any).windowSync, undefined, {
-        timeout: 15000, polling: 25
+        timeout: 15000,
+        polling: 25
     });
 }
 

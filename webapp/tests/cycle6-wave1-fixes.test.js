@@ -268,12 +268,7 @@ describe('Cycle 6 Wave 1 fixes (PM-52, PM-53, PM-54)', () => {
                 compileChangeSource: 'outline-edit',
                 compileEditType: 'outline'
             });
-            bridge.recordChange(
-                'glyphs.A.layers.M1.width',
-                'modify',
-                500,
-                520
-            );
+            bridge.recordChange('glyphs.A.layers.M1.width', 'modify', 500, 520);
             bridge.endTransaction();
             await new Promise((r) => setTimeout(r, 0));
 

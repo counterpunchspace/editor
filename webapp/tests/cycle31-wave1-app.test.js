@@ -1,4 +1,7 @@
-import { Font, runStationReinterpolateWorkerBatch } from '../js/babelfont-model';
+import {
+    Font,
+    runStationReinterpolateWorkerBatch
+} from '../js/babelfont-model';
 import { materializeMixedFusedPreviewOverlay } from '../js/font-manager';
 import { OutlineEditor } from '../js/glyph-canvas/outline-editor';
 
@@ -6,7 +9,15 @@ function makeMinimalFontJson() {
     return {
         format_version: 3,
         upm: 1000,
-        axes: [{ name: { dflt: 'Weight' }, tag: 'wght', min: 400, default: 400, max: 700 }],
+        axes: [
+            {
+                name: { dflt: 'Weight' },
+                tag: 'wght',
+                min: 400,
+                default: 400,
+                max: 700
+            }
+        ],
         masters: [
             {
                 id: 'M1',
@@ -113,7 +124,9 @@ describe('Cycle 31 Wave 1 App fixes', () => {
         editor.clearAllSelections = jest.fn();
         editor.updateDrawingSelection = jest.fn();
         editor.syncCurrentExactDrawingDataFromModel = jest.fn();
-        editor.settlePendingKeyboardPreviewBeforeAction = jest.fn(async () => true);
+        editor.settlePendingKeyboardPreviewBeforeAction = jest.fn(
+            async () => true
+        );
         editor.commitStructuralDrawingSyncAndRefresh = jest.fn(async () => {
             throw new Error('simulated sync refusal');
         });
@@ -122,12 +135,16 @@ describe('Cycle 31 Wave 1 App fixes', () => {
 
         const ok = await editor.deleteDrawingById('free-1');
         expect(ok).toBe(false);
-        expect(editor.commitStructuralDrawingSyncAndRefresh).toHaveBeenCalledTimes(1);
+        expect(
+            editor.commitStructuralDrawingSyncAndRefresh
+        ).toHaveBeenCalledTimes(1);
         expect(glyph.drawings.length).toBe(2);
         expect(glyph.drawings[1].id).toBe('free-1');
         expect(glyph.drawings[1].width).toBe(520);
         expect(editor.selectedDrawingId).toBe('free-1');
-        expect(editor.syncCurrentExactDrawingDataFromModel).toHaveBeenCalledTimes(1);
+        expect(
+            editor.syncCurrentExactDrawingDataFromModel
+        ).toHaveBeenCalledTimes(1);
         expect(editor.glyphCanvas.updatePropertyPanel).toHaveBeenCalledTimes(1);
         expect(editor.glyphCanvas.render).toHaveBeenCalledTimes(1);
     });

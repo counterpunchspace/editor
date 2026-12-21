@@ -24,7 +24,10 @@ describe('Cycle 11 Wave 1 App Fixes', () => {
                 window.currentFontModel = {
                     findGlyph: (name) =>
                         name === 'a'
-                            ? { findDrawingById: (id) => (id === 'M1' ? aDrawing : null) }
+                            ? {
+                                  findDrawingById: (id) =>
+                                      id === 'M1' ? aDrawing : null
+                              }
                             : null
                 };
 
@@ -35,7 +38,8 @@ describe('Cycle 11 Wave 1 App Fixes', () => {
                 oe.drawingData = { isInterpolated: false };
                 oe._keyboardPreviewCommitState = { kind: 'idle' };
                 oe.glyphCanvas = { getCurrentGlyphName: () => 'adieresis' };
-                oe.reconcileRootFeatureVariationSelectionAfterModelSync = jest.fn();
+                oe.reconcileRootFeatureVariationSelectionAfterModelSync =
+                    jest.fn();
                 oe.parseGlyphStack = () => [
                     { glyphName: 'adieresis', layerId: 'M1' },
                     { glyphName: 'a', layerId: 'M1', componentIndex: 0 }
@@ -78,7 +82,9 @@ describe('Cycle 11 Wave 1 App Fixes', () => {
                 ])
             ).toBe(true);
             expect(
-                committedEntriesTouchAxes([{ path: 'glyphs.a.layers.M1.width' }])
+                committedEntriesTouchAxes([
+                    { path: 'glyphs.a.layers.M1.width' }
+                ])
             ).toBe(false);
         });
     });
@@ -100,7 +106,10 @@ describe('Cycle 11 Wave 1 App Fixes', () => {
                     isVisible: () => true
                 };
                 window.currentFontModel = {
-                    glyphs: [{ name: 'b', codepoints: [98] }, { name: 'a', codepoints: [97] }]
+                    glyphs: [
+                        { name: 'b', codepoints: [98] },
+                        { name: 'a', codepoints: [97] }
+                    ]
                 };
                 window.fontManager = {
                     currentFont: {
@@ -114,7 +123,10 @@ describe('Cycle 11 Wave 1 App Fixes', () => {
                     captureIdleViewLock: () => false,
                     reapplyIdleViewLock: jest.fn(),
                     render: jest.fn(),
-                    textRunEditor: { getGlyphNames: () => [], shapedGlyphs: [] },
+                    textRunEditor: {
+                        getGlyphNames: () => [],
+                        shapedGlyphs: []
+                    },
                     outlineEditor: { active: false }
                 };
 
@@ -149,7 +161,9 @@ describe('Cycle 11 Wave 1 App Fixes', () => {
         test('Drawing.removeShape calls invalidateReverseComponentIndexForGlyphs([glyph.name]) instead of full invalidation', () => {
             const font = new Font({
                 upm: 1000,
-                masters: [{ id: 'M1', name: { dflt: 'Regular' }, location: {} }],
+                masters: [
+                    { id: 'M1', name: { dflt: 'Regular' }, location: {} }
+                ],
                 glyphs: [
                     {
                         name: 'a',
@@ -183,7 +197,9 @@ describe('Cycle 11 Wave 1 App Fixes', () => {
             );
             const fullSpy = jest.spyOn(font, 'invalidateReverseComponentIndex');
             try {
-                const drawing = font.findGlyph('adieresis').findDrawingById('M1');
+                const drawing = font
+                    .findGlyph('adieresis')
+                    .findDrawingById('M1');
                 drawing.removeShape(0, { skipAutomaticRebuild: true });
                 expect(targetedSpy).toHaveBeenCalledWith(['adieresis']);
                 expect(fullSpy).not.toHaveBeenCalled();

@@ -113,7 +113,12 @@ export interface PreviewPanelInstance {
     } | null;
     expandedBand: ViewportFrame | null;
     cachedCssSize: { width: number; height: number } | null;
-    cachedRootRect: { left: number; top: number; width: number; height: number } | null;
+    cachedRootRect: {
+        left: number;
+        top: number;
+        width: number;
+        height: number;
+    } | null;
     resizeObserver: ResizeObserver | null;
 }
 
@@ -764,7 +769,11 @@ export class PreviewSplitController {
     handleExpandedPreviewWheel(e: WheelEvent, canvasLocalY: number): boolean {
         const panel = this.hitTestExpandedPreviewPanel(canvasLocalY);
         if (!panel || !this.host.canvas) return false;
-        this.handlePanelWheel(panel, e, this.host.canvas.getBoundingClientRect());
+        this.handlePanelWheel(
+            panel,
+            e,
+            this.host.canvas.getBoundingClientRect()
+        );
         return true;
     }
 
@@ -900,7 +909,12 @@ export class PreviewSplitController {
             );
             this.renderExpandedBand(
                 panel1,
-                { left: 0, top: m1.top, width: stageW, height: Math.max(0, m2.top - m1.top) },
+                {
+                    left: 0,
+                    top: m1.top,
+                    width: stageW,
+                    height: Math.max(0, m2.top - m1.top)
+                },
                 m1.centerX,
                 m1.centerY,
                 sharedCenter,
@@ -911,7 +925,12 @@ export class PreviewSplitController {
             );
             this.renderExpandedBand(
                 panel2,
-                { left: 0, top: m2.top, width: stageW, height: Math.max(0, stageH - m2.top) },
+                {
+                    left: 0,
+                    top: m2.top,
+                    width: stageW,
+                    height: Math.max(0, stageH - m2.top)
+                },
                 m2.centerX,
                 m2.centerY,
                 sharedCenter,
@@ -925,7 +944,12 @@ export class PreviewSplitController {
 
         this.renderExpandedBand(
             panel1,
-            { left: 0, top: m1.top, width: stageW, height: Math.max(0, stageH - m1.top) },
+            {
+                left: 0,
+                top: m1.top,
+                width: stageW,
+                height: Math.max(0, stageH - m1.top)
+            },
             m1.centerX,
             m1.centerY,
             sharedCenter,

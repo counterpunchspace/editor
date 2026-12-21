@@ -248,7 +248,9 @@ describe('Cycle 27 Wave 1 App Fixes & Speedups', () => {
             ov.isOverviewHidden = () => true;
             ov.bumpGlyphRefreshGeneration = jest.fn();
             ov.getTileByGlyphName = (name) =>
-                name === 'a' || name === 'adieresis' ? { glyphName: name } : null;
+                name === 'a' || name === 'adieresis'
+                    ? { glyphName: name }
+                    : null;
             ov.isGlyphHydrated = () => false;
             ov.getSelectedGlyphNames = () => [];
             ov.updatePropertyPanel = jest.fn();

@@ -221,9 +221,9 @@ describe('Cycle 10 Wave 1 collab fixes', () => {
         );
 
         await session._catchUpLiveSubsetAndDeps();
-        expect(session._httpPublishedGlyphIdsNeedingCatchUp.has('glyph:ok')).toBe(
-            false
-        );
+        expect(
+            session._httpPublishedGlyphIdsNeedingCatchUp.has('glyph:ok')
+        ).toBe(false);
         expect(
             session._httpPublishedGlyphIdsNeedingCatchUp.has('glyph:failed')
         ).toBe(true);

@@ -47,7 +47,9 @@ describe('Cycle 31 Wave 1 — Collab, Memory & Overview TS fixes', () => {
         jest.spyOn(plugin, '_syncLiveEditorDocuments').mockResolvedValue(
             undefined
         );
-        const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        const warnSpy = jest
+            .spyOn(console, 'warn')
+            .mockImplementation(() => {});
 
         try {
             await plugin._upgradeRoomLayoutOnOpen(

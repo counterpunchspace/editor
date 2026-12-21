@@ -20,7 +20,10 @@ export function renderAutoQaWidget(labels: QaLabel[]): HTMLElement | null {
         return null;
     }
 
-    const widget = createEl('div', 'glyph-property-control glyph-auto-qa-widget');
+    const widget = createEl(
+        'div',
+        'glyph-property-control glyph-auto-qa-widget'
+    );
     widget.dataset.propertyField = 'auto-qa';
 
     const label = createEl('span', 'glyph-property-control-label', 'QA');
@@ -28,10 +31,15 @@ export function renderAutoQaWidget(labels: QaLabel[]): HTMLElement | null {
     widget.appendChild(label);
 
     widget.appendChild(
-        createEl('span', 'material-symbols-outlined glyph-auto-qa-icon', 'warning', {
-            role: 'img',
-            'aria-label': 'Auto QA warnings'
-        })
+        createEl(
+            'span',
+            'material-symbols-outlined glyph-auto-qa-icon',
+            'warning',
+            {
+                'role': 'img',
+                'aria-label': 'Auto QA warnings'
+            }
+        )
     );
 
     autoQaTippy = tippy(widget, {
@@ -57,7 +65,11 @@ export function buildAutoQaPopup(labels: QaLabel[]): HTMLElement {
     const root = createEl('div', 'info-popup-content glyph-auto-qa-popup');
     const list = createEl('ul', 'glyph-auto-qa-item-list');
     for (const item of labels) {
-        const row = createEl('li', 'glyph-auto-qa-item', buildQaLabelParagraph(item));
+        const row = createEl(
+            'li',
+            'glyph-auto-qa-item',
+            buildQaLabelParagraph(item)
+        );
         row.dataset.kind = item.kind;
         row.dataset.missing = item.missing;
         list.appendChild(row);

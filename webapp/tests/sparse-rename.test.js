@@ -77,7 +77,9 @@ describe('rename in a partially loaded font', () => {
                 loaded = true;
             })
         };
-        expect((await loadSparseGlyphsAndDependents(['a'])).blockers).toEqual([]);
+        expect((await loadSparseGlyphsAndDependents(['a'])).blockers).toEqual(
+            []
+        );
         expect(window.cloudPlugin.ensureSparseHydration).toHaveBeenCalledWith({
             glyphNames: ['a'],
             purpose: 'ui'

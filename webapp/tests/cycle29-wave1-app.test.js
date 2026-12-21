@@ -56,7 +56,14 @@ describe('Cycle 29 Wave 1 App Fixes & Speedups', () => {
         mgr.commitInstancesListChange = jest.fn();
         mgr.commitAxesListChange = jest.fn();
         mgr.reorderClonedRecords = jest.fn(
-            (_list, _clone, _from, insertionIndex, setSelectedIndex, commit) => {
+            (
+                _list,
+                _clone,
+                _from,
+                insertionIndex,
+                setSelectedIndex,
+                commit
+            ) => {
                 setSelectedIndex(insertionIndex);
                 commit([]);
             }

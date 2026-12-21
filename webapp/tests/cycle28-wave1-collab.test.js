@@ -56,7 +56,9 @@ describe('Cycle 28 Wave 1 — Collab & Memory TS fixes', () => {
         engine.initFromJson(
             makeMinimalFont([{ id: 'g-a', name: 'a', layers: [] }])
         );
-        engine._docView().glyphCatalog = { 'g-a': { name: 'a', deleted: true } };
+        engine._docView().glyphCatalog = {
+            'g-a': { name: 'a', deleted: true }
+        };
         window.windowSync = { peers: new Map() };
 
         // Still in font.glyphs: _parkGlyphDoc parks dormant instead of tearing down.

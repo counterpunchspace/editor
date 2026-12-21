@@ -77,5 +77,3 @@ export async function loadSparseGlyphsAndDependents(
         blockers: sparseRenameBlockers(names)
     };
 }
-
-

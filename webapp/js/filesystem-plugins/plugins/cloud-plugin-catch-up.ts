@@ -773,7 +773,10 @@ export const cloudPluginCatchUpMethods = {
                             if (reachedTail.has(target.documentId)) {
                                 reachedTargets.push(target);
                             }
-                            if (hadAgain || !reachedTail.has(target.documentId)) {
+                            if (
+                                hadAgain ||
+                                !reachedTail.has(target.documentId)
+                            ) {
                                 const glyphId = glyphIdFromDocumentId(
                                     target.documentId
                                 );

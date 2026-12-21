@@ -5,6 +5,7 @@
 *.css
 # Ignore compiled wasm and python wheels
 wasm-dist/
+wasm-dist-node/
 wheels/
 # Ignore webpack build output
 build/

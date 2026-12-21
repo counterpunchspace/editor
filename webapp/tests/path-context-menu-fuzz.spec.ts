@@ -276,7 +276,8 @@ async function performUndo(page: Page): Promise<void> {
             context.undoGlyphName,
             context.rootGlyphName,
             context.undoDrawingId,
-            context.historyTargetKey
+            context.historyTargetKey,
+            context.surface
         );
     });
     await page.waitForFunction(

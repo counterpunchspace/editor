@@ -113,9 +113,9 @@ describe('Cycle 32 Wave 1 — Collab, Cache-Neutral Perf & Cleanup TS fixes', ()
             op: 'set',
             replayNewValue: drawingSnap
         });
-        expect(derived.changes.some((c) => c.type === 'glyph.components.changed')).toBe(
-            true
-        );
+        expect(
+            derived.changes.some((c) => c.type === 'glyph.components.changed')
+        ).toBe(true);
     });
 
     test('PM-261 & PM-264: shouldInvalidateLayoutClosureForCommittedEntries flattens semantic entries and skips pure component removals', () => {

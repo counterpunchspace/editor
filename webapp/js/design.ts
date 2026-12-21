@@ -150,10 +150,7 @@ export function toRgba(colorString: string): string {
     );
     if (hexMatch) {
         const raw = hexMatch[1];
-        const hex =
-            raw.length <= 4
-                ? raw.replace(/./g, (ch) => ch + ch)
-                : raw;
+        const hex = raw.length <= 4 ? raw.replace(/./g, (ch) => ch + ch) : raw;
         const r = parseInt(hex.slice(0, 2), 16);
         const g = parseInt(hex.slice(2, 4), 16);
         const b = parseInt(hex.slice(4, 6), 16);

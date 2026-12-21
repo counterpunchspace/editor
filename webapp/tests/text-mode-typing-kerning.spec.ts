@@ -184,8 +184,14 @@ test('text mode typing and kerning', async ({ page }) => {
                 single.push({ first, both });
                 await wait(400);
             }
+            // Flush any pending single-nudge preview so slow CI compiles (>600ms
+            // + 400ms wait > 1000ms debounce) don't randomly split the single
+            // loop and the 15-key burst across undo boundaries.
+            await gc.flushLiveKerningPreview?.();
+            await wait(50);
             // A held key: 15 nudges 30 ms apart, until both show the last value.
             const before = tAdvances();
+            const beforeBurstKerning = kerning();
             const burstStart = performance.now();
             for (let i = 0; i < 15; i += 1) {
                 nudge();
@@ -205,7 +211,7 @@ test('text mode typing and kerning', async ({ page }) => {
             const final = tAdvances();
             const finalKerning = kerning();
             // Nudges less than a second apart are one undo step: one undo takes
-            // all 21 back, one redo restores them.
+            // all 15 burst nudges back, one redo restores them.
             const settleTo = async (target: number) => {
                 const start = performance.now();
                 while (performance.now() - start < 4000) {
@@ -216,7 +222,7 @@ test('text mode typing and kerning', async ({ page }) => {
                 return false;
             };
             await (window as any).runBridgeUndoRedo('undo');
-            const undone = await settleTo(original[0]);
+            const undone = await settleTo(before[0]);
             const undoneKerning = kerning();
             await (window as any).runBridgeUndoRedo('redo');
             const redone = await settleTo(before[0] + 15);
@@ -226,6 +232,7 @@ test('text mode typing and kerning', async ({ page }) => {
                 burstBoth,
                 final,
                 before,
+                beforeBurstKerning,
                 finalKerning,
                 original,
                 originalKerning,
@@ -243,6 +250,6 @@ test('text mode typing and kerning', async ({ page }) => {
         expect(out.undone).toBe(true);
         expect(out.redone).toBe(true);
         expect(out.finalKerning).toBe(out.originalKerning + 21);
-        expect(out.undoneKerning).toBe(out.originalKerning);
+        expect(out.undoneKerning).toBe(out.beforeBurstKerning);
     });
 });

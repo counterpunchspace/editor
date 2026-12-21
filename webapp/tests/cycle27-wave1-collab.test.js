@@ -86,10 +86,9 @@ describe('Cycle 27 Wave 1 — Collab, Memory & Utility TS fixes', () => {
         const restoreSpy2 = jest
             .spyOn(sessionNoRefresh, '_restoreWriteAccess')
             .mockImplementation(() => {});
-        jest.spyOn(
-            sessionNoRefresh,
-            '_replayPendingHttpWal'
-        ).mockResolvedValue(undefined);
+        jest.spyOn(sessionNoRefresh, '_replayPendingHttpWal').mockResolvedValue(
+            undefined
+        );
         jest.spyOn(
             sessionNoRefresh,
             '_pumpHttpPublishQueue'

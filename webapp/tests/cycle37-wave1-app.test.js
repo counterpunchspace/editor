@@ -205,8 +205,8 @@ describe('Cycle 37 Wave 1 — App, Speed & Memory fixes', () => {
     });
 
     describe('PM-318: bounded glyphCodepoints LRU & stale filter state pruning', () => {
-        test('readCachedGlyphCodepoints bounds cache to 256 entries via LRU', () => {
-            const totalGlyphs = 270;
+        test('readCachedGlyphCodepoints bounds cache to 4096 entries via LRU', () => {
+            const totalGlyphs = 4120;
             const glyphs = Array.from({ length: totalGlyphs }, (_, i) => ({
                 name: `g${i}`,
                 codepoints: [0xe000 + i],
@@ -227,12 +227,12 @@ describe('Cycle 37 Wave 1 — App, Speed & Memory fixes', () => {
                     expect(root.glyphs[i].codepoints).toEqual([0xe000 + i]);
                 }
                 spy.mockClear();
-                // Most recent entry (269) must be a cache hit (0 backend reads).
+                // Most recent entry must be a cache hit (0 backend reads).
                 expect(root.glyphs[totalGlyphs - 1].codepoints).toEqual([
                     0xe000 + totalGlyphs - 1
                 ]);
                 expect(spy).not.toHaveBeenCalled();
-                // Oldest entry (0) was evicted beyond 256 and must re-read from backend.
+                // Oldest entry (0) was evicted beyond 4096 and must re-read from backend.
                 expect(root.glyphs[0].codepoints).toEqual([0xe000]);
                 expect(spy).toHaveBeenCalled();
                 spy.mockRestore();

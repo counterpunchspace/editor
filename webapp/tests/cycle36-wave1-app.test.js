@@ -183,9 +183,9 @@ describe('Cycle 36 Wave 1 — App & Memory fixes', () => {
         });
     });
 
-    describe('PM-308: MAX_DOC_PROXY_CACHE_ENTRIES lowered to 2048', () => {
-        test('evicts oldest live proxy beyond 2048 entries while keeping MRU proxy interned', () => {
-            const totalGlyphs = 2100;
+    describe('PM-308: MAX_DOC_PROXY_CACHE_ENTRIES bounded at 4096 with amortized eviction', () => {
+        test('evicts oldest live proxies beyond 4096 entries while keeping MRU proxy interned', () => {
+            const totalGlyphs = 4150;
             const glyphs = Array.from({ length: totalGlyphs }, (_, i) => ({
                 name: `g${i}`,
                 layers: []
@@ -203,9 +203,9 @@ describe('Cycle 36 Wave 1 — App & Memory fixes', () => {
                 for (let i = 0; i < totalGlyphs; i += 1) {
                     retained.push(root.glyphs[i]);
                 }
-                // Proxy 0 was evicted once cache exceeded 2048 entries.
+                // Proxy 0 was evicted once cache exceeded 4096 entries.
                 expect(root.glyphs[0]).not.toBe(retained[0]);
-                // Recent proxy 2099 remains interned in the MRU cache.
+                // Recent proxy remains interned in the MRU cache.
                 expect(root.glyphs[totalGlyphs - 1]).toBe(
                     retained[totalGlyphs - 1]
                 );

@@ -2117,14 +2117,17 @@ const PRE_INIT_HANDLERS: Record<string, WorkerMessageHandler> = {
                 const isUnified =
                     typeof wasmAny.is_shared_memory_unified_mode ===
                         'function' &&
-                    (wasmAny.is_shared_memory_unified_mode as () => boolean)() ===
-                        true;
+                    (
+                        wasmAny.is_shared_memory_unified_mode as () => boolean
+                    )() === true;
                 if (
                     isUnified &&
                     typeof wasmAny.reset_ydoc_set_clearing_font_cache ===
                         'function'
                 ) {
-                    (wasmAny.reset_ydoc_set_clearing_font_cache as () => void)();
+                    (
+                        wasmAny.reset_ydoc_set_clearing_font_cache as () => void
+                    )();
                 } else {
                     reset_ydoc_set_preserving_font_cache();
                 }

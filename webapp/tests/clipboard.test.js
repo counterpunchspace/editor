@@ -659,9 +659,7 @@ describe('applyPasteFragment', () => {
 });
 
 describe('applyReplaceSelectedPaths', () => {
-    const {
-        applyReplaceSelectedPaths
-    } = require('../js/clipboard');
+    const { applyReplaceSelectedPaths } = require('../js/clipboard');
 
     function makeMutablePath(closed, nodes) {
         return {

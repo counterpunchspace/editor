@@ -70,7 +70,9 @@ describe('PM-65 through PM-68 WASM peak memory regressions', () => {
         const scope = createBrokenDocumentScope();
         const target = new Y.Doc();
         const u1 = makeDocUpdate(11, (d) => d.getMap('glyph').set('name', 'A'));
-        const u2 = makeDocUpdate(12, (d) => d.getMap('glyph').set('width', 620));
+        const u2 = makeDocUpdate(12, (d) =>
+            d.getMap('glyph').set('width', 620)
+        );
 
         expect(
             applyUpdateWithIntegrity(target, u1, 'glyph:pm65', 'cloud', scope)

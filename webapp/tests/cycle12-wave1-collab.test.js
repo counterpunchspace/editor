@@ -162,10 +162,10 @@ describe('Cycle 12 Wave 1 collab & direct-Rust fixes', () => {
         await Promise.resolve();
         await Promise.resolve();
 
-        expect(catchUpSpy).toHaveBeenCalledWith(
-            [{ documentId: 'glyph:g1' }],
-            { includeLiveDocuments: false, matchCoreRevision: false }
-        );
+        expect(catchUpSpy).toHaveBeenCalledWith([{ documentId: 'glyph:g1' }], {
+            includeLiveDocuments: false,
+            matchCoreRevision: false
+        });
         expect(noteFetched).toHaveBeenCalledTimes(1);
         expect(noteFetched).toHaveBeenCalledWith('g1', 'peer:7');
         expect(

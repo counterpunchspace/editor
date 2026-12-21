@@ -37,12 +37,19 @@ describe('Cycle 12 Wave 1 App Fixes', () => {
                     captureIdleViewLock: () => false,
                     reapplyIdleViewLock: jest.fn(),
                     render: jest.fn(),
-                    textRunEditor: { getGlyphNames: () => ['a'], shapedGlyphs: [] },
+                    textRunEditor: {
+                        getGlyphNames: () => ['a'],
+                        shapedGlyphs: []
+                    },
                     outlineEditor: {
                         active: true,
                         selectedDrawingId: 'M1',
-                        parseGlyphStack: () => [{ glyphName: 'a', layerId: 'M1' }],
-                        reconcileSelectionAfterModelSync: jest.fn(async () => false),
+                        parseGlyphStack: () => [
+                            { glyphName: 'a', layerId: 'M1' }
+                        ],
+                        reconcileSelectionAfterModelSync: jest.fn(
+                            async () => false
+                        ),
                         canRefreshSelectedDrawingFromModelExactly: () => true,
                         refreshSelectedDrawingFromModel: () => true
                     }
@@ -88,9 +95,7 @@ describe('Cycle 12 Wave 1 App Fixes', () => {
             const prevBridge = window.patchSyncEngine;
             const syncGlyphFromJson = jest.fn();
             const findGlyph = jest.fn((name) =>
-                name === 'a'
-                    ? { findDrawingById: () => ({ id: 'M1' }) }
-                    : null
+                name === 'a' ? { findDrawingById: () => ({ id: 'M1' }) } : null
             );
             const prevFontManager = window.fontManager;
             try {
@@ -107,10 +112,13 @@ describe('Cycle 12 Wave 1 App Fixes', () => {
                     ];
                     oe.getCurrentDrawingId = () => 'M1';
                     oe.selectedDrawingId = 'M1';
-                    oe.glyphCanvas = { getCurrentGlyphName: () => 'a.feaVar.0' };
+                    oe.glyphCanvas = {
+                        getCurrentGlyphName: () => 'a.feaVar.0'
+                    };
                     oe.getAuthoringGlyphName = (name) =>
                         name === 'a.feaVar.0' ? 'a' : name;
-                    oe.getCurrentSelectionEditKinds = () => new Set(['outline']);
+                    oe.getCurrentSelectionEditKinds = () =>
+                        new Set(['outline']);
                     oe.getAuthoritativeOptionalDrawingFields = () => [];
 
                     oe._syncCurrentGlyphToYDoc('Edit variation');
@@ -167,14 +175,19 @@ describe('Cycle 12 Wave 1 App Fixes', () => {
                     captureIdleViewLock: () => false,
                     reapplyIdleViewLock: jest.fn(),
                     render: jest.fn(),
-                    textRunEditor: { getGlyphNames: () => ['a'], shapedGlyphs: [] },
+                    textRunEditor: {
+                        getGlyphNames: () => ['a'],
+                        shapedGlyphs: []
+                    },
                     outlineEditor: {
                         active: true,
                         selectedDrawingId: 'M1',
                         parseGlyphStack: () => [
                             { glyphName: 'a.feaVar.0', layerId: 'M1' }
                         ],
-                        reconcileSelectionAfterModelSync: jest.fn(async () => false),
+                        reconcileSelectionAfterModelSync: jest.fn(
+                            async () => false
+                        ),
                         canRefreshSelectedDrawingFromModelExactly: () => false,
                         fetchDrawingData
                     }

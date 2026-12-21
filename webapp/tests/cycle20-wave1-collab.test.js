@@ -74,10 +74,10 @@ describe('Cycle 20 Wave 1 Collab & Memory fixes', () => {
             enqueueSpy.mockClear();
             sync._heldUntilLoaded.take('glyph:g1');
             bridge.hasDocumentInstance.mockReturnValue(true);
-            sync._applyInboundYjsMessages(
-                [{ updates: [deltaCatchUpPacket] }],
-                { updateBytes: 0, collaborationMessageCount: 0 }
-            );
+            sync._applyInboundYjsMessages([{ updates: [deltaCatchUpPacket] }], {
+                updateBytes: 0,
+                collaborationMessageCount: 0
+            });
             expect(bridge.applyDocumentCatchUp).not.toHaveBeenCalled();
             expect(enqueueSpy).toHaveBeenCalledWith(['g1'], {
                 immediate: true

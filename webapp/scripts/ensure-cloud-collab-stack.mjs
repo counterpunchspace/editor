@@ -534,7 +534,8 @@ export async function ensureCloudCollabStack() {
         return {
             external: true,
             websiteOrigin:
-                process.env.CLOUD_COLLAB_WEBSITE_URL || 'https://localhost:8788',
+                process.env.CLOUD_COLLAB_WEBSITE_URL ||
+                'https://localhost:8788',
             roomOrigin:
                 process.env.CLOUD_COLLAB_ROOM_URL || 'http://localhost:8787'
         };

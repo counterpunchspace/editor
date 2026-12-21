@@ -413,14 +413,41 @@ export const CYRILLIC_TRADS: Record<CyrillicTradKey, CyrillicTradDef> = {
 };
 
 const BULGARIAN_UPRIGHT_CYRILLIC = [
-    've-cy', 'ghe-cy', 'de-cy', 'zhe-cy', 'ze-cy', 'ii-cy', 'ka-cy',
-    'el-cy', 'pe-cy', 'te-cy', 'tse-cy', 'sha-cy', 'shcha-cy', 'yu-cy'
+    've-cy',
+    'ghe-cy',
+    'de-cy',
+    'zhe-cy',
+    'ze-cy',
+    'ii-cy',
+    'ka-cy',
+    'el-cy',
+    'pe-cy',
+    'te-cy',
+    'tse-cy',
+    'sha-cy',
+    'shcha-cy',
+    'yu-cy'
 ];
 const BULGARIAN_ITALIC_CYRILLIC = [
-    've-cy', 'ghe-cy', 'de-cy', 'zhe-cy', 'ze-cy', 'ii-cy', 'pe-cy',
-    'te-cy', 'sha-cy', 'shcha-cy', 'iu-cy'
+    've-cy',
+    'ghe-cy',
+    'de-cy',
+    'zhe-cy',
+    'ze-cy',
+    'ii-cy',
+    'pe-cy',
+    'te-cy',
+    'sha-cy',
+    'shcha-cy',
+    'iu-cy'
 ];
-const SOUTH_SLAVIC_ITALIC_CYRILLIC = ['be-cy', 'ghe-cy', 'de-cy', 'pe-cy', 'te-cy'];
+const SOUTH_SLAVIC_ITALIC_CYRILLIC = [
+    'be-cy',
+    'ghe-cy',
+    'de-cy',
+    'pe-cy',
+    'te-cy'
+];
 const SOUTH_SLAVIC_UPRIGHT_CYRILLIC = ['be-cy'];
 
 export function cyrillicAltGlyphs(

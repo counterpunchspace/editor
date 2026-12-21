@@ -93,7 +93,6 @@ function makeSimpleFontData() {
 }
 
 describe('Cycle 1 Webapp Fixes', () => {
-
     describe('CT-6: PatchSyncEngine detached RustDoc handle lifecycle', () => {
         test('prepareDetachedSeedShards closes its detached RustDoc handle on completion and on error without closing live Font handle', () => {
             const backend = getRustDocBackend();

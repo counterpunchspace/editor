@@ -1,7 +1,5 @@
 const { CloudLiveSession } = require('../js/cloud-live-session');
-const {
-    estimateValueApproxBytes
-} = require('../js/patch-sync-engine');
+const { estimateValueApproxBytes } = require('../js/patch-sync-engine');
 
 describe('Cycle 19 Wave 1 Collab & Memory fixes', () => {
     test('CT-77: CloudLiveSession._restoreWriteAccess forwards fromViewerRole to adapters', () => {

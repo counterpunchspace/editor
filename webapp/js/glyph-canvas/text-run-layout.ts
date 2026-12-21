@@ -540,9 +540,7 @@ export function layoutParagraphsToVisualLines<
                 }
             }
             const end =
-                isExplicit &&
-                explicitEnd !== undefined &&
-                explicitEnd > start
+                isExplicit && explicitEnd !== undefined && explicitEnd > start
                     ? Math.min(explicitEnd, para.end)
                     : Math.min(Math.max(nextStart, start + 1), para.end);
             const isSpace =

@@ -18,8 +18,12 @@ describe('Cycle 25 Wave 1 Collab & Memory fixes', () => {
             historyEntryChangesInterpolationStructure({
                 op: 'set',
                 path: 'glyphs.A.layers.L1.shapes.0.format_specific',
-                oldValue: { 'com.schriftgestalt.Glyphs.attr': { strokeWidth: 0 } },
-                newValue: { 'com.schriftgestalt.Glyphs.attr': { strokeWidth: 20 } }
+                oldValue: {
+                    'com.schriftgestalt.Glyphs.attr': { strokeWidth: 0 }
+                },
+                newValue: {
+                    'com.schriftgestalt.Glyphs.attr': { strokeWidth: 20 }
+                }
             })
         ).toBe(true);
 
@@ -28,8 +32,12 @@ describe('Cycle 25 Wave 1 Collab & Memory fixes', () => {
             historyEntryChangesInterpolationStructure({
                 op: 'set',
                 path: 'glyphs.A.layers.L1.shapes.0.format_specific',
-                oldValue: { 'com.schriftgestalt.Glyphs.attr': { strokeWidth: 20 } },
-                newValue: { 'com.schriftgestalt.Glyphs.attr': { strokeWidth: 40 } }
+                oldValue: {
+                    'com.schriftgestalt.Glyphs.attr': { strokeWidth: 20 }
+                },
+                newValue: {
+                    'com.schriftgestalt.Glyphs.attr': { strokeWidth: 40 }
+                }
             })
         ).toBe(false);
 
@@ -172,7 +180,12 @@ describe('Cycle 25 Wave 1 Collab & Memory fixes', () => {
             upm: 1000,
             axes: [],
             masters: [
-                { id: 'M1', name: { dflt: 'Regular' }, location: {}, kerning: {} }
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    kerning: {}
+                }
             ],
             instances: [],
             glyphs: [

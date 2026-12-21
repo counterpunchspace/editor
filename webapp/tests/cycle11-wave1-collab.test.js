@@ -69,12 +69,12 @@ describe('Cycle 11 Wave 1 collab & doc-store fixes', () => {
             { initial: true }
         );
 
-        expect(engine._glyphRevisionsAwaitingFetch.get(glyphIdA)?.has('peer-1:9')).toBe(
-            true
-        );
         expect(
-            engine._glyphRevisionsAwaitingFetch.has(unloadedGlyphId)
-        ).toBe(false);
+            engine._glyphRevisionsAwaitingFetch.get(glyphIdA)?.has('peer-1:9')
+        ).toBe(true);
+        expect(engine._glyphRevisionsAwaitingFetch.has(unloadedGlyphId)).toBe(
+            false
+        );
     });
 
     test('CT-40: _abandonSocketState and _resetInitialSyncToAwaitingPages preserve _pendingWorkerReseed', () => {
@@ -146,7 +146,8 @@ describe('Cycle 11 Wave 1 collab & doc-store fixes', () => {
         const handle = openRustDoc(JSON.stringify(makeFont(['A', 'B', 'C'])));
         const root = createRustDocRootView(handle);
         const backend = getRustDocBackend();
-        const hadNative = typeof backend.doc_array_splice_discard === 'function';
+        const hadNative =
+            typeof backend.doc_array_splice_discard === 'function';
         const spliceJsonSpy = jest.spyOn(backend, 'doc_array_splice_json');
         let discardSpy;
         if (hadNative) {

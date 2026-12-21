@@ -21283,7 +21283,7 @@ export class PatchSyncEngine {
             typeof window !== 'undefined' &&
             window.windowRole?.isLinkedWindow?.() === true
                 ? 768 * 1024
-                : 4 * 1024 * 1024;
+                : 12 * 1024 * 1024;
         const cut = computeChangeLogTrimCutoff(
             this._changeLog,
             this._changeLogApproxBytes,

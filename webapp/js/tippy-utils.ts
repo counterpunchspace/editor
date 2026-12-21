@@ -332,12 +332,8 @@ export function createBackdropTippyMenu(
     target: HTMLElement,
     options: BackdropTippyMenuOptions
 ): TippyInstance {
-    const {
-        backdropClass,
-        activeClass,
-        backdropTargetElement,
-        ...tippyProps
-    } = options;
+    const { backdropClass, activeClass, backdropTargetElement, ...tippyProps } =
+        options;
     const backdrop = getOrCreateBackdrop(backdropClass);
     const result = tippy(target, {
         content: '',

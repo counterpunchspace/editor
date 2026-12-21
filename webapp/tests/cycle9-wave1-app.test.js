@@ -129,7 +129,9 @@ describe('Cycle 9 Wave 1 App Fixes', () => {
             const prevOverlay = fm._fusedPreviewOverlay;
             try {
                 const sentinelOverlay = {
-                    layerUpdates: [{ glyphName: 'a', layerId: 'M1', layerData: {} }]
+                    layerUpdates: [
+                        { glyphName: 'a', layerId: 'M1', layerData: {} }
+                    ]
                 };
                 fm._fusedPreviewOverlay = sentinelOverlay;
                 await fm.forwardWorkerYjsUpdate(new Uint8Array([1]), [], {
@@ -181,8 +183,12 @@ describe('Cycle 9 Wave 1 App Fixes', () => {
                         active: true,
                         selectedDrawingId: 'M1',
                         parseGlyphStack: () => [{ glyphName: 'a' }],
-                        reconcileSelectionAfterModelSync: jest.fn(async () => false),
-                        canRefreshSelectedDrawingFromModelExactly: jest.fn(() => true),
+                        reconcileSelectionAfterModelSync: jest.fn(
+                            async () => false
+                        ),
+                        canRefreshSelectedDrawingFromModelExactly: jest.fn(
+                            () => true
+                        ),
                         refreshSelectedDrawingFromModel: refreshFromModel,
                         fetchDrawingData
                     }
@@ -230,7 +236,10 @@ describe('Cycle 9 Wave 1 App Fixes', () => {
                     captureIdleViewLock,
                     reapplyIdleViewLock: jest.fn(),
                     render: jest.fn(),
-                    textRunEditor: { getGlyphNames: () => [], shapedGlyphs: [] },
+                    textRunEditor: {
+                        getGlyphNames: () => [],
+                        shapedGlyphs: []
+                    },
                     outlineEditor: { active: false }
                 };
                 await handleCommittedChangeRefresh(
@@ -264,7 +273,9 @@ describe('Cycle 9 Wave 1 App Fixes', () => {
             const prevBridge = window.patchSyncEngine;
             const font = new Font({
                 upm: 1000,
-                masters: [{ id: 'M1', name: { dflt: 'Regular' }, location: {} }],
+                masters: [
+                    { id: 'M1', name: { dflt: 'Regular' }, location: {} }
+                ],
                 glyphs: [
                     {
                         name: '.notdef',

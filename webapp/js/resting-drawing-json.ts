@@ -8,10 +8,7 @@
 
 import type { Babelfont } from './babelfont';
 import { affineToDecomposedAffine } from './glyph-path-geometry';
-import {
-    getRustDocHandle,
-    snapshotRustDocProxy
-} from './rust-doc-store';
+import { getRustDocHandle, snapshotRustDocProxy } from './rust-doc-store';
 import { isPlainObject } from './yjs-prelim';
 type PlainObject = Record<string, unknown>;
 

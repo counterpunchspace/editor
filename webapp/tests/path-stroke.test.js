@@ -336,13 +336,21 @@ describe('Glyphs 3 path stroking', () => {
         };
         const cloned = cloneNodeData(baseNode);
         cloned.format_specific['com.schriftgestalt.Glyphs.userData'].a = 99;
-        expect(baseNode.format_specific['com.schriftgestalt.Glyphs.userData'].a).toBe(
-            1
-        );
+        expect(
+            baseNode.format_specific['com.schriftgestalt.Glyphs.userData'].a
+        ).toBe(1);
         expect(
             topologyEqualsForNodes(
                 [{ id: 'n1', x: 0, y: 0, nodetype: 'Line' }],
-                [{ id: 'n1', x: 0, y: 0, nodetype: 'Line', format_specific: {} }]
+                [
+                    {
+                        id: 'n1',
+                        x: 0,
+                        y: 0,
+                        nodetype: 'Line',
+                        format_specific: {}
+                    }
+                ]
             )
         ).toBe(true);
         expect(topologyEqualsForNodes([baseNode], [cloned])).toBe(false);

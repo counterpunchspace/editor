@@ -49,6 +49,7 @@ runs:
                   if curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${wb_version}/${wb_archive}.tar.gz" -o "/tmp/${wb_archive}.tar.gz"; then
                       tar -xzf "/tmp/${wb_archive}.tar.gz" -C /tmp
                       cp "/tmp/${wb_archive}/wasm-bindgen" "$HOME/.cargo/bin/wasm-bindgen"
+                      cp "/tmp/${wb_archive}/wasm-bindgen-test-runner" "$HOME/.cargo/bin/wasm-bindgen-test-runner"
                   else
                       cargo install wasm-bindgen-cli --version "${wb_version}" --locked
                   fi

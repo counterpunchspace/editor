@@ -506,7 +506,9 @@ describe('Mega-Round 26 cloud collab audit fixes', () => {
                     path: 'glyphs.fuzz.old:name',
                     newValue: undefined,
                     replayNewValue: undefined,
-                    glyphRenames: [{ oldName: 'fuzz.old', newName: 'fuzz.renamed' }]
+                    glyphRenames: [
+                        { oldName: 'fuzz.old', newName: 'fuzz.renamed' }
+                    ]
                 })
             ).toBe('fuzz.renamed');
         });
