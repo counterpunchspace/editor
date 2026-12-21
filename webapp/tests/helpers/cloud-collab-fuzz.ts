@@ -4824,7 +4824,6 @@ export function onlyMetricsKeyGeometryChanged(
     if (!allowHorizontalShift) {
         return false;
     }
-    const round = (value: number) => Math.round(value * 100) / 100;
     let dx: number | null = null;
     for (let i = 0; i < (prev?.shapes?.length ?? 0) && dx === null; i++) {
         const prevShape = prev.shapes[i];
@@ -4839,7 +4838,52 @@ export function onlyMetricsKeyGeometryChanged(
         dx = next.anchors[0][1] - prev.anchors[0][1];
     }
     const shift = dx ?? 0;
-    const normalizeDrawing = (drawing: any, deltaX: number) => ({
+    const xClose = (prevX: unknown, nextX: unknown): boolean =>
+        typeof prevX === 'number' &&
+        typeof nextX === 'number' &&
+        Math.abs(prevX + shift - nextX) <= 0.02;
+    const prevShapes = prev?.shapes ?? [];
+    const nextShapes = next?.shapes ?? [];
+    if (prevShapes.length !== nextShapes.length) {
+        return false;
+    }
+    for (let i = 0; i < prevShapes.length; i++) {
+        const ps = prevShapes[i];
+        const ns = nextShapes[i];
+        if (ps?.reference || ns?.reference) {
+            if (ps?.translation && ns?.translation) {
+                if (!xClose(ps.translation[0], ns.translation[0])) {
+                    return false;
+                }
+            }
+        } else {
+            const pNodes = ps?.nodes ?? [];
+            const nNodes = ns?.nodes ?? [];
+            if (pNodes.length !== nNodes.length) {
+                return false;
+            }
+            for (let j = 0; j < pNodes.length; j++) {
+                if (!xClose(pNodes[j]?.[0], nNodes[j]?.[0])) {
+                    return false;
+                }
+            }
+        }
+    }
+    const prevAnchors = prev?.anchors ?? [];
+    const nextAnchors = next?.anchors ?? [];
+    if (prevAnchors.length !== nextAnchors.length) {
+        return false;
+    }
+    for (let i = 0; i < prevAnchors.length; i++) {
+        if (!xClose(prevAnchors[i]?.[1], nextAnchors[i]?.[1])) {
+            return false;
+        }
+    }
+    // FH-142: Every shifted x coordinate matched within 0.02 (covering 2-decimal
+    // snapshot rounding on fractional LSB shifts from rotate); zero out x slots
+    // so the structural check still enforces exact equality on y, types, guides,
+    // references, and anchor names.
+    const stripX = (drawing: any) => ({
         ...drawing,
         width: null,
         shapes: (drawing?.shapes ?? []).map((shape: any) =>
@@ -4847,28 +4891,22 @@ export function onlyMetricsKeyGeometryChanged(
                 ? {
                       ...shape,
                       translation: shape.translation
-                          ? [
-                                round(shape.translation[0] + deltaX),
-                                shape.translation[1]
-                            ]
+                          ? [0, shape.translation[1]]
                           : shape.translation
                   }
                 : {
                       ...shape,
                       nodes: (shape?.nodes ?? []).map((node: any[]) => [
-                          round(node[0] + deltaX),
+                          0,
                           ...node.slice(1)
                       ])
                   }
         ),
         anchors: (drawing?.anchors ?? []).map((anchor: any[]) => [
             anchor[0],
-            round(anchor[1] + deltaX),
+            0,
             anchor[2]
         ])
     });
-    return (
-        JSON.stringify(normalizeDrawing(prev, shift)) ===
-        JSON.stringify(normalizeDrawing(next, 0))
-    );
+    return JSON.stringify(stripX(prev)) === JSON.stringify(stripX(next));
 }
