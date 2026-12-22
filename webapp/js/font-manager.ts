@@ -45,6 +45,8 @@ export {
     type FusedPreviewLayerUpdate,
     type FusedPreviewOverlay
 };
+export type SparseResidencyMode =
+    'full' | 'local-owner' | 'local-linked' | 'cloud';
 import {
     prepareCompileFilters,
     type PreparedCompileFiltersResult
@@ -1013,6 +1015,9 @@ export class OpenedFont {
                 this.glyphsSaveVersion
             );
         } else {
+            if (window.fontManager?.isLinkedLocalSparseFont?.()) {
+                await window.fontManager.hydrateAllLocalGlyphs();
+            }
             this.syncJsonFromModel();
             serializedFont = await serializeFontForSourceSave(
                 this.path,
@@ -1101,6 +1106,9 @@ export class OpenedFont {
         const layoutEntries = state.layoutEntries();
         const document = state.layout.document;
         let entries: FolderSourceEntries | null = null;
+        if (window.fontManager?.isLinkedLocalSparseFont?.()) {
+            await window.fontManager.hydrateAllLocalGlyphs();
+        }
         const useCachedLocalSparse =
             !options?.stripOwned &&
             window.fontManager?.isLocalSparseFont?.() === true;
@@ -3072,7 +3080,7 @@ class FontManager {
         this._externalReloadInProgress = true;
         beginLoadingCursor();
         try {
-            if (this.isLocalSparseFont()) {
+            if (this.usesLocalSparseHydration()) {
                 await this.hydrateAllLocalGlyphs();
                 if (isSupersededSession()) return false;
             }
@@ -4046,27 +4054,54 @@ class FontManager {
         }
         return false;
     }
+    /**
+     * Authoritative sparse residency mode for the open font.
+     * - `'full'`: every glyph is resident (or no sparse session is active).
+     * - `'local-owner'`: main window of a local/memory/disk/GitHub font whose
+     *   full source lives in `fontc-worker` (`LocalSparseHydrator`).
+     * - `'local-linked'`: linked window of a local sparse font whose full
+     *   source lives on the main window.
+     * - `'cloud'`: cloud font opened with “Load outlines later” (unloaded
+     *   glyphs exist only on the server).
+     */
+    getSparseResidencyMode(): SparseResidencyMode {
+        if (this.currentFont?.isCloudBacked?.() === true) {
+            return window.patchSyncEngine?.hasSparseWorkingSet?.() === true
+                ? 'cloud'
+                : 'full';
+        }
+        if (this.localSparseHydrator?.isActive()) {
+            return 'local-owner';
+        }
+        if (
+            window.windowRole?.isLinkedWindow?.() === true &&
+            window.patchSyncEngine?.hasSparseWorkingSet?.() === true &&
+            this.isHydrationSparse()
+        ) {
+            return 'local-linked';
+        }
+        return 'full';
+    }
+    isCloudSparseFont(): boolean {
+        return this.getSparseResidencyMode() === 'cloud';
+    }
     isLocalSparseFont(): boolean {
-        return !!this.localSparseHydrator?.isActive();
+        return this.getSparseResidencyMode() === 'local-owner';
     }
     /**
      * True on a linked window viewing a local sparse font whose full glyph
      * source lives in the main window's `LocalSparseHydrator`.
      */
     isLinkedLocalSparseFont(): boolean {
-        return (
-            window.windowRole?.isLinkedWindow?.() === true &&
-            !this.currentFont?.isCloudBacked?.() &&
-            window.patchSyncEngine?.hasSparseWorkingSet?.() === true &&
-            this.isHydrationSparse()
-        );
+        return this.getSparseResidencyMode() === 'local-linked';
     }
     /**
      * True whenever local sparse hydration applies — either on the main window
      * (`localSparseHydrator`) or on a linked window (relayed via `windowSync`).
      */
     usesLocalSparseHydration(): boolean {
-        return this.isLocalSparseFont() || this.isLinkedLocalSparseFont();
+        const mode = this.getSparseResidencyMode();
+        return mode === 'local-owner' || mode === 'local-linked';
     }
     /**
      * During interactive keystroke typing, keep the typing subset sticky across
@@ -4247,6 +4282,10 @@ class FontManager {
                 glyphNames: missing.slice(offset, offset + batchSize),
                 purpose: 'ui'
             });
+        }
+        if (!this.currentFont?.isCloudBacked?.() && !this.isHydrationSparse()) {
+            window.patchSyncEngine?.setSparseResidency?.(false);
+            window.saveButton?.updateButtonState?.();
         }
     }
     async ensureSparseHydration(input: {

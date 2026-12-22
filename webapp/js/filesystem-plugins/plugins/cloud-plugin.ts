@@ -2209,6 +2209,12 @@ export class CloudPlugin extends FilesystemPlugin {
     async prepareToSeed(): Promise<void> {
         this._lastPreparedSeed = null;
         await flushPendingCloudSaveMutations();
+        if (
+            window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.()
+        ) {
+            await window.fontManager.hydrateAllLocalGlyphs?.();
+        }
         const rawFontJson = this._currentFontJson();
         if (!rawFontJson) return;
         const blocker = await this.getSaveAsBlocker();

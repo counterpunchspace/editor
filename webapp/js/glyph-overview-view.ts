@@ -3545,11 +3545,19 @@ export class GlyphOverviewView {
         }
     }
     protected isSparseHiddenSupportGlyph(glyphName: string): boolean {
-        if (
-            window.fontManager?.usesLocalSparseHydration?.() ??
-            window.fontManager?.isLocalSparseFont?.()
-        )
-            return false;
+        const fm = window.fontManager;
+        if (typeof fm?.getSparseResidencyMode === 'function') {
+            if (fm.getSparseResidencyMode() !== 'cloud') return false;
+        } else {
+            if (fm?.usesLocalSparseHydration?.() ?? fm?.isLocalSparseFont?.())
+                return false;
+            const currentFont = fm?.currentFont;
+            const isCloud =
+                typeof currentFont?.isCloudBacked === 'function'
+                    ? currentFont.isCloudBacked()
+                    : currentFont?.sourcePlugin?.getId?.() === 'cloud';
+            if (currentFont && !isCloud) return false;
+        }
         const bridge = window.patchSyncEngine;
         if (!bridge?.hasSparseWorkingSet?.()) return false;
         if (!this.isGlyphHydrated(glyphName)) return false;

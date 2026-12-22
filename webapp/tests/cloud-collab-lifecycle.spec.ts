@@ -364,4 +364,181 @@ test.describe('Cloud collab seed/load cancel and two-tab', () => {
             await cleanupCloudCollabUsers(request, [emails.owner]);
         }
     });
+
+    test('local sparse sample font (Fustat) saves to cloud via Save As and reopens full and sparse', async ({
+        browser,
+        request
+    }) => {
+        test.setTimeout(300000);
+        const runId = `fustat-sparse-save-${Date.now().toString(36)}`;
+        const emails = makeCloudCollabEmails(runId);
+        const ownerSession = await bootstrapCloudCollabSession(
+            request,
+            emails.owner,
+            'owner'
+        );
+        const ownerContext = await browser.newContext();
+        await attachCloudCollabCookies(ownerContext, ownerSession);
+        await installCrossWindowTrackersOnContext(ownerContext);
+        const page = await ownerContext.newPage();
+        try {
+            await gotoEditorPage(
+                page,
+                editorHrefWithTestMode(
+                    `${LOCAL_EDITOR_ORIGIN}/?file=${encodeURIComponent('memory:///user/Fustat.glyphs')}`
+                )
+            );
+            await waitForCanvasReady(page);
+            await waitForFontLoaded(page);
+            await waitForOpenSessionReady(page, 'Fustat.glyphs');
+            await waitForBridgeReady(page);
+
+            // Fustat (>= 500 glyphs) opens locally sparse, never cloud-sparse.
+            const beforeSave = await page.evaluate(() => ({
+                mode: (window as any).fontManager?.getSparseResidencyMode?.(),
+                hasSparse:
+                    (window as any).patchSyncEngine?.hasSparseWorkingSet?.() ??
+                    null,
+                canSaveAs: (window as any).saveButton?.canSaveAs?.() ?? null
+            }));
+            expect(beforeSave.mode).toBe('local-owner');
+            expect(beforeSave.hasSparse).toBe(true);
+            expect(beforeSave.canSaveAs).toBe(true);
+
+            // Open Save As through the real UI path and save to Cloud.
+            await page.evaluate(() => {
+                void (window as any).saveFontAs?.();
+            });
+            const dialog = page.locator('.font-window-save-as');
+            await expect(dialog).toBeVisible({ timeout: 15000 });
+            const cloudBtn = dialog.locator('[data-dest="cloud"]');
+            await expect(cloudBtn).toBeEnabled({ timeout: 30000 });
+            await cloudBtn.click();
+            const assetName = `Fustat-${runId}`;
+            await dialog.locator('[data-name]').fill(assetName);
+            let rejectFinalize: (error: Error) => void = () => undefined;
+            const finalizeFailed = new Promise<never>((_resolve, reject) => {
+                rejectFinalize = reject;
+            });
+            const onResponse = async (res: Response) => {
+                if (
+                    /\/api\/cloud\/assets\/[^/]+\/finalize$/.test(res.url()) &&
+                    !res.ok()
+                ) {
+                    const body = await res.text().catch(() => '');
+                    rejectFinalize(
+                        new Error(
+                            `finalize request failed: ${res.status()} ${body}`
+                        )
+                    );
+                }
+            };
+            page.on('response', onResponse);
+            try {
+                await dialog.locator('[data-go]').click();
+                await Promise.race([
+                    expect(dialog).toBeHidden({ timeout: 180000 }),
+                    finalizeFailed
+                ]);
+            } finally {
+                page.off('response', onResponse);
+            }
+            const savedPath = await currentFontPath(page);
+            expect(savedPath).toBeTruthy();
+            const isCloudBacked = await page.evaluate(
+                () =>
+                    (
+                        window as any
+                    ).fontManager?.currentFont?.isCloudBacked?.() === true
+            );
+            expect(isCloudBacked).toBe(true);
+            const assetId = String(savedPath).replace(/^cloud:\/\/\/+/, '');
+            await waitForCloudLiveIdle(page, 60000);
+
+            // After hydrating + saving to Cloud, the session must be in 'full' mode.
+            const afterSave = await page.evaluate(() => ({
+                mode: (window as any).fontManager?.getSparseResidencyMode?.(),
+                hasSparse:
+                    (window as any).patchSyncEngine?.hasSparseWorkingSet?.() ??
+                    null,
+                canSaveAs: (window as any).saveButton?.canSaveAs?.() ?? null,
+                glyphCount:
+                    (window as any).currentFontModel?.glyphs?.length ?? 0
+            }));
+            expect(afterSave.mode).toBe('full');
+            expect(afterSave.hasSparse).toBe(false);
+            expect(afterSave.canSaveAs).toBe(true);
+            expect(afterSave.glyphCount).toBeGreaterThanOrEqual(500);
+
+            // Reopen normally in a fresh tab -> 'full' mode, Save As allowed.
+            const fullTab = await ownerContext.newPage();
+            await gotoEditorPage(
+                fullTab,
+                editorHrefWithTestMode(
+                    `${LOCAL_EDITOR_ORIGIN}/?file=cloud:///${assetId}`
+                )
+            );
+            await waitForCanvasReady(fullTab);
+            await waitForFontLoaded(fullTab);
+            await waitForOpenSessionReady(fullTab, assetId);
+            await waitForBridgeReady(fullTab);
+            await waitForCloudLiveIdle(fullTab, 60000);
+            const fullReopen = await fullTab.evaluate(() => ({
+                mode: (window as any).fontManager?.getSparseResidencyMode?.(),
+                hasSparse:
+                    (window as any).patchSyncEngine?.hasSparseWorkingSet?.() ??
+                    null,
+                canSaveAs: (window as any).saveButton?.canSaveAs?.() ?? null
+            }));
+            expect(fullReopen.mode).toBe('full');
+            expect(fullReopen.hasSparse).toBe(false);
+            expect(fullReopen.canSaveAs).toBe(true);
+            await fullTab.close();
+
+            // Reopen with “Load outlines later” (?sparse=true) -> 'cloud' mode, Save As refused.
+            const sparseTab = await ownerContext.newPage();
+            await gotoEditorPage(
+                sparseTab,
+                editorHrefWithTestMode(
+                    `${LOCAL_EDITOR_ORIGIN}/?file=cloud:///${assetId}&sparse=true`
+                )
+            );
+            await waitForCanvasReady(sparseTab);
+            await waitForFontLoaded(sparseTab);
+            await waitForOpenSessionReady(sparseTab, assetId);
+            await waitForBridgeReady(sparseTab);
+            await waitForCloudLiveIdle(sparseTab, 60000);
+            const sparseReopen = await sparseTab.evaluate(() => ({
+                mode: (window as any).fontManager?.getSparseResidencyMode?.(),
+                hasSparse:
+                    (window as any).patchSyncEngine?.hasSparseWorkingSet?.() ??
+                    null,
+                canSaveAs: (window as any).saveButton?.canSaveAs?.() ?? null,
+                glyphCount:
+                    (window as any).currentFontModel?.glyphs?.length ?? 0
+            }));
+            expect(sparseReopen.mode).toBe('cloud');
+            expect(sparseReopen.hasSparse).toBe(true);
+            expect(sparseReopen.canSaveAs).toBe(false);
+            expect(sparseReopen.glyphCount).toBeLessThan(afterSave.glyphCount);
+
+            // Triggering Save As on a cloud-sparse font shows the “Load outlines later” notice
+            // and never opens the Save As dialog.
+            await sparseTab.evaluate(() => {
+                void (window as any).saveFontAs?.();
+            });
+            await expect(
+                sparseTab.locator('.font-window-notice', {
+                    hasText: 'Load outlines later'
+                })
+            ).toBeVisible({ timeout: 10000 });
+            await expect(sparseTab.locator('.font-window-save-as')).toHaveCount(
+                0
+            );
+            await sparseTab.close();
+        } finally {
+            await ownerContext.close();
+            await cleanupCloudCollabUsers(request, [emails.owner]);
+        }
+    });
 });

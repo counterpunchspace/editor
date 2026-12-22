@@ -874,7 +874,12 @@ async function saveCurrentFontAsFolderSource(
     )
         ? (data: unknown) => previous.sourcePlugin.stripOwnedFontData!(data)
         : undefined;
-    if (stripOwned && window.fontManager?.isLocalSparseFont?.()) {
+    if (
+        (stripOwned &&
+            (window.fontManager?.usesLocalSparseHydration?.() ??
+                window.fontManager?.isLocalSparseFont?.())) ||
+        window.fontManager?.isLinkedLocalSparseFont?.()
+    ) {
         await window.fontManager.hydrateAllLocalGlyphs();
     }
     currentFont.path = targetPath;
@@ -948,7 +953,11 @@ async function saveCurrentFontAsIn(
     const pluginId = plugin.getId();
     const previousSourcePluginId = currentFont.sourcePlugin?.getId?.();
     const adapter = plugin.getAdapter();
-    if (pluginId === 'cloud' && window.fontManager?.isLocalSparseFont?.()) {
+    if (
+        pluginId === 'cloud' &&
+        (window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.())
+    ) {
         await window.fontManager.hydrateAllLocalGlyphs();
     }
     const targetFolderFormat = folderSourceFormatForPath(path);
@@ -974,7 +983,12 @@ async function saveCurrentFontAsIn(
                 currentFont.glyphsSaveVersion
             );
         } else {
-            if (needsStripOwned && window.fontManager?.isLocalSparseFont?.()) {
+            if (
+                (needsStripOwned &&
+                    (window.fontManager?.usesLocalSparseHydration?.() ??
+                        window.fontManager?.isLocalSparseFont?.())) ||
+                window.fontManager?.isLinkedLocalSparseFont?.()
+            ) {
                 await window.fontManager.hydrateAllLocalGlyphs();
             }
             currentFont.syncJsonFromModel();

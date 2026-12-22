@@ -6,10 +6,19 @@ export const PARTIAL_FONT_SAVE_AS_MESSAGE =
     'Save As isn’t available while a cloud font is open with “Load outlines later”: the copy would miss every glyph that isn’t loaded. Open the font again without “Load outlines later” to save a copy.';
 
 export function isPartiallyLoadedFont(): boolean {
-    return (
-        Boolean(window.patchSyncEngine?.hasSparseWorkingSet?.()) &&
-        !window.fontManager?.isLocalSparseFont?.()
-    );
+    const fm = window.fontManager;
+    if (typeof fm?.getSparseResidencyMode === 'function') {
+        return fm.getSparseResidencyMode() === 'cloud';
+    }
+    if (!window.patchSyncEngine?.hasSparseWorkingSet?.()) {
+        return false;
+    }
+    const currentFont = fm?.currentFont;
+    const isCloud =
+        typeof currentFont?.isCloudBacked === 'function'
+            ? currentFont.isCloudBacked()
+            : currentFont?.sourcePlugin?.getId?.() === 'cloud';
+    return Boolean(isCloud);
 }
 
 /**

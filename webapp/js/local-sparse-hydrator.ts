@@ -480,9 +480,20 @@ export class LocalSparseHydrator {
                     return;
                 }
             }
-            if (!this.disposed) {
-                this.allHydrated = true;
+            if (this.disposed || window.patchSyncEngine !== bridge) {
+                return;
             }
+            for (const glyphId of this.bootstrap.glyphIdByName.values()) {
+                if (this.isGlyphDocumentMissing(bridge, glyphId)) {
+                    return;
+                }
+            }
+            this.allHydrated = true;
+            bridge?.setSparseResidency?.(false);
+            if (bridge) {
+                broadcastBridgeSparseResidency(bridge, false);
+            }
+            window.saveButton?.updateButtonState?.();
         });
     }
 

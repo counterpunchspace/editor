@@ -1416,6 +1416,7 @@ export class WindowSync {
             residency.workingGlyphIds
         );
         window.cloudPlugin?.applyRelayedSparseResidency?.(residency);
+        window.saveButton?.updateButtonState?.();
         if (!options.unload) return;
         if (residency.sparse) {
             this._bridge.unloadCleanGlyphDocuments?.(
