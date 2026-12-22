@@ -19,7 +19,7 @@ describe('assistantErrorMessage', () => {
 
     test('prefers the detailed message on 402 credit-exhaustion responses', () => {
         const detail =
-            'Out of AI credits. You’ve used your free monthly AI credit. Open Settings → Account to subscribe for a larger credit allowance, or wait for your free credit to reset next month.';
+            'Out of AI credits. You’ve used your free monthly AI credit. Open Settings → Account to subscribe — every paid plan includes a larger credit allowance and optional pay-as-you-go overage — or wait for your free credit to reset next month.';
         expect(
             assistantErrorMessage(
                 { error: 'Insufficient credits', message: detail },
