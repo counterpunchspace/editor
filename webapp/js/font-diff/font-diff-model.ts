@@ -194,6 +194,190 @@ function extractDrawingArray(
     return Array.isArray(v) ? v : [];
 }
 
+interface AffineMatrix {
+    a: number;
+    b: number;
+    c: number;
+    d: number;
+    tx: number;
+    ty: number;
+}
+
+const IDENTITY_MATRIX: AffineMatrix = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+
+function composeMatrix(
+    parent: AffineMatrix,
+    child: AffineMatrix
+): AffineMatrix {
+    return {
+        a: parent.a * child.a + parent.c * child.b,
+        b: parent.b * child.a + parent.d * child.b,
+        c: parent.a * child.c + parent.c * child.d,
+        d: parent.b * child.c + parent.d * child.d,
+        tx: parent.a * child.tx + parent.c * child.ty + parent.tx,
+        ty: parent.b * child.tx + parent.d * child.ty + parent.ty
+    };
+}
+
+function decomposedTransformToMatrix(raw: unknown): AffineMatrix {
+    if (!isPlainObject(raw)) return IDENTITY_MATRIX;
+    const t = Array.isArray(raw.translation) ? raw.translation : [0, 0];
+    const s = Array.isArray(raw.scale) ? raw.scale : [1, 1];
+    const sk = Array.isArray(raw.skew) ? raw.skew : [0, 0];
+    const rot =
+        typeof raw.rotation === 'number' && Number.isFinite(raw.rotation)
+            ? raw.rotation
+            : 0;
+    const tx = typeof t[0] === 'number' && Number.isFinite(t[0]) ? t[0] : 0;
+    const ty = typeof t[1] === 'number' && Number.isFinite(t[1]) ? t[1] : 0;
+    const sx = typeof s[0] === 'number' && Number.isFinite(s[0]) ? s[0] : 1;
+    const sy = typeof s[1] === 'number' && Number.isFinite(s[1]) ? s[1] : 1;
+    const skx = typeof sk[0] === 'number' && Number.isFinite(sk[0]) ? sk[0] : 0;
+    const sky = typeof sk[1] === 'number' && Number.isFinite(sk[1]) ? sk[1] : 0;
+
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    const tanX = skx !== 0 ? Math.tan(skx) : 0;
+    const tanY = sky !== 0 ? Math.tan(sky) : 0;
+
+    // Scale -> Skew -> Rotate -> Translate
+    const m00 = sx + sx * tanY * 0;
+    const m10 = sx * tanY;
+    const m01 = sy * tanX;
+    const m11 = sy;
+
+    return {
+        a: cos * m00 - sin * m10,
+        b: sin * m00 + cos * m10,
+        c: cos * m01 - sin * m11,
+        d: sin * m01 + cos * m11,
+        tx,
+        ty
+    };
+}
+
+function transformPathShape(
+    shape: Record<string, unknown>,
+    m: AffineMatrix
+): Record<string, unknown> {
+    const rawNodes = Array.isArray(shape.nodes) ? shape.nodes : [];
+    const nodes = rawNodes.map((n) => {
+        if (!isPlainObject(n)) return n;
+        const x = typeof n.x === 'number' ? n.x : Number(n.x) || 0;
+        const y = typeof n.y === 'number' ? n.y : Number(n.y) || 0;
+        return {
+            ...n,
+            x: m.a * x + m.c * y + m.tx,
+            y: m.b * x + m.d * y + m.ty
+        };
+    });
+    return {
+        closed: shape.closed !== false,
+        nodes
+    };
+}
+
+function findMatchingLayer(
+    glyph: Record<string, unknown>,
+    drawingId: string,
+    stationId: string | null
+): Record<string, unknown> | null {
+    const layers = Array.isArray(glyph.layers) ? glyph.layers : [];
+    let fallback: Record<string, unknown> | null = null;
+    for (const l of layers) {
+        if (!isPlainObject(l)) continue;
+        if (!fallback) fallback = l;
+        if (l.id === drawingId) return l;
+        if (
+            stationId &&
+            isPlainObject(l.master) &&
+            l.master.type === 'DefaultForMaster' &&
+            l.master.master === stationId
+        ) {
+            return l;
+        }
+    }
+    return fallback;
+}
+
+const GLYPHS_COMPONENT_ALIGNMENT_KEY = 'com.schriftgestalt.Glyphs.alignment';
+
+function isAutoAlignedComponentShape(shape: Record<string, unknown>): boolean {
+    const fs = isPlainObject(shape.format_specific)
+        ? shape.format_specific
+        : null;
+    const val = fs?.[GLYPHS_COMPONENT_ALIGNMENT_KEY];
+    return val === 1 || val === true;
+}
+
+/**
+ * Resolve a drawing's `shapes` into renderable `Path` shapes by recursively
+ * expanding any `Component` references against `handle` (with cycle protection).
+ * Each returned shape is tagged with `__diffFillKind: 'path' | 'auto' | 'manual'`
+ * so both the glyph overview tiles and the canvas diff view reuse the exact
+ * Counterpunch path / manual-component / automatic-component colors.
+ */
+function resolveRenderableShapes(
+    handle: number,
+    drawing: Record<string, unknown> | null,
+    stationId: string | null,
+    matrix: AffineMatrix = IDENTITY_MATRIX,
+    visited: Set<string> = new Set(),
+    depth = 0,
+    inheritedFillKind: 'path' | 'auto' | 'manual' = 'path'
+): unknown[] {
+    if (!drawing || depth > 8) return [];
+    const rawShapes = extractDrawingArray(drawing, 'shapes');
+    const out: unknown[] = [];
+    const drawingId = typeof drawing.id === 'string' ? drawing.id : '';
+
+    for (const shape of rawShapes) {
+        if (!isPlainObject(shape)) continue;
+        if (Array.isArray(shape.nodes)) {
+            const transformed =
+                matrix === IDENTITY_MATRIX
+                    ? { ...shape }
+                    : transformPathShape(shape, matrix);
+            (transformed as Record<string, unknown>).__diffFillKind =
+                inheritedFillKind;
+            out.push(transformed);
+            continue;
+        }
+        if (typeof shape.reference === 'string' && shape.reference) {
+            const refName = shape.reference;
+            if (visited.has(refName)) continue;
+            const refGlyph = readGlyphRecordByName(handle, refName);
+            if (!refGlyph) continue;
+            const refLayer = findMatchingLayer(refGlyph, drawingId, stationId);
+            if (!refLayer) continue;
+            const compMatrix = composeMatrix(
+                matrix,
+                decomposedTransformToMatrix(shape.transform)
+            );
+            const nextVisited = new Set(visited);
+            nextVisited.add(refName);
+            const compFillKind: 'auto' | 'manual' =
+                inheritedFillKind !== 'path'
+                    ? inheritedFillKind
+                    : isAutoAlignedComponentShape(shape)
+                      ? 'auto'
+                      : 'manual';
+            out.push(
+                ...resolveRenderableShapes(
+                    handle,
+                    refLayer,
+                    stationId,
+                    compMatrix,
+                    nextVisited,
+                    depth + 1,
+                    compFillKind
+                )
+            );
+        }
+    }
+    return out;
+}
+
 function mapLayersById(
     glyph: Record<string, unknown> | null
 ): Map<string, Record<string, unknown>> {
@@ -207,6 +391,24 @@ function mapLayersById(
     return out;
 }
 
+function stripComponentAlignmentFlags(shapes: unknown[]): unknown[] {
+    return shapes.map((s) => {
+        if (!isPlainObject(s) || typeof s.reference !== 'string') return s;
+        const copy = { ...s };
+        if (isPlainObject(copy.format_specific)) {
+            const fs = { ...copy.format_specific };
+            delete fs['com.schriftgestalt.Glyphs.alignment'];
+            delete fs['com.schriftgestalt.Glyphs.componentAlignmentExplicit'];
+            if (Object.keys(fs).length === 0) {
+                delete copy.format_specific;
+            } else {
+                copy.format_specific = fs;
+            }
+        }
+        return copy;
+    });
+}
+
 function classifyDrawingChanges(
     before: Record<string, unknown> | null,
     after: Record<string, unknown> | null
@@ -214,8 +416,41 @@ function classifyDrawingChanges(
     if (!before || !after) return [];
     const changed: string[] = [];
     if (before.width !== after.width) changed.push('width');
-    if (!isDeepEqual(before.shapes ?? [], after.shapes ?? [])) {
-        changed.push('outlines');
+    const bShapes = Array.isArray(before.shapes) ? before.shapes : [];
+    const aShapes = Array.isArray(after.shapes) ? after.shapes : [];
+    if (!isDeepEqual(bShapes, aShapes)) {
+        const bStripped = stripComponentAlignmentFlags(bShapes);
+        const aStripped = stripComponentAlignmentFlags(aShapes);
+        const alignmentChanged =
+            !isDeepEqual(bShapes, bStripped) || !isDeepEqual(aShapes, aStripped)
+                ? !isDeepEqual(
+                      bShapes.map((s) =>
+                          isPlainObject(s)
+                              ? isAutoAlignedComponentShape(s)
+                              : null
+                      ),
+                      aShapes.map((s) =>
+                          isPlainObject(s)
+                              ? isAutoAlignedComponentShape(s)
+                              : null
+                      )
+                  )
+                : false;
+        if (isDeepEqual(bStripped, aStripped)) {
+            changed.push('automatic alignment');
+        } else {
+            const hasOnlyComponents =
+                bShapes.every(
+                    (s) => isPlainObject(s) && typeof s.reference === 'string'
+                ) &&
+                aShapes.every(
+                    (s) => isPlainObject(s) && typeof s.reference === 'string'
+                );
+            if (alignmentChanged) {
+                changed.push('automatic alignment');
+            }
+            changed.push(hasOnlyComponents ? 'components' : 'outlines');
+        }
     }
     if (!isDeepEqual(before.anchors ?? [], after.anchors ?? [])) {
         changed.push('anchors');
@@ -583,8 +818,16 @@ export function computeFontDiff(
                 kind: dKind,
                 beforeWidth: extractDrawingNumber(bl, 'width'),
                 afterWidth: extractDrawingNumber(al, 'width'),
-                beforeShapes: extractDrawingArray(bl, 'shapes'),
-                afterShapes: extractDrawingArray(al, 'shapes'),
+                beforeShapes: resolveRenderableShapes(
+                    beforeHandle,
+                    bl,
+                    stationId
+                ),
+                afterShapes: resolveRenderableShapes(
+                    afterHandle,
+                    al,
+                    stationId
+                ),
                 beforeAnchors: extractDrawingArray(bl, 'anchors'),
                 afterAnchors: extractDrawingArray(al, 'anchors'),
                 changedFields: classifyDrawingChanges(bl, al)

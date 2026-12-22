@@ -1,10 +1,15 @@
 import { Font } from '../js/babelfont-model';
+import { applyFontDiffToLiveFont } from '../js/font-diff/font-diff-apply';
 import {
     computeFontDiff,
     formatFontDiffBriefSummary
 } from '../js/font-diff/font-diff-model';
 import { StagedFontWorkspace } from '../js/font-diff/staged-font-workspace';
-import { closeRustDoc, openRustDoc } from '../js/rust-doc-store';
+import {
+    closeRustDoc,
+    createRustDocRootView,
+    openRustDoc
+} from '../js/rust-doc-store';
 
 function makeFontData() {
     return {
@@ -122,10 +127,27 @@ describe('FontDiff & StagedFontWorkspace', () => {
             expect(res.applied).toBe(true);
             expect(res.conflicts).toEqual([]);
             expect(bridge.beginTransaction).toHaveBeenCalledWith(
-                'Assistant staged edits'
+                'Assistant staged edits',
+                null,
+                expect.objectContaining({
+                    compileChangeSource: 'assistant',
+                    historySummary: 'Assistant staged edits'
+                })
+            );
+            expect(bridge.applySyntheticChangeSet).toHaveBeenCalledWith(
+                'Assistant staged edits',
+                expect.any(Array),
+                expect.objectContaining({
+                    ignoreRecordingSuppression: true,
+                    compileChangeSource: 'assistant',
+                    compileEditType: null
+                })
             );
             expect(bridge.endTransaction).toHaveBeenCalled();
             expect(appliedBatches).toHaveLength(1);
+            expect(liveFont.findGlyph('a').drawings[0].width).toBe(610);
+            expect(liveFont.findGlyph('b').drawings[0].width).toBe(580);
+            expect(liveFont.upm).toBe(2000);
             expect(ws.getState().kind).toBe('idle');
         } finally {
             ws.discard();
@@ -203,6 +225,68 @@ describe('FontDiff & StagedFontWorkspace', () => {
         } finally {
             closeRustDoc(h1);
             closeRustDoc(h2);
+        }
+    });
+
+    test('applyFontDiffToLiveFont stamps editSource, returns historyItemId, and rolls back liveHandle on bridge error', () => {
+        const liveHandle = openRustDoc(makeFontData());
+        const ws = new StagedFontWorkspace('rollback-test');
+        try {
+            const { workFont } = ws.ensureActive(liveHandle, 'sample-font');
+            const snap = ws.beginTurnSnapshot();
+            workFont.findGlyph('a').drawings[0].width = 777;
+            const { cumulativeDiff } = ws.finishTurnSnapshot(snap);
+
+            // 1. Throwing bridge rolls back liveHandle cleanly
+            let aborted = false;
+            expect(() =>
+                applyFontDiffToLiveFont(cumulativeDiff, {
+                    label: 'Failing apply',
+                    liveHandle,
+                    bridge: {
+                        beginTransaction: () => {},
+                        applySyntheticChangeSet: () => {
+                            throw new Error('Read-only cloud font');
+                        },
+                        endTransaction: () => null,
+                        abortTransaction: () => {
+                            aborted = true;
+                        }
+                    }
+                })
+            ).toThrow('Read-only cloud font');
+            expect(aborted).toBe(true);
+            expect(
+                createRustDocRootView(liveHandle).glyphs[0].layers[0].width
+            ).toBe(500);
+
+            // 2. Successful apply stamps editSource and returns historyItemId
+            let capturedOps = null;
+            const res = applyFontDiffToLiveFont(cumulativeDiff, {
+                label: 'Assistant edit',
+                liveHandle,
+                bridge: {
+                    beginTransaction: () => {},
+                    applySyntheticChangeSet: (_label, ops) => {
+                        capturedOps = ops;
+                    },
+                    endTransaction: () => ({
+                        changeLogEntries: [{ historyItemId: 'history-item-42' }]
+                    })
+                }
+            });
+            expect(res.applied).toBe(true);
+            expect(res.historyItemId).toBe('history-item-42');
+            expect(capturedOps.length).toBeGreaterThan(0);
+            expect(
+                capturedOps.every((op) => op.editSource === 'assistant')
+            ).toBe(true);
+            expect(
+                createRustDocRootView(liveHandle).glyphs[0].layers[0].width
+            ).toBe(777);
+        } finally {
+            ws.discard();
+            closeRustDoc(liveHandle);
         }
     });
 });

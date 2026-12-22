@@ -698,17 +698,27 @@ export class AssistantChatView {
         const session = this.session;
         this.subscriptions = [
             session.on('entry-added', ({ entry }) => {
+                const shouldScroll =
+                    entry.kind !== 'assistant' || this.isNearBottom();
                 this.appendEntry(entry);
-                if (entry.kind === 'assistant') this.scrollToBottomIfNear();
-                else this.root.scrollTop = this.root.scrollHeight;
+                if (shouldScroll) {
+                    this.root.scrollTop = this.root.scrollHeight;
+                }
             }),
             session.on('item-added', ({ entry, item }) => {
+                const shouldScroll =
+                    item.kind === 'font-diff' || this.isNearBottom();
                 this.appendItem(entry, item);
-                this.scrollToBottomIfNear();
+                if (shouldScroll) {
+                    this.root.scrollTop = this.root.scrollHeight;
+                }
             }),
             session.on('item-updated', ({ entry, item }) => {
+                const shouldScroll = this.isNearBottom();
                 this.updateItem(entry, item);
-                this.scrollToBottomIfNear();
+                if (shouldScroll) {
+                    this.root.scrollTop = this.root.scrollHeight;
+                }
             }),
             session.on('status', ({ text }) => this.setStatus(text)),
             session.on('reset', () => this.render())
@@ -720,12 +730,12 @@ export class AssistantChatView {
         this.subscriptions = [];
     }
 
-    private scrollToBottomIfNear(threshold = 150): void {
+    private isNearBottom(threshold = 150): boolean {
         const dist =
             this.root.scrollHeight -
             this.root.scrollTop -
             this.root.clientHeight;
-        if (dist < threshold) this.root.scrollTop = this.root.scrollHeight;
+        return dist < threshold;
     }
 
     /** Append to the root, keeping the status line last. */
@@ -830,9 +840,11 @@ export class AssistantChatView {
                 conflicts: item.conflicts,
                 applied: item.applied,
                 discarded: item.discarded,
+                undone: item.undone,
                 onInspect: item.onInspect,
                 onApply: item.onApply,
-                onDiscard: item.onDiscard
+                onDiscard: item.onDiscard,
+                onUndo: item.onUndo
             });
         } else if (item.kind === 'font-preview') {
             main = renderFontPreviewCard({
@@ -881,12 +893,23 @@ export class AssistantChatView {
         if (item.kind === 'text') {
             elements.main.innerHTML = renderMarkdown(item.text);
             const metrics = formatUsageMetrics(item.usage);
-            if (metrics && !elements.extra && window.isDevelopment?.()) {
-                elements.extra = el('div', {
-                    className: 'assistant-round-metrics',
-                    text: metrics
-                });
-                elements.main.insertAdjacentElement('afterend', elements.extra);
+            const servedLabel = item.served?.model
+                ? `${item.served.model}${item.served.provider ? ` (${item.served.provider})` : ''}${item.served.fallback ? ' [fallback]' : ''}`
+                : '';
+            const combined = [servedLabel, metrics].filter(Boolean).join(' · ');
+            if (combined && window.isDevelopment?.()) {
+                if (!elements.extra) {
+                    elements.extra = el('div', {
+                        className: 'assistant-round-metrics',
+                        text: combined
+                    });
+                    elements.main.insertAdjacentElement(
+                        'afterend',
+                        elements.extra
+                    );
+                } else {
+                    elements.extra.textContent = combined;
+                }
             }
             return;
         }
@@ -897,9 +920,11 @@ export class AssistantChatView {
                 conflicts: item.conflicts,
                 applied: item.applied,
                 discarded: item.discarded,
+                undone: item.undone,
                 onInspect: item.onInspect,
                 onApply: item.onApply,
-                onDiscard: item.onDiscard
+                onDiscard: item.onDiscard,
+                onUndo: item.onUndo
             });
             elements.main.replaceWith(replacement);
             elements.main = replacement;

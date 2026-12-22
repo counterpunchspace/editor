@@ -2,7 +2,8 @@ import { Font } from '../babelfont-model';
 import {
     closeRustDoc,
     copyRustDoc,
-    getRustDocRevision
+    getRustDocRevision,
+    retainRustDocHandle
 } from '../rust-doc-store';
 import {
     applyFontDiffToLiveFont,
@@ -21,6 +22,7 @@ export type StagedFontWorkspaceState =
           workspaceId: string;
           fontId: string;
           baseHandle: number;
+          baseHandleToken: object;
           workHandle: number;
           workFont: Font;
           baseRevision: number;
@@ -143,6 +145,7 @@ export class StagedFontWorkspace {
                         ? detectFontDiffConflicts(prev.storedDiff, liveHandle)
                         : [];
                 const baseHandle = copyRustDoc(liveHandle);
+                const baseHandleToken = retainRustDocHandle(baseHandle);
                 const workHandle = copyRustDoc(liveHandle);
                 const workFont = new Font(workHandle);
                 workFont._trackChanges = false;
@@ -162,6 +165,7 @@ export class StagedFontWorkspace {
                         workspaceId: this.id,
                         fontId,
                         baseHandle,
+                        baseHandleToken,
                         workHandle,
                         workFont,
                         baseRevision: liveRev,
@@ -186,6 +190,7 @@ export class StagedFontWorkspace {
 
         // Idle -> Active
         const baseHandle = copyRustDoc(liveHandle);
+        const baseHandleToken = retainRustDocHandle(baseHandle);
         const workHandle = copyRustDoc(liveHandle);
         const workFont = new Font(workHandle);
         workFont._trackChanges = false;
@@ -195,6 +200,7 @@ export class StagedFontWorkspace {
             workspaceId: this.id,
             fontId,
             baseHandle,
+            baseHandleToken,
             workHandle,
             workFont,
             baseRevision: getRustDocRevision(liveHandle),

@@ -191,19 +191,42 @@ export const historyItemHasDerivedDrawingWrites = (item: {
 export const shouldResettleDerivedDrawingsOnHistoryReplay = (
     item: {
         originatingGlyphName?: string | null;
-        entries: EntryLike[];
+        entries: Array<
+            EntryLike & {
+                editSource?: string | null;
+                compileChangeSource?: string | null;
+            }
+        >;
         workerReplayTargets?: WorkerReplayTarget[] | null;
     },
     hasFm: boolean
-): boolean =>
-    hasFm &&
-    historyItemHasDerivedDrawingWrites(item) &&
-    deriveEditKindsFromChangeLogEntries(
-        item.entries.filter(
-            (e) =>
-                !isDerivedDrawingChangePath(e.path, item.originatingGlyphName)
-        )
-    ).size > 0;
+): boolean => {
+    if (!hasFm) return false;
+    // Multi-glyph assistant and Python batches can directly edit both a base
+    // glyph and its composites (e.g. toggling automaticAlignment while moving
+    // a base anchor). Replay every entry's recorded snapshot rather than
+    // dropping non-origin glyphs as derived cascades.
+    if (
+        item.entries.some((e) => {
+            const source = e.editSource ?? e.compileChangeSource ?? null;
+            return source === 'assistant' || source === 'python';
+        })
+    ) {
+        return false;
+    }
+    return (
+        historyItemHasDerivedDrawingWrites(item) &&
+        deriveEditKindsFromChangeLogEntries(
+            item.entries.filter(
+                (e) =>
+                    !isDerivedDrawingChangePath(
+                        e.path,
+                        item.originatingGlyphName
+                    )
+            )
+        ).size > 0
+    );
+};
 
 const resolveDep = (
     fm: FontModelLike,

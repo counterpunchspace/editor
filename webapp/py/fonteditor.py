@@ -189,14 +189,14 @@ def _unwrap_py_value(value):
     if isinstance(value, (ModelObjectProxy, LiveDictProxy)): return value._js_obj
     if isinstance(value, LiveMapProxy): return value._js_map
     if isinstance(value, LiveListProxy): return value._js_array
-    if isinstance(value, (dict, list, tuple)):
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
         return pyodide.ffi.to_js(_unwrap_nested_proxies(value), dict_converter=js.Object.fromEntries)
     return value
 
 
 def _unwrap_nested_proxies(value):
     if isinstance(value, dict): return {k: _unwrap_nested_proxies(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)): return [_unwrap_nested_proxies(v) for v in value]
+    if isinstance(value, (list, tuple, set, frozenset)): return [_unwrap_nested_proxies(v) for v in value]
     if isinstance(value, (ModelObjectProxy, LiveDictProxy, LiveMapProxy, LiveListProxy)):
         return _unwrap_py_value(value)
     return value

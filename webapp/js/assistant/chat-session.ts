@@ -57,12 +57,19 @@ export type AssistantChatMessage = {
     name?: string;
 };
 
+export type AssistantServedModel = {
+    model: string;
+    provider?: string;
+    fallback?: boolean;
+};
+
 export type AssistantRoundResult = {
     text: string;
     toolCalls: AssistantToolCall[] | null;
     done: boolean;
     usage?: UsageMetrics;
     cumulativeUsage?: UsageMetrics;
+    served?: AssistantServedModel;
     generationId?: string | null;
     connectionDropped?: boolean;
     dropError?: string;
@@ -108,9 +115,11 @@ export type ChatFontDiffItem = {
     conflicts: FontDiffConflict[];
     applied?: boolean;
     discarded?: boolean;
+    undone?: boolean;
     onInspect: (initialItemId?: string) => void;
-    onApply: () => void;
-    onDiscard: () => void;
+    onApply?: () => void;
+    onDiscard?: () => void;
+    onUndo?: () => void;
 };
 
 export type ChatFontPreviewItem = {
@@ -123,7 +132,13 @@ export type ChatFontPreviewItem = {
 };
 
 export type ChatTurnItem =
-    | { kind: 'text'; round: number; text: string; usage?: UsageMetrics }
+    | {
+          kind: 'text';
+          round: number;
+          text: string;
+          usage?: UsageMetrics;
+          served?: AssistantServedModel;
+      }
     | { kind: 'tool'; call: ChatToolCallRecord }
     | { kind: 'notice'; text: string }
     | ChatFontDiffItem
@@ -275,6 +290,8 @@ export class AssistantChatSession {
      * cached. Never part of the conversation.
      */
     providerPin: string | null = null;
+    /** Model and provider that served the most recent round. */
+    lastServed: AssistantServedModel | null = null;
 
     private streaming = false;
     /** Bumped by reset() so a turn stopped by New Chat cannot write back. */
@@ -555,10 +572,14 @@ export class AssistantChatSession {
                 }
 
                 if (!result.connectionDropped) this.reconnectAttempts = 0;
+                if (result.served?.model) {
+                    this.lastServed = result.served;
+                }
                 this.recordRoundUsage(result, previousGenerationIds);
-                if (entry && result.usage) {
+                if (entry && (result.usage || result.served)) {
                     updateCurrentRoundTextItem(entry, (item) => {
-                        item.usage = result.usage;
+                        if (result.usage) item.usage = result.usage;
+                        if (result.served) item.served = result.served;
                     });
                 }
 
@@ -830,6 +851,7 @@ export class AssistantChatSession {
         this.sessionTotals = {};
         this.reconnectAttempts = 0;
         this.providerPin = null;
+        this.lastServed = null;
         this.systemPrompt = null;
         this.setStatus(null);
         this.emit('reset', {});
@@ -1088,6 +1110,27 @@ export class AssistantChatSession {
                     ) {
                         this.providerPin = parsed.providerPin;
                     }
+                    const rawServed = parsed.served;
+                    const served: AssistantServedModel | undefined =
+                        rawServed &&
+                        typeof rawServed === 'object' &&
+                        typeof (rawServed as { model?: unknown }).model ===
+                            'string'
+                            ? {
+                                  model: (rawServed as { model: string }).model,
+                                  provider:
+                                      typeof (
+                                          rawServed as { provider?: unknown }
+                                      ).provider === 'string'
+                                          ? (rawServed as { provider: string })
+                                                .provider
+                                          : undefined,
+                                  fallback: Boolean(
+                                      (rawServed as { fallback?: unknown })
+                                          .fallback
+                                  )
+                              }
+                            : undefined;
                     return {
                         text: streamedText,
                         toolCalls,
@@ -1095,6 +1138,7 @@ export class AssistantChatSession {
                         generationId,
                         cumulativeUsage: parsed.cumulativeUsage as
                             UsageMetrics | undefined,
+                        served,
                         done: true
                     };
                 } else if (parsed.type === 'error') {

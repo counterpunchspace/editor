@@ -28,14 +28,21 @@ import {
 } from './assistant/chat-session';
 import {
     renderCompiledFontToSvg,
+    renderComparisonFontSvgs,
     renderSvgToPngDataUrl
 } from './assistant/font-renderer';
-import type { FontDiffApplyBridge } from './font-diff/font-diff-apply';
+import {
+    applyFontDiffToLiveFont,
+    detectFontDiffConflicts,
+    type FontDiffApplyBridge
+} from './font-diff/font-diff-apply';
+import type { FontDiff } from './font-diff/font-diff-model';
 import {
     closeRustDoc,
     copyRustDoc,
     getRustDocBackend,
     getRustDocHandle,
+    retainRustDocHandle,
     withSandboxWriteGuard
 } from './rust-doc-store';
 import { mountModalOverlay } from './ui/confirm-dialog';
@@ -917,12 +924,16 @@ class AIAssistant {
     isAuthenticated: boolean;
     subscription: any;
     binaryFontApiDocsViewed: boolean;
-    private activeTurnBeforeHandle = new Map<AssistantChatSession, number>();
+    private activeTurnBeforeHandle = new Map<
+        AssistantChatSession,
+        { handle: number; token: object }
+    >();
     private activeTurnDiffCards = new Map<
         AssistantChatSession,
         Array<{ entry: ChatAssistantEntry; item: ChatFontDiffItem }>
     >();
-    private livePromptBaseHandle: number | null = null;
+    private livePromptBaseHandle: { handle: number; token: object } | null =
+        null;
     private compiledFontCache = new Map<
         string,
         {
@@ -1246,7 +1257,11 @@ class AIAssistant {
         const live = this.getLiveFontHandle();
         if (live) {
             try {
-                this.livePromptBaseHandle = copyRustDoc(live.handle);
+                const handle = copyRustDoc(live.handle);
+                this.livePromptBaseHandle = {
+                    handle,
+                    token: retainRustDocHandle(handle)
+                };
             } catch {
                 this.livePromptBaseHandle = null;
             }
@@ -1255,7 +1270,7 @@ class AIAssistant {
 
     private releaseLivePromptBaseline(): void {
         if (this.livePromptBaseHandle != null) {
-            const h = this.livePromptBaseHandle;
+            const h = this.livePromptBaseHandle.handle;
             this.livePromptBaseHandle = null;
             try {
                 closeRustDoc(h);
@@ -1266,11 +1281,11 @@ class AIAssistant {
     }
 
     private clearSessionTurnState(session: AssistantChatSession): void {
-        const beforeH = this.activeTurnBeforeHandle.get(session);
-        if (beforeH != null) {
+        const beforeEntry = this.activeTurnBeforeHandle.get(session);
+        if (beforeEntry != null) {
             this.activeTurnBeforeHandle.delete(session);
             try {
-                closeRustDoc(beforeH);
+                closeRustDoc(beforeEntry.handle);
             } catch {
                 // Best-effort cleanup
             }
@@ -1313,18 +1328,21 @@ class AIAssistant {
                     <div class="info-popup confirm-dialog" role="dialog" aria-modal="true" aria-label="Unapplied Assistant Changes">
                         <div class="info-popup-header">
                             <h3>Unapplied Assistant Changes</h3>
-                            <button type="button" class="info-popup-close confirm-dialog-close-btn" aria-label="Close">×</button>
+                            <button type="button" class="info-popup-close confirm-dialog-close-btn" aria-label="Close">
+                                <span class="material-symbols-outlined">close</span>
+                            </button>
                         </div>
-                        <div class="confirm-dialog-body">
+                        <div class="info-popup-content confirm-dialog-content">
                             <p>You have staged font edits from previous prompts. What would you like to do before enabling live editing?</p>
-                        </div>
-                        <div class="confirm-dialog-actions">
-                            <button type="button" class="dialog-button dialog-button-danger staged-choice-discard">Discard</button>
-                            <button type="button" class="dialog-button staged-choice-cancel">Cancel</button>
-                            <button type="button" class="dialog-button dialog-button-primary staged-choice-apply">Apply</button>
+                            <div class="confirm-dialog-actions">
+                                <button type="button" class="dialog-button dialog-button-danger staged-choice-discard">Discard</button>
+                                <button type="button" class="dialog-button staged-choice-cancel">Cancel</button>
+                                <button type="button" class="dialog-button dialog-button-primary staged-choice-apply">Apply</button>
+                            </div>
                         </div>
                     </div>
                 `,
+                closeSelector: '.confirm-dialog-close-btn',
                 focusSelector: '.staged-choice-apply',
                 onDismiss: () => finish('cancel')
             });
@@ -1349,22 +1367,301 @@ class AIAssistant {
         });
     }
 
-    private markSessionDiffCards(
+    private attachUndoAndReapplyHandlers(
         session: AssistantChatSession,
-        status: 'applied' | 'discarded'
+        cards: Array<{ entry: ChatAssistantEntry; item: ChatFontDiffItem }>,
+        label: string,
+        appliedHistoryItemId?: string | null
     ): void {
-        const cards = this.activeTurnDiffCards.get(session) ?? [];
-        for (const { entry, item } of cards) {
-            if (status === 'applied') {
+        if (cards.length === 0) return;
+        let unsubscribeHistory: (() => void) | null = null;
+        const cleanupHistoryWatch = () => {
+            unsubscribeHistory?.();
+            unsubscribeHistory = null;
+        };
+
+        const markDiscarded = () => {
+            cleanupHistoryWatch();
+            for (const c of cards) {
+                c.item.discarded = true;
+                c.item.applied = false;
+                c.item.undone = false;
+                c.item.onUndo = undefined;
+                c.item.onApply = undefined;
+                c.item.onDiscard = undefined;
+                c.item.onInspect = (initialItemId?: string) => {
+                    openFontDiffPanel({
+                        diff: c.item.diff,
+                        title: 'Discarded Font Changes',
+                        initialItemId
+                    });
+                };
+                session.notifyItemUpdated(c.entry, c.item);
+            }
+        };
+
+        const openUndoneInspect = (
+            cardItem: ChatFontDiffItem,
+            initialItemId?: string
+        ) => {
+            const latestLive = this.getLiveFontHandle();
+            const latestConflicts = latestLive
+                ? detectFontDiffConflicts(cardItem.diff, latestLive.handle)
+                : [];
+            openFontDiffPanel({
+                diff: cardItem.diff,
+                title: 'Proposed Font Changes',
+                conflicts: latestConflicts,
+                initialItemId,
+                onApply: ({ overwriteConflicts }) => {
+                    this.reapplyDiffCards(session, cards, label, {
+                        overwriteConflicts
+                    });
+                },
+                onDiscard: () => {
+                    markDiscarded();
+                }
+            });
+        };
+
+        const markUndone = () => {
+            for (const c of cards) {
+                c.item.applied = false;
+                c.item.undone = true;
+                c.item.discarded = false;
+                c.item.onUndo = undefined;
+                c.item.onApply = () => {
+                    cleanupHistoryWatch();
+                    this.reapplyDiffCards(session, cards, label);
+                };
+                c.item.onDiscard = () => {
+                    markDiscarded();
+                };
+                c.item.onInspect = (initialItemId?: string) => {
+                    openUndoneInspect(c.item, initialItemId);
+                };
+                session.notifyItemUpdated(c.entry, c.item);
+            }
+        };
+
+        const markApplied = () => {
+            for (const { entry, item } of cards) {
                 item.applied = true;
                 item.discarded = false;
-            } else {
+                item.undone = false;
+                item.onApply = undefined;
+                item.onDiscard = undefined;
+                item.onInspect = (initialItemId?: string) => {
+                    openFontDiffPanel({
+                        diff: item.diff,
+                        title: 'Applied Font Changes',
+                        initialItemId
+                    });
+                };
+                item.onUndo = () => {
+                    const pse = (window as any).patchSyncEngine;
+                    if (typeof pse?.undo !== 'function') return;
+                    const undoResult =
+                        typeof pse.canUndo === 'function' &&
+                        pse.canUndo(
+                            undefined,
+                            undefined,
+                            undefined,
+                            'automation'
+                        )
+                            ? pse.undo(
+                                  undefined,
+                                  undefined,
+                                  undefined,
+                                  'automation'
+                              )
+                            : pse.undo();
+                    if (!undoResult) return;
+                    const primaryCard = cards[cards.length - 1];
+                    if (primaryCard) {
+                        this.refreshLiveEditorAfterFontDiffApply(
+                            primaryCard.item.diff
+                        );
+                    }
+                    markUndone();
+                };
+                session.notifyItemUpdated(entry, item);
+            }
+        };
+
+        markApplied();
+
+        // Keep chat cards in sync if the user presses Cmd+Z / Cmd+Shift+Z
+        // outside the chat panel.
+        const pse = (window as any).patchSyncEngine;
+        if (
+            appliedHistoryItemId &&
+            typeof pse?.onCollaborationLogUpdate === 'function'
+        ) {
+            unsubscribeHistory = pse.onCollaborationLogUpdate(
+                (
+                    items: Array<{
+                        historyItemId?: string | null;
+                        targetHistoryItemId?: string | null;
+                        historyAction?: string | null;
+                    }>
+                ) => {
+                    const primary = cards[cards.length - 1]?.item;
+                    if (!primary || primary.discarded) {
+                        cleanupHistoryWatch();
+                        return;
+                    }
+                    let latestAction: string | null = null;
+                    for (const it of items) {
+                        if (
+                            it.historyItemId === appliedHistoryItemId ||
+                            it.targetHistoryItemId === appliedHistoryItemId
+                        ) {
+                            latestAction = it.historyAction ?? null;
+                        }
+                    }
+                    if (!latestAction) return;
+                    if (latestAction === 'undo' && primary.applied) {
+                        markUndone();
+                    } else if (
+                        (latestAction === 'redo' ||
+                            latestAction === 'change') &&
+                        primary.undone
+                    ) {
+                        markApplied();
+                    }
+                }
+            );
+        }
+    }
+
+    private reapplyDiffCards(
+        session: AssistantChatSession,
+        cards: Array<{ entry: ChatAssistantEntry; item: ChatFontDiffItem }>,
+        label: string,
+        options: { overwriteConflicts?: boolean } = {}
+    ): boolean {
+        const live = this.getLiveFontHandle();
+        const bridge = (window as any).patchSyncEngine as
+            FontDiffApplyBridge | undefined;
+        const primaryCard = cards[cards.length - 1];
+        if (!live || !bridge || !primaryCard) return false;
+        const result = applyFontDiffToLiveFont(primaryCard.item.diff, {
+            label,
+            liveHandle: live.handle,
+            bridge,
+            allowOverwriteConflicts: options.overwriteConflicts === true
+        });
+        if (result.applied) {
+            this.compiledFontCache.clear();
+            this.refreshLiveEditorAfterFontDiffApply(primaryCard.item.diff);
+            this.attachUndoAndReapplyHandlers(
+                session,
+                cards,
+                label,
+                result.historyItemId ?? null
+            );
+            return true;
+        }
+        openFontDiffPanel({
+            diff: primaryCard.item.diff,
+            title: 'Resolve Staged Font Conflicts',
+            conflicts: result.conflicts,
+            onApply: ({ overwriteConflicts }) => {
+                this.reapplyDiffCards(session, cards, label, {
+                    overwriteConflicts
+                });
+            },
+            onDiscard: () => {
+                for (const c of cards) {
+                    c.item.discarded = true;
+                    c.item.applied = false;
+                    c.item.undone = false;
+                    c.item.onUndo = undefined;
+                    c.item.onApply = undefined;
+                    c.item.onDiscard = undefined;
+                    session.notifyItemUpdated(c.entry, c.item);
+                }
+            }
+        });
+        return false;
+    }
+
+    private markSessionDiffCards(
+        session: AssistantChatSession,
+        status: 'applied' | 'discarded',
+        label = 'Assistant changes',
+        appliedHistoryItemId?: string | null
+    ): void {
+        const cards = this.activeTurnDiffCards.get(session) ?? [];
+        if (status === 'applied') {
+            this.attachUndoAndReapplyHandlers(
+                session,
+                cards,
+                label,
+                appliedHistoryItemId
+            );
+        } else {
+            for (const { entry, item } of cards) {
                 item.discarded = true;
                 item.applied = false;
+                item.undone = false;
+                item.onUndo = undefined;
+                item.onApply = undefined;
+                item.onDiscard = undefined;
+                item.onInspect = (initialItemId?: string) => {
+                    openFontDiffPanel({
+                        diff: item.diff,
+                        title: 'Discarded Font Changes',
+                        initialItemId
+                    });
+                };
+                session.notifyItemUpdated(entry, item);
             }
-            session.notifyItemUpdated(entry, item);
         }
         this.activeTurnDiffCards.delete(session);
+    }
+
+    private refreshLiveEditorAfterFontDiffApply(diff: FontDiff): void {
+        const model = (window as any).currentFontModel;
+        model?.invalidateReverseComponentIndex?.();
+        const changedNames = diff.glyphs.map((g) => g.name);
+        if (model && changedNames.length > 0) {
+            const dependents: string[] =
+                typeof model.collectComponentDependentGlyphs === 'function'
+                    ? model.collectComponentDependentGlyphs(changedNames)
+                    : [];
+            const allNames = new Set<string>([...changedNames, ...dependents]);
+            for (const name of allNames) {
+                const glyph = model.findGlyph?.(name);
+                if (!glyph) continue;
+                for (const d of glyph.drawings || []) {
+                    d.invalidateLayoutCache?.();
+                }
+            }
+        }
+        (window as any).fontManager?.currentFont?.syncJsonFromModel?.();
+        const gc = (window as any).glyphCanvas;
+        const oe = gc?.outlineEditor;
+        // Rebuild outlineEditor.drawingData synchronously from the live model
+        // (including updated component transforms and alignment flags) so the
+        // very next rAF paints both the new color and new position together.
+        if (oe?.active) {
+            const refreshed = oe.refreshSelectedDrawingFromModel?.();
+            if (!refreshed && typeof oe.fetchDrawingData === 'function') {
+                void oe.fetchDrawingData(true);
+            }
+        }
+        window.dispatchEvent(new CustomEvent('fontModelSync'));
+        if (oe?.active && typeof gc?.render === 'function') {
+            if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(() => {
+                    gc.render();
+                });
+            } else {
+                gc.render();
+            }
+        }
     }
 
     private applyStagedWorkspace(
@@ -1377,6 +1674,7 @@ class AIAssistant {
         if (!live || !bridge) return false;
         const label =
             session.activePromptContext?.historySummary || 'Assistant changes';
+        const diffBeforeApply = session.stagedWorkspace.getCumulativeDiff();
         const result = session.stagedWorkspace.applyToLive({
             label,
             liveHandle: live.handle,
@@ -1384,7 +1682,16 @@ class AIAssistant {
             allowOverwriteConflicts: options.overwriteConflicts === true
         });
         if (result.applied) {
-            this.markSessionDiffCards(session, 'applied');
+            this.compiledFontCache.clear();
+            if (diffBeforeApply) {
+                this.refreshLiveEditorAfterFontDiffApply(diffBeforeApply);
+            }
+            this.markSessionDiffCards(
+                session,
+                'applied',
+                label,
+                result.historyItemId ?? null
+            );
             return true;
         }
         const diff = session.stagedWorkspace.getCumulativeDiff();
@@ -1407,21 +1714,26 @@ class AIAssistant {
     private discardStagedWorkspace(session: AssistantChatSession): void {
         this.clearSessionTurnState(session);
         session.stagedWorkspace.discard();
+        this.compiledFontCache.clear();
         this.markSessionDiffCards(session, 'discarded');
     }
 
     private finalizeSandboxTurn(session: AssistantChatSession): void {
-        const beforeTurnHandle = this.activeTurnBeforeHandle.get(session);
-        if (beforeTurnHandle == null) return;
+        const beforeTurnEntry = this.activeTurnBeforeHandle.get(session);
+        if (beforeTurnEntry == null) return;
         this.activeTurnBeforeHandle.delete(session);
         if (session.stagedWorkspace.getState().kind !== 'active') {
-            closeRustDoc(beforeTurnHandle);
+            closeRustDoc(beforeTurnEntry.handle);
             return;
         }
         const { turnDiff, cumulativeDiff } =
-            session.stagedWorkspace.finishTurnSnapshot(beforeTurnHandle);
-        if (turnDiff.isEmpty && cumulativeDiff.isEmpty) {
+            session.stagedWorkspace.finishTurnSnapshot(beforeTurnEntry.handle);
+        if (cumulativeDiff.isEmpty) {
             session.stagedWorkspace.discard();
+            this.compiledFontCache.clear();
+            if ((this.activeTurnDiffCards.get(session) ?? []).length > 0) {
+                this.markSessionDiffCards(session, 'discarded');
+            }
             return;
         }
         if (turnDiff.isEmpty) return;
@@ -2813,6 +3125,7 @@ def classify_glyph(glyph):
                 if (session.stagedWorkspace.hasStagedChanges()) {
                     session.stagedWorkspace.hibernate();
                 }
+                this.compiledFontCache.clear();
                 const url = args.url;
                 if (!url) throw new Error('Missing required parameter: url');
 
@@ -2917,17 +3230,29 @@ def classify_glyph(glyph):
                     ? this.getLiveFontHandle()
                     : null;
                 if (!promptContext.allowFontEdits && liveForSandbox) {
-                    const live = liveForSandbox;
+                    if (session.stagedWorkspace.getState().kind === 'idle') {
+                        const fm = (window as any).fontManager;
+                        if (
+                            (fm?.usesLocalSparseHydration?.() ??
+                                fm?.isLocalSparseFont?.()) &&
+                            typeof fm?.hydrateAllLocalGlyphs === 'function'
+                        ) {
+                            await fm.hydrateAllLocalGlyphs();
+                        }
+                    }
+                    const live = this.getLiveFontHandle() ?? liveForSandbox;
                     const { workHandle, workFont } =
                         session.stagedWorkspace.ensureActive(
                             live.handle,
                             live.fontId
                         );
                     if (!this.activeTurnBeforeHandle.has(session)) {
-                        this.activeTurnBeforeHandle.set(
-                            session,
-                            session.stagedWorkspace.beginTurnSnapshot()
-                        );
+                        const turnHandle =
+                            session.stagedWorkspace.beginTurnSnapshot();
+                        this.activeTurnBeforeHandle.set(session, {
+                            handle: turnHandle,
+                            token: retainRustDocHandle(turnHandle)
+                        });
                     }
                     const sandboxContext: AssistantPromptExecutionContext = {
                         ...promptContext,
@@ -3847,45 +4172,41 @@ if '_assistant_output_buffer' in dir():
                     variationLocation,
                     features: args.features,
                     mode,
-                    showGuides: mode !== 'specimen'
+                    showGuides: true
                 };
-                const afterRender = renderCompiledFontToSvg(
-                    fontBytes,
-                    renderOpts
-                );
 
                 // Automatic Before/After against the unaltered original font
-                // (staged baseHandle or live-edit pre-prompt baseline).
-                let beforeSvg: string | null = null;
-                let hasBeforeAfter = false;
+                // (staged baseHandle or live-edit pre-prompt baseline), using a
+                // single unified viewBox so overlay alignment is pixel-exact.
+                let baseBytes: Uint8Array | null = null;
                 const baseHandle =
                     cached?.baseHandle ??
                     session.stagedWorkspace.getActiveBaseHandle() ??
-                    this.livePromptBaseHandle;
+                    this.livePromptBaseHandle?.handle ??
+                    null;
                 if (baseHandle != null) {
                     try {
                         const backend = getRustDocBackend();
                         const compileOpts = cached?.subsetGlyphs
                             ? { subsetGlyphs: cached.subsetGlyphs }
                             : {};
-                        const baseBytes = backend.doc_compile(
+                        baseBytes = backend.doc_compile(
                             baseHandle,
                             JSON.stringify(compileOpts)
                         );
-                        const beforeRender = renderCompiledFontToSvg(
-                            baseBytes,
-                            renderOpts
-                        );
-                        if (
-                            beforeRender.fingerprint !== afterRender.fingerprint
-                        ) {
-                            beforeSvg = beforeRender.svg;
-                            hasBeforeAfter = true;
-                        }
                     } catch {
-                        // Best-effort: if the original font couldn't compile, show After only.
+                        baseBytes = null;
                     }
                 }
+
+                const comparison = renderComparisonFontSvgs(
+                    fontBytes,
+                    baseBytes,
+                    renderOpts
+                );
+                const afterRender = comparison.after;
+                const beforeSvg = comparison.before?.svg ?? null;
+                const hasBeforeAfter = comparison.hasBeforeAfter;
 
                 session.appendItemToLatestAssistantTurn({
                     kind: 'font-preview',
@@ -3900,6 +4221,13 @@ if '_assistant_output_buffer' in dir():
                     rendered: true,
                     mode,
                     glyphCount: afterRender.glyphCount,
+                    notdefCount: afterRender.notdefCount,
+                    ...(afterRender.notdefCount > 0
+                        ? {
+                              warning:
+                                  'Some characters rendered as .notdef (GID 0). Ensure compile_binary_font includes all characters in text or glyphNames.'
+                          }
+                        : {}),
                     width: afterRender.width,
                     height: afterRender.height,
                     hasBeforeAfter
@@ -3961,6 +4289,13 @@ if '_assistant_output_buffer' in dir():
                     rendered: true,
                     mode,
                     glyphCount: rendered.glyphCount,
+                    notdefCount: rendered.notdefCount,
+                    ...(rendered.notdefCount > 0
+                        ? {
+                              warning:
+                                  'Some characters rendered as .notdef (GID 0). Ensure compile_binary_font includes all characters in text or glyphNames.'
+                          }
+                        : {}),
                     width: rendered.width,
                     height: rendered.height,
                     imageDataUrl
@@ -4090,12 +4425,18 @@ if '_assistant_output_buffer' in dir():
             s.prompt_tokens != null ||
             s.completion_tokens != null ||
             s.total_cost != null;
-        if (!hasData || Object.keys(s).length === 0) {
+        const served = this.session.lastServed;
+        const servedLabel = served?.model
+            ? `${served.model}${served.provider ? ` (${served.provider})` : ''}${served.fallback ? ' [fallback]' : ''}`
+            : '';
+        const metricsText = formatUsageMetrics(s);
+        const parts = [servedLabel, metricsText].filter(Boolean);
+        if (parts.length === 0) {
             bar.style.display = 'none';
             return;
         }
         bar.style.display = 'inline';
-        bar.textContent = formatUsageMetrics(s);
+        bar.textContent = parts.join(' · ');
     }
 
     newChat() {

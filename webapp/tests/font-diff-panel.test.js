@@ -2,6 +2,10 @@ import {
     openFontDiffPanel,
     renderFontDiffSummaryCard
 } from '../js/ui/font-diff-panel/font-diff-panel';
+import {
+    openFontPreviewLightbox,
+    renderFontPreviewCard
+} from '../js/ui/font-diff-panel/font-preview-card';
 
 function makeSampleDiff() {
     return {
@@ -181,5 +185,38 @@ describe('Reusable FontDiff UI components', () => {
         await Promise.resolve();
         expect(onApply).toHaveBeenCalledWith({ overwriteConflicts: true });
         expect(mounted.overlay.isConnected).toBe(false);
+    });
+
+    test('renderFontPreviewCard defaults to overlay across modes and lightbox uses Material close icon', () => {
+        const card = renderFontPreviewCard({
+            svg: '<svg class="font-preview-svg"><path class="font-preview-glyph-path" d="M0 0L10 0Z"/></svg>',
+            beforeSvg:
+                '<svg class="font-preview-svg"><path class="font-preview-glyph-path" d="M0 0L5 0Z"/></svg>',
+            caption: 'Specimen preview',
+            mode: 'specimen',
+            hasBeforeAfter: true
+        });
+        document.body.appendChild(card);
+
+        const activeTab = card.querySelector('.font-diff-tab.is-active');
+        expect(activeTab?.dataset.previewView).toBe('overlay');
+        expect(
+            card.querySelector('.font-preview-stage-overlay')
+        ).not.toBeNull();
+        expect(card.querySelector('.font-preview-enlarge-btn')).toBeNull();
+
+        // Clicking the preview image stage directly opens the lightbox
+        card.querySelector('.font-preview-card-stage').click();
+        const lightbox = document.querySelector('[data-font-preview-lightbox]');
+        expect(lightbox).not.toBeNull();
+        expect(
+            lightbox?.querySelector(
+                '.font-preview-close-btn .material-symbols-outlined'
+            )?.textContent
+        ).toBe('close');
+        expect(
+            lightbox?.querySelector('.font-diff-tab.is-active')?.dataset
+                .previewView
+        ).toBe('overlay');
     });
 });

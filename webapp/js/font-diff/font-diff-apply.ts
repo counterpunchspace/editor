@@ -26,12 +26,29 @@ export interface FontDiffApplyBridge {
             compileEditType?: string | null;
         }
     ) => void;
-    beginTransaction?: (label?: string) => void;
+    beginTransaction?: (
+        label?: string,
+        editType?: string | null,
+        options?: {
+            historyItemId?: string | null;
+            promptGroupId?: string | null;
+            historySummary?: string | null;
+            compileChangeSource?: string | null;
+            compileEditType?: string | null;
+        }
+    ) => void;
     endTransaction?: () => { changeLogEntries: unknown[] } | null;
+    abortTransaction?: () => void;
+    beginRecordingSuppression?: () => () => void;
+    setRecordingSuppressed?: (suppressed: boolean) => void;
 }
 
 export type ApplyFontDiffResult =
-    | { applied: true; conflicts: FontDiffConflict[] }
+    | {
+          applied: true;
+          conflicts: FontDiffConflict[];
+          historyItemId?: string | null;
+      }
     | { applied: false; conflicts: FontDiffConflict[] };
 
 function findKeyedIndex(
@@ -294,6 +311,38 @@ export function applyOperationsToRustDocHandle(
     }
 }
 
+function invertOperationsForRollback(
+    operations: readonly SyntheticChangeOperation[]
+): SyntheticChangeOperation[] {
+    const inverted: SyntheticChangeOperation[] = [];
+    for (let i = operations.length - 1; i >= 0; i -= 1) {
+        const op = operations[i]!;
+        if (op.op === 'add') {
+            inverted.push({
+                op: 'remove',
+                path: op.path,
+                oldValue: op.newValue,
+                newValue: undefined
+            });
+        } else if (op.op === 'remove') {
+            inverted.push({
+                op: 'add',
+                path: op.path,
+                oldValue: undefined,
+                newValue: op.oldValue
+            });
+        } else {
+            inverted.push({
+                op: 'set',
+                path: op.path,
+                oldValue: op.newValue,
+                newValue: op.oldValue
+            });
+        }
+    }
+    return inverted;
+}
+
 /**
  * Module-private helper (never exposed on `window` or as an assistant tool)
  * that applies a `FontDiff` to the live font as one undoable transaction.
@@ -314,27 +363,80 @@ export function applyFontDiffToLiveFont(
         );
     }
     if (diff.isEmpty) {
-        return { applied: true, conflicts: [] };
+        return { applied: true, conflicts: [], historyItemId: null };
     }
     const conflicts = detectFontDiffConflicts(diff, options.liveHandle);
     if (conflicts.length > 0 && !options.allowOverwriteConflicts) {
         return { applied: false, conflicts };
     }
 
+    const compileChangeSource = options.compileChangeSource ?? 'assistant';
+    const releaseSuppression =
+        typeof options.bridge.beginRecordingSuppression === 'function'
+            ? options.bridge.beginRecordingSuppression()
+            : typeof options.bridge.setRecordingSuppressed === 'function'
+              ? (() => {
+                    options.bridge.setRecordingSuppressed!(true);
+                    return () => options.bridge.setRecordingSuppressed!(false);
+                })()
+              : null;
+
     const startedTxn = typeof options.bridge.beginTransaction === 'function';
     if (startedTxn) {
-        options.bridge.beginTransaction!(options.label);
-    }
-    try {
-        options.bridge.applySyntheticChangeSet(options.label, diff.operations, {
-            ignoreRecordingSuppression: true,
-            compileChangeSource:
-                options.compileChangeSource ?? 'assistant-staged-apply'
+        options.bridge.beginTransaction!(options.label, null, {
+            historySummary: options.label,
+            compileChangeSource,
+            compileEditType: null
         });
-    } finally {
-        if (startedTxn && typeof options.bridge.endTransaction === 'function') {
-            options.bridge.endTransaction();
-        }
     }
-    return { applied: true, conflicts };
+    let mutatedLiveHandle = false;
+    let historyItemId: string | null = null;
+    try {
+        // Apply mutations to the live RustDoc first (mirroring live Python
+        // execution) before recording the synthetic Yjs + undo transaction.
+        applyOperationsToRustDocHandle(options.liveHandle, diff.operations);
+        mutatedLiveHandle = true;
+        const stampedOperations = diff.operations.map((op) => ({
+            ...op,
+            editSource: op.editSource ?? compileChangeSource
+        }));
+        options.bridge.applySyntheticChangeSet(
+            options.label,
+            stampedOperations,
+            {
+                ignoreRecordingSuppression: true,
+                compileChangeSource,
+                compileEditType: null
+            }
+        );
+        if (startedTxn && typeof options.bridge.endTransaction === 'function') {
+            const txnResult = options.bridge.endTransaction();
+            const firstEntry = txnResult?.changeLogEntries?.[0] as
+                { historyItemId?: unknown } | undefined;
+            if (typeof firstEntry?.historyItemId === 'string') {
+                historyItemId = firstEntry.historyItemId;
+            }
+        }
+    } catch (err) {
+        if (mutatedLiveHandle) {
+            try {
+                applyOperationsToRustDocHandle(
+                    options.liveHandle,
+                    invertOperationsForRollback(diff.operations)
+                );
+            } catch {
+                // Best-effort rollback of liveHandle
+            }
+        }
+        if (
+            startedTxn &&
+            typeof options.bridge.abortTransaction === 'function'
+        ) {
+            options.bridge.abortTransaction();
+        }
+        throw err;
+    } finally {
+        releaseSuppression?.();
+    }
+    return { applied: true, conflicts, historyItemId };
 }

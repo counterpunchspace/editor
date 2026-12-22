@@ -171,6 +171,15 @@ function getOrCreateLifetimeToken(handle: number): object {
     return token;
 }
 
+/**
+ * Return the strong lifetime token for `handle` so callers holding a raw
+ * numeric `RustDoc` handle (without a `Font` or Proxy view) prevent
+ * `FinalizationRegistry` from closing the handle prematurely during GC.
+ */
+export function retainRustDocHandle(handle: number): object {
+    return getOrCreateLifetimeToken(handle);
+}
+
 function isDeepProxyCacheKey(key: string): boolean {
     const first = key.indexOf('\0');
     return first >= 0 && key.indexOf('\0', first + 1) >= 0;

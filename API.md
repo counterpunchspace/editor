@@ -169,6 +169,8 @@ font.custom_ot_values.os2_us_weight_class = 400
 ```
 - **`variation_sequences`** (dict | None): Unicode Variation Sequences mapped to glyph names. Nested as
 selector codepoint → unicode → glyph name when present.
+- **`cross_axis_mappings`** (list[Babelfont.CrossAxisMapping] | None): Cross-axis mappings (avar2) mapping input designspace coordinates to
+output coordinates.
 - **`features`** (dict): OpenType features as a live dict with `classes`, `prefixes`, `features`,
 and optional `include_paths`. Class/prefix values are `{ code, automatic? }`.
 `features` is a list of `[tag, code_dict]` pairs. Class names have no
@@ -197,6 +199,11 @@ operations. An unset font infers it from existing generator stamps.
 
 ### Methods
 
+#### `consumeLastAutomaticCompositeRebuildUsedRustCascade() -> bool`
+#### `deferMetricsKeyRecompute(glyphName: str, stationId: str | None = None) -> None`
+#### `flushDeferredMetricsKeyRecomputes() -> None`
+#### `consumeLastFlushedMetricsKeyTargets() -> Set<string> | None`
+#### `clearDeferredMetricsKeyRecomputes() -> None`
 #### `getRustDocView() -> Babelfont.Font`
 Stateless Rust-backed Proxy view over this font document (zero JS heap copy).
 
@@ -272,6 +279,7 @@ Find a glyph by codepoint
 glyph = font.findGlyphByCodepoint(0x0041)  # Find 'A'
 ```
 
+#### `getForwardComponentIndex() -> Map<string, Set<string>>`
 #### `invalidateReverseComponentIndex() -> None`
 #### `carryPureTopologyCachesFrom(prev: [Font](#font)) -> None`
 Carry pure glyph-topology caches (`_reverseComponentIndex`,
@@ -320,9 +328,6 @@ Next free glyph name using Glyphs-style .001 / .002 suffixes.
 Duplicate each named glyph under a unique .001-style name.
 Each clone is inserted directly after its source, loses codepoints,
 regenerates drawing IDs, and keeps station references.
-
-#### `findAxis(id: str) -> [Axis](#axis) | None`
-Find an axis by ID
 
 #### `findAxisByTag(tag: str) -> [Axis](#axis) | None`
 Find an axis by tag
@@ -435,10 +440,6 @@ const analysis = font.analyzePrefix("myLookup")
 if (analysis.hasGSUB) console.log("Prefix contains substitution rules")
 ```
 
-#### `applyDelta(trial: [Font](#font), label: Any) -> list[str]`
-Merge a speculative `Font.copy()` trial back into this live `Font` as
-one atomic `patchSyncEngine` transaction (a single undo step).
-
 #### `copy() -> [Font](#font)`
 Create an isolated O(1) copy-on-write clone of this font (`trackChanges = false`)
 directly in Rust `RustDocStore` (Arc-per-glyph sharing, zero JS heap copy).
@@ -532,6 +533,11 @@ Delete every raw drawing belonging to a feature-variation family.
 Copy computed component-stack anchors onto every foreground drawing.
 An empty list writes every computed anchor; otherwise only the named
 anchors that exist in the computed set are added or updated.
+
+Only use this for advanced mark placement (for example, overriding where
+subsequent marks attach on top of a composite glyph). To move components
+in automatically composed glyphs, move the anchors in the underlying
+base or mark glyphs instead.
 
 **Example:**
 ```python
@@ -692,7 +698,7 @@ Cheaper than full invalidateContentCaches() when only
 anchor/composition state has changed (not shapes/guides).
 
 #### `getAutomaticCompositionSourceCacheKey() -> object`
-#### `syncFromEditorDrawingData(drawingData: { width: number; height?: number; vertWidth?: number; shapes?: Unsafe[]; anchors?: Unsafe[]; guides?: Unsafe[]; format_specific?: Record<string, Unsafe>; }) -> None`
+#### `syncFromEditorDrawingData(drawingData: { width?: number; height?: number; vertWidth?: number; shapes?: Unsafe[]; anchors?: Unsafe[]; guides?: Unsafe[]; format_specific?: Record<string, Unsafe>; }) -> None`
 Bulk-sync mutable properties from the outline editor's working
 copy into this drawing's model data. Skips the expensive toJSON()
 round-trip and layout recomputation that would otherwise occur
@@ -722,7 +728,7 @@ if drawing.isVariationDrawing(): print("variation")
 ```
 
 #### `isAutomaticAlignedDrawing() -> bool`
-#### `matchesAutomaticCompositionPreflight(sourceDataCache: WeakMap<object | None = None, AutomaticCompositionSourceData>) -> bool`
+#### `matchesAutomaticCompositionPreflight() -> bool`
 In-memory preflight for migrating manual composites. The composition
 engine must be able to place every component, and the result must match
 stored translations and width. Eligible layouts today: unattached
@@ -736,8 +742,8 @@ Copy kerning groups from resolved automatic bases onto this glyph.
 Invoked only when enabling automatic alignment makes the drawing automatic.
 
 #### `getAutomaticComponentTargetAnchorOptions(component: [Component](#component)) -> list[str]`
-#### `rebuildAutomaticComposition(_sourceDataCache: WeakMap<object | None = None, AutomaticCompositionSourceData>) -> bool`
-#### `applyAutomaticCompositionToDrawingData(drawingData: { shapes?: Unsafe[]; width?: number; }, _sourceDataCache: WeakMap<object | None = None, AutomaticCompositionSourceData>) -> bool`
+#### `rebuildAutomaticComposition(_sourceDataCache: WeakMap<object | None = None, unknown>) -> bool`
+#### `applyAutomaticCompositionToDrawingData(drawingData: { shapes?: Unsafe[]; width?: number; }) -> bool`
 Apply automatic component anchoring and derived width to mutable drawing
 data using canonical Rust layout computation.
 
@@ -748,23 +754,20 @@ data using canonical Rust layout computation.
 Get the resolved station object for this drawing.
 Returns a Station only when this drawing is a DefaultForMaster drawing.
 
-#### `usesAutomaticLigatureKerningPair(firstKey: str, secondKey: str) -> bool`
-True when this automatic drawing stacks unattached bases that resolve to
-the kerning pair (`glyph` or `@group` keys).
-
-#### `usesAutomaticLigatureKerningGroupMembership(pairSide: 'first' | 'second', glyphNames: Iterable<string>) -> bool`
-True when an unattached ligature operand is one of the glyphs whose
-kern-group membership just changed (`first` = left of the pair).
-
 #### `getComputedName() -> str`
 #### `findAnchor(anchorName: str) -> [Anchor](#anchor) | None`
 #### `computedAnchors() -> ComputedAnchorMap`
-Anchors inherited from this drawing's component stack, in this drawing's
+Anchors inherited from this drawing’s component stack, in this drawing’s
 coordinate space. Stored anchors on this drawing are not included; later
 components overwrite earlier names. Nested components are walked
 recursively unless this drawing already stores an incoming attachment
 anchor (`_top`, `_bottom`, …): those nested shapes are drawings, not
 identity, so their anchors are omitted.
+
+Use anchor propagation only for advanced mark placement (such as
+attaching additional marks onto a composite glyph). To move components
+in automatically composed glyphs, move the anchors in the underlying
+base or mark glyphs instead.
 
 **Example:**
 ```python
@@ -1052,10 +1055,10 @@ node = path.nodes[0]
 - **`y`** (float | int)
 - **`nodetype`** (Babelfont.NodeType)
 - **`smooth`** (bool | None)
+- **`format_specific`** (dict | None): Format-specific metadata on this node (e.g. Glyphs 4 `userData.penPoints`).
 
 #### Read-Only Properties
 
-- **`format_specific`** (dict | None): Format-specific metadata on this node (e.g. Glyphs 4 `userData.penPoints`).
 - **`penPoints`** (list[[PenPoint](#penpoint)]): Glyphs 4 pen points attached to this node and its outgoing segment, sorted by `t`.
 
 **Example:**
@@ -1139,6 +1142,11 @@ All properties are read/write:
 - **`transform`** (dict): Decomposed affine: `translation` [x, y], `scale` [x, y],
 `rotation` (degrees), `skew` [x, y], `order` (`Glyphs` or
 `RestOfTheWorld`).
+
+When `component.automaticAlignment` is `true`, `translation` is managed
+automatically from anchor attachment and cannot be moved manually; move
+the anchor on the base or mark glyph instead, or set
+`component.automaticAlignment = false` first.
 
 **Example:**
 ```python

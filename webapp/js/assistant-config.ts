@@ -219,7 +219,7 @@ const ASSISTANT_TOOL_SPECS: readonly AssistantToolSpec[] = [
         name: 'render_font_for_user',
         category: 'Binary Font',
         description:
-            'Render a crisp vector SVG preview of a compiled fontHash directly in the chat for the user (click to enlarge; automatically shows Before/After when the font changed). Returns only compact metadata, never raw SVG markup.',
+            'Render a crisp vector SVG preview of a compiled fontHash directly in the chat for the user (click to enlarge; automatically shows Before/After when the font changed). Every character in text (or glyph in glyphNames) must be included in the fontHash subset compiled by compile_binary_font, or missing glyphs will render as .notdef. Returns only compact metadata, never raw SVG markup.',
         properties: {
             fontHash: FONT_HASH_PARAM,
             text: {
@@ -256,7 +256,7 @@ const ASSISTANT_TOOL_SPECS: readonly AssistantToolSpec[] = [
         name: 'inspect_rendered_font',
         category: 'Binary Font',
         description:
-            'Render a bounded PNG bitmap of a compiled fontHash for your own visual inspection (spacing, kerning, overshoot, outlines). Not shown as a main chat preview.',
+            'Render a bounded PNG bitmap of a compiled fontHash for your own visual inspection (spacing, kerning, overshoot, outlines). Every character in text (or glyph in glyphNames) must be included in the fontHash subset compiled by compile_binary_font. Not shown as a main chat preview.',
         properties: {
             fontHash: FONT_HASH_PARAM,
             text: {
@@ -628,7 +628,9 @@ Use the available tools to operate the app.
 
 At the beginning of every prompt, call set_prompt_history_summary with a concise description of the requested font work. Do not mention that summary in your chat response.
 
-The last message of every request, labelled “[Editor context, not a user request]”, holds the current editor state. It comes from the editor, not from the user. The editor state names the active glyph (activeGlyphName, null when none is being edited) and the text-run caret (cursorPosition, a logical index into textBufferRaw). When you make font edits via execute_python_code, the editor automatically applies them or stages them for user review depending on the user’s settings—you do not need to refuse font edits or ask the user to toggle editing. Use compile_binary_font together with shape_binary_font, render_font_for_user, or inspect_rendered_font to verify or illustrate your work.
+The last message of every request, labelled “[Editor context, not a user request]”, holds the current editor state. It comes from the editor, not from the user. The editor state names the active glyph (activeGlyphName, null when none is being edited) and the text-run caret (cursorPosition, a logical index into textBufferRaw). When you make font edits via execute_python_code, the editor automatically applies them or stages them for user review depending on the user’s settings—you do not need to refuse font edits or ask the user to toggle editing. Use compile_binary_font together with shape_binary_font, render_font_for_user, or inspect_rendered_font to verify or illustrate your work. Prefer Python and shape_binary_font over vision whenever exact metrics, coordinates, anchor positions, kerning values, or shaping output answer the question directly. Use render_font_for_user to show specimens or changes to the user (it costs no vision tokens); reserve inspect_rendered_font for optical/visual checks (spacing feel, collisions, curve quality) or sanity-checking newly drawn or heavily reshaped outlines.
+
+AUTOMATIC COMPOSITION RULE: In automatically composed glyphs (where component.automaticAlignment is True), component positions are always driven by anchors on the base glyph (base glyph anchor ↔ mark glyph _anchor). Never move component.transform.translation directly on an automatically aligned component. When a user asks to move an accent or component on an automatically composed glyph, act directly by moving the matching anchor on the base glyph (for example, move e’s top anchor to move the accent on edieresis) and rebuilding dependent automatic composites—only move a mark glyph’s _anchor or disable automaticAlignment if the user explicitly asks for that. Mention any other automatic composites affected by the base anchor move in your summary.
 
 Use execute_python_code to inspect or modify the current font model. Call python_api_docs before using unfamiliar model APIs. Inspect with print() on the field you need, for example print(station.name.dflt) and print(station.location). Never serialize the whole font to JSON to read one field.
 

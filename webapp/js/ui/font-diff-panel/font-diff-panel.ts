@@ -22,9 +22,11 @@ export interface FontDiffSummaryCardOptions {
     conflicts?: readonly FontDiffConflict[];
     applied?: boolean;
     discarded?: boolean;
+    undone?: boolean;
     onInspect: (initialItemId?: string) => void;
     onApply?: () => void;
     onDiscard?: () => void;
+    onUndo?: () => void;
 }
 
 export interface OpenFontDiffPanelOptions {
@@ -108,13 +110,15 @@ export function renderFontDiffSummaryCard(
     const summaryText = formatFontDiffBriefSummary(diff);
     const title = options.title ?? 'Proposed font changes';
 
-    const statusBadge = options.applied
-        ? '<span class="font-diff-status font-diff-status-applied">Applied</span>'
-        : options.discarded
-          ? '<span class="font-diff-status font-diff-status-discarded">Discarded</span>'
-          : conflicts.length > 0
-            ? `<span class="font-diff-status font-diff-status-conflict">${conflicts.length} ${conflicts.length === 1 ? 'conflict' : 'conflicts'}</span>`
-            : '';
+    const statusBadge = options.undone
+        ? '<span class="font-diff-status font-diff-status-discarded">Undone</span>'
+        : options.applied
+          ? '<span class="font-diff-status font-diff-status-applied">Applied</span>'
+          : options.discarded
+            ? '<span class="font-diff-status font-diff-status-discarded">Discarded</span>'
+            : conflicts.length > 0
+              ? `<span class="font-diff-status font-diff-status-conflict">${conflicts.length} ${conflicts.length === 1 ? 'conflict' : 'conflicts'}</span>`
+              : '';
 
     const previewGlyphs = diff.glyphs.slice(0, 6);
     const thumbnailsHtml =
@@ -128,11 +132,11 @@ export function renderFontDiffSummaryCard(
                                 afterShapes: d.afterShapes,
                                 beforeWidth: d.beforeWidth,
                                 afterWidth: d.afterWidth,
-                                mode: 'overlay',
+                                mode: g.kind === 'removed' ? 'before' : 'after',
                                 compact: true
                             })
                           : '';
-                      return `<button type="button" class="font-diff-thumb-chip" data-glyph-item-id="${escapeHtml(g.id)}" title="${escapeHtml(g.name)}">${svg}<span class="font-diff-thumb-name">${escapeHtml(g.name)}</span></button>`;
+                      return `<button type="button" class="glyph-tile font-diff-thumb-chip" data-glyph-item-id="${escapeHtml(g.id)}" title="${escapeHtml(g.name)}"><span class="font-diff-tile-canvas">${svg}</span><span class="glyph-tile-label">${escapeHtml(g.name)}</span></button>`;
                   })
                   .join('')}${
                   diff.glyphs.length > previewGlyphs.length
@@ -142,8 +146,16 @@ export function renderFontDiffSummaryCard(
             : '';
 
     const actionDisabled = Boolean(options.applied || options.discarded);
+    const showUndo = Boolean(
+        options.applied && !options.undone && options.onUndo
+    );
     const actionsHtml = `<div class="font-diff-summary-actions">
         <button type="button" class="dialog-button font-diff-inspect-btn">Inspect…</button>
+        ${
+            showUndo
+                ? '<button type="button" class="dialog-button font-diff-undo-btn">Undo</button>'
+                : ''
+        }
         ${
             options.onDiscard && !actionDisabled
                 ? '<button type="button" class="dialog-button font-diff-discard-btn">Discard</button>'
@@ -193,6 +205,9 @@ export function renderFontDiffSummaryCard(
             options.onDiscard?.();
         }
     );
+    card.querySelector('.font-diff-undo-btn')?.addEventListener('click', () => {
+        options.onUndo?.();
+    });
 
     return card;
 }
@@ -281,7 +296,9 @@ export function openFontDiffPanel(
                     <h3>${escapeHtml(title)}</h3>
                     <span class="font-diff-modal-subtitle">${escapeHtml(summaryText)}</span>
                 </div>
-                <button type="button" class="info-popup-close font-diff-close-btn" aria-label="Close">×</button>
+                <button type="button" class="info-popup-close font-diff-close-btn" aria-label="Close">
+                    <span class="material-symbols-outlined">close</span>
+                </button>
             </div>
             ${
                 hasConflicts
@@ -293,7 +310,7 @@ export function openFontDiffPanel(
             }
             <div class="font-diff-modal-body">
                 <aside class="font-diff-sidebar">
-                    <input type="search" class="font-diff-filter-input" placeholder="Filter changes…" aria-label="Filter changes" />
+                    <input type="search" class="dialog-input font-diff-filter-input" placeholder="Filter changes…" aria-label="Filter changes" />
                     <div class="font-diff-tree"></div>
                 </aside>
                 <section class="font-diff-detail"></section>
@@ -443,6 +460,8 @@ export function openFontDiffPanel(
                       afterShapes: drawing.afterShapes,
                       beforeWidth: drawing.beforeWidth,
                       afterWidth: drawing.afterWidth,
+                      beforeAnchors: drawing.beforeAnchors,
+                      afterAnchors: drawing.afterAnchors,
                       mode: glyphRenderMode
                   })
                 : '<div class="font-diff-empty">No drawing geometry changes.</div>';

@@ -18606,6 +18606,36 @@ export class PatchSyncEngine {
             this._collectGlyphRenamesFromEntries(item.entries).length > 0
         )
             return [];
+        // When derived drawings were replayed directly into Y.Doc (e.g.
+        // multi-glyph assistant or Python batches that both move a base anchor
+        // and toggle a composite's automatic alignment), sync every replayed
+        // target from Y.Doc into RustDoc before post-replay recomposition or
+        // reflow runs, so RustDoc never sees stale pre-undo alignment flags
+        // and overwrites the replayed Y.Doc state.
+        if (!resettleDerivedDrawings) {
+            const replayedDrawingTargets = normalizeWorkerReplayTargets(
+                prepared.replayEntries.map((entry) => ({
+                    glyphName: deriveGlyphNameFromPath(entry.path) || '',
+                    layerId: deriveDrawingIdFromPath(entry.path) || ''
+                }))
+            );
+            if (replayedDrawingTargets.length) {
+                this._syncPatchedDrawingTargetsOnce(
+                    replayedDrawingTargets,
+                    syncedTargets
+                );
+            }
+            const replayedGlyphRoots = new Set<string>();
+            for (const entry of prepared.replayEntries) {
+                const glyphName = deriveGlyphNameFromPath(entry.path);
+                if (glyphName && !deriveDrawingIdFromPath(entry.path)) {
+                    replayedGlyphRoots.add(glyphName);
+                }
+            }
+            for (const glyphName of replayedGlyphRoots) {
+                this._patchGlyphFromYDoc(glyphName);
+            }
+        }
         // Recompose stale automatic origin drawings and origin metrics keys
         // first so dependent composites and metrics-key followers settle
         // against the updated origin outline/width rather than the

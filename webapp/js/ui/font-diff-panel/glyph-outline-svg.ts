@@ -1,9 +1,24 @@
+import APP_SETTINGS from '../../settings';
 import { isPlainObject } from '../../yjs-prelim';
+
+type DiffFillKind = 'path' | 'auto' | 'manual';
 
 interface SimpleNode {
     x: number;
     y: number;
     nodetype: string;
+}
+
+function readFillKind(shape: unknown): DiffFillKind {
+    if (!isPlainObject(shape)) return 'path';
+    const raw = shape.__diffFillKind;
+    if (raw === 'auto' || raw === 'manual') return raw;
+    return 'path';
+}
+
+function isDarkThemeActive(): boolean {
+    if (typeof document === 'undefined') return true;
+    return document.documentElement.getAttribute('data-theme') !== 'light';
 }
 
 function extractPathNodes(shape: unknown): {
@@ -141,12 +156,33 @@ export function renderGlyphDiffSvg(options: {
     afterShapes: readonly unknown[];
     beforeWidth: number | null;
     afterWidth: number | null;
+    beforeAnchors?: readonly unknown[];
+    afterAnchors?: readonly unknown[];
     mode?: GlyphDiffRenderMode;
     compact?: boolean;
 }): string {
     const mode = options.mode ?? 'overlay';
     const before = shapesToSvgPathData(options.beforeShapes);
     const after = shapesToSvgPathData(options.afterShapes);
+
+    const parseAnchors = (
+        list: readonly unknown[] | undefined
+    ): Array<{ name: string; x: number; y: number }> => {
+        if (!Array.isArray(list)) return [];
+        const out: Array<{ name: string; x: number; y: number }> = [];
+        for (const a of list) {
+            if (!isPlainObject(a)) continue;
+            const ax = typeof a.x === 'number' ? a.x : Number(a.x);
+            const ay = typeof a.y === 'number' ? a.y : Number(a.y);
+            if (!Number.isFinite(ax) || !Number.isFinite(ay)) continue;
+            const name = typeof a.name === 'string' ? a.name : '';
+            out.push({ name, x: ax, y: ay });
+        }
+        return out;
+    };
+
+    const beforeAnchors = parseAnchors(options.beforeAnchors);
+    const afterAnchors = parseAnchors(options.afterAnchors);
 
     const xs: number[] = [0];
     const ys: number[] = [0, -700];
@@ -159,6 +195,14 @@ export function renderGlyphDiffSvg(options: {
     if (after.hasPaths) {
         xs.push(after.minX, after.maxX);
         ys.push(after.minY, after.maxY);
+    }
+    for (const a of beforeAnchors) {
+        xs.push(a.x);
+        ys.push(-a.y);
+    }
+    for (const a of afterAnchors) {
+        xs.push(a.x);
+        ys.push(-a.y);
     }
 
     const rawMinX = Math.min(...xs);
@@ -185,7 +229,11 @@ export function renderGlyphDiffSvg(options: {
         guides.push(
             `<line class="font-diff-guide-origin" x1="0" y1="${fmt(vbY)}" x2="0" y2="${fmt(vbY + vbH)}" />`
         );
-        if (showBefore && options.beforeWidth != null) {
+        if (
+            showBefore &&
+            options.beforeWidth != null &&
+            (mode === 'before' || options.beforeWidth !== options.afterWidth)
+        ) {
             guides.push(
                 `<line class="font-diff-guide-width-before" x1="${fmt(options.beforeWidth)}" y1="${fmt(vbY)}" x2="${fmt(options.beforeWidth)}" y2="${fmt(vbY + vbH)}" />`
             );
@@ -197,18 +245,128 @@ export function renderGlyphDiffSvg(options: {
         }
     }
 
-    const beforePath =
-        showBefore && before.hasPaths
-            ? `<path class="font-diff-outline-before" d="${before.d}" />`
-            : '';
-    const afterPath =
-        showAfter && after.hasPaths
-            ? `<path class="font-diff-outline-after" d="${after.d}" />`
-            : '';
+    const isDark = isDarkThemeActive();
+    const outlineEditor = APP_SETTINGS.OUTLINE_EDITOR;
+    const canvasColors = isDark
+        ? outlineEditor.COLORS_DARK
+        : outlineEditor.COLORS_LIGHT;
+    const overviewPathColor = isDark
+        ? outlineEditor.GLYPH_OVERVIEW_COLORS_DARK.PATH
+        : outlineEditor.GLYPH_OVERVIEW_COLORS_LIGHT.PATH;
+    const activePathStroke = isDark
+        ? `rgba(255, 255, 255, ${outlineEditor.OUTLINE_OPACITY})`
+        : `rgba(0, 0, 0, ${outlineEditor.OUTLINE_OPACITY})`;
+
+    const renderGroupedPaths = (
+        shapes: readonly unknown[],
+        layerRole: 'overview' | 'canvas-active' | 'canvas-ghost'
+    ): string => {
+        if (shapes.length === 0) return '';
+        if (layerRole === 'canvas-ghost') {
+            const all = shapesToSvgPathData(shapes);
+            if (!all.hasPaths) return '';
+            return `<path class="font-diff-outline-before" d="${all.d}" fill="${canvasColors.GLYPH_INACTIVE_IN_EDITOR}" stroke="none" />`;
+        }
+        const byKind: Record<DiffFillKind, unknown[]> = {
+            path: [],
+            manual: [],
+            auto: []
+        };
+        for (const s of shapes) {
+            byKind[readFillKind(s)].push(s);
+        }
+        const out: string[] = [];
+        for (const kind of ['path', 'manual', 'auto'] as DiffFillKind[]) {
+            if (byKind[kind].length === 0) continue;
+            const pd = shapesToSvgPathData(byKind[kind]);
+            if (!pd.hasPaths) continue;
+            if (layerRole === 'overview') {
+                const fill =
+                    kind === 'auto'
+                        ? canvasColors.COMPONENT_FILL_AUTO_NORMAL
+                        : kind === 'manual'
+                          ? canvasColors.COMPONENT_FILL_NORMAL
+                          : overviewPathColor;
+                out.push(
+                    `<path class="font-diff-overview-path font-diff-kind-${kind}" d="${pd.d}" fill="${fill}" stroke="none" />`
+                );
+            } else if (kind === 'path') {
+                out.push(
+                    `<path class="font-diff-outline-after font-diff-kind-path" d="${pd.d}" fill="${canvasColors.GLYPH_BACKGROUND_IN_EDITOR}" stroke="${activePathStroke}" stroke-width="${outlineEditor.OUTLINE_STROKE_WIDTH}" vector-effect="non-scaling-stroke" />`
+                );
+            } else {
+                const fill =
+                    kind === 'auto'
+                        ? canvasColors.COMPONENT_FILL_AUTO_NORMAL
+                        : canvasColors.COMPONENT_FILL_NORMAL;
+                out.push(
+                    `<path class="font-diff-outline-after font-diff-kind-${kind}" d="${pd.d}" fill="${fill}" stroke="${fill}" stroke-width="${outlineEditor.COMPONENT_STROKE_WIDTH}" vector-effect="non-scaling-stroke" />`
+                );
+            }
+        }
+        return out.join('');
+    };
+
+    const beforePath = options.compact
+        ? ''
+        : showBefore
+          ? renderGroupedPaths(
+                options.beforeShapes,
+                mode === 'before' ? 'canvas-active' : 'canvas-ghost'
+            )
+          : '';
+    const afterPath = options.compact
+        ? renderGroupedPaths(
+              options.afterShapes.length > 0
+                  ? options.afterShapes
+                  : options.beforeShapes,
+              'overview'
+          )
+        : showAfter
+          ? renderGroupedPaths(options.afterShapes, 'canvas-active')
+          : '';
+
+    const anchorEls: string[] = [];
+    if (!options.compact) {
+        const anchorRadius = 11;
+        if (mode === 'overlay') {
+            const beforeByName = new Map(
+                beforeAnchors.filter((a) => a.name).map((a) => [a.name, a])
+            );
+            for (const afterA of afterAnchors) {
+                const beforeA = afterA.name
+                    ? beforeByName.get(afterA.name)
+                    : undefined;
+                if (
+                    beforeA &&
+                    (beforeA.x !== afterA.x || beforeA.y !== afterA.y)
+                ) {
+                    anchorEls.push(
+                        `<line class="font-diff-anchor-delta" x1="${fmt(beforeA.x)}" y1="${fmt(-beforeA.y)}" x2="${fmt(afterA.x)}" y2="${fmt(-afterA.y)}" stroke="${canvasColors.ANCHOR_STROKE}" stroke-dasharray="3 2" stroke-opacity="0.65" stroke-width="1" vector-effect="non-scaling-stroke" />`
+                    );
+                }
+            }
+        }
+        if (showBefore) {
+            for (const a of beforeAnchors) {
+                const isGhost = mode === 'overlay';
+                anchorEls.push(
+                    `<rect class="font-diff-anchor-before" x="${fmt(a.x - anchorRadius)}" y="${fmt(-a.y - anchorRadius)}" width="${fmt(anchorRadius * 2)}" height="${fmt(anchorRadius * 2)}" fill="${isGhost ? 'none' : canvasColors.ANCHOR_NORMAL}" stroke="${canvasColors.ANCHOR_STROKE}" stroke-opacity="${isGhost ? '0.4' : '1'}" stroke-width="${outlineEditor.NODE_CHROME_STROKE_WIDTH}" vector-effect="non-scaling-stroke" />`
+                );
+            }
+        }
+        if (showAfter) {
+            for (const a of afterAnchors) {
+                anchorEls.push(
+                    `<rect class="font-diff-anchor-after" x="${fmt(a.x - anchorRadius)}" y="${fmt(-a.y - anchorRadius)}" width="${fmt(anchorRadius * 2)}" height="${fmt(anchorRadius * 2)}" fill="${canvasColors.ANCHOR_NORMAL}" stroke="${canvasColors.ANCHOR_STROKE}" stroke-width="${outlineEditor.NODE_CHROME_STROKE_WIDTH}" vector-effect="non-scaling-stroke" />`
+                );
+            }
+        }
+    }
 
     const cls = options.compact
         ? 'font-diff-glyph-svg font-diff-glyph-svg-compact'
         : 'font-diff-glyph-svg';
 
-    return `<svg class="${cls}" viewBox="${fmt(vbX)} ${fmt(vbY)} ${fmt(vbW)} ${fmt(vbH)}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Glyph outline diff">${guides.join('')}${beforePath}${afterPath}</svg>`;
+    return `<svg class="${cls}" data-render-mode="${mode}" viewBox="${fmt(vbX)} ${fmt(vbY)} ${fmt(vbW)} ${fmt(vbH)}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Glyph outline diff">${guides.join('')}${beforePath}${afterPath}${anchorEls.join('')}</svg>`;
 }

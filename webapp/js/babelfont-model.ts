@@ -5538,13 +5538,84 @@ export class Component extends SelectableArrayElementBase<
      * Decomposed affine: `translation` [x, y], `scale` [x, y],
      * `rotation` (degrees), `skew` [x, y], `order` (`Glyphs` or
      * `RestOfTheWorld`).
+     *
+     * When `component.automaticAlignment` is `true`, `translation` is managed
+     * automatically from anchor attachment and cannot be moved manually; move
+     * the anchor on the base or mark glyph instead, or set
+     * `component.automaticAlignment = false` first.
      * @example
      * component.transform.translation = [10, 0]
      */
     get transform(): Babelfont.DecomposedAffine {
-        return this._getLiveProp('transform');
+        const raw = this._getLiveProp(
+            'transform'
+        ) as Babelfont.DecomposedAffine;
+        if (!raw || typeof raw !== 'object' || !this.automaticAlignment) {
+            return raw;
+        }
+        const comp = this;
+        const guardTranslation = () => {
+            if (!comp.automaticAlignment) return;
+            const glyphName = getDrawingForSelectableObject(comp)?.parent?.name;
+            const inGlyph = glyphName ? ` in “${glyphName}”` : '';
+            throw new Error(
+                `Cannot manually move automatically aligned component “${comp.reference}”${inGlyph}. Move the matching anchor on the base or mark glyph instead, or set component.automaticAlignment = false first.`
+            );
+        };
+        return new Proxy(raw, {
+            get(target, prop, receiver) {
+                if (prop === 'translation') {
+                    const tr = Reflect.get(target, prop, receiver);
+                    if (Array.isArray(tr)) {
+                        return new Proxy(tr, {
+                            set(t, idx, val, rec) {
+                                if (
+                                    idx === '0' ||
+                                    idx === '1' ||
+                                    idx === 'length'
+                                ) {
+                                    guardTranslation();
+                                }
+                                return Reflect.set(t, idx, val, rec);
+                            }
+                        });
+                    }
+                    return tr;
+                }
+                return Reflect.get(target, prop, receiver);
+            },
+            set(target, prop, value, receiver) {
+                if (prop === 'translation') {
+                    guardTranslation();
+                }
+                return Reflect.set(target, prop, value, receiver);
+            }
+        });
     }
     set transform(value: Babelfont.DecomposedAffine) {
+        if (this.automaticAlignment) {
+            const current = this._getLiveProp('transform') as
+                Babelfont.DecomposedAffine | undefined;
+            const curT = current?.translation ?? [0, 0];
+            const nextT = value?.translation ?? [0, 0];
+            if (
+                Math.abs((curT[0] ?? 0) - (nextT[0] ?? 0)) >
+                    METRIC_UPDATE_EPSILON ||
+                Math.abs((curT[1] ?? 0) - (nextT[1] ?? 0)) >
+                    METRIC_UPDATE_EPSILON
+            ) {
+                const glyphName =
+                    getDrawingForSelectableObject(this)?.parent?.name;
+                const inGlyph = glyphName ? ` in “${glyphName}”` : '';
+                throw new Error(
+                    `Cannot manually move automatically aligned component “${this.reference}”${inGlyph}. Move the matching anchor on the base or mark glyph instead, or set component.automaticAlignment = false first.`
+                );
+            }
+        }
+        this._setDataProp('transform', value);
+    }
+    /** @internal Used by automatic composition to write computed offsets. */
+    _setTransformInternal(value: Babelfont.DecomposedAffine): void {
         this._setDataProp('transform', value);
     }
     /**
@@ -6963,13 +7034,13 @@ export class Drawing extends ArrayElementBase {
             Math.abs(currentY - translationY) <= METRIC_UPDATE_EPSILON
         )
             return false;
-        component.transform = {
+        component._setTransformInternal({
             ...transform,
             translation: [
                 roundMetricValue(translationX),
                 roundMetricValue(translationY)
             ]
-        };
+        });
         return true;
     }
     private getAutomaticCompositionLayout(options?: {
@@ -7844,12 +7915,17 @@ export class Drawing extends ArrayElementBase {
         return this.anchors?.find((anchor) => anchor.name === anchorName);
     }
     /**
-     * Anchors inherited from this drawing's component stack, in this drawing's
+     * Anchors inherited from this drawing’s component stack, in this drawing’s
      * coordinate space. Stored anchors on this drawing are not included; later
      * components overwrite earlier names. Nested components are walked
      * recursively unless this drawing already stores an incoming attachment
      * anchor (`_top`, `_bottom`, …): those nested shapes are drawings, not
      * identity, so their anchors are omitted.
+     *
+     * Use anchor propagation only for advanced mark placement (such as
+     * attaching additional marks onto a composite glyph). To move components
+     * in automatically composed glyphs, move the anchors in the underlying
+     * base or mark glyphs instead.
      * @example
      * anchors = drawing.computedAnchors()
      * top = anchors["top"]
@@ -9690,6 +9766,11 @@ export class Glyph extends ArrayElementBase {
      * Copy computed component-stack anchors onto every foreground drawing.
      * An empty list writes every computed anchor; otherwise only the named
      * anchors that exist in the computed set are added or updated.
+     *
+     * Only use this for advanced mark placement (for example, overriding where
+     * subsequent marks attach on top of a composite glyph). To move components
+     * in automatically composed glyphs, move the anchors in the underlying
+     * base or mark glyphs instead.
      * @example
      * glyph.applyComputedAnchors()
      * glyph.applyComputedAnchors(["top"])
@@ -11692,22 +11773,35 @@ export class Font extends ModelBase {
         }
     }
     private rebuildAutomaticComposites(
-        changedGlyphNames?: Set<string>,
+        changedGlyphNames?: Set<string> | Iterable<string>,
         options?: {
-            skipSelfGlyphNames?: Set<string>;
-            allowedGlyphNames?: Set<string>;
+            skipSelfGlyphNames?: Set<string> | Iterable<string>;
+            allowedGlyphNames?: Set<string> | Iterable<string>;
             preferredDrawingId?: string | null;
             preferredSourceGlyphName?: string | null;
-            preserveGlyphNames?: Set<string>;
+            preserveGlyphNames?: Set<string> | Iterable<string>;
             stationId?: string;
         }
     ): Set<string> {
         const startedAt = performance.now();
         this._lastAutomaticCompositeRebuildUsedRustCascade = false;
         if (this._docHandle <= 0) return new Set();
+        const toNameSet = (
+            input: Set<string> | Iterable<string> | undefined
+        ): Set<string> | undefined => {
+            if (!input) return undefined;
+            if (input instanceof Set) return input;
+            return new Set(
+                Array.from(input).filter(
+                    (name): name is string =>
+                        typeof name === 'string' && name.length > 0
+                )
+            );
+        };
+        const normalizedChanged = toNameSet(changedGlyphNames);
         const seeds =
-            changedGlyphNames && changedGlyphNames.size > 0
-                ? changedGlyphNames
+            normalizedChanged && normalizedChanged.size > 0
+                ? normalizedChanged
                 : new Set(this._readResidentGlyphNames());
         if (seeds.size === 0) return new Set();
         const preferredDrawingId = options?.preferredDrawingId ?? null;
@@ -11725,9 +11819,9 @@ export class Font extends ModelBase {
             seeds,
             preferredStationId,
             {
-                allowedGlyphNames: options?.allowedGlyphNames,
-                preserveGlyphNames: options?.preserveGlyphNames,
-                skipSelfGlyphNames: options?.skipSelfGlyphNames
+                allowedGlyphNames: toNameSet(options?.allowedGlyphNames),
+                preserveGlyphNames: toNameSet(options?.preserveGlyphNames),
+                skipSelfGlyphNames: toNameSet(options?.skipSelfGlyphNames)
             }
         );
         if (rawRustResult !== null) {

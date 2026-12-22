@@ -14,9 +14,24 @@ export interface RenderCompiledFontOptions {
 export interface RenderedFontSvgResult {
     svg: string;
     glyphCount: number;
+    notdefCount: number;
     width: number;
     height: number;
     fingerprint: string;
+}
+
+export interface RenderedComparisonFontSvgs {
+    after: RenderedFontSvgResult;
+    before: RenderedFontSvgResult | null;
+    hasBeforeAfter: boolean;
+}
+
+interface CollectedCompiledFontPaths {
+    pathElements: string[];
+    fingerprint: string;
+    totalWidth: number;
+    glyphCount: number;
+    notdefCount: number;
 }
 
 function fmt(n: number): string {
@@ -33,14 +48,10 @@ function buildFeatureList(features?: Record<string, boolean>): string[] {
     return out;
 }
 
-/**
- * Render compiled TTF/OTF bytes into a crisp SVG specimen or glyph grid using
- * the pure-Rust `harfrust` + `skrifa` WASM exports.
- */
-export function renderCompiledFontToSvg(
+function collectCompiledFontPaths(
     ttfBytes: Uint8Array,
     options: RenderCompiledFontOptions
-): RenderedFontSvgResult {
+): CollectedCompiledFontPaths {
     const backend = getRustDocBackend() as unknown as {
         harfrust_create_font?: (bytes: Uint8Array) => number;
         harfrust_set_variations?: (fontId: number, json: string) => void;
@@ -84,6 +95,7 @@ export function renderCompiledFontToSvg(
         const fingerprintParts: string[] = [];
         let cursorX = 0;
         let glyphCount = 0;
+        let notdefCount = 0;
 
         if (
             Array.isArray(options.glyphNames) &&
@@ -102,10 +114,10 @@ export function renderCompiledFontToSvg(
                     typeof backend.harfrust_glyph_h_advance === 'function'
                         ? backend.harfrust_glyph_h_advance(fontId, gid)
                         : 600;
-                const xPos = mode === 'glyph-grid' ? cursorX : cursorX;
+                const xPos = cursorX;
                 if (d) {
                     pathElements.push(
-                        `<path d="${d}" transform="translate(${fmt(xPos)},0) scale(1,-1)" fill="currentColor" />`
+                        `<path class="font-preview-glyph-path" d="${d}" transform="translate(${fmt(xPos)},0) scale(1,-1)" />`
                     );
                 }
                 fingerprintParts.push(`${gname}:${fmt(xPos)}:${fmt(adv)}:${d}`);
@@ -125,10 +137,14 @@ export function renderCompiledFontToSvg(
                 const packed = backend.harfrust_shape(
                     fontId,
                     text,
-                    JSON.stringify(feats)
+                    feats.join(','),
+                    '',
+                    '',
+                    ''
                 );
                 for (let i = 0; i + 5 < packed.length; i += 6) {
                     const gid = packed[i]!;
+                    if (gid === 0) notdefCount += 1;
                     const ax = packed[i + 2]!;
                     const dx = packed[i + 4]!;
                     const dy = packed[i + 5]!;
@@ -137,7 +153,7 @@ export function renderCompiledFontToSvg(
                     const y = -dy;
                     if (d) {
                         pathElements.push(
-                            `<path d="${d}" transform="translate(${fmt(x)},${fmt(y)}) scale(1,-1)" fill="currentColor" />`
+                            `<path class="font-preview-glyph-path" d="${d}" transform="translate(${fmt(x)},${fmt(y)}) scale(1,-1)" />`
                         );
                     }
                     fingerprintParts.push(
@@ -149,39 +165,114 @@ export function renderCompiledFontToSvg(
             }
         }
 
-        const totalWidth = Math.max(cursorX, 500);
-        const padX = 120;
-        const ascender = 950;
-        const descender = 300;
-        const vbX = -padX;
-        const vbY = -ascender;
-        const vbW = totalWidth + padX * 2;
-        const vbH = ascender + descender;
-
-        const guides: string[] = [];
-        if (options.showGuides) {
-            guides.push(
-                `<line x1="${fmt(vbX)}" y1="0" x2="${fmt(vbX + vbW)}" y2="0" stroke="currentColor" stroke-opacity="0.3" stroke-width="2" vector-effect="non-scaling-stroke" />`
-            );
-            guides.push(
-                `<line x1="0" y1="${fmt(vbY)}" x2="0" y2="${fmt(vbY + vbH)}" stroke="currentColor" stroke-opacity="0.2" stroke-width="2" vector-effect="non-scaling-stroke" />`
-            );
-            guides.push(
-                `<line x1="${fmt(totalWidth)}" y1="${fmt(vbY)}" x2="${fmt(totalWidth)}" y2="${fmt(vbY + vbH)}" stroke="currentColor" stroke-opacity="0.2" stroke-width="2" vector-effect="non-scaling-stroke" />`
-            );
-        }
-
-        const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${fmt(vbX)} ${fmt(vbY)} ${fmt(vbW)} ${fmt(vbH)}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Rendered font preview">${guides.join('')}${pathElements.join('')}</svg>`;
         return {
-            svg,
+            pathElements,
+            fingerprint: fingerprintParts.join('|'),
+            totalWidth: Math.max(cursorX, 500),
             glyphCount,
-            width: Math.round(vbW),
-            height: Math.round(vbH),
-            fingerprint: fingerprintParts.join('|')
+            notdefCount
         };
     } finally {
         backend.harfrust_destroy_font(fontId);
     }
+}
+
+function buildCompiledFontSvg(
+    collected: CollectedCompiledFontPaths,
+    sharedTotalWidth: number,
+    showGuides: boolean
+): RenderedFontSvgResult {
+    const padX = 140;
+    const ascender = 950;
+    const descender = 300;
+    const vbX = -padX;
+    const vbY = -ascender;
+    const vbW = sharedTotalWidth + padX * 2;
+    const vbH = ascender + descender;
+
+    const guides: string[] = [];
+    if (showGuides) {
+        guides.push(
+            `<line class="font-preview-guide-baseline" x1="${fmt(vbX)}" y1="0" x2="${fmt(vbX + vbW)}" y2="0" />`
+        );
+        guides.push(
+            `<line class="font-preview-guide-metric" x1="0" y1="${fmt(vbY)}" x2="0" y2="${fmt(vbY + vbH)}" />`
+        );
+        guides.push(
+            `<line class="font-preview-guide-metric" x1="${fmt(collected.totalWidth)}" y1="${fmt(vbY)}" x2="${fmt(collected.totalWidth)}" y2="${fmt(vbY + vbH)}" />`
+        );
+    }
+
+    const svg = `<svg class="font-preview-svg" xmlns="http://www.w3.org/2000/svg" viewBox="${fmt(vbX)} ${fmt(vbY)} ${fmt(vbW)} ${fmt(vbH)}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Rendered font preview">${guides.join('')}${collected.pathElements.join('')}</svg>`;
+    return {
+        svg,
+        glyphCount: collected.glyphCount,
+        notdefCount: collected.notdefCount,
+        width: Math.round(vbW),
+        height: Math.round(vbH),
+        fingerprint: collected.fingerprint
+    };
+}
+
+/**
+ * Render compiled TTF/OTF bytes into a crisp SVG specimen or glyph grid using
+ * the pure-Rust `harfrust` + `skrifa` WASM exports.
+ */
+export function renderCompiledFontToSvg(
+    ttfBytes: Uint8Array,
+    options: RenderCompiledFontOptions
+): RenderedFontSvgResult {
+    const collected = collectCompiledFontPaths(ttfBytes, options);
+    return buildCompiledFontSvg(
+        collected,
+        collected.totalWidth,
+        options.showGuides !== false
+    );
+}
+
+/**
+ * Render both the modified (`afterBytes`) and unaltered baseline (`beforeBytes`)
+ * fonts using a single unified `viewBox` so overlay and stacked comparisons
+ * align pixel-for-pixel across every mode.
+ */
+export function renderComparisonFontSvgs(
+    afterBytes: Uint8Array,
+    beforeBytes: Uint8Array | null,
+    options: RenderCompiledFontOptions
+): RenderedComparisonFontSvgs {
+    const afterCollected = collectCompiledFontPaths(afterBytes, options);
+    const showGuides = options.showGuides !== false;
+    if (!beforeBytes) {
+        return {
+            after: buildCompiledFontSvg(
+                afterCollected,
+                afterCollected.totalWidth,
+                showGuides
+            ),
+            before: null,
+            hasBeforeAfter: false
+        };
+    }
+
+    const beforeCollected = collectCompiledFontPaths(beforeBytes, options);
+    const sharedTotalWidth = Math.max(
+        afterCollected.totalWidth,
+        beforeCollected.totalWidth
+    );
+    const after = buildCompiledFontSvg(
+        afterCollected,
+        sharedTotalWidth,
+        showGuides
+    );
+    if (beforeCollected.fingerprint === afterCollected.fingerprint) {
+        return { after, before: null, hasBeforeAfter: false };
+    }
+    const before = buildCompiledFontSvg(
+        beforeCollected,
+        sharedTotalWidth,
+        showGuides
+    );
+    return { after, before, hasBeforeAfter: true };
 }
 
 /**
@@ -218,6 +309,7 @@ export function renderSourceOutlinesToSvg(
     return {
         svg,
         glyphCount: drawings.length,
+        notdefCount: 0,
         width: Math.round(vbW),
         height: Math.round(vbH),
         fingerprint: fp.join('|')
@@ -235,7 +327,11 @@ export async function renderSvgToPngDataUrl(
 ): Promise<string> {
     const boundedW = Math.max(64, Math.min(1024, Math.round(maxWidth)));
     const boundedH = Math.max(64, Math.min(1024, Math.round(maxHeight)));
-    const themedSvg = svg.replace(/currentColor/g, '#111111');
+    const inlineStyle =
+        '<style>.font-preview-glyph-path{fill:#111111}.font-preview-guide-baseline{stroke:#999999;stroke-width:1.5;vector-effect:non-scaling-stroke}.font-preview-guide-metric{stroke:#cccccc;stroke-width:1;vector-effect:non-scaling-stroke}</style>';
+    const themedSvg = svg
+        .replace(/currentColor/g, '#111111')
+        .replace(/(<svg\b[^>]*>)/, `$1${inlineStyle}`);
     const blob = new Blob([themedSvg], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     try {
