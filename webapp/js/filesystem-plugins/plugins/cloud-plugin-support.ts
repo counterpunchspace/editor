@@ -832,6 +832,7 @@ export type CloudSaveSeedCapture = {
     glyphCount: number;
     byteLength: number;
     captureEncodeMs: number;
+    changeVersion?: number;
     deferredNormalization?: boolean;
 };
 
@@ -969,6 +970,9 @@ export async function captureCloudSaveSeedState(
         glyphCount: listGlyphRecords(fontJson).length,
         byteLength: encodedShardByteLength(shards),
         captureEncodeMs,
+        ...(typeof currentChangeVersion === 'number'
+            ? { changeVersion: currentChangeVersion }
+            : {}),
         ...(canReusePreEncoded && preEncoded?.deferredNormalization
             ? { deferredNormalization: true }
             : {})
@@ -1016,6 +1020,15 @@ export async function recaptureCloudSaveSeedAfterDisconnect(
         liveBridge && liveBridge !== capture.bridge
             ? liveBridge
             : capture.bridge;
+    const currentChangeVersion = window.fontManager?.currentFont?.changeVersion;
+    if (
+        bridge === capture.bridge &&
+        !capture.deferredNormalization &&
+        typeof capture.changeVersion === 'number' &&
+        currentChangeVersion === capture.changeVersion
+    ) {
+        return { seed: capture, changedShards: [] };
+    }
     const latestShards =
         typeof bridge.encodeDocumentSetForSeed === 'function'
             ? (bridge.encodeDocumentSetForSeed() ?? [])

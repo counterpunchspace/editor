@@ -475,7 +475,9 @@ export class LocalSparseHydrator {
                 }
             }
             if (missing.length) {
-                const completed = await this.hydrateMissingNames(missing);
+                const completed = await this.hydrateMissingNames(missing, {
+                    skipSparseBroadcast: true
+                });
                 if (!completed) {
                     return;
                 }
@@ -497,7 +499,10 @@ export class LocalSparseHydrator {
         });
     }
 
-    private async hydrateMissingNames(missing: string[]): Promise<boolean> {
+    private async hydrateMissingNames(
+        missing: string[],
+        options?: { skipSparseBroadcast?: boolean }
+    ): Promise<boolean> {
         const bridge = window.patchSyncEngine;
         if (!bridge || this.disposed) {
             return false;
@@ -578,7 +583,9 @@ export class LocalSparseHydrator {
                 window.windowSync?.broadcastDocumentCatchUpBatch?.(
                     catchUpBatch
                 );
-                broadcastBridgeSparseResidency(bridge, false);
+                if (!options?.skipSparseBroadcast) {
+                    broadcastBridgeSparseResidency(bridge, false);
+                }
             }
         }
         console.log(`Hydrated ${missing.length} local sparse glyphs on demand`);

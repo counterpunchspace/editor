@@ -28,7 +28,7 @@ type ShardSeeder = {
     ) => Promise<CloudSeedDocumentSetResult>;
 };
 
-function bindSessionProgress(
+export function bindSessionProgress(
     session: TransferProgressSession,
     message: string
 ): (progress: CloudShardIoProgress) => void {

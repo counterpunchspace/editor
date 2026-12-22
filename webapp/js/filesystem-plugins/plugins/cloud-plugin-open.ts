@@ -650,7 +650,9 @@ export const cloudPluginOpenMethods = {
                                     `Published glyph shards not found: ${missingPublished.join(', ')}`
                                 );
                             }
-                            applyUpdates(glyphBytes);
+                            // Full open skips decoding all glyph shards into
+                            // the throwaway CloudDocumentSet: bridge.applyDocumentSetState
+                            // decodes them once directly into the live model.
                         } else {
                             const { seedIds, layoutIds } =
                                 resolveHydrationSeeds({
@@ -690,12 +692,13 @@ export const cloudPluginOpenMethods = {
                                 }
                             }
                         }
-                        hydratedFontJson = options?.deferGlyphHydration
-                            ? coreJson
-                            : {
-                                  ...coreJson,
-                                  glyphs: documentSet.assembleGlyphRecords()
-                              };
+                        hydratedFontJson =
+                            options?.deferGlyphHydration || !useSparse
+                                ? coreJson
+                                : {
+                                      ...coreJson,
+                                      glyphs: documentSet.assembleGlyphRecords()
+                                  };
                         const toShards = (
                             entries: Iterable<readonly [string, Uint8Array]>,
                             requireNonEmpty = false
@@ -859,6 +862,18 @@ export const cloudPluginOpenMethods = {
                             throw new Error(
                                 'cloud bridge bootstrap missing live bridge'
                             );
+                        }
+                        if (
+                            !options?.deferGlyphHydration &&
+                            !usedSparseHydration
+                        ) {
+                            const hydratedLiveJson =
+                                window.fontManager?.currentFont?.babelfontData;
+                            if (hydratedLiveJson) {
+                                validateCloudExportForFontOpen(
+                                    hydratedLiveJson
+                                );
+                            }
                         }
                         if (window.windowRole?.isLinkedWindow()) {
                             clearPendingBootstrapGlobals();

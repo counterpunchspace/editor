@@ -92,6 +92,8 @@ export async function runWithTransferProgress<T>(
     let message = options.message;
     let closed = false;
     let cancelling = false;
+    let paintRafId: number | null = null;
+    let paintQueued = false;
 
     const overlay = document.createElement('div');
     overlay.className = 'info-popup-overlay transfer-progress-overlay';
@@ -146,11 +148,38 @@ export async function runWithTransferProgress<T>(
         }
     }
 
+    function cancelScheduledPaint(): void {
+        if (paintRafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(paintRafId);
+        }
+        paintRafId = null;
+        paintQueued = false;
+    }
+
+    function schedulePaint(immediate: boolean): void {
+        if (closed) return;
+        if (immediate || typeof requestAnimationFrame !== 'function') {
+            cancelScheduledPaint();
+            paint();
+            return;
+        }
+        if (paintQueued) return;
+        paintQueued = true;
+        paintRafId = requestAnimationFrame(() => {
+            paintRafId = null;
+            paintQueued = false;
+            if (!closed) {
+                paint();
+            }
+        });
+    }
+
     function closeOverlay(): void {
         if (closed) {
             return;
         }
         closed = true;
+        cancelScheduledPaint();
         escapeBinding?.release();
         escapeBinding = null;
         overlay.remove();
@@ -187,6 +216,8 @@ export async function runWithTransferProgress<T>(
             if (cancelling || closed) {
                 return;
             }
+            const prevMessage = message;
+            const prevTotal = total;
             if (typeof patch.message === 'string' && patch.message) {
                 message = patch.message;
             }
@@ -214,7 +245,12 @@ export async function runWithTransferProgress<T>(
             ) {
                 bytesTotal = Math.max(0, patch.bytesTotal);
             }
-            paint();
+            const immediate =
+                message !== prevMessage ||
+                total !== prevTotal ||
+                completed === 0 ||
+                (total > 0 && completed >= total);
+            schedulePaint(immediate);
         },
         get completed() {
             return completed;

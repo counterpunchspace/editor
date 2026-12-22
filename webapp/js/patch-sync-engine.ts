@@ -7203,8 +7203,17 @@ export class PatchSyncEngine {
             this._applyDocumentSetState(shards)
         );
     }
-    private _applyEncodedShards(shards: EncodedShard[]): void {
+    private _applyEncodedShards(
+        shards: EncodedShard[],
+        options?: { cacheFreshGlyphBytes?: boolean }
+    ): void {
+        const cacheFresh = options?.cacheFreshGlyphBytes === true;
         for (const shard of shards) {
+            const isGlyph = shard.documentId.startsWith('glyph:');
+            const glyphId = isGlyph
+                ? shard.documentId.slice('glyph:'.length)
+                : '';
+            const wasAbsent = isGlyph && !this._glyphShards.has(glyphId);
             const doc = this._docForShard(shard);
             applyUpdateWithIntegrity(
                 doc,
@@ -7213,6 +7222,9 @@ export class PatchSyncEngine {
                 SYSTEM_REMOTE_ORIGIN,
                 this._brokenScope
             );
+            if (cacheFresh && wasAbsent && shard.bytes.byteLength > 0) {
+                this._encodedDocCache.set(doc, shard.bytes);
+            }
             this._noteShardCheckpoint(doc, shard);
             this._stateLoadedDocumentIds.add(shard.documentId);
             this._lastEncodedShardBytes.set(
@@ -7225,10 +7237,18 @@ export class PatchSyncEngine {
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
-            this._applyEncodedShards(shards);
-            this._rebuildGlyphNameIndexFromDocs(true);
-            this._rehydrateEntireFontJsonFromYDoc();
-            this._canonicalizeFullStateRawFontJson();
+            this._withGlyphEvictionSuspended(
+                () => {
+                    this._applyEncodedShards(shards, {
+                        cacheFreshGlyphBytes: true
+                    });
+                    this._rebuildGlyphNameIndexFromDocs(true);
+                    this._rehydrateEntireFontJsonFromYDoc();
+                    this._canonicalizeFullStateRawFontJson();
+                    this._assertGeometryCompleteAfterConvergedState();
+                },
+                Math.max(PatchSyncEngine.MAX_LIVE_GLYPH_DOCS, shards.length)
+            );
             this._evictIdleLiveGlyphDocs(
                 PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
             );
@@ -7237,7 +7257,6 @@ export class PatchSyncEngine {
         } finally {
             this._popApplyKind();
         }
-        this._assertGeometryCompleteAfterConvergedState();
         this._flushStrandedOutboxes();
     }
     /**
@@ -14866,7 +14885,7 @@ export class PatchSyncEngine {
                         inserts.push({ targetIndex, glyph: g });
                     }
                 }
-                if (canPatchInPlace) {
+                if (canPatchInPlace && keepIndices.length > 0) {
                     const currentLen = fontRecord.glyphs.length;
                     const alreadyOrdered =
                         keepIndices.length === currentLen &&

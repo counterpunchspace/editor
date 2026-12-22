@@ -16,7 +16,14 @@ import {
 } from '../../collaboration-message';
 import type { PatchSyncEngine } from '../../patch-sync-engine';
 import type { EncodedShard } from '../cloud-document-set';
-import { seedDocumentSetWithProgress } from '../cancellable-shard-transfer';
+import {
+    bindSessionProgress,
+    seedDocumentSetWithProgress
+} from '../cancellable-shard-transfer';
+import {
+    runWithTransferProgress,
+    throwIfAborted
+} from '../../ui/transfer-progress';
 import {
     estimateCloudTransferTimeoutMs,
     formatCloudByteCount,
@@ -106,265 +113,315 @@ function createSaveAsDeltaEnvelope(
 
 export const cloudPluginSaveAsMethods = {
     async saveAs(this: CloudPluginSaveAsHost, name: string): Promise<string> {
-        const prepared = await prepareAndCreatePendingCloudAsset(
-            this,
-            name,
-            async (captured) => {
-                const sizePolicy = await this._ensureCloudSizePolicy();
-                if (
-                    sizePolicy &&
-                    captured.byteLength > sizePolicy.maxCloudAssetBytes
-                ) {
-                    throw new Error(
-                        `Cloud save blocked: font is ${formatCloudByteCount(captured.byteLength)} but the current cloud tier only supports up to ${formatCloudByteCount(sizePolicy.maxCloudAssetBytes)}.`
-                    );
-                }
-                this._warnBeforeNearLimitCloudSave(captured);
-            }
-        );
-        const { asset } = prepared;
-        let { seed } = prepared;
-        const assetId = asset.id;
-
-        let token: string;
-        let roomUrl: string;
-        let seeder: CloudAdapter | null = null;
-        let seededCheckpointLogId: number | null = null;
-        let seedReceipts: CloudSeededShardAttestation[] = [];
-        try {
-            ({ token, roomUrl } = await this._fetchRoomToken(assetId));
-            seed = await recaptureCloudSaveSeedIfBridgeChanged(seed);
-            seeder = new CloudAdapter({
-                assetId,
-                websiteBaseUrl: this._websiteBaseUrl
-            });
-            const seeded = await seedDocumentSetWithProgress({
-                seeder,
-                token,
-                roomUrl,
-                shards: seed.shards,
-                glyphCount: seed.glyphCount
-            });
-            seededCheckpointLogId =
-                seeded && typeof seeded === 'object'
-                    ? seeded.coreCheckpointLogId
-                    : typeof seeded === 'number'
-                      ? seeded
-                      : null;
-            if (
-                seeded &&
-                typeof seeded === 'object' &&
-                Array.isArray(seeded.attestations)
-            ) {
-                seedReceipts = seeded.attestations;
-            }
-        } catch (error) {
-            seeder?.disconnect();
-            seeder = null;
-            await this._abortPendingAsset(assetId).catch((abortError) => {
-                console.warn(
-                    '[CloudPlugin]',
-                    'Failed to abort pending cloud asset after seed failure:',
-                    abortError
-                );
-            });
-            throw error;
-        }
-
-        let attachMs = 0;
-        let finalizeMs = 0;
-        try {
-            this._disconnectCurrent();
-            this._applyDeferredSeedNormalizationAfterDisconnect?.(seed);
-            const attachCredentials = canReuseRoomToken(
-                token,
-                ROOM_TOKEN_REUSE_MIN_TTL_MS,
-                { reuseNonJwt: true }
-            )
-                ? { token, roomUrl }
-                : await this._fetchRoomToken(assetId);
-
-            // Cloud Font A's session stayed live during upload so a cancelled
-            // or failed Save As leaves it intact (CT-356). Now that it is
-            // disconnected, check whether seed.bridge mutated while uploading:
-            // - Brand-new shards (not in Pass 1) have no baseline yet and can
-            //   be seeded cleanly via /state.
-            // - Already-seeded shards MUST NOT re-upload /state (the collab DO
-            //   rejects a second baseline with 409 seed_digest_conflict, CT-360);
-            //   instead, push their post-Pass-1 Yjs delta over the newly
-            //   attached live session.
-            const previousShardBytesById = new Map<string, Uint8Array>(
-                seed.shards.map((shard) => [shard.documentId, shard.bytes])
-            );
-            const postDisconnect =
-                await recaptureCloudSaveSeedAfterDisconnect(seed);
-            const newShards: EncodedShard[] = [];
-            const mutatedShards: EncodedShard[] = [];
-            for (const shard of postDisconnect.changedShards) {
-                if (previousShardBytesById.has(shard.documentId)) {
-                    mutatedShards.push(shard);
-                } else {
-                    newShards.push(shard);
-                }
-            }
-            if (newShards.length > 0 && seeder) {
-                const deltaSeeded = await seedDocumentSetWithProgress({
-                    seeder,
-                    token: attachCredentials.token,
-                    roomUrl: attachCredentials.roomUrl,
-                    shards: newShards,
-                    glyphCount: postDisconnect.seed.glyphCount
-                });
-                const deltaCoreCheckpoint =
-                    deltaSeeded && typeof deltaSeeded === 'object'
-                        ? deltaSeeded.coreCheckpointLogId
-                        : typeof deltaSeeded === 'number'
-                          ? deltaSeeded
-                          : null;
-                if (deltaCoreCheckpoint !== null) {
-                    seededCheckpointLogId = deltaCoreCheckpoint;
-                }
-                if (
-                    deltaSeeded &&
-                    typeof deltaSeeded === 'object' &&
-                    Array.isArray(deltaSeeded.attestations)
-                ) {
-                    const receiptByShardId = new Map<
-                        string,
-                        CloudSeededShardAttestation
-                    >();
-                    for (const receipt of seedReceipts) {
-                        receiptByShardId.set(receipt.shardId, receipt);
-                    }
-                    for (const receipt of deltaSeeded.attestations) {
-                        receiptByShardId.set(receipt.shardId, receipt);
-                    }
-                    const latestShardIds = new Set(
-                        postDisconnect.seed.shards.map(
-                            (shard) => shard.documentId
-                        )
-                    );
-                    seedReceipts = [...receiptByShardId.values()].filter(
-                        (receipt) => latestShardIds.has(receipt.shardId)
-                    );
-                }
-                seed = postDisconnect.seed;
-            } else if (postDisconnect.seed !== seed) {
-                const latestShardIds = new Set(
-                    postDisconnect.seed.shards.map((shard) => shard.documentId)
-                );
-                seedReceipts = seedReceipts.filter((receipt) =>
-                    latestShardIds.has(receipt.shardId)
-                );
-                seed = postDisconnect.seed;
-            }
-            seeder?.disconnect();
-            seeder = null;
-
-            if (seedReceipts.length) {
-                rememberLoadedDocumentLogCursors(
-                    seed.bridge,
-                    seedReceipts.map(
-                        (receipt) =>
-                            [receipt.shardId, receipt.checkpointLogId] as const
-                    ),
-                    'save-as-seed'
-                );
-            }
-            const attachStartedAt = performance.now();
-            // Set active asset before attaching so status, read-only, offline
-            // limit, and catch-up callbacks during attach/finalize match it.
-            // The catch block below calls _disconnectCurrent() on failure.
-            this._activeAssetId = assetId;
-            await this._attachLiveSession({
-                assetId,
-                token: attachCredentials.token,
-                roomUrl: attachCredentials.roomUrl,
-                bridge: seed.bridge,
-                bootstrapMode: 'skip',
-                ...(seededCheckpointLogId !== null
-                    ? { checkpointLogId: seededCheckpointLogId }
-                    : {}),
-                connectedTimeoutMs: estimateCloudTransferTimeoutMs(
-                    seed.byteLength
-                )
-            });
-            attachMs = performance.now() - attachStartedAt;
-            if (mutatedShards.length > 0 && this._liveSession) {
-                for (const shard of mutatedShards) {
-                    const prevBytes = previousShardBytesById.get(
-                        shard.documentId
-                    );
-                    const delta = prevBytes
-                        ? computeSaveAsShardDelta(prevBytes, shard.bytes)
-                        : null;
-                    if (!delta) {
-                        continue;
-                    }
-                    const envelope = createSaveAsDeltaEnvelope(
-                        assetId,
-                        shard.documentId
-                    );
-                    if (
-                        typeof this._liveSession.relayForwardedUpdate ===
-                        'function'
-                    ) {
-                        const relayed =
-                            await this._liveSession.relayForwardedUpdate(
-                                delta,
-                                envelope,
-                                shard.documentId
-                            );
-                        if (!relayed) {
+        return runWithTransferProgress({
+            kind: 'seed',
+            title: 'Saving',
+            message: 'Preparing font for cloud…',
+            work: async (session) => {
+                throwIfAborted(session.signal);
+                const prepared = await prepareAndCreatePendingCloudAsset(
+                    this,
+                    name,
+                    async (captured) => {
+                        throwIfAborted(session.signal);
+                        const sizePolicy = await this._ensureCloudSizePolicy();
+                        if (
+                            sizePolicy &&
+                            captured.byteLength > sizePolicy.maxCloudAssetBytes
+                        ) {
                             throw new Error(
-                                `Failed to relay Save As delta for ${shard.documentId}`
+                                `Cloud save blocked: font is ${formatCloudByteCount(captured.byteLength)} but the current cloud tier only supports up to ${formatCloudByteCount(sizePolicy.maxCloudAssetBytes)}.`
                             );
                         }
-                    } else if (
-                        typeof this._liveSession.sendForwardedUpdate ===
-                        'function'
+                        this._warnBeforeNearLimitCloudSave(captured);
+                    }
+                );
+                const { asset } = prepared;
+                let { seed } = prepared;
+                const assetId = asset.id;
+
+                let token: string;
+                let roomUrl: string;
+                let seeder: CloudAdapter | null = null;
+                let seededCheckpointLogId: number | null = null;
+                let seedReceipts: CloudSeededShardAttestation[] = [];
+                try {
+                    throwIfAborted(session.signal);
+                    ({ token, roomUrl } = await this._fetchRoomToken(assetId));
+                    throwIfAborted(session.signal);
+                    seed = await recaptureCloudSaveSeedIfBridgeChanged(seed);
+                    seeder = new CloudAdapter({
+                        assetId,
+                        websiteBaseUrl: this._websiteBaseUrl
+                    });
+                    const bytesTotal = seed.shards.reduce(
+                        (sum, shard) => sum + shard.bytes.byteLength,
+                        0
+                    );
+                    session.update({
+                        completed: 0,
+                        total: seed.shards.length,
+                        bytesCompleted: 0,
+                        bytesTotal,
+                        message: 'Uploading font to cloud…'
+                    });
+                    const seeded = await seeder.seedDocumentSet(
+                        token,
+                        roomUrl,
+                        seed.shards,
+                        seed.glyphCount,
+                        {
+                            signal: session.signal,
+                            onProgress: bindSessionProgress(
+                                session,
+                                'Uploading font to cloud…'
+                            )
+                        }
+                    );
+                    seededCheckpointLogId =
+                        seeded && typeof seeded === 'object'
+                            ? seeded.coreCheckpointLogId
+                            : typeof seeded === 'number'
+                              ? seeded
+                              : null;
+                    if (
+                        seeded &&
+                        typeof seeded === 'object' &&
+                        Array.isArray(seeded.attestations)
                     ) {
-                        this._liveSession.sendForwardedUpdate(
-                            delta,
-                            envelope,
-                            shard.documentId
+                        seedReceipts = seeded.attestations;
+                    }
+                } catch (error) {
+                    seeder?.disconnect();
+                    seeder = null;
+                    await this._abortPendingAsset(assetId).catch(
+                        (abortError) => {
+                            console.warn(
+                                '[CloudPlugin]',
+                                'Failed to abort pending cloud asset after seed failure:',
+                                abortError
+                            );
+                        }
+                    );
+                    throw error;
+                }
+
+                let attachMs = 0;
+                let finalizeMs = 0;
+                try {
+                    session.update({
+                        completed: seed.shards.length,
+                        total: seed.shards.length,
+                        message: 'Finalizing…'
+                    });
+                    this._disconnectCurrent();
+                    this._applyDeferredSeedNormalizationAfterDisconnect?.(seed);
+                    const attachCredentials = canReuseRoomToken(
+                        token,
+                        ROOM_TOKEN_REUSE_MIN_TTL_MS,
+                        { reuseNonJwt: true }
+                    )
+                        ? { token, roomUrl }
+                        : await this._fetchRoomToken(assetId);
+
+                    // Cloud Font A's session stayed live during upload so a cancelled
+                    // or failed Save As leaves it intact (CT-356). Now that it is
+                    // disconnected, check whether seed.bridge mutated while uploading:
+                    // - Brand-new shards (not in Pass 1) have no baseline yet and can
+                    //   be seeded cleanly via /state.
+                    // - Already-seeded shards MUST NOT re-upload /state (the collab DO
+                    //   rejects a second baseline with 409 seed_digest_conflict, CT-360);
+                    //   instead, push their post-Pass-1 Yjs delta over the newly
+                    //   attached live session.
+                    const previousShardBytesById = new Map<string, Uint8Array>(
+                        seed.shards.map((shard) => [
+                            shard.documentId,
+                            shard.bytes
+                        ])
+                    );
+                    const postDisconnect =
+                        await recaptureCloudSaveSeedAfterDisconnect(seed);
+                    const newShards: EncodedShard[] = [];
+                    const mutatedShards: EncodedShard[] = [];
+                    for (const shard of postDisconnect.changedShards) {
+                        if (previousShardBytesById.has(shard.documentId)) {
+                            mutatedShards.push(shard);
+                        } else {
+                            newShards.push(shard);
+                        }
+                    }
+                    if (newShards.length > 0 && seeder) {
+                        const deltaSeeded = await seedDocumentSetWithProgress({
+                            seeder,
+                            token: attachCredentials.token,
+                            roomUrl: attachCredentials.roomUrl,
+                            shards: newShards,
+                            glyphCount: postDisconnect.seed.glyphCount
+                        });
+                        const deltaCoreCheckpoint =
+                            deltaSeeded && typeof deltaSeeded === 'object'
+                                ? deltaSeeded.coreCheckpointLogId
+                                : typeof deltaSeeded === 'number'
+                                  ? deltaSeeded
+                                  : null;
+                        if (deltaCoreCheckpoint !== null) {
+                            seededCheckpointLogId = deltaCoreCheckpoint;
+                        }
+                        if (
+                            deltaSeeded &&
+                            typeof deltaSeeded === 'object' &&
+                            Array.isArray(deltaSeeded.attestations)
+                        ) {
+                            const receiptByShardId = new Map<
+                                string,
+                                CloudSeededShardAttestation
+                            >();
+                            for (const receipt of seedReceipts) {
+                                receiptByShardId.set(receipt.shardId, receipt);
+                            }
+                            for (const receipt of deltaSeeded.attestations) {
+                                receiptByShardId.set(receipt.shardId, receipt);
+                            }
+                            const latestShardIds = new Set(
+                                postDisconnect.seed.shards.map(
+                                    (shard) => shard.documentId
+                                )
+                            );
+                            seedReceipts = [
+                                ...receiptByShardId.values()
+                            ].filter((receipt) =>
+                                latestShardIds.has(receipt.shardId)
+                            );
+                        }
+                        seed = postDisconnect.seed;
+                    } else if (postDisconnect.seed !== seed) {
+                        const latestShardIds = new Set(
+                            postDisconnect.seed.shards.map(
+                                (shard) => shard.documentId
+                            )
+                        );
+                        seedReceipts = seedReceipts.filter((receipt) =>
+                            latestShardIds.has(receipt.shardId)
+                        );
+                        seed = postDisconnect.seed;
+                    }
+                    seeder?.disconnect();
+                    seeder = null;
+
+                    if (seedReceipts.length) {
+                        rememberLoadedDocumentLogCursors(
+                            seed.bridge,
+                            seedReceipts.map(
+                                (receipt) =>
+                                    [
+                                        receipt.shardId,
+                                        receipt.checkpointLogId
+                                    ] as const
+                            ),
+                            'save-as-seed'
                         );
                     }
+                    const attachStartedAt = performance.now();
+                    // Set active asset before attaching so status, read-only, offline
+                    // limit, and catch-up callbacks during attach/finalize match it.
+                    // The catch block below calls _disconnectCurrent() on failure.
+                    this._activeAssetId = assetId;
+                    await this._attachLiveSession({
+                        assetId,
+                        token: attachCredentials.token,
+                        roomUrl: attachCredentials.roomUrl,
+                        bridge: seed.bridge,
+                        bootstrapMode: 'skip',
+                        ...(seededCheckpointLogId !== null
+                            ? { checkpointLogId: seededCheckpointLogId }
+                            : {}),
+                        connectedTimeoutMs: estimateCloudTransferTimeoutMs(
+                            seed.byteLength
+                        )
+                    });
+                    attachMs = performance.now() - attachStartedAt;
+                    if (mutatedShards.length > 0 && this._liveSession) {
+                        for (const shard of mutatedShards) {
+                            const prevBytes = previousShardBytesById.get(
+                                shard.documentId
+                            );
+                            const delta = prevBytes
+                                ? computeSaveAsShardDelta(
+                                      prevBytes,
+                                      shard.bytes
+                                  )
+                                : null;
+                            if (!delta) {
+                                continue;
+                            }
+                            const envelope = createSaveAsDeltaEnvelope(
+                                assetId,
+                                shard.documentId
+                            );
+                            if (
+                                typeof this._liveSession
+                                    .relayForwardedUpdate === 'function'
+                            ) {
+                                const relayed =
+                                    await this._liveSession.relayForwardedUpdate(
+                                        delta,
+                                        envelope,
+                                        shard.documentId
+                                    );
+                                if (!relayed) {
+                                    throw new Error(
+                                        `Failed to relay Save As delta for ${shard.documentId}`
+                                    );
+                                }
+                            } else if (
+                                typeof this._liveSession.sendForwardedUpdate ===
+                                'function'
+                            ) {
+                                this._liveSession.sendForwardedUpdate(
+                                    delta,
+                                    envelope,
+                                    shard.documentId
+                                );
+                            }
+                        }
+                    }
+                    const finalizeStartedAt = performance.now();
+                    await this._finalizePendingAsset(assetId, {
+                        shards: seed.shards,
+                        receipts: seedReceipts,
+                        glyphCount: seed.glyphCount
+                    });
+                    finalizeMs = performance.now() - finalizeStartedAt;
+                } catch (error) {
+                    this._disconnectCurrent();
+                    await this._abortPendingAsset(assetId).catch(
+                        (abortError) => {
+                            console.warn(
+                                '[CloudPlugin]',
+                                'Failed to abort pending cloud asset:',
+                                abortError
+                            );
+                        }
+                    );
+                    throw error;
+                } finally {
+                    seeder?.disconnect();
+                    seeder = null;
                 }
+
+                this._cacheAssetRole(assetId, asset.role);
+                void this._fetchAssetLimits(assetId);
+                this._finalizeCurrentFontAsSavedCloudAsset(assetId);
+                console.log('[CloudPlugin] saveAs phases', {
+                    captureEncodeMs: seed.captureEncodeMs,
+                    attachMs,
+                    finalizeMs,
+                    shardCount: seed.shards.length,
+                    byteLength: seed.byteLength
+                });
+
+                return assetId;
             }
-            const finalizeStartedAt = performance.now();
-            await this._finalizePendingAsset(assetId, {
-                shards: seed.shards,
-                receipts: seedReceipts,
-                glyphCount: seed.glyphCount
-            });
-            finalizeMs = performance.now() - finalizeStartedAt;
-        } catch (error) {
-            this._disconnectCurrent();
-            await this._abortPendingAsset(assetId).catch((abortError) => {
-                console.warn(
-                    '[CloudPlugin]',
-                    'Failed to abort pending cloud asset:',
-                    abortError
-                );
-            });
-            throw error;
-        } finally {
-            seeder?.disconnect();
-            seeder = null;
-        }
-
-        this._cacheAssetRole(assetId, asset.role);
-        void this._fetchAssetLimits(assetId);
-        this._finalizeCurrentFontAsSavedCloudAsset(assetId);
-        console.log('[CloudPlugin] saveAs phases', {
-            captureEncodeMs: seed.captureEncodeMs,
-            attachMs,
-            finalizeMs,
-            shardCount: seed.shards.length,
-            byteLength: seed.byteLength
         });
-
-        return assetId;
     }
 };

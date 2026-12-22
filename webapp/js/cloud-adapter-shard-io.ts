@@ -1069,12 +1069,26 @@ export const cloudAdapterShardIoMethods = {
         documentIds: string[],
         options?: CloudShardIoOptions
     ): Promise<Map<string, Uint8Array>> {
-        const batches = partitionPackItems(
-            documentIds,
-            () => SPARSE_ESTIMATED_BYTES_PER_GLYPH,
+        const maxItems = Math.min(
             options?.maxRequests ?? HYDRATE_BATCH_MAX_REQUESTS,
-            options?.maxBytes ?? HYDRATE_BATCH_MAX_BYTES
+            SEED_PACK_MAX_SHARDS
         );
+        const maxBytes = options?.maxBytes ?? HYDRATE_BATCH_MAX_BYTES;
+        const batches =
+            documentIds.length >= CLIENT_PACK_CONCURRENCY * 2
+                ? spreadPackItems(
+                      documentIds,
+                      () => SPARSE_ESTIMATED_BYTES_PER_GLYPH,
+                      maxItems,
+                      maxBytes,
+                      CLIENT_PACK_CONCURRENCY
+                  )
+                : partitionPackItems(
+                      documentIds,
+                      () => SPARSE_ESTIMATED_BYTES_PER_GLYPH,
+                      maxItems,
+                      maxBytes
+                  );
         const batchBytes = (batch: string[]) =>
             batch.length * SPARSE_ESTIMATED_BYTES_PER_GLYPH;
         const cursor = await assertAndInitShardIoCursor(
