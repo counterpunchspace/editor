@@ -95,7 +95,7 @@ If a contour runs the wrong way, a **QA** badge appears in the property panel. R
 
 ## Node snapping and axis constraints
 
-Node snapping is off by default; turn it on in **Editing View → View → Node Snapping**.
+Node snapping is off by default; turn it on in **Editing View → View → Snap to Nodes**.
 
 ![Dragging a node with Node Snapping enabled shows orange alignment guides and red close/join targets](images/node-snapping.webp)
 

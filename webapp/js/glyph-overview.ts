@@ -1116,7 +1116,7 @@ class GlyphOverview extends GlyphOverviewView {
     /**
      * Set the editing highlight on a specific glyph tile.
      * Optionally scrolls into view when the highlighted glyph changes, if
-     * Editing View → View → Scroll Overview to Active Glyph is enabled.
+     * Editing View → View → Follow Active Glyph in Overview is enabled.
      * Pass forceScroll after overview open/render so a glyph already marked
      * during URL edit-mode restore still scrolls once tiles exist.
      */

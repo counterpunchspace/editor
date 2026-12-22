@@ -38,8 +38,18 @@ describe('editor View menu', () => {
             /data-action="toggle-show-all-metrics"[^>]*aria-disabled="true"/
         );
         expect(html).toMatch(
+            /data-action="toggle-interpolation-deltas"[^>]*aria-disabled="true"/
+        );
+        expect(html).toMatch(
             /data-action="toggle-node-snapping"[^>]*aria-disabled="true"/
         );
+        expect(html).toContain('<span>Show Stack Preview</span>');
+        expect(html).toContain('<span>Show Guidelines</span>');
+        expect(html).toContain('<span>Show Foreground/Background</span>');
+        expect(html).toContain('<span>Show All Metrics</span>');
+        expect(html).toContain('<span>Show Interpolation Deltas</span>');
+        expect(html).toContain('<span>Snap to Nodes</span>');
+        expect(html).toContain('<span>Follow Active Glyph in Overview</span>');
         expect(html).not.toMatch(
             /data-action="toggle-follow-stack-scroll"[^>]*aria-disabled="true"/
         );
@@ -70,6 +80,9 @@ describe('editor View menu', () => {
         );
         expect(html).not.toMatch(
             /data-action="toggle-guidelines"[^>]*aria-disabled="true"/
+        );
+        expect(html).not.toMatch(
+            /data-action="toggle-interpolation-deltas"[^>]*aria-disabled="true"/
         );
         expect(html).not.toMatch(
             /data-action="toggle-node-snapping"[^>]*aria-disabled="true"/

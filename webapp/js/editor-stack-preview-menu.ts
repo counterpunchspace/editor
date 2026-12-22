@@ -104,12 +104,12 @@ export function createStackPreviewMenuHtml(): string {
             <div class="plugin-menu-separator"></div>
             <div class="plugin-menu-item${viewMenuItemClass(isEditMode)}" data-action="toggle-stack-preview" role="menuitemcheckbox" aria-checked="${stackPreviewActive}"${viewMenuItemDisabledAttr(isEditMode)} tabindex="-1">
                 <span class="plugin-menu-check material-symbols-outlined${stackPreviewActive ? '' : ' empty'}">${stackPreviewCheckmark}</span>
-                <span>Stack Preview</span>
+                <span>Show Stack Preview</span>
                 ${keyboardShortcutHtml('⌘⌥S', 'plugin-menu-shortcut')}
             </div>
             <div class="plugin-menu-item${viewMenuItemClass(isEditMode)}" data-action="toggle-guidelines" role="menuitemcheckbox" aria-checked="${guidelinesVisible}"${viewMenuItemDisabledAttr(isEditMode)} tabindex="-1">
                 <span class="plugin-menu-check material-symbols-outlined${guidelinesVisible ? '' : ' empty'}">${guidelinesCheckmark}</span>
-                <span>Guidelines</span>
+                <span>Show Guidelines</span>
                 ${keyboardShortcutHtml('⌘⌥G', 'plugin-menu-shortcut')}
             </div>
             <div class="plugin-menu-item${viewMenuItemClass(isEditMode)}" data-action="toggle-paired-drawing" role="menuitemcheckbox" aria-checked="${pairedDrawingVisible}"${viewMenuItemDisabledAttr(isEditMode)} tabindex="-1">
@@ -123,15 +123,15 @@ export function createStackPreviewMenuHtml(): string {
             </div>
             <div class="plugin-menu-item${viewMenuItemClass(isEditMode)}" data-action="toggle-interpolation-deltas" role="menuitemcheckbox" aria-checked="${interpolationDeltasVisible}"${viewMenuItemDisabledAttr(isEditMode)} tabindex="-1">
                 <span class="plugin-menu-check material-symbols-outlined${interpolationDeltasVisible ? '' : ' empty'}">${interpolationDeltasCheckmark}</span>
-                <span>Interpolation Deltas</span>
+                <span>Show Interpolation Deltas</span>
             </div>
             <div class="plugin-menu-item${viewMenuItemClass(isEditMode)}" data-action="toggle-node-snapping" role="menuitemcheckbox" aria-checked="${nodeSnapping}"${viewMenuItemDisabledAttr(isEditMode)} tabindex="-1">
                 <span class="plugin-menu-check material-symbols-outlined${nodeSnapping ? '' : ' empty'}">${nodeSnappingCheckmark}</span>
-                <span>Node Snapping</span>
+                <span>Snap to Nodes</span>
             </div>
             <div class="plugin-menu-item" data-action="toggle-follow-stack-scroll" role="menuitemcheckbox" aria-checked="${followStackScroll}" tabindex="-1">
                 <span class="plugin-menu-check material-symbols-outlined${followStackScroll ? '' : ' empty'}">${followStackCheckmark}</span>
-                <span>Scroll Overview to Active Glyph</span>
+                <span>Follow Active Glyph in Overview</span>
             </div>
         </div>
     `;

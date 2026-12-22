@@ -25,6 +25,6 @@ For two drawings to interpolate cleanly, they need **compatible outlines** — t
 
 ## Viewing interpolation deltas
 
-Turn on **View → Interpolation Deltas** in the Editor (off by default) to see how each axis and region moves a glyph away from its default drawing. Counterpunch draws faint tip-to-tail arrows starting from the default drawing’s positions for all on-curve and off-curve nodes, anchors, component reference points, and the advance width. Each variation-model delta is drawn as its own segment rather than collapsed into a single sum, so you can trace how individual axes and corner regions combine as you move sliders or edit drawings.
+Turn on **View → Show Interpolation Deltas** in the Editor (off by default) to see how each axis and region moves a glyph away from its default drawing. Counterpunch draws faint tip-to-tail arrows starting from the default drawing’s positions for all on-curve and off-curve nodes, anchors, component reference points, and the advance width. Each variation-model delta is drawn as its own segment rather than collapsed into a single sum, so you can trace how individual axes and corner regions combine as you move sliders or edit drawings.
 
 Next: [Drawing operations](05-drawing-operations.md) for free drawings and variations, [Designspace, stations and drawings](../type-design/01-designspace.md) for the full visual model, or the [Glossary](../reference/glossary.md).
