@@ -7,6 +7,7 @@
  */
 
 import { Logger } from './logger';
+import { registerRustDocBackend, type RustDocBackend } from './rust-doc-store';
 import init, * as wasmBindings from '../wasm-dist/babelfont_fontc_web';
 const {
     harfrust_create_font,
@@ -600,6 +601,7 @@ export async function ensureRustKernelReady(
             const exports = wasmUrl
                 ? await init({ module_or_path: wasmUrl })
                 : await init();
+            registerRustDocBackend(wasmBindings as unknown as RustDocBackend);
             const memory =
                 exports && typeof exports === 'object' && 'memory' in exports
                     ? exports.memory

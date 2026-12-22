@@ -518,4 +518,116 @@ describe('Linked-window local sparse hydration delegation', () => {
             engine.destroy();
         }
     });
+
+    test('materializeSnapshotFont does not redundantly call _patchGlyphFromYDoc per glyph during catalog sync', () => {
+        const orderedNames = Array.from({ length: 80 }, (_, i) =>
+            i === 0 ? '.notdef' : `g${i}`
+        );
+        const main = new PatchSyncEngine('win-main-perf');
+        const linked = new PatchSyncEngine('win-linked-perf');
+        try {
+            const fontJson = makeCatalogFontJson(orderedNames);
+            main.initFromJson(fontJson);
+            const shards = main.encodeDocumentSet();
+            linked.setFontJson({});
+            for (let i = 0; i < shards.length; i += 32) {
+                linked.applySnapshotBytes(shards.slice(i, i + 32));
+            }
+            const patchSpy = jest.spyOn(linked, '_patchGlyphFromYDoc');
+            const materialized = linked.materializeSnapshotFont();
+            expect(patchSpy).not.toHaveBeenCalled();
+            expect(materialized.glyphs.map((g) => g.name)).toEqual(
+                orderedNames
+            );
+        } finally {
+            main.destroy();
+            linked.destroy();
+        }
+    });
+
+    test('non-bootstrap webpack entries do not transitively import change-bridge-init, patch-sync-engine, or babelfont-model', () => {
+        const fs = require('fs');
+        const path = require('path');
+        const jsRoot = path.resolve(__dirname, '../js');
+        const forbidden = new Set([
+            'change-bridge-init.ts',
+            'patch-sync-engine.ts',
+            'babelfont-model.ts',
+            'rust-kernel.ts'
+        ]);
+        const resolveImport = (fromFile, spec) => {
+            if (!spec.startsWith('.')) return null;
+            const dir = path.dirname(fromFile);
+            for (const ext of ['.ts', '.js', '/index.ts', '/index.js', '']) {
+                const candidate = path.resolve(dir, spec + ext);
+                if (
+                    fs.existsSync(candidate) &&
+                    fs.statSync(candidate).isFile()
+                ) {
+                    return candidate;
+                }
+            }
+            return null;
+        };
+        const extractValueImports = (src) => {
+            const specs = [];
+            let buf = '';
+            let inStmt = false;
+            for (const line of src.split('\n')) {
+                const trimmed = line.trim();
+                if (!inStmt && /^(import|export)\b/.test(trimmed)) {
+                    buf = trimmed;
+                    inStmt = true;
+                } else if (inStmt) {
+                    buf += ' ' + trimmed;
+                }
+                if (inStmt && (buf.includes(';') || /['"]\s*$/.test(buf))) {
+                    inStmt = false;
+                    if (!/^(import|export)\s+type\b/.test(buf)) {
+                        const match = buf.match(
+                            /(?:from\s+|import\s+)['"]([^'"]+)['"]/
+                        );
+                        if (match) specs.push(match[1]);
+                    }
+                    buf = '';
+                }
+            }
+            return specs;
+        };
+        for (const entry of [
+            'glyph-overview.ts',
+            'find-glyph-dialog.ts',
+            'overview-view.ts',
+            'translations.ts'
+        ]) {
+            const start = path.join(jsRoot, entry);
+            const queue = [[start]];
+            const seen = new Set([start]);
+            const violations = [];
+            while (queue.length > 0) {
+                const chain = queue.shift();
+                const current = chain[chain.length - 1];
+                const rel = path.relative(jsRoot, current).replace(/\\/g, '/');
+                if (forbidden.has(rel)) {
+                    violations.push(
+                        chain
+                            .map((f) =>
+                                path.relative(jsRoot, f).replace(/\\/g, '/')
+                            )
+                            .join(' -> ')
+                    );
+                    continue;
+                }
+                const src = fs.readFileSync(current, 'utf8');
+                for (const spec of extractValueImports(src)) {
+                    const next = resolveImport(current, spec);
+                    if (next && !seen.has(next)) {
+                        seen.add(next);
+                        queue.push([...chain, next]);
+                    }
+                }
+            }
+            expect(violations).toEqual([]);
+        }
+    });
 });

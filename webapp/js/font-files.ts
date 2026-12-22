@@ -1169,6 +1169,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         try {
             if (isLinkedPeerSnapshotSearch(window.location.search)) {
+                beginLoadingCursor();
                 const plugin = pluginId
                     ? (pluginRegistry.get(pluginId) ?? null)
                     : (pluginRegistry.get('disk') ??

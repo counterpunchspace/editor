@@ -7250,7 +7250,10 @@ export class PatchSyncEngine {
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
-            this._applyEncodedShards(shards);
+            this._withGlyphEvictionSuspended(
+                () => this._applyEncodedShards(shards),
+                PatchSyncEngine.MAX_LIVE_GLYPH_DOCS
+            );
         } finally {
             this._popApplyKind();
         }
@@ -14323,7 +14326,9 @@ export class PatchSyncEngine {
         const nextTopLevelKeys = this._logicalTopLevelKeys();
         for (const key of nextTopLevelKeys) {
             if (key === 'glyphs' || key === 'glyphOrder') continue;
-            this._syncTopLevelFontKeyFromYDoc(key);
+            this._syncTopLevelFontKeyFromYDoc(key, {
+                skipGlyphMaterialization: true
+            });
         }
         for (const key of Object.keys(fontRecord)) {
             if (key === 'glyphs' || key === 'glyphOrder') continue;
@@ -14944,7 +14949,10 @@ export class PatchSyncEngine {
         }
         return true;
     }
-    private _syncTopLevelFontKeyFromYDoc(key: string): boolean {
+    private _syncTopLevelFontKeyFromYDoc(
+        key: string,
+        options?: { skipGlyphMaterialization?: boolean }
+    ): boolean {
         if (!this._docView()) return false;
         if (key === 'glyphOrder') {
             const fontRecord = this._docView() as Record<string, unknown>;
@@ -15052,44 +15060,51 @@ export class PatchSyncEngine {
             this._dropDeletedGlyphNamesFromIndex();
             const aliasedNames = this._aliasResidentGlyphNamesFromCatalog();
             if (aliasedNames.length > 0) catalogMutatedGlyphs = true;
-            const namesToMaterialize = new Set<string>(aliasedNames);
-            const liveCatalog = catalogFromCoreJson(fontRecord)?.glyphCatalog;
-            if (liveCatalog && Array.isArray(fontRecord.glyphs)) {
-                const modeledIds = new Set<string>();
-                for (const g of fontRecord.glyphs as Array<
-                    Record<string, unknown>
-                >) {
-                    if (typeof g?.id === 'string' && g.id) modeledIds.add(g.id);
-                }
-                for (const [name, id] of this._glyphIdByName) {
-                    if (
-                        !modeledIds.has(id) &&
-                        !isCatalogTombstone(liveCatalog, id)
-                    ) {
-                        const shard = this._glyphShards.get(id);
+            if (options?.skipGlyphMaterialization !== true) {
+                const namesToMaterialize = new Set<string>(aliasedNames);
+                const liveCatalog =
+                    catalogFromCoreJson(fontRecord)?.glyphCatalog;
+                if (liveCatalog && Array.isArray(fontRecord.glyphs)) {
+                    const modeledIds = new Set<string>();
+                    for (const g of fontRecord.glyphs as Array<
+                        Record<string, unknown>
+                    >) {
+                        if (typeof g?.id === 'string' && g.id)
+                            modeledIds.add(g.id);
+                    }
+                    for (const [name, id] of this._glyphIdByName) {
                         if (
-                            shard &&
-                            (shard.kind === 'dormant' ||
-                                shard.doc.getMap('glyph').size > 0)
+                            !modeledIds.has(id) &&
+                            !isCatalogTombstone(liveCatalog, id)
                         ) {
-                            namesToMaterialize.add(name);
+                            const shard = this._glyphShards.get(id);
+                            if (
+                                shard &&
+                                (shard.kind === 'dormant' ||
+                                    shard.doc.getMap('glyph').size > 0)
+                            ) {
+                                namesToMaterialize.add(name);
+                            }
                         }
                     }
                 }
-            }
-            for (const materializeName of namesToMaterialize) {
-                const materializeId = this._glyphIdByName.get(materializeName);
-                const existingGlyph = Array.isArray(fontRecord.glyphs)
-                    ? (
-                          fontRecord.glyphs as Array<Record<string, unknown>>
-                      ).find((g) => g?.name === materializeName)
-                    : undefined;
-                if (
-                    materializeId &&
-                    (!existingGlyph || existingGlyph.id !== materializeId)
-                ) {
-                    this._patchGlyphFromYDoc(materializeName);
-                    catalogMutatedGlyphs = true;
+                for (const materializeName of namesToMaterialize) {
+                    const materializeId =
+                        this._glyphIdByName.get(materializeName);
+                    const existingGlyph = Array.isArray(fontRecord.glyphs)
+                        ? (
+                              fontRecord.glyphs as Array<
+                                  Record<string, unknown>
+                              >
+                          ).find((g) => g?.name === materializeName)
+                        : undefined;
+                    if (
+                        materializeId &&
+                        (!existingGlyph || existingGlyph.id !== materializeId)
+                    ) {
+                        this._patchGlyphFromYDoc(materializeName);
+                        catalogMutatedGlyphs = true;
+                    }
                 }
             }
             // Checkpoint and live font-core applies both land here. The
@@ -21038,6 +21053,7 @@ export class PatchSyncEngine {
             if (stationId && stationName)
                 stationNameById.set(stationId, stationName);
         }
+        const isRustDoc = getRustDocHandle(fontJson) !== null;
         const glyphs = Array.isArray(fontJson.glyphs)
             ? (fontJson.glyphs as Unsafe[])
             : [];
@@ -21048,11 +21064,19 @@ export class PatchSyncEngine {
                 : [];
             for (const drawing of drawings) {
                 if (!isPlainRecord(drawing)) continue;
-                if (drawing.height === undefined) delete drawing.height;
-                if (drawing.vertWidth === undefined) delete drawing.vertWidth;
+                if (!isRustDoc) {
+                    if ('height' in drawing && drawing.height === undefined)
+                        delete drawing.height;
+                    if (
+                        'vertWidth' in drawing &&
+                        drawing.vertWidth === undefined
+                    )
+                        delete drawing.vertWidth;
+                    if ('name' in drawing && drawing.name === undefined)
+                        delete drawing.name;
+                }
                 if (drawing.isInterpolated === false)
                     delete drawing.isInterpolated;
-                if (drawing.name === undefined) delete drawing.name;
                 const station = drawing.master;
                 if (
                     !isPlainRecord(station) ||

@@ -53,7 +53,21 @@ export type RustDocBackend = typeof webWasm & {
     doc_is_sandbox_write_guard_active?(): boolean;
 };
 
+const RUST_DOC_BACKEND_GLOBAL = Symbol.for('counterpunch.rustDocBackend');
 let cachedBackend: RustDocBackend | null = null;
+
+/**
+ * Publish the initialized browser WASM backend on `globalThis` so separate
+ * webpack entry bundles (such as `glyph-overview.js` and `find-glyph-dialog.js`)
+ * share the single live `RustDocStore` instance initialized by `bootstrap.js`.
+ */
+export function registerRustDocBackend(backend: RustDocBackend): void {
+    cachedBackend = backend;
+    if (!isNodeRuntime() && typeof globalThis !== 'undefined') {
+        (globalThis as Record<symbol, unknown>)[RUST_DOC_BACKEND_GLOBAL] =
+            backend;
+    }
+}
 
 function isNodeRuntime(): boolean {
     return (
@@ -81,6 +95,15 @@ export function isRustDocReady(): boolean {
 }
 
 export function getRustDocBackend(): RustDocBackend {
+    if (!isNodeRuntime() && typeof globalThis !== 'undefined') {
+        const shared = (globalThis as Record<symbol, unknown>)[
+            RUST_DOC_BACKEND_GLOBAL
+        ] as RustDocBackend | undefined;
+        if (shared && typeof shared.doc_open_json === 'function') {
+            cachedBackend = shared;
+            return shared;
+        }
+    }
     if (cachedBackend) return cachedBackend;
     if (
         isNodeRuntime() &&

@@ -18,6 +18,7 @@ import {
 import { recordCollabTrace } from './collab-trace';
 import { unwrapRustDocProxiesForStructuredClone } from './rust-doc-store';
 import { Logger } from './logger';
+import { endLoadingCursor } from './loading-cursor';
 import APP_SETTINGS from './settings';
 import {
     LivePreviewThrottle,
@@ -995,6 +996,9 @@ export class WindowSync {
         }
         if (error) {
             this._fullStateBootstrap = { kind: 'failed', error };
+            if (prev.kind === 'requested' || prev.kind === 'receiving') {
+                endLoadingCursor();
+            }
             reject?.(error);
             return;
         }
@@ -2945,10 +2949,15 @@ export class WindowSync {
                 }
                 // Packets that waited for a document the snapshot loaded.
                 this.drainDeltasHeldUntilLoaded();
+                let dispatchedResidentSnapshot = false;
                 try {
                     const fontData = this._bridge.materializeSnapshotFont?.();
-                    if (fontData) this._residentSnapshotConsumer?.(fontData);
+                    if (fontData && this._residentSnapshotConsumer) {
+                        dispatchedResidentSnapshot = true;
+                        this._residentSnapshotConsumer(fontData);
+                    }
                 } catch (error) {
+                    if (!dispatchedResidentSnapshot) endLoadingCursor();
                     this._failFullStateTransfer(toError(error));
                     return;
                 }

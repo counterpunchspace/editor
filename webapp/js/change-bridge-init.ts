@@ -1,4 +1,5 @@
 import { ensureRustKernelReady } from './rust-kernel';
+import { endLoadingCursor } from './loading-cursor';
 import { NON_COMPILING_EDIT_TYPES } from './compiled-edit-funnel';
 import {
     getRustDocHandle,
@@ -4234,6 +4235,7 @@ window.addEventListener('linkedWindowPeerOpen', (event: Event) => {
         } catch (error) {
             linkedPeerBootstrapActive = false;
             linkedPeerOpenDetail = null;
+            endLoadingCursor();
             failBridgeInitialization(error);
         }
     };
@@ -4244,6 +4246,7 @@ window.addEventListener('linkedWindowPeerOpen', (event: Event) => {
             (error) => {
                 linkedPeerBootstrapActive = false;
                 linkedPeerOpenDetail = null;
+                endLoadingCursor();
                 failBridgeInitialization(error);
             }
         );

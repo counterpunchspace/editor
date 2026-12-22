@@ -37,6 +37,7 @@ import {
     type FontDiffApplyBridge
 } from './font-diff/font-diff-apply';
 import type { FontDiff } from './font-diff/font-diff-model';
+import { StagedFontWorkspace } from './font-diff/staged-font-workspace';
 import {
     closeRustDoc,
     copyRustDoc,
@@ -971,7 +972,8 @@ class AIAssistant {
                 streamRound: (...args) => this.streamRound(...args)
             },
             allowEdits:
-                localStorage.getItem('assistantAllowFontEdits') === 'true'
+                localStorage.getItem('assistantAllowFontEdits') === 'true',
+            createStagedWorkspace: () => new StagedFontWorkspace()
         });
         this.session.on('streaming-changed', ({ streaming }) => {
             if (streaming) {
@@ -1249,7 +1251,7 @@ class AIAssistant {
     private getActiveWorkspaceFont(session?: AssistantChatSession): any {
         const activeSession = session ?? this.session;
         return (
-            activeSession.stagedWorkspace.getActiveWorkFont() ??
+            activeSession.stagedWorkspace?.getActiveWorkFont() ??
             (window as any).currentFontModel
         );
     }
@@ -1297,7 +1299,7 @@ class AIAssistant {
 
     private async handleEditToggleClick(): Promise<void> {
         const nextAllowed = !this.allowFontEdits;
-        if (nextAllowed && this.session.stagedWorkspace.hasStagedChanges()) {
+        if (nextAllowed && this.session.stagedWorkspace?.hasStagedChanges()) {
             const choice = await this.promptStagedChangesBeforeLiveEdits();
             if (choice === 'cancel') return;
             if (choice === 'apply') {
@@ -1597,11 +1599,12 @@ class AIAssistant {
         const live = this.getLiveFontHandle();
         const bridge = (window as any).patchSyncEngine as
             FontDiffApplyBridge | undefined;
-        if (!live || !bridge) return false;
+        const workspace = session.stagedWorkspace;
+        if (!live || !bridge || !workspace) return false;
         const label =
             session.activePromptContext?.historySummary || 'Assistant changes';
-        const diffBeforeApply = session.stagedWorkspace.getCumulativeDiff();
-        const result = session.stagedWorkspace.applyToLive({
+        const diffBeforeApply = workspace.getCumulativeDiff();
+        const result = workspace.applyToLive({
             label,
             liveHandle: live.handle,
             bridge,
@@ -1621,7 +1624,7 @@ class AIAssistant {
             this.updateStagedChangesIndicator();
             return true;
         }
-        const diff = session.stagedWorkspace.getCumulativeDiff();
+        const diff = workspace.getCumulativeDiff();
         if (diff && !diff.isEmpty) {
             openFontDiffPanel({
                 diff,
@@ -1641,13 +1644,15 @@ class AIAssistant {
     private updateStagedChangesIndicator(): void {
         const dot = document.getElementById('assistant-staged-dot');
         if (!dot) return;
-        dot.hidden = !this.session.stagedWorkspace.hasStagedChanges();
+        dot.hidden = !(
+            this.session.stagedWorkspace?.hasStagedChanges() ?? false
+        );
     }
 
     private discardStagedWorkspace(session: AssistantChatSession): void {
         this.markSessionDiffCards(session, 'discarded');
         this.clearSessionTurnState(session);
-        session.stagedWorkspace.discard();
+        session.stagedWorkspace?.discard();
         this.compiledFontCache.clear();
         this.updateStagedChangesIndicator();
     }
@@ -1656,15 +1661,17 @@ class AIAssistant {
         const beforeTurnEntry = this.activeTurnBeforeHandle.get(session);
         if (beforeTurnEntry == null) return;
         this.activeTurnBeforeHandle.delete(session);
-        if (session.stagedWorkspace.getState().kind !== 'active') {
+        const workspace = session.stagedWorkspace;
+        if (!workspace || workspace.getState().kind !== 'active') {
             closeRustDoc(beforeTurnEntry.handle);
             this.updateStagedChangesIndicator();
             return;
         }
-        const { turnDiff, cumulativeDiff } =
-            session.stagedWorkspace.finishTurnSnapshot(beforeTurnEntry.handle);
+        const { turnDiff, cumulativeDiff } = workspace.finishTurnSnapshot(
+            beforeTurnEntry.handle
+        );
         if (cumulativeDiff.isEmpty) {
-            session.stagedWorkspace.discard();
+            workspace.discard();
             this.compiledFontCache.clear();
             if ((this.activeTurnDiffCards.get(session) ?? []).length > 0) {
                 this.markSessionDiffCards(session, 'discarded');
@@ -1676,9 +1683,7 @@ class AIAssistant {
         if (turnDiff.isEmpty) return;
 
         const live = this.getLiveFontHandle();
-        const conflicts = live
-            ? session.stagedWorkspace.checkConflicts(live.handle)
-            : [];
+        const conflicts = live ? workspace.checkConflicts(live.handle) : [];
         const cardItem: ChatFontDiffItem = {
             kind: 'font-diff',
             diff: cumulativeDiff,
@@ -1686,11 +1691,10 @@ class AIAssistant {
             conflicts,
             onInspect: (initialItemId?: string) => {
                 const latestDiff =
-                    session.stagedWorkspace.getCumulativeDiff() ??
-                    cumulativeDiff;
+                    workspace.getCumulativeDiff() ?? cumulativeDiff;
                 const latestLive = this.getLiveFontHandle();
                 const latestConflicts = latestLive
-                    ? session.stagedWorkspace.checkConflicts(latestLive.handle)
+                    ? workspace.checkConflicts(latestLive.handle)
                     : conflicts;
                 openFontDiffPanel({
                     diff: latestDiff,
@@ -3059,7 +3063,7 @@ def classify_glyph(glyph):
                     : 'No fonts found in any available storage plugin.';
             }
             case 'open_font': {
-                if (session.stagedWorkspace.hasStagedChanges()) {
+                if (session.stagedWorkspace?.hasStagedChanges()) {
                     session.stagedWorkspace.hibernate();
                 }
                 this.compiledFontCache.clear();
@@ -3166,8 +3170,13 @@ def classify_glyph(glyph):
                 const liveForSandbox = !promptContext.allowFontEdits
                     ? this.getLiveFontHandle()
                     : null;
-                if (!promptContext.allowFontEdits && liveForSandbox) {
-                    if (session.stagedWorkspace.getState().kind === 'idle') {
+                const sandboxWorkspace = session.stagedWorkspace;
+                if (
+                    !promptContext.allowFontEdits &&
+                    liveForSandbox &&
+                    sandboxWorkspace
+                ) {
+                    if (sandboxWorkspace.getState().kind === 'idle') {
                         const fm = (window as any).fontManager;
                         if (
                             (fm?.usesLocalSparseHydration?.() ??
@@ -3179,13 +3188,9 @@ def classify_glyph(glyph):
                     }
                     const live = this.getLiveFontHandle() ?? liveForSandbox;
                     const { workHandle, workFont } =
-                        session.stagedWorkspace.ensureActive(
-                            live.handle,
-                            live.fontId
-                        );
+                        sandboxWorkspace.ensureActive(live.handle, live.fontId);
                     if (!this.activeTurnBeforeHandle.has(session)) {
-                        const turnHandle =
-                            session.stagedWorkspace.beginTurnSnapshot();
+                        const turnHandle = sandboxWorkspace.beginTurnSnapshot();
                         this.activeTurnBeforeHandle.set(session, {
                             handle: turnHandle,
                             token: retainRustDocHandle(turnHandle)
@@ -3957,9 +3962,9 @@ if '_assistant_output_buffer' in dir():
                 // from the workspace's RustDoc copy so the assistant verifies
                 // its own staged edits without knowing it is sandboxed.
                 const stagedWorkFont =
-                    session.stagedWorkspace.getActiveWorkFont();
+                    session.stagedWorkspace?.getActiveWorkFont() ?? null;
                 const stagedWorkHandle =
-                    session.stagedWorkspace.getActiveWorkHandle();
+                    session.stagedWorkspace?.getActiveWorkHandle() ?? null;
                 if (stagedWorkFont && stagedWorkHandle != null) {
                     const compileOpts: { subsetGlyphs?: string[] } = {};
                     if (subsetTarget) {
@@ -3985,7 +3990,8 @@ if '_assistant_output_buffer' in dir():
                         bytes,
                         sourceHandle: stagedWorkHandle,
                         baseHandle:
-                            session.stagedWorkspace.getActiveBaseHandle(),
+                            session.stagedWorkspace?.getActiveBaseHandle() ??
+                            null,
                         subsetGlyphs: compileOpts.subsetGlyphs,
                         text:
                             typeof args.text === 'string'
@@ -4177,7 +4183,7 @@ if '_assistant_output_buffer' in dir():
                 let baseBytes: Uint8Array | null = null;
                 const baseHandle =
                     cached?.baseHandle ??
-                    session.stagedWorkspace.getActiveBaseHandle() ??
+                    session.stagedWorkspace?.getActiveBaseHandle() ??
                     this.livePromptBaseHandle?.handle ??
                     null;
                 if (baseHandle != null) {

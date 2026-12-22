@@ -18,7 +18,7 @@ import type {
 } from './python-target';
 import type { FontDiffConflict } from '../font-diff/font-diff-apply';
 import type { FontDiff } from '../font-diff/font-diff-model';
-import { StagedFontWorkspace } from '../font-diff/staged-font-workspace';
+import type { StagedFontWorkspace } from '../font-diff/staged-font-workspace';
 
 const console = new Logger('AssistantChat');
 
@@ -182,6 +182,8 @@ export type AssistantChatSessionOptions = {
     target?: PythonDocumentTarget | null;
     /** Initial state of the session's edit toggle. */
     allowEdits?: boolean;
+    /** Factory for the per-chat speculative font workspace (main Assistant only). */
+    createStagedWorkspace?: () => StagedFontWorkspace;
 };
 
 type SessionSnapshot = {
@@ -270,7 +272,8 @@ export class AssistantChatSession {
     /** The session's edit toggle; the profile turns it into permissions. */
     allowEdits: boolean;
     /** Per-chat speculative font workspace (hibernated on chat switch, discarded on reset). */
-    readonly stagedWorkspace = new StagedFontWorkspace();
+    readonly stagedWorkspace: StagedFontWorkspace | null;
+    private readonly createStagedWorkspace: (() => StagedFontWorkspace) | null;
     /** Final assistant replies, for memory accounting. */
     messages: Array<{ role: string; content: string }> = [];
     /** The committed model conversation (updated when a turn ends). */
@@ -313,6 +316,8 @@ export class AssistantChatSession {
         this.host = options.host;
         this.target = options.target ?? null;
         this.allowEdits = options.allowEdits ?? false;
+        this.createStagedWorkspace = options.createStagedWorkspace ?? null;
+        this.stagedWorkspace = this.createStagedWorkspace?.() ?? null;
         this.unsubscribeTarget =
             this.target?.onDidChange((state) =>
                 this.noteDocumentRevision(state.revision)
@@ -838,7 +843,7 @@ export class AssistantChatSession {
     /** Stop and forget the conversation (New Chat). */
     reset(): void {
         this.stop();
-        this.stagedWorkspace.discard();
+        this.stagedWorkspace?.discard();
         this.generation++;
         this.activePromptContext = null;
         this.promptPermissions = null;
@@ -878,7 +883,10 @@ export class AssistantChatSession {
             host: overrides.host ?? this.host,
             target:
                 overrides.target !== undefined ? overrides.target : this.target,
-            allowEdits: this.allowEdits
+            allowEdits: this.allowEdits,
+            ...(this.createStagedWorkspace
+                ? { createStagedWorkspace: this.createStagedWorkspace }
+                : {})
         });
         const snapshot: SessionSnapshot = JSON.parse(
             JSON.stringify({
