@@ -2478,6 +2478,86 @@ export function hydrateLocalGlyphsBatchInRust(
     return decodeHydratedGlyphShardBatch(handle, packed);
 }
 
+export interface HydratedCloudGlyphBatchEntry {
+    glyphId: string;
+    storedName: string | null;
+    syncRevision: string | null;
+    isEmpty: boolean;
+    ok: boolean;
+}
+
+/**
+ * Batch cloud glyph hydration: sends all `(glyphId, yjsBytes)` shards into
+ * `counterpunch-core` in one WASM call, decodes + validates drawing geometry
+ * in Rust, upserts directly into `DOC_STORE[handle]`, aligns glyph order once,
+ * and returns dormant shard metadata without allocating throwaway JS `Y.Doc`s.
+ */
+export function hydrateCloudGlyphsBatchInRust(
+    handle: number,
+    shards: ReadonlyArray<{ glyphId: string; bytes: Uint8Array }>
+): HydratedCloudGlyphBatchEntry[] | null {
+    const backend = getRustDocBackend() as unknown as {
+        ydoc_hydrate_cloud_glyphs_batch?: (
+            h: number,
+            packed: Uint8Array
+        ) => string;
+    };
+    if (typeof backend.ydoc_hydrate_cloud_glyphs_batch !== 'function') {
+        return null;
+    }
+    const encoder = new TextEncoder();
+    const encodedIds: Uint8Array[] = new Array(shards.length);
+    let totalBytes = 4;
+    for (let i = 0; i < shards.length; i++) {
+        const idBytes = encoder.encode(shards[i]!.glyphId);
+        encodedIds[i] = idBytes;
+        totalBytes += 4 + idBytes.byteLength + 4 + shards[i]!.bytes.byteLength;
+    }
+    const packed = new Uint8Array(totalBytes);
+    const view = new DataView(
+        packed.buffer,
+        packed.byteOffset,
+        packed.byteLength
+    );
+    let offset = 0;
+    view.setUint32(offset, shards.length, true);
+    offset += 4;
+    for (let i = 0; i < shards.length; i++) {
+        const idBytes = encodedIds[i]!;
+        const bytes = shards[i]!.bytes;
+        view.setUint32(offset, idBytes.byteLength, true);
+        offset += 4;
+        packed.set(idBytes, offset);
+        offset += idBytes.byteLength;
+        view.setUint32(offset, bytes.byteLength, true);
+        offset += 4;
+        packed.set(bytes, offset);
+        offset += bytes.byteLength;
+    }
+    const rawJson = backend.ydoc_hydrate_cloud_glyphs_batch(handle, packed);
+    glyphReadWindows.delete(handle);
+    return JSON.parse(rawJson) as HydratedCloudGlyphBatchEntry[];
+}
+
+/**
+ * Build a canonical Room Layout 2 seed document set from `DOC_STORE[handle]`
+ * via shared `counterpunch-core::ydoc::CloudRoomState::seed_from_font_json`.
+ */
+export function seedDocumentSetFromRustDocInRust(
+    handle: number
+): Array<{ documentId: string; bytes: Uint8Array }> | null {
+    const backend = getRustDocBackend() as unknown as {
+        ydoc_seed_document_set_from_rust_doc?: (h: number) => Uint8Array;
+    };
+    if (typeof backend.ydoc_seed_document_set_from_rust_doc !== 'function') {
+        return null;
+    }
+    const packed = backend.ydoc_seed_document_set_from_rust_doc(handle);
+    return decodeHydratedGlyphShardBatch(handle, packed).map(
+        ({ glyphId: documentId, bytes }) => ({ documentId, bytes })
+    );
+}
+
 /**
  * Lock-free shared-memory hydration: reads requested glyphs directly from
  * `SHARED_WORKER_FONT` in shared WASM memory with zero `requestGlyphsJsonBatch`

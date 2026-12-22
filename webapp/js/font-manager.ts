@@ -5084,9 +5084,16 @@ class FontManager {
                         if (fallbackSubsetGlyphs.length > 0)
                             glyphsToInclude = fallbackSubsetGlyphs;
                         else {
-                            return skipEditingCompile(
-                                'Skipping editing font compile without subset glyphs'
-                            );
+                            const defaultStartupGlyphs =
+                                this.deriveCachedSubsetGlyphsFromText(
+                                    'Hamburgevons'
+                                );
+                            if (defaultStartupGlyphs.length > 0)
+                                glyphsToInclude = defaultStartupGlyphs;
+                            else
+                                return skipEditingCompile(
+                                    'Skipping editing font compile without subset glyphs'
+                                );
                         }
                     }
                 }

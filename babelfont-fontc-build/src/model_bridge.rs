@@ -2262,6 +2262,93 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
     Ok(pack_hydrated_glyph_shards(encoded_shards))
 }
 
+/// Batch cloud glyph hydration: unpacks `[count: u32 LE, (idLen: u32 LE, idUtf8,
+/// bytesLen: u32 LE, bytes)...]`, decodes each `glyph:<id>` Yjs v1 update in
+/// Rust via `counterpunch_core::ydoc::decode_cloud_glyph_shard_for_hydrate`
+/// (validating drawing geometry completeness), upserts directly into
+/// `DOC_STORE[handle]`, aligns glyph order once, and returns JSON metadata
+/// `[{ glyphId, storedName, syncRevision, isEmpty, ok }]` so `PatchSyncEngine`
+/// can register them directly as dormant shards without allocating 1,000+
+/// throwaway JS `Y.Doc` wrappers.
+#[wasm_bindgen]
+pub fn ydoc_hydrate_cloud_glyphs_batch(handle: u32, packed: &[u8]) -> Result<String, JsValue> {
+    if packed.len() < 4 {
+        return Ok("[]".to_string());
+    }
+    let count = u32::from_le_bytes(packed[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4usize;
+    let mut results: Vec<serde_json::Value> = Vec::with_capacity(count);
+    let mut decoded_glyphs: Vec<serde_json::Value> = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        if pos + 4 > packed.len() {
+            return Err(JsValue::from_str("Truncated cloud glyph batch header"));
+        }
+        let id_len = u32::from_le_bytes(packed[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + id_len + 4 > packed.len() {
+            return Err(JsValue::from_str("Truncated cloud glyph batch id"));
+        }
+        let glyph_id = std::str::from_utf8(&packed[pos..pos + id_len])
+            .map_err(err_to_js)?
+            .to_string();
+        pos += id_len;
+        let bytes_len = u32::from_le_bytes(packed[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + bytes_len > packed.len() {
+            return Err(JsValue::from_str("Truncated cloud glyph batch bytes"));
+        }
+        let bytes = &packed[pos..pos + bytes_len];
+        pos += bytes_len;
+
+        match counterpunch_core::ydoc::decode_cloud_glyph_shard_for_hydrate(&glyph_id, bytes) {
+            Ok(hydrated) => {
+                if let Some(glyph_json) = hydrated.glyph_json {
+                    decoded_glyphs.push(glyph_json);
+                }
+                results.push(serde_json::json!({
+                    "glyphId": hydrated.glyph_id,
+                    "storedName": hydrated.stored_name,
+                    "syncRevision": hydrated.sync_revision,
+                    "isEmpty": hydrated.is_empty,
+                    "ok": true,
+                }));
+            }
+            Err(_) => {
+                results.push(serde_json::json!({
+                    "glyphId": glyph_id,
+                    "ok": false,
+                }));
+            }
+        }
+    }
+
+    if !decoded_glyphs.is_empty() {
+        with_doc_mut(handle, |doc| {
+            for glyph_val in decoded_glyphs {
+                doc.upsert_glyph(glyph_val);
+            }
+            doc.align_glyphs_to_glyph_order();
+        });
+    }
+
+    to_json_js(&results)
+}
+
+/// Build a canonical Room Layout 2 seed document set directly from `DOC_STORE[handle]`
+/// via shared `counterpunch_core::ydoc::CloudRoomState::seed_from_font_json`,
+/// returning packed `[count: u32 LE, (idLen: u32 LE, idUtf8, bytesLen: u32 LE, bytes)...]`.
+#[wasm_bindgen]
+pub fn ydoc_seed_document_set_from_rust_doc(handle: u32) -> Result<Vec<u8>, JsValue> {
+    let raw_json = doc_to_json_str(handle).map_err(err_to_js)?;
+    let mut font_val: serde_json::Value = from_json_js(&raw_json)?;
+    drop(raw_json);
+    let (_state, shards) =
+        counterpunch_core::ydoc::CloudRoomState::seed_from_font_json(&mut font_val, None)
+            .map_err(err_to_js)?;
+    Ok(pack_hydrated_glyph_shards(shards))
+}
+
 #[wasm_bindgen]
 pub fn doc_compile(handle: u32, options_json: &str) -> Result<Vec<u8>, JsValue> {
     let opts: CompileOptionsJs = if options_json.trim().is_empty() {

@@ -227,18 +227,66 @@ impl CloudRoomState {
     /// Hydrate a `CloudRoomState` and `babelfont::Font` from a set of
     /// `(shard_id, yjs_v1_update_bytes)` pairs.
     pub fn from_document_set(documents: &[(&str, &[u8])]) -> CoreResult<(Self, Font)> {
-        let mut docs: HashMap<String, Doc> = HashMap::new();
+        let mut grouped: HashMap<&str, Vec<&[u8]>> = HashMap::new();
         for &(doc_id, bytes) in documents {
             if doc_id == "font-deps" {
                 continue;
             }
-            let doc = docs.entry(doc_id.to_string()).or_insert_with(Doc::new);
-            if !bytes.is_empty() {
-                let mut txn = doc.transact_mut();
-                let update = Update::decode_v1(bytes).map_err(|e| {
-                    CoreError::Hydration(format!("Failed to decode Yjs update for {doc_id}: {e}"))
-                })?;
-                txn.apply_update(update);
+            grouped.entry(doc_id).or_default().push(bytes);
+        }
+
+        let entries: Vec<(&str, Vec<&[u8]>)> = grouped.into_iter().collect();
+        let decode_one = |doc_id: &str, chunks: &[&[u8]]| -> CoreResult<(String, Doc)> {
+            let doc = Doc::new();
+            for &bytes in chunks {
+                if !bytes.is_empty() {
+                    let mut txn = doc.transact_mut();
+                    let update = Update::decode_v1(bytes).map_err(|e| {
+                        CoreError::Hydration(format!(
+                            "Failed to decode Yjs update for {doc_id}: {e}"
+                        ))
+                    })?;
+                    txn.apply_update(update);
+                }
+            }
+            Ok((doc_id.to_string(), doc))
+        };
+
+        let mut docs: HashMap<String, Doc> = HashMap::with_capacity(entries.len());
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        if threads > 1 && entries.len() >= 32 {
+            let chunk_size = (entries.len() + threads - 1) / threads;
+            let partial: CoreResult<Vec<Vec<(String, Doc)>>> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for slice in entries.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(slice.len());
+                        for (doc_id, chunks) in slice {
+                            out.push(decode_one(doc_id, chunks)?);
+                        }
+                        Ok::<_, CoreError>(out)
+                    }));
+                }
+                let mut results = Vec::with_capacity(handles.len());
+                for h in handles {
+                    results.push(h.join().map_err(|_| {
+                        CoreError::Hydration("Parallel Yjs decode thread panicked".into())
+                    })??);
+                }
+                Ok(results)
+            });
+            for batch in partial? {
+                for (doc_id, doc) in batch {
+                    docs.insert(doc_id, doc);
+                }
+            }
+        } else {
+            for (doc_id, chunks) in &entries {
+                let (id, doc) = decode_one(doc_id, chunks)?;
+                docs.insert(id, doc);
             }
         }
 
@@ -254,6 +302,290 @@ impl CloudRoomState {
         };
         let font = state.hydrate_font()?;
         Ok((state, font))
+    }
+
+    /// Build a canonical Room Layout 2 sharded `yrs::Doc` set from a `babelfont::Font`
+    /// for cloud seeding (`POST /room/:id/pack` + `POST /api/cloud/assets/:id/finalize`).
+    pub fn seed_from_font(
+        font: &Font,
+        existing_glyph_ids: Option<&HashMap<String, String>>,
+    ) -> CoreResult<(Self, Vec<(String, Vec<u8>)>)> {
+        let mut font_val = serde_json::to_value(font)
+            .map_err(|e| CoreError::Hydration(format!("Failed to serialize font for seed: {e}")))?;
+        Self::seed_from_font_json(&mut font_val, existing_glyph_ids)
+    }
+
+    /// Build a canonical Room Layout 2 sharded `yrs::Doc` set from a Babelfont
+    /// Font JSON object. Shared by both `counterpunch-py` and the browser WASM
+    /// bridge so both produce identical `font-core`, `font-deps` (component +
+    /// metrics-key edges), `features`, `catalog:<n>`, `kerning:<n>`, and
+    /// `glyph:<id>` shards.
+    pub fn seed_from_font_json(
+        font_val: &mut JsonValue,
+        existing_glyph_ids: Option<&HashMap<String, String>>,
+    ) -> CoreResult<(Self, Vec<(String, Vec<u8>)>)> {
+        let Some(root_obj) = font_val.as_object_mut() else {
+            return Err(CoreError::Hydration("Serialized font is not a JSON object".into()));
+        };
+
+        let mut raw_glyphs: Vec<JsonValue> = match root_obj.remove("glyphs") {
+            Some(JsonValue::Array(arr)) => arr,
+            _ => Vec::new(),
+        };
+
+        // 1. Assign stable glyph IDs and collect glyph order + name -> id map.
+        let mut glyph_ids: Vec<String> = Vec::with_capacity(raw_glyphs.len());
+        let mut glyph_order: Vec<JsonValue> = Vec::with_capacity(raw_glyphs.len());
+        let mut id_by_name: HashMap<String, String> = HashMap::with_capacity(raw_glyphs.len());
+        for g in &mut raw_glyphs {
+            let name = g
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            let existing_id = existing_glyph_ids
+                .and_then(|m| m.get(&name))
+                .map(|s| s.strip_prefix("glyph:").unwrap_or(s).to_string())
+                .filter(|s| !s.is_empty());
+            let gid = if let Some(id) = existing_id {
+                id
+            } else if let Some(id) = g.get("id").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) {
+                id.to_string()
+            } else {
+                crate::handles::generate_stable_id()
+            };
+            if let Some(obj) = g.as_object_mut() {
+                obj.insert("id".to_string(), JsonValue::String(gid.clone()));
+            }
+            if !name.is_empty() {
+                id_by_name.insert(name.clone(), gid.clone());
+                glyph_order.push(JsonValue::String(name));
+            }
+            glyph_ids.push(gid);
+        }
+
+        // 2. Extract features and kerning pairs, and strip bulk fields from font-core.
+        let features_val = root_obj.remove("features");
+        root_obj.remove("glyphCatalog");
+        root_obj.remove("codepointIndex");
+        root_obj.insert("glyphOrder".to_string(), JsonValue::Array(glyph_order));
+
+        let mut kerning_entries: Vec<(String, String, String, JsonValue)> = Vec::new();
+        if let Some(JsonValue::Array(masters)) = root_obj.get_mut("masters") {
+            for m in masters.iter_mut() {
+                let Some(mobj) = m.as_object_mut() else {
+                    continue;
+                };
+                let master_id = mobj
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let kern_l = mobj.remove("kerning");
+                for (pair, val) in ydoc_write::flatten_kerning_map(kern_l.as_ref()) {
+                    kerning_entries.push((master_id.clone(), "l".to_string(), pair, val));
+                }
+                let kern_r = mobj.remove("kerning_rtl");
+                for (pair, val) in ydoc_write::flatten_kerning_map(kern_r.as_ref()) {
+                    kerning_entries.push((master_id.clone(), "r".to_string(), pair, val));
+                }
+            }
+        }
+
+        let layout = choose_room_layout(raw_glyphs.len(), kerning_entries.len());
+        let catalog_buckets = layout.catalog_buckets;
+        let kerning_buckets = layout.kerning_buckets;
+
+        // 3. Build font-core doc.
+        let core_doc = Doc::new();
+        {
+            let layout_map = core_doc.get_or_insert_map("layout");
+            let font_map = core_doc.get_or_insert_map("font");
+            let mut txn = core_doc.transact_mut();
+            layout_map.insert(&mut txn, "version", Any::BigInt(layout.version as i64));
+            layout_map.insert(
+                &mut txn,
+                "catalogBuckets",
+                Any::BigInt(layout.catalog_buckets as i64),
+            );
+            layout_map.insert(
+                &mut txn,
+                "kerningBuckets",
+                Any::BigInt(layout.kerning_buckets as i64),
+            );
+            ydoc_write::json_to_core_font_map(&mut txn, &font_map, font_val)
+                .map_err(CoreError::Hydration)?;
+        }
+
+        // 4. Build features doc.
+        let features_doc = Doc::new();
+        if let Some(ref fval) = features_val {
+            let font_map = features_doc.get_or_insert_map("font");
+            let mut txn = features_doc.transact_mut();
+            ydoc_write::set_json_map_entry(&mut txn, &font_map, "features", fval)
+                .map_err(CoreError::Hydration)?;
+        }
+
+        // 5. Build catalog:<n> docs and font-deps doc (component + metrics-key edges).
+        let catalog_docs: Vec<Doc> = (0..catalog_buckets).map(|_| Doc::new()).collect();
+        let deps_doc = Doc::new();
+        {
+            let deps_root = deps_doc.get_or_insert_map("deps");
+            let mut deps_txn = deps_doc.transact_mut();
+            let edges_map: MapRef =
+                deps_root.insert(&mut deps_txn, "edges", yrs::MapPrelim::<Any>::new());
+            let rev_map: MapRef = deps_root.insert(
+                &mut deps_txn,
+                "sourceRevision",
+                yrs::MapPrelim::<Any>::new(),
+            );
+
+            for (g, gid) in raw_glyphs.iter().zip(glyph_ids.iter()) {
+                let (comp_ids, dep_edges) = collect_glyph_dep_edges(g, gid, &id_by_name);
+
+                if !dep_edges.is_empty() {
+                    let src_map: MapRef = edges_map.insert(
+                        &mut deps_txn,
+                        gid.as_str(),
+                        yrs::MapPrelim::<Any>::new(),
+                    );
+                    for (tid, kind) in &dep_edges {
+                        src_map.insert(&mut deps_txn, tid.as_str(), *kind);
+                    }
+                }
+                rev_map.insert(&mut deps_txn, gid.as_str(), "0");
+
+                let entry = build_glyph_catalog_entry_json(g, gid, comp_ids);
+                let bucket = bucket_for(gid, catalog_buckets) as usize;
+                let cat_doc = &catalog_docs[bucket];
+                let cat_map = cat_doc.get_or_insert_map("catalog");
+                let mut cat_txn = cat_doc.transact_mut();
+                ydoc_write::set_json_map_entry(&mut cat_txn, &cat_map, gid, &entry)
+                    .map_err(CoreError::Hydration)?;
+            }
+        }
+
+        // 6. Build kerning:<n> docs.
+        let kerning_docs: Vec<Doc> = (0..kerning_buckets).map(|_| Doc::new()).collect();
+        for (master_id, dir, pair, val) in kerning_entries {
+            let first_side = pair.split(':').next().unwrap_or(&pair);
+            let bucket = bucket_for(first_side, kerning_buckets) as usize;
+            let kdoc = &kerning_docs[bucket];
+            let kmap = kdoc.get_or_insert_map("kerning");
+            let mut txn = kdoc.transact_mut();
+            let key = format!("{master_id}|{dir}|{pair}");
+            ydoc_write::set_json_map_entry(&mut txn, &kmap, &key, &val)
+                .map_err(CoreError::Hydration)?;
+        }
+
+        // 7. Build & encode glyph:<id> docs in parallel.
+        let glyph_pairs: Vec<(String, String, JsonValue)> = raw_glyphs
+            .into_iter()
+            .zip(glyph_ids.into_iter())
+            .map(|(g, gid)| {
+                let name = g
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                (gid, name, g)
+            })
+            .collect();
+
+        let encode_glyph = |gid: &str, gval: &JsonValue| -> CoreResult<(String, Doc, Vec<u8>)> {
+            let gdoc = Doc::new();
+            {
+                let gmap = gdoc.get_or_insert_map("glyph");
+                let mut txn = gdoc.transact_mut();
+                ydoc_write::fill_glyph_ymap(&mut txn, &gmap, gval)
+                    .map_err(CoreError::Hydration)?;
+            }
+            let bytes = encode_ydoc_state(&gdoc);
+            Ok((format!("glyph:{gid}"), gdoc, bytes))
+        };
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let built_glyphs: Vec<(String, String, Doc, Vec<u8>)> =
+            if threads > 1 && glyph_pairs.len() >= 32 {
+                let chunk_size = (glyph_pairs.len() + threads - 1) / threads;
+                let partial: CoreResult<Vec<Vec<(String, String, Doc, Vec<u8>)>>> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for slice in glyph_pairs.chunks(chunk_size) {
+                            handles.push(scope.spawn(move || {
+                                let mut out = Vec::with_capacity(slice.len());
+                                for (gid, name, gval) in slice {
+                                    let (sid, gdoc, bytes) = encode_glyph(gid, gval)?;
+                                    out.push((sid, name.clone(), gdoc, bytes));
+                                }
+                                Ok::<_, CoreError>(out)
+                            }));
+                        }
+                        let mut results = Vec::with_capacity(handles.len());
+                        for h in handles {
+                            results.push(h.join().map_err(|_| {
+                                CoreError::Hydration("Parallel glyph seed thread panicked".into())
+                            })??);
+                        }
+                        Ok(results)
+                    });
+                partial?.into_iter().flatten().collect()
+            } else {
+                let mut out = Vec::with_capacity(glyph_pairs.len());
+                for (gid, name, gval) in &glyph_pairs {
+                    let (sid, gdoc, bytes) = encode_glyph(gid, gval)?;
+                    out.push((sid, name.clone(), gdoc, bytes));
+                }
+                out
+            };
+
+        // 8. Assemble CloudRoomState and encoded shard list.
+        let mut docs: HashMap<String, Doc> = HashMap::with_capacity(
+            3 + catalog_docs.len() + kerning_docs.len() + built_glyphs.len(),
+        );
+        let mut shards: Vec<(String, Vec<u8>)> = Vec::with_capacity(
+            3 + catalog_docs.len() + kerning_docs.len() + built_glyphs.len(),
+        );
+
+        shards.push(("font-core".to_string(), encode_ydoc_state(&core_doc)));
+        docs.insert("font-core".to_string(), core_doc);
+
+        shards.push(("font-deps".to_string(), encode_ydoc_state(&deps_doc)));
+
+        shards.push(("features".to_string(), encode_ydoc_state(&features_doc)));
+        docs.insert("features".to_string(), features_doc);
+
+        for (i, cdoc) in catalog_docs.into_iter().enumerate() {
+            let sid = format!("catalog:{i}");
+            shards.push((sid.clone(), encode_ydoc_state(&cdoc)));
+            docs.insert(sid, cdoc);
+        }
+        for (i, kdoc) in kerning_docs.into_iter().enumerate() {
+            let sid = format!("kerning:{i}");
+            shards.push((sid.clone(), encode_ydoc_state(&kdoc)));
+            docs.insert(sid, kdoc);
+        }
+
+        let mut glyph_name_to_shard: HashMap<String, String> =
+            HashMap::with_capacity(built_glyphs.len());
+        for (sid, name, gdoc, bytes) in built_glyphs {
+            if !name.is_empty() {
+                glyph_name_to_shard.insert(name, sid.clone());
+            }
+            shards.push((sid.clone(), bytes));
+            docs.insert(sid, gdoc);
+        }
+
+        let state = Self {
+            docs,
+            glyph_name_to_shard,
+            room_layout: Some(layout),
+            pending_base_sv: HashMap::new(),
+        };
+        Ok((state, shards))
     }
 
     /// Apply remote Yjs v1 binary updates into the live `yrs::Doc` shards
@@ -583,22 +915,70 @@ impl CloudRoomState {
             .collect();
         shard_ids.sort();
 
-        for doc_id in shard_ids {
-            let doc = &self.docs[&doc_id];
-            let txn = doc.transact();
-            let Some(root) = txn.get_map("glyph") else {
-                continue;
-            };
-            let glyph_json = reconstruct_glyph_json(&txn, &root)?;
-            if let Some(name) = glyph_json.get("name").and_then(|v| v.as_str()) {
-                let name_str = name.to_string();
-                self.glyph_name_to_shard
-                    .insert(name_str.clone(), doc_id.clone());
-                if !glyphs_by_name.contains_key(&name_str) {
-                    extra_glyph_order.push(name_str.clone());
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let docs_ref = &self.docs;
+        let reconstructed: Vec<(String, String, JsonValue)> =
+            if threads > 1 && shard_ids.len() >= 32 {
+                let chunk_size = (shard_ids.len() + threads - 1) / threads;
+                let partial: CoreResult<Vec<Vec<(String, String, JsonValue)>>> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for slice in shard_ids.chunks(chunk_size) {
+                            handles.push(scope.spawn(move || {
+                                let mut out = Vec::with_capacity(slice.len());
+                                for doc_id in slice {
+                                    let doc = &docs_ref[doc_id];
+                                    let txn = doc.transact();
+                                    let Some(root) = txn.get_map("glyph") else {
+                                        continue;
+                                    };
+                                    let glyph_json = reconstruct_glyph_json(&txn, &root)?;
+                                    if let Some(name) =
+                                        glyph_json.get("name").and_then(|v| v.as_str())
+                                    {
+                                        out.push((doc_id.clone(), name.to_string(), glyph_json));
+                                    }
+                                }
+                                Ok::<_, CoreError>(out)
+                            }));
+                        }
+                        let mut results = Vec::with_capacity(handles.len());
+                        for h in handles {
+                            results.push(h.join().map_err(|_| {
+                                CoreError::Hydration(
+                                    "Parallel glyph hydrate thread panicked".into(),
+                                )
+                            })??);
+                        }
+                        Ok(results)
+                    });
+                partial?.into_iter().flatten().collect()
+            } else {
+                let mut out = Vec::with_capacity(shard_ids.len());
+                for doc_id in &shard_ids {
+                    let doc = &docs_ref[doc_id];
+                    let txn = doc.transact();
+                    let Some(root) = txn.get_map("glyph") else {
+                        continue;
+                    };
+                    let glyph_json = reconstruct_glyph_json(&txn, &root)?;
+                    if let Some(name) = glyph_json.get("name").and_then(|v| v.as_str()) {
+                        out.push((doc_id.clone(), name.to_string(), glyph_json));
+                    }
                 }
-                glyphs_by_name.insert(name_str, glyph_json);
+                out
+            };
+
+        for (doc_id, name_str, glyph_json) in reconstructed {
+            self.glyph_name_to_shard
+                .insert(name_str.clone(), doc_id);
+            if !glyphs_by_name.contains_key(&name_str) {
+                extra_glyph_order.push(name_str.clone());
             }
+            glyphs_by_name.insert(name_str, glyph_json);
         }
 
         // Assemble ordered glyph list from `glyphOrder` + any extra resident shards
@@ -953,6 +1333,258 @@ pub fn hydrate_ydoc_from_updates(updates: &[&[u8]]) -> CoreResult<Doc> {
 pub fn encode_ydoc_state(doc: &Doc) -> Vec<u8> {
     let txn = doc.transact();
     crate::yjs_utils::encode_state_as_update_v1_presized(&txn, &yrs::StateVector::default())
+}
+
+pub const CATALOG_GLYPHS_PER_BUCKET: usize = 2000;
+pub const KERNING_PAIRS_PER_BUCKET: usize = 20000;
+pub const MAX_LAYOUT_BUCKETS: u32 = 1024;
+
+/// Choose canonical Room Layout 2 bucket counts for a font.
+pub fn choose_room_layout(glyph_count: usize, kerning_pairs: usize) -> RoomLayout {
+    let catalog_buckets = ((glyph_count + CATALOG_GLYPHS_PER_BUCKET - 1)
+        / CATALOG_GLYPHS_PER_BUCKET)
+        .clamp(1, MAX_LAYOUT_BUCKETS as usize) as u32;
+    let kerning_buckets = ((kerning_pairs + KERNING_PAIRS_PER_BUCKET - 1)
+        / KERNING_PAIRS_PER_BUCKET)
+        .clamp(1, MAX_LAYOUT_BUCKETS as usize) as u32;
+    RoomLayout {
+        version: 2,
+        catalog_buckets,
+        kerning_buckets,
+        catalog_base: 0,
+        kerning_base: 0,
+    }
+}
+
+fn push_record_metric_keys<'a>(record: &'a JsonValue, out: &mut Vec<&'a str>) {
+    for key in ["leftMetricsKey", "rightMetricsKey", "widthMetricsKey"] {
+        if let Some(s) = record.get(key).and_then(JsonValue::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed);
+            }
+        }
+    }
+    if let Some(fs) = record.get("format_specific").and_then(JsonValue::as_object) {
+        for key in [
+            "metric_left",
+            "metric_right",
+            "metric_width",
+            "com.schriftgestalt.Glyphs.metricLeft",
+            "com.schriftgestalt.Glyphs.metricRight",
+        ] {
+            if let Some(s) = fs.get(key).and_then(JsonValue::as_str) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed);
+                }
+            }
+        }
+    }
+}
+
+/// Collect both `component` and `metrics-key` dependency edges for one glyph,
+/// matching `buildFontDepsForGlyphWithIndex` in `cloud-font-deps.ts`.
+pub fn collect_glyph_dep_edges(
+    glyph: &JsonValue,
+    source_id: &str,
+    id_by_name: &HashMap<String, String>,
+) -> (Vec<String>, Vec<(String, &'static str)>) {
+    let mut comp_ids: Vec<String> = Vec::new();
+    let mut seen_comp: HashSet<String> = HashSet::new();
+    let mut edges: HashMap<String, &'static str> = HashMap::new();
+
+    if let Some(layers) = glyph.get("layers").and_then(JsonValue::as_array) {
+        for layer in layers {
+            if let Some(shapes) = layer.get("shapes").and_then(JsonValue::as_array) {
+                for shape in shapes {
+                    let reference = shape
+                        .get("reference")
+                        .and_then(JsonValue::as_str)
+                        .or_else(|| {
+                            shape
+                                .get("Component")
+                                .and_then(|c| c.get("reference"))
+                                .and_then(JsonValue::as_str)
+                        })
+                        .or_else(|| {
+                            shape
+                                .get("data")
+                                .and_then(|d| d.get("reference"))
+                                .and_then(JsonValue::as_str)
+                        });
+                    if let Some(ref_name) = reference {
+                        if let Some(target_id) = id_by_name.get(ref_name) {
+                            if target_id != source_id && seen_comp.insert(target_id.clone()) {
+                                comp_ids.push(target_id.clone());
+                                edges.insert(target_id.clone(), "component");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut raw_keys: Vec<&str> = Vec::new();
+    push_record_metric_keys(glyph, &mut raw_keys);
+    if let Some(layers) = glyph.get("layers").and_then(JsonValue::as_array) {
+        for layer in layers {
+            push_record_metric_keys(layer, &mut raw_keys);
+        }
+    }
+    for raw in raw_keys {
+        if let Some(crate::metrics::ParsedMetricsKey::GlyphRef {
+            glyph_name: Some(ref_name),
+            ..
+        }) = crate::metrics::parse_metrics_key_with_glyphs(raw, |name| id_by_name.contains_key(name))
+        {
+            if let Some(target_id) = id_by_name.get(&ref_name) {
+                if target_id != source_id {
+                    edges
+                        .entry(target_id.clone())
+                        .and_modify(|k| {
+                            if *k != "metrics-key" {
+                                *k = "both";
+                            }
+                        })
+                        .or_insert("metrics-key");
+                }
+            }
+        }
+    }
+
+    let mut sorted_edges: Vec<(String, &'static str)> = edges.into_iter().collect();
+    sorted_edges.sort_by(|a, b| a.0.cmp(&b.0));
+    (comp_ids, sorted_edges)
+}
+
+/// Build a canonical Room Layout 2 glyph catalog entry JSON object.
+pub fn build_glyph_catalog_entry_json(
+    glyph: &JsonValue,
+    glyph_id: &str,
+    comp_ids: Vec<String>,
+) -> JsonValue {
+    let name = glyph.get("name").and_then(JsonValue::as_str).unwrap_or("");
+    let codepoints: Vec<JsonValue> = glyph
+        .get("codepoints")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().map(|n| JsonValue::Number(n.into())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let exported = glyph
+        .get("exported")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let production_name = glyph
+        .get("production_name")
+        .or_else(|| glyph.get("productionName"))
+        .and_then(JsonValue::as_str);
+
+    let mut entry = JsonMap::new();
+    entry.insert("glyphId".to_string(), JsonValue::String(glyph_id.to_string()));
+    entry.insert("name".to_string(), JsonValue::String(name.to_string()));
+    entry.insert("codepoints".to_string(), JsonValue::Array(codepoints));
+    if let Some(pn) = production_name {
+        entry.insert("productionName".to_string(), JsonValue::String(pn.to_string()));
+    }
+    entry.insert(
+        "latestGlyphRevision".to_string(),
+        JsonValue::String("0".to_string()),
+    );
+    entry.insert("exported".to_string(), JsonValue::Bool(exported));
+    entry.insert("deleted".to_string(), JsonValue::Bool(false));
+    entry.insert("generation".to_string(), JsonValue::Number(0.into()));
+    if !comp_ids.is_empty() {
+        entry.insert(
+            "componentIds".to_string(),
+            JsonValue::Array(comp_ids.into_iter().map(JsonValue::String).collect()),
+        );
+    }
+    JsonValue::Object(entry)
+}
+
+/// Result of decoding a single `glyph:<id>` cloud shard directly into Babelfont
+/// JSON + dormant metadata, without allocating a persistent JS `Y.Doc`.
+pub struct HydratedCloudGlyphShard {
+    pub glyph_id: String,
+    pub stored_name: Option<String>,
+    pub sync_revision: Option<String>,
+    pub is_empty: bool,
+    pub glyph_json: Option<JsonValue>,
+}
+
+/// Decode a single `glyph:<id>` Yjs v1 state update, validate drawing geometry
+/// completeness, and reconstruct Babelfont glyph JSON + dormant metadata.
+pub fn decode_cloud_glyph_shard_for_hydrate(
+    glyph_id: &str,
+    bytes: &[u8],
+) -> Result<HydratedCloudGlyphShard, String> {
+    let doc = Doc::new();
+    if !bytes.is_empty() {
+        let mut txn = doc.transact_mut();
+        let update = Update::decode_v1(bytes)
+            .map_err(|e| format!("Failed to decode Yjs update for glyph:{glyph_id}: {e}"))?;
+        txn.apply_update(update);
+    }
+    let txn = doc.transact();
+    let sync_revision = txn
+        .get_map("sync")
+        .and_then(|sync_map| match sync_map.get(&txn, "revision") {
+            Some(Value::Any(Any::String(s))) if !s.is_empty() => Some(s.to_string()),
+            _ => None,
+        });
+    let Some(glyph_map) = txn.get_map("glyph") else {
+        return Ok(HydratedCloudGlyphShard {
+            glyph_id: glyph_id.to_string(),
+            stored_name: None,
+            sync_revision,
+            is_empty: true,
+            glyph_json: None,
+        });
+    };
+    let is_empty = glyph_map.len(&txn) == 0;
+    if is_empty {
+        return Ok(HydratedCloudGlyphShard {
+            glyph_id: glyph_id.to_string(),
+            stored_name: None,
+            sync_revision,
+            is_empty: true,
+            glyph_json: None,
+        });
+    }
+    // Validate drawing geometry completeness (same invariant as
+    // `PatchSyncEngine._assertGeometryCompleteAfterConvergedState`).
+    if let Some(Value::YMap(layers_by_id)) = glyph_map.get(&txn, "layersById") {
+        for (_lid, lval) in layers_by_id.iter(&txn) {
+            if let Value::YMap(layer_map) = lval {
+                ydoc_write::assert_drawing_geometry_complete(&txn, &layer_map)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let mut glyph_json =
+        reconstruct_glyph_json(&txn, &glyph_map).map_err(|e| e.to_string())?;
+    let stored_name = glyph_json
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(obj) = glyph_json.as_object_mut() {
+        if !obj.get("id").and_then(JsonValue::as_str).is_some_and(|s| !s.is_empty()) {
+            obj.insert("id".to_string(), JsonValue::String(glyph_id.to_string()));
+        }
+    }
+    Ok(HydratedCloudGlyphShard {
+        glyph_id: glyph_id.to_string(),
+        stored_name,
+        sync_revision,
+        is_empty: false,
+        glyph_json: Some(glyph_json),
+    })
 }
 
 // ── Y.Doc → JSON Reconstruction ─────────────────────────────────────────────

@@ -4085,7 +4085,9 @@ export class CloudLiveSession {
             this._caughtUpForWalReplay = caughtUp;
             try {
                 await this._ensureWalLoaded();
-                await this._catchUpLiveSubsetAndDeps();
+                await this._catchUpLiveSubsetAndDeps({
+                    isInitialConnect: !stayConnected
+                });
                 await this._replayPendingHttpWal({ includeLiveAdapters: true });
             } finally {
                 if (this._caughtUpForWalReplay === caughtUp)
@@ -4912,7 +4914,9 @@ export class CloudLiveSession {
         );
         throw new Error('live shard sync timed out');
     }
-    private async _catchUpLiveSubsetAndDeps(): Promise<void> {
+    private async _catchUpLiveSubsetAndDeps(options?: {
+        isInitialConnect?: boolean;
+    }): Promise<void> {
         const buffer = textRunBufferGlyphNames();
         const fromNames = liveGlyphDocumentIdsFromSubset(this._options.bridge, [
             ...activeEditorGlyphNames(),
@@ -4950,8 +4954,26 @@ export class CloudLiveSession {
                     httpPendingGlyphs.push(record.documentId);
             }
         }
+        const isInitialConnect = options?.isInitialConnect === true;
+        // On a fresh initial connect right after HTTP pack hydrate, resident
+        // glyphs were just loaded via `/pack` (which already folds live DO
+        // tails). Any glyph edited remotely between `/pack` and WebSocket sync
+        // appears in `staleResident`; any non-resident live glyph is still
+        // included. Skipping already-resident, up-to-date glyphs avoids waking
+        // per-glyph Durable Objects on every open.
+        const liveGlyphsForCatchUp = isInitialConnect
+            ? liveGlyphs.filter(
+                  (docId) =>
+                      this._options.bridge.hasResidentGlyphDocument?.(docId) !==
+                      true
+              )
+            : liveGlyphs;
         const glyphTargets = [
-            ...new Set([...liveGlyphs, ...staleResident, ...httpPendingGlyphs])
+            ...new Set([
+                ...liveGlyphsForCatchUp,
+                ...staleResident,
+                ...httpPendingGlyphs
+            ])
         ].map((documentId) => ({
             documentId
         }));
@@ -4997,7 +5019,7 @@ export class CloudLiveSession {
                         glyphTargets,
                         {
                             includeLiveDocuments: true,
-                            matchCoreRevision: false
+                            matchCoreRevision: isInitialConnect
                         }
                     );
                     settleSucceeded(succeeded);

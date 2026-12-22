@@ -12,6 +12,8 @@ import { mapPool } from '../cloud-bounded-io';
 import { fetchCloudDocumentStateWithLogId } from '../../cloud-adapter-bootstrap';
 import { beginLoadingCursor, endLoadingCursor } from '../../loading-cursor';
 import { readUrlState } from '../../url-state';
+import { ensureRustKernelReady } from '../../rust-kernel';
+import { yieldToUi } from '../../yield-to-ui';
 import { CloudAdapter } from '../../cloud-adapter';
 import type { FontModelReadyDetail } from '../../change-bridge-init';
 import {
@@ -470,6 +472,11 @@ export const cloudPluginOpenMethods = {
             void window.fontManager?.updateFontDisplay?.();
         });
 
+        // Start loading the Rust WASM kernel in parallel with room-token and
+        // font-core/font-deps HTTP fetches so `new CloudDocumentSet()` never
+        // races WASM initialization and triggers a 1s cold-start retry.
+        const rustKernelReady = ensureRustKernelReady().catch(() => undefined);
+
         let { token, roomUrl } = await this._fetchRoomToken(assetId);
         if (isSuperseded()) {
             return;
@@ -481,6 +488,7 @@ export const cloudPluginOpenMethods = {
         });
         let hydratedShards: EncodedShard[] | null = null;
         let hydratedFontJson: Record<string, unknown> | null = null;
+        let openedFromShards = false;
         let sparseWorkingGlyphIds: string[] = [];
         let usedSparseHydration = options?.sparseHydration === true;
         let hydratedSparsePreviewOnly = false;
@@ -520,6 +528,7 @@ export const cloudPluginOpenMethods = {
                     if (!coreBytes?.byteLength) {
                         return;
                     }
+                    await rustKernelReady;
                     const documentSet = new CloudDocumentSet();
                     const applyUpdates = (
                         entries: Iterable<readonly [string, Uint8Array]>
@@ -719,6 +728,302 @@ export const cloudPluginOpenMethods = {
                         ];
                     } finally {
                         documentSet.destroy();
+                        hydrator.disconnect();
+                    }
+                    if (isSuperseded()) {
+                        return;
+                    }
+
+                    // Fail closed: HTTP hydrate either produced shards or threw. Never
+                    // fall back to an unbounded full-room WebSocket bootstrap.
+                    const openedShards = (hydratedShards ||
+                        []) as EncodedShard[];
+                    // The sha256 of each room that stays connected (core, deps, the
+                    // layout rooms; not the many glyphs): when it is the room's
+                    // checkpoint as stored, its socket tells the room so and is not sent
+                    // the checkpoint again.
+                    await Promise.all(
+                        openedShards.map(async (shard) => {
+                            if (
+                                shard.bytes?.byteLength &&
+                                !shard.documentId.startsWith('glyph:')
+                            ) {
+                                shard.checkpointSha256 = await sha256Hex(
+                                    shard.bytes
+                                );
+                            }
+                        })
+                    );
+                    if (isSuperseded()) {
+                        return;
+                    }
+                    if (openedShards.length > 0 && hydratedFontJson) {
+                        session.update({
+                            message: 'Opening font…',
+                            completed: session.total,
+                            total: session.total
+                        });
+                        await yieldToUi();
+                        validateCloudExportForFontOpen(hydratedFontJson);
+
+                        this._disconnectCurrent({ preserveOpeningState: true });
+                        syncGenerationRef();
+                        void this._fetchAssetLimits(assetId);
+                        if (hydratedSparsePreviewOnly) {
+                            this._sparsePreviewOnly = true;
+                        }
+
+                        const bootstrapWin = window as CloudBootstrapWindow;
+                        bootstrapWin.__pendingCloudBridgeBootstrapDocuments =
+                            openedShards;
+                        bootstrapWin.__skipCloudBridgeRebindMerge = true;
+
+                        this._activeAssetId = assetId;
+                        if (usedSparseHydration) {
+                            bootstrapWin.__pendingSparseSession = true;
+                            bootstrapWin.__pendingSparseWorkingGlyphIds =
+                                sparseWorkingGlyphIds;
+                        }
+                        const clearPendingBootstrapGlobals = (): void => {
+                            if (
+                                bootstrapWin.__pendingCloudBridgeBootstrapDocuments &&
+                                bootstrapWin.__pendingCloudBridgeBootstrapDocuments !==
+                                    openedShards
+                            ) {
+                                return;
+                            }
+                            delete bootstrapWin.__pendingCloudBridgeBootstrapDocuments;
+                            delete bootstrapWin.__skipCloudBridgeRebindMerge;
+                            delete bootstrapWin.__pendingSparseSession;
+                            delete bootstrapWin.__pendingSparseWorkingGlyphIds;
+                        };
+                        const bridgeReadyPromise = new Promise<void>(
+                            (resolve, reject) => {
+                                let modelReadySeen = false;
+                                let cancelledByDisconnect = false;
+                                const clearCancelHook = (): void => {
+                                    if (
+                                        this._cancelPendingBootstrap ===
+                                        cancelBootstrap
+                                    ) {
+                                        this._cancelPendingBootstrap = null;
+                                    }
+                                };
+                                const detachBootstrapListener = (): void => {
+                                    window.clearTimeout(timeoutId);
+                                    window.removeEventListener(
+                                        'fontModelReady',
+                                        onFontModelReady
+                                    );
+                                    clearCancelHook();
+                                };
+                                const cancelBootstrap = (): void => {
+                                    if (
+                                        cancelledByDisconnect ||
+                                        modelReadySeen
+                                    ) {
+                                        return;
+                                    }
+                                    cancelledByDisconnect = true;
+                                    detachBootstrapListener();
+                                    clearPendingBootstrapGlobals();
+                                    resolve();
+                                };
+                                const disconnectOnBootstrapFailure =
+                                    (): void => {
+                                        if (
+                                            options?.awaitLiveBridge !== false
+                                        ) {
+                                            this._disconnectCurrent({
+                                                preserveOpeningState: true
+                                            });
+                                            syncGenerationRef();
+                                        } else {
+                                            this._disconnectCurrent();
+                                        }
+                                    };
+                                const timeoutId = window.setTimeout(() => {
+                                    if (cancelledByDisconnect) {
+                                        return;
+                                    }
+                                    detachBootstrapListener();
+                                    if (
+                                        !modelReadySeen &&
+                                        this._activeAssetId === assetId &&
+                                        !isSuperseded()
+                                    ) {
+                                        clearPendingBootstrapGlobals();
+                                        disconnectOnBootstrapFailure();
+                                    }
+                                    reject(
+                                        new Error(
+                                            'cloud bridge bootstrap timed out'
+                                        )
+                                    );
+                                }, 30_000);
+
+                                const onFontModelReady = async (
+                                    event: Event
+                                ) => {
+                                    if (cancelledByDisconnect) {
+                                        return;
+                                    }
+                                    modelReadySeen = true;
+                                    detachBootstrapListener();
+                                    if (
+                                        this._activeAssetId !== assetId ||
+                                        isSuperseded()
+                                    ) {
+                                        clearPendingBootstrapGlobals();
+                                        resolve();
+                                        return;
+                                    }
+                                    // The bridge could not load the room's documents; it
+                                    // is gone, and so is this open's session state. The
+                                    // open fails with why.
+                                    const bridgeError = (
+                                        event as CustomEvent<
+                                            FontModelReadyDetail | undefined
+                                        >
+                                    ).detail?.bridgeError;
+                                    if (bridgeError) {
+                                        clearPendingBootstrapGlobals();
+                                        disconnectOnBootstrapFailure();
+                                        reject(bridgeError);
+                                        return;
+                                    }
+                                    try {
+                                        const liveBridge =
+                                            window.patchSyncEngine;
+                                        if (!liveBridge) {
+                                            throw new Error(
+                                                'cloud bridge bootstrap missing live bridge'
+                                            );
+                                        }
+                                        if (
+                                            !options?.deferGlyphHydration &&
+                                            !usedSparseHydration
+                                        ) {
+                                            const hydratedLiveJson =
+                                                window.fontManager?.currentFont
+                                                    ?.babelfontData;
+                                            if (hydratedLiveJson) {
+                                                validateCloudExportForFontOpen(
+                                                    hydratedLiveJson
+                                                );
+                                            }
+                                        }
+                                        if (
+                                            window.windowRole?.isLinkedWindow()
+                                        ) {
+                                            clearPendingBootstrapGlobals();
+                                            resolve();
+                                            return;
+                                        }
+                                        // A viewer's new font refuses local edits from
+                                        // now on, not only once the session attaches after
+                                        // the token fetch below (the open's token cached
+                                        // the role).
+                                        this._readOnlyEngine = liveBridge;
+                                        this._syncEngineReadOnly();
+                                        // The bridge was built from these states: later
+                                        // catch-ups (each reconnect) ask only for rows after
+                                        // them instead of every room's whole log.
+                                        rememberLoadedDocumentLogCursors(
+                                            liveBridge,
+                                            openedShards.map(
+                                                (shard) =>
+                                                    [
+                                                        shard.documentId,
+                                                        loadedLogIds.get(
+                                                            shard.documentId
+                                                        ) ?? null
+                                                    ] as const
+                                            ),
+                                            'open-hydrate'
+                                        );
+                                        session.update({
+                                            message: 'Connecting…',
+                                            completed: session.total,
+                                            total: session.total
+                                        });
+                                        const liveTokenResponse =
+                                            canReuseRoomToken(token)
+                                                ? { token, roomUrl }
+                                                : await this._fetchRoomToken(
+                                                      assetId
+                                                  );
+                                        if (
+                                            this._activeAssetId !== assetId ||
+                                            isSuperseded()
+                                        ) {
+                                            clearPendingBootstrapGlobals();
+                                            resolve();
+                                            return;
+                                        }
+                                        await this._attachLiveSession({
+                                            assetId,
+                                            token: liveTokenResponse.token,
+                                            roomUrl: liveTokenResponse.roomUrl,
+                                            bridge: liveBridge,
+                                            bootstrapMode: 'skip',
+                                            ...(hydratedUrlText
+                                                ? { hydratedUrlText }
+                                                : {})
+                                        });
+                                        // Reconcile glyph rooms deleted in an earlier session.
+                                        this.syncCatalogGlyphCount();
+                                        resolve();
+                                    } catch (error) {
+                                        if (
+                                            this._activeAssetId === assetId &&
+                                            !isSuperseded()
+                                        ) {
+                                            clearPendingBootstrapGlobals();
+                                            disconnectOnBootstrapFailure();
+                                        }
+                                        reject(
+                                            error instanceof Error
+                                                ? error
+                                                : new Error(String(error))
+                                        );
+                                    }
+                                };
+
+                                this._cancelPendingBootstrap = cancelBootstrap;
+                                window.addEventListener(
+                                    'fontModelReady',
+                                    onFontModelReady
+                                );
+                            }
+                        );
+
+                        window.dispatchEvent(
+                            new CustomEvent('fontLoaded', {
+                                detail: {
+                                    path: `cloud://${assetId}`,
+                                    babelfontData: hydratedFontJson,
+                                    sourcePlugin: this,
+                                    fileHandle: undefined,
+                                    directoryHandle: undefined
+                                }
+                            })
+                        );
+
+                        if (options?.awaitLiveBridge === false) {
+                            void bridgeReadyPromise.catch((error) => {
+                                this._handleBackgroundBridgeBootstrapFailure(
+                                    assetId,
+                                    error
+                                );
+                            });
+                            openedFromShards = true;
+                            return;
+                        }
+
+                        await bridgeReadyPromise;
+                        openedFromShards = true;
+                        return;
                     }
                 }
             });
@@ -727,242 +1032,7 @@ export const cloudPluginOpenMethods = {
         } finally {
             hydrator.disconnect();
         }
-        if (isSuperseded()) {
-            return;
-        }
-
-        // Fail closed: HTTP hydrate either produced shards or threw. Never
-        // fall back to an unbounded full-room WebSocket bootstrap.
-        const openedShards = (hydratedShards || []) as EncodedShard[];
-        // The sha256 of each room that stays connected (core, deps, the
-        // layout rooms; not the many glyphs): when it is the room's
-        // checkpoint as stored, its socket tells the room so and is not sent
-        // the checkpoint again.
-        await Promise.all(
-            openedShards.map(async (shard) => {
-                if (
-                    shard.bytes?.byteLength &&
-                    !shard.documentId.startsWith('glyph:')
-                ) {
-                    shard.checkpointSha256 = await sha256Hex(shard.bytes);
-                }
-            })
-        );
-        if (isSuperseded()) {
-            return;
-        }
-        if (openedShards.length > 0 && hydratedFontJson) {
-            validateCloudExportForFontOpen(hydratedFontJson);
-
-            this._disconnectCurrent({ preserveOpeningState: true });
-            syncGenerationRef();
-            void this._fetchAssetLimits(assetId);
-            if (hydratedSparsePreviewOnly) {
-                this._sparsePreviewOnly = true;
-            }
-
-            const bootstrapWin = window as CloudBootstrapWindow;
-            bootstrapWin.__pendingCloudBridgeBootstrapDocuments = openedShards;
-            bootstrapWin.__skipCloudBridgeRebindMerge = true;
-
-            this._activeAssetId = assetId;
-            if (usedSparseHydration) {
-                bootstrapWin.__pendingSparseSession = true;
-                bootstrapWin.__pendingSparseWorkingGlyphIds =
-                    sparseWorkingGlyphIds;
-            }
-            const clearPendingBootstrapGlobals = (): void => {
-                if (
-                    bootstrapWin.__pendingCloudBridgeBootstrapDocuments &&
-                    bootstrapWin.__pendingCloudBridgeBootstrapDocuments !==
-                        openedShards
-                ) {
-                    return;
-                }
-                delete bootstrapWin.__pendingCloudBridgeBootstrapDocuments;
-                delete bootstrapWin.__skipCloudBridgeRebindMerge;
-                delete bootstrapWin.__pendingSparseSession;
-                delete bootstrapWin.__pendingSparseWorkingGlyphIds;
-            };
-            const bridgeReadyPromise = new Promise<void>((resolve, reject) => {
-                let modelReadySeen = false;
-                let cancelledByDisconnect = false;
-                const clearCancelHook = (): void => {
-                    if (this._cancelPendingBootstrap === cancelBootstrap) {
-                        this._cancelPendingBootstrap = null;
-                    }
-                };
-                const detachBootstrapListener = (): void => {
-                    window.clearTimeout(timeoutId);
-                    window.removeEventListener(
-                        'fontModelReady',
-                        onFontModelReady
-                    );
-                    clearCancelHook();
-                };
-                const cancelBootstrap = (): void => {
-                    if (cancelledByDisconnect || modelReadySeen) {
-                        return;
-                    }
-                    cancelledByDisconnect = true;
-                    detachBootstrapListener();
-                    clearPendingBootstrapGlobals();
-                    resolve();
-                };
-                const disconnectOnBootstrapFailure = (): void => {
-                    if (options?.awaitLiveBridge !== false) {
-                        this._disconnectCurrent({ preserveOpeningState: true });
-                        syncGenerationRef();
-                    } else {
-                        this._disconnectCurrent();
-                    }
-                };
-                const timeoutId = window.setTimeout(() => {
-                    if (cancelledByDisconnect) {
-                        return;
-                    }
-                    detachBootstrapListener();
-                    if (
-                        !modelReadySeen &&
-                        this._activeAssetId === assetId &&
-                        !isSuperseded()
-                    ) {
-                        clearPendingBootstrapGlobals();
-                        disconnectOnBootstrapFailure();
-                    }
-                    reject(new Error('cloud bridge bootstrap timed out'));
-                }, 30_000);
-
-                const onFontModelReady = async (event: Event) => {
-                    if (cancelledByDisconnect) {
-                        return;
-                    }
-                    modelReadySeen = true;
-                    detachBootstrapListener();
-                    if (this._activeAssetId !== assetId || isSuperseded()) {
-                        clearPendingBootstrapGlobals();
-                        resolve();
-                        return;
-                    }
-                    // The bridge could not load the room's documents; it
-                    // is gone, and so is this open's session state. The
-                    // open fails with why.
-                    const bridgeError = (
-                        event as CustomEvent<FontModelReadyDetail | undefined>
-                    ).detail?.bridgeError;
-                    if (bridgeError) {
-                        clearPendingBootstrapGlobals();
-                        disconnectOnBootstrapFailure();
-                        reject(bridgeError);
-                        return;
-                    }
-                    try {
-                        const liveBridge = window.patchSyncEngine;
-                        if (!liveBridge) {
-                            throw new Error(
-                                'cloud bridge bootstrap missing live bridge'
-                            );
-                        }
-                        if (
-                            !options?.deferGlyphHydration &&
-                            !usedSparseHydration
-                        ) {
-                            const hydratedLiveJson =
-                                window.fontManager?.currentFont?.babelfontData;
-                            if (hydratedLiveJson) {
-                                validateCloudExportForFontOpen(
-                                    hydratedLiveJson
-                                );
-                            }
-                        }
-                        if (window.windowRole?.isLinkedWindow()) {
-                            clearPendingBootstrapGlobals();
-                            resolve();
-                            return;
-                        }
-                        // A viewer's new font refuses local edits from
-                        // now on, not only once the session attaches after
-                        // the token fetch below (the open's token cached
-                        // the role).
-                        this._readOnlyEngine = liveBridge;
-                        this._syncEngineReadOnly();
-                        // The bridge was built from these states: later
-                        // catch-ups (each reconnect) ask only for rows after
-                        // them instead of every room's whole log.
-                        rememberLoadedDocumentLogCursors(
-                            liveBridge,
-                            openedShards.map(
-                                (shard) =>
-                                    [
-                                        shard.documentId,
-                                        loadedLogIds.get(shard.documentId) ??
-                                            null
-                                    ] as const
-                            ),
-                            'open-hydrate'
-                        );
-                        const liveTokenResponse = canReuseRoomToken(token)
-                            ? { token, roomUrl }
-                            : await this._fetchRoomToken(assetId);
-                        if (this._activeAssetId !== assetId || isSuperseded()) {
-                            clearPendingBootstrapGlobals();
-                            resolve();
-                            return;
-                        }
-                        await this._attachLiveSession({
-                            assetId,
-                            token: liveTokenResponse.token,
-                            roomUrl: liveTokenResponse.roomUrl,
-                            bridge: liveBridge,
-                            bootstrapMode: 'skip',
-                            ...(hydratedUrlText ? { hydratedUrlText } : {})
-                        });
-                        // Reconcile glyph rooms deleted in an earlier session.
-                        this.syncCatalogGlyphCount();
-                        resolve();
-                    } catch (error) {
-                        if (
-                            this._activeAssetId === assetId &&
-                            !isSuperseded()
-                        ) {
-                            clearPendingBootstrapGlobals();
-                            disconnectOnBootstrapFailure();
-                        }
-                        reject(
-                            error instanceof Error
-                                ? error
-                                : new Error(String(error))
-                        );
-                    }
-                };
-
-                this._cancelPendingBootstrap = cancelBootstrap;
-                window.addEventListener('fontModelReady', onFontModelReady);
-            });
-
-            window.dispatchEvent(
-                new CustomEvent('fontLoaded', {
-                    detail: {
-                        path: `cloud://${assetId}`,
-                        babelfontData: hydratedFontJson,
-                        sourcePlugin: this,
-                        fileHandle: undefined,
-                        directoryHandle: undefined
-                    }
-                })
-            );
-
-            if (options?.awaitLiveBridge === false) {
-                void bridgeReadyPromise.catch((error) => {
-                    this._handleBackgroundBridgeBootstrapFailure(
-                        assetId,
-                        error
-                    );
-                });
-                return;
-            }
-
-            await bridgeReadyPromise;
+        if (isSuperseded() || openedFromShards) {
             return;
         }
 

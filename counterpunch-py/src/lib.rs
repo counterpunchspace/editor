@@ -103,15 +103,39 @@ fn open_json(json_str: &str, automatics: bool, read_only: bool) -> PyResult<u32>
 }
 
 #[pyfunction]
-fn open_cloud_document_set(docs: Vec<(String, Vec<u8>)>, read_only: bool) -> PyResult<u32> {
-    let refs: Vec<(&str, &[u8])> = docs
-        .iter()
-        .map(|(id, b)| (id.as_str(), b.as_slice()))
-        .collect();
-    let h = lock_arena()
-        .open_cloud_document_set(&refs, read_only)
-        .map_err(map_err)?;
-    Ok(h.0)
+fn open_cloud_document_set(
+    py: Python<'_>,
+    docs: Vec<(String, Vec<u8>)>,
+    read_only: bool,
+) -> PyResult<u32> {
+    py.allow_threads(|| {
+        let refs: Vec<(&str, &[u8])> = docs
+            .iter()
+            .map(|(id, b)| (id.as_str(), b.as_slice()))
+            .collect();
+        let h = lock_arena()
+            .open_cloud_document_set(&refs, read_only)
+            .map_err(map_err)?;
+        Ok(h.0)
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, attach=false))]
+fn export_cloud_seed_document_set<'py>(
+    py: Python<'py>,
+    handle: u32,
+    attach: bool,
+) -> PyResult<Vec<(String, Bound<'py, PyBytes>)>> {
+    let shards = py.allow_threads(|| {
+        lock_arena()
+            .export_cloud_seed_document_set(FontHandle(handle), attach)
+            .map_err(map_err)
+    })?;
+    Ok(shards
+        .into_iter()
+        .map(|(id, buf)| (id, PyBytes::new(py, &buf)))
+        .collect())
 }
 
 #[pyfunction]
@@ -742,11 +766,36 @@ fn parse_cpk1_pack_with_receipts_py<'py>(
     Ok((shards, parsed.receipts, parsed.deferred))
 }
 
+#[pyfunction]
+fn encode_cpk1_seed_pack_py<'py>(
+    py: Python<'py>,
+    shards: Vec<(String, Vec<u8>)>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let encoded = py.allow_threads(|| {
+        let refs: Vec<(&str, &[u8])> = shards
+            .iter()
+            .map(|(id, b)| (id.as_str(), b.as_slice()))
+            .collect();
+        counterpunch_core::session::encode_cpk1_seed_pack(&refs)
+    });
+    Ok(PyBytes::new(py, &encoded))
+}
+
+#[pyfunction]
+fn parse_cpk1_seed_response_py(
+    data: &[u8],
+) -> PyResult<(std::collections::HashMap<String, String>, Vec<String>)> {
+    let parsed = counterpunch_core::session::parse_cpk1_seed_response(data)
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    Ok((parsed.receipts_json, parsed.deferred))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(open_path, m)?)?;
     m.add_function(wrap_pyfunction!(open_json, m)?)?;
     m.add_function(wrap_pyfunction!(open_cloud_document_set, m)?)?;
+    m.add_function(wrap_pyfunction!(export_cloud_seed_document_set, m)?)?;
     m.add_function(wrap_pyfunction!(discover_cloud_core_shards, m)?)?;
     m.add_function(wrap_pyfunction!(discover_cloud_catalog_glyphs, m)?)?;
     m.add_function(wrap_pyfunction!(cloud_shard_ids, m)?)?;
@@ -832,6 +881,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(split_yjs_update, m)?)?;
     m.add_function(wrap_pyfunction!(decode_collab_live_frames_py, m)?)?;
     m.add_function(wrap_pyfunction!(parse_cpk1_pack_with_receipts_py, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_cpk1_seed_pack_py, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_cpk1_seed_response_py, m)?)?;
     m.add_function(wrap_pyfunction!(expand_strokes, m)?)?;
     Ok(())
 }

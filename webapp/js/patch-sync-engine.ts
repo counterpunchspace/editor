@@ -147,6 +147,7 @@ import {
     getRustDocHandle,
     getRustDocPath,
     getRustGlyphLayerCount,
+    hydrateCloudGlyphsBatchInRust,
     hydrateLocalGlyphsBatchInRust,
     hydrateLocalGlyphsFromSharedWorkerInRust,
     invalidateGlyphReadWindowEntry,
@@ -7237,18 +7238,130 @@ export class PatchSyncEngine {
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
-            this._withGlyphEvictionSuspended(
-                () => {
-                    this._applyEncodedShards(shards, {
-                        cacheFreshGlyphBytes: true
-                    });
-                    this._rebuildGlyphNameIndexFromDocs(true);
-                    this._rehydrateEntireFontJsonFromYDoc();
-                    this._canonicalizeFullStateRawFontJson();
-                    this._assertGeometryCompleteAfterConvergedState();
-                },
-                Math.max(PatchSyncEngine.MAX_LIVE_GLYPH_DOCS, shards.length)
-            );
+            const nonGlyphShards: EncodedShard[] = [];
+            const freshGlyphShards: Array<{
+                shard: EncodedShard;
+                glyphId: string;
+            }> = [];
+            const otherGlyphShards: EncodedShard[] = [];
+            for (const shard of shards) {
+                if (shard.documentId.startsWith('glyph:')) {
+                    const glyphId = shard.documentId.slice('glyph:'.length);
+                    if (
+                        !this._glyphShards.has(glyphId) &&
+                        shard.bytes.byteLength > 0
+                    ) {
+                        freshGlyphShards.push({ shard, glyphId });
+                    } else {
+                        otherGlyphShards.push(shard);
+                    }
+                } else {
+                    nonGlyphShards.push(shard);
+                }
+            }
+
+            let usedRustBatch = false;
+            if (
+                freshGlyphShards.length >= 32 &&
+                this._docHandle !== null &&
+                this._docHandle > 0
+            ) {
+                this._withGlyphEvictionSuspended(
+                    () => {
+                        this._applyEncodedShards(
+                            [...nonGlyphShards, ...otherGlyphShards],
+                            { cacheFreshGlyphBytes: true }
+                        );
+                        this._rebuildGlyphNameIndexFromDocs(true);
+                        this._rehydrateEntireFontJsonFromYDoc();
+                        const batchResults = hydrateCloudGlyphsBatchInRust(
+                            this._docHandle!,
+                            freshGlyphShards.map(({ glyphId, shard }) => ({
+                                glyphId,
+                                bytes: shard.bytes
+                            }))
+                        );
+                        if (
+                            batchResults &&
+                            batchResults.length === freshGlyphShards.length
+                        ) {
+                            usedRustBatch = true;
+                            const fallbackShards: EncodedShard[] = [];
+                            for (let i = 0; i < batchResults.length; i++) {
+                                const entry = batchResults[i]!;
+                                const { shard, glyphId } = freshGlyphShards[i]!;
+                                if (!entry.ok) {
+                                    fallbackShards.push(shard);
+                                    continue;
+                                }
+                                this._glyphShards.set(glyphId, {
+                                    kind: 'dormant',
+                                    bytes: shard.bytes,
+                                    checkpointSha256:
+                                        shard.checkpointSha256 ?? null,
+                                    syncRevision: entry.syncRevision,
+                                    storedName: entry.storedName,
+                                    isEmpty: entry.isEmpty
+                                });
+                                this._verifiedDormantStates.add(shard.bytes);
+                                this._stateLoadedDocumentIds.add(
+                                    shard.documentId
+                                );
+                                this._lastEncodedShardBytes.set(
+                                    shard.documentId,
+                                    shard.bytes.byteLength
+                                );
+                                if (entry.storedName) {
+                                    this._glyphNameById.set(
+                                        glyphId,
+                                        entry.storedName
+                                    );
+                                    this._glyphIdByName.set(
+                                        entry.storedName,
+                                        glyphId
+                                    );
+                                }
+                            }
+                            if (fallbackShards.length > 0) {
+                                this._applyEncodedShards(fallbackShards, {
+                                    cacheFreshGlyphBytes: true
+                                });
+                                this._rebuildGlyphNameIndexFromDocs(true);
+                                this._rehydrateEntireFontJsonFromYDoc();
+                            } else {
+                                this._invalidateFontJsonGlyphIndex();
+                                this._noteGlyphModelRebuilt(null);
+                            }
+                            this._canonicalizeFullStateRawFontJson();
+                            if (
+                                otherGlyphShards.length > 0 ||
+                                fallbackShards.length > 0
+                            ) {
+                                this._assertGeometryCompleteAfterConvergedState();
+                            }
+                        }
+                    },
+                    Math.max(
+                        PatchSyncEngine.MAX_LIVE_GLYPH_DOCS,
+                        nonGlyphShards.length + otherGlyphShards.length + 16
+                    )
+                );
+            }
+
+            if (!usedRustBatch) {
+                this._withGlyphEvictionSuspended(
+                    () => {
+                        this._applyEncodedShards(shards, {
+                            cacheFreshGlyphBytes: true
+                        });
+                        this._rebuildGlyphNameIndexFromDocs(true);
+                        this._rehydrateEntireFontJsonFromYDoc();
+                        this._canonicalizeFullStateRawFontJson();
+                        this._assertGeometryCompleteAfterConvergedState();
+                    },
+                    Math.max(PatchSyncEngine.MAX_LIVE_GLYPH_DOCS, shards.length)
+                );
+            }
             this._evictIdleLiveGlyphDocs(
                 PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
             );

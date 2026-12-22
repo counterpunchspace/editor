@@ -15,12 +15,14 @@ import concurrent.futures
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import os
 import ssl
 import struct
+import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,6 +35,7 @@ TOKEN_ENV_VAR = "COUNTERPUNCH_TOKEN"
 INSECURE_TLS_ENV_VAR = "COUNTERPUNCH_INSECURE_TLS"
 
 PACK_MAGIC = b"CPK1"
+PACK_CONTENT_TYPE = "application/vnd.counterpunch.shard-pack"
 PACK_FRAME_SHARD = 1
 PACK_FRAME_RECEIPT = 2
 PACK_FRAME_ERROR = 3
@@ -40,11 +43,165 @@ PACK_FRAME_END = 4
 PACK_FRAME_DEFERRED = 5
 PACK_DIGEST_BYTES = 32
 PACK_BATCH_SIZE = 256
+PACK_CONCURRENCY = 6
+SEED_PACK_MAX_SHARDS = 8000
+SEED_PACK_MAX_BYTES = 8 * 1024 * 1024
+LARGE_SHARD_BYTES = 1024 * 1024
 ROOM_TOKEN_REFRESH_AGE_SECONDS = 12 * 60.0
 TRANSIENT_HTTP_STATUS_CODES = (429, 500, 502, 503, 504)
 TRANSIENT_RETRY_DELAYS = (0.15, 0.35, 0.75, 1.5)
 _MAX_PART_BYTES = 1048576 - 1024
 _TARGET_PART_BYTES = 1048576 // 2
+
+ProgressCallback = Callable[[str, int, int], None]
+
+
+class CloudProgressReporter:
+    """Thread-safe terminal progress bar (to stderr) or custom progress callback."""
+
+    def __init__(
+        self,
+        label: str,
+        progress: bool | ProgressCallback | None = True,
+        *,
+        stream: Any = None,
+    ) -> None:
+        self._label = label
+        self._stream = stream if stream is not None else sys.stderr
+        self._callback: ProgressCallback | None = progress if callable(progress) else None
+        self._enabled = bool(progress) if not callable(progress) else False
+        self._lock = threading.Lock()
+        self._started_at = time.monotonic()
+        self._last_render_at = 0.0
+        self._last_phase = ""
+        self._last_bucket = -1
+        self._finished = False
+
+    def _is_tty(self) -> bool:
+        fn = getattr(self._stream, "isatty", None)
+        return bool(fn()) if callable(fn) else False
+
+    def update(self, phase: str, completed: int, total: int) -> None:
+        if self._callback is not None:
+            self._callback(phase, completed, total)
+            return
+        if not self._enabled:
+            return
+        with self._lock:
+            now = time.monotonic()
+            elapsed = now - self._started_at
+            is_tty = self._is_tty()
+            pct = int(round((completed * 100.0) / total)) if total > 0 else 0
+            pct = max(0, min(100, pct))
+            phase_changed = phase != self._last_phase
+            if is_tty:
+                if (
+                    not phase_changed
+                    and completed < total
+                    and (now - self._last_render_at) < 0.05
+                ):
+                    return
+                bar_width = 24
+                filled = int(round((pct / 100.0) * bar_width))
+                bar = "█" * filled + "░" * (bar_width - filled)
+                count_str = f" ({completed}/{total})" if total > 0 else ""
+                line = f"\r{self._label} [{bar}] {pct:3d}%{count_str} {phase} ({elapsed:.1f}s)"
+                self._stream.write(line.ljust(88))
+                self._stream.flush()
+                self._last_render_at = now
+                self._last_phase = phase
+            else:
+                bucket = pct // 25 if total > 0 else -1
+                if not phase_changed and bucket == self._last_bucket and completed < total:
+                    return
+                bar_width = 20
+                filled = int(round((pct / 100.0) * bar_width))
+                bar = "█" * filled + "░" * (bar_width - filled)
+                count_str = f" ({completed}/{total})" if total > 0 else ""
+                self._stream.write(
+                    f"{self._label} [{bar}] {pct:3d}%{count_str} {phase} ({elapsed:.1f}s)\n"
+                )
+                self._stream.flush()
+                self._last_render_at = now
+                self._last_phase = phase
+                self._last_bucket = bucket
+
+    def finish(self, summary: str = "Done", total: int = 0) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        if self._callback is not None:
+            self._callback(summary, total, total)
+            return
+        if not self._enabled:
+            return
+        with self._lock:
+            elapsed = time.monotonic() - self._started_at
+            is_tty = self._is_tty()
+            bar_width = 24 if is_tty else 20
+            bar = "█" * bar_width
+            count_str = f" ({total}/{total})" if total > 0 else ""
+            prefix = "\r" if is_tty else ""
+            line = f"{prefix}{self._label} [{bar}] 100%{count_str} {summary} ({elapsed:.2f}s)"
+            self._stream.write((line.ljust(88) if is_tty else line) + "\n")
+            self._stream.flush()
+
+
+def encode_cpk1_seed_pack(shards: list[tuple[str, bytes]]) -> bytes:
+    """Encode a list of `(shard_id, bytes)` into a `CPK1` seed pack via Rust core."""
+    return bytes(_core.encode_cpk1_seed_pack_py([(str(sid), bytes(b)) for sid, b in shards]))
+
+
+def parse_cpk1_seed_response(
+    data: bytes,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Parse a `CPK1` response stream from `POST /room/:id/pack` via Rust core."""
+    receipts_json, deferred = _core.parse_cpk1_seed_response_py(bytes(data))
+    receipts = {
+        str(sid): (json.loads(raw) if raw else {})
+        for sid, raw in receipts_json.items()
+    }
+    return receipts, [str(s) for s in deferred]
+
+
+def _partition_seed_packs(
+    shards: list[tuple[str, bytes]],
+    *,
+    lanes: int = PACK_CONCURRENCY,
+    max_shards: int = SEED_PACK_MAX_SHARDS,
+    max_bytes: int = SEED_PACK_MAX_BYTES,
+) -> list[list[tuple[str, bytes]]]:
+    """Spread shards into balanced seed packs across up to `lanes` concurrent uploads."""
+    if not shards:
+        return []
+    exclusive: list[list[tuple[str, bytes]]] = []
+    normal: list[tuple[str, bytes]] = []
+    for item in shards:
+        if len(item[1]) >= LARGE_SHARD_BYTES:
+            exclusive.append([item])
+        else:
+            normal.append(item)
+
+    packs: list[list[tuple[str, bytes]]] = []
+    if normal:
+        total_bytes = sum(len(b) for _, b in normal)
+        target_lanes = max(1, min(lanes, len(normal)))
+        lane_byte_cap = min(max_bytes, max(256 * 1024, math.ceil(total_bytes / target_lanes)))
+        lane_shard_cap = min(max_shards, max(1, math.ceil(len(normal) / target_lanes)))
+        cur: list[tuple[str, bytes]] = []
+        cur_bytes = 0
+        for item in normal:
+            size = len(item[1])
+            if cur and (len(cur) >= lane_shard_cap or cur_bytes + size > lane_byte_cap):
+                packs.append(cur)
+                cur = []
+                cur_bytes = 0
+            cur.append(item)
+            cur_bytes += size
+        if cur:
+            packs.append(cur)
+    packs.extend(exclusive)
+    return packs
 
 
 def decode_collab_live_frames(data: bytes) -> list[bytes]:
@@ -212,6 +369,7 @@ class CloudSession:
         accept: str,
         token: str,
         body: bytes | None = None,
+        content_type: str = "application/json",
     ) -> urllib.request.Request:
         headers = {
             "Authorization": f"Bearer {token}",
@@ -219,7 +377,7 @@ class CloudSession:
             "User-Agent": "counterpunch-py/0.1.0",
         }
         if body is not None:
-            headers["Content-Type"] = "application/json"
+            headers["Content-Type"] = content_type
         return urllib.request.Request(url, data=body, headers=headers, method=method)
 
     def acquire_room_token(self, *, expected_old_token: str | None = None) -> None:
@@ -258,48 +416,110 @@ class CloudSession:
             self.role = str(payload.get("role", ""))
             self.room_token_acquired_at = time.monotonic()
 
+    def _fetch_one_pack_batch(
+        self, batch: list[str]
+    ) -> tuple[dict[str, bytes], dict[str, int], list[str], bool]:
+        body = json.dumps({"ids": batch}).encode("utf-8")
+
+        def _make_req(payload_bytes: bytes = body) -> urllib.request.Request:
+            return self._build_request(
+                f"{self.room_url}/pack",
+                method="POST",
+                accept=PACK_CONTENT_TYPE,
+                token=self.room_token,
+                body=payload_bytes,
+            )
+
+        res = self._request_with_retry(
+            _make_req,
+            allow_token_refresh=True,
+            error_label="Counterpunch collab pack request failed",
+            auth_error_label="Counterpunch collab pack auth failed",
+        )
+        assert res is not None
+        raw, headers = res
+        got, got_receipts, deferred = parse_cpk1_pack_with_receipts(raw)
+        is_cloud_pack = headers.get("x-cloud-pack") == "1"
+        return got, got_receipts, deferred, is_cloud_pack
+
     def _fetch_pack_with_receipts(
-        self, shard_ids: list[str]
+        self,
+        shard_ids: list[str],
+        *,
+        on_shards_done: Callable[[int], None] | None = None,
     ) -> tuple[dict[str, bytes], dict[str, int]]:
+        collected, receipts, _is_cloud_pack = self._fetch_pack_with_metadata(
+            shard_ids, on_shards_done=on_shards_done
+        )
+        return collected, receipts
+
+    def _fetch_pack_with_metadata(
+        self,
+        shard_ids: list[str],
+        *,
+        on_shards_done: Callable[[int], None] | None = None,
+    ) -> tuple[dict[str, bytes], dict[str, int], bool]:
         if not shard_ids:
-            return {}, {}
+            return {}, {}, False
         self._ensure_fresh_room_token()
 
         pending = list(dict.fromkeys(shard_ids))
         collected: dict[str, bytes] = {}
         receipts: dict[str, int] = {}
+        all_cloud_pack = True
 
         while pending:
-            batch = pending[:PACK_BATCH_SIZE]
-            pending = pending[PACK_BATCH_SIZE:]
-            body = json.dumps({"ids": batch}).encode("utf-8")
-
-            def _make_req(payload_bytes: bytes = body) -> urllib.request.Request:
-                return self._build_request(
-                    f"{self.room_url}/pack",
-                    method="POST",
-                    accept="application/vnd.counterpunch.shard-pack",
-                    token=self.room_token,
-                    body=payload_bytes,
+            # Spread across up to PACK_CONCURRENCY parallel lanes so edge R2
+            # reads run concurrently while respecting PACK_BATCH_SIZE per pack.
+            if len(pending) > 1:
+                batch_size = min(
+                    PACK_BATCH_SIZE,
+                    max(1, math.ceil(len(pending) / PACK_CONCURRENCY)),
                 )
+            else:
+                batch_size = 1
+            batches = [
+                pending[i : i + batch_size]
+                for i in range(0, len(pending), batch_size)
+            ]
+            next_pending: list[str] = []
+            progress_in_round = 0
 
-            res = self._request_with_retry(
-                _make_req,
-                allow_token_refresh=True,
-                error_label="Counterpunch collab pack request failed",
-                auth_error_label="Counterpunch collab pack auth failed",
-            )
-            assert res is not None
-            raw, _headers = res
-            got, got_receipts, deferred = parse_cpk1_pack_with_receipts(raw)
-            if deferred and not got and len(deferred) >= len(batch):
+            if len(batches) > 1:
+                max_workers = min(PACK_CONCURRENCY, len(batches))
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max_workers
+                ) as pool:
+                    futures = [
+                        pool.submit(self._fetch_one_pack_batch, batch)
+                        for batch in batches
+                    ]
+                    for fut in concurrent.futures.as_completed(futures):
+                        got, got_receipts, deferred, is_cp = fut.result()
+                        all_cloud_pack = all_cloud_pack and is_cp
+                        collected.update(got)
+                        receipts.update(got_receipts)
+                        progress_in_round += len(got)
+                        if got and on_shards_done is not None:
+                            on_shards_done(len(got))
+                        if deferred:
+                            next_pending.extend(deferred)
+            else:
+                got, got_receipts, deferred, is_cp = self._fetch_one_pack_batch(batches[0])
+                all_cloud_pack = all_cloud_pack and is_cp
+                collected.update(got)
+                receipts.update(got_receipts)
+                progress_in_round += len(got)
+                if got and on_shards_done is not None:
+                    on_shards_done(len(got))
+                if deferred:
+                    next_pending.extend(deferred)
+
+            if next_pending and progress_in_round == 0:
                 raise RuntimeError("Counterpunch collab pack hydrate made no progress")
-            collected.update(got)
-            receipts.update(got_receipts)
-            if deferred:
-                pending = deferred + pending
+            pending = next_pending
 
-        return collected, receipts
+        return collected, receipts, all_cloud_pack
 
     def fetch_pack_shards(self, shard_ids: list[str]) -> dict[str, bytes]:
         collected, _receipts = self._fetch_pack_with_receipts(shard_ids)
@@ -342,29 +562,53 @@ class CloudSession:
                 return [base64.b64decode(b64)]
         return []
 
-    def fetch_shard_updates(self, shard_ids: list[str]) -> list[tuple[str, bytes]]:
-        """Fetch compacted checkpoints via `/pack` plus uncompacted DO live tails."""
+    def fetch_shard_updates(
+        self,
+        shard_ids: list[str],
+        *,
+        on_shards_done: Callable[[int], None] | None = None,
+    ) -> list[tuple[str, bytes]]:
+        """Fetch shards via `/pack` plus uncompacted DO live tails when required.
+
+        For `glyph:*` shards that returned a `RECEIPT` frame from `/pack`, the
+        room worker already served either the attested R2 seed (when no live
+        glyph DO exists) or the tail-folded live DO state via `handleStateDownload`.
+        Skipping `/live` for those shards avoids waking per-glyph Durable Objects
+        on every load. Non-glyph shards (`font-core`, `features`, `catalog:*`,
+        `kerning:*`) and any `glyph:*` shard without a receipt still read `/live`.
+        """
         if not shard_ids:
             return []
         requested = list(dict.fromkeys(shard_ids))
-        checkpoints, receipts = self._fetch_pack_with_receipts(requested)
+        checkpoints, receipts, is_cloud_pack = self._fetch_pack_with_metadata(
+            requested, on_shards_done=on_shards_done
+        )
 
-        # CT-17 / CT-23: Always fetch the uncompacted DO live tail after
-        # `throughLogId` for every shard (including `glyph:*`), using bounded
-        # parallel workers when fetching multiple shards while preserving
-        # deterministic `requested` order.
+        # Only fetch /live tails for non-glyph shards (whose /state does not
+        # fold uncompacted tails) or glyph shards that did not come from an
+        # authoritative X-Cloud-Pack: 1 / receipted pack response.
+        tail_targets = [
+            sid
+            for sid in requested
+            if not (
+                sid.startswith("glyph:")
+                and sid in checkpoints
+                and (is_cloud_pack or sid in receipts)
+            )
+        ]
+
         tails_by_sid: dict[str, list[bytes]] = {}
-        if len(requested) > 1:
-            max_workers = min(8, len(requested))
+        if len(tail_targets) > 1:
+            max_workers = min(8, len(tail_targets))
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = {
                     sid: pool.submit(self.fetch_live_tail, sid, receipts.get(sid, 0))
-                    for sid in requested
+                    for sid in tail_targets
                 }
-                for sid in requested:
+                for sid in tail_targets:
                     tails_by_sid[sid] = futures[sid].result()
-        elif len(requested) == 1:
-            sid = requested[0]
+        elif len(tail_targets) == 1:
+            sid = tail_targets[0]
             tails_by_sid[sid] = self.fetch_live_tail(sid, receipts.get(sid, 0))
 
         updates: list[tuple[str, bytes]] = []
@@ -377,10 +621,18 @@ class CloudSession:
                     updates.append((sid, tail_bytes))
         return updates
 
-    def hydrate_all_shards(self) -> list[tuple[str, bytes]]:
+    def hydrate_all_shards(
+        self,
+        *,
+        progress: bool | ProgressCallback | None = False,
+        reporter: CloudProgressReporter | None = None,
+    ) -> list[tuple[str, bytes]]:
         """Hydrate `font-core`, any Room Layout 2 shards, and all `glyph:<uuid>` shards."""
+        rep = reporter or CloudProgressReporter("Loading cloud font", progress)
+        rep.update("Connecting…", 0, 0)
         self.acquire_room_token()
         all_updates: list[tuple[str, bytes]] = []
+        rep.update("Loading font metadata…", 0, 1)
         core_updates = self.fetch_shard_updates(["font-core"])
         if not core_updates:
             raise RuntimeError(f"Cloud room '{self.asset_id}' has no 'font-core' shard")
@@ -392,6 +644,7 @@ class CloudSession:
         glyph_ids: list[str] = list(dict.fromkeys(discovered.get("glyph_shard_ids", [])))
 
         if layout_ids:
+            rep.update("Loading layout shards…", 1, 1 + len(layout_ids))
             layout_updates = self.fetch_shard_updates(layout_ids)
             all_updates.extend(layout_updates)
             catalog_docs = [
@@ -401,11 +654,169 @@ class CloudSession:
                 cat_glyphs = _core.discover_cloud_catalog_glyphs(catalog_docs)
                 glyph_ids = list(dict.fromkeys(glyph_ids + cat_glyphs))
 
+        base_done = 1 + len(layout_ids)
+        total_shards = base_done + len(glyph_ids)
         if glyph_ids:
-            glyph_updates = self.fetch_shard_updates(glyph_ids)
+            done_lock = threading.Lock()
+            done_count = base_done
+            rep.update("Downloading glyphs…", done_count, total_shards)
+
+            def _on_done(n: int) -> None:
+                nonlocal done_count
+                with done_lock:
+                    done_count = min(total_shards, done_count + n)
+                    cur = done_count
+                rep.update("Downloading glyphs…", cur, total_shards)
+
+            glyph_updates = self.fetch_shard_updates(
+                glyph_ids, on_shards_done=_on_done
+            )
             all_updates.extend(glyph_updates)
 
+        if reporter is None:
+            rep.finish("Loaded", total_shards)
         return all_updates
+
+    def _upload_one_seed_pack(
+        self, pack_shards: list[tuple[str, bytes]]
+    ) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        body = encode_cpk1_seed_pack(pack_shards)
+
+        def _make_req(payload_bytes: bytes = body) -> urllib.request.Request:
+            return self._build_request(
+                f"{self.room_url}/pack",
+                method="POST",
+                accept=PACK_CONTENT_TYPE,
+                token=self.room_token,
+                body=payload_bytes,
+                content_type=PACK_CONTENT_TYPE,
+            )
+
+        res = self._request_with_retry(
+            _make_req,
+            allow_token_refresh=True,
+            error_label="Counterpunch collab seed pack failed",
+            auth_error_label="Counterpunch collab seed pack auth failed",
+        )
+        assert res is not None
+        raw, _headers = res
+        return parse_cpk1_seed_response(raw)
+
+    def seed_shards(
+        self,
+        shards: list[tuple[str, bytes]],
+        *,
+        progress: bool | ProgressCallback | None = False,
+        reporter: CloudProgressReporter | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Upload all seed shards via parallel `PUT /room/:id/pack` requests."""
+        if not shards:
+            return {}
+        self._ensure_fresh_room_token()
+        rep = reporter or CloudProgressReporter("Seeding cloud font", progress)
+        total = len(shards)
+        shards_by_id = dict(shards)
+        pending = list(shards)
+        attested: dict[str, dict[str, Any]] = {}
+        done_lock = threading.Lock()
+        done_count = 0
+        rep.update("Uploading shards…", 0, total)
+
+        while pending:
+            packs = _partition_seed_packs(pending)
+            next_deferred: list[str] = []
+            progress_in_round = 0
+
+            def _record(receipts: dict[str, dict[str, Any]], deferred: list[str]) -> None:
+                nonlocal done_count, progress_in_round
+                with done_lock:
+                    new_count = 0
+                    for sid, rec in receipts.items():
+                        if sid not in attested:
+                            new_count += 1
+                        attested[sid] = rec
+                    done_count = min(total, done_count + new_count)
+                    progress_in_round += new_count
+                    cur = done_count
+                    if deferred:
+                        next_deferred.extend(deferred)
+                rep.update("Uploading shards…", cur, total)
+
+            if len(packs) > 1:
+                max_workers = min(PACK_CONCURRENCY, len(packs))
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max_workers
+                ) as pool:
+                    futures = [
+                        pool.submit(self._upload_one_seed_pack, pack)
+                        for pack in packs
+                    ]
+                    for fut in concurrent.futures.as_completed(futures):
+                        recs, deferred = fut.result()
+                        _record(recs, deferred)
+            else:
+                recs, deferred = self._upload_one_seed_pack(packs[0])
+                _record(recs, deferred)
+
+            if next_deferred:
+                if progress_in_round == 0:
+                    raise RuntimeError("Counterpunch collab seed pack made no progress")
+                pending = [
+                    (sid, shards_by_id[sid])
+                    for sid in dict.fromkeys(next_deferred)
+                    if sid in shards_by_id and sid not in attested
+                ]
+            else:
+                pending = []
+
+        if reporter is None:
+            rep.finish("Seeded", total)
+        return attested
+
+    def abort_pending_asset(self) -> None:
+        """Best-effort abort of a `pending_bootstrap` cloud asset after a failed seed."""
+        base = self.api_url.rstrip("/")
+        url = f"{base}/api/cloud/assets/{self.asset_id}/abort"
+        try:
+            def _make_req() -> urllib.request.Request:
+                return self._build_request(
+                    url,
+                    method="POST",
+                    accept="application/json",
+                    token=self.api_token,
+                    body=b"{}",
+                )
+
+            self._request_with_retry(
+                _make_req,
+                allow_token_refresh=False,
+                ignore_statuses=(404, 409),
+                error_label="Counterpunch cloud asset abort failed",
+                auth_error_label="Counterpunch cloud asset abort auth failed",
+            )
+        except Exception:
+            pass
+
+    def delete_asset(self) -> None:
+        """Delete the cloud asset (`DELETE /api/cloud/assets/:id`)."""
+        base = self.api_url.rstrip("/")
+        url = f"{base}/api/cloud/assets/{self.asset_id}"
+
+        def _make_req() -> urllib.request.Request:
+            return self._build_request(
+                url,
+                method="DELETE",
+                accept="application/json",
+                token=self.api_token,
+            )
+
+        self._request_with_retry(
+            _make_req,
+            allow_token_refresh=False,
+            ignore_statuses=(404,),
+            error_label="Counterpunch cloud asset delete failed",
+            auth_error_label="Counterpunch cloud asset delete auth failed",
+        )
 
     def push_shard_update(self, shard_id: str, update_bytes: bytes) -> dict[str, object]:
         """Push one incremental Yjs v1 update to `POST /room/:id/shards/:path/live`.
@@ -591,6 +1002,8 @@ def fetch_cloud_room_documents(
     token: str,
     api_url: str | None = None,
     read_only: bool = False,
+    progress: bool | ProgressCallback | None = False,
+    reporter: CloudProgressReporter | None = None,
 ) -> tuple[CloudSession, list[tuple[str, bytes]]]:
     """Create a `CloudSession` and hydrate all shards for `room_id`."""
     base = (api_url or os.environ.get("COUNTERPUNCH_API_URL") or DEFAULT_API_URL).rstrip("/")
@@ -600,5 +1013,97 @@ def fetch_cloud_room_documents(
         api_url=base,
         read_only=read_only,
     )
-    docs = session.hydrate_all_shards()
+    docs = session.hydrate_all_shards(progress=progress, reporter=reporter)
     return session, docs
+
+
+def seed_cloud_room(
+    name: str,
+    shards: list[tuple[str, bytes]],
+    *,
+    token: str,
+    api_url: str | None = None,
+    progress: bool | ProgressCallback | None = False,
+    reporter: CloudProgressReporter | None = None,
+) -> tuple[CloudSession, str]:
+    """Create a new cloud asset, upload all Room Layout 2 seed shards, and finalize it."""
+    base = (api_url or os.environ.get("COUNTERPUNCH_API_URL") or DEFAULT_API_URL).rstrip("/")
+    rep = reporter or CloudProgressReporter("Seeding cloud font", progress)
+    total = len(shards)
+    glyph_count = sum(1 for sid, _ in shards if sid.startswith("glyph:"))
+    total_bytes = sum(len(b) for _, b in shards)
+
+    bootstrap = CloudSession(
+        asset_id="",
+        api_token=token,
+        api_url=base,
+        read_only=False,
+    )
+
+    rep.update("Creating cloud asset…", 0, total)
+    create_body = json.dumps(
+        {
+            "name": name,
+            "estimatedGlyphCount": glyph_count,
+            "estimatedSeedBytes": total_bytes,
+        }
+    ).encode("utf-8")
+
+    def _make_create_req() -> urllib.request.Request:
+        return bootstrap._build_request(
+            f"{base}/api/cloud/assets",
+            method="POST",
+            accept="application/json",
+            token=token,
+            body=create_body,
+        )
+
+    res = bootstrap._request_with_retry(
+        _make_create_req,
+        allow_token_refresh=False,
+        error_label="Counterpunch cloud asset creation failed",
+        auth_error_label="Counterpunch cloud auth failed",
+    )
+    assert res is not None
+    raw, _headers = res
+    payload = json.loads(raw.decode("utf-8"))
+    asset_id = str((payload.get("asset") or {}).get("id") or "")
+    if not asset_id:
+        raise RuntimeError(f"Invalid cloud asset creation response: {payload}")
+
+    session = CloudSession(
+        asset_id=asset_id,
+        api_token=token,
+        api_url=base,
+        read_only=False,
+    )
+    try:
+        session.acquire_room_token()
+        session.seed_shards(shards, reporter=rep)
+        rep.update("Finalizing…", total, total)
+        finalize_body = json.dumps(
+            {"shardIds": [sid for sid, _ in shards]}
+        ).encode("utf-8")
+
+        def _make_finalize_req() -> urllib.request.Request:
+            return session._build_request(
+                f"{base}/api/cloud/assets/{asset_id}/finalize",
+                method="POST",
+                accept="application/json",
+                token=token,
+                body=finalize_body,
+            )
+
+        session._request_with_retry(
+            _make_finalize_req,
+            allow_token_refresh=False,
+            error_label="Counterpunch cloud asset finalize failed",
+            auth_error_label="Counterpunch cloud finalize auth failed",
+        )
+    except Exception:
+        session.abort_pending_asset()
+        raise
+
+    if reporter is None:
+        rep.finish("Seeded", total)
+    return session, asset_id

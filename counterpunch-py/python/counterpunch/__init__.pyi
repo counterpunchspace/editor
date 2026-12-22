@@ -304,7 +304,17 @@ class Font:
         api_url: str | None = None,
         read_only: bool = False,
         sync: Literal["manual", "auto"] = "manual",
+        progress: bool | Callable[[str, int, int], None] | None = True,
     ) -> Font: ...
+    def save_to_cloud(
+        self,
+        name: str | None = None,
+        *,
+        token: str | None = None,
+        api_url: str | None = None,
+        attach: bool = True,
+        progress: bool | Callable[[str, int, int], None] | None = True,
+    ) -> str: ...
     def copy(self, *, automatics: bool | None = None) -> Font: ...
     def apply_delta(self, source: Font) -> dict[str, Any]: ...
     def dirty_report(self) -> dict[str, Any]: ...

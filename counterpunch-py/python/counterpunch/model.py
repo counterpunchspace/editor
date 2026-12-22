@@ -19,7 +19,13 @@ from typing import Any, Callable, Iterable, Literal, TypeVar
 T = TypeVar("T")
 
 from counterpunch import _core
-from counterpunch.cloud import fetch_cloud_room_documents, resolve_api_token
+from counterpunch.cloud import (
+    CloudProgressReporter,
+    ProgressCallback,
+    fetch_cloud_room_documents,
+    resolve_api_token,
+    seed_cloud_room,
+)
 
 
 def _format_repr_number(value: float | int) -> str:
@@ -1481,17 +1487,80 @@ class Font(_HandleProxy):
 
     @classmethod
     def open_cloud(
-        cls, room_id: str, *, token: str | None = None, api_url: str | None = None,
-        read_only: bool = False, sync: Literal["manual", "auto"] = "manual",
+        cls,
+        room_id: str,
+        *,
+        token: str | None = None,
+        api_url: str | None = None,
+        read_only: bool = False,
+        sync: Literal["manual", "auto"] = "manual",
+        progress: bool | ProgressCallback | None = True,
     ) -> Font:
         if sync not in ("manual", "auto"):
             raise ValueError("sync must be 'manual' or 'auto'")
         resolved_token = resolve_api_token(token)
-        session, docs = fetch_cloud_room_documents(room_id, token=resolved_token, api_url=api_url, read_only=bool(read_only))
-        return cls(
-            _core.open_cloud_document_set(docs, bool(read_only)),
-            _cloud_context={"session": session, "room_id": room_id, "token": resolved_token, "api_url": api_url, "read_only": read_only, "sync": sync},
+        reporter = CloudProgressReporter("Loading cloud font", progress)
+        session, docs = fetch_cloud_room_documents(
+            room_id,
+            token=resolved_token,
+            api_url=api_url,
+            read_only=bool(read_only),
+            reporter=reporter,
         )
+        total = len(docs)
+        reporter.update("Hydrating font…", total, total)
+        handle = _core.open_cloud_document_set(docs, bool(read_only))
+        reporter.finish("Loaded", total)
+        return cls(
+            handle,
+            _cloud_context={
+                "session": session,
+                "room_id": room_id,
+                "token": resolved_token,
+                "api_url": api_url,
+                "read_only": read_only,
+                "sync": sync,
+            },
+        )
+
+    def save_to_cloud(
+        self,
+        name: str | None = None,
+        *,
+        token: str | None = None,
+        api_url: str | None = None,
+        attach: bool = True,
+        progress: bool | ProgressCallback | None = True,
+    ) -> str:
+        """Seed this font to Counterpunch Cloud as a new asset and return its asset ID."""
+        resolved_token = resolve_api_token(token)
+        resolved_name = (name or "").strip()
+        if not resolved_name:
+            resolved_name = _format_repr_name(self._summary().get("names", {}).get("family_name"))
+            if resolved_name == "unnamed":
+                resolved_name = "Untitled"
+        reporter = CloudProgressReporter("Seeding cloud font", progress)
+        reporter.update("Preparing shards…", 0, 0)
+        raw_shards = _core.export_cloud_seed_document_set(self._handle, bool(attach))
+        shards = [(str(sid), bytes(buf)) for sid, buf in raw_shards]
+        session, asset_id = seed_cloud_room(
+            resolved_name,
+            shards,
+            token=resolved_token,
+            api_url=api_url,
+            reporter=reporter,
+        )
+        reporter.finish("Seeded", len(shards))
+        if attach:
+            self._cloud_context = {
+                "session": session,
+                "room_id": asset_id,
+                "token": resolved_token,
+                "api_url": api_url,
+                "read_only": False,
+                "sync": "manual",
+            }
+        return asset_id
     def _fetch_session_updates(self, session: Any, shard_ids: list[str]) -> list[tuple[str, bytes]]:
         return list(session.fetch_shard_updates(shard_ids)) if hasattr(session, "fetch_shard_updates") else list(session.fetch_pack_shards(shard_ids).items())
     def cloud_shard_ids(self) -> list[str]: return list(_core.cloud_shard_ids(self._handle))

@@ -1153,3 +1153,121 @@ def test_ct96_fetch_pack_raises_on_no_progress_deferred_loop() -> None:
     ):
         with pytest.raises(RuntimeError, match="made no progress"):
             session._fetch_pack_with_receipts(["glyph:a", "glyph:b"])
+
+
+def test_glyph_pack_receipt_skips_redundant_live_tail_while_non_glyph_reads_live() -> None:
+    """Glyph shards returned with a CPK1 receipt skip /live (avoiding per-glyph DO wakeups), while non-glyph shards still read /live."""
+    session = CloudSession(
+        asset_id="asset-receipt-skip",
+        api_token="api-tok",
+        api_url="https://counterpunch.space",
+        read_only=True,
+        room_token="tok",
+        room_url="https://rooms.counterpunch.space/r/asset-receipt-skip",
+        room_token_acquired_at=time.monotonic(),
+    )
+    live_calls: list[tuple[str, int]] = []
+
+    def fake_live_tail(shard_id: str, after_log_id: int = 0) -> list[bytes]:
+        live_calls.append((shard_id, after_log_id))
+        return []
+
+    session.fetch_live_tail = fake_live_tail  # type: ignore[method-assign]
+    with patch.object(
+        session,
+        "_fetch_pack_with_metadata",
+        return_value=(
+            {"font-core": b"core", "glyph:g1": b"g1", "glyph:g2": b"g2"},
+            {"font-core": 5, "glyph:g1": 0},  # glyph:g2 has no receipt
+            False,
+        ),
+    ):
+        updates = session.fetch_shard_updates(["font-core", "glyph:g1", "glyph:g2"])
+
+    assert ("font-core", 5) in live_calls
+    assert ("glyph:g2", 0) in live_calls
+    assert all(sid != "glyph:g1" for sid, _ in live_calls)
+    assert updates == [("font-core", b"core"), ("glyph:g1", b"g1"), ("glyph:g2", b"g2")]
+
+    # When X-Cloud-Pack: 1 is present, all returned glyph:* shards skip /live even without receipts.
+    live_calls.clear()
+    with patch.object(
+        session,
+        "_fetch_pack_with_metadata",
+        return_value=(
+            {"font-core": b"core", "glyph:g1": b"g1", "glyph:g2": b"g2"},
+            {"font-core": 5},
+            True,
+        ),
+    ):
+        updates2 = session.fetch_shard_updates(["font-core", "glyph:g1", "glyph:g2"])
+
+    assert live_calls == [("font-core", 5)]
+    assert updates2 == [("font-core", b"core"), ("glyph:g1", b"g1"), ("glyph:g2", b"g2")]
+
+
+def test_seed_pack_codec_partition_and_progress_bar() -> None:
+    """CPK1 seed pack encoder/parser, large-shard exclusive partitioning, and progress bar formatting."""
+    from counterpunch.cloud import (
+        CloudProgressReporter,
+        LARGE_SHARD_BYTES,
+        _partition_seed_packs,
+        encode_cpk1_seed_pack,
+        parse_cpk1_seed_response,
+    )
+
+    packed = encode_cpk1_seed_pack([("font-core", b"abc"), ("glyph:g1", b"xyz")])
+    assert packed.startswith(PACK_MAGIC)
+
+    # Parse a synthetic CPK1 seed response with receipts + deferred.
+    resp_buf = bytearray(PACK_MAGIC)
+    for ftype, sid, payload in [
+        (PACK_FRAME_RECEIPT, "font-core", json.dumps({"shardId": "font-core", "checkpointLogId": 0}).encode()),
+        (PACK_FRAME_DEFERRED, "", json.dumps({"shardIds": ["glyph:g1"]}).encode()),
+        (PACK_FRAME_END, "", b""),
+    ]:
+        id_b = sid.encode("utf-8")
+        resp_buf += struct.pack(">BBHI", ftype, 0, len(id_b), len(payload))
+        resp_buf += id_b + (b"\x00" * 32) + payload
+    receipts, deferred = parse_cpk1_seed_response(bytes(resp_buf))
+    assert "font-core" in receipts
+    assert deferred == ["glyph:g1"]
+
+    # Partition keeps >= 1 MiB shards exclusive.
+    packs = _partition_seed_packs(
+        [("font-core", b"a" * 100), ("glyph:big", b"b" * LARGE_SHARD_BYTES), ("glyph:small", b"c" * 100)]
+    )
+    assert any(len(p) == 1 and p[0][0] == "glyph:big" for p in packs)
+
+    # Progress bar renders to stream cleanly.
+    buf = io.StringIO()
+    rep = CloudProgressReporter("Seeding cloud font", True, stream=buf)
+    rep.update("Uploading shards…", 50, 100)
+    rep.finish("Seeded", 100)
+    out = buf.getvalue()
+    assert "Seeding cloud font" in out
+    assert "50%" in out
+    assert "100%" in out
+
+
+def test_export_cloud_seed_document_set_round_trip() -> None:
+    """Rust export_cloud_seed_document_set produces a valid Room Layout 2 set that round-trips cleanly."""
+    font = cp.Font.from_json_string(_make_minimal_font_json((".notdef", "A", "B")))
+    try:
+        font.findStation("m1").kerning["A:B"] = -45
+        shards = [(sid, bytes(b)) for sid, b in _core.export_cloud_seed_document_set(font._handle, False)]
+        shard_ids = {sid for sid, _ in shards}
+        assert "font-core" in shard_ids
+        assert "font-deps" in shard_ids
+        assert "features" in shard_ids
+        assert "catalog:0" in shard_ids
+        assert "kerning:0" in shard_ids
+        assert sum(1 for sid in shard_ids if sid.startswith("glyph:")) == 3
+
+        with cp.Font.from_cloud_snapshot(shards) as rt:
+            assert len(rt.glyphs) == 3
+            assert rt.glyphs["A"].drawings[0].width == 600
+            assert len(rt.glyphs["A"].drawings[0].shapes) == 1
+            assert rt.findStation("m1").kerning["A:B"] == -45
+    finally:
+        font.close()
