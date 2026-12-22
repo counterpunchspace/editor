@@ -17,6 +17,23 @@ describe('assistantErrorMessage', () => {
         ).toBe('Insufficient credits');
     });
 
+    test('prefers the detailed message on 402 credit-exhaustion responses', () => {
+        const detail =
+            'Out of AI credits. You’ve used your free monthly AI credit. Open Settings → Account to subscribe for a larger credit allowance, or wait for your free credit to reset next month.';
+        expect(
+            assistantErrorMessage(
+                { error: 'Insufficient credits', message: detail },
+                402
+            )
+        ).toBe(detail);
+        expect(
+            assistantErrorMessage({
+                error: 'Insufficient credits',
+                message: detail
+            })
+        ).toBe(detail);
+    });
+
     test('reads the message from an OpenRouter-style error object', () => {
         const body = {
             error: { message: 'Missing Authentication header', code: 401 }

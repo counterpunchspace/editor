@@ -242,13 +242,19 @@ export function assistantErrorMessage(
             ? (body as Record<string, unknown>)
             : {};
     const err = record.error;
+    const topMessage =
+        typeof record.message === 'string' && record.message
+            ? record.message
+            : null;
+    if (topMessage && (status === 402 || err === 'Insufficient credits')) {
+        return topMessage;
+    }
     if (typeof err === 'string' && err) return err;
     if (err && typeof err === 'object') {
         const message = (err as Record<string, unknown>).message;
         if (typeof message === 'string' && message) return message;
     }
-    if (typeof record.message === 'string' && record.message)
-        return record.message;
+    if (topMessage) return topMessage;
     return status ? `${fallback} (HTTP ${status})` : fallback;
 }
 
