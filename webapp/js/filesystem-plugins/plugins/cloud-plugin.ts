@@ -75,7 +75,8 @@ import {
     closeRustDoc,
     copyRustDoc,
     createRustDocRootView,
-    getRustDocHandle
+    getRustDocHandle,
+    snapshotRustDocProxy
 } from '../../rust-doc-store';
 import { setCollabIntegritySnapshotProvider } from '../../cloud-collab-integrity-debug';
 import { Logger } from '../../logger';
@@ -2243,14 +2244,22 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         try {
             const owned = applyCloudOwnedData(fontJson);
-            if (!hasLiveCloudSession)
-                window.patchSyncEngine?.syncCloudOwnedProjection?.(owned);
-            const incomplete = incompleteCloudSeedReason(fontJson);
+            // Take a single plain-JS snapshot when fontJson is a RustDocProxy so
+            // incompleteCloudSeedReason, buildFontDepsIndex, and roomLayoutCounts
+            // don't cross the JS<->WASM proxy boundary ~100k times.
+            const plainFontJson: Record<string, unknown> =
+                getRustDocHandle(fontJson) !== null
+                    ? (snapshotRustDocProxy(fontJson) as Record<
+                          string,
+                          unknown
+                      >)
+                    : fontJson;
+            const incomplete = incompleteCloudSeedReason(plainFontJson);
             if (incomplete) throw new Error(incomplete);
             if (!hasLiveCloudSession) {
                 const wroteDeps =
                     window.patchSyncEngine?.syncCompleteFontDepsFromLoadedGlyphs?.(
-                        fontJson
+                        plainFontJson
                     );
                 if (wroteDeps === false) {
                     throw new Error(
@@ -2264,7 +2273,9 @@ export class CloudPlugin extends FilesystemPlugin {
                     gate.reason || 'Cloud seed blocked: glyph quota exceeded.'
                 );
             }
-            const targetLayout = chooseRoomLayout(roomLayoutCounts(fontJson));
+            const targetLayout = chooseRoomLayout(
+                roomLayoutCounts(plainFontJson)
+            );
             const bridge = window.patchSyncEngine;
             let shards: EncodedShard[];
             if (hasLiveCloudSession) {
@@ -2275,7 +2286,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 if (typeof bridge?.prepareDetachedSeedShards === 'function') {
                     const detached = bridge.prepareDetachedSeedShards({
                         owned,
-                        fontJson,
+                        fontJson: plainFontJson,
                         layout: targetLayout
                     });
                     if (!detached.wroteDeps) {
@@ -2291,17 +2302,19 @@ export class CloudPlugin extends FilesystemPlugin {
                             : (bridge?.encodeDocumentSet?.() ?? []);
                 }
             } else {
-                // New cloud fonts use room layout 2: features, the catalog and
-                // kerning in their own rooms, so font-core stays small.
+                // New cloud fonts use room layout 2: adopt the layout before
+                // syncing the cloud-owned catalog so catalog entries write once
+                // directly into catalog:N instead of writing + deleting in core.
                 bridge?.adoptRoomLayout?.(targetLayout, {
                     seedsWholeAsset: true
                 });
+                bridge?.syncCloudOwnedProjection?.(owned);
                 shards = bridge?.encodeDocumentSetForSeed?.() ?? [];
             }
             // Every part must fit what the cloud can store and compact.
             const problems = findRoomsThatDoNotFit(shards, {
                 glyphName: (documentId) =>
-                    glyphNameForCloudDocument(fontJson, documentId)
+                    glyphNameForCloudDocument(plainFontJson, documentId)
             });
             if (problems.length)
                 throw new Error(roomFitRefusalMessage(problems));
@@ -2311,6 +2324,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     shards,
                     changeVersion:
                         window.fontManager?.currentFont?.changeVersion,
+                    plainFontJson,
                     ...(hasLiveCloudSession
                         ? { deferredNormalization: true }
                         : {})

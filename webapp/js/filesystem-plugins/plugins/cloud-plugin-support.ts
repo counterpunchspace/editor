@@ -920,6 +920,7 @@ export type CloudPreparedSeedShards = {
     shards: EncodedShard[];
     changeVersion: number | undefined;
     deferredNormalization?: boolean;
+    plainFontJson?: Record<string, unknown>;
 };
 
 export async function captureCloudSaveSeedState(
@@ -940,8 +941,6 @@ export async function captureCloudSaveSeedState(
     if (!snapshot) {
         throw new Error('No active font data to save to cloud');
     }
-    validateCloudExportForFontOpen(snapshot, 'save');
-    const fontJson = snapshot;
     const currentChangeVersion = window.fontManager?.currentFont?.changeVersion;
     const canReusePreEncoded =
         !!preEncoded &&
@@ -949,6 +948,9 @@ export async function captureCloudSaveSeedState(
         preEncoded.shards.length > 0 &&
         (preEncoded.deferredNormalization === true ||
             preEncoded.changeVersion === currentChangeVersion);
+    const fontJson =
+        (canReusePreEncoded && preEncoded?.plainFontJson) || snapshot;
+    validateCloudExportForFontOpen(fontJson, 'save');
     const shards = canReusePreEncoded
         ? preEncoded.shards
         : typeof bridge.encodeDocumentSetForSeed === 'function'
