@@ -1,0 +1,488 @@
+/* Reusable Font Diff Summary Card & Expanded Diff Panel */
+
+.font-diff-summary-card {
+    background: var(--background-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 10px 12px;
+}
+
+.font-diff-summary-header {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.font-diff-summary-title-row {
+    align-items: center;
+    display: flex;
+    gap: 8px;
+    justify-content: space-between;
+}
+
+.font-diff-summary-title {
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.font-diff-summary-text {
+    color: var(--text-secondary);
+    font-size: 12px;
+}
+
+.font-diff-status {
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+}
+
+.font-diff-status-applied {
+    background: var(--background-hover);
+    color: var(--text-primary);
+}
+
+.font-diff-status-discarded {
+    background: var(--background-hover);
+    color: var(--text-secondary);
+}
+
+.font-diff-status-conflict {
+    background: var(--danger-color, var(--accent-color));
+    color: var(--text-on-accent, var(--text-primary));
+}
+
+.font-diff-thumb-strip {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.font-diff-thumb-chip {
+    align-items: center;
+    background: var(--background-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-primary);
+    cursor: pointer;
+    display: inline-flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px 6px;
+}
+
+.font-diff-thumb-chip:hover {
+    background: var(--background-hover);
+}
+
+.font-diff-thumb-name {
+    color: var(--text-secondary);
+    font-size: 10px;
+    max-width: 48px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.font-diff-thumb-more {
+    color: var(--text-secondary);
+    font-size: 11px;
+    padding: 0 4px;
+}
+
+.font-diff-summary-actions {
+    display: flex;
+    gap: 6px;
+    justify-content: flex-end;
+}
+
+/* Full Modal */
+.font-diff-modal {
+    display: flex;
+    flex-direction: column;
+    height: min(82vh, 760px);
+    max-width: 1120px;
+    width: min(92vw, 1120px);
+}
+
+.font-diff-modal-heading {
+    align-items: baseline;
+    display: flex;
+    gap: 10px;
+}
+
+.font-diff-modal-subtitle {
+    color: var(--text-secondary);
+    font-size: 12px;
+}
+
+.font-diff-conflict-banner {
+    background: var(--background-hover);
+    border-bottom: 1px solid var(--border-color);
+    color: var(--text-primary);
+    font-size: 12px;
+    padding: 8px 16px;
+}
+
+.font-diff-modal-body {
+    display: grid;
+    flex: 1 1 auto;
+    grid-template-columns: 260px 1fr;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.font-diff-sidebar {
+    border-right: 1px solid var(--border-color);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+    padding: 10px;
+}
+
+.font-diff-filter-input {
+    background: var(--background-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-primary);
+    font-size: 12px;
+    padding: 6px 8px;
+    width: 100%;
+}
+
+.font-diff-tree {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+}
+
+.font-diff-tree-group-title {
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    margin-bottom: 4px;
+    text-transform: uppercase;
+}
+
+.font-diff-tree-item {
+    align-items: center;
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    color: var(--text-primary);
+    cursor: pointer;
+    display: flex;
+    font-size: 12px;
+    justify-content: space-between;
+    padding: 6px 8px;
+    text-align: left;
+    width: 100%;
+}
+
+.font-diff-tree-item:hover,
+.font-diff-tree-item.is-selected {
+    background: var(--background-hover);
+}
+
+.font-diff-tree-meta {
+    align-items: center;
+    display: inline-flex;
+    gap: 4px;
+}
+
+.font-diff-conflict-dot {
+    background: var(--danger-color, var(--accent-color));
+    border-radius: 999px;
+    color: var(--text-on-accent, var(--text-primary));
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 14px;
+    text-align: center;
+    width: 14px;
+}
+
+.font-diff-badge {
+    border-radius: 4px;
+    font-size: 10px;
+    padding: 1px 5px;
+}
+
+.font-diff-badge-added,
+.font-diff-badge-modified,
+.font-diff-badge-removed {
+    background: var(--background-secondary);
+    border: 1px solid var(--border-color);
+    color: var(--text-secondary);
+}
+
+.font-diff-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px 16px;
+}
+
+.font-diff-detail-header {
+    align-items: center;
+    display: flex;
+    justify-content: space-between;
+}
+
+.font-diff-detail-header h4 {
+    color: var(--text-primary);
+    margin: 0;
+}
+
+.font-diff-station-tabs,
+.font-diff-mode-tabs {
+    display: flex;
+    gap: 4px;
+}
+
+.font-diff-tab {
+    background: var(--background-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 11px;
+    padding: 3px 8px;
+}
+
+.font-diff-tab.is-active {
+    background: var(--background-hover);
+    color: var(--text-primary);
+}
+
+.font-diff-glyph-stage {
+    align-items: center;
+    background: var(--background-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    display: flex;
+    flex: 1 1 auto;
+    justify-content: center;
+    min-height: 260px;
+    padding: 12px;
+}
+
+.font-diff-glyph-svg {
+    height: 100%;
+    max-height: 360px;
+    width: 100%;
+}
+
+.font-diff-glyph-svg-compact {
+    height: 34px;
+    width: 34px;
+}
+
+.font-diff-guide-baseline,
+.font-diff-guide-origin,
+.font-diff-guide-width-before,
+.font-diff-guide-width-after {
+    stroke: var(--border-color);
+    stroke-width: 2;
+    vector-effect: non-scaling-stroke;
+}
+
+.font-diff-guide-width-before {
+    stroke-dasharray: 4 3;
+}
+
+.font-diff-outline-before {
+    fill: var(--text-secondary);
+    fill-opacity: 0.25;
+    stroke: var(--text-secondary);
+    stroke-dasharray: 4 3;
+    stroke-width: 1.5;
+    vector-effect: non-scaling-stroke;
+}
+
+.font-diff-outline-after {
+    fill: var(--text-primary);
+    fill-opacity: 0.55;
+    stroke: var(--accent-color, var(--text-primary));
+    stroke-width: 1.5;
+    vector-effect: non-scaling-stroke;
+}
+
+.font-diff-metrics-bar,
+.font-diff-prop-list {
+    color: var(--text-secondary);
+    display: flex;
+    font-size: 12px;
+    gap: 16px;
+}
+
+.font-diff-table {
+    border-collapse: collapse;
+    font-size: 12px;
+    width: 100%;
+}
+
+.font-diff-table th,
+.font-diff-table td {
+    border-bottom: 1px solid var(--border-color);
+    padding: 6px 8px;
+    text-align: left;
+}
+
+.font-diff-code-viewer {
+    background: var(--background-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    font-family: monospace;
+    font-size: 12px;
+    overflow: auto;
+    padding: 8px;
+}
+
+.font-diff-code-row {
+    display: flex;
+    gap: 8px;
+    white-space: pre-wrap;
+}
+
+.font-diff-code-prefix {
+    color: var(--text-secondary);
+    user-select: none;
+    width: 12px;
+}
+
+.font-diff-kv-grid {
+    display: grid;
+    gap: 12px;
+    grid-template-columns: 1fr 1fr;
+}
+
+.font-diff-kv-label {
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    margin-bottom: 4px;
+}
+
+.font-diff-pre {
+    background: var(--background-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    font-size: 12px;
+    margin: 0;
+    overflow: auto;
+    padding: 8px;
+}
+
+.font-diff-modal-footer {
+    align-items: center;
+    border-top: 1px solid var(--border-color);
+    display: flex;
+    justify-content: space-between;
+    padding: 10px 16px;
+}
+
+.font-diff-footer-right {
+    display: flex;
+    gap: 8px;
+}
+
+.font-diff-empty {
+    color: var(--text-secondary);
+    font-size: 12px;
+    padding: 12px;
+}
+
+/* Inline & Lightbox Font Preview */
+.font-preview-card-controls {
+    align-items: center;
+    display: flex;
+    gap: 6px;
+}
+
+.font-preview-card-stage {
+    background: var(--background-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    overflow: hidden;
+    padding: 8px;
+}
+
+.font-preview-card-stage svg {
+    display: block;
+    max-height: 180px;
+    width: 100%;
+}
+
+.font-preview-stage-stacked {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.font-preview-stack-row {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.font-preview-stack-label {
+    color: var(--text-secondary);
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+}
+
+.font-preview-stage-overlay {
+    display: grid;
+    place-items: center;
+}
+
+.font-preview-stage-overlay > .font-preview-layer {
+    grid-area: 1 / 1;
+    width: 100%;
+}
+
+.font-preview-layer-before {
+    opacity: 0.35;
+}
+
+.font-preview-lightbox {
+    display: flex;
+    flex-direction: column;
+    height: min(84vh, 780px);
+    max-width: 1120px;
+    width: min(92vw, 1120px);
+}
+
+.font-preview-lightbox-toolbar {
+    display: flex;
+    justify-content: flex-end;
+    padding: 8px 16px;
+}
+
+.font-preview-lightbox-stage {
+    align-items: center;
+    background: var(--background-primary);
+    display: flex;
+    flex: 1 1 auto;
+    justify-content: center;
+    min-height: 0;
+    overflow: auto;
+    padding: 16px;
+}
+
+.font-preview-lightbox-stage svg {
+    max-height: 100%;
+    max-width: 100%;
+}

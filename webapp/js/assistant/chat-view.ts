@@ -7,6 +7,8 @@ import '../../css/assistant-chat.css';
 import { getTheme } from '../tippy-utils';
 import { escapeHtml } from '../ui/escape-html';
 import { rewriteHtmlAnchorsForDocs } from '../link-navigation';
+import { renderFontDiffSummaryCard } from '../ui/font-diff-panel/font-diff-panel';
+import { renderFontPreviewCard } from '../ui/font-diff-panel/font-preview-card';
 import type { UsageMetrics } from '../assistant-config';
 import type {
     AssistantChatSession,
@@ -821,6 +823,25 @@ export class AssistantChatView {
                 className: 'assistant-connection-dropped',
                 text: item.text
             });
+        } else if (item.kind === 'font-diff') {
+            main = renderFontDiffSummaryCard({
+                diff: item.diff,
+                title: item.title,
+                conflicts: item.conflicts,
+                applied: item.applied,
+                discarded: item.discarded,
+                onInspect: item.onInspect,
+                onApply: item.onApply,
+                onDiscard: item.onDiscard
+            });
+        } else if (item.kind === 'font-preview') {
+            main = renderFontPreviewCard({
+                svg: item.svg,
+                beforeSvg: item.beforeSvg,
+                caption: item.caption,
+                mode: item.mode,
+                hasBeforeAfter: item.hasBeforeAfter
+            });
         } else {
             const call = item.call;
             const infoBtn = createInfoButton('Show tool call details');
@@ -867,6 +888,21 @@ export class AssistantChatView {
                 });
                 elements.main.insertAdjacentElement('afterend', elements.extra);
             }
+            return;
+        }
+        if (item.kind === 'font-diff') {
+            const replacement = renderFontDiffSummaryCard({
+                diff: item.diff,
+                title: item.title,
+                conflicts: item.conflicts,
+                applied: item.applied,
+                discarded: item.discarded,
+                onInspect: item.onInspect,
+                onApply: item.onApply,
+                onDiscard: item.onDiscard
+            });
+            elements.main.replaceWith(replacement);
+            elements.main = replacement;
             return;
         }
         if (item.kind !== 'tool') return;

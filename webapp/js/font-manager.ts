@@ -20,6 +20,7 @@ import {
     getRustDocHandle,
     getRustDocMetaRevision,
     getRustDocTopologyRevision,
+    isSandboxWriteGuardActive,
     publishSharedPreviewGlyphs,
     snapshotRustDocProxy,
     unwrapRustDocProxiesForStructuredClone
@@ -988,6 +989,11 @@ export class OpenedFont {
     save(options?: {
         stripOwned?: (fontJson: unknown) => unknown;
     }): Promise<void> {
+        if (isSandboxWriteGuardActive()) {
+            return Promise.reject(
+                new Error('Font saving is locked by the sandbox write guard.')
+            );
+        }
         return withLoadingCursor(() => this.saveToSource(options));
     }
     private async saveToSource(options?: {

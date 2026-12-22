@@ -70,12 +70,7 @@ export const MAIN_ASSISTANT_PROFILE: AssistantProfile = {
     },
     async buildContextMessage({ session, runTool }) {
         const editorState = await runTool('get_editor_state');
-        const editing = session.activePromptContext?.allowFontEdits
-            ? 'allowed'
-            : 'disabled';
-        const parts = [
-            `CURRENT PROMPT PERMISSION: Assistant editing is ${editing} for this prompt.`
-        ];
+        const parts: string[] = [];
         if (session.isDocumentStale()) parts.push(STALE_SCRIPT_NOTICE);
         parts.push(`CURRENT EDITOR STATE:\n${editorState}`);
         return parts.join('\n\n');

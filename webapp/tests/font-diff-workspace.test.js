@@ -1,0 +1,208 @@
+import { Font } from '../js/babelfont-model';
+import {
+    computeFontDiff,
+    formatFontDiffBriefSummary
+} from '../js/font-diff/font-diff-model';
+import { StagedFontWorkspace } from '../js/font-diff/staged-font-workspace';
+import { closeRustDoc, openRustDoc } from '../js/rust-doc-store';
+
+function makeFontData() {
+    return {
+        upm: 1000,
+        axes: [],
+        masters: [
+            {
+                id: 'M1',
+                name: { dflt: 'Regular' },
+                location: {},
+                metrics: {},
+                kerning: { 'a,b': -20 }
+            }
+        ],
+        instances: [],
+        names: { family_name: { dflt: 'DiffTest' } },
+        features: {
+            features: [['liga', { code: 'sub f i by fi;' }]],
+            classes: {},
+            prefixes: {}
+        },
+        glyphs: [
+            {
+                name: 'a',
+                production_name: null,
+                category: 'Base',
+                codepoints: [97],
+                exported: true,
+                layers: [
+                    {
+                        id: 'L1',
+                        width: 500,
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        shapes: [],
+                        anchors: [],
+                        guides: []
+                    }
+                ]
+            },
+            {
+                name: 'b',
+                production_name: null,
+                category: 'Base',
+                codepoints: [98],
+                exported: true,
+                layers: [
+                    {
+                        id: 'L2',
+                        width: 520,
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        shapes: [],
+                        anchors: [],
+                        guides: []
+                    }
+                ]
+            }
+        ]
+    };
+}
+
+describe('FontDiff & StagedFontWorkspace', () => {
+    test('accumulates edits across prompts, categorizes glyph/kerning/feature/info diffs, and applies atomically', () => {
+        const liveHandle = openRustDoc(makeFontData());
+        const liveFont = new Font(liveHandle);
+        const ws = new StagedFontWorkspace('chat-1');
+
+        try {
+            const { workFont } = ws.ensureActive(liveHandle, 'font://test');
+
+            // Turn 1: edit glyph 'a' width
+            const turn1Snap = ws.beginTurnSnapshot();
+            workFont.findGlyph('a').drawings[0].width = 610;
+            const t1 = ws.finishTurnSnapshot(turn1Snap);
+            expect(t1.turnDiff.isEmpty).toBe(false);
+            expect(t1.turnDiff.summary.glyphsModified).toBe(1);
+            expect(t1.cumulativeDiff.glyphs[0].name).toBe('a');
+            expect(t1.cumulativeDiff.glyphs[0].drawings[0].beforeWidth).toBe(
+                500
+            );
+            expect(t1.cumulativeDiff.glyphs[0].drawings[0].afterWidth).toBe(
+                610
+            );
+
+            // Turn 2: edit glyph 'b' width and font UPM
+            const turn2Snap = ws.beginTurnSnapshot();
+            workFont.findGlyph('b').drawings[0].width = 580;
+            workFont.upm = 2000;
+            const t2 = ws.finishTurnSnapshot(turn2Snap);
+            expect(t2.turnDiff.summary.glyphsModified).toBe(1);
+            expect(t2.cumulativeDiff.summary.glyphsModified).toBe(2);
+            expect(t2.cumulativeDiff.summary.fontInfoChanged).toBe(1);
+            expect(formatFontDiffBriefSummary(t2.cumulativeDiff)).toContain(
+                '2 glyphs'
+            );
+
+            // Live font is still completely untouched.
+            expect(liveFont.findGlyph('a').drawings[0].width).toBe(500);
+            expect(liveFont.findGlyph('b').drawings[0].width).toBe(520);
+            expect(liveFont.upm).toBe(1000);
+
+            // Apply to live font via bridge
+            const appliedBatches = [];
+            const bridge = {
+                beginTransaction: jest.fn(),
+                endTransaction: jest.fn(() => ({ changeLogEntries: [] })),
+                applySyntheticChangeSet: jest.fn((label, ops) => {
+                    appliedBatches.push({ label, ops });
+                })
+            };
+            const res = ws.applyToLive({
+                label: 'Assistant staged edits',
+                liveHandle,
+                bridge
+            });
+            expect(res.applied).toBe(true);
+            expect(res.conflicts).toEqual([]);
+            expect(bridge.beginTransaction).toHaveBeenCalledWith(
+                'Assistant staged edits'
+            );
+            expect(bridge.endTransaction).toHaveBeenCalled();
+            expect(appliedBatches).toHaveLength(1);
+            expect(ws.getState().kind).toBe('idle');
+        } finally {
+            ws.discard();
+            liveFont.close();
+        }
+    });
+
+    test('hibernates on chat switch (releasing handles) and rebases cleanly or reports 3-way conflicts on wake', () => {
+        const liveHandle = openRustDoc(makeFontData());
+        const liveFont = new Font(liveHandle);
+        const ws = new StagedFontWorkspace('chat-2');
+
+        try {
+            const { workFont } = ws.ensureActive(liveHandle, 'font://test');
+            const snap = ws.beginTurnSnapshot();
+            workFont.findGlyph('a').drawings[0].width = 650;
+            ws.finishTurnSnapshot(snap);
+
+            // Hibernate (switch chat away)
+            ws.hibernate();
+            expect(ws.getState().kind).toBe('hibernated');
+            expect(ws.getActiveWorkHandle()).toBeNull();
+            expect(ws.hasStagedChanges()).toBe(true);
+
+            // User edits unrelated glyph 'b' on live canvas while away -> clean rebase!
+            liveFont.findGlyph('b').drawings[0].width = 540;
+            const wakeClean = ws.ensureActive(liveHandle, 'font://test');
+            expect(wakeClean.rebased).toBe(true);
+            expect(wakeClean.conflicts).toHaveLength(0);
+            expect(wakeClean.workFont.findGlyph('a').drawings[0].width).toBe(
+                650
+            );
+            expect(wakeClean.workFont.findGlyph('b').drawings[0].width).toBe(
+                540
+            );
+
+            // Now user edits the SAME glyph 'a' width on live canvas -> 3-way conflict!
+            liveFont.findGlyph('a').drawings[0].width = 480;
+            const bridge = {
+                applySyntheticChangeSet: jest.fn()
+            };
+            const blocked = ws.applyToLive({
+                label: 'Conflict test',
+                liveHandle,
+                bridge
+            });
+            expect(blocked.applied).toBe(false);
+            expect(blocked.conflicts.length).toBeGreaterThan(0);
+            expect(blocked.conflicts[0].itemId).toBe('glyph:a');
+            expect(bridge.applySyntheticChangeSet).not.toHaveBeenCalled();
+
+            // Explicit overwrite succeeds.
+            const forced = ws.applyToLive({
+                label: 'Overwrite test',
+                liveHandle,
+                bridge,
+                allowOverwriteConflicts: true
+            });
+            expect(forced.applied).toBe(true);
+            expect(bridge.applySyntheticChangeSet).toHaveBeenCalledTimes(1);
+            expect(ws.getState().kind).toBe('idle');
+        } finally {
+            ws.discard();
+            liveFont.close();
+        }
+    });
+
+    test('computeFontDiff detects empty diff when handles are identical', () => {
+        const h1 = openRustDoc(makeFontData());
+        const h2 = openRustDoc(makeFontData());
+        try {
+            const diff = computeFontDiff(h1, h2);
+            expect(diff.isEmpty).toBe(true);
+            expect(formatFontDiffBriefSummary(diff)).toBe('No font changes');
+        } finally {
+            closeRustDoc(h1);
+            closeRustDoc(h2);
+        }
+    });
+});

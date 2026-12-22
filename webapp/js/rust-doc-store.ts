@@ -48,6 +48,9 @@ export type RustDocBackend = typeof webWasm & {
         targetsJson: string
     ): string;
     doc_meta_delete_glyph_hits?(handle: number, namesJson: string): string;
+    doc_enter_sandbox_write_guard?(allowedHandle: number, token: string): void;
+    doc_exit_sandbox_write_guard?(token: string): void;
+    doc_is_sandbox_write_guard_active?(): boolean;
 };
 
 let cachedBackend: RustDocBackend | null = null;
@@ -322,12 +325,93 @@ function clearDocProxyCache(handle: number): void {
 }
 
 export function closeRustDoc(handle: number): boolean {
+    const backend = getRustDocBackend();
+    if (
+        typeof backend.doc_is_sandbox_write_guard_active === 'function' &&
+        backend.doc_is_sandbox_write_guard_active()
+    ) {
+        const closed = backend.doc_close(handle);
+        if (!closed) return false;
+        glyphReadWindows.delete(handle);
+        clearDocProxyCache(handle);
+        const token = docLifetimeTokens.get(handle)?.deref();
+        if (token) docCleanupRegistry?.unregister(token);
+        docLifetimeTokens.delete(handle);
+        return true;
+    }
     glyphReadWindows.delete(handle);
     clearDocProxyCache(handle);
     const token = docLifetimeTokens.get(handle)?.deref();
     if (token) docCleanupRegistry?.unregister(token);
     docLifetimeTokens.delete(handle);
-    return getRustDocBackend().doc_close(handle);
+    return backend.doc_close(handle);
+}
+
+function generateSandboxGuardToken(): string {
+    if (
+        typeof crypto !== 'undefined' &&
+        typeof crypto.getRandomValues === 'function'
+    ) {
+        const bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(
+            ''
+        );
+    }
+    return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
+}
+
+/**
+ * Enter Rust-enforced sandbox write-guard mode for `allowedHandle`.
+ * While active, only `allowedHandle` (and child copies created during the guard)
+ * can be mutated or closed in Rust `DOC_STORE`; all live font handles,
+ * `SHARED_ACTIVE_FONT`, and `YRS_DOC_ARENA` mutations are rejected in Rust.
+ *
+ * The capability token is held strictly inside the returned release closure
+ * (never exposed on `window` or to Python).
+ */
+export function enterSandboxWriteGuard(allowedHandle: number): () => void {
+    const backend = getRustDocBackend();
+    if (
+        typeof backend.doc_enter_sandbox_write_guard !== 'function' ||
+        typeof backend.doc_exit_sandbox_write_guard !== 'function'
+    ) {
+        throw new Error(
+            'Rust sandbox write guard is unavailable in the loaded WASM backend.'
+        );
+    }
+    const token = generateSandboxGuardToken();
+    backend.doc_enter_sandbox_write_guard(allowedHandle, token);
+    let released = false;
+    return () => {
+        if (released) return;
+        released = true;
+        backend.doc_exit_sandbox_write_guard!(token);
+    };
+}
+
+export function isSandboxWriteGuardActive(): boolean {
+    try {
+        const backend = getRustDocBackend();
+        return (
+            typeof backend.doc_is_sandbox_write_guard_active === 'function' &&
+            backend.doc_is_sandbox_write_guard_active()
+        );
+    } catch {
+        return false;
+    }
+}
+
+export async function withSandboxWriteGuard<T>(
+    allowedHandle: number,
+    fn: () => Promise<T> | T
+): Promise<T> {
+    const release = enterSandboxWriteGuard(allowedHandle);
+    try {
+        return await fn();
+    } finally {
+        release();
+    }
 }
 
 export function getRustDocHandle(value: unknown): number | null {

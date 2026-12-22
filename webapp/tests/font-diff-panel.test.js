@@ -1,0 +1,185 @@
+import {
+    openFontDiffPanel,
+    renderFontDiffSummaryCard
+} from '../js/ui/font-diff-panel/font-diff-panel';
+
+function makeSampleDiff() {
+    return {
+        isEmpty: false,
+        summary: {
+            totalOperations: 3,
+            glyphsAdded: 0,
+            glyphsModified: 1,
+            glyphsRemoved: 0,
+            kerningChanged: 1,
+            featuresChanged: 1,
+            fontInfoChanged: 0
+        },
+        glyphs: [
+            {
+                id: 'glyph:a',
+                name: 'a',
+                kind: 'modified',
+                drawings: [
+                    {
+                        drawingId: 'L1',
+                        stationId: 'M1',
+                        stationName: 'Regular',
+                        kind: 'modified',
+                        beforeWidth: 500,
+                        afterWidth: 620,
+                        beforeShapes: [
+                            {
+                                closed: true,
+                                nodes: [
+                                    { x: 0, y: 0, nodetype: 'Line' },
+                                    { x: 400, y: 0, nodetype: 'Line' },
+                                    { x: 400, y: 500, nodetype: 'Line' }
+                                ]
+                            }
+                        ],
+                        afterShapes: [
+                            {
+                                closed: true,
+                                nodes: [
+                                    { x: 0, y: 0, nodetype: 'Line' },
+                                    { x: 520, y: 0, nodetype: 'Line' },
+                                    { x: 520, y: 500, nodetype: 'Line' }
+                                ]
+                            }
+                        ],
+                        beforeAnchors: [],
+                        afterAnchors: [],
+                        changedFields: ['width', 'outlines']
+                    }
+                ],
+                changedProperties: [],
+                operationIndices: [0]
+            }
+        ],
+        kerning: [
+            {
+                id: 'kern:M1:ltr:a,b',
+                kind: 'modified',
+                entryType: 'pair',
+                stationId: 'M1',
+                stationName: 'Regular',
+                direction: 'ltr',
+                left: 'a',
+                right: 'b',
+                beforeValue: -20,
+                afterValue: -45,
+                operationIndices: [1]
+            }
+        ],
+        features: [
+            {
+                id: 'feat:features:liga:2',
+                kind: 'modified',
+                section: 'features',
+                tag: 'liga',
+                beforeCode: 'sub f i by fi;',
+                afterCode: 'sub f i by f_i;',
+                operationIndices: [2]
+            }
+        ],
+        fontInfo: [],
+        operations: []
+    };
+}
+
+describe('Reusable FontDiff UI components', () => {
+    afterEach(() => {
+        document.body.innerHTML = '';
+    });
+
+    test('renderFontDiffSummaryCard renders summary, glyph thumbnail, and triggers Inspect/Apply/Discard', () => {
+        const diff = makeSampleDiff();
+        const onInspect = jest.fn();
+        const onApply = jest.fn();
+        const onDiscard = jest.fn();
+
+        const card = renderFontDiffSummaryCard({
+            diff,
+            onInspect,
+            onApply,
+            onDiscard
+        });
+        document.body.appendChild(card);
+
+        expect(card.textContent).toContain(
+            '1 glyph, 1 kerning change, 1 feature'
+        );
+        expect(card.querySelectorAll('.font-diff-thumb-chip')).toHaveLength(1);
+
+        card.querySelector('.font-diff-thumb-chip').click();
+        expect(onInspect).toHaveBeenCalledWith('glyph:a');
+
+        card.querySelector('.font-diff-inspect-btn').click();
+        expect(onInspect).toHaveBeenCalledWith();
+
+        card.querySelector('.font-diff-apply-btn').click();
+        expect(onApply).toHaveBeenCalledTimes(1);
+
+        card.querySelector('.font-diff-discard-btn').click();
+        expect(onDiscard).toHaveBeenCalledTimes(1);
+    });
+
+    test('openFontDiffPanel renders tree, switches views, filters items, shows conflicts, and applies', async () => {
+        const diff = makeSampleDiff();
+        const onApply = jest.fn();
+        const onDiscard = jest.fn();
+        const conflicts = [
+            {
+                itemId: 'glyph:a',
+                path: 'glyphs.a.layers.L1.width',
+                reason: 'Modified in live font.',
+                baseValue: 500,
+                liveValue: 510,
+                proposedValue: 620
+            }
+        ];
+
+        const mounted = openFontDiffPanel({
+            diff,
+            conflicts,
+            onApply,
+            onDiscard
+        });
+
+        expect(
+            mounted.overlay.querySelector('.font-diff-conflict-banner')
+                .textContent
+        ).toContain('1 conflict detected');
+        expect(
+            mounted.overlay.querySelector('.font-diff-glyph-svg')
+        ).not.toBeNull();
+        expect(
+            mounted.overlay.querySelector('.font-diff-metrics-bar').textContent
+        ).toContain('500 → 620 (+120)');
+
+        // Switch to feature item
+        mounted.overlay
+            .querySelector('[data-entry-id="feat:features:liga:2"]')
+            .click();
+        expect(
+            mounted.overlay.querySelector('.font-diff-code-viewer').textContent
+        ).toContain('sub f i by f_i;');
+
+        // Filter tree
+        const filterInput = mounted.overlay.querySelector(
+            '.font-diff-filter-input'
+        );
+        filterInput.value = 'liga';
+        filterInput.dispatchEvent(new Event('input'));
+        expect(
+            mounted.overlay.querySelectorAll('.font-diff-tree-item')
+        ).toHaveLength(1);
+
+        // Apply closes modal and passes overwriteConflicts: true
+        mounted.overlay.querySelector('.font-diff-panel-apply-btn').click();
+        await Promise.resolve();
+        expect(onApply).toHaveBeenCalledWith({ overwriteConflicts: true });
+        expect(mounted.overlay.isConnected).toBe(false);
+    });
+});

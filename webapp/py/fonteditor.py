@@ -635,8 +635,11 @@ def _cp_get_active_glyph_and_drawing_ids():
 def Font():
     """Get the currently active font."""
     host = _cp_get_host_object()
-    if type(host.currentFontModel) is pyodide.ffi.JsNull: raise RuntimeError("No font is currently open")
-    return _as_model_proxy(host.currentFontModel)
+    getter = getattr(host, '__counterpunchGetExecutionFont', None)
+    model = getter() if callable(getter) else host.currentFontModel
+    if model is None or type(model) is pyodide.ffi.JsNull:
+        raise RuntimeError("No font is currently open")
+    return _as_model_proxy(model)
 
 
 def OtherFonts():

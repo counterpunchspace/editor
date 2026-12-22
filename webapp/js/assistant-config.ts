@@ -126,7 +126,7 @@ const ASSISTANT_TOOL_SPECS: readonly AssistantToolSpec[] = [
         name: 'execute_python_code',
         category: 'Python',
         description:
-            "Execute Python to read or modify the current font. Call python_api_docs first for unfamiliar APIs. Font() is preloaded. Inspect with print() on specific fields (print(station.name.dflt), print(station.location)); do not serialize the whole font to JSON to read one field. For quality-assurance messages, read glyph.qa (list of dicts with sourceId, severity, checkId, message, messageId; built-in Auto QA uses sourceId 'auto-qa'). Changes to the font model are automatically tracked and compiled.",
+            "Execute Python to read or modify the current font. Call python_api_docs first for unfamiliar APIs. Font() is preloaded. Inspect with print() on specific fields (print(station.name.dflt), print(station.location)); do not serialize the whole font to JSON to read one field. For quality-assurance messages, read glyph.qa (list of dicts with sourceId, severity, checkId, message, messageId; built-in Auto QA uses sourceId 'auto-qa'). Changes to the font model are tracked automatically.",
         properties: {
             code: {
                 type: 'string',
@@ -194,20 +194,111 @@ const ASSISTANT_TOOL_SPECS: readonly AssistantToolSpec[] = [
         name: 'compile_binary_font',
         category: 'Binary Font',
         description:
-            'Compile the current committed font in an isolated analysis worker and return only a stable fontHash. The hash is always 16 hex digits; it is not a glyph count. Target full compiles every glyph. Target subset requires text and compiles the layout closure of that text. The tool is read-only for the editor, waits for committed worker state, is unavailable during an active edit preview, and never exposes binary bytes. Pass the returned fontHash explicitly to the other binary-font tools; they never compile implicitly.',
+            'Compile the active font and return only a stable fontHash (16 hex digits). Target full compiles every glyph. Target subset compiles the layout closure of text and/or explicit glyphNames. Pass the returned fontHash explicitly to shape_binary_font, render_font_for_user, inspect_rendered_font, or binary-font inspection tools.',
         properties: {
             target: {
                 type: 'string',
                 enum: ['full', 'subset'],
                 description:
-                    'Optional compile target. Defaults to full, which compiles every glyph. Use subset together with text to compile the layout closure of that text.'
+                    'Optional compile target. Defaults to full, which compiles every glyph. Use subset together with text or glyphNames.'
             },
             text: {
                 type: 'string',
                 description:
                     'Text used to derive the subset closure when target is subset.'
+            },
+            glyphNames: {
+                type: 'array',
+                items: { type: 'string' },
+                description:
+                    'Optional explicit glyph names to include when target is subset (useful for unencoded glyphs).'
             }
         }
+    },
+    {
+        name: 'render_font_for_user',
+        category: 'Binary Font',
+        description:
+            'Render a crisp vector SVG preview of a compiled fontHash directly in the chat for the user (click to enlarge; automatically shows Before/After when the font changed). Returns only compact metadata, never raw SVG markup.',
+        properties: {
+            fontHash: FONT_HASH_PARAM,
+            text: {
+                type: 'string',
+                description: 'Text string to shape and render (specimen mode).'
+            },
+            glyphNames: {
+                type: 'array',
+                items: { type: 'string' },
+                description:
+                    'Optional explicit glyph names to render (glyph-grid or outlines mode).'
+            },
+            mode: {
+                type: 'string',
+                enum: ['specimen', 'glyph-grid', 'outlines'],
+                description: 'Visual presentation mode. Defaults to specimen.'
+            },
+            variationLocation: {
+                type: 'object',
+                description: 'Optional userspace variation location.'
+            },
+            features: {
+                type: 'object',
+                description: 'Optional HarfBuzz feature map.'
+            },
+            caption: {
+                type: 'string',
+                description: 'Short caption shown above the preview in chat.'
+            }
+        },
+        required: ['fontHash']
+    },
+    {
+        name: 'inspect_rendered_font',
+        category: 'Binary Font',
+        description:
+            'Render a bounded PNG bitmap of a compiled fontHash for your own visual inspection (spacing, kerning, overshoot, outlines). Not shown as a main chat preview.',
+        properties: {
+            fontHash: FONT_HASH_PARAM,
+            text: {
+                type: 'string',
+                description: 'Text string to shape and render.'
+            },
+            glyphNames: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional explicit glyph names to render.'
+            },
+            mode: {
+                type: 'string',
+                enum: ['specimen', 'glyph-grid', 'outlines'],
+                description: 'Visual rendering mode. Defaults to specimen.'
+            },
+            showGuides: {
+                type: 'boolean',
+                description: 'Overlay baseline and advance guides.'
+            },
+            variationLocation: {
+                type: 'object',
+                description: 'Optional userspace variation location.'
+            },
+            features: {
+                type: 'object',
+                description: 'Optional HarfBuzz feature map.'
+            },
+            width: {
+                type: 'integer',
+                minimum: 64,
+                maximum: 1024,
+                description: 'Optional image width in pixels (max 1024).'
+            },
+            height: {
+                type: 'integer',
+                minimum: 64,
+                maximum: 1024,
+                description: 'Optional image height in pixels (max 1024).'
+            }
+        },
+        required: ['fontHash']
     },
     {
         name: 'shape_binary_font',
@@ -537,7 +628,7 @@ Use the available tools to operate the app.
 
 At the beginning of every prompt, call set_prompt_history_summary with a concise description of the requested font work. Do not mention that summary in your chat response.
 
-The last message of every request, labelled “[Editor context, not a user request]”, holds the current editor state and whether Assistant editing is allowed. It comes from the editor, not from the user. Treat that permission as authoritative. The editor state names the active glyph (activeGlyphName, null when none is being edited) and the text-run caret (cursorPosition, a logical index into textBufferRaw). When Assistant editing is disabled, you may still inspect the font, including with execute_python_code, and adjust editor UI state. Do not use Python or any other tool to modify font data. If you decline an edit because of this permission, tell the user that they can enable editing with the pen button in the Assistant title bar before sending a new prompt. You cannot change the permission yourself, and it remains frozen for the current prompt.
+The last message of every request, labelled “[Editor context, not a user request]”, holds the current editor state. It comes from the editor, not from the user. The editor state names the active glyph (activeGlyphName, null when none is being edited) and the text-run caret (cursorPosition, a logical index into textBufferRaw). When you make font edits via execute_python_code, the editor automatically applies them or stages them for user review depending on the user’s settings—you do not need to refuse font edits or ask the user to toggle editing. Use compile_binary_font together with shape_binary_font, render_font_for_user, or inspect_rendered_font to verify or illustrate your work.
 
 Use execute_python_code to inspect or modify the current font model. Call python_api_docs before using unfamiliar model APIs. Inspect with print() on the field you need, for example print(station.name.dflt) and print(station.location). Never serialize the whole font to JSON to read one field.
 

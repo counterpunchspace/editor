@@ -1,0 +1,340 @@
+import { cloneJsonValue, isDeepEqual } from '../babelfont-model';
+import type { SyntheticChangeOperation } from '../python-post-execution';
+import {
+    createRustDocRootView,
+    isSandboxWriteGuardActive
+} from '../rust-doc-store';
+import { isPlainObject } from '../yjs-prelim';
+import type { FontDiff } from './font-diff-model';
+
+export interface FontDiffConflict {
+    itemId: string;
+    path: string;
+    reason: string;
+    baseValue: unknown;
+    liveValue: unknown;
+    proposedValue: unknown;
+}
+
+export interface FontDiffApplyBridge {
+    applySyntheticChangeSet: (
+        label: string,
+        operations: SyntheticChangeOperation[],
+        options?: {
+            ignoreRecordingSuppression?: boolean;
+            compileChangeSource?: string | null;
+            compileEditType?: string | null;
+        }
+    ) => void;
+    beginTransaction?: (label?: string) => void;
+    endTransaction?: () => { changeLogEntries: unknown[] } | null;
+}
+
+export type ApplyFontDiffResult =
+    | { applied: true; conflicts: FontDiffConflict[] }
+    | { applied: false; conflicts: FontDiffConflict[] };
+
+function findKeyedIndex(
+    arr: unknown[],
+    keyField: 'name' | 'id',
+    keyValue: string
+): number {
+    for (let i = 0; i < arr.length; i += 1) {
+        const entry = arr[i];
+        if (isPlainObject(entry) && entry[keyField] === keyValue) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Resolve a synthetic operation path (which keys `glyphs` by name and `layers`
+ * by id) against a `RustDoc` root view, returning the current value at that path.
+ */
+export function readKeyedPathFromRustDoc(
+    handle: number,
+    path: readonly (string | number)[]
+): unknown {
+    let cursor: unknown = createRustDocRootView(handle);
+    for (let i = 0; i < path.length; i += 1) {
+        if (cursor == null || typeof cursor !== 'object') return undefined;
+        const seg = path[i]!;
+        if (
+            i === 1 &&
+            path[0] === 'glyphs' &&
+            typeof seg === 'string' &&
+            Array.isArray(cursor)
+        ) {
+            const idx = findKeyedIndex(cursor, 'name', seg);
+            cursor = idx >= 0 ? cursor[idx] : undefined;
+            continue;
+        }
+        if (
+            i === 3 &&
+            path[0] === 'glyphs' &&
+            path[2] === 'layers' &&
+            typeof seg === 'string' &&
+            Array.isArray(cursor)
+        ) {
+            const idx = findKeyedIndex(cursor, 'id', seg);
+            cursor = idx >= 0 ? cursor[idx] : undefined;
+            continue;
+        }
+        cursor = (cursor as Record<string | number, unknown>)[seg];
+    }
+    return cursor;
+}
+
+function resolveItemIdForPath(path: readonly (string | number)[]): string {
+    if (path[0] === 'glyphs' && typeof path[1] === 'string') {
+        return `glyph:${path[1]}`;
+    }
+    if (path[0] === 'features') {
+        return `feat:${path.slice(1).map(String).join(':')}`;
+    }
+    if (path[0] === 'first_kern_groups' || path[0] === 'second_kern_groups') {
+        return `kern-group:${String(path[0])}:${String(path[1] ?? '')}`;
+    }
+    return `info:${path.map(String).join('.')}`;
+}
+
+/**
+ * 3-way conflict check comparing each operation's base `oldValue` and proposed
+ * `newValue` against the current value in `liveHandle`.
+ */
+export function detectFontDiffConflicts(
+    diff: FontDiff,
+    liveHandle: number
+): FontDiffConflict[] {
+    if (diff.isEmpty) return [];
+    const conflicts: FontDiffConflict[] = [];
+    for (const op of diff.operations) {
+        const liveValue = readKeyedPathFromRustDoc(liveHandle, op.path);
+        const pathStr = op.path.map(String).join('.');
+        const itemId = resolveItemIdForPath(op.path);
+
+        if (op.op === 'add') {
+            if (
+                liveValue !== undefined &&
+                !isDeepEqual(liveValue, op.newValue)
+            ) {
+                conflicts.push({
+                    itemId,
+                    path: pathStr,
+                    reason: 'Added concurrently in the live font with a different value.',
+                    baseValue: undefined,
+                    liveValue: cloneJsonValue(liveValue),
+                    proposedValue: cloneJsonValue(op.newValue)
+                });
+            }
+            continue;
+        }
+
+        if (op.op === 'remove') {
+            if (
+                liveValue !== undefined &&
+                !isDeepEqual(liveValue, op.oldValue)
+            ) {
+                conflicts.push({
+                    itemId,
+                    path: pathStr,
+                    reason: 'Modified in the live font since the staged copy was created.',
+                    baseValue: cloneJsonValue(op.oldValue),
+                    liveValue: cloneJsonValue(liveValue),
+                    proposedValue: undefined
+                });
+            }
+            continue;
+        }
+
+        // op.op === 'set'
+        if (
+            !isDeepEqual(liveValue, op.oldValue) &&
+            !isDeepEqual(liveValue, op.newValue)
+        ) {
+            conflicts.push({
+                itemId,
+                path: pathStr,
+                reason: 'Modified in the live font since the staged copy was created.',
+                baseValue: cloneJsonValue(op.oldValue),
+                liveValue: cloneJsonValue(liveValue),
+                proposedValue: cloneJsonValue(op.newValue)
+            });
+        }
+    }
+    return conflicts;
+}
+
+/**
+ * Replay `SyntheticChangeOperation[]` directly onto a mutable sandbox `RustDoc`
+ * handle (used when waking and rebasing a hibernated `StagedFontWorkspace`).
+ */
+export function applyOperationsToRustDocHandle(
+    targetHandle: number,
+    operations: readonly SyntheticChangeOperation[]
+): void {
+    const root = createRustDocRootView(targetHandle) as Record<string, unknown>;
+
+    for (const op of operations) {
+        const path = op.path;
+        if (path.length === 0) continue;
+
+        // Special case: top-level glyph add/remove/replace keyed by glyph name.
+        if (
+            path[0] === 'glyphs' &&
+            path.length === 2 &&
+            typeof path[1] === 'string'
+        ) {
+            const glyphs = root.glyphs;
+            if (!Array.isArray(glyphs)) continue;
+            const idx = findKeyedIndex(glyphs, 'name', path[1]);
+            if (op.op === 'remove') {
+                if (idx >= 0) glyphs.splice(idx, 1);
+            } else if (op.op === 'add') {
+                if (idx >= 0) {
+                    glyphs[idx] = cloneJsonValue(op.newValue);
+                } else {
+                    glyphs.push(cloneJsonValue(op.newValue));
+                }
+            } else if (idx >= 0) {
+                glyphs[idx] = cloneJsonValue(op.newValue);
+            }
+            continue;
+        }
+
+        // Special case: glyph drawing add/remove/replace keyed by layer id.
+        if (
+            path[0] === 'glyphs' &&
+            path.length === 4 &&
+            typeof path[1] === 'string' &&
+            path[2] === 'layers' &&
+            typeof path[3] === 'string'
+        ) {
+            const glyphs = root.glyphs;
+            if (!Array.isArray(glyphs)) continue;
+            const gIdx = findKeyedIndex(glyphs, 'name', path[1]);
+            if (gIdx < 0) continue;
+            const glyph = glyphs[gIdx];
+            if (!isPlainObject(glyph) || !Array.isArray(glyph.layers)) continue;
+            const layers = glyph.layers;
+            const lIdx = findKeyedIndex(layers, 'id', path[3]);
+            if (op.op === 'remove') {
+                if (lIdx >= 0) layers.splice(lIdx, 1);
+            } else if (op.op === 'add') {
+                if (lIdx >= 0) {
+                    layers[lIdx] = cloneJsonValue(op.newValue);
+                } else {
+                    layers.push(cloneJsonValue(op.newValue));
+                }
+            } else if (lIdx >= 0) {
+                layers[lIdx] = cloneJsonValue(op.newValue);
+            }
+            continue;
+        }
+
+        // General keyed path walk to parent container.
+        let cursor: unknown = root;
+        let valid = true;
+        for (let i = 0; i < path.length - 1; i += 1) {
+            if (cursor == null || typeof cursor !== 'object') {
+                valid = false;
+                break;
+            }
+            const seg = path[i]!;
+            if (
+                i === 1 &&
+                path[0] === 'glyphs' &&
+                typeof seg === 'string' &&
+                Array.isArray(cursor)
+            ) {
+                const idx = findKeyedIndex(cursor, 'name', seg);
+                if (idx < 0) {
+                    valid = false;
+                    break;
+                }
+                cursor = cursor[idx];
+                continue;
+            }
+            if (
+                i === 3 &&
+                path[0] === 'glyphs' &&
+                path[2] === 'layers' &&
+                typeof seg === 'string' &&
+                Array.isArray(cursor)
+            ) {
+                const idx = findKeyedIndex(cursor, 'id', seg);
+                if (idx < 0) {
+                    valid = false;
+                    break;
+                }
+                cursor = cursor[idx];
+                continue;
+            }
+            const container = cursor as Record<string | number, unknown>;
+            if (container[seg] === undefined && op.op !== 'remove') {
+                const nextSeg = path[i + 1];
+                container[seg] = typeof nextSeg === 'number' ? [] : {};
+            }
+            cursor = container[seg];
+        }
+        if (!valid || cursor == null || typeof cursor !== 'object') continue;
+
+        const lastSeg = path[path.length - 1]!;
+        const parent = cursor as Record<string | number, unknown>;
+        if (op.op === 'remove') {
+            if (Array.isArray(parent) && typeof lastSeg === 'number') {
+                parent.splice(lastSeg, 1);
+            } else {
+                delete parent[lastSeg];
+            }
+        } else {
+            parent[lastSeg] = cloneJsonValue(op.newValue);
+        }
+    }
+}
+
+/**
+ * Module-private helper (never exposed on `window` or as an assistant tool)
+ * that applies a `FontDiff` to the live font as one undoable transaction.
+ */
+export function applyFontDiffToLiveFont(
+    diff: FontDiff,
+    options: {
+        label: string;
+        liveHandle: number;
+        bridge: FontDiffApplyBridge;
+        allowOverwriteConflicts?: boolean;
+        compileChangeSource?: string | null;
+    }
+): ApplyFontDiffResult {
+    if (isSandboxWriteGuardActive()) {
+        throw new Error(
+            'Cannot apply staged changes while the sandbox write guard is active.'
+        );
+    }
+    if (diff.isEmpty) {
+        return { applied: true, conflicts: [] };
+    }
+    const conflicts = detectFontDiffConflicts(diff, options.liveHandle);
+    if (conflicts.length > 0 && !options.allowOverwriteConflicts) {
+        return { applied: false, conflicts };
+    }
+
+    const startedTxn = typeof options.bridge.beginTransaction === 'function';
+    if (startedTxn) {
+        options.bridge.beginTransaction!(options.label);
+    }
+    try {
+        options.bridge.applySyntheticChangeSet(options.label, diff.operations, {
+            ignoreRecordingSuppression: true,
+            compileChangeSource:
+                options.compileChangeSource ?? 'assistant-staged-apply'
+        });
+    } finally {
+        if (startedTxn && typeof options.bridge.endTransaction === 'function') {
+            options.bridge.endTransaction();
+        }
+    }
+    return { applied: true, conflicts };
+}

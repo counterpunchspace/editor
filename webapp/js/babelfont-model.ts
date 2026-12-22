@@ -87,7 +87,11 @@ export {
 };
 import { getActiveAssistantPythonExecution } from './assistant-execution-context';
 function assertModelMutationAllowed(): void {
-    if (getActiveAssistantPythonExecution()?.allowFontEdits === false) {
+    const execution = getActiveAssistantPythonExecution();
+    if (
+        execution?.allowFontEdits === false &&
+        execution.sandboxWorkHandle == null
+    ) {
         throw new Error(
             'Assistant font editing is disabled for this prompt. You may inspect font data, but you cannot modify the font.'
         );

@@ -22,8 +22,25 @@ import {
     AssistantChatSession,
     type AssistantChatMessage,
     type AssistantRoundResult,
-    type AssistantToolCall
+    type AssistantToolCall,
+    type ChatAssistantEntry,
+    type ChatFontDiffItem
 } from './assistant/chat-session';
+import {
+    renderCompiledFontToSvg,
+    renderSvgToPngDataUrl
+} from './assistant/font-renderer';
+import type { FontDiffApplyBridge } from './font-diff/font-diff-apply';
+import {
+    closeRustDoc,
+    copyRustDoc,
+    getRustDocBackend,
+    getRustDocHandle,
+    withSandboxWriteGuard
+} from './rust-doc-store';
+import { mountModalOverlay } from './ui/confirm-dialog';
+import { openFontDiffPanel } from './ui/font-diff-panel/font-diff-panel';
+import type { FontPreviewMode } from './ui/font-diff-panel/font-preview-card';
 import {
     AssistantChatView,
     createToolCallDetailsElement,
@@ -900,6 +917,22 @@ class AIAssistant {
     isAuthenticated: boolean;
     subscription: any;
     binaryFontApiDocsViewed: boolean;
+    private activeTurnBeforeHandle = new Map<AssistantChatSession, number>();
+    private activeTurnDiffCards = new Map<
+        AssistantChatSession,
+        Array<{ entry: ChatAssistantEntry; item: ChatFontDiffItem }>
+    >();
+    private livePromptBaseHandle: number | null = null;
+    private compiledFontCache = new Map<
+        string,
+        {
+            bytes: Uint8Array;
+            sourceHandle: number;
+            baseHandle: number | null;
+            subsetGlyphs?: string[];
+            text?: string;
+        }
+    >();
     /** The panel's conversation. Other chats create their own sessions. */
     readonly session: AssistantChatSession;
     chatView: AssistantChatView | null;
@@ -929,13 +962,26 @@ class AIAssistant {
                 localStorage.getItem('assistantAllowFontEdits') === 'true'
         });
         this.session.on('streaming-changed', ({ streaming }) => {
-            if (streaming) this.showStreamIndicator();
-            else this.hideStreamIndicator();
+            if (streaming) {
+                this.showStreamIndicator();
+                if (this.session.allowEdits) {
+                    this.captureLivePromptBaseline();
+                }
+            } else {
+                this.hideStreamIndicator();
+            }
             this.updateAssistantEditToggle();
             if (this.sendButton)
                 (this.sendButton as HTMLButtonElement).disabled = streaming;
         });
         this.session.on('usage', () => this.updateSessionMetricsBar());
+        this.session.on('turn-finished', () => {
+            this.finalizeSandboxTurn(this.session);
+            this.releaseLivePromptBaseline();
+        });
+        this.session.on('reset', () => {
+            this.clearSessionTurnState(this.session);
+        });
 
         this.initUI();
         this.checkAuthenticationStatus();
@@ -1128,12 +1174,7 @@ class AIAssistant {
         ) as HTMLButtonElement | null;
         editToggle?.addEventListener('click', () => {
             if (this.isStreaming) return;
-            this.allowFontEdits = !this.allowFontEdits;
-            localStorage.setItem(
-                'assistantAllowFontEdits',
-                String(this.allowFontEdits)
-            );
-            this.updateAssistantEditToggle();
+            void this.handleEditToggleClick();
         });
         this.updateAssistantEditToggle();
 
@@ -1173,6 +1214,294 @@ class AIAssistant {
         const icon = editToggle.querySelector('.material-symbols-outlined');
         if (icon) {
             icon.textContent = editsAllowed ? 'edit' : 'edit_off';
+        }
+    }
+
+    private getLiveFontHandle(): { handle: number; fontId: string } | null {
+        const fontModel = (window as any).currentFontModel;
+        const currentFont = (window as any).fontManager?.currentFont;
+        const handle =
+            typeof fontModel?._docHandle === 'number' &&
+            fontModel._docHandle > 0
+                ? fontModel._docHandle
+                : currentFont?.babelfontData
+                  ? getRustDocHandle(currentFont.babelfontData)
+                  : null;
+        if (handle == null || handle <= 0) return null;
+        const fontId =
+            currentFont?.path || currentFont?.url || `live-font-${handle}`;
+        return { handle, fontId: String(fontId) };
+    }
+
+    private getActiveWorkspaceFont(session?: AssistantChatSession): any {
+        const activeSession = session ?? this.session;
+        return (
+            activeSession.stagedWorkspace.getActiveWorkFont() ??
+            (window as any).currentFontModel
+        );
+    }
+
+    private captureLivePromptBaseline(): void {
+        this.releaseLivePromptBaseline();
+        const live = this.getLiveFontHandle();
+        if (live) {
+            try {
+                this.livePromptBaseHandle = copyRustDoc(live.handle);
+            } catch {
+                this.livePromptBaseHandle = null;
+            }
+        }
+    }
+
+    private releaseLivePromptBaseline(): void {
+        if (this.livePromptBaseHandle != null) {
+            const h = this.livePromptBaseHandle;
+            this.livePromptBaseHandle = null;
+            try {
+                closeRustDoc(h);
+            } catch {
+                // Best-effort cleanup
+            }
+        }
+    }
+
+    private clearSessionTurnState(session: AssistantChatSession): void {
+        const beforeH = this.activeTurnBeforeHandle.get(session);
+        if (beforeH != null) {
+            this.activeTurnBeforeHandle.delete(session);
+            try {
+                closeRustDoc(beforeH);
+            } catch {
+                // Best-effort cleanup
+            }
+        }
+        this.activeTurnDiffCards.delete(session);
+    }
+
+    private async handleEditToggleClick(): Promise<void> {
+        const nextAllowed = !this.allowFontEdits;
+        if (nextAllowed && this.session.stagedWorkspace.hasStagedChanges()) {
+            const choice = await this.promptStagedChangesBeforeLiveEdits();
+            if (choice === 'cancel') return;
+            if (choice === 'apply') {
+                const applied = this.applyStagedWorkspace(this.session);
+                if (!applied) return;
+            } else {
+                this.discardStagedWorkspace(this.session);
+            }
+        }
+        this.allowFontEdits = nextAllowed;
+        localStorage.setItem(
+            'assistantAllowFontEdits',
+            String(this.allowFontEdits)
+        );
+        this.updateAssistantEditToggle();
+    }
+
+    private promptStagedChangesBeforeLiveEdits(): Promise<
+        'apply' | 'discard' | 'cancel'
+    > {
+        return new Promise((resolve) => {
+            let settled = false;
+            const finish = (choice: 'apply' | 'discard' | 'cancel') => {
+                if (settled) return;
+                settled = true;
+                resolve(choice);
+            };
+            const mounted = mountModalOverlay({
+                innerHTML: `
+                    <div class="info-popup confirm-dialog" role="dialog" aria-modal="true" aria-label="Unapplied Assistant Changes">
+                        <div class="info-popup-header">
+                            <h3>Unapplied Assistant Changes</h3>
+                            <button type="button" class="info-popup-close confirm-dialog-close-btn" aria-label="Close">×</button>
+                        </div>
+                        <div class="confirm-dialog-body">
+                            <p>You have staged font edits from previous prompts. What would you like to do before enabling live editing?</p>
+                        </div>
+                        <div class="confirm-dialog-actions">
+                            <button type="button" class="dialog-button dialog-button-danger staged-choice-discard">Discard</button>
+                            <button type="button" class="dialog-button staged-choice-cancel">Cancel</button>
+                            <button type="button" class="dialog-button dialog-button-primary staged-choice-apply">Apply</button>
+                        </div>
+                    </div>
+                `,
+                focusSelector: '.staged-choice-apply',
+                onDismiss: () => finish('cancel')
+            });
+            mounted.overlay
+                .querySelector('.staged-choice-apply')
+                ?.addEventListener('click', () => {
+                    mounted.close();
+                    finish('apply');
+                });
+            mounted.overlay
+                .querySelector('.staged-choice-discard')
+                ?.addEventListener('click', () => {
+                    mounted.close();
+                    finish('discard');
+                });
+            mounted.overlay
+                .querySelector('.staged-choice-cancel')
+                ?.addEventListener('click', () => {
+                    mounted.close();
+                    finish('cancel');
+                });
+        });
+    }
+
+    private markSessionDiffCards(
+        session: AssistantChatSession,
+        status: 'applied' | 'discarded'
+    ): void {
+        const cards = this.activeTurnDiffCards.get(session) ?? [];
+        for (const { entry, item } of cards) {
+            if (status === 'applied') {
+                item.applied = true;
+                item.discarded = false;
+            } else {
+                item.discarded = true;
+                item.applied = false;
+            }
+            session.notifyItemUpdated(entry, item);
+        }
+        this.activeTurnDiffCards.delete(session);
+    }
+
+    private applyStagedWorkspace(
+        session: AssistantChatSession,
+        options: { overwriteConflicts?: boolean } = {}
+    ): boolean {
+        const live = this.getLiveFontHandle();
+        const bridge = (window as any).patchSyncEngine as
+            FontDiffApplyBridge | undefined;
+        if (!live || !bridge) return false;
+        const label =
+            session.activePromptContext?.historySummary || 'Assistant changes';
+        const result = session.stagedWorkspace.applyToLive({
+            label,
+            liveHandle: live.handle,
+            bridge,
+            allowOverwriteConflicts: options.overwriteConflicts === true
+        });
+        if (result.applied) {
+            this.markSessionDiffCards(session, 'applied');
+            return true;
+        }
+        const diff = session.stagedWorkspace.getCumulativeDiff();
+        if (diff && !diff.isEmpty) {
+            openFontDiffPanel({
+                diff,
+                title: 'Resolve Staged Font Conflicts',
+                conflicts: result.conflicts,
+                onApply: ({ overwriteConflicts }) => {
+                    this.applyStagedWorkspace(session, { overwriteConflicts });
+                },
+                onDiscard: () => {
+                    this.discardStagedWorkspace(session);
+                }
+            });
+        }
+        return false;
+    }
+
+    private discardStagedWorkspace(session: AssistantChatSession): void {
+        this.clearSessionTurnState(session);
+        session.stagedWorkspace.discard();
+        this.markSessionDiffCards(session, 'discarded');
+    }
+
+    private finalizeSandboxTurn(session: AssistantChatSession): void {
+        const beforeTurnHandle = this.activeTurnBeforeHandle.get(session);
+        if (beforeTurnHandle == null) return;
+        this.activeTurnBeforeHandle.delete(session);
+        if (session.stagedWorkspace.getState().kind !== 'active') {
+            closeRustDoc(beforeTurnHandle);
+            return;
+        }
+        const { turnDiff, cumulativeDiff } =
+            session.stagedWorkspace.finishTurnSnapshot(beforeTurnHandle);
+        if (turnDiff.isEmpty && cumulativeDiff.isEmpty) {
+            session.stagedWorkspace.discard();
+            return;
+        }
+        if (turnDiff.isEmpty) return;
+
+        const live = this.getLiveFontHandle();
+        const conflicts = live
+            ? session.stagedWorkspace.checkConflicts(live.handle)
+            : [];
+        const cardItem: ChatFontDiffItem = {
+            kind: 'font-diff',
+            diff: cumulativeDiff,
+            title: 'Proposed font changes',
+            conflicts,
+            onInspect: (initialItemId?: string) => {
+                const latestDiff =
+                    session.stagedWorkspace.getCumulativeDiff() ??
+                    cumulativeDiff;
+                const latestLive = this.getLiveFontHandle();
+                const latestConflicts = latestLive
+                    ? session.stagedWorkspace.checkConflicts(latestLive.handle)
+                    : conflicts;
+                openFontDiffPanel({
+                    diff: latestDiff,
+                    title: 'Proposed Font Changes',
+                    conflicts: latestConflicts,
+                    initialItemId,
+                    onApply: ({ overwriteConflicts }) => {
+                        this.applyStagedWorkspace(session, {
+                            overwriteConflicts
+                        });
+                    },
+                    onDiscard: () => {
+                        this.discardStagedWorkspace(session);
+                    }
+                });
+            },
+            onApply: () => {
+                this.applyStagedWorkspace(session);
+            },
+            onDiscard: () => {
+                this.discardStagedWorkspace(session);
+            }
+        };
+        const entry = session.appendItemToLatestAssistantTurn(cardItem);
+        if (entry) {
+            const list = this.activeTurnDiffCards.get(session) ?? [];
+            list.push({ entry, item: cardItem });
+            this.activeTurnDiffCards.set(session, list);
+        }
+    }
+
+    private computeShortFontHash(bytes: Uint8Array): string {
+        let h1 = 0x811c9dc5;
+        let h2 = 0x01000193;
+        for (let i = 0; i < bytes.length; i += 1) {
+            const b = bytes[i]!;
+            h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+            h2 = Math.imul(h2 ^ (b + (i & 255)), 0x85ebca6b) >>> 0;
+        }
+        return (
+            h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')
+        );
+    }
+
+    private storeCompiledFontCache(
+        hash: string,
+        entry: {
+            bytes: Uint8Array;
+            sourceHandle: number;
+            baseHandle: number | null;
+            subsetGlyphs?: string[];
+            text?: string;
+        }
+    ): void {
+        this.compiledFontCache.set(hash, entry);
+        if (this.compiledFontCache.size > 16) {
+            const oldestKey = this.compiledFontCache.keys().next().value;
+            if (oldestKey !== undefined) {
+                this.compiledFontCache.delete(oldestKey);
+            }
         }
     }
 
@@ -1787,8 +2116,11 @@ class AIAssistant {
         return matches;
     }
 
-    searchFontOpenTypeClassesAndFeatures(query: string): string {
-        const font = (window as any).currentFontModel;
+    searchFontOpenTypeClassesAndFeatures(
+        query: string,
+        session?: AssistantChatSession
+    ): string {
+        const font = this.getActiveWorkspaceFont(session);
         if (!font) {
             throw new Error('No font is currently open.');
         }
@@ -1989,8 +2321,8 @@ class AIAssistant {
         ];
     }
 
-    getFontOpenTypeInfo(): string {
-        const font = (window as any).currentFontModel;
+    getFontOpenTypeInfo(session?: AssistantChatSession): string {
+        const font = this.getActiveWorkspaceFont(session);
         if (!font) {
             throw new Error('No font is currently open.');
         }
@@ -2478,6 +2810,9 @@ def classify_glyph(glyph):
                     : 'No fonts found in any available storage plugin.';
             }
             case 'open_font': {
+                if (session.stagedWorkspace.hasStagedChanges()) {
+                    session.stagedWorkspace.hibernate();
+                }
                 const url = args.url;
                 if (!url) throw new Error('Missing required parameter: url');
 
@@ -2573,6 +2908,80 @@ def classify_glyph(glyph):
                     allowFontEdits: session.editPermissions().fontEdits,
                     historySummary: 'Manual Assistant tool call'
                 };
+
+                // When live font edits are forbidden and a RustDoc-backed font
+                // is open, run Python transparently against the chat's isolated
+                // CoW copy under a Rust capability write guard so neither
+                // Python nor plugins can mutate the live font.
+                const liveForSandbox = !promptContext.allowFontEdits
+                    ? this.getLiveFontHandle()
+                    : null;
+                if (!promptContext.allowFontEdits && liveForSandbox) {
+                    const live = liveForSandbox;
+                    const { workHandle, workFont } =
+                        session.stagedWorkspace.ensureActive(
+                            live.handle,
+                            live.fontId
+                        );
+                    if (!this.activeTurnBeforeHandle.has(session)) {
+                        this.activeTurnBeforeHandle.set(
+                            session,
+                            session.stagedWorkspace.beginTurnSnapshot()
+                        );
+                    }
+                    const sandboxContext: AssistantPromptExecutionContext = {
+                        ...promptContext,
+                        sandboxWorkHandle: workHandle,
+                        sandboxFont: workFont
+                    };
+                    return await runAssistantPythonExecution(
+                        sandboxContext,
+                        async () =>
+                            withSandboxWriteGuard(workHandle, async () => {
+                                let output = '';
+                                try {
+                                    await runInternalPythonAsync(`
+import sys
+from io import StringIO
+_assistant_output_buffer = StringIO()
+_assistant_original_stdout = sys.stdout
+sys.stdout = _assistant_output_buffer
+                                    `);
+                                    await runInternalPythonAsync(code);
+                                    output = await runInternalPythonAsync(`
+output = _assistant_output_buffer.getvalue()
+sys.stdout = _assistant_original_stdout
+del _assistant_output_buffer
+del _assistant_original_stdout
+output
+                                    `);
+                                } catch (err: any) {
+                                    try {
+                                        await runInternalPythonAsync(`
+if '_assistant_original_stdout' in dir():
+    sys.stdout = _assistant_original_stdout
+    del _assistant_original_stdout
+if '_assistant_output_buffer' in dir():
+    del _assistant_output_buffer
+                                        `);
+                                    } catch {
+                                        // Best-effort stdout restore
+                                    }
+                                    const pythonError =
+                                        window.sanitizePythonRuntimeError(
+                                            err?.message
+                                                ? String(err.message)
+                                                : String(err)
+                                        );
+                                    throw new Error(
+                                        `Python error: ${pythonError}`
+                                    );
+                                }
+                                return output || '(no output)';
+                            })
+                    );
+                }
+
                 return await runAssistantPythonExecution(
                     promptContext,
                     async () => {
@@ -3030,7 +3439,7 @@ if '_assistant_output_buffer' in dir():
                 return 'Prompt history summary will be used for subsequent edits.';
             }
             case 'get_font_opentype_info': {
-                return this.getFontOpenTypeInfo();
+                return this.getFontOpenTypeInfo(session);
             }
             case 'search_font_opentype_classes_and_features': {
                 const query = args.query;
@@ -3038,7 +3447,10 @@ if '_assistant_output_buffer' in dir():
                     throw new Error('Missing required parameter: query');
                 }
 
-                return this.searchFontOpenTypeClassesAndFeatures(String(query));
+                return this.searchFontOpenTypeClassesAndFeatures(
+                    String(query),
+                    session
+                );
             }
             case 'set_editor_text_buffer': {
                 const text = args.text;
@@ -3192,6 +3604,76 @@ if '_assistant_output_buffer' in dir():
                 );
             }
             case 'compile_binary_font': {
+                const target = args.target ?? 'full';
+                if (
+                    target !== 'full' &&
+                    target !== 'subset' &&
+                    target !== 'editing'
+                ) {
+                    throw new Error(
+                        'target must be either "full" or "subset".'
+                    );
+                }
+                const subsetTarget =
+                    target === 'subset' || target === 'editing';
+                const explicitGlyphNames = Array.isArray(args.glyphNames)
+                    ? args.glyphNames.filter(
+                          (n: unknown): n is string =>
+                              typeof n === 'string' && n.length > 0
+                      )
+                    : [];
+                if (
+                    subsetTarget &&
+                    typeof args.text !== 'string' &&
+                    explicitGlyphNames.length === 0
+                ) {
+                    throw new Error(
+                        'target "subset" requires text (string) or glyphNames (string[]).'
+                    );
+                }
+
+                // When a staged sandbox workspace is active, compile directly
+                // from the workspace's RustDoc copy so the assistant verifies
+                // its own staged edits without knowing it is sandboxed.
+                const stagedWorkFont =
+                    session.stagedWorkspace.getActiveWorkFont();
+                const stagedWorkHandle =
+                    session.stagedWorkspace.getActiveWorkHandle();
+                if (stagedWorkFont && stagedWorkHandle != null) {
+                    const compileOpts: { subsetGlyphs?: string[] } = {};
+                    if (subsetTarget) {
+                        const runtime = getBinaryFontRuntime();
+                        const fromText =
+                            typeof args.text === 'string' &&
+                            typeof runtime.fontManager
+                                ?.deriveSubsetGlyphsFromText === 'function'
+                                ? runtime.fontManager.deriveSubsetGlyphsFromText(
+                                      args.text
+                                  )
+                                : [];
+                        const merged = Array.from(
+                            new Set([...fromText, ...explicitGlyphNames])
+                        );
+                        if (merged.length > 0) {
+                            compileOpts.subsetGlyphs = merged;
+                        }
+                    }
+                    const bytes = stagedWorkFont.compile(compileOpts);
+                    const hash = this.computeShortFontHash(bytes);
+                    this.storeCompiledFontCache(hash, {
+                        bytes,
+                        sourceHandle: stagedWorkHandle,
+                        baseHandle:
+                            session.stagedWorkspace.getActiveBaseHandle(),
+                        subsetGlyphs: compileOpts.subsetGlyphs,
+                        text:
+                            typeof args.text === 'string'
+                                ? args.text
+                                : undefined
+                    });
+                    return hash;
+                }
+
                 const runtime = getBinaryFontRuntime();
                 const fontManager = runtime.fontManager;
                 const editingCompiler = runtime.fontCompilation;
@@ -3209,22 +3691,6 @@ if '_assistant_output_buffer' in dir():
                     { requireSeparate: true, requireSendMessage: false }
                 );
                 assertBinaryFontMainWindow('compile_binary_font');
-
-                const target = args.target ?? 'full';
-                if (
-                    target !== 'full' &&
-                    target !== 'subset' &&
-                    target !== 'editing'
-                ) {
-                    throw new Error(
-                        'target must be either "full" or "subset".'
-                    );
-                }
-                const subsetTarget =
-                    target === 'subset' || target === 'editing';
-                if (subsetTarget && typeof args.text !== 'string') {
-                    throw new Error('target "subset" requires text (string).');
-                }
                 const getFontRevision = () => {
                     const currentFont = fontManager.currentFont;
                     return {
@@ -3327,8 +3793,10 @@ if '_assistant_output_buffer' in dir():
                 const variationLocation = filterFiniteNumberRecord(
                     args.variationLocation
                 );
+                const cachedEntry = this.compiledFontCache.get(fontHash);
                 const fontBytes =
-                    await analysisCompiler.getDebugCachedFontBytes!(fontHash);
+                    cachedEntry?.bytes ??
+                    (await analysisCompiler.getDebugCachedFontBytes!(fontHash));
                 const shaped = await shapeWithFontDetailed(
                     fontBytes,
                     args.text,
@@ -3341,6 +3809,161 @@ if '_assistant_output_buffer' in dir():
                     fontHash,
                     text: args.text,
                     ...shaped
+                });
+            }
+            case 'render_font_for_user': {
+                const fontHash = requireBinaryFontHash(args);
+                const mode = (args.mode ?? 'specimen') as FontPreviewMode;
+                const variationLocation = filterFiniteNumberRecord(
+                    args.variationLocation
+                );
+                const glyphNames = Array.isArray(args.glyphNames)
+                    ? args.glyphNames.filter(
+                          (n: unknown): n is string =>
+                              typeof n === 'string' && n.length > 0
+                      )
+                    : undefined;
+                const text =
+                    typeof args.text === 'string' ? args.text : undefined;
+                const caption =
+                    typeof args.caption === 'string' ? args.caption : undefined;
+
+                const cached = this.compiledFontCache.get(fontHash);
+                let fontBytes = cached?.bytes;
+                if (!fontBytes) {
+                    const analysisCompiler = requireBinaryFontAnalysisCompiler(
+                        'render_font_for_user',
+                        { requireSeparate: true, requireSendMessage: false }
+                    );
+                    fontBytes =
+                        await analysisCompiler.getDebugCachedFontBytes!(
+                            fontHash
+                        );
+                }
+
+                const renderOpts = {
+                    text,
+                    glyphNames,
+                    variationLocation,
+                    features: args.features,
+                    mode,
+                    showGuides: mode !== 'specimen'
+                };
+                const afterRender = renderCompiledFontToSvg(
+                    fontBytes,
+                    renderOpts
+                );
+
+                // Automatic Before/After against the unaltered original font
+                // (staged baseHandle or live-edit pre-prompt baseline).
+                let beforeSvg: string | null = null;
+                let hasBeforeAfter = false;
+                const baseHandle =
+                    cached?.baseHandle ??
+                    session.stagedWorkspace.getActiveBaseHandle() ??
+                    this.livePromptBaseHandle;
+                if (baseHandle != null) {
+                    try {
+                        const backend = getRustDocBackend();
+                        const compileOpts = cached?.subsetGlyphs
+                            ? { subsetGlyphs: cached.subsetGlyphs }
+                            : {};
+                        const baseBytes = backend.doc_compile(
+                            baseHandle,
+                            JSON.stringify(compileOpts)
+                        );
+                        const beforeRender = renderCompiledFontToSvg(
+                            baseBytes,
+                            renderOpts
+                        );
+                        if (
+                            beforeRender.fingerprint !== afterRender.fingerprint
+                        ) {
+                            beforeSvg = beforeRender.svg;
+                            hasBeforeAfter = true;
+                        }
+                    } catch {
+                        // Best-effort: if the original font couldn't compile, show After only.
+                    }
+                }
+
+                session.appendItemToLatestAssistantTurn({
+                    kind: 'font-preview',
+                    svg: afterRender.svg,
+                    beforeSvg,
+                    caption,
+                    mode,
+                    hasBeforeAfter
+                });
+
+                return JSON.stringify({
+                    rendered: true,
+                    mode,
+                    glyphCount: afterRender.glyphCount,
+                    width: afterRender.width,
+                    height: afterRender.height,
+                    hasBeforeAfter
+                });
+            }
+            case 'inspect_rendered_font': {
+                const fontHash = requireBinaryFontHash(args);
+                const mode = (args.mode ?? 'specimen') as FontPreviewMode;
+                const variationLocation = filterFiniteNumberRecord(
+                    args.variationLocation
+                );
+                const glyphNames = Array.isArray(args.glyphNames)
+                    ? args.glyphNames.filter(
+                          (n: unknown): n is string =>
+                              typeof n === 'string' && n.length > 0
+                      )
+                    : undefined;
+                const text =
+                    typeof args.text === 'string' ? args.text : undefined;
+                const maxWidth =
+                    typeof args.width === 'number' ? args.width : 1024;
+                const maxHeight =
+                    typeof args.height === 'number' ? args.height : 512;
+
+                const cached = this.compiledFontCache.get(fontHash);
+                let fontBytes = cached?.bytes;
+                if (!fontBytes) {
+                    const analysisCompiler = requireBinaryFontAnalysisCompiler(
+                        'inspect_rendered_font',
+                        { requireSeparate: true, requireSendMessage: false }
+                    );
+                    fontBytes =
+                        await analysisCompiler.getDebugCachedFontBytes!(
+                            fontHash
+                        );
+                }
+
+                const rendered = renderCompiledFontToSvg(fontBytes, {
+                    text,
+                    glyphNames,
+                    variationLocation,
+                    features: args.features,
+                    mode,
+                    showGuides: args.showGuides === true
+                });
+
+                let imageDataUrl: string | null = null;
+                try {
+                    imageDataUrl = await renderSvgToPngDataUrl(
+                        rendered.svg,
+                        maxWidth,
+                        maxHeight
+                    );
+                } catch {
+                    imageDataUrl = null;
+                }
+
+                return JSON.stringify({
+                    rendered: true,
+                    mode,
+                    glyphCount: rendered.glyphCount,
+                    width: rendered.width,
+                    height: rendered.height,
+                    imageDataUrl
                 });
             }
             case 'inspect_binary_font': {

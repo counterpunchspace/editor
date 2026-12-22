@@ -376,6 +376,94 @@ describe('AssistantChatSession requests', () => {
             ]);
         }
     );
+
+    test('attaches inspect_rendered_font PNG as a multimodal user image_url message for the next round and omits it from committed history', async () => {
+        const fakePng =
+            'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+        const seenRoundMessages = [];
+        const rounds = [
+            toolRound('inspect_rendered_font'),
+            { text: 'Spacing looks balanced.', toolCalls: null, done: true }
+        ];
+        const session = new AssistantChatSession({
+            profile: {
+                ...profile,
+                tools: [
+                    {
+                        type: 'function',
+                        function: {
+                            name: 'inspect_rendered_font',
+                            description: 'Render PNG for inspection',
+                            parameters: { type: 'object', properties: {} }
+                        }
+                    }
+                ]
+            },
+            host: {
+                executeToolCall: jest.fn(async () =>
+                    JSON.stringify({
+                        rendered: true,
+                        mode: 'specimen',
+                        glyphCount: 4,
+                        width: 400,
+                        height: 200,
+                        imageDataUrl: fakePng
+                    })
+                ),
+                streamRound: jest.fn(async (messages, onChunk) => {
+                    seenRoundMessages.push(
+                        JSON.parse(JSON.stringify(messages))
+                    );
+                    const round = rounds.shift();
+                    if (round.text) onChunk(round.text);
+                    return round;
+                })
+            },
+            allowEdits: false
+        });
+
+        await session.send('Check spacing visually');
+
+        // Second round received the tool result WITHOUT base64 + a multimodal user message WITH image_url
+        expect(seenRoundMessages).toHaveLength(2);
+        const round2 = seenRoundMessages[1];
+        const toolMsg = round2.find((m) => m.role === 'tool');
+        expect(toolMsg.content).not.toContain('data:image/png');
+        expect(JSON.parse(toolMsg.content).imageAttached).toBe(true);
+
+        const visionMsg = round2.find(
+            (m) => m.role === 'user' && Array.isArray(m.content)
+        );
+        expect(visionMsg).toBeDefined();
+        expect(visionMsg.content).toEqual([
+            {
+                type: 'text',
+                text: '[Rendered font image from inspect_rendered_font, not a user request]'
+            },
+            {
+                type: 'image_url',
+                image_url: { url: fakePng, detail: 'high' }
+            }
+        ]);
+
+        // Committed conversation history omits the raw PNG payload
+        expect(
+            session.conversationMessages.some(
+                (m) =>
+                    Array.isArray(m.content) ||
+                    (typeof m.content === 'string' &&
+                        m.content.includes('data:image/png'))
+            )
+        ).toBe(false);
+        expect(
+            session.conversationMessages.some(
+                (m) =>
+                    m.role === 'user' &&
+                    m.content ===
+                        '[Previous inspect_rendered_font image omitted]'
+            )
+        ).toBe(true);
+    });
 });
 
 describe('AssistantChatView', () => {

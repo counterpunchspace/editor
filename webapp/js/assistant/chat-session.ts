@@ -16,6 +16,9 @@ import type {
     PythonDocumentState,
     PythonDocumentTarget
 } from './python-target';
+import type { FontDiffConflict } from '../font-diff/font-diff-apply';
+import type { FontDiff } from '../font-diff/font-diff-model';
+import { StagedFontWorkspace } from '../font-diff/staged-font-workspace';
 
 const console = new Logger('AssistantChat');
 
@@ -34,10 +37,21 @@ export type AssistantToolCall = {
     function: { name: string; arguments: string };
 };
 
+/** Starts a synthetic tool-image user message (not user-authored text). */
+export const RENDERED_IMAGE_LABEL =
+    '[Rendered font image from inspect_rendered_font, not a user request]';
+
+export type AssistantChatMessageContentPart =
+    | { type: 'text'; text: string }
+    | {
+          type: 'image_url';
+          image_url: { url: string; detail?: 'auto' | 'low' | 'high' };
+      };
+
 /** A message in the OpenAI-style conversation sent to /api/ai/assistant. */
 export type AssistantChatMessage = {
     role: 'user' | 'assistant' | 'tool';
-    content: string | null;
+    content: string | AssistantChatMessageContentPart[] | null;
     tool_calls?: AssistantToolCall[];
     tool_call_id?: string;
     name?: string;
@@ -87,10 +101,33 @@ export type ChatToolCallRecord = {
     previousContent?: string;
 };
 
+export type ChatFontDiffItem = {
+    kind: 'font-diff';
+    diff: FontDiff;
+    title: string;
+    conflicts: FontDiffConflict[];
+    applied?: boolean;
+    discarded?: boolean;
+    onInspect: (initialItemId?: string) => void;
+    onApply: () => void;
+    onDiscard: () => void;
+};
+
+export type ChatFontPreviewItem = {
+    kind: 'font-preview';
+    svg: string;
+    beforeSvg?: string | null;
+    caption?: string;
+    mode: 'specimen' | 'glyph-grid' | 'outlines';
+    hasBeforeAfter: boolean;
+};
+
 export type ChatTurnItem =
     | { kind: 'text'; round: number; text: string; usage?: UsageMetrics }
     | { kind: 'tool'; call: ChatToolCallRecord }
-    | { kind: 'notice'; text: string };
+    | { kind: 'notice'; text: string }
+    | ChatFontDiffItem
+    | ChatFontPreviewItem;
 
 export type ChatUserEntry = { kind: 'user'; text: string; automatic: boolean };
 export type ChatAssistantEntry = { kind: 'assistant'; items: ChatTurnItem[] };
@@ -217,6 +254,8 @@ export class AssistantChatSession {
 
     /** The session's edit toggle; the profile turns it into permissions. */
     allowEdits: boolean;
+    /** Per-chat speculative font workspace (hibernated on chat switch, discarded on reset). */
+    readonly stagedWorkspace = new StagedFontWorkspace();
     /** Final assistant replies, for memory accounting. */
     messages: Array<{ role: string; content: string }> = [];
     /** The committed model conversation (updated when a turn ends). */
@@ -417,7 +456,26 @@ export class AssistantChatSession {
         const isStopped = () => controller.signal.aborted || isStale();
         const commit = (finalText?: string) => {
             if (isStale()) return;
-            this.conversationMessages = conversationMessages;
+            // Strip synthetic vision PNG payloads before storing history so
+            // later turns do not re-bill stale images on every round.
+            this.conversationMessages = conversationMessages.map((msg) => {
+                if (
+                    msg.role === 'user' &&
+                    Array.isArray(msg.content) &&
+                    msg.content.some(
+                        (part) =>
+                            part.type === 'text' &&
+                            part.text.startsWith(RENDERED_IMAGE_LABEL)
+                    )
+                ) {
+                    return {
+                        role: 'user',
+                        content:
+                            '[Previous inspect_rendered_font image omitted]'
+                    };
+                }
+                return msg;
+            });
             if (finalText !== undefined) {
                 this.messages.push({ role: 'assistant', content: finalText });
             }
@@ -562,6 +620,10 @@ export class AssistantChatSession {
                         tool_calls: result.toolCalls
                     });
                     let stoppedDuringTools = false;
+                    const pendingToolImages: Array<{
+                        label: string;
+                        url: string;
+                    }> = [];
                     for (const toolCall of result.toolCalls) {
                         if (isStopped()) {
                             stoppedDuringTools = true;
@@ -605,6 +667,36 @@ export class AssistantChatSession {
                             stoppedDuringTools = true;
                             break;
                         }
+                        let toolMessageContent = toolResult;
+                        if (
+                            !record.failed &&
+                            record.name === 'inspect_rendered_font'
+                        ) {
+                            try {
+                                const parsed = JSON.parse(toolResult) as Record<
+                                    string,
+                                    unknown
+                                >;
+                                const dataUrl = parsed.imageDataUrl;
+                                if (
+                                    typeof dataUrl === 'string' &&
+                                    dataUrl.startsWith('data:image/png;base64,')
+                                ) {
+                                    pendingToolImages.push({
+                                        label: RENDERED_IMAGE_LABEL,
+                                        url: dataUrl
+                                    });
+                                    const sanitized = { ...parsed };
+                                    delete sanitized.imageDataUrl;
+                                    sanitized.imageAttached = true;
+                                    toolMessageContent =
+                                        JSON.stringify(sanitized);
+                                    toolResult = toolMessageContent;
+                                }
+                            } catch {
+                                // Keep raw toolResult if not JSON.
+                            }
+                        }
                         record.result = toolResult;
                         record.timeLabel = new Date().toLocaleTimeString();
                         executedToolCalls.push(record);
@@ -613,7 +705,7 @@ export class AssistantChatSession {
                             role: 'tool',
                             tool_call_id: toolCall.id,
                             name: toolCall.function.name,
-                            content: toolResult
+                            content: toolMessageContent
                         });
                         if (isStopped()) {
                             stoppedDuringTools = true;
@@ -624,6 +716,22 @@ export class AssistantChatSession {
                         commit();
                         reason = 'stopped';
                         break;
+                    }
+                    if (pendingToolImages.length > 0) {
+                        const parts: AssistantChatMessageContentPart[] = [
+                            { type: 'text', text: RENDERED_IMAGE_LABEL },
+                            ...pendingToolImages.map((img) => ({
+                                type: 'image_url' as const,
+                                image_url: {
+                                    url: img.url,
+                                    detail: 'high' as const
+                                }
+                            }))
+                        ];
+                        conversationMessages.push({
+                            role: 'user',
+                            content: parts
+                        });
                     }
                     continue;
                 }
@@ -684,9 +792,32 @@ export class AssistantChatSession {
         this.controller = null;
     }
 
+    /** Append a UI item (e.g. font-diff card or font-preview) to the latest assistant turn. */
+    appendItemToLatestAssistantTurn(
+        item: ChatTurnItem
+    ): ChatAssistantEntry | null {
+        for (let i = this.transcript.length - 1; i >= 0; i -= 1) {
+            const entry = this.transcript[i];
+            if (entry?.kind === 'assistant') {
+                this.addItem(entry, item);
+                return entry;
+            }
+        }
+        const entry: ChatAssistantEntry = { kind: 'assistant', items: [] };
+        this.appendEntry(entry);
+        this.addItem(entry, item);
+        return entry;
+    }
+
+    /** Notify views that a mutable item (e.g. font-diff applied/discarded state) changed. */
+    notifyItemUpdated(entry: ChatAssistantEntry, item: ChatTurnItem): void {
+        this.emit('item-updated', { entry, item });
+    }
+
     /** Stop and forget the conversation (New Chat). */
     reset(): void {
         this.stop();
+        this.stagedWorkspace.discard();
         this.generation++;
         this.activePromptContext = null;
         this.promptPermissions = null;

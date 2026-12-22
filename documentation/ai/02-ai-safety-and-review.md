@@ -2,8 +2,8 @@
 
 Think of the AI assistant as a helper that works strictly within the permission you grant with the **pen toggle** (**Assistant editing**):
 
-- **With editing off**, it can only inspect and explain — it cannot modify your font or your scripts.
-- **With editing on**, it can run Python against your open font or update an unsaved Script Editor buffer, and it **never** saves files on its own.
+- **With editing off**, the assistant runs your font edits against an isolated copy protected by a Rust write lock so your open font, undo history, and cloud rooms stay untouched. At the end of each prompt, a compact change summary appears in the chat with **Inspect…** (to open the full Diff Panel), **Apply** (to bake the changes into your font as a single undoable step), and **Discard**. Several prompts accumulate edits until you apply or discard them, and turning editing on while staged edits are pending prompts you to **Apply**, **Discard**, or **Cancel**.
+- **With editing on**, it applies font changes directly to your open font (still undoable in one step) or updates an unsaved Script Editor buffer, and it **never** saves files on its own.
 
 ## Good habits for safe editing
 

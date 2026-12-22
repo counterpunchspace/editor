@@ -173,10 +173,55 @@ fn with_doc_mut_result<R>(
     default: impl FnOnce() -> R,
     f: impl FnOnce(&mut RustDoc) -> Result<R, JsValue>,
 ) -> Result<R, JsValue> {
-    DOC_STORE.with(|cell| match cell.borrow_mut().get_mut(handle) {
-        Some(doc) => f(doc),
-        None => Ok(default()),
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        store.assert_handle_writable(handle).map_err(err_to_js)?;
+        match store.get_mut(handle) {
+            Some(doc) => f(doc),
+            None => Ok(default()),
+        }
     })
+}
+
+fn assert_yrs_writable() -> Result<(), JsValue> {
+    DOC_STORE.with(|cell| {
+        if cell.borrow().is_sandbox_guard_active() {
+            Err(err_to_js(
+                "Yjs document editing is locked by the sandbox write guard.",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Enter Rust-enforced sandbox write-guard mode. While active, only
+/// `allowed_handle` (and child handles opened/copied during the guard) may be
+/// mutated or closed in `DOC_STORE`, and all `SHARED_ACTIVE_FONT` / `YRS_DOC_ARENA`
+/// mutations are rejected. Exiting requires the exact matching non-empty `token`.
+#[wasm_bindgen]
+pub fn doc_enter_sandbox_write_guard(allowed_handle: u32, token: String) -> Result<(), JsValue> {
+    DOC_STORE.with(|cell| {
+        cell.borrow_mut()
+            .enter_sandbox_write_guard(allowed_handle, token)
+            .map_err(err_to_js)
+    })
+}
+
+/// Exit Rust-enforced sandbox write-guard mode. Fails unless `token` matches.
+#[wasm_bindgen]
+pub fn doc_exit_sandbox_write_guard(token: String) -> Result<(), JsValue> {
+    DOC_STORE.with(|cell| {
+        cell.borrow_mut()
+            .exit_sandbox_write_guard(&token)
+            .map_err(err_to_js)
+    })
+}
+
+/// Returns true while the Rust sandbox write-guard is active.
+#[wasm_bindgen]
+pub fn doc_is_sandbox_write_guard_active() -> bool {
+    DOC_STORE.with(|cell| cell.borrow().is_sandbox_guard_active())
 }
 
 /// CW-128: Atomically merge updated glyph `Arc`s into `SHARED_ACTIVE_FONT` via
@@ -374,6 +419,11 @@ pub fn doc_publish_shared_active_font(
 ) -> Result<f64, JsValue> {
     DOC_STORE.with(|cell| {
         let mut store = cell.borrow_mut();
+        if store.is_sandbox_guard_active() {
+            return Err(err_to_js(
+                "Font editing is locked by the sandbox write guard.",
+            ));
+        }
         let Some(doc) = store.get_mut(handle) else {
             return Ok(0.0);
         };
@@ -1343,6 +1393,10 @@ pub fn doc_copy(handle: u32) -> Result<u32, JsValue> {
 
 #[wasm_bindgen]
 pub fn doc_close(handle: u32) -> bool {
+    let writable = DOC_STORE.with(|cell| cell.borrow().is_handle_writable(handle));
+    if !writable {
+        return false;
+    }
     YRS_FS_BACKING.with(|cell| cell.borrow_mut().retain(|(dh, _), _| *dh != handle));
     DOC_STORE.with(|cell| cell.borrow_mut().close_doc(handle))
 }
@@ -2023,8 +2077,8 @@ macro_rules! doc_forward_export {
     };
     (mut $fn_name:ident ( $handle:ident : u32 $(, $arg:ident : $ty:ty )* ) -> $ret:ty, $default:expr, |$d:ident| $body:expr) => {
         #[wasm_bindgen]
-        pub fn $fn_name($handle: u32 $(, $arg: $ty )*) -> $ret {
-            with_doc_mut($handle, |$d| $body).unwrap_or_else(|| $default)
+        pub fn $fn_name($handle: u32 $(, $arg: $ty )*) -> Result<$ret, JsValue> {
+            with_doc_mut_result($handle, || $default, |$d| Ok($body))
         }
     };
 }
@@ -3342,6 +3396,7 @@ pub fn yrs_map_write_drawing_geometry(
     map_id: u32,
     shapes_json: &str,
 ) -> Result<(), JsValue> {
+    assert_yrs_writable()?;
     let shapes: Vec<serde_json::Value> = from_json_js(shapes_json)?;
     let (doc, m) = clone_yrs_map(handle, map_id)?;
     let client_id = doc.client_id();
@@ -3748,6 +3803,7 @@ macro_rules! define_yrs_ref_accessors {
             ref_id: u32,
             f: impl FnOnce(&mut yrs::TransactionMut<'_>, &$ref_ty) -> Result<R, JsValue>,
         ) -> Result<R, JsValue> {
+            assert_yrs_writable()?;
             let (doc, r) = $clone_fn(handle, ref_id)?;
             let mut txn = doc.transact_mut();
             f(&mut txn, &r)
@@ -3944,6 +4000,9 @@ pub fn yrs_doc_create(client_id: Option<f64>, skip_gc: bool) -> u32 {
 
 #[wasm_bindgen]
 pub fn yrs_doc_destroy(handle: u32) -> bool {
+    if assert_yrs_writable().is_err() {
+        return false;
+    }
     // CW-229 / CW-237: Remove `YrsDocEntry` from `YRS_DOC_ARENA` first, extract
     // any backed non-compile `format_specific` maps, IMMEDIATELY drop the `yrs::Doc`
     // to free its WASM linear memory, and only then merge into `DOC_STORE`.
@@ -4034,6 +4093,9 @@ pub fn yrs_doc_destroy(handle: u32) -> bool {
 /// WITHOUT materializing into `DOC_STORE` (for tearing down deleted/tombstoned shards).
 #[wasm_bindgen]
 pub fn yrs_doc_destroy_without_materialize(handle: u32) -> bool {
+    if assert_yrs_writable().is_err() {
+        return false;
+    }
     YRS_FS_BACKING.with(|cell| cell.borrow_mut().retain(|_, e| e.yrs_handle != handle));
     YRS_DOC_ARENA.with(|arena| {
         let mut map = arena.borrow_mut();
@@ -4488,6 +4550,7 @@ pub fn yrs_doc_encode_snapshot_v1(handle: u32) -> Result<Vec<u8>, JsValue> {
 
 #[wasm_bindgen]
 pub fn yrs_doc_begin_txn(handle: u32) -> Result<(), JsValue> {
+    assert_yrs_writable()?;
     use yrs::{ReadTxn, Transact};
     // CW-284: Take snapshot outside `YRS_DOC_ARENA` borrow, then update metadata atomically.
     let (doc, needs_snap) = YRS_DOC_ARENA.with(|arena| {
@@ -4569,6 +4632,7 @@ fn apply_yrs_update_in_entry<R>(
     handle: u32,
     f: impl FnOnce(&mut yrs::TransactionMut<'_>) -> R,
 ) -> Result<(R, bool), JsValue> {
+    assert_yrs_writable()?;
     use yrs::{ReadTxn, Transact};
     // CW-284: Run `yrs` mutation outside `YRS_DOC_ARENA`, then store `last_sync_revisions`.
     let doc = clone_yrs_doc(handle)?;
@@ -4617,6 +4681,7 @@ fn apply_yrs_updates_with_integrity_inner(
     document_id: &str,
     updates: impl IntoIterator<Item = Vec<u8>>,
 ) -> Result<bool, JsValue> {
+    assert_yrs_writable()?;
     use yrs::{ReadTxn, Transact};
     let mut iter = updates.into_iter().peekable();
     if iter.peek().is_none() {
@@ -4966,6 +5031,7 @@ macro_rules! impl_yrs_insert_ref {
             insert: impl FnOnce(&mut yrs::TransactionMut<'_>, &$ref_ty) -> T,
             intern: impl FnOnce(&mut YrsDocEntry, T) -> u32,
         ) -> Result<u32, JsValue> {
+            assert_yrs_writable()?;
             let (doc, r) = $clone_fn(handle, ref_id)?;
             let child = {
                 let mut txn = doc.transact_mut();
@@ -5502,6 +5568,7 @@ pub fn yrs_map_apply_drawing_delta(
     drawing_id: &str,
     data_json: String,
 ) -> Result<String, JsValue> {
+    assert_yrs_writable()?;
     use yrs::Transact;
     let data: serde_json::Value = serde_json::from_str(&data_json).map_err(err_to_js)?;
     drop(data_json);

@@ -30,7 +30,7 @@ import {
 
 const console = new Logger('PythonPostExecution');
 
-type SyntheticChangeOperation = {
+export type SyntheticChangeOperation = {
     op: 'set' | 'add' | 'remove';
     path: (string | number)[];
     oldValue: unknown;

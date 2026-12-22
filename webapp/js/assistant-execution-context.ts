@@ -2,6 +2,8 @@ export type AssistantPromptExecutionContext = {
     id: string;
     allowFontEdits: boolean;
     historySummary: string | null;
+    sandboxWorkHandle?: number | null;
+    sandboxFont?: unknown;
     commitState?: 'none' | 'committed' | 'partial';
     settled?: Promise<void>;
 };
@@ -9,6 +11,22 @@ export type AssistantPromptExecutionContext = {
 let activeAssistantPythonExecution: AssistantPromptExecutionContext | null =
     null;
 let assistantPythonExecutionQueue: Promise<void> = Promise.resolve();
+
+export function getActiveSandboxFont(): unknown {
+    return activeAssistantPythonExecution?.sandboxFont ?? null;
+}
+
+if (typeof window !== 'undefined') {
+    Object.defineProperty(window, '__counterpunchGetExecutionFont', {
+        value: () =>
+            activeAssistantPythonExecution?.sandboxFont ??
+            (window as Window & { currentFontModel?: unknown })
+                .currentFontModel ??
+            null,
+        writable: false,
+        configurable: true
+    });
+}
 
 export function setActiveAssistantPythonExecution(
     context: AssistantPromptExecutionContext | null

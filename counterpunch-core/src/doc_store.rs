@@ -7022,10 +7022,19 @@ pub struct GlyphDiffEntry {
     pub after_index: Option<usize>,
 }
 
+/// Capability-token write guard that restricts mutations and closes to an
+/// explicit allowlist of sandbox handles while untrusted/sandboxed code runs.
+#[derive(Debug, Clone)]
+struct SandboxWriteGuard {
+    token: String,
+    allowed_handles: HashSet<u32>,
+}
+
 #[derive(Default)]
 pub struct RustDocStore {
     next_id: u32,
     docs: HashMap<u32, RustDoc>,
+    sandbox_guard: Option<SandboxWriteGuard>,
 }
 
 impl RustDocStore {
@@ -7033,6 +7042,64 @@ impl RustDocStore {
         Self {
             next_id: 1,
             docs: HashMap::new(),
+            sandbox_guard: None,
+        }
+    }
+
+    /// Enter sandbox write-guard mode. While active, only `allowed_handle` (and
+    /// any new handles created by `copy_doc` or `open_*` during the guard) may
+    /// be mutated or closed. Exiting requires the exact same non-empty `token`.
+    pub fn enter_sandbox_write_guard(
+        &mut self,
+        allowed_handle: u32,
+        token: String,
+    ) -> Result<(), String> {
+        if token.is_empty() {
+            return Err("Sandbox write guard token must not be empty.".to_string());
+        }
+        if self.sandbox_guard.is_some() {
+            return Err("Sandbox write guard is already active.".to_string());
+        }
+        if !self.docs.contains_key(&allowed_handle) {
+            return Err(format!("DocHandle {allowed_handle} not found"));
+        }
+        let mut allowed_handles = HashSet::new();
+        allowed_handles.insert(allowed_handle);
+        self.sandbox_guard = Some(SandboxWriteGuard {
+            token,
+            allowed_handles,
+        });
+        Ok(())
+    }
+
+    /// Exit sandbox write-guard mode. Fails unless `token` matches the active guard.
+    pub fn exit_sandbox_write_guard(&mut self, token: &str) -> Result<(), String> {
+        let Some(ref guard) = self.sandbox_guard else {
+            return Err("Sandbox write guard is not active.".to_string());
+        };
+        if guard.token != token {
+            return Err("Invalid sandbox write guard token.".to_string());
+        }
+        self.sandbox_guard = None;
+        Ok(())
+    }
+
+    pub fn is_sandbox_guard_active(&self) -> bool {
+        self.sandbox_guard.is_some()
+    }
+
+    pub fn is_handle_writable(&self, handle: u32) -> bool {
+        match &self.sandbox_guard {
+            None => true,
+            Some(guard) => guard.allowed_handles.contains(&handle),
+        }
+    }
+
+    pub fn assert_handle_writable(&self, handle: u32) -> Result<(), String> {
+        if self.is_handle_writable(handle) {
+            Ok(())
+        } else {
+            Err("Font editing is locked by the sandbox write guard.".to_string())
         }
     }
 
@@ -7050,6 +7117,9 @@ impl RustDocStore {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.docs.insert(id, doc);
+        if let Some(ref mut guard) = self.sandbox_guard {
+            guard.allowed_handles.insert(id);
+        }
         id
     }
 
@@ -7063,6 +7133,12 @@ impl RustDocStore {
     }
 
     pub fn close_doc(&mut self, handle: u32) -> bool {
+        if !self.is_handle_writable(handle) {
+            return false;
+        }
+        if let Some(ref mut guard) = self.sandbox_guard {
+            guard.allowed_handles.remove(&handle);
+        }
         self.docs.remove(&handle).is_some()
     }
 
@@ -7071,6 +7147,9 @@ impl RustDocStore {
     }
 
     pub fn get_mut(&mut self, handle: u32) -> Option<&mut RustDoc> {
+        if !self.is_handle_writable(handle) {
+            return None;
+        }
         self.docs.get_mut(&handle)
     }
 
@@ -9621,5 +9700,67 @@ mod tests {
                 .get("com.counterpunch.anchorTag"),
             Some(&serde_json::json!("ok"))
         );
+    }
+
+    #[test]
+    fn sandbox_write_guard_locks_live_doc_and_allows_sandbox_and_child_clones() {
+        let mut store = RustDocStore::new();
+        let live = store
+            .open_json(r#"{"upm": 1000, "glyphs": [{"name": "a", "layers": []}]}"#)
+            .unwrap();
+        let other = store
+            .open_json(r#"{"upm": 1000, "glyphs": [{"name": "b", "layers": []}]}"#)
+            .unwrap();
+        let work = store.copy_doc(live).unwrap();
+
+        // Empty token and unknown handle are rejected.
+        assert!(store.enter_sandbox_write_guard(work, String::new()).is_err());
+        assert!(store
+            .enter_sandbox_write_guard(999_999, "tok-1".to_string())
+            .is_err());
+
+        // Enter sandbox guard on `work`.
+        store
+            .enter_sandbox_write_guard(work, "secret-token-123".to_string())
+            .unwrap();
+        assert!(store.is_sandbox_guard_active());
+        assert!(!store.is_handle_writable(live));
+        assert!(!store.is_handle_writable(other));
+        assert!(store.is_handle_writable(work));
+
+        // Nested guard entry is rejected.
+        assert!(store
+            .enter_sandbox_write_guard(live, "hijack".to_string())
+            .is_err());
+
+        // Live and other handles cannot be mutated or closed.
+        assert!(store.get_mut(live).is_none());
+        assert!(store.assert_handle_writable(live).is_err());
+        assert!(!store.close_doc(live));
+        assert!(store.get(live).is_some());
+        assert!(store.get_mut(other).is_none());
+        assert!(!store.close_doc(other));
+
+        // Work handle can still be mutated.
+        assert!(store.get_mut(work).is_some());
+
+        // Child clone created from work (e.g., `with font.copy() as trial:`) is writable and closeable.
+        let child = store.copy_doc(work).unwrap();
+        assert!(store.is_handle_writable(child));
+        assert!(store.get_mut(child).is_some());
+        assert!(store.close_doc(child));
+        assert!(store.get(child).is_none());
+
+        // Wrong token cannot exit guard.
+        assert!(store.exit_sandbox_write_guard("wrong-token").is_err());
+        assert!(store.is_sandbox_guard_active());
+        assert!(store.get_mut(live).is_none());
+
+        // Matching token exits guard and restores live writability.
+        store.exit_sandbox_write_guard("secret-token-123").unwrap();
+        assert!(!store.is_sandbox_guard_active());
+        assert!(store.is_handle_writable(live));
+        assert!(store.get_mut(live).is_some());
+        assert!(store.close_doc(work));
     }
 }
