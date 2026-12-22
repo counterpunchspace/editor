@@ -17,9 +17,9 @@ describe('assistantErrorMessage', () => {
         ).toBe('Insufficient credits');
     });
 
-    test('prefers the detailed message on 402 credit-exhaustion responses', () => {
-        const detail =
-            'Out of AI credits. You’ve used your free monthly AI credit. Open Settings → Account to subscribe — every paid plan includes a larger credit allowance and optional pay-as-you-go overage — or wait for your free credit to reset next month.';
+    test('prefers the detailed message on 402 credit-exhaustion responses and localizes resetDateUtc when resetsAt is present', () => {
+        const resetDateUtc = 'January 1, 2027 at 00:00 UTC';
+        const detail = `Out of AI credits. You’ve used your free monthly AI credit. Open Settings → Account to subscribe — every paid plan includes a larger credit allowance and optional pay-as-you-go overage — or wait until your free credit resets on ${resetDateUtc}.`;
         expect(
             assistantErrorMessage(
                 { error: 'Insufficient credits', message: detail },
@@ -32,6 +32,27 @@ describe('assistantErrorMessage', () => {
                 message: detail
             })
         ).toBe(detail);
+
+        const resetsAt = '2027-01-01T00:00:00.000Z';
+        const expectedLocal = new Intl.DateTimeFormat(undefined, {
+            month: 'long',
+            day: 'numeric',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            timeZoneName: 'short'
+        }).format(new Date(resetsAt));
+        expect(
+            assistantErrorMessage(
+                {
+                    error: 'Insufficient credits',
+                    message: detail,
+                    resetsAt,
+                    resetDateUtc
+                },
+                402
+            )
+        ).toBe(detail.replace(resetDateUtc, expectedLocal));
     });
 
     test('reads the message from an OpenRouter-style error object', () => {

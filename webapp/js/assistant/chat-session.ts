@@ -228,6 +228,37 @@ function parseToolArguments(raw: string | undefined): Record<string, unknown> {
     }
 }
 
+function localizeResetTimestamp(
+    message: string,
+    resetsAt: unknown,
+    resetDateUtc: unknown
+): string {
+    if (
+        typeof resetsAt !== 'string' ||
+        !resetsAt ||
+        typeof resetDateUtc !== 'string' ||
+        !resetDateUtc ||
+        !message.includes(resetDateUtc)
+    ) {
+        return message;
+    }
+    const date = new Date(resetsAt);
+    if (Number.isNaN(date.getTime())) return message;
+    try {
+        const localLabel = new Intl.DateTimeFormat(undefined, {
+            month: 'long',
+            day: 'numeric',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            timeZoneName: 'short'
+        }).format(date);
+        return message.replace(resetDateUtc, localLabel);
+    } catch {
+        return message;
+    }
+}
+
 /**
  * Turn an error body from /api/ai/assistant into readable text. `error` may
  * be a string or an OpenRouter-style `{ message, code }` object.
@@ -247,7 +278,11 @@ export function assistantErrorMessage(
             ? record.message
             : null;
     if (topMessage && (status === 402 || err === 'Insufficient credits')) {
-        return topMessage;
+        return localizeResetTimestamp(
+            topMessage,
+            record.resetsAt,
+            record.resetDateUtc
+        );
     }
     if (typeof err === 'string' && err) return err;
     if (err && typeof err === 'object') {
