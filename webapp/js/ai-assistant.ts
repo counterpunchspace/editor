@@ -43,9 +43,10 @@ import {
     getRustDocBackend,
     getRustDocHandle,
     retainRustDocHandle,
-    withSandboxWriteGuard
+    withSandboxWriteGuard,
+    withSandboxWriteGuardSync
 } from './rust-doc-store';
-import { mountModalOverlay } from './ui/confirm-dialog';
+import { showChoiceDialog } from './ui/confirm-dialog';
 import { openFontDiffPanel } from './ui/font-diff-panel/font-diff-panel';
 import type { FontPreviewMode } from './ui/font-diff-panel/font-preview-card';
 import {
@@ -992,6 +993,7 @@ class AIAssistant {
         });
         this.session.on('reset', () => {
             this.clearSessionTurnState(this.session);
+            this.updateStagedChangesIndicator();
         });
 
         this.initUI();
@@ -1313,58 +1315,19 @@ class AIAssistant {
         this.updateAssistantEditToggle();
     }
 
-    private promptStagedChangesBeforeLiveEdits(): Promise<
+    private async promptStagedChangesBeforeLiveEdits(): Promise<
         'apply' | 'discard' | 'cancel'
     > {
-        return new Promise((resolve) => {
-            let settled = false;
-            const finish = (choice: 'apply' | 'discard' | 'cancel') => {
-                if (settled) return;
-                settled = true;
-                resolve(choice);
-            };
-            const mounted = mountModalOverlay({
-                innerHTML: `
-                    <div class="info-popup confirm-dialog" role="dialog" aria-modal="true" aria-label="Unapplied Assistant Changes">
-                        <div class="info-popup-header">
-                            <h3>Unapplied Assistant Changes</h3>
-                            <button type="button" class="info-popup-close confirm-dialog-close-btn" aria-label="Close">
-                                <span class="material-symbols-outlined">close</span>
-                            </button>
-                        </div>
-                        <div class="info-popup-content confirm-dialog-content">
-                            <p>You have staged font edits from previous prompts. What would you like to do before enabling live editing?</p>
-                            <div class="confirm-dialog-actions">
-                                <button type="button" class="dialog-button dialog-button-danger staged-choice-discard">Discard</button>
-                                <button type="button" class="dialog-button staged-choice-cancel">Cancel</button>
-                                <button type="button" class="dialog-button dialog-button-primary staged-choice-apply">Apply</button>
-                            </div>
-                        </div>
-                    </div>
-                `,
-                closeSelector: '.confirm-dialog-close-btn',
-                focusSelector: '.staged-choice-apply',
-                onDismiss: () => finish('cancel')
-            });
-            mounted.overlay
-                .querySelector('.staged-choice-apply')
-                ?.addEventListener('click', () => {
-                    mounted.close();
-                    finish('apply');
-                });
-            mounted.overlay
-                .querySelector('.staged-choice-discard')
-                ?.addEventListener('click', () => {
-                    mounted.close();
-                    finish('discard');
-                });
-            mounted.overlay
-                .querySelector('.staged-choice-cancel')
-                ?.addEventListener('click', () => {
-                    mounted.close();
-                    finish('cancel');
-                });
-        });
+        const choice = await showChoiceDialog(
+            'Unapplied Assistant Changes',
+            'The Assistant has font changes from earlier prompts that aren’t applied yet. Apply them before it edits the font directly?',
+            [
+                { id: 'discard', label: 'Discard', style: 'danger' },
+                { id: 'cancel', label: 'Cancel' },
+                { id: 'apply', label: 'Apply', style: 'primary' }
+            ]
+        );
+        return choice === 'apply' || choice === 'discard' ? choice : 'cancel';
     }
 
     private attachUndoAndReapplyHandlers(
@@ -1378,26 +1341,6 @@ class AIAssistant {
         const cleanupHistoryWatch = () => {
             unsubscribeHistory?.();
             unsubscribeHistory = null;
-        };
-
-        const markDiscarded = () => {
-            cleanupHistoryWatch();
-            for (const c of cards) {
-                c.item.discarded = true;
-                c.item.applied = false;
-                c.item.undone = false;
-                c.item.onUndo = undefined;
-                c.item.onApply = undefined;
-                c.item.onDiscard = undefined;
-                c.item.onInspect = (initialItemId?: string) => {
-                    openFontDiffPanel({
-                        diff: c.item.diff,
-                        title: 'Discarded Font Changes',
-                        initialItemId
-                    });
-                };
-                session.notifyItemUpdated(c.entry, c.item);
-            }
         };
 
         const openUndoneInspect = (
@@ -1417,9 +1360,6 @@ class AIAssistant {
                     this.reapplyDiffCards(session, cards, label, {
                         overwriteConflicts
                     });
-                },
-                onDiscard: () => {
-                    markDiscarded();
                 }
             });
         };
@@ -1433,9 +1373,6 @@ class AIAssistant {
                 c.item.onApply = () => {
                     cleanupHistoryWatch();
                     this.reapplyDiffCards(session, cards, label);
-                };
-                c.item.onDiscard = () => {
-                    markDiscarded();
                 };
                 c.item.onInspect = (initialItemId?: string) => {
                     openUndoneInspect(c.item, initialItemId);
@@ -1571,17 +1508,6 @@ class AIAssistant {
                 this.reapplyDiffCards(session, cards, label, {
                     overwriteConflicts
                 });
-            },
-            onDiscard: () => {
-                for (const c of cards) {
-                    c.item.discarded = true;
-                    c.item.applied = false;
-                    c.item.undone = false;
-                    c.item.onUndo = undefined;
-                    c.item.onApply = undefined;
-                    c.item.onDiscard = undefined;
-                    session.notifyItemUpdated(c.entry, c.item);
-                }
             }
         });
         return false;
@@ -1692,6 +1618,7 @@ class AIAssistant {
                 label,
                 result.historyItemId ?? null
             );
+            this.updateStagedChangesIndicator();
             return true;
         }
         const diff = session.stagedWorkspace.getCumulativeDiff();
@@ -1711,11 +1638,18 @@ class AIAssistant {
         return false;
     }
 
+    private updateStagedChangesIndicator(): void {
+        const dot = document.getElementById('assistant-staged-dot');
+        if (!dot) return;
+        dot.hidden = !this.session.stagedWorkspace.hasStagedChanges();
+    }
+
     private discardStagedWorkspace(session: AssistantChatSession): void {
+        this.markSessionDiffCards(session, 'discarded');
         this.clearSessionTurnState(session);
         session.stagedWorkspace.discard();
         this.compiledFontCache.clear();
-        this.markSessionDiffCards(session, 'discarded');
+        this.updateStagedChangesIndicator();
     }
 
     private finalizeSandboxTurn(session: AssistantChatSession): void {
@@ -1724,6 +1658,7 @@ class AIAssistant {
         this.activeTurnBeforeHandle.delete(session);
         if (session.stagedWorkspace.getState().kind !== 'active') {
             closeRustDoc(beforeTurnEntry.handle);
+            this.updateStagedChangesIndicator();
             return;
         }
         const { turnDiff, cumulativeDiff } =
@@ -1734,8 +1669,10 @@ class AIAssistant {
             if ((this.activeTurnDiffCards.get(session) ?? []).length > 0) {
                 this.markSessionDiffCards(session, 'discarded');
             }
+            this.updateStagedChangesIndicator();
             return;
         }
+        this.updateStagedChangesIndicator();
         if (turnDiff.isEmpty) return;
 
         const live = this.getLiveFontHandle();
@@ -3261,49 +3198,108 @@ def classify_glyph(glyph):
                     };
                     return await runAssistantPythonExecution(
                         sandboxContext,
-                        async () =>
-                            withSandboxWriteGuard(workHandle, async () => {
-                                let output = '';
-                                try {
-                                    await runInternalPythonAsync(`
+                        async () => {
+                            const runInternalPythonSync =
+                                typeof pyodide._originalRunPython === 'function'
+                                    ? pyodide._originalRunPython.bind(pyodide)
+                                    : null;
+                            const stdoutSetup = `
 import sys
 from io import StringIO
 _assistant_output_buffer = StringIO()
 _assistant_original_stdout = sys.stdout
 sys.stdout = _assistant_output_buffer
-                                    `);
-                                    await runInternalPythonAsync(code);
-                                    output = await runInternalPythonAsync(`
+`;
+                            const stdoutCollect = `
 output = _assistant_output_buffer.getvalue()
 sys.stdout = _assistant_original_stdout
 del _assistant_output_buffer
 del _assistant_original_stdout
 output
-                                    `);
-                                } catch (err: any) {
-                                    try {
-                                        await runInternalPythonAsync(`
+`;
+                            const stdoutRestore = `
 if '_assistant_original_stdout' in dir():
     sys.stdout = _assistant_original_stdout
     del _assistant_original_stdout
 if '_assistant_output_buffer' in dir():
     del _assistant_output_buffer
-                                        `);
-                                    } catch {
-                                        // Best-effort stdout restore
+`;
+                            // Prefer synchronous execution inside the Rust write
+                            // guard whenever the script does not use `await`.
+                            // Because JS is single-threaded, no timers, UI edits,
+                            // or background saves can interleave while the guard
+                            // is active.
+                            const canRunSync =
+                                runInternalPythonSync !== null &&
+                                !/\bawait\b/.test(code);
+                            if (canRunSync) {
+                                return withSandboxWriteGuardSync(
+                                    workHandle,
+                                    () => {
+                                        try {
+                                            runInternalPythonSync(stdoutSetup);
+                                            runInternalPythonSync(code);
+                                            const out =
+                                                runInternalPythonSync(
+                                                    stdoutCollect
+                                                );
+                                            return out || '(no output)';
+                                        } catch (err: any) {
+                                            try {
+                                                runInternalPythonSync(
+                                                    stdoutRestore
+                                                );
+                                            } catch {
+                                                // Best-effort stdout restore
+                                            }
+                                            const pythonError =
+                                                window.sanitizePythonRuntimeError(
+                                                    err?.message
+                                                        ? String(err.message)
+                                                        : String(err)
+                                                );
+                                            throw new Error(
+                                                `Python error: ${pythonError}`
+                                            );
+                                        }
                                     }
-                                    const pythonError =
-                                        window.sanitizePythonRuntimeError(
-                                            err?.message
-                                                ? String(err.message)
-                                                : String(err)
+                                );
+                            }
+                            return withSandboxWriteGuard(
+                                workHandle,
+                                async () => {
+                                    let output = '';
+                                    try {
+                                        await runInternalPythonAsync(
+                                            stdoutSetup
                                         );
-                                    throw new Error(
-                                        `Python error: ${pythonError}`
-                                    );
+                                        await runInternalPythonAsync(code);
+                                        output =
+                                            await runInternalPythonAsync(
+                                                stdoutCollect
+                                            );
+                                    } catch (err: any) {
+                                        try {
+                                            await runInternalPythonAsync(
+                                                stdoutRestore
+                                            );
+                                        } catch {
+                                            // Best-effort stdout restore
+                                        }
+                                        const pythonError =
+                                            window.sanitizePythonRuntimeError(
+                                                err?.message
+                                                    ? String(err.message)
+                                                    : String(err)
+                                            );
+                                        throw new Error(
+                                            `Python error: ${pythonError}`
+                                        );
+                                    }
+                                    return output || '(no output)';
                                 }
-                                return output || '(no output)';
-                            })
+                            );
+                        }
                     );
                 }
 

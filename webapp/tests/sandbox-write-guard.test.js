@@ -7,7 +7,8 @@ import {
     getRustDocBackend,
     isSandboxWriteGuardActive,
     openRustDoc,
-    withSandboxWriteGuard
+    withSandboxWriteGuard,
+    withSandboxWriteGuardSync
 } from '../js/rust-doc-store';
 import { RustYrsDoc } from '../js/rust-yrs';
 
@@ -136,6 +137,40 @@ describe('Rust sandbox write guard', () => {
                     throw new Error('boom');
                 })
             ).rejects.toThrow('boom');
+            expect(isSandboxWriteGuardActive()).toBe(false);
+        } finally {
+            closeRustDoc(workHandle);
+            closeRustDoc(liveHandle);
+        }
+    });
+
+    test('withSandboxWriteGuardSync locks live handle only for synchronous execution and always releases on throw', () => {
+        const liveHandle = openRustDoc(makeTestFontData());
+        const workHandle = copyRustDoc(liveHandle);
+        try {
+            const res = withSandboxWriteGuardSync(workHandle, () => {
+                expect(isSandboxWriteGuardActive()).toBe(true);
+                expect(() => {
+                    createRustDocRootView(
+                        liveHandle
+                    ).glyphs[0].layers[0].width = 999;
+                }).toThrow(/sandbox write guard/i);
+                createRustDocRootView(workHandle).glyphs[0].layers[0].width =
+                    720;
+                return 'ok';
+            });
+            expect(res).toBe('ok');
+            expect(isSandboxWriteGuardActive()).toBe(false);
+            expect(
+                createRustDocRootView(workHandle).glyphs[0].layers[0].width
+            ).toBe(720);
+
+            expect(() =>
+                withSandboxWriteGuardSync(workHandle, () => {
+                    expect(isSandboxWriteGuardActive()).toBe(true);
+                    throw new Error('sync boom');
+                })
+            ).toThrow('sync boom');
             expect(isSandboxWriteGuardActive()).toBe(false);
         } finally {
             closeRustDoc(workHandle);

@@ -97,7 +97,7 @@ describe('Reusable FontDiff UI components', () => {
         document.body.innerHTML = '';
     });
 
-    test('renderFontDiffSummaryCard renders summary, glyph thumbnail, and triggers Inspect/Apply/Discard', () => {
+    test('renderFontDiffSummaryCard renders summary, glyph thumbnail, and triggers Inspect/Apply/Discard on unapplied cards only', () => {
         const diff = makeSampleDiff();
         const onInspect = jest.fn();
         const onApply = jest.fn();
@@ -127,12 +127,22 @@ describe('Reusable FontDiff UI components', () => {
 
         card.querySelector('.font-diff-discard-btn').click();
         expect(onDiscard).toHaveBeenCalledTimes(1);
+
+        // Undone cards never show Discard
+        const undoneCard = renderFontDiffSummaryCard({
+            diff,
+            undone: true,
+            onInspect,
+            onApply,
+            onDiscard
+        });
+        expect(undoneCard.querySelector('.font-diff-discard-btn')).toBeNull();
+        expect(undoneCard.querySelector('.font-diff-apply-btn')).not.toBeNull();
     });
 
     test('openFontDiffPanel renders tree, switches views, filters items, shows conflicts, and applies', async () => {
         const diff = makeSampleDiff();
         const onApply = jest.fn();
-        const onDiscard = jest.fn();
         const conflicts = [
             {
                 itemId: 'glyph:a',
@@ -147,8 +157,7 @@ describe('Reusable FontDiff UI components', () => {
         const mounted = openFontDiffPanel({
             diff,
             conflicts,
-            onApply,
-            onDiscard
+            onApply
         });
 
         expect(

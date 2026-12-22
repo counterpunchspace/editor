@@ -3,6 +3,8 @@ import {
     createSyntheticOperationsFromRustDocHandles,
     type SyntheticChangeOperation
 } from '../python-post-execution';
+import type { Babelfont } from '../babelfont';
+import { userspaceToDesignspace, type UserspaceLocation } from '../locations';
 import { createRustDocRootView, getRustDocBackend } from '../rust-doc-store';
 import { isPlainObject } from '../yjs-prelim';
 
@@ -75,9 +77,19 @@ export interface FontDiffSummaryCounts {
     fontInfoChanged: number;
 }
 
+/** Vertical metrics of the default station, used to draw every glyph at one scale. */
+export interface FontDiffMetrics {
+    upm: number;
+    ascender: number;
+    descender: number;
+}
+
 export interface FontDiff {
     isEmpty: boolean;
     summary: FontDiffSummaryCounts;
+    /** Default station metrics; glyph drawings are ordered default station first. */
+    metrics?: FontDiffMetrics | null;
+    defaultStationId?: string | null;
     glyphs: FontDiffGlyphItem[];
     kerning: FontDiffKerningItem[];
     features: FontDiffFeatureItem[];
@@ -163,6 +175,75 @@ function readStationNameMap(handle: number): Map<string, string> {
         map.set(m.id, label);
     }
     return map;
+}
+
+function finiteNumber(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * The default station sits at every axis default (as in babelfont's
+ * Font::default_master); a single station is always the default.
+ */
+function readDefaultStation(handle: number): Record<string, unknown> | null {
+    const rawMasters = readJsonPathFromHandle(handle, ['masters']);
+    const stations = Array.isArray(rawMasters)
+        ? rawMasters.filter(isPlainObject)
+        : [];
+    if (stations.length === 0) return null;
+    const rawAxes = readJsonPathFromHandle(handle, ['axes']);
+    const axes = (Array.isArray(rawAxes) ? rawAxes : []).filter(
+        isPlainObject
+    ) as unknown as Babelfont.Axis[];
+    if (axes.length === 0) return stations[0]!;
+    let defaults: Record<string, number>;
+    try {
+        defaults = userspaceToDesignspace(
+            Object.fromEntries(
+                axes.map((axis) => [axis.tag, axis.default ?? 0])
+            ) as UserspaceLocation,
+            axes
+        ) as Record<string, number>;
+    } catch {
+        return stations[0]!;
+    }
+    return (
+        stations.find((station) => {
+            const loc = isPlainObject(station.location) ? station.location : {};
+            return axes.every(
+                (axis) =>
+                    (finiteNumber(loc[axis.tag]) ?? 0) ===
+                    (defaults[axis.tag] ?? 0)
+            );
+        }) ?? stations[0]!
+    );
+}
+
+/** Same metrics the glyph overview tiles use (`GlyphOverviewView.updateRenderMetrics`). */
+function readDiffMetrics(
+    handle: number,
+    defaultStation: Record<string, unknown> | null
+): FontDiffMetrics {
+    const upm = finiteNumber(readJsonPathFromHandle(handle, ['upm'])) || 1000;
+    const fallbackAscender = upm * 0.8;
+    const fallbackDescender = -(upm * 0.2);
+    const metrics = isPlainObject(defaultStation?.metrics)
+        ? defaultStation.metrics
+        : {};
+    let ascender =
+        finiteNumber(metrics.Ascender) ??
+        finiteNumber(metrics.ascender) ??
+        fallbackAscender;
+    let descender =
+        finiteNumber(metrics.Descender) ??
+        finiteNumber(metrics.descender) ??
+        fallbackDescender;
+    const height = ascender - descender;
+    if (!(height >= upm * 0.5 && height <= upm * 2)) {
+        ascender = fallbackAscender;
+        descender = fallbackDescender;
+    }
+    return { upm, ascender, descender };
 }
 
 function extractStationId(
@@ -593,6 +674,10 @@ export function computeFontDiff(
         ...readStationNameMap(beforeHandle),
         ...readStationNameMap(afterHandle)
     ]);
+    const defaultStation = readDefaultStation(afterHandle);
+    const defaultStationId =
+        typeof defaultStation?.id === 'string' ? defaultStation.id : null;
+    const metrics = readDiffMetrics(afterHandle, defaultStation);
 
     const glyphOpsByName = new Map<
         string,
@@ -834,6 +919,19 @@ export function computeFontDiff(
             });
         }
 
+        if (defaultStationId) {
+            const isDefault = (d: FontDiffDrawingSnapshot) =>
+                d.stationId === defaultStationId &&
+                d.drawingId === defaultStationId;
+            const isAtDefault = (d: FontDiffDrawingSnapshot) =>
+                d.stationId === defaultStationId;
+            drawings.sort(
+                (a, b) =>
+                    Number(isDefault(b)) - Number(isDefault(a)) ||
+                    Number(isAtDefault(b)) - Number(isAtDefault(a))
+            );
+        }
+
         glyphs.push({
             id: `glyph:${name}`,
             name,
@@ -848,6 +946,8 @@ export function computeFontDiff(
 
     return {
         isEmpty: false,
+        metrics,
+        defaultStationId,
         summary: {
             totalOperations: operations.length,
             glyphsAdded,

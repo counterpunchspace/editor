@@ -411,6 +411,18 @@ export function isSandboxWriteGuardActive(): boolean {
     }
 }
 
+export function withSandboxWriteGuardSync<T>(
+    allowedHandle: number,
+    fn: () => T
+): T {
+    const release = enterSandboxWriteGuard(allowedHandle);
+    try {
+        return fn();
+    } finally {
+        release();
+    }
+}
+
 export async function withSandboxWriteGuard<T>(
     allowedHandle: number,
     fn: () => Promise<T> | T

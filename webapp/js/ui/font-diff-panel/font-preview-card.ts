@@ -126,11 +126,9 @@ export function renderFontPreviewCard(
 
     const render = () => {
         card.innerHTML = `
-            <div class="font-diff-summary-title-row">
+            <div class="font-diff-summary-header">
                 <span class="font-diff-summary-title">${escapeHtml(options.caption || 'Font preview')}</span>
-                <div class="font-preview-card-controls">
-                    ${options.hasBeforeAfter ? renderViewSwitcherHtml(view) : ''}
-                </div>
+                ${options.hasBeforeAfter ? `<div class="font-preview-card-controls">${renderViewSwitcherHtml(view)}</div>` : ''}
             </div>
             <div class="font-preview-card-stage" role="button" tabindex="0" title="Click to enlarge" aria-label="${escapeHtml(`Enlarge ${options.caption || 'Font preview'}`)}">
                 ${renderSvgStageHtml(options.svg, options.beforeSvg, view, options.hasBeforeAfter)}

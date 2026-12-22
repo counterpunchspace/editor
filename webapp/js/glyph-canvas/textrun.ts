@@ -6,6 +6,7 @@
 // - selection handling
 
 import { Logger } from '../logger';
+import { isSandboxWriteGuardActive } from '../rust-doc-store';
 import { isViewFocused } from '../undo-redo-context';
 import {
     emitCallbacks,
@@ -2359,6 +2360,18 @@ export class TextRunEditor {
 
     // Save text buffer to font.format_specific
     async saveTextBufferToFont() {
+        // Defer background persistence if an async sandboxed Assistant script
+        // is momentarily holding the Rust sandbox write guard.
+        if (isSandboxWriteGuardActive()) {
+            if (this.saveTextBufferToFontTimer) {
+                clearTimeout(this.saveTextBufferToFontTimer);
+            }
+            this.saveTextBufferToFontTimer = setTimeout(() => {
+                this.saveTextBufferToFontTimer = null;
+                this.saveTextBufferToFont();
+            }, 250);
+            return;
+        }
         const textToSave = this.textBuffer || '';
         const appId = window.APP_SETTINGS?.APP_ID;
         const key = `${appId}.display_string`;

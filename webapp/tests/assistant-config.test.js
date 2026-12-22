@@ -23,22 +23,17 @@ describe('assistant configuration', () => {
         expect(tool.function.description).not.toContain('Pyodide');
     });
 
-    test('directs users to enable font editing from the Assistant title bar', () => {
+    test('lets the Assistant edit without knowing whether its edits are staged', () => {
         expect(ASSISTANT_SYSTEM_PROMPT).toContain(
-            'enable editing with the pen button in the Assistant title bar'
+            'the editor automatically applies them or stages them for user review'
         );
         expect(ASSISTANT_SYSTEM_PROMPT).toContain(
-            'before sending a new prompt'
+            'you do not need to refuse font edits or ask the user to toggle editing'
         );
+        expect(ASSISTANT_SYSTEM_PROMPT).not.toContain('pen button');
     });
 
-    test('allows Python inspection while Assistant font editing is disabled', () => {
-        expect(ASSISTANT_SYSTEM_PROMPT).toContain(
-            'inspect the font, including with execute_python_code'
-        );
-        expect(ASSISTANT_SYSTEM_PROMPT).toContain(
-            'Do not use Python or any other tool to modify font data.'
-        );
+    test('keeps Python inspection guidance', () => {
         expect(ASSISTANT_SYSTEM_PROMPT).not.toContain(
             'must not modify font data or run execute_python_code'
         );

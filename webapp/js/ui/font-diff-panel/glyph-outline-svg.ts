@@ -151,6 +151,73 @@ export function shapesToSvgPathData(shapes: readonly unknown[]): {
 
 export type GlyphDiffRenderMode = 'overlay' | 'after' | 'before';
 
+/** Tile size of diff glyph tiles; matches `--tile-width/height` in font-diff-panel.css. */
+export const FONT_DIFF_TILE_WIDTH = 56;
+export const FONT_DIFF_TILE_HEIGHT = 72;
+
+/**
+ * One glyph tile drawn exactly like a Glyph Overview tile
+ * (`computeTileVerticalLayout` in glyph-tile-renderer-fast.ts): the scale
+ * comes from the font’s vertical metrics, not the glyph’s bounds, so every
+ * tile shows its glyph at the same size. Horizontally centered on the ink.
+ */
+export function renderGlyphTileSvg(options: {
+    shapes: readonly unknown[];
+    width: number | null;
+    metrics: { upm: number; ascender: number; descender: number } | null;
+    tileWidth?: number;
+    tileHeight?: number;
+}): string {
+    const w = options.tileWidth ?? FONT_DIFF_TILE_WIDTH;
+    const h = options.tileHeight ?? FONT_DIFF_TILE_HEIGHT;
+    const upm = options.metrics?.upm || 1000;
+    const ascender = options.metrics?.ascender ?? upm * 0.75;
+    const descender = options.metrics?.descender ?? -(upm * 0.25);
+    const metricsHeight = ascender - descender || upm;
+    const labelHeight = Math.max(8, h * 0.16);
+    const padding = 2;
+    const scale = ((h - labelHeight - padding * 2) / metricsHeight) * 0.7;
+    const offsetY = padding + ascender * scale + h * 0.2;
+
+    const isDark = isDarkThemeActive();
+    const outlineEditor = APP_SETTINGS.OUTLINE_EDITOR;
+    const canvasColors = isDark
+        ? outlineEditor.COLORS_DARK
+        : outlineEditor.COLORS_LIGHT;
+    const pathColor = isDark
+        ? outlineEditor.GLYPH_OVERVIEW_COLORS_DARK.PATH
+        : outlineEditor.GLYPH_OVERVIEW_COLORS_LIGHT.PATH;
+
+    const all = shapesToSvgPathData(options.shapes);
+    const centerX = all.hasPaths
+        ? (all.minX + all.maxX) / 2
+        : (options.width ?? upm * 0.5) / 2;
+    const offsetX = w / 2 - centerX * scale;
+
+    const byKind: Record<DiffFillKind, unknown[]> = {
+        path: [],
+        manual: [],
+        auto: []
+    };
+    for (const s of options.shapes) byKind[readFillKind(s)].push(s);
+    const paths: string[] = [];
+    for (const kind of ['path', 'manual', 'auto'] as DiffFillKind[]) {
+        if (byKind[kind].length === 0) continue;
+        const pd = shapesToSvgPathData(byKind[kind]);
+        if (!pd.hasPaths) continue;
+        const fill =
+            kind === 'auto'
+                ? canvasColors.COMPONENT_FILL_AUTO_NORMAL
+                : kind === 'manual'
+                  ? canvasColors.COMPONENT_FILL_NORMAL
+                  : pathColor;
+        paths.push(
+            `<path class="font-diff-overview-path font-diff-kind-${kind}" d="${pd.d}" fill="${fill}" />`
+        );
+    }
+    return `<svg class="font-diff-tile-svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true"><g transform="translate(${fmt(offsetX)} ${fmt(offsetY)}) scale(${fmt(scale)})">${paths.join('')}</g></svg>`;
+}
+
 export function renderGlyphDiffSvg(options: {
     beforeShapes: readonly unknown[];
     afterShapes: readonly unknown[];

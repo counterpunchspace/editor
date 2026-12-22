@@ -13,6 +13,7 @@ import { mountModalOverlay, type MountedModalOverlay } from '../confirm-dialog';
 import { escapeHtml } from '../escape-html';
 import {
     renderGlyphDiffSvg,
+    renderGlyphTileSvg,
     type GlyphDiffRenderMode
 } from './glyph-outline-svg';
 
@@ -120,27 +121,29 @@ export function renderFontDiffSummaryCard(
               ? `<span class="font-diff-status font-diff-status-conflict">${conflicts.length} ${conflicts.length === 1 ? 'conflict' : 'conflicts'}</span>`
               : '';
 
-    const previewGlyphs = diff.glyphs.slice(0, 6);
+    const previewGlyphs = diff.glyphs.slice(0, 8);
+    const metrics = diff.metrics ?? null;
     const thumbnailsHtml =
         previewGlyphs.length > 0
             ? `<div class="font-diff-thumb-strip">${previewGlyphs
                   .map((g) => {
+                      // Drawings come default station first.
                       const d = g.drawings[0];
+                      const removed = g.kind === 'removed';
                       const svg = d
-                          ? renderGlyphDiffSvg({
-                                beforeShapes: d.beforeShapes,
-                                afterShapes: d.afterShapes,
-                                beforeWidth: d.beforeWidth,
-                                afterWidth: d.afterWidth,
-                                mode: g.kind === 'removed' ? 'before' : 'after',
-                                compact: true
+                          ? renderGlyphTileSvg({
+                                shapes: removed
+                                    ? d.beforeShapes
+                                    : d.afterShapes,
+                                width: removed ? d.beforeWidth : d.afterWidth,
+                                metrics
                             })
                           : '';
-                      return `<button type="button" class="glyph-tile font-diff-thumb-chip" data-glyph-item-id="${escapeHtml(g.id)}" title="${escapeHtml(g.name)}"><span class="font-diff-tile-canvas">${svg}</span><span class="glyph-tile-label">${escapeHtml(g.name)}</span></button>`;
+                      return `<button type="button" class="glyph-tile font-diff-thumb-chip" data-glyph-item-id="${escapeHtml(g.id)}" title="${escapeHtml(g.name)}">${svg}<span class="glyph-tile-label">${escapeHtml(g.name)}</span></button>`;
                   })
                   .join('')}${
                   diff.glyphs.length > previewGlyphs.length
-                      ? `<span class="font-diff-thumb-more">+${diff.glyphs.length - previewGlyphs.length}</span>`
+                      ? `<button type="button" class="glyph-tile font-diff-thumb-more">+${diff.glyphs.length - previewGlyphs.length}</button>`
                       : ''
               }</div>`
             : '';
@@ -157,7 +160,7 @@ export function renderFontDiffSummaryCard(
                 : ''
         }
         ${
-            options.onDiscard && !actionDisabled
+            options.onDiscard && !actionDisabled && !options.undone
                 ? '<button type="button" class="dialog-button font-diff-discard-btn">Discard</button>'
                 : ''
         }
@@ -170,17 +173,21 @@ export function renderFontDiffSummaryCard(
 
     card.innerHTML = `
         <div class="font-diff-summary-header">
-            <div class="font-diff-summary-title-row">
-                <span class="font-diff-summary-title">${escapeHtml(title)}</span>
-                ${statusBadge}
-            </div>
-            <div class="font-diff-summary-text">${escapeHtml(summaryText)}</div>
+            <span class="font-diff-summary-title">${escapeHtml(title)}</span>
+            <span class="font-diff-summary-text">${escapeHtml(summaryText)}</span>
+            ${statusBadge}
         </div>
         ${thumbnailsHtml}
         ${actionsHtml}
     `;
 
     card.querySelector('.font-diff-inspect-btn')?.addEventListener(
+        'click',
+        () => {
+            options.onInspect();
+        }
+    );
+    card.querySelector('.font-diff-thumb-more')?.addEventListener(
         'click',
         () => {
             options.onInspect();
@@ -300,6 +307,7 @@ export function openFontDiffPanel(
                     <span class="material-symbols-outlined">close</span>
                 </button>
             </div>
+            <div class="font-diff-modal-content">
             ${
                 hasConflicts
                     ? `<div class="font-diff-conflict-banner">
@@ -310,27 +318,24 @@ export function openFontDiffPanel(
             }
             <div class="font-diff-modal-body">
                 <aside class="font-diff-sidebar">
-                    <input type="search" class="dialog-input font-diff-filter-input" placeholder="Filter changes…" aria-label="Filter changes" />
+                    <input type="search" class="font-diff-filter-input" placeholder="Filter changes…" aria-label="Filter changes" />
                     <div class="font-diff-tree"></div>
                 </aside>
                 <section class="font-diff-detail"></section>
             </div>
+            </div>
             <div class="font-diff-modal-footer">
-                <div class="font-diff-footer-left">
-                    ${
-                        options.onDiscard
-                            ? '<button type="button" class="dialog-button dialog-button-danger font-diff-panel-discard-btn">Discard</button>'
-                            : ''
-                    }
-                </div>
-                <div class="font-diff-footer-right">
-                    <button type="button" class="dialog-button font-diff-panel-cancel-btn">Close</button>
-                    ${
-                        options.onApply
-                            ? `<button type="button" class="dialog-button dialog-button-primary font-diff-panel-apply-btn">${escapeHtml(applyLabel)}</button>`
-                            : ''
-                    }
-                </div>
+                ${
+                    options.onDiscard
+                        ? '<button type="button" class="dialog-button dialog-button-danger font-diff-panel-discard-btn">Discard</button>'
+                        : ''
+                }
+                <button type="button" class="dialog-button font-diff-panel-cancel-btn">Close</button>
+                ${
+                    options.onApply
+                        ? `<button type="button" class="dialog-button dialog-button-primary font-diff-panel-apply-btn">${escapeHtml(applyLabel)}</button>`
+                        : ''
+                }
             </div>
         </div>
     `;
@@ -374,7 +379,7 @@ export function openFontDiffPanel(
             if (groupItems.length === 0) continue;
             htmlParts.push(
                 `<div class="font-diff-tree-group">
-                    <div class="font-diff-tree-group-title">${group.title} (${groupItems.length})</div>
+                    <div class="font-diff-tree-group-title">${group.title} <span class="font-diff-tree-group-count">${groupItems.length}</span></div>
                     ${groupItems
                         .map((entry) => {
                             const active =
@@ -387,7 +392,7 @@ export function openFontDiffPanel(
                                     : '';
                             return `<button type="button" class="font-diff-tree-item${active}" data-entry-id="${escapeHtml(entry.id)}">
                                 <span class="font-diff-tree-label">${escapeHtml(entry.label)}</span>
-                                <span class="font-diff-tree-meta">${conflictDot}${kindBadgeHtml(entry.kind)}</span>
+                                <span class="font-diff-tree-meta">${conflictDot}${entry.kind === 'modified' ? '' : kindBadgeHtml(entry.kind)}</span>
                             </button>`;
                         })
                         .join('')}
@@ -447,13 +452,16 @@ export function openFontDiffPanel(
                     )
                     .join('')}
             </div>`;
-            const widthMeta = drawing
-                ? `Width: ${drawing.beforeWidth ?? '—'} → ${drawing.afterWidth ?? '—'}${
-                      drawing.beforeWidth != null && drawing.afterWidth != null
-                          ? ` (${drawing.afterWidth - drawing.beforeWidth >= 0 ? '+' : ''}${drawing.afterWidth - drawing.beforeWidth})`
-                          : ''
-                  }`
-                : '';
+            const widthMeta = !drawing
+                ? ''
+                : drawing.beforeWidth === drawing.afterWidth
+                  ? `Width: ${drawing.afterWidth ?? '—'}`
+                  : `Width: ${drawing.beforeWidth ?? '—'} → ${drawing.afterWidth ?? '—'}${
+                        drawing.beforeWidth != null &&
+                        drawing.afterWidth != null
+                            ? ` (${drawing.afterWidth - drawing.beforeWidth >= 0 ? '+' : ''}${drawing.afterWidth - drawing.beforeWidth})`
+                            : ''
+                    }`;
             const svgHtml = drawing
                 ? renderGlyphDiffSvg({
                       beforeShapes: drawing.beforeShapes,
@@ -475,18 +483,20 @@ export function openFontDiffPanel(
                     <h4>${escapeHtml(g.name)} ${kindBadgeHtml(g.kind)}</h4>
                     ${modeTabs}
                 </div>
-                ${conflictNote}
                 ${stationTabs}
-                <div class="font-diff-glyph-stage">${svgHtml}</div>
-                <div class="font-diff-metrics-bar">
-                    <span>${escapeHtml(widthMeta)}</span>
-                    ${
-                        drawing && drawing.changedFields.length > 0
-                            ? `<span>Changed: ${escapeHtml(drawing.changedFields.join(', '))}</span>`
-                            : ''
-                    }
+                <div class="font-diff-detail-panel">
+                    ${conflictNote}
+                    <div class="font-diff-glyph-stage">${svgHtml}</div>
+                    <div class="font-diff-metrics-bar">
+                        <span>${escapeHtml(widthMeta)}</span>
+                        ${
+                            drawing && drawing.changedFields.length > 0
+                                ? `<span>Changed: ${escapeHtml(drawing.changedFields.join(', '))}</span>`
+                                : ''
+                        }
+                    </div>
+                    ${propsHtml}
                 </div>
-                ${propsHtml}
             `;
 
             detailEl
@@ -522,6 +532,7 @@ export function openFontDiffPanel(
                 <div class="font-diff-detail-header">
                     <h4>${escapeHtml(entry.label)} ${kindBadgeHtml(k.kind)}</h4>
                 </div>
+                <div class="font-diff-detail-panel">
                 ${conflictNote}
                 <table class="font-diff-table">
                     <thead>
@@ -536,6 +547,7 @@ export function openFontDiffPanel(
                         </tr>
                     </tbody>
                 </table>
+                </div>
             `;
             return;
         }
@@ -560,8 +572,10 @@ export function openFontDiffPanel(
                 <div class="font-diff-detail-header">
                     <h4>${escapeHtml(f.section)}: ${escapeHtml(f.tag)} ${kindBadgeHtml(f.kind)}</h4>
                 </div>
+                <div class="font-diff-detail-panel">
                 ${conflictNote}
                 <div class="font-diff-code-viewer">${rowsHtml}</div>
+                </div>
             `;
             return;
         }
@@ -571,6 +585,7 @@ export function openFontDiffPanel(
             <div class="font-diff-detail-header">
                 <h4>${escapeHtml(p.label)} ${kindBadgeHtml(p.kind)}</h4>
             </div>
+            <div class="font-diff-detail-panel">
             ${conflictNote}
             <div class="font-diff-kv-grid">
                 <div class="font-diff-kv-col">
@@ -581,6 +596,7 @@ export function openFontDiffPanel(
                     <div class="font-diff-kv-label">After</div>
                     <pre class="font-diff-pre">${escapeHtml(formatJsonPreview(p.afterValue))}</pre>
                 </div>
+            </div>
             </div>
         `;
     };
