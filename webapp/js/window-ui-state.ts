@@ -31,6 +31,7 @@ export type WindowUiState = {
     historyUnreachable: boolean;
     guides: boolean;
     metrics: boolean;
+    deltas: boolean;
     preview: PreviewArea;
     plugins: CanvasPluginRecord[];
     /** Params for plugins that are off. Persisted, but not in the enabled set. */
@@ -59,6 +60,7 @@ function extrasDefaults(): WindowUiExtras {
         historyUnreachable: false,
         guides: false,
         metrics: false,
+        deltas: false,
         preview: 'small',
         plugins: [],
         disabledPlugins: [],
@@ -415,7 +417,12 @@ function parseIntTuple(raw: string, length: number): number[] {
     return parts.slice(0, length);
 }
 
-const OPT_IN_BOOL_FLAGS = ['historyUnreachable', 'guides', 'metrics'] as const;
+const OPT_IN_BOOL_FLAGS = [
+    'historyUnreachable',
+    'guides',
+    'metrics',
+    'deltas'
+] as const;
 
 export function encodeWindowUi(ui: WindowUiState): string {
     const parts = [
@@ -823,6 +830,11 @@ export const isShowAllMetricsEnabled = (): boolean =>
 export const setShowAllMetricsEnabled = (enabled: boolean): void =>
     mutate({ metrics: enabled });
 
+export const isInterpolationDeltasVisible = (): boolean =>
+    ensureWindowUiLoaded().deltas;
+export const setInterpolationDeltasVisible = (enabled: boolean): void =>
+    mutate({ deltas: enabled });
+
 export const getPreviewArea = (): PreviewArea => ensureWindowUiLoaded().preview;
 export const setPreviewAreaPreference = (area: PreviewArea): void =>
     mutate({ preview: parsePreviewArea(area) });
@@ -956,6 +968,17 @@ export function setShowAllMetricsPref(enabled: boolean): void {
 export function toggleShowAllMetricsEnabled(): boolean {
     const next = !isShowAllMetricsEnabled();
     setShowAllMetricsPref(next);
+    return next;
+}
+export function setInterpolationDeltasPref(enabled: boolean): void {
+    setInterpolationDeltasVisible(enabled);
+    window.dispatchEvent(
+        new CustomEvent('interpolationDeltasChanged', { detail: { enabled } })
+    );
+}
+export function toggleInterpolationDeltasVisible(): boolean {
+    const next = !isInterpolationDeltasVisible();
+    setInterpolationDeltasPref(next);
     return next;
 }
 export { isOverviewFollowEnabled as isOverviewFollowStackScrollEnabled };

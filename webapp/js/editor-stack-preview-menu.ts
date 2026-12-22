@@ -7,9 +7,11 @@ import {
 } from './tippy-utils';
 import {
     getPreviewArea,
+    isInterpolationDeltasVisible,
     isOverviewFollowStackScrollEnabled,
     isShowAllMetricsEnabled,
     setPreviewArea,
+    toggleInterpolationDeltasVisible,
     toggleOverviewFollowStackScrollEnabled,
     toggleShowAllMetricsEnabled,
     type PreviewArea
@@ -62,6 +64,10 @@ export function createStackPreviewMenuHtml(): string {
     const followStackCheckmark = followStackScroll ? 'check' : '';
     const showAllMetrics = isShowAllMetricsEnabled();
     const showAllMetricsCheckmark = showAllMetrics ? 'check' : '';
+    const interpolationDeltasVisible = isInterpolationDeltasVisible();
+    const interpolationDeltasCheckmark = interpolationDeltasVisible
+        ? 'check'
+        : '';
     const nodeSnapping = isNodeSnappingEnabled();
     const nodeSnappingCheckmark = nodeSnapping ? 'check' : '';
     const previewArea = getPreviewArea();
@@ -114,6 +120,10 @@ export function createStackPreviewMenuHtml(): string {
             <div class="plugin-menu-item${viewMenuItemClass(isEditMode)}" data-action="toggle-show-all-metrics" role="menuitemcheckbox" aria-checked="${showAllMetrics}"${viewMenuItemDisabledAttr(isEditMode)} tabindex="-1">
                 <span class="plugin-menu-check material-symbols-outlined${showAllMetrics ? '' : ' empty'}">${showAllMetricsCheckmark}</span>
                 <span>Show All Metrics</span>
+            </div>
+            <div class="plugin-menu-item${viewMenuItemClass(isEditMode)}" data-action="toggle-interpolation-deltas" role="menuitemcheckbox" aria-checked="${interpolationDeltasVisible}"${viewMenuItemDisabledAttr(isEditMode)} tabindex="-1">
+                <span class="plugin-menu-check material-symbols-outlined${interpolationDeltasVisible ? '' : ' empty'}">${interpolationDeltasCheckmark}</span>
+                <span>Interpolation Deltas</span>
             </div>
             <div class="plugin-menu-item${viewMenuItemClass(isEditMode)}" data-action="toggle-node-snapping" role="menuitemcheckbox" aria-checked="${nodeSnapping}"${viewMenuItemDisabledAttr(isEditMode)} tabindex="-1">
                 <span class="plugin-menu-check material-symbols-outlined${nodeSnapping ? '' : ' empty'}">${nodeSnappingCheckmark}</span>
@@ -241,6 +251,10 @@ function initEditorStackPreviewMenu(): void {
                     toggleShowAllMetricsEnabled();
                     window.glyphCanvas?.render();
                     refreshStackPreviewMenuContent();
+                } else if (action === 'toggle-interpolation-deltas') {
+                    toggleInterpolationDeltasVisible();
+                    window.glyphCanvas?.render();
+                    refreshStackPreviewMenuContent();
                 } else if (action === 'toggle-node-snapping') {
                     toggleNodeSnappingEnabled();
                     window.glyphCanvas?.render();
@@ -299,6 +313,11 @@ function initEditorStackPreviewMenu(): void {
     });
 
     window.addEventListener('showAllMetricsChanged', () => {
+        refreshStackPreviewMenuContent();
+        window.glyphCanvas?.render();
+    });
+
+    window.addEventListener('interpolationDeltasChanged', () => {
         refreshStackPreviewMenuContent();
         window.glyphCanvas?.render();
     });

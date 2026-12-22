@@ -115,12 +115,23 @@ import {
     getAdditionalDrawableMetricLineEntries,
     getCoreDrawableMetricLineEntries,
     getCoreVerticalMetricValues,
+    getLowestVisibleVerticalMetricValue,
     getMetricOvershootBands,
     getVisibleVerticalMetricValues,
     type MetricLineEntry,
     type MetricLineFamily
 } from './vertical-metrics';
-import { getPreviewArea, isShowAllMetricsEnabled } from '../window-ui-state';
+import {
+    getPreviewArea,
+    isInterpolationDeltasVisible,
+    isShowAllMetricsEnabled
+} from '../window-ui-state';
+import { userspaceToDesignspace, type DesignspaceLocation } from '../locations';
+import {
+    computeGlyphInterpolationDeltas,
+    normalizeDesignspaceLocation,
+    type DeltaTrail
+} from './interpolation-deltas';
 import type { Babelfont } from '../babelfont';
 
 const DUPLICATE_NODE_WARNING_COLOR = '#ff3b30';
@@ -4316,6 +4327,7 @@ export class GlyphCanvasRenderer {
                 });
             }
         }
+        this.drawInterpolationDeltas(currentDrawingData, invScale, isDarkTheme);
         // Draw anchors
         // Skip drawing anchors if zoom is under minimum threshold
         // or if showing interpolated data (non-editable)
@@ -4526,6 +4538,319 @@ export class GlyphCanvasRenderer {
         this.ctx.translate(x, y);
         this.drawOutlineGuides(visibleGuides, invScale, isDarkTheme, 'handles');
         this.ctx.restore();
+    }
+    private drawDeltaVectorChain(
+        startX: number,
+        startY: number,
+        trail: DeltaTrail,
+        color: string,
+        invScale: number,
+        options: {
+            headLenPx: number;
+            headHalfWPx: number;
+            minLenForHeadPx: number;
+            finalEndPadPx: number;
+            lineWidthPx: number;
+            originRadiusPx: number;
+        }
+    ): { endX: number; endY: number } {
+        const headLen = options.headLenPx * invScale;
+        const headHalfW = options.headHalfWPx * invScale;
+        const minLenForHead = options.minLenForHeadPx * invScale;
+        const finalEndPad = options.finalEndPadPx * invScale;
+        const minSegLen = 0.5 * invScale;
+
+        const active = trail.segments.filter(
+            (seg) => Math.hypot(seg.dx, seg.dy) >= minSegLen
+        );
+        if (active.length === 0) {
+            return { endX: startX, endY: startY };
+        }
+
+        this.ctx.save();
+        this.ctx.strokeStyle = color;
+        this.ctx.fillStyle = color;
+        this.ctx.lineWidth = options.lineWidthPx * invScale;
+        this.ctx.lineCap = 'round';
+        this.ctx.lineJoin = 'round';
+
+        // Small origin dot at the default drawing's position
+        this.ctx.beginPath();
+        this.ctx.arc(
+            startX,
+            startY,
+            options.originRadiusPx * invScale,
+            0,
+            Math.PI * 2
+        );
+        this.ctx.fill();
+
+        let cx = startX;
+        let cy = startY;
+
+        for (let i = 0; i < active.length; i++) {
+            const { dx, dy } = active[i];
+            const nx = cx + dx;
+            const ny = cy + dy;
+            const len = Math.hypot(dx, dy);
+            const ux = dx / len;
+            const uy = dy / len;
+            const px = -uy;
+            const py = ux;
+
+            const isLast = i === active.length - 1;
+            const endPad = isLast ? Math.min(finalEndPad, len * 0.45) : 0;
+            const tipX = nx - ux * endPad;
+            const tipY = ny - uy * endPad;
+            const visibleLen = len - endPad;
+
+            const drawHead = visibleLen >= minLenForHead;
+            const lineEndX = drawHead ? tipX - ux * (headLen * 0.75) : tipX;
+            const lineEndY = drawHead ? tipY - uy * (headLen * 0.75) : tipY;
+
+            this.ctx.beginPath();
+            this.ctx.moveTo(cx, cy);
+            this.ctx.lineTo(lineEndX, lineEndY);
+            this.ctx.stroke();
+
+            if (drawHead) {
+                const backX = tipX - ux * headLen;
+                const backY = tipY - uy * headLen;
+                this.ctx.beginPath();
+                this.ctx.moveTo(tipX, tipY);
+                this.ctx.lineTo(backX + px * headHalfW, backY + py * headHalfW);
+                this.ctx.lineTo(backX - px * headHalfW, backY - py * headHalfW);
+                this.ctx.closePath();
+                this.ctx.fill();
+            }
+
+            cx = nx;
+            cy = ny;
+        }
+
+        this.ctx.restore();
+        return { endX: cx, endY: cy };
+    }
+    private drawInterpolationDeltas(
+        currentDrawingData: Babelfont.Layer,
+        invScale: number,
+        isDarkTheme: boolean
+    ): void {
+        if (!isInterpolationDeltasVisible()) return;
+        const outlineEditor = this.glyphCanvas.outlineEditor;
+        if (
+            outlineEditor.isPreviewMode ||
+            outlineEditor.isEditingBackgroundDrawing()
+        ) {
+            return;
+        }
+        if (
+            this.viewportManager.scale <
+            APP_SETTINGS.OUTLINE_EDITOR.MIN_ZOOM_FOR_HANDLES
+        ) {
+            return;
+        }
+
+        const fontModel = window.currentFontModel;
+        if (!fontModel?.axes?.length || !fontModel.stations?.length) {
+            return;
+        }
+        const glyphName = this.placeholderGlyphName();
+        const glyph = glyphName ? fontModel.findGlyph(glyphName) : null;
+        if (!glyph?.drawings?.length || glyph.drawings.length < 2) {
+            return;
+        }
+
+        const isInterpolated = outlineEditor.isPaintingInterpolatedPreview();
+        const activeDrawingId =
+            currentDrawingData.id ||
+            (!outlineEditor.isEditingComponent()
+                ? outlineEditor.selectedDrawingId
+                : null);
+
+        let currentDesignLoc: DesignspaceLocation;
+        if (isInterpolated) {
+            currentDesignLoc = userspaceToDesignspace(
+                outlineEditor.getCurrentUserspaceLocation(),
+                fontModel.axes
+            );
+        } else {
+            const activeDrawing = activeDrawingId
+                ? glyph.drawings.find((d) => d.id === activeDrawingId)
+                : null;
+            const activeStationId =
+                activeDrawing?.station?.type === 'DefaultForMaster'
+                    ? activeDrawing.station.master
+                    : null;
+            const activeStation = activeStationId
+                ? fontModel.findStation(activeStationId)
+                : null;
+            if (activeStation?.location) {
+                currentDesignLoc = activeStation.location;
+            } else if (
+                activeDrawing?.location &&
+                Object.keys(activeDrawing.location).length > 0
+            ) {
+                currentDesignLoc = activeDrawing.location;
+            } else {
+                currentDesignLoc = userspaceToDesignspace(
+                    outlineEditor.getCurrentUserspaceLocation(),
+                    fontModel.axes
+                );
+            }
+        }
+
+        const currentNormalizedLocation = normalizeDesignspaceLocation(
+            currentDesignLoc,
+            fontModel.axes
+        );
+
+        const liveOverride =
+            !isInterpolated && activeDrawingId
+                ? {
+                      drawingId: activeDrawingId,
+                      drawingData: currentDrawingData,
+                      widthOverride: outlineEditor.isEditingComponent()
+                          ? null
+                          : outlineEditor.getLiveSidebearingOverlayWidth()
+                  }
+                : null;
+
+        const deltas = computeGlyphInterpolationDeltas({
+            axes: fontModel.axes,
+            stations: fontModel.stations,
+            drawings: glyph.drawings,
+            currentNormalizedLocation,
+            liveOverride
+        });
+        if (!deltas) return;
+
+        const colors = this.getOutlineEditorColors(isDarkTheme);
+        const onCurveColor = withColorAlpha(
+            colors.NODE_NORMAL,
+            isDarkTheme ? 0.34 : 0.36
+        );
+        const offCurveColor = withColorAlpha(colors.CONTROL_POINT_STROKE, 0.24);
+        const anchorColor = withColorAlpha(colors.ANCHOR_STROKE, 0.42);
+        const componentColor = withColorAlpha(
+            colors.COMPONENT_FILL_SELECTED,
+            0.44
+        );
+        const widthColor = withColorAlpha(
+            this.getSidebearingAccentColors().right,
+            isDarkTheme ? 0.44 : 0.46
+        );
+
+        const offCurveOpts = {
+            headLenPx: 4.5,
+            headHalfWPx: 2.1,
+            minLenForHeadPx: 9,
+            finalEndPadPx: 4,
+            lineWidthPx: 1,
+            originRadiusPx: 1.2
+        };
+        const onCurveOpts = {
+            headLenPx: 5.5,
+            headHalfWPx: 2.5,
+            minLenForHeadPx: 10,
+            finalEndPadPx: 5.5,
+            lineWidthPx: 1,
+            originRadiusPx: 1.5
+        };
+        const anchorOpts = {
+            headLenPx: 5.5,
+            headHalfWPx: 2.6,
+            minLenForHeadPx: 10,
+            finalEndPadPx: 6,
+            lineWidthPx: 1.1,
+            originRadiusPx: 1.6
+        };
+
+        // 1. Off-curve control points underneath
+        for (const node of deltas.nodes) {
+            if (!node.isOffCurve) continue;
+            this.drawDeltaVectorChain(
+                node.originX,
+                node.originY,
+                node,
+                offCurveColor,
+                invScale,
+                offCurveOpts
+            );
+        }
+
+        // 2. On-curve nodes
+        for (const node of deltas.nodes) {
+            if (node.isOffCurve) continue;
+            this.drawDeltaVectorChain(
+                node.originX,
+                node.originY,
+                node,
+                onCurveColor,
+                invScale,
+                onCurveOpts
+            );
+        }
+
+        // 3. Component reference points
+        for (const comp of deltas.components) {
+            const { endX, endY } = this.drawDeltaVectorChain(
+                comp.originX,
+                comp.originY,
+                comp,
+                componentColor,
+                invScale,
+                {
+                    ...anchorOpts,
+                    finalEndPadPx: 5
+                }
+            );
+            // Small faint crosshair at current component reference point
+            const crossHalf = 3.5 * invScale;
+            this.ctx.save();
+            this.ctx.strokeStyle = componentColor;
+            this.ctx.lineWidth = 1.1 * invScale;
+            this.ctx.beginPath();
+            this.ctx.moveTo(endX - crossHalf, endY);
+            this.ctx.lineTo(endX + crossHalf, endY);
+            this.ctx.moveTo(endX, endY - crossHalf);
+            this.ctx.lineTo(endX, endY + crossHalf);
+            this.ctx.stroke();
+            this.ctx.restore();
+        }
+
+        // 4. Anchors
+        for (const anchor of deltas.anchors) {
+            this.drawDeltaVectorChain(
+                anchor.originX,
+                anchor.originY,
+                anchor,
+                anchorColor,
+                invScale,
+                anchorOpts
+            );
+        }
+
+        // 5. Advance width (along the RSB handle's Y position, or lowest metric line)
+        if (deltas.width) {
+            const rsbHandle = outlineEditor
+                .getVisibleSidebearingHandles()
+                .find((handle) => handle.side === 'right');
+            const widthY =
+                rsbHandle?.y ??
+                getLowestVisibleVerticalMetricValue(
+                    outlineEditor.renderVerticalMetrics
+                ) ??
+                0;
+            this.drawDeltaVectorChain(
+                deltas.width.originX,
+                widthY,
+                deltas.width,
+                widthColor,
+                invScale,
+                anchorOpts
+            );
+        }
     }
     private drawSelectionResizeBox(
         invScale: number,
