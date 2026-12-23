@@ -521,17 +521,14 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
             }
         }
         layer_is_automatic_aligned(layer).hash(&mut struct_hasher);
-        for key in [
-            "com.schriftgestalt.Glyphs.layer.metricLeft",
-            "com.schriftgestalt.Glyphs.layer.metricRight",
-            "com.schriftgestalt.Glyphs.layer.metricWidth",
-            "com.counterpunch.automaticSidebearing",
-        ] {
-            layer
-                .format_specific
-                .get(key)
-                .and_then(|v| serde_json::to_string(v).ok())
-                .hash(&mut struct_hasher);
+        {
+            let mut lfs_entries: Vec<_> = layer.format_specific.iter().collect();
+            lfs_entries.sort_by_key(|(k, _)| k.as_str());
+            lfs_entries.len().hash(&mut struct_hasher);
+            for (k, v) in lfs_entries {
+                k.hash(&mut struct_hasher);
+                serde_json::to_string(v).ok().hash(&mut struct_hasher);
+            }
         }
 
         // Anchors fingerprint
@@ -579,6 +576,16 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
                     serde_json::to_string(fs).ok().hash(&mut outline_hasher);
                 }
             }
+        }
+    }
+
+    {
+        let mut gfs_entries: Vec<_> = glyph.format_specific.iter().collect();
+        gfs_entries.sort_by_key(|(k, _)| k.as_str());
+        gfs_entries.len().hash(&mut struct_hasher);
+        for (k, v) in gfs_entries {
+            k.hash(&mut struct_hasher);
+            serde_json::to_string(v).ok().hash(&mut struct_hasher);
         }
     }
 
