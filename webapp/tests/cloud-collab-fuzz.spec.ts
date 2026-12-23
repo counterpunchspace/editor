@@ -6443,6 +6443,7 @@ test.describe('cloud collaboration fuzz', () => {
             const midLoopWsDropStep = STEPS >= 4 ? Math.floor(STEPS / 2) : -1;
             const midLoopReorderStep =
                 STEPS >= 10 ? Math.floor(STEPS * 0.7) : -1;
+            let lastPyKernVal: number | null = null;
             for (; step < STEPS; step++) {
                 await runStep(step);
                 if (pyPeer && !FUZZ_KINDS && step > 0 && step % 8 === 3) {
@@ -6469,7 +6470,20 @@ test.describe('cloud collaboration fuzz', () => {
                             `Phase 1 interleaved py outline_node at step ${step} pushed shards`
                         ).toBeGreaterThan(0);
                     } else {
-                        const pyKernVal = pick([-25, -15, -35, -10]);
+                        const m1Kern = (snapshot?.kerning?.M1 ?? {}) as Record<
+                            string,
+                            unknown
+                        >;
+                        const currentKern =
+                            m1Kern['a,o'] ??
+                            m1Kern['a:o'] ??
+                            m1Kern['a\x00o'] ??
+                            lastPyKernVal;
+                        const kernCandidates = [-25, -15, -35, -10].filter(
+                            (v) => v !== currentKern && v !== lastPyKernVal
+                        );
+                        const pyKernVal = pick(kernCandidates);
+                        lastPyKernVal = pyKernVal;
                         record(
                             `Phase 1 interleaved counterpunch-py edit at step ${step}: kerning a:o=${pyKernVal}`
                         );
