@@ -10,11 +10,13 @@ type HorizontalTranslationAdapter<TShape, TAnchor> = {
     shiftAnchor(anchor: TAnchor, deltaX: number): void;
 };
 
+const canonCoord = (v: number): number => (v === 0 ? 0 : v);
+
 export function translateDrawingContentsX<TShape, TAnchor>(
     adapter: HorizontalTranslationAdapter<TShape, TAnchor>,
     deltaX: number
 ): void {
-    if (deltaX === 0) {
+    if (!Number.isFinite(deltaX) || Math.abs(deltaX) <= 1e-6) {
         return;
     }
 
@@ -22,7 +24,7 @@ export function translateDrawingContentsX<TShape, TAnchor>(
         const pathNodes = adapter.getPathNodes(shape);
         if (pathNodes) {
             for (const node of pathNodes) {
-                node.x += deltaX;
+                node.x = canonCoord(node.x + deltaX);
             }
             continue;
         }
@@ -35,7 +37,9 @@ export function translateDrawingContentsX<TShape, TAnchor>(
         if (!transform.translation) {
             transform.translation = [0, 0];
         }
-        transform.translation[0] += deltaX;
+        transform.translation[0] = canonCoord(
+            transform.translation[0] + deltaX
+        );
     }
 
     for (const anchor of adapter.anchors || []) {

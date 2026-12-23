@@ -5614,11 +5614,10 @@ describe('Babelfont Object Model', () => {
             // Layer has no shapes
             expect(testDrawing.shapes).toEqual([]);
 
-            // Bounding box should handle this gracefully
+            // Canonical Rust semantics: empty drawings have null bounds and rsb == width
             const bbox = testDrawing.getBoundingBox(false);
-            // Should return a fallback bbox based on width
-            expect(bbox).not.toBeNull();
-            expect(bbox.width).toBe(500); // Uses layer width as fallback
+            expect(bbox).toBeNull();
+            expect(testDrawing.rsb).toBe(500);
 
             // Clean up
             font.removeGlyph('EmptyGlyph');
@@ -7812,9 +7811,8 @@ describe('drawing metrics refuse invalid values', () => {
             master: station,
             shapes: []
         }).findGlyph('a').drawings[0];
-        expect(() => drawing.getBoundingBox(false)).toThrow(
-            /width must be a finite number/
-        );
+        expect(drawing.getBoundingBox(false)).toBeNull();
+        expect(() => drawing.rsb).toThrow(/width must be a finite number/);
     });
 
     test('a zero width stays zero', () => {
@@ -7824,7 +7822,8 @@ describe('drawing metrics refuse invalid values', () => {
             master: station,
             shapes: []
         }).findGlyph('a').drawings[0];
-        expect(drawing.getBoundingBox(false).maxX).toBe(0);
+        expect(drawing.getBoundingBox(false)).toBeNull();
+        expect(drawing.rsb).toBe(0);
     });
 
     test('addDrawing needs a finite width and a station', () => {

@@ -349,6 +349,24 @@ pub fn drawing_bounds(layer: &FontLayer, drawing: &Layer) -> Option<(f64, f64, f
     drawing_bounds_transformed(layer, drawing, Affine::IDENTITY)
 }
 
+/// Canonical axis-aligned bounding box `(min_x, min_y, max_x, max_y)` of a drawing,
+/// optionally including explicit drawing anchors.
+pub fn drawing_bounds_with_anchors(
+    layer: &FontLayer,
+    drawing: &Layer,
+    include_anchors: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    let mut acc = drawing_bounds_transformed(layer, drawing, Affine::IDENTITY);
+    if include_anchors {
+        for a in &drawing.anchors {
+            if a.x.is_finite() && a.y.is_finite() {
+                push_point_bounds(&mut acc, Point::new(a.x, a.y));
+            }
+        }
+    }
+    acc
+}
+
 /// Axis-aligned bounding box of `drawing` under an additional affine `transform`.
 pub(crate) fn drawing_bounds_transformed(
     layer: &FontLayer,
@@ -709,12 +727,183 @@ pub fn apply_direct_rsb_at_y(
     true
 }
 
-/// Produce a compile-facing clone of `drawing`: for automatic composites with
-/// relative `=+/-=` metrics keys, bake the left offset into component X translations
-/// (leaving explicit anchors untouched, matching `Layer.toCompileJSON()` and
-/// `bake_automatic_sidebearing_offset_on_layer()`), while resting `toJSON()` keeps
-/// the logical drawing. (`drawing.width` already includes `left_offset + right_offset`
-/// from recomposition.)
+/// Baked compile-facing overrides for an automatic composite with relative
+/// `=+/-=` metrics keys.
+#[derive(Debug, Clone)]
+pub struct CompileDrawingBake {
+    pub width: f32,
+    pub placements: Vec<(f64, f64)>,
+}
+
+/// Compute compile-facing baked width and component translations for an
+/// automatic composite drawing with relative `=+/-=` metrics keys.
+/// Returns `None` when the drawing needs no compile-facing adjustment.
+pub fn compute_compile_drawing_bake(
+    font_layer: &FontLayer,
+    glyph: &Glyph,
+    drawing: &Layer,
+    is_automatic: bool,
+) -> Option<CompileDrawingBake> {
+    if !is_automatic {
+        return None;
+    }
+    let left_offset = effective_metrics_key(glyph, drawing, SidebearingSide::Left)
+        .and_then(|k| parse_metrics_key(&k))
+        .and_then(|parsed| match parsed {
+            ParsedMetricsKey::RelativeOffset(v) => Some(v),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let right_offset = effective_metrics_key(glyph, drawing, SidebearingSide::Right)
+        .and_then(|k| parse_metrics_key(&k))
+        .and_then(|parsed| match parsed {
+            ParsedMetricsKey::RelativeOffset(v) => Some(v),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+
+    if left_offset.abs() <= 1e-6 && right_offset.abs() <= 1e-6 {
+        return None;
+    }
+
+    if let Some(layout) =
+        crate::recomposition::compute_automatic_layout(font_layer, glyph, drawing)
+    {
+        let placements = layout
+            .placements
+            .iter()
+            .map(|p| {
+                let tx = round_metric(p.tx + left_offset) as f64;
+                let ty = round_metric(p.ty) as f64;
+                (if tx == 0.0 { 0.0 } else { tx }, if ty == 0.0 { 0.0 } else { ty })
+            })
+            .collect();
+        let width = round_metric(layout.derived_width);
+        return Some(CompileDrawingBake {
+            width: if width == 0.0 { 0.0 } else { width },
+            placements,
+        });
+    }
+
+    if left_offset.abs() > 1e-6 {
+        let mut placements = Vec::new();
+        for shape in &drawing.shapes {
+            if let Shape::Component(comp) = shape {
+                let tx = comp.transform.translation.0 + left_offset;
+                let ty = comp.transform.translation.1;
+                placements.push((if tx == 0.0 { 0.0 } else { tx }, if ty == 0.0 { 0.0 } else { ty }));
+            }
+        }
+        return Some(CompileDrawingBake {
+            width: drawing.width,
+            placements,
+        });
+    }
+
+    None
+}
+
+/// Recursively decompose a single component shape at `comp_idx` into transformed
+/// `babelfont::Path` contours using `babelfont::DecomposedAffine::as_affine()`.
+pub fn decompose_component_in_layer(
+    layer: &FontLayer,
+    drawing: &Layer,
+    comp_idx: usize,
+) -> Option<Vec<babelfont::Path>> {
+    let Shape::Component(comp) = drawing.shapes.get(comp_idx)? else {
+        return None;
+    };
+    let station_id = drawing_station_id(drawing);
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    collect_decomposed_component_paths(
+        layer,
+        comp,
+        station_id,
+        Affine::IDENTITY,
+        &mut visited,
+        &mut out,
+    );
+    Some(out)
+}
+
+fn collect_decomposed_component_paths(
+    layer: &FontLayer,
+    comp: &babelfont::Component,
+    station_id: Option<&str>,
+    parent_affine: Affine,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<babelfont::Path>,
+) {
+    if !visited.insert(comp.reference.to_string()) {
+        return;
+    }
+    if let Some(ref_glyph) = layer.get_glyph(&comp.reference) {
+        let ref_drawing = station_id
+            .and_then(|sid| find_station_drawing(ref_glyph, sid))
+            .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background));
+        if let Some(rd) = ref_drawing {
+            let affine = parent_affine * comp.transform.as_affine();
+            for shape in &rd.shapes {
+                match shape {
+                    Shape::Path(path) => {
+                        let mut cloned = path.clone();
+                        for node in &mut cloned.nodes {
+                            let pt = affine * Point::new(node.x, node.y);
+                            node.x = if pt.x == 0.0 { 0.0 } else { pt.x };
+                            node.y = if pt.y == 0.0 { 0.0 } else { pt.y };
+                        }
+                        out.push(cloned);
+                    }
+                    Shape::Component(nested) => {
+                        collect_decomposed_component_paths(
+                            layer,
+                            nested,
+                            station_id,
+                            affine,
+                            visited,
+                            out,
+                        );
+                    }
+                    Shape::FormatSpecific(_) => {}
+                }
+            }
+        }
+    }
+    visited.remove(comp.reference.as_str());
+}
+
+/// Produce a compile-facing clone of `drawing` using full font context:
+/// recomputes automatic layout for relative `=+/-=` metrics keys so both
+/// component translations and advance width are canonical (never double-adding
+/// on recomposed drawings, and self-healing unrecomposed drawings).
+pub fn to_compile_drawing_in_layer(
+    font_layer: &FontLayer,
+    glyph: &Glyph,
+    drawing: &Layer,
+    is_automatic: bool,
+) -> Layer {
+    let mut out = drawing.clone();
+    let Some(bake) = compute_compile_drawing_bake(font_layer, glyph, drawing, is_automatic) else {
+        return out;
+    };
+    let mut comp_idx = 0usize;
+    for shape in &mut out.shapes {
+        if let Shape::Component(comp) = shape {
+            if let Some(&(tx, ty)) = bake.placements.get(comp_idx) {
+                comp.transform.translation.0 = tx;
+                comp.transform.translation.1 = ty;
+            }
+            comp_idx += 1;
+        }
+    }
+    out.width = bake.width;
+    out
+}
+
+/// Produce a compile-facing clone of `drawing` without full font context:
+/// bakes the left offset into component X translations (leaving explicit anchors
+/// untouched). Prefer [`to_compile_drawing_in_layer`] whenever a [`FontLayer`] is available.
 pub fn to_compile_drawing(glyph: &Glyph, drawing: &Layer, is_automatic: bool) -> Layer {
     let mut out = drawing.clone();
     if !is_automatic {
@@ -862,70 +1051,108 @@ pub fn parse_pair_key(key: &str) -> Option<(SmolStr, SmolStr)> {
     Some((SmolStr::new(&key[..sep]), SmolStr::new(&key[sep + 1..])))
 }
 
-/// Find the `@group` key in `first_kern_groups` containing `glyph_name`, if any.
+/// Find all `@group` keys in `groups` containing `glyph_name`, sorted alphabetically.
+pub fn collect_kern_group_keys(
+    groups: &indexmap::IndexMap<SmolStr, Vec<SmolStr>>,
+    glyph_name: &str,
+) -> Vec<SmolStr> {
+    let mut keys: Vec<SmolStr> = groups
+        .iter()
+        .filter(|(_, members)| members.iter().any(|m| m.as_str() == glyph_name))
+        .map(|(group_name, _)| {
+            let stripped = group_name.strip_prefix('@').unwrap_or(group_name.as_str());
+            SmolStr::new(format!("@{stripped}"))
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Find the first `@group` key in `first_kern_groups` containing `glyph_name`, if any.
 pub fn first_kern_group_key(layer: &FontLayer, glyph_name: &str) -> Option<SmolStr> {
-    for (group_name, members) in layer.first_kern_groups() {
-        if members.iter().any(|m| m.as_str() == glyph_name) {
-            return Some(SmolStr::new(format!("@{group_name}")));
-        }
-    }
-    None
+    collect_kern_group_keys(layer.first_kern_groups(), glyph_name)
+        .into_iter()
+        .next()
 }
 
-/// Find the `@group` key in `second_kern_groups` containing `glyph_name`, if any.
+/// Find the first `@group` key in `second_kern_groups` containing `glyph_name`, if any.
 pub fn second_kern_group_key(layer: &FontLayer, glyph_name: &str) -> Option<SmolStr> {
-    for (group_name, members) in layer.second_kern_groups() {
-        if members.iter().any(|m| m.as_str() == glyph_name) {
-            return Some(SmolStr::new(format!("@{group_name}")));
-        }
-    }
-    None
+    collect_kern_group_keys(layer.second_kern_groups(), glyph_name)
+        .into_iter()
+        .next()
 }
 
-/// Resolve the effective LTR kerning value between two glyph names at `station_id`.
+/// Resolve the effective LTR or RTL kerning value between two glyph names at `station_id`.
 ///
-/// Precedence (highest to lowest):
+/// Supports multi-group membership (sorted alphabetically) and full 4-tier precedence:
 /// 1. `(first, second)`
 /// 2. `(first, @second_group)`
 /// 3. `(@first_group, second)`
 /// 4. `(@first_group, @second_group)`
+///
+/// Returns `Some(0.0)` when an explicit `0` exception matches, and `None` when absent.
+pub fn resolve_kerning(
+    layer: &FontLayer,
+    station_id: &str,
+    first_glyph: &str,
+    second_glyph: &str,
+    is_rtl: bool,
+) -> Option<f64> {
+    let station = layer.stations().iter().find(|s| s.id == station_id)?;
+    let table = if is_rtl {
+        &station.kerning_rtl
+    } else {
+        &station.kerning
+    };
+
+    let f_key = SmolStr::new(first_glyph);
+    let s_key = SmolStr::new(second_glyph);
+    if let Some(&val) = table.get(&(f_key.clone(), s_key.clone())) {
+        return Some(val as f64);
+    }
+
+    // In LTR: first uses first_kern_groups, second uses second_kern_groups.
+    // In RTL: first uses second_kern_groups, second uses first_kern_groups.
+    let (first_groups_map, second_groups_map) = if is_rtl {
+        (layer.second_kern_groups(), layer.first_kern_groups())
+    } else {
+        (layer.first_kern_groups(), layer.second_kern_groups())
+    };
+
+    let second_groups = collect_kern_group_keys(second_groups_map, second_glyph);
+    for sg in &second_groups {
+        if let Some(&val) = table.get(&(f_key.clone(), sg.clone())) {
+            return Some(val as f64);
+        }
+    }
+
+    let first_groups = collect_kern_group_keys(first_groups_map, first_glyph);
+    for fg in &first_groups {
+        if let Some(&val) = table.get(&(fg.clone(), s_key.clone())) {
+            return Some(val as f64);
+        }
+    }
+
+    for fg in &first_groups {
+        for sg in &second_groups {
+            if let Some(&val) = table.get(&(fg.clone(), sg.clone())) {
+                return Some(val as f64);
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolve the effective LTR kerning value between two glyph names at `station_id`
+/// (returning `0.0` when absent).
 pub fn resolve_ltr_kerning(
     layer: &FontLayer,
     station_id: &str,
     first_glyph: &str,
     second_glyph: &str,
 ) -> f64 {
-    let Some(station) = layer.stations().iter().find(|s| s.id == station_id) else {
-        return 0.0;
-    };
-
-    let f_key = SmolStr::new(first_glyph);
-    let s_key = SmolStr::new(second_glyph);
-    if let Some(&val) = station.kerning.get(&(f_key.clone(), s_key.clone())) {
-        return val as f64;
-    }
-
-    let second_group = second_kern_group_key(layer, second_glyph);
-    if let Some(sg) = &second_group {
-        if let Some(&val) = station.kerning.get(&(f_key.clone(), sg.clone())) {
-            return val as f64;
-        }
-    }
-
-    let first_group = first_kern_group_key(layer, first_glyph);
-    if let Some(fg) = &first_group {
-        if let Some(&val) = station.kerning.get(&(fg.clone(), s_key)) {
-            return val as f64;
-        }
-    }
-
-    if let (Some(fg), Some(sg)) = (first_group, second_group) {
-        if let Some(&val) = station.kerning.get(&(fg, sg)) {
-            return val as f64;
-        }
-    }
-
-    0.0
+    resolve_kerning(layer, station_id, first_glyph, second_glyph, false).unwrap_or(0.0)
 }
 
 /// Return all glyph names represented by a kerning operand (`"A"` or `"@kern1_A"`).
@@ -1164,6 +1391,170 @@ pub fn extend_axes_for_designspace_location(
     }
 
     serde_json::json!({ "axes": next_axes, "changed": changed })
+}
+
+fn axis_map_pairs(axis: &JsonValue) -> Vec<(f64, f64)> {
+    axis.get("map")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|pair| {
+                    let a = pair.as_array()?;
+                    let u = a.first()?.as_f64()?;
+                    let d = a.get(1)?.as_f64()?;
+                    if u.is_finite() && d.is_finite() {
+                        Some((u, d))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn piecewise_linear_eval(pairs: &[(f64, f64)], value: f64) -> f64 {
+    if pairs.is_empty() {
+        return value;
+    }
+    let mut sorted = pairs.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if sorted.len() == 1 {
+        return sorted[0].1;
+    }
+    if value <= sorted[0].0 {
+        return sorted[0].1;
+    }
+    if value >= sorted[sorted.len() - 1].0 {
+        return sorted[sorted.len() - 1].1;
+    }
+    for w in sorted.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if value >= x0 && value <= x1 {
+            if (x1 - x0).abs() <= f64::EPSILON {
+                return y1;
+            }
+            return y0 + ((value - x0) * (y1 - y0)) / (x1 - x0);
+        }
+    }
+    sorted[sorted.len() - 1].1
+}
+
+/// Canonical userspace -> designspace location conversion shared by browser and Python.
+pub fn userspace_to_designspace(
+    loc: &JsonMap<String, JsonValue>,
+    axes: &[JsonValue],
+) -> JsonMap<String, JsonValue> {
+    let mut out = JsonMap::new();
+    for axis in axes {
+        let Some(tag) = axis.get("tag").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(u) = loc.get(tag).and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let map = axis_map_pairs(axis);
+        let d = if map.is_empty() {
+            u
+        } else {
+            piecewise_linear_eval(&map, u)
+        };
+        out.insert(tag.to_string(), serde_json::json!(d));
+    }
+    out
+}
+
+/// Canonical designspace -> userspace location conversion shared by browser and Python.
+pub fn designspace_to_userspace(
+    loc: &JsonMap<String, JsonValue>,
+    axes: &[JsonValue],
+) -> JsonMap<String, JsonValue> {
+    let mut out = JsonMap::new();
+    for axis in axes {
+        let Some(tag) = axis.get("tag").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(d) = loc.get(tag).and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let map = axis_map_pairs(axis);
+        let u = if map.is_empty() {
+            d
+        } else {
+            let inv: Vec<(f64, f64)> = map.into_iter().map(|(u, d)| (d, u)).collect();
+            piecewise_linear_eval(&inv, d)
+        };
+        out.insert(tag.to_string(), serde_json::json!(u));
+    }
+    out
+}
+
+/// Canonical single-axis designspace value normalization into `[-1.0, 1.0]`.
+pub fn normalize_value(v: f64, axis: &JsonValue, extrapolate: bool) -> f64 {
+    let def_u = axis
+        .get("default")
+        .or_else(|| axis.get("min"))
+        .or_else(|| axis.get("max"))
+        .and_then(|x| x.as_f64())
+        .unwrap_or(0.0);
+    let min_u = axis.get("min").and_then(|x| x.as_f64()).unwrap_or(def_u);
+    let max_u = axis.get("max").and_then(|x| x.as_f64()).unwrap_or(def_u);
+    let map = axis_map_pairs(axis);
+    let map_u = |u: f64| {
+        if map.is_empty() {
+            u
+        } else {
+            piecewise_linear_eval(&map, u)
+        }
+    };
+    let min_d = map_u(min_u);
+    let def_d = map_u(def_u);
+    let max_d = map_u(max_u);
+    let clamped = if extrapolate {
+        v
+    } else {
+        v.clamp(min_d.min(max_d), min_d.max(max_d))
+    };
+    if (clamped - def_d).abs() <= f64::EPSILON {
+        return 0.0;
+    }
+    if clamped < def_d {
+        let span = def_d - min_d;
+        if span.abs() <= f64::EPSILON {
+            0.0
+        } else {
+            (clamped - def_d) / span
+        }
+    } else {
+        let span = max_d - def_d;
+        if span.abs() <= f64::EPSILON {
+            0.0
+        } else {
+            (clamped - def_d) / span
+        }
+    }
+}
+
+/// Canonical designspace -> normalized `[-1.0, 1.0]` location conversion.
+pub fn normalize_location(
+    loc: &JsonMap<String, JsonValue>,
+    axes: &[JsonValue],
+) -> JsonMap<String, JsonValue> {
+    let mut out = JsonMap::new();
+    for axis in axes {
+        let Some(tag) = axis.get("tag").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(d) = loc.get(tag).and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        out.insert(
+            tag.to_string(),
+            serde_json::json!(normalize_value(d, axis, false)),
+        );
+    }
+    out
 }
 
 }

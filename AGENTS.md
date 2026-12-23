@@ -23,6 +23,7 @@ When docs disagree, this order wins:
 - Type new `window` properties in `webapp/js/index.d.ts`.
 - Keep comments, docs and tests proportional: comments state non-obvious invariants, tests cover real regression risk.
 - **Always update both developer docs and user docs:** Whenever you change behaviour, settings, workflows or UI, update the relevant developer docs (`APP.md`, `developer-docs/*.md`) **and** the user handbook (`documentation/*.md`) in the same change. Keep user docs simple, clear, and informative.
+- **Single Rust source of truth for font domain logic:** Never add new font domain logic (metrics, bounds, recomposition, automatic alignment, kerning resolution, location mapping, glyph/station CRUD, feature rewriting, import canonicalization, or geometry transforms) in TypeScript. Implement it once in `counterpunch-core`, expose it through `babelfont-fontc-build/src/model_bridge.rs` (returning structured diffs for tracked mutations so `PatchSyncEngine` records them without TS fallbacks) and `counterpunch-py`, and add a cross-runtime parity test in `tests/python-api-contract/`.
 - Reuse before writing: search for an existing helper (TS, Python and Rust) before adding one.
 - Be concise in chat, plans and commit messages.
 

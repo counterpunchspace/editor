@@ -55,20 +55,79 @@ const normAxes = (axes?: Babelfont.Axis[] | null): FtAxis[] =>
 export const userspaceToDesignspace = (
     loc: UserspaceLocation,
     axes: Babelfont.Axis[]
-): DesignspaceLocation => ftU2D(loc, normAxes(axes));
+): DesignspaceLocation => {
+    try {
+        const wasm = getRustDocBackend();
+        if (typeof wasm.core_userspace_to_designspace === 'function') {
+            return JSON.parse(
+                wasm.core_userspace_to_designspace(
+                    JSON.stringify(loc),
+                    JSON.stringify(axes || [])
+                )
+            ) as DesignspaceLocation;
+        }
+    } catch {
+        // Fallback when WASM is unavailable in isolated unit tests.
+    }
+    return ftU2D(loc, normAxes(axes));
+};
 export const designspaceToUserspace = (
     loc: DesignspaceLocation,
     axes: Babelfont.Axis[]
-): UserspaceLocation => ftD2U(loc, normAxes(axes));
+): UserspaceLocation => {
+    try {
+        const wasm = getRustDocBackend();
+        if (typeof wasm.core_designspace_to_userspace === 'function') {
+            return JSON.parse(
+                wasm.core_designspace_to_userspace(
+                    JSON.stringify(loc),
+                    JSON.stringify(axes || [])
+                )
+            ) as UserspaceLocation;
+        }
+    } catch {
+        // Fallback when WASM is unavailable in isolated unit tests.
+    }
+    return ftD2U(loc, normAxes(axes));
+};
 export const normalizeLocation = (
     loc: DesignspaceLocation,
     axes: Babelfont.Axis[]
-): NormalizedLocation => ftNormLoc(loc, normAxes(axes));
+): NormalizedLocation => {
+    try {
+        const wasm = getRustDocBackend();
+        if (typeof wasm.core_normalize_location === 'function') {
+            return JSON.parse(
+                wasm.core_normalize_location(
+                    JSON.stringify(loc),
+                    JSON.stringify(axes || [])
+                )
+            ) as NormalizedLocation;
+        }
+    } catch {
+        // Fallback when WASM is unavailable in isolated unit tests.
+    }
+    return ftNormLoc(loc, normAxes(axes));
+};
 export const normalizeValue = (
     v: DesignspaceCoordinate,
     axis: Babelfont.Axis,
     extrapolate = false
-): NormalizedCoordinate => ftNormVal(v, normAxis(axis), extrapolate);
+): NormalizedCoordinate => {
+    try {
+        const wasm = getRustDocBackend();
+        if (typeof wasm.core_normalize_value === 'function') {
+            return wasm.core_normalize_value(
+                Number(v),
+                JSON.stringify(axis),
+                extrapolate
+            ) as NormalizedCoordinate;
+        }
+    } catch {
+        // Fallback when WASM is unavailable in isolated unit tests.
+    }
+    return ftNormVal(v, normAxis(axis), extrapolate);
+};
 export const extendAxesForDesignspaceLocation = (
     axes: Babelfont.Axis[] | undefined | null,
     loc: DesignspaceLocation | undefined | null

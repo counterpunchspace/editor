@@ -176,10 +176,12 @@ export const encodePackedXY = (x: unknown, y: unknown): string => {
 export const decodePackedXY = (packed: unknown): { x: number; y: number } => {
     if (typeof packed !== 'string')
         throw new TypeError('Packed node position must be a string.');
-    const p = packed.split(' '),
-        x = Number(p[0]),
+    const p = packed.split(' ');
+    if (p.length !== 2 || p[0].length === 0 || p[1].length === 0)
+        throw new TypeError('Packed node position must be "x y".');
+    const x = Number(p[0]),
         y = Number(p[1]);
-    if (p.length !== 2 || !Number.isFinite(x) || !Number.isFinite(y))
+    if (!Number.isFinite(x) || !Number.isFinite(y))
         throw new TypeError('Packed node position must be "x y".');
     return { x, y };
 };

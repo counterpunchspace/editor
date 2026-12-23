@@ -32,6 +32,7 @@ TEST_MODULES = [
     "test_repr_and_str",
     "test_pythonic_parity",
     "test_find_and_surface_parity",
+    "test_deduplication_parity",
 ]
 
 

@@ -1908,39 +1908,45 @@ fn resolve_stored_pen_points(
         node_candidates.push((last_idx, 1.0, segs[last_idx].eval(1.0)));
     }
 
-    let mut used_nodes: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut remapped: Vec<PenPointInput> = Vec::with_capacity(stored.pen_points.len());
-    for mut p in stored.pen_points {
+    // Snap each stored pen point to its nearest skeleton node, then keep the
+    // closest pen point per node (order-independent deduplication, CW-226).
+    let mut snapped: Vec<(usize, usize, f64)> = Vec::with_capacity(stored.pen_points.len());
+    for (pi, p) in stored.pen_points.iter().enumerate() {
         if let Some([lx, ly]) = p.last_pos {
             let target = Point::new(lx, ly);
-            let mut best_node_idx = 0usize;
-            let mut best_dist = f64::INFINITY;
+            let mut best_ni = 0usize;
+            let mut best_dist_sq = f64::INFINITY;
             for (ni, &(_, _, pt)) in node_candidates.iter().enumerate() {
-                let d = pt.distance(target);
-                if d < best_dist {
-                    best_dist = d;
-                    best_node_idx = ni;
+                let dx = pt.x - target.x;
+                let dy = pt.y - target.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_dist_sq {
+                    best_dist_sq = d2;
+                    best_ni = ni;
                 }
             }
-            if !used_nodes.insert(best_node_idx) {
-                continue;
-            }
-            let (seg_idx, t, _) = node_candidates[best_node_idx];
-            p.segment_index = seg_idx;
-            p.t = t;
-            remapped.push(p);
+            snapped.push((pi, best_ni, best_dist_sq));
         } else {
             let clamped_seg = p.segment_index.min(segs.len() - 1);
             let snap_end = p.t >= 0.5 && !closed && clamped_seg == segs.len() - 1;
             let node_idx = if snap_end { segs.len() } else { clamped_seg };
-            if !used_nodes.insert(node_idx) {
-                continue;
-            }
-            p.segment_index = clamped_seg;
-            p.t = if snap_end { 1.0 } else { 0.0 };
-            remapped.push(p);
+            snapped.push((pi, node_idx, 0.0));
         }
     }
+    snapped.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+    let mut assigned: Vec<Option<PenPointInput>> = vec![None; node_candidates.len()];
+    for (pi, ni, _) in snapped {
+        if assigned[ni].is_some() {
+            continue;
+        }
+        let (seg_idx, t, _) = node_candidates[ni];
+        let mut p = stored.pen_points[pi].clone();
+        p.segment_index = seg_idx;
+        p.t = t;
+        assigned[ni] = Some(p);
+    }
+    let remapped: Vec<PenPointInput> = assigned.into_iter().flatten().collect();
 
     (stored.default_width, remapped)
 }

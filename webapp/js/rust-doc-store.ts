@@ -51,6 +51,73 @@ export type RustDocBackend = typeof webWasm & {
     doc_enter_sandbox_write_guard?(allowedHandle: number, token: string): void;
     doc_exit_sandbox_write_guard?(token: string): void;
     doc_is_sandbox_write_guard_active?(): boolean;
+    doc_drawing_to_compile_bake?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number
+    ): string;
+    doc_drawing_horizontal_slice_bounds?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        y: number
+    ): Float64Array;
+    doc_drawing_lsb?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number
+    ): number;
+    doc_drawing_rsb?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number
+    ): number;
+    doc_is_automatic_aligned_drawing?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number
+    ): boolean;
+    doc_set_lsb_and_cascade_with_diff?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        targetLsb: number,
+        publishMode: number
+    ): string;
+    doc_set_rsb_and_cascade_with_diff?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        targetRsb: number,
+        publishMode: number
+    ): string;
+    doc_set_width_and_cascade_with_diff?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        width: number,
+        publishMode: number
+    ): string;
+    core_rewrite_feature_code_for_rename?(
+        code: string,
+        renamesJson: string
+    ): string;
+    core_normalize_imported_drawings_json?(fontJson: string): string;
+    doc_resolve_kerning_pair?(
+        handle: number,
+        stationId: string,
+        firstGlyph: string,
+        secondGlyph: string,
+        isRtl: boolean
+    ): number;
+    core_userspace_to_designspace?(locJson: string, axesJson: string): string;
+    core_designspace_to_userspace?(locJson: string, axesJson: string): string;
+    core_normalize_location?(locJson: string, axesJson: string): string;
+    core_normalize_value?(
+        v: number,
+        axisJson: string,
+        extrapolate: boolean
+    ): number;
 };
 
 const RUST_DOC_BACKEND_GLOBAL = Symbol.for('counterpunch.rustDocBackend');
@@ -858,6 +925,111 @@ export interface RustAutomaticCompositionLayout {
     } | null;
     baseAdvanceWidth: number;
     derivedWidth: number;
+}
+
+export interface RustCompileDrawingBake {
+    width: number;
+    placements: Array<[number, number]>;
+}
+
+export function getRustDocDrawingLsb(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number
+): number | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_drawing_lsb !== 'function') return null;
+    const v = backend.doc_drawing_lsb(handle, glyphIdx, layerIdx);
+    return Number.isNaN(v) ? null : v;
+}
+
+export function getRustDocDrawingRsb(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number
+): number | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_drawing_rsb !== 'function') return null;
+    const v = backend.doc_drawing_rsb(handle, glyphIdx, layerIdx);
+    return Number.isNaN(v) ? null : v;
+}
+
+export function getRustDocDrawingHorizontalSliceBounds(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    y: number
+): [number, number] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_drawing_horizontal_slice_bounds !== 'function')
+        return null;
+    const raw = backend.doc_drawing_horizontal_slice_bounds(
+        handle,
+        glyphIdx,
+        layerIdx,
+        y
+    );
+    return raw.length === 2 ? [raw[0], raw[1]] : null;
+}
+
+export function getRustDocIsAutomaticAlignedDrawing(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number
+): boolean | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_is_automatic_aligned_drawing !== 'function')
+        return null;
+    return Boolean(
+        backend.doc_is_automatic_aligned_drawing(handle, glyphIdx, layerIdx)
+    );
+}
+
+export function runRustDrawingMutationWithDiff(
+    handle: number,
+    op:
+        | 'doc_set_lsb_and_cascade_with_diff'
+        | 'doc_set_rsb_and_cascade_with_diff'
+        | 'doc_set_width_and_cascade_with_diff',
+    glyphIdx: number,
+    layerIdx: number,
+    value: number,
+    publishMode = 0
+): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
+    const backend = getRustDocBackend();
+    const fn = backend[op];
+    if (typeof fn !== 'function') return null;
+    try {
+        const raw = fn(handle, glyphIdx, layerIdx, value, publishMode);
+        clearDocProxyCache(handle);
+        if (!raw) return { mutated: [], diffs: [] };
+        return JSON.parse(raw) as {
+            mutated: string[];
+            diffs: RustCascadeLayerDiff[];
+        };
+    } catch {
+        return null;
+    }
+}
+
+export function runRustGetDrawingCompileBake(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number
+): RustCompileDrawingBake | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_drawing_to_compile_bake !== 'function') return null;
+    try {
+        const raw = backend.doc_drawing_to_compile_bake(
+            handle,
+            glyphIdx,
+            layerIdx
+        );
+        if (!raw || raw === 'null') return null;
+        return JSON.parse(raw) as RustCompileDrawingBake;
+    } catch {
+        return null;
+    }
 }
 
 export function runRustGetAutomaticCompositionLayout(

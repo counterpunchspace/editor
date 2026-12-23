@@ -2094,7 +2094,113 @@ doc_forward_export!(mut doc_anchor_set_xy(handle: u32, glyph_idx: usize, layer_i
 doc_forward_export!(mut doc_component_set_translation(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize, tx: f64, ty: f64) -> bool, false, |d| d.component_set_translation(glyph_idx, layer_idx, shape_idx, tx, ty));
 doc_forward_export!(read doc_glyph_drawing_indices(handle: u32, glyph_idx: usize) -> Vec<i32>, vec![-1], |d| d.glyph_drawing_indices(glyph_idx));
 doc_forward_export!(read doc_drawing_path_indices(handle: u32, glyph_idx: usize, layer_idx: usize) -> Vec<i32>, Vec::new(), |d| d.drawing_path_indices(glyph_idx, layer_idx));
-doc_forward_export!(read doc_drawing_bounds(handle: u32, glyph_idx: usize, layer_idx: usize, include_anchors: bool) -> Vec<f64>, Vec::new(), |d| d.drawing_bounds(glyph_idx, layer_idx, include_anchors));
+/// Canonical drawing bounds `[min_x, min_y, max_x, max_y]` (or `[]` when empty),
+/// routed through `counterpunch_core::metrics::drawing_bounds_with_anchors`
+/// so browser and `counterpunch-py` share one inktrap+pen+component bounds engine.
+/// Falls back to `RustDoc::drawing_bounds` only if the doc contains partial/raw JSON
+/// that cannot materialize into a full `babelfont::Font` (e.g. minimal unit test fixtures).
+#[wasm_bindgen]
+pub fn doc_drawing_bounds(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    include_anchors: bool,
+) -> Vec<f64> {
+    if let Ok(Some(opt)) = with_doc_drawing(
+        handle,
+        glyph_idx,
+        layer_idx,
+        || None,
+        |layer, _g, d| {
+            Some(counterpunch_core::metrics::drawing_bounds_with_anchors(
+                layer,
+                d,
+                include_anchors,
+            ))
+        },
+    ) {
+        return match opt {
+            Some((x0, y0, x1, y1)) => vec![x0, y0, x1, y1],
+            None => Vec::new(),
+        };
+    }
+    DOC_STORE.with(|store| {
+        store
+            .borrow()
+            .get(handle)
+            .map(|d| d.drawing_bounds(glyph_idx, layer_idx, include_anchors))
+            .unwrap_or_default()
+    })
+}
+
+/// Canonical horizontal slice intersections `[min_x, max_x]` (or `[]`) at `y`.
+#[wasm_bindgen]
+pub fn doc_drawing_horizontal_slice_bounds(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    y: f64,
+) -> Vec<f64> {
+    if !y.is_finite() {
+        return Vec::new();
+    }
+    with_doc_drawing(
+        handle,
+        glyph_idx,
+        layer_idx,
+        Vec::new,
+        |layer, _g, d| match counterpunch_core::metrics::drawing_horizontal_slice_bounds(
+            layer, d, y,
+        ) {
+            Some((min_x, max_x)) => vec![min_x, max_x],
+            None => Vec::new(),
+        },
+    )
+    .unwrap_or_default()
+}
+
+/// Canonical direct LSB computed in Rust (`counterpunch_core::metrics::drawing_lsb`).
+#[wasm_bindgen]
+pub fn doc_drawing_lsb(handle: u32, glyph_idx: usize, layer_idx: usize) -> f64 {
+    with_doc_drawing(
+        handle,
+        glyph_idx,
+        layer_idx,
+        || f64::NAN,
+        |layer, _g, d| counterpunch_core::metrics::drawing_lsb(layer, d),
+    )
+    .unwrap_or(f64::NAN)
+}
+
+/// Canonical direct RSB computed in Rust (`counterpunch_core::metrics::drawing_rsb`).
+#[wasm_bindgen]
+pub fn doc_drawing_rsb(handle: u32, glyph_idx: usize, layer_idx: usize) -> f64 {
+    with_doc_drawing(
+        handle,
+        glyph_idx,
+        layer_idx,
+        || f64::NAN,
+        |layer, _g, d| counterpunch_core::metrics::drawing_rsb(layer, d),
+    )
+    .unwrap_or(f64::NAN)
+}
+
+/// Canonical automatic-alignment check (`counterpunch_core::recomposition::is_automatic_aligned_drawing`).
+#[wasm_bindgen]
+pub fn doc_is_automatic_aligned_drawing(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+) -> bool {
+    with_doc_drawing(
+        handle,
+        glyph_idx,
+        layer_idx,
+        || false,
+        |_layer, _g, d| counterpunch_core::recomposition::is_automatic_aligned_drawing(d),
+    )
+    .unwrap_or(false)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2894,6 +3000,272 @@ pub fn doc_move_node_and_cascade(
     })
 }
 
+/// Shared helper for single-drawing cascading edits returning both the mutated
+/// glyph list AND structured before/after layer diffs (`{"mutated":[...],"diffs":[...]}`)
+/// so tracked browser edits (`PatchSyncEngine`) execute 100% in Rust without TS fallbacks.
+fn edit_drawing_and_cascade_with_diff(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    preserve_self: bool,
+    publish_mode: u8,
+    edit: impl FnOnce(&counterpunch_core::FontLayer, &mut babelfont::Glyph, usize) -> bool,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(
+        handle,
+        || r#"{"mutated":[],"diffs":[]}"#.to_string(),
+        |doc| {
+            let Some(glyph_name) = doc
+                .glyphs
+                .get(glyph_idx)
+                .and_then(|s| s.name())
+                .map(SmolStr::new)
+            else {
+                return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
+            };
+            let prev_shared = doc.to_shared_unified().map_err(err_to_js)?;
+            let maps = doc.dependency_maps().map_err(err_to_js)?;
+            let ((changed, cascaded), modified) = doc
+                .with_layer_mut(|layer| {
+                    let read_snap = layer.clone();
+                    let mut station_id = None;
+                    let mut changed = false;
+                    if let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) {
+                        if let Some(d) = g.layers.get(layer_idx) {
+                            station_id =
+                                counterpunch_core::metrics::drawing_station_id(d).map(str::to_string);
+                            changed = edit(&read_snap, g, layer_idx);
+                        }
+                    }
+                    if !changed {
+                        layer.delta.glyphs.remove(&glyph_name);
+                        return (false, std::collections::BTreeSet::new());
+                    }
+                    let cascaded = if preserve_self {
+                        let mut preserve = HashSet::with_capacity(1);
+                        preserve.insert(glyph_name.clone());
+                        let opts = counterpunch_core::recomposition::RecomposeOptions {
+                            preserve_glyphs: Some(&preserve),
+                            ..Default::default()
+                        };
+                        counterpunch_core::recomposition::recompose_cascade_with_options(
+                            layer,
+                            &[glyph_name.clone()],
+                            station_id.as_deref(),
+                            &maps,
+                            &opts,
+                        )
+                    } else {
+                        counterpunch_core::recomposition::recompose_cascade_with_maps(
+                            layer,
+                            &[glyph_name.clone()],
+                            station_id.as_deref(),
+                            &maps,
+                        )
+                    };
+                    (true, cascaded)
+                })
+                .map_err(err_to_js)?;
+            if !changed {
+                return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
+            }
+            publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+            let mut all_changed = cascaded.clone();
+            all_changed.insert(glyph_name.clone());
+            let diffs = collect_cascade_layer_diffs(doc, &prev_shared, &all_changed);
+            let mut mutated: Vec<&str> = Vec::with_capacity(cascaded.len() + 1);
+            mutated.push(glyph_name.as_str());
+            for s in &cascaded {
+                if s != &glyph_name {
+                    mutated.push(s.as_str());
+                }
+            }
+            serde_json::to_string(&serde_json::json!({
+                "mutated": mutated,
+                "diffs": diffs,
+            }))
+            .map_err(err_to_js)
+        },
+    )
+}
+
+#[wasm_bindgen]
+pub fn doc_set_lsb_and_cascade_with_diff(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    target_lsb: f64,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    if !target_lsb.is_finite() {
+        return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
+    }
+    let target_lsb = if target_lsb == 0.0 { 0.0 } else { target_lsb };
+    edit_drawing_and_cascade_with_diff(
+        handle,
+        glyph_idx,
+        layer_idx,
+        true,
+        publish_mode,
+        |read_snap, g, l_idx| {
+            let mut bg_shift: Option<(String, f64)> = None;
+            let changed = if let Some(dx) = counterpunch_core::metrics::apply_direct_lsb_at_y_delta(
+                read_snap,
+                &mut g.layers[l_idx],
+                target_lsb,
+                None,
+            ) {
+                if let Some(ref bg_id) = g.layers[l_idx].background_layer_id {
+                    bg_shift = Some((bg_id.clone(), dx));
+                }
+                true
+            } else {
+                false
+            };
+            if let Some((bg_id, dx)) = bg_shift {
+                if let Some(bg_d) = g
+                    .layers
+                    .iter_mut()
+                    .find(|l| l.id.as_deref() == Some(bg_id.as_str()))
+                {
+                    counterpunch_core::metrics::translate_drawing_contents_x(bg_d, dx);
+                }
+            }
+            changed
+        },
+    )
+}
+
+#[wasm_bindgen]
+pub fn doc_set_rsb_and_cascade_with_diff(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    target_rsb: f64,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    if !target_rsb.is_finite() {
+        return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
+    }
+    let target_rsb = if target_rsb == 0.0 { 0.0 } else { target_rsb };
+    edit_drawing_and_cascade_with_diff(
+        handle,
+        glyph_idx,
+        layer_idx,
+        true,
+        publish_mode,
+        |read_snap, g, l_idx| {
+            counterpunch_core::metrics::apply_direct_rsb(read_snap, &mut g.layers[l_idx], target_rsb)
+        },
+    )
+}
+
+#[wasm_bindgen]
+pub fn doc_set_width_and_cascade_with_diff(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    width: f64,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    if !width.is_finite() {
+        return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
+    }
+    let width_f32 = width as f32;
+    if !width_f32.is_finite() {
+        return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
+    }
+    let width_f32 = if width_f32 == 0.0 { 0.0 } else { width_f32 };
+    edit_drawing_and_cascade_with_diff(
+        handle,
+        glyph_idx,
+        layer_idx,
+        true,
+        publish_mode,
+        |_, g, l_idx| {
+            if (g.layers[l_idx].width - width_f32).abs() <= 1e-6 {
+                return false;
+            }
+            g.layers[l_idx].width = width_f32;
+            true
+        },
+    )
+}
+
+#[wasm_bindgen]
+pub fn doc_move_anchor_and_cascade_with_diff(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    anchor_idx: usize,
+    x: f64,
+    y: f64,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    if !x.is_finite() || !y.is_finite() {
+        return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
+    }
+    let x = if x == 0.0 { 0.0 } else { x };
+    let y = if y == 0.0 { 0.0 } else { y };
+    edit_drawing_and_cascade_with_diff(
+        handle,
+        glyph_idx,
+        layer_idx,
+        false,
+        publish_mode,
+        |_, g, l_idx| {
+            let Some(a) = g.layers[l_idx].anchors.get_mut(anchor_idx) else {
+                return false;
+            };
+            if (a.x - x).abs() <= 1e-9 && (a.y - y).abs() <= 1e-9 {
+                return false;
+            }
+            a.x = x;
+            a.y = y;
+            true
+        },
+    )
+}
+
+#[wasm_bindgen]
+pub fn doc_move_node_and_cascade_with_diff(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    node_idx: usize,
+    x: f64,
+    y: f64,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    if !x.is_finite() || !y.is_finite() {
+        return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
+    }
+    let x = if x == 0.0 { 0.0 } else { x };
+    let y = if y == 0.0 { 0.0 } else { y };
+    edit_drawing_and_cascade_with_diff(
+        handle,
+        glyph_idx,
+        layer_idx,
+        false,
+        publish_mode,
+        |_, g, l_idx| {
+            let Some(babelfont::Shape::Path(p)) = g.layers[l_idx].shapes.get_mut(shape_idx) else {
+                return false;
+            };
+            let Some(n) = p.nodes.get_mut(node_idx) else {
+                return false;
+            };
+            if (n.x - x).abs() <= 1e-9 && (n.y - y).abs() <= 1e-9 {
+                return false;
+            }
+            n.x = x;
+            n.y = y;
+            true
+        },
+    )
+}
+
 /// Calculate outline interpolation compatibility across a glyph's drawings in Rust.
 #[wasm_bindgen]
 pub fn doc_calculate_outline_compatibility(
@@ -3287,6 +3659,29 @@ fn with_doc_drawing<R>(
         .map_err(err_to_js)
     })?;
     Ok(out.unwrap_or_else(default))
+}
+
+/// Compute canonical compile-facing baking overrides (width + component translations)
+/// for an automatic composite drawing with relative `=+/-=` metrics keys.
+/// Returns `"null"` when no compile-facing adjustment is needed.
+#[wasm_bindgen]
+pub fn doc_drawing_to_compile_bake(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+) -> Result<String, JsValue> {
+    let bake = with_doc_drawing(handle, glyph_idx, layer_idx, || None, |layer, g, d| {
+        let is_auto = counterpunch_core::recomposition::is_automatic_aligned_drawing(d);
+        counterpunch_core::metrics::compute_compile_drawing_bake(layer, g, d, is_auto)
+    })?;
+    match bake {
+        Some(b) => serde_json::to_string(&serde_json::json!({
+            "width": b.width,
+            "placements": b.placements,
+        }))
+        .map_err(err_to_js),
+        None => Ok("null".to_string()),
+    }
 }
 
 /// Compute canonical automatic composition layout for a single drawing in Rust.
@@ -5328,6 +5723,76 @@ pub fn yrs_doc_struct_count(handle: u32) -> Result<u32, JsValue> {
 
 // ── Track 3 Pure-Model Rust Helpers (locations, preflight, path geometry) ────
 
+/// Canonical LTR/RTL multi-group 4-tier kerning resolution in Rust.
+/// Returns `NaN` when no kerning pair applies (preserving explicit `0.0`).
+#[wasm_bindgen]
+pub fn doc_resolve_kerning_pair(
+    handle: u32,
+    station_id: &str,
+    first_glyph: &str,
+    second_glyph: &str,
+    is_rtl: bool,
+) -> f64 {
+    with_doc_mut_result(handle, || f64::NAN, |doc| {
+        let val = doc
+            .with_layer(|layer| {
+                counterpunch_core::metrics::kerning::resolve_kerning(
+                    layer,
+                    station_id,
+                    first_glyph,
+                    second_glyph,
+                    is_rtl,
+                )
+            })
+            .map_err(err_to_js)?;
+        Ok(val.unwrap_or(f64::NAN))
+    })
+    .unwrap_or(f64::NAN)
+}
+
+#[wasm_bindgen]
+pub fn core_userspace_to_designspace(
+    loc_json: &str,
+    axes_json: &str,
+) -> Result<String, JsValue> {
+    let loc: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(loc_json).map_err(err_to_js)?;
+    let axes: Vec<serde_json::Value> = serde_json::from_str(axes_json).map_err(err_to_js)?;
+    let out = counterpunch_core::locations::userspace_to_designspace(&loc, &axes);
+    serde_json::to_string(&out).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_designspace_to_userspace(
+    loc_json: &str,
+    axes_json: &str,
+) -> Result<String, JsValue> {
+    let loc: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(loc_json).map_err(err_to_js)?;
+    let axes: Vec<serde_json::Value> = serde_json::from_str(axes_json).map_err(err_to_js)?;
+    let out = counterpunch_core::locations::designspace_to_userspace(&loc, &axes);
+    serde_json::to_string(&out).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_normalize_location(loc_json: &str, axes_json: &str) -> Result<String, JsValue> {
+    let loc: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(loc_json).map_err(err_to_js)?;
+    let axes: Vec<serde_json::Value> = serde_json::from_str(axes_json).map_err(err_to_js)?;
+    let out = counterpunch_core::locations::normalize_location(&loc, &axes);
+    serde_json::to_string(&out).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_normalize_value(v: f64, axis_json: &str, extrapolate: bool) -> Result<f64, JsValue> {
+    let axis: serde_json::Value = serde_json::from_str(axis_json).map_err(err_to_js)?;
+    Ok(counterpunch_core::locations::normalize_value(
+        v,
+        &axis,
+        extrapolate,
+    ))
+}
+
 #[wasm_bindgen]
 pub fn core_extend_axes_for_designspace_location(
     axes_json: &str,
@@ -5369,6 +5834,26 @@ pub fn core_comment_out_feature_lines_referencing_deleted_glyphs(
             code, set,
         )
     })
+}
+
+#[wasm_bindgen]
+pub fn core_rewrite_feature_code_for_rename(
+    code: &str,
+    renames_json: &str,
+) -> Result<String, JsValue> {
+    let raw_map: HashMap<String, String> = serde_json::from_str(renames_json).map_err(err_to_js)?;
+    let map: HashMap<SmolStr, SmolStr> = raw_map
+        .into_iter()
+        .map(|(k, v)| (SmolStr::new(k), SmolStr::new(v)))
+        .collect();
+    Ok(counterpunch_core::preflight::rewrite_feature_code_for_rename(code, &map))
+}
+
+#[wasm_bindgen]
+pub fn core_normalize_imported_drawings_json(font_json: &str) -> Result<String, JsValue> {
+    let mut val: serde_json::Value = serde_json::from_str(font_json).map_err(err_to_js)?;
+    counterpunch_core::preflight::normalize_imported_drawings_json(&mut val);
+    serde_json::to_string(&val).map_err(err_to_js)
 }
 
 #[wasm_bindgen]

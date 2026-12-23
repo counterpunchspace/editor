@@ -7,7 +7,7 @@ use crate::kerning::parse_pair_key;
 use crate::layer::{DirtyReport, FontLayer};
 use crate::metrics::{
     apply_direct_rsb, drawing_lsb, drawing_rsb, drawing_station_id,
-    find_station_drawing, round_metric, to_compile_drawing,
+    find_station_drawing, round_metric,
 };
 use crate::preflight::{
     preflight_delete_glyphs, rename_glyphs_in_layer, GlyphDeletePreflight, OutlineCompatibility,
@@ -104,7 +104,10 @@ impl SessionArena {
         json_str: &str,
         options: FontOpenOptions,
     ) -> CoreResult<FontHandle> {
-        let font: Font = serde_json::from_str(json_str)
+        let mut val: serde_json::Value = serde_json::from_str(json_str)
+            .map_err(|e| CoreError::Serialization(format!("Invalid Babelfont JSON: {e}")))?;
+        crate::preflight::normalize_imported_drawings_json(&mut val);
+        let font: Font = serde_json::from_value(val)
             .map_err(|e| CoreError::Serialization(format!("Invalid Babelfont JSON: {e}")))?;
         Ok(self.open_font(font, options))
     }
@@ -722,12 +725,46 @@ impl SessionArena {
         glyph_name: &str,
         drawing_id: &str,
     ) -> CoreResult<Layer> {
-        let (_, glyph, drawing) = self.resolve_drawing(handle, glyph_name, drawing_id)?;
-        Ok(to_compile_drawing(
+        let (layer, glyph, drawing) = self.resolve_drawing(handle, glyph_name, drawing_id)?;
+        Ok(crate::metrics::to_compile_drawing_in_layer(
+            layer,
             glyph,
             drawing,
             is_automatic_aligned_drawing(drawing),
         ))
+    }
+
+    /// Recursively decompose a component shape into transformed paths using
+    /// the canonical Rust `decompose_component_in_layer` engine.
+    pub fn decompose_component(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_idx: usize,
+    ) -> CoreResult<usize> {
+        let paths = {
+            let (layer, _, drawing) = self.resolve_drawing(handle, glyph_name, drawing_id)?;
+            crate::metrics::decompose_component_in_layer(layer, drawing, shape_idx)
+                .ok_or_else(|| CoreError::ShapeNotFound(format!("shape {shape_idx}")))?
+        };
+        let count = paths.len();
+        let slot = self.slot_mut_writable(handle, "decompose_component")?;
+        let glyph = slot
+            .layer
+            .get_glyph_mut(glyph_name)
+            .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+        let drawing = glyph
+            .layers
+            .iter_mut()
+            .find(|d| d.id.as_deref() == Some(drawing_id))
+            .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+        if shape_idx >= drawing.shapes.len() {
+            return Err(CoreError::ShapeNotFound(format!("shape {shape_idx}")));
+        }
+        let replacement = paths.into_iter().map(Shape::Path);
+        drawing.shapes.splice(shape_idx..=shape_idx, replacement);
+        Ok(count)
     }
 
     pub fn calculate_outline_compatibility(
@@ -1863,7 +1900,7 @@ impl SessionArena {
             .iter()
             .map(|s| Layer {
                 id: Some(generate_stable_id()),
-                width: 600.0,
+                width: 500.0,
                 master: LayerType::DefaultForMaster(s.id.clone()),
                 ..Default::default()
             })
@@ -1887,6 +1924,16 @@ impl SessionArena {
         new_name: &str,
     ) -> CoreResult<()> {
         let slot = self.slot_mut_writable(handle, "duplicate_glyph")?;
+        if slot.layer.get_glyph(new_name).is_some() {
+            return Err(CoreError::InvalidArgument(format!(
+                "Glyph '{new_name}' already exists"
+            )));
+        }
+        let source_idx = slot
+            .layer
+            .glyph_order()
+            .iter()
+            .position(|n| n.as_str() == source_name);
         let mut cloned = slot
             .layer
             .get_glyph(source_name)
@@ -1894,9 +1941,22 @@ impl SessionArena {
             .clone();
         cloned.name = SmolStr::new(new_name);
         cloned.codepoints.clear();
+        let mut used_ids: HashSet<String> = HashSet::new();
+        for gname in slot.layer.glyph_order() {
+            if let Some(g) = slot.layer.get_glyph(&gname) {
+                for l in &g.layers {
+                    if let Some(ref id) = l.id {
+                        used_ids.insert(id.clone());
+                    }
+                }
+            }
+        }
         let mut id_map: HashMap<String, String> = HashMap::with_capacity(cloned.layers.len());
         for d in &mut cloned.layers {
-            let new_id = generate_stable_id();
+            let mut new_id = generate_stable_id();
+            while !used_ids.insert(new_id.clone()) {
+                new_id = generate_stable_id();
+            }
             if let Some(old_id) = d.id.take() {
                 id_map.insert(old_id, new_id.clone());
             }
@@ -1907,7 +1967,8 @@ impl SessionArena {
                 d.background_layer_id = id_map.get(old_bg_id).cloned();
             }
         }
-        slot.layer.put_glyph(cloned, None);
+        slot.layer
+            .put_glyph(cloned, source_idx.map(|idx| idx + 1));
         Ok(())
     }
 
@@ -1922,13 +1983,7 @@ impl SessionArena {
 
     pub fn delete_glyphs(&mut self, handle: FontHandle, names: &[String]) -> CoreResult<usize> {
         let slot = self.slot_mut_writable(handle, "delete_glyphs")?;
-        let mut count = 0usize;
-        for name in names {
-            if slot.layer.remove_glyph(name) {
-                count += 1;
-            }
-        }
-        Ok(count)
+        crate::preflight::delete_glyphs_in_layer(&mut slot.layer, names)
     }
 
     /// Helper: look up the drawing ID of a glyph at a station.

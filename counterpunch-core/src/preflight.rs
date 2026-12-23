@@ -772,20 +772,72 @@ pub fn rename_glyphs_in_layer(
         }
     }
 
-    // Rewrite component references across all glyphs
+    // Rewrite component references and metrics keys across all glyphs
     let all_names = layer.glyph_order();
     for gname in all_names {
         let needs_rewrite = layer.get_glyph(&gname).is_some_and(|g| {
-            g.layers.iter().any(|d| {
-                d.shapes.iter().any(|s| match s {
-                    Shape::Component(c) => map.contains_key(&c.reference),
-                    _ => false,
+            let has_glyph_mk = [
+                crate::metrics::GLYPH_METRIC_LEFT_KEY,
+                crate::metrics::GLYPH_METRIC_RIGHT_KEY,
+            ]
+            .iter()
+            .any(|k| {
+                g.format_specific
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| rewrite_metrics_key_for_rename(s, &map).is_some())
+            });
+            has_glyph_mk
+                || g.layers.iter().any(|d| {
+                    let has_drawing_mk = [
+                        crate::metrics::DRAWING_METRIC_LEFT_KEY,
+                        crate::metrics::DRAWING_METRIC_RIGHT_KEY,
+                    ]
+                    .iter()
+                    .any(|k| {
+                        d.format_specific
+                            .get(*k)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| rewrite_metrics_key_for_rename(s, &map).is_some())
+                    });
+                    has_drawing_mk
+                        || d.shapes.iter().any(|s| match s {
+                            Shape::Component(c) => map.contains_key(&c.reference),
+                            _ => false,
+                        })
                 })
-            })
         });
         if needs_rewrite {
             if let Some(g) = layer.get_glyph_mut(&gname) {
+                for k in [
+                    crate::metrics::GLYPH_METRIC_LEFT_KEY,
+                    crate::metrics::GLYPH_METRIC_RIGHT_KEY,
+                ] {
+                    if let Some(next_val) = g
+                        .format_specific
+                        .get(k)
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| rewrite_metrics_key_for_rename(s, &map))
+                    {
+                        g.format_specific
+                            .insert(k.to_string(), serde_json::Value::String(next_val));
+                    }
+                }
                 for d in &mut g.layers {
+                    for k in [
+                        crate::metrics::DRAWING_METRIC_LEFT_KEY,
+                        crate::metrics::DRAWING_METRIC_RIGHT_KEY,
+                    ] {
+                        if let Some(next_val) = d
+                            .format_specific
+                            .get(k)
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| rewrite_metrics_key_for_rename(s, &map))
+                        {
+                            d.format_specific
+                                .insert(k.to_string(), serde_json::Value::String(next_val));
+                        }
+                    }
                     for s in &mut d.shapes {
                         if let Shape::Component(c) = s {
                             if let Some(next) = map.get(&c.reference) {
@@ -833,7 +885,454 @@ pub fn rename_glyphs_in_layer(
         station.kerning_rtl = new_rtl;
     }
 
+    // Rewrite OpenType feature, class, and prefix code (comment-, string-, and featureNames-aware)
+    let features_changed = {
+        let f = layer.features();
+        f.classes
+            .values()
+            .any(|c| rewrite_feature_code_for_rename(&c.code, &map) != c.code)
+            || f.features
+                .iter()
+                .any(|(_, c)| rewrite_feature_code_for_rename(&c.code, &map) != c.code)
+            || f.prefixes
+                .values()
+                .any(|c| rewrite_feature_code_for_rename(&c.code, &map) != c.code)
+    };
+    if features_changed {
+        let features = layer.features_mut();
+        for c in features.classes.values_mut() {
+            c.code = rewrite_feature_code_for_rename(&c.code, &map);
+        }
+        for (_, c) in features.features.iter_mut() {
+            c.code = rewrite_feature_code_for_rename(&c.code, &map);
+        }
+        for c in features.prefixes.values_mut() {
+            c.code = rewrite_feature_code_for_rename(&c.code, &map);
+        }
+    }
+
     Ok(moved.into_iter().map(|(o, n, _)| (o, n)).collect())
+}
+
+/// Rewrite a metrics key referencing a renamed glyph, preserving `=`/`==`/`|`
+/// prefixes and arithmetic / `@y` suffixes. Returns `None` if unchanged.
+pub fn rewrite_metrics_key_for_rename(
+    raw: &str,
+    map: &HashMap<SmolStr, SmolStr>,
+) -> Option<String> {
+    let parsed = crate::metrics::parse_metrics_key(raw)?;
+    let crate::metrics::ParsedMetricsKey::GlyphRef {
+        glyph_name: Some(ref ref_name),
+        ..
+    } = parsed
+    else {
+        return None;
+    };
+    let next_name = map.get(ref_name.as_str())?;
+    if next_name.as_str() == ref_name.as_str() {
+        return None;
+    }
+    let trimmed = raw.trim();
+    let (prefix, rest) = if let Some(r) = trimmed.strip_prefix("==") {
+        ("==", r)
+    } else if let Some(r) = trimmed.strip_prefix('=') {
+        ("=", r)
+    } else {
+        ("", trimmed)
+    };
+    let (mirror, body) = if let Some(r) = rest.strip_prefix('|') {
+        ("|", r)
+    } else {
+        ("", rest)
+    };
+    let suffix = body.strip_prefix(ref_name.as_str())?;
+    Some(format!("{prefix}{mirror}{next_name}{suffix}"))
+}
+
+/// Rewrite glyph-name tokens in OpenType FEA source for a simultaneous rename map,
+/// preserving `#` comments, `@class` tokens, quoted strings, and `featureNames {}` blocks.
+pub fn rewrite_feature_code_for_rename(
+    code: &str,
+    map: &HashMap<SmolStr, SmolStr>,
+) -> String {
+    if code.is_empty() || map.is_empty() {
+        return code.to_string();
+    }
+    let mut fn_state = FeatureNamesScanState::default();
+    let mut out = String::with_capacity(code.len());
+    for (idx, line) in code.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if fn_state.consume_line(line) {
+            out.push_str(line);
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'#' {
+                out.push_str(&line[i..]);
+                break;
+            }
+            if b == b'"' || b == b'\'' {
+                let start = i;
+                let quote = b;
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                out.push_str(&line[start..i]);
+                continue;
+            }
+            if b == b'@' && i + 1 < bytes.len() && is_fea_ident_char(bytes[i + 1]) {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_fea_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                out.push_str(&line[start..i]);
+                continue;
+            }
+            if is_fea_ident_char(b) {
+                let start = i;
+                while i < bytes.len() && is_fea_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                let tok = &line[start..i];
+                if let Some(next) = map.get(tok) {
+                    out.push_str(next.as_str());
+                } else {
+                    out.push_str(tok);
+                }
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Atomically delete glyphs from `layer` and clean up all font-owned references:
+/// component shapes, metrics keys, LTR/RTL kerning pairs, kerning groups, and
+/// OpenType feature classes/features/prefixes.
+pub fn delete_glyphs_in_layer(layer: &mut FontLayer, names: &[String]) -> CoreResult<usize> {
+    let del_set: HashSet<String> = names
+        .iter()
+        .filter(|n| layer.get_glyph(n.as_str()).is_some())
+        .cloned()
+        .collect();
+    if del_set.is_empty() {
+        return Ok(0);
+    }
+
+    // 1. Remove the glyphs themselves.
+    let mut removed_count = 0usize;
+    for name in &del_set {
+        if layer.remove_glyph(name) {
+            removed_count += 1;
+        }
+    }
+
+    // 2. Remove dangling component shapes and clear metrics keys referencing deleted glyphs.
+    let remaining_names = layer.glyph_order();
+    let is_deleted_mk = |raw: &str| -> bool {
+        matches!(
+            crate::metrics::parse_metrics_key(raw),
+            Some(crate::metrics::ParsedMetricsKey::GlyphRef {
+                glyph_name: Some(ref g),
+                ..
+            }) if del_set.contains(g.as_str())
+        )
+    };
+    for gname in remaining_names {
+        let needs_edit = layer.get_glyph(&gname).is_some_and(|g| {
+            let has_glyph_mk = [
+                crate::metrics::GLYPH_METRIC_LEFT_KEY,
+                crate::metrics::GLYPH_METRIC_RIGHT_KEY,
+            ]
+            .iter()
+            .any(|k| {
+                g.format_specific
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(is_deleted_mk)
+            });
+            has_glyph_mk
+                || g.layers.iter().any(|d| {
+                    let has_drawing_mk = [
+                        crate::metrics::DRAWING_METRIC_LEFT_KEY,
+                        crate::metrics::DRAWING_METRIC_RIGHT_KEY,
+                    ]
+                    .iter()
+                    .any(|k| {
+                        d.format_specific
+                            .get(*k)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(is_deleted_mk)
+                    });
+                    has_drawing_mk
+                        || d.shapes.iter().any(|s| match s {
+                            Shape::Component(c) => del_set.contains(c.reference.as_str()),
+                            _ => false,
+                        })
+                })
+        });
+        if needs_edit {
+            if let Some(g) = layer.get_glyph_mut(&gname) {
+                for k in [
+                    crate::metrics::GLYPH_METRIC_LEFT_KEY,
+                    crate::metrics::GLYPH_METRIC_RIGHT_KEY,
+                ] {
+                    if g.format_specific
+                        .get(k)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(is_deleted_mk)
+                    {
+                        g.format_specific.remove(k);
+                    }
+                }
+                for d in &mut g.layers {
+                    for k in [
+                        crate::metrics::DRAWING_METRIC_LEFT_KEY,
+                        crate::metrics::DRAWING_METRIC_RIGHT_KEY,
+                    ] {
+                        if d.format_specific
+                            .get(k)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(is_deleted_mk)
+                        {
+                            d.format_specific.remove(k);
+                        }
+                    }
+                    d.shapes.retain(|s| match s {
+                        Shape::Component(c) => !del_set.contains(c.reference.as_str()),
+                        _ => true,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Prune kerning groups (tracking emptied groups) and strip affected LTR/RTL pairs.
+    let mut rem_left: HashSet<String> = del_set.clone();
+    let mut rem_right: HashSet<String> = del_set.clone();
+    {
+        let first_groups = layer.first_kern_groups_mut();
+        let mut empty_keys = Vec::new();
+        for (name, members) in first_groups.iter_mut() {
+            let before = members.len();
+            members.retain(|m| !del_set.contains(m.as_str()));
+            if before > 0 && members.is_empty() {
+                let k = format!("@{}", name.strip_prefix('@').unwrap_or(name.as_str()));
+                rem_left.insert(k);
+                empty_keys.push(name.clone());
+            }
+        }
+        for k in empty_keys {
+            first_groups.shift_remove(&k);
+        }
+    }
+    {
+        let second_groups = layer.second_kern_groups_mut();
+        let mut empty_keys = Vec::new();
+        for (name, members) in second_groups.iter_mut() {
+            let before = members.len();
+            members.retain(|m| !del_set.contains(m.as_str()));
+            if before > 0 && members.is_empty() {
+                let k = format!("@{}", name.strip_prefix('@').unwrap_or(name.as_str()));
+                rem_right.insert(k);
+                empty_keys.push(name.clone());
+            }
+        }
+        for k in empty_keys {
+            second_groups.shift_remove(&k);
+        }
+    }
+    for station in layer.stations_mut() {
+        station
+            .kerning
+            .retain(|(l, r), _| !rem_left.contains(l.as_str()) && !rem_right.contains(r.as_str()));
+        station.kerning_rtl.retain(|(l, r), _| {
+            !rem_right.contains(l.as_str()) && !rem_left.contains(r.as_str())
+        });
+    }
+
+    // 4. Clean OpenType feature classes, features, and prefixes.
+    let del_refs: HashSet<&str> = del_set.iter().map(String::as_str).collect();
+    let features_changed = {
+        let f = layer.features();
+        f.classes
+            .values()
+            .any(|c| strip_deleted_glyph_tokens_from_class_code(&c.code, &del_refs) != c.code)
+            || f.features.iter().any(|(_, c)| {
+                comment_out_feature_lines_referencing_deleted_glyphs(&c.code, &del_refs) != c.code
+            })
+            || f.prefixes.values().any(|c| {
+                comment_out_feature_lines_referencing_deleted_glyphs(&c.code, &del_refs) != c.code
+            })
+    };
+    if features_changed {
+        let features = layer.features_mut();
+        for c in features.classes.values_mut() {
+            c.code = strip_deleted_glyph_tokens_from_class_code(&c.code, &del_refs);
+        }
+        for (_, c) in features.features.iter_mut() {
+            c.code = comment_out_feature_lines_referencing_deleted_glyphs(&c.code, &del_refs);
+        }
+        for c in features.prefixes.values_mut() {
+            c.code = comment_out_feature_lines_referencing_deleted_glyphs(&c.code, &del_refs);
+        }
+    }
+
+    Ok(removed_count)
+}
+
+/// Canonical import normalization for raw Babelfont JSON drawings:
+/// ensures `shapes` array, non-empty drawing `id`, and tagged `master` links
+/// (matching `font-import-canonicalization.ts::normalizeImportedDrawings`).
+pub fn normalize_imported_drawings_json(font: &mut serde_json::Value) {
+    let Some(font_obj) = font.as_object_mut() else {
+        return;
+    };
+    let known_station_ids: HashSet<String> = font_obj
+        .get("masters")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let Some(glyphs) = font_obj.get_mut("glyphs").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for glyph in glyphs {
+        let Some(layers) = glyph.get_mut("layers").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for drawing in layers {
+            let Some(d) = drawing.as_object_mut() else {
+                continue;
+            };
+            if !d.contains_key("shapes") {
+                d.insert("shapes".to_string(), serde_json::Value::Array(Vec::new()));
+            }
+            let needs_id = match d.get("id").and_then(|v| v.as_str()) {
+                Some(s) if !s.is_empty() => false,
+                _ => true,
+            };
+            if needs_id {
+                d.insert(
+                    "id".to_string(),
+                    serde_json::Value::String(crate::handles::generate_stable_id()),
+                );
+            }
+            let drawing_id = d
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let is_bg = d
+                .get("is_background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let names_its_station = !is_bg
+                && drawing_id
+                    .as_deref()
+                    .is_some_and(|id| known_station_ids.contains(id));
+
+            match d.get("master").cloned() {
+                None => {
+                    let next = if names_its_station {
+                        serde_json::json!({
+                            "type": "DefaultForMaster",
+                            "master": drawing_id.unwrap(),
+                        })
+                    } else {
+                        serde_json::json!({ "type": "FreeFloating" })
+                    };
+                    d.insert("master".to_string(), next);
+                }
+                Some(serde_json::Value::Null) => {
+                    if names_its_station {
+                        d.insert(
+                            "master".to_string(),
+                            serde_json::json!({
+                                "type": "DefaultForMaster",
+                                "master": drawing_id.unwrap(),
+                            }),
+                        );
+                    }
+                }
+                Some(serde_json::Value::String(s)) => {
+                    if s.is_empty() {
+                        if names_its_station {
+                            d.insert(
+                                "master".to_string(),
+                                serde_json::json!({
+                                    "type": "DefaultForMaster",
+                                    "master": drawing_id.unwrap(),
+                                }),
+                            );
+                        }
+                    } else {
+                        d.insert(
+                            "master".to_string(),
+                            serde_json::json!({
+                                "type": "DefaultForMaster",
+                                "master": s,
+                            }),
+                        );
+                    }
+                }
+                Some(serde_json::Value::Object(ref rec)) if !rec.contains_key("type") => {
+                    let station_id = rec
+                        .get("master")
+                        .or_else(|| rec.get("DefaultForMaster"))
+                        .or_else(|| rec.get("default_for_master"))
+                        .and_then(|v| v.as_str());
+                    if let Some(sid) = station_id {
+                        d.insert(
+                            "master".to_string(),
+                            serde_json::json!({
+                                "type": "DefaultForMaster",
+                                "master": sid,
+                            }),
+                        );
+                    } else if let Some(assoc_id) = rec
+                        .get("associated_with_master")
+                        .or_else(|| rec.get("AssociatedWithMaster"))
+                        .and_then(|v| v.as_str())
+                    {
+                        d.insert(
+                            "master".to_string(),
+                            serde_json::json!({
+                                "type": "AssociatedWithMaster",
+                                "master": assoc_id,
+                            }),
+                        );
+                    } else if rec.contains_key("FreeFloating") || rec.is_empty() {
+                        d.insert(
+                            "master".to_string(),
+                            serde_json::json!({ "type": "FreeFloating" }),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 // ── Feature-Code Delete-Glyph Helpers (shared by delete-glyphs-preflight.ts) ─

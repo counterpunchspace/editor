@@ -508,6 +508,14 @@ impl FontLayer {
         self.resolve_field(|d| d.features.as_ref(), |b| &b.features)
     }
 
+    pub fn features_mut(&mut self) -> &mut Features {
+        if self.delta.features.is_none() {
+            let current = self.features().clone();
+            self.delta.features = Some(current);
+        }
+        self.delta.features.as_mut().unwrap()
+    }
+
     pub fn names(&self) -> &Names {
         self.resolve_field(|d| d.names.as_ref(), |b| &b.names)
     }

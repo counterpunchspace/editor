@@ -1,5 +1,6 @@
 import type { Station } from './babelfont-model';
 import { flattenKerningMap } from './delete-glyphs-preflight';
+import { getRustDocBackend, getRustDocHandle } from './rust-doc-store';
 
 export type KerningRow = Map<string, number> | Record<string, number>;
 export type KerningContainer =
@@ -198,11 +199,44 @@ export function resolvePreferredKerningPairValue(
     return null;
 }
 
+/**
+ * Resolve effective LTR or RTL kerning for a glyph pair on a RustDoc-backed font
+ * using the canonical Rust 4-tier multi-group resolver (`metrics::kerning::resolve_kerning`).
+ */
+export function resolveFontKerningPair(
+    font: unknown,
+    stationId: string,
+    firstGlyph: string,
+    secondGlyph: string,
+    isRTL: boolean = false
+): number | null {
+    const handle =
+        typeof font === 'object' && font !== null
+            ? ((font as { _docHandle?: number })._docHandle ??
+              getRustDocHandle(font))
+            : null;
+    if (typeof handle === 'number' && handle > 0) {
+        const wasm = getRustDocBackend();
+        if (typeof wasm.doc_resolve_kerning_pair === 'function') {
+            const val = wasm.doc_resolve_kerning_pair(
+                handle,
+                stationId,
+                firstGlyph,
+                secondGlyph,
+                isRTL
+            );
+            return Number.isNaN(val) ? null : val;
+        }
+    }
+    return null;
+}
+
 type KerningLigatureRebuildHost = {
     parent?: () => unknown;
     rebuildAutomaticCompositesForKerningPair?: (
         firstKey: string,
-        secondKey: string
+        secondKey: string,
+        options?: { stationId?: string }
     ) => Set<string>;
 };
 
@@ -217,7 +251,11 @@ function rebuildAutomaticLigaturesAfterKerningPair(
     }
     const parent = (station as KerningLigatureRebuildHost).parent?.();
     const host = parent as KerningLigatureRebuildHost | undefined;
-    host?.rebuildAutomaticCompositesForKerningPair?.(firstKey, secondKey);
+    host?.rebuildAutomaticCompositesForKerningPair?.(
+        firstKey,
+        secondKey,
+        station.id ? { stationId: station.id } : undefined
+    );
 }
 
 export function setKerningPairValueOnStation(
