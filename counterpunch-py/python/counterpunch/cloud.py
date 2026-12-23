@@ -971,6 +971,8 @@ class CloudSession:
         else:
             if shard_id == "features":
                 changes.append({"path": "features", "op": "set"})
+            elif shard_id == "font-deps":
+                changes.append({"path": "fontDeps", "op": "set"})
             elif shard_id.startswith("kerning:"):
                 changes.append({"path": "masters", "op": "set"})
             elif shard_id.startswith("catalog:"):
@@ -988,7 +990,6 @@ class CloudSession:
                     "second_kern_groups",
                     "upm",
                     "version",
-                    "features",
                     "format_specific",
                 ):
                     changes.append({"path": key, "op": "set"})

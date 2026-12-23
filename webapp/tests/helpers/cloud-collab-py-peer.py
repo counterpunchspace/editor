@@ -1097,12 +1097,14 @@ def main() -> int:
                     _pull_all_including_new_shards(font)
                     traffic_before = fault_injector.snapshot_traffic()
                     progress_ticks: list[dict[str, Any]] = []
-                    def _on_progress(ev: Any) -> None:
+                    def _on_progress(
+                        phase: str, completed: int = 0, total: int = 0
+                    ) -> None:
                         progress_ticks.append(
                             {
-                                "phase": getattr(ev, "phase", None),
-                                "completed": getattr(ev, "completed", None),
-                                "total": getattr(ev, "total", None),
+                                "phase": phase,
+                                "completed": completed,
+                                "total": total,
                             }
                         )
                     saved = font.save_to_cloud(
