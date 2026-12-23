@@ -11905,6 +11905,7 @@ export class PatchSyncEngine {
      * Use this when the caller already has committed next-drawing JSON and the
      * bridge's shared `_fontJson` reference may alias mutable editor storage.
      */
+    private _inSnapshotSyncDepth = 0;
     syncDrawingSnapshotsFromJson(
         drawingTargets: DrawingSnapshotSyncTarget[],
         label: string,
@@ -11934,18 +11935,23 @@ export class PatchSyncEngine {
             seenTargets.add(key);
             uniqueTargets.push(target);
         }
-        this._commitDrawingSyncTargets(uniqueTargets, label, {
-            oldValue,
-            newValue,
-            visualAnchorSide,
-            workerReplayTargets,
-            editSource,
-            compileChangeSource,
-            compileEditType,
-            preserveOmittedFields: false,
-            notifyOnNoop: true,
-            logPrefix: 'Drawing snapshot sync committed'
-        });
+        this._inSnapshotSyncDepth += 1;
+        try {
+            this._commitDrawingSyncTargets(uniqueTargets, label, {
+                oldValue,
+                newValue,
+                visualAnchorSide,
+                workerReplayTargets,
+                editSource,
+                compileChangeSource,
+                compileEditType,
+                preserveOmittedFields: false,
+                notifyOnNoop: true,
+                logPrefix: 'Drawing snapshot sync committed'
+            });
+        } finally {
+            this._inSnapshotSyncDepth -= 1;
+        }
     }
     /**
      * A drawing-snapshot sync that wrote nothing still refreshes compile
@@ -18285,6 +18291,7 @@ export class PatchSyncEngine {
             // Y.Doc -> JSON -> RustDoc is redundant (and caused 20-35ms
             // commitSync spikes on large drawings like multi-contour transforms).
             const isPureLocalLeafReadBack =
+                this._inSnapshotSyncDepth === 0 &&
                 glyphNameRemaps.length === 0 &&
                 effectiveOperations.length > 0 &&
                 effectiveOperations.every((op) => {
@@ -20755,6 +20762,7 @@ export class PatchSyncEngine {
         drawingId: string,
         prefetchedDrawingJson?: Record<string, unknown> | null
     ): boolean {
+        if (!this._glyphMapForName(glyphName)) return false;
         const documentId = this.documentIdForPath(['glyphs', glyphName]);
         return (
             this._applySettledDrawingsForDocument(documentId, [
