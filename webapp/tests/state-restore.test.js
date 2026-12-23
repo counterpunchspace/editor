@@ -225,7 +225,7 @@ describe('ensureStartupStateReady', () => {
                 throw new Error('bad url state');
             }),
             decodeLocation: jest.fn(),
-            decodeFeatures: jest.fn()
+            decodeFeatureOverrides: jest.fn()
         }));
 
         const { ensureStartupStateReady } = require('../js/state-restore');
@@ -275,12 +275,18 @@ describe('ensureStartupStateReady', () => {
 
         const { restoreStateFromUrl } = require('../js/state-restore');
 
-        window.history.replaceState({}, '', '/?features=liga,dlig');
+        window.history.replaceState(
+            {},
+            '',
+            '/?features=-liga,dlig&lang=latn:ROM'
+        );
 
-        const setEnabledFeatures = jest.fn().mockResolvedValue(undefined);
+        const setFeatureOverrides = jest.fn().mockResolvedValue(undefined);
+        const setLanguageFromUrlParam = jest.fn().mockReturnValue(true);
         const glyphCanvas = {
             featuresManager: {
-                setEnabledFeatures
+                setFeatureOverrides,
+                setLanguageFromUrlParam
             },
             axesManager: null,
             textRunEditor: null,
@@ -297,12 +303,64 @@ describe('ensureStartupStateReady', () => {
             editor_mode: 'text',
             editor_variation_location: {},
             editor_opentype_features_in_subset: {},
-            editor_opentype_features_not_in_subset: {}
+            editor_opentype_features_not_in_subset: {},
+            editor_opentype_feature_overrides: {},
+            editor_opentype_language: null
         };
 
         await restoreStateFromUrl(glyphCanvas);
 
-        expect(setEnabledFeatures).toHaveBeenCalledWith(['liga', 'dlig']);
+        expect(setLanguageFromUrlParam).toHaveBeenCalledWith('latn:ROM');
+        expect(setFeatureOverrides).toHaveBeenCalledWith({
+            liga: false,
+            dlig: true
+        });
+    });
+
+    test('leaves default-on features untouched when URL has no features param', async () => {
+        jest.resetModules();
+
+        jest.doMock('../js/state-sync', () => ({
+            initStateSync: jest.fn(),
+            enableSync: jest.fn(),
+            disableSync: jest.fn()
+        }));
+        jest.unmock('../js/url-state');
+
+        const { restoreStateFromUrl } = require('../js/state-restore');
+        window.history.replaceState({}, '', '/?text=ş');
+
+        const setFeatureOverrides = jest.fn().mockResolvedValue(undefined);
+        const setLanguageFromUrlParam = jest.fn();
+        const glyphCanvas = {
+            featuresManager: {
+                setFeatureOverrides,
+                setLanguageFromUrlParam
+            },
+            axesManager: null,
+            textRunEditor: null,
+            outlineEditor: { active: false },
+            renderer: null,
+            autoSelectMatchingStation: jest.fn().mockResolvedValue(undefined),
+            alignTextModeEscapeStateWithCurrentStation: jest.fn()
+        };
+
+        window.stateManager = {
+            editor_file: '',
+            editor_text_buffer: '',
+            editor_cursor_position: 0,
+            editor_mode: 'text',
+            editor_variation_location: {},
+            editor_opentype_features_in_subset: {},
+            editor_opentype_features_not_in_subset: {},
+            editor_opentype_feature_overrides: {},
+            editor_opentype_language: null
+        };
+
+        await restoreStateFromUrl(glyphCanvas);
+
+        expect(setFeatureOverrides).not.toHaveBeenCalled();
+        expect(setLanguageFromUrlParam).not.toHaveBeenCalled();
     });
 
     test('retries URL cursor after shaping if edit restore had no glyphs', async () => {
@@ -566,7 +624,10 @@ describe('ensureStartupStateReady', () => {
         const setAxisValue = jest.fn();
         const applyInitialViewportFit = jest.fn().mockResolvedValue(undefined);
         const glyphCanvas = {
-            featuresManager: { setEnabledFeatures },
+            featuresManager: {
+                setFeatureOverrides: setEnabledFeatures,
+                setLanguageFromUrlParam: jest.fn()
+            },
             axesManager: {
                 reconcileLocation: (loc) => ({ ...loc }),
                 setAxisValue,
@@ -586,11 +647,13 @@ describe('ensureStartupStateReady', () => {
             editor_mode: 'text',
             editor_variation_location: {},
             editor_opentype_features_in_subset: {},
-            editor_opentype_features_not_in_subset: {}
+            editor_opentype_features_not_in_subset: {},
+            editor_opentype_feature_overrides: {},
+            editor_opentype_language: null
         };
 
         const firstRestore = ensureStartupStateReady(glyphCanvas);
-        expect(setEnabledFeatures).toHaveBeenCalledWith(['liga']);
+        expect(setEnabledFeatures).toHaveBeenCalledWith({ liga: true });
 
         resetStartupStateReady();
         resolveFeatures();

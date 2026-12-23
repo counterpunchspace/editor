@@ -2,7 +2,11 @@
 // Captures all state changes with full stack traces for error reporting
 
 import { Logger } from './logger';
-import { updateUrlState, encodeLocation, encodeFeatures } from './url-state';
+import {
+    updateUrlState,
+    encodeLocation,
+    encodeFeatureOverrides
+} from './url-state';
 import {
     DEFAULT_LINE_HEIGHT_PERCENT,
     DEFAULT_TEXT_ALIGN,
@@ -205,6 +209,8 @@ export class StateManager {
         this._state.editor_isAnimating = false;
         this._state.editor_opentype_features_in_subset = {};
         this._state.editor_opentype_features_not_in_subset = {};
+        this._state.editor_opentype_feature_overrides = {};
+        this._state.editor_opentype_language = null;
         this._state.editor_variation_location = {};
         this._state.editor_active_canvas_plugins = [];
         this._state.editor_line_height = DEFAULT_LINE_HEIGHT_PERCENT;
@@ -317,18 +323,17 @@ export class StateManager {
         // Mode
         urlState.mode = this._state.editor_mode;
 
-        // OpenType features (only active ones)
-        const activeFeatures = Object.entries(
-            this._state.editor_opentype_features_in_subset || {}
-        )
-            .filter(([tag, enabled]) => enabled)
-            .map(([tag, _]) => tag);
+        // OpenType feature overrides (delta from OpenType defaults: "ss01,-liga")
+        const encodedOverrides = encodeFeatureOverrides(
+            this._state.editor_opentype_feature_overrides || {}
+        );
+        urlState.features =
+            encodedOverrides.length > 0 ? encodedOverrides : null;
 
-        if (activeFeatures.length > 0) {
-            urlState.features = encodeFeatures(activeFeatures);
-        } else {
-            urlState.features = null;
-        }
+        // OpenType language system (omitted when Default/Auto)
+        const otLang = this._state.editor_opentype_language;
+        urlState.lang =
+            typeof otLang === 'string' && otLang.length > 0 ? otLang : null;
 
         // Variation location
         const varLocation = this._state.editor_variation_location;

@@ -3837,6 +3837,17 @@ export class TextRunEditor {
         if (direction) {
             buffer.setDirection(direction);
         }
+        const shapingOptions =
+            this.featuresManager?.getHarfBuzzShapingOptions?.();
+        if (shapingOptions?.script && typeof buffer.setScript === 'function') {
+            buffer.setScript(shapingOptions.script);
+        }
+        if (
+            shapingOptions?.language &&
+            typeof buffer.setLanguage === 'function'
+        ) {
+            buffer.setLanguage(shapingOptions.language);
+        }
         buffer.guessSegmentProperties();
         if (features) {
             this.hb.shape(hbFont, buffer, features);

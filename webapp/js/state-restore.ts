@@ -1,7 +1,11 @@
 // Application State Restoration from URL
 // Restores application state from URL parameters on load
 
-import { readUrlState, decodeLocation, decodeFeatures } from './url-state';
+import {
+    readUrlState,
+    decodeLocation,
+    decodeFeatureOverrides
+} from './url-state';
 import { Logger } from './logger';
 import type { GlyphCanvas } from './glyph-canvas';
 import { userspaceLocationsEqual, type UserspaceLocation } from './locations';
@@ -215,22 +219,19 @@ export async function restoreStateFromUrl(
             window.stateManager.editor_file = urlState.file;
         }
 
-        // 1. Restore features from URL
-        if (urlState.features !== undefined) {
-            const features = urlState.features
-                ? decodeFeatures(urlState.features)
-                : [];
-
-            // Convert array to object {liga: true, kern: false, ...}
-            const featureSettings: Record<string, boolean> = {};
-            if (features && features.length > 0) {
-                for (const tag of features) {
-                    featureSettings[tag] = true;
-                }
-            }
-            window.stateManager.editor_opentype_features_in_subset =
-                featureSettings;
+        // 1. Restore delta feature overrides from URL (e.g. "ss01,-liga")
+        if (urlState.features !== undefined && urlState.features !== null) {
+            const overrides = decodeFeatureOverrides(urlState.features) || {};
+            window.stateManager.editor_opentype_feature_overrides = overrides;
+            window.stateManager.editor_opentype_features_in_subset = {
+                ...overrides
+            };
             window.stateManager.editor_opentype_features_not_in_subset = {};
+        }
+
+        // 1b. Restore OpenType language system from URL (e.g. "latn:ROM")
+        if (urlState.lang) {
+            window.stateManager.editor_opentype_language = urlState.lang;
         }
 
         // 2. Restore userspace variation location
@@ -327,28 +328,22 @@ async function applyStateToManagers(
     glyphCanvas: GlyphCanvas,
     epoch: number = startupStateEpoch
 ): Promise<void> {
-    // 1. Apply features FIRST (before text, as it affects shaping)
-    const featuresInSubset =
-        window.stateManager.editor_opentype_features_in_subset || {};
-    const featuresNotInSubset =
-        window.stateManager.editor_opentype_features_not_in_subset || {};
-    const features = {
-        ...featuresInSubset,
-        ...featuresNotInSubset
-    };
-    if (features && glyphCanvas.featuresManager) {
-        console.log('Applying features:', features);
-
-        const enabledFeatures = Object.entries(features)
-            .filter(([, enabled]) => enabled)
-            .map(([tag]) => tag);
-
-        await glyphCanvas.featuresManager.setEnabledFeatures(enabledFeatures);
-        if (epoch !== startupStateEpoch) {
-            return;
+    // 1. Apply OpenType language and delta feature overrides FIRST (before text)
+    if (glyphCanvas.featuresManager) {
+        const restoredLang = window.stateManager.editor_opentype_language;
+        if (typeof restoredLang === 'string' && restoredLang.length > 0) {
+            glyphCanvas.featuresManager.setLanguageFromUrlParam(restoredLang);
         }
-        // Text buffer restore in step 3 calls setTextBuffer(), which reshapes
-        // with the restored HarfBuzz feature settings.
+
+        const overrides =
+            window.stateManager.editor_opentype_feature_overrides || {};
+        if (Object.keys(overrides).length > 0) {
+            console.log('Applying feature overrides:', overrides);
+            await glyphCanvas.featuresManager.setFeatureOverrides(overrides);
+            if (epoch !== startupStateEpoch) {
+                return;
+            }
+        }
     }
 
     // 2. Apply userspace variation location

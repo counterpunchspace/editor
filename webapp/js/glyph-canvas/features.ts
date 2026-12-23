@@ -1,9 +1,143 @@
 import {
     get_font_features_with_tables,
+    get_font_language_systems,
     get_stylistic_set_names
 } from '../opentype-table-reader';
-import { getOpentypeFeatureInfo } from '../opentype-features';
+import {
+    extractFontLanguageSystemPairs,
+    getOpenTypeLanguageName,
+    getOpenTypeScriptName,
+    getOpentypeFeatureInfo
+} from '../opentype-features';
 import { Logger } from '../logger';
+
+export type LanguageSystemSelection =
+    | { kind: 'auto' }
+    | { kind: 'script_default'; script: string }
+    | { kind: 'language'; script: string; language: string };
+
+export interface LanguageSystemGroup {
+    script: string;
+    scriptName: string;
+    languages: Array<{ tag: string; name: string }>;
+}
+
+export type CompiledLanguageSystems = Record<string, Record<string, string[]>>;
+
+export function parseLanguageSystemsJson(
+    json: string
+): CompiledLanguageSystems {
+    const parsed: unknown = JSON.parse(json);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return {};
+    }
+    const result: CompiledLanguageSystems = {};
+    for (const [scriptTag, langsValue] of Object.entries(
+        parsed as Record<string, unknown>
+    )) {
+        if (
+            !langsValue ||
+            typeof langsValue !== 'object' ||
+            Array.isArray(langsValue)
+        ) {
+            continue;
+        }
+        const scriptKey = scriptTag.trim();
+        if (!scriptKey) continue;
+        const langsOut: Record<string, string[]> = {};
+        for (const [langTag, featsValue] of Object.entries(
+            langsValue as Record<string, unknown>
+        )) {
+            if (!Array.isArray(featsValue)) continue;
+            const langKey = langTag.trim();
+            if (!langKey) continue;
+            langsOut[langKey] = featsValue.filter(
+                (item): item is string => typeof item === 'string'
+            );
+        }
+        result[scriptKey] = langsOut;
+    }
+    return result;
+}
+
+export function encodeLanguageSystemSelection(
+    selection: LanguageSystemSelection
+): string {
+    if (selection.kind === 'auto') {
+        return 'auto';
+    }
+    if (selection.kind === 'script_default') {
+        return `script:${selection.script}`;
+    }
+    return `lang:${selection.script}:${selection.language}`;
+}
+
+export function decodeLanguageSystemSelection(
+    value: string
+): LanguageSystemSelection {
+    if (value.startsWith('script:')) {
+        const script = value.slice('script:'.length).trim();
+        if (script) {
+            return { kind: 'script_default', script };
+        }
+    } else if (value.startsWith('lang:')) {
+        const rest = value.slice('lang:'.length);
+        const sep = rest.indexOf(':');
+        if (sep > 0) {
+            const script = rest.slice(0, sep).trim();
+            const language = rest.slice(sep + 1).trim();
+            if (script && language) {
+                return { kind: 'language', script, language };
+            }
+        }
+    }
+    return { kind: 'auto' };
+}
+
+export function encodeUrlLanguageSystem(
+    selection: LanguageSystemSelection
+): string | null {
+    if (selection.kind === 'auto') {
+        return null;
+    }
+    if (selection.kind === 'script_default') {
+        return `${selection.script}:dflt`;
+    }
+    return `${selection.script}:${selection.language}`;
+}
+
+export function decodeUrlLanguageSystem(
+    param: string | null | undefined
+): LanguageSystemSelection {
+    if (!param) {
+        return { kind: 'auto' };
+    }
+    const trimmed = param.trim();
+    const sep = trimmed.indexOf(':');
+    if (sep <= 0) {
+        return { kind: 'auto' };
+    }
+    const script = trimmed.slice(0, sep).trim();
+    const language = trimmed.slice(sep + 1).trim();
+    if (!script || !language) {
+        return { kind: 'auto' };
+    }
+    if (language.toLowerCase() === 'dflt') {
+        return { kind: 'script_default', script };
+    }
+    return { kind: 'language', script, language };
+}
+
+export function hasNonTrivialLanguageSystems(
+    groups: readonly LanguageSystemGroup[]
+): boolean {
+    if (groups.length > 1) {
+        return true;
+    }
+    return groups.some((group) =>
+        group.languages.some((lang) => lang.tag.toLowerCase() !== 'dflt')
+    );
+}
 
 const console = new Logger('OpentypeFeatures');
 
@@ -270,6 +404,9 @@ export class FeaturesManager {
     editingFontBytes: Uint8Array | null;
     featuresSection: HTMLElement | null;
     featureResetButton: HTMLButtonElement | null;
+    languageSelect: HTMLSelectElement | null;
+    languageSelection: LanguageSystemSelection;
+    compiledLanguageSystems: CompiledLanguageSystems;
     callbacks: Record<string, Function[]>;
     private renderGeneration = 0;
     private lastRenderedFeaturesSignature: string | null = null;
@@ -283,6 +420,9 @@ export class FeaturesManager {
         this.editingFontBytes = null; // Editing font bytes (subset with closure)
         this.featuresSection = null;
         this.featureResetButton = null;
+        this.languageSelect = null;
+        this.languageSelection = { kind: 'auto' };
+        this.compiledLanguageSystems = {};
     }
 
     on(event: string, callback: Function) {
@@ -299,6 +439,7 @@ export class FeaturesManager {
         featuresSection.id = 'glyph-features-section';
         this.featuresSection = featuresSection;
         this.featureResetButton = null;
+        this.languageSelect = null;
         this.lastRenderedFeaturesSignature = null;
         return featuresSection;
     }
@@ -311,7 +452,236 @@ export class FeaturesManager {
         this.featureAvailabilityInEditingSubset = {};
         this.editingFontBytes = null;
         this.featureResetButton = null;
+        this.languageSelect = null;
+        this.languageSelection = { kind: 'auto' };
+        this.compiledLanguageSystems = {};
         this.featuresSection?.replaceChildren();
+    }
+
+    getLanguageSystemGroups(): {
+        groups: LanguageSystemGroup[];
+        compiled: CompiledLanguageSystems;
+    } {
+        const compiled = this.readCompiledLanguageSystems();
+        this.compiledLanguageSystems = compiled;
+
+        const sourcePairs = extractFontLanguageSystemPairs(
+            window.currentFontModel?.features
+        );
+        const merged = new Map<string, Set<string>>();
+        const addPair = (scriptTag: string, langTag: string) => {
+            const sc = scriptTag.trim();
+            const lg = langTag.trim();
+            if (!sc || !lg) return;
+            let set = merged.get(sc);
+            if (!set) {
+                set = new Set<string>();
+                merged.set(sc, set);
+            }
+            set.add(lg.toLowerCase() === 'dflt' ? 'dflt' : lg);
+        };
+
+        for (const [scriptTag, langs] of Object.entries(sourcePairs)) {
+            for (const langTag of langs) {
+                addPair(scriptTag, langTag);
+            }
+        }
+        for (const [scriptTag, langs] of Object.entries(compiled)) {
+            for (const langTag of Object.keys(langs)) {
+                addPair(scriptTag, langTag);
+            }
+        }
+
+        const sortedScripts = Array.from(merged.keys()).sort((a, b) => {
+            if (a === 'DFLT' && b !== 'DFLT') return -1;
+            if (b === 'DFLT' && a !== 'DFLT') return 1;
+            return getOpenTypeScriptName(a).localeCompare(
+                getOpenTypeScriptName(b)
+            );
+        });
+
+        const groups: LanguageSystemGroup[] = sortedScripts.map((script) => {
+            const langSet = merged.get(script)!;
+            langSet.add('dflt');
+            const namedLangs = Array.from(langSet)
+                .filter((lang) => lang !== 'dflt')
+                .sort((a, b) =>
+                    getOpenTypeLanguageName(a).localeCompare(
+                        getOpenTypeLanguageName(b)
+                    )
+                )
+                .map((tag) => ({
+                    tag,
+                    name: getOpenTypeLanguageName(tag)
+                }));
+            return {
+                script,
+                scriptName: getOpenTypeScriptName(script),
+                languages: [{ tag: 'dflt', name: 'Default' }, ...namedLangs]
+            };
+        });
+
+        return { groups, compiled };
+    }
+
+    private readCompiledLanguageSystems(): CompiledLanguageSystems {
+        if (!this.editingFontBytes) {
+            return {};
+        }
+        try {
+            return parseLanguageSystemsJson(
+                get_font_language_systems(this.editingFontBytes)
+            );
+        } catch (error) {
+            console.warn(
+                '[Features]',
+                'Could not get editing font language systems:',
+                error
+            );
+            return {};
+        }
+    }
+
+    private isSelectionInGroups(
+        selection: LanguageSystemSelection,
+        groups: readonly LanguageSystemGroup[]
+    ): boolean {
+        if (selection.kind === 'auto') {
+            return true;
+        }
+        const group = groups.find((g) => g.script === selection.script);
+        if (!group) {
+            return false;
+        }
+        if (selection.kind === 'script_default') {
+            return true;
+        }
+        return group.languages.some((l) => l.tag === selection.language);
+    }
+
+    getSelectedLanguageSystemLabel(): string {
+        const sel = this.languageSelection;
+        if (sel.kind === 'auto') {
+            return 'Default (Auto)';
+        }
+        if (sel.kind === 'script_default') {
+            return `${getOpenTypeScriptName(sel.script)} (${sel.script}/dflt)`;
+        }
+        return `${getOpenTypeLanguageName(sel.language)} (${sel.script}/${sel.language})`;
+    }
+
+    getFeaturesForSelection(
+        compiled: CompiledLanguageSystems
+    ): Set<string> | null {
+        const sel = this.languageSelection;
+        if (sel.kind === 'auto' || Object.keys(compiled).length === 0) {
+            return null;
+        }
+        const scriptEntry = compiled[sel.script];
+        if (!scriptEntry) {
+            return new Set();
+        }
+        if (sel.kind === 'script_default') {
+            return new Set(scriptEntry['dflt'] || []);
+        }
+        const explicit = scriptEntry[sel.language];
+        if (explicit) {
+            return new Set(explicit);
+        }
+        return new Set(scriptEntry['dflt'] || []);
+    }
+
+    setLanguageSelection(selection: LanguageSystemSelection): void {
+        const prev = encodeLanguageSystemSelection(this.languageSelection);
+        const next = encodeLanguageSystemSelection(selection);
+        if (prev === next) {
+            return;
+        }
+        this.languageSelection = selection;
+        void this.updateFeaturesUI();
+        this.call('change');
+    }
+
+    getUrlLanguageParam(): string | null {
+        return encodeUrlLanguageSystem(this.languageSelection);
+    }
+
+    setLanguageFromUrlParam(param: string | null | undefined): boolean {
+        const nextSelection = decodeUrlLanguageSystem(param);
+        const prev = encodeLanguageSystemSelection(this.languageSelection);
+        const next = encodeLanguageSystemSelection(nextSelection);
+        if (prev === next) {
+            return false;
+        }
+        this.languageSelection = nextSelection;
+        if (this.languageSelect) {
+            this.languageSelect.value = next;
+        }
+        void this.updateFeaturesUI();
+        return true;
+    }
+
+    getFeatureOverrides(): Record<string, boolean> {
+        const overrides: Record<string, boolean> = {};
+        for (const [tag, enabled] of Object.entries(this.featureSettings)) {
+            const defaultVal = this.defaultFeatureSettings[tag] === true;
+            if (enabled !== defaultVal) {
+                overrides[tag] = enabled;
+            }
+        }
+        return overrides;
+    }
+
+    applyFeatureOverrides(overrides: Record<string, boolean>): boolean {
+        let changed = false;
+        for (const [tag, enabled] of Object.entries(overrides)) {
+            if (this.featureSettings[tag] !== enabled) {
+                this.featureSettings[tag] = enabled;
+                changed = true;
+            }
+        }
+        this.syncFeatureButtonEnabledClasses();
+        this.updateFeatureResetButton();
+        return changed;
+    }
+
+    async setFeatureOverrides(
+        overrides: Record<string, boolean>
+    ): Promise<void> {
+        if (!this.featuresSection) {
+            throw new Error('OpenType features UI is not ready');
+        }
+
+        const buttons = Array.from(
+            this.featuresSection.querySelectorAll<HTMLButtonElement>(
+                'button[data-feature-tag]'
+            )
+        );
+        if (buttons.length === 0) {
+            await this.updateFeaturesUI();
+            await new Promise<void>((resolve) => {
+                requestAnimationFrame(() => resolve());
+            });
+        }
+
+        const changed = this.applyFeatureOverrides(overrides);
+        if (changed) {
+            this.call('change');
+        }
+    }
+
+    getHarfBuzzShapingOptions(): { script?: string; language?: string } {
+        const sel = this.languageSelection;
+        if (sel.kind === 'auto') {
+            return {};
+        }
+        if (sel.kind === 'script_default') {
+            return { script: `ot:${sel.script}` };
+        }
+        return {
+            script: `ot-hybrid:${sel.script}`,
+            language: `ot:${sel.language}`
+        };
     }
 
     /**
@@ -439,6 +809,10 @@ export class FeaturesManager {
                 }
             }
 
+            const selectedLangFeatures = this.getFeaturesForSelection(
+                this.compiledLanguageSystems
+            );
+
             // Build feature list with metadata and availability
             const featureList = allFeatures.map((tag: string) => {
                 const { description, hasCustomName } = resolveFeatureUiName(
@@ -447,10 +821,21 @@ export class FeaturesManager {
                     stylisticSetNames,
                     sourceStylisticSetNames
                 );
-                const availableInEditingFont =
+                const availableInSubset =
                     editingFontFeatures.size > 0
                         ? editingFontFeatures.has(tag)
                         : true;
+                const availableForLanguage =
+                    selectedLangFeatures === null
+                        ? true
+                        : selectedLangFeatures.has(tag);
+                const availableInEditingFont =
+                    availableInSubset && availableForLanguage;
+                const unavailableReason = !availableInSubset
+                    ? 'Not available in current subset'
+                    : !availableForLanguage
+                      ? `Not available for ${this.getSelectedLanguageSystemLabel()}`
+                      : '';
 
                 const inferredTables = fontModel.analyzeFeatureTables(tag);
                 const defaultTables: string[] = [];
@@ -463,7 +848,7 @@ export class FeaturesManager {
 
                 const tables =
                     editingFeaturesWithTables[tag] ||
-                    (availableInEditingFont ? defaultTables : []);
+                    (availableInSubset ? defaultTables : []);
 
                 return {
                     tag: tag,
@@ -471,6 +856,7 @@ export class FeaturesManager {
                     description: description,
                     hasCustomName: hasCustomName,
                     availableInEditingFont: availableInEditingFont,
+                    unavailableReason,
                     tables
                 };
             });
@@ -490,6 +876,21 @@ export class FeaturesManager {
         }
 
         const generation = ++this.renderGeneration;
+        const { groups: languageGroups } = this.getLanguageSystemGroups();
+        const showLanguagePicker = hasNonTrivialLanguageSystems(languageGroups);
+        const canValidateLanguageSelection =
+            this.editingFontBytes !== null || languageGroups.length > 0;
+        if (
+            canValidateLanguageSelection &&
+            (!showLanguagePicker ||
+                !this.isSelectionInGroups(
+                    this.languageSelection,
+                    languageGroups
+                ))
+        ) {
+            this.languageSelection = { kind: 'auto' };
+        }
+
         const features = await this.getDiscretionaryFeatures();
         if (generation !== this.renderGeneration) {
             return;
@@ -498,10 +899,10 @@ export class FeaturesManager {
 
         const isFirstLoad = !this.hasLoadedFontFeatures;
         this.hasLoadedFontFeatures = true;
-        if (features.length === 0) {
+        if (features.length === 0 && !showLanguagePicker) {
             console.log(
                 '[Features]',
-                'No discretionary features found in font'
+                'No discretionary features or language systems found in font'
             );
             this.defaultFeatureSettings = {};
             if (!isFirstLoad) {
@@ -518,11 +919,12 @@ export class FeaturesManager {
                     }
                     this.featuresSection!.innerHTML = '';
                     this.featureResetButton = null;
+                    this.languageSelect = null;
                     this.lastRenderedFeaturesSignature = '';
                 });
             }
             this.call('updated');
-            return; // No discretionary features
+            return; // No discretionary features or language picker
         }
 
         const currentTags = new Set<string>(
@@ -544,19 +946,34 @@ export class FeaturesManager {
             }
         }
 
-        const featuresSignature = features
-            .map((feature: any) => {
-                const tables = feature.tables || [];
-                const gsub = tables.includes('GSUB') ? '1' : '0';
-                const gpos = tables.includes('GPOS') ? '1' : '0';
-                const isAvailable =
-                    feature.availableInEditingFont !== false ? '1' : '0';
-                const defaultOn = feature.defaultOn ? '1' : '0';
-                const customName = feature.hasCustomName ? '1' : '0';
-                const desc = String(feature.description ?? '').split(' - ')[0];
-                return `${feature.tag}|${isAvailable}|${defaultOn}|${gsub}${gpos}|${customName}|${desc}`;
-            })
-            .join('\n');
+        const languageSignature = showLanguagePicker
+            ? `lang:${encodeLanguageSystemSelection(this.languageSelection)}|` +
+              languageGroups
+                  .map(
+                      (g) =>
+                          `${g.script}:${g.languages.map((l) => l.tag).join(',')}`
+                  )
+                  .join(';')
+            : 'lang:hidden';
+        const featuresSignature =
+            languageSignature +
+            '\n' +
+            features
+                .map((feature: any) => {
+                    const tables = feature.tables || [];
+                    const gsub = tables.includes('GSUB') ? '1' : '0';
+                    const gpos = tables.includes('GPOS') ? '1' : '0';
+                    const isAvailable =
+                        feature.availableInEditingFont !== false ? '1' : '0';
+                    const defaultOn = feature.defaultOn ? '1' : '0';
+                    const customName = feature.hasCustomName ? '1' : '0';
+                    const desc = String(feature.description ?? '').split(
+                        ' - '
+                    )[0];
+                    const reason = feature.unavailableReason || '';
+                    return `${feature.tag}|${isAvailable}|${defaultOn}|${gsub}${gpos}|${customName}|${desc}|${reason}`;
+                })
+                .join('\n');
 
         if (
             this.lastRenderedFeaturesSignature === featuresSignature &&
@@ -578,14 +995,80 @@ export class FeaturesManager {
         tempContainer.innerHTML =
             '<div class="editor-section-header">' +
             '<div class="editor-section-title" style="margin:0">OpenType Features</div>' +
-            '<button class="feature-reset-button" style="font-size:11px;opacity:0.5;pointer-events:none" disabled>Reset</button>' +
+            (features.length > 0
+                ? '<button class="feature-reset-button" style="font-size:11px;opacity:0.5;pointer-events:none" disabled>Reset</button>'
+                : '') +
             '</div>';
         const resetButton = tempContainer.querySelector(
             '.feature-reset-button'
-        ) as HTMLButtonElement;
-        resetButton.addEventListener('click', () => {
-            this.resetFeaturesToDefaults();
-        });
+        ) as HTMLButtonElement | null;
+        if (resetButton) {
+            resetButton.addEventListener('click', () => {
+                this.resetFeaturesToDefaults();
+            });
+        }
+
+        let languageSelect: HTMLSelectElement | null = null;
+        if (showLanguagePicker) {
+            const pickerRow = document.createElement('div');
+            pickerRow.className = 'editor-language-picker-row';
+
+            const select = document.createElement('select');
+            select.className = 'editor-language-picker';
+            select.setAttribute(
+                'aria-label',
+                'OpenType writing script and language'
+            );
+
+            const autoOption = document.createElement('option');
+            autoOption.value = 'auto';
+            autoOption.textContent = 'Default (Auto)';
+            select.appendChild(autoOption);
+
+            for (const group of languageGroups) {
+                const optgroup = document.createElement('optgroup');
+                optgroup.label =
+                    group.scriptName === group.script
+                        ? group.script
+                        : `${group.scriptName} (${group.script})`;
+
+                for (const lang of group.languages) {
+                    const option = document.createElement('option');
+                    if (lang.tag === 'dflt') {
+                        option.value = encodeLanguageSystemSelection({
+                            kind: 'script_default',
+                            script: group.script
+                        });
+                        option.textContent = 'Default (dflt)';
+                    } else {
+                        option.value = encodeLanguageSystemSelection({
+                            kind: 'language',
+                            script: group.script,
+                            language: lang.tag
+                        });
+                        option.textContent =
+                            lang.name === lang.tag
+                                ? lang.tag
+                                : `${lang.name} (${lang.tag})`;
+                    }
+                    optgroup.appendChild(option);
+                }
+                select.appendChild(optgroup);
+            }
+
+            select.value = encodeLanguageSystemSelection(
+                this.languageSelection
+            );
+            select.addEventListener('change', () => {
+                this.setLanguageSelection(
+                    decodeLanguageSystemSelection(select.value)
+                );
+            });
+
+            pickerRow.appendChild(select);
+            tempContainer.appendChild(pickerRow);
+            languageSelect = select;
+        }
 
         this.featureAvailabilityInEditingSubset = {};
         features.forEach((feature: any) => {
@@ -619,7 +1102,9 @@ export class FeaturesManager {
             );
             if (!isAvailable) {
                 tagButton.disabled = true;
-                tagButton.title = 'Not available in current subset';
+                tagButton.title =
+                    feature.unavailableReason ||
+                    'Not available in current subset';
             }
             tagButton.addEventListener('click', () => {
                 if (!isAvailable) return;
@@ -650,6 +1135,7 @@ export class FeaturesManager {
             }
             this.featuresSection!.replaceChildren(...tempContainer.childNodes);
             this.featureResetButton = resetButton;
+            this.languageSelect = languageSelect;
             this.lastRenderedFeaturesSignature = featuresSignature;
             this.syncFeatureButtonEnabledClasses();
             this.updateFeatureResetButton();

@@ -1,4 +1,6 @@
 const {
+    decodeFeatureOverrides,
+    encodeFeatureOverrides,
     encodeQueryComponent,
     formatUrl,
     readUrlState,
@@ -128,5 +130,26 @@ describe('minimal query encoding', () => {
                 'file=memory:///'
             )
         ).toBe(true);
+    });
+
+    test('encodes and decodes delta feature overrides and lang param', () => {
+        expect(encodeFeatureOverrides({ ss01: true, liga: false })).toBe(
+            'ss01,-liga'
+        );
+        expect(encodeFeatureOverrides({})).toBe('');
+        expect(decodeFeatureOverrides('ss01,-liga,+dlig')).toEqual({
+            ss01: true,
+            liga: false,
+            dlig: true
+        });
+        expect(decodeFeatureOverrides('')).toBeNull();
+
+        window.history.replaceState(null, '', '/');
+        updateUrlState({ features: 'ss01,-liga', lang: 'latn:ROM' });
+        expect(window.location.search).toContain('features=ss01,-liga');
+        expect(window.location.search).toContain('lang=latn:ROM');
+        const state = readUrlState();
+        expect(state.features).toBe('ss01,-liga');
+        expect(state.lang).toBe('latn:ROM');
     });
 });

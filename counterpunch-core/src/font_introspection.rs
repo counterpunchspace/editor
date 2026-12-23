@@ -1297,6 +1297,90 @@ pub fn get_font_features_with_tables(font_bytes: &[u8]) -> Result<String, String
         .map_err(|e| format!("Failed to serialize features: {}", e))
 }
 
+fn collect_layout_table_language_systems<'a>(
+    script_list: read_fonts::tables::layout::ScriptList<'a>,
+    feature_list: read_fonts::tables::layout::FeatureList<'a>,
+    out: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    >,
+) {
+    let feature_tags: Vec<String> = feature_list
+        .feature_records()
+        .iter()
+        .map(|r| r.feature_tag().to_string())
+        .collect();
+
+    let record_lang_sys = |lang_sys: read_fonts::tables::layout::LangSys<'_>,
+                           set: &mut std::collections::BTreeSet<String>| {
+        let req = lang_sys.required_feature_index();
+        if req != 0xFFFF {
+            if let Some(tag) = feature_tags.get(req as usize) {
+                set.insert(tag.clone());
+            }
+        }
+        for idx in lang_sys.feature_indices() {
+            if let Some(tag) = feature_tags.get(idx.get() as usize) {
+                set.insert(tag.clone());
+            }
+        }
+    };
+
+    for script_record in script_list.script_records() {
+        let script_tag = script_record.script_tag().to_string().trim().to_string();
+        let Ok(script) = script_record.script(script_list.offset_data()) else {
+            continue;
+        };
+        let langs = out.entry(script_tag).or_default();
+        if let Some(Ok(default_lang_sys)) = script.default_lang_sys() {
+            let feats = langs.entry("dflt".to_string()).or_default();
+            record_lang_sys(default_lang_sys, feats);
+        }
+        for lang_record in script.lang_sys_records() {
+            let lang_tag = lang_record.lang_sys_tag().to_string().trim().to_string();
+            let feats = langs.entry(lang_tag).or_default();
+            if let Ok(lang_sys) = lang_record.lang_sys(script.offset_data()) {
+                record_lang_sys(lang_sys, feats);
+            }
+        }
+    }
+}
+
+fn collect_font_language_systems(
+    font: &FontRef<'_>,
+) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>> {
+    let mut map: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    > = std::collections::BTreeMap::new();
+    if let Ok(gsub) = font.gsub() {
+        if let (Ok(script_list), Ok(feature_list)) = (gsub.script_list(), gsub.feature_list()) {
+            collect_layout_table_language_systems(script_list, feature_list, &mut map);
+        }
+    }
+    if let Ok(gpos) = font.gpos() {
+        if let (Ok(script_list), Ok(feature_list)) = (gpos.script_list(), gpos.feature_list()) {
+            collect_layout_table_language_systems(script_list, feature_list, &mut map);
+        }
+    }
+    map.into_iter()
+        .map(|(script, langs)| {
+            let langs_vec = langs
+                .into_iter()
+                .map(|(lang, feats)| (lang, feats.into_iter().collect()))
+                .collect();
+            (script, langs_vec)
+        })
+        .collect()
+}
+
+pub fn get_font_language_systems(font_bytes: &[u8]) -> Result<String, String> {
+    let font = FontRef::new(font_bytes).map_err(|e| format!("Failed to parse font: {:?}", e))?;
+    let language_systems = collect_font_language_systems(&font);
+    serde_json::to_string(&language_systems)
+        .map_err(|e| format!("Failed to serialize language systems: {}", e))
+}
+
 pub fn get_font_axes(font_bytes: &[u8]) -> Result<String, String> {
     let font = FontRef::new(font_bytes).map_err(|e| format!("Failed to parse font: {:?}", e))?;
     let fvar = font

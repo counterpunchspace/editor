@@ -150,7 +150,7 @@ import {
 } from './state-restore';
 import { readTabsFromFontFormatSpecific } from './glyph-canvas/editor-tabs';
 import {
-    decodeFeatures,
+    decodeFeatureOverrides,
     formatUrl,
     readUrlState,
     updateUrlState
@@ -3655,11 +3655,16 @@ class FontManager {
         if (!isStartupStateReady()) {
             const urlFeatures = readUrlState().features;
             if (urlFeatures) {
-                const decoded = decodeFeatures(urlFeatures);
-                if (decoded && decoded.length > 0) return decoded;
+                const decoded = decodeFeatureOverrides(urlFeatures);
+                if (decoded) {
+                    const enabled = Object.entries(decoded)
+                        .filter(([, on]) => on)
+                        .map(([tag]) => tag);
+                    if (enabled.length > 0) return enabled;
+                }
             }
             const stateFeatures = Object.entries(
-                window.stateManager?.editor_opentype_features_in_subset || {}
+                window.stateManager?.editor_opentype_feature_overrides || {}
             )
                 .filter(([, enabled]) => enabled)
                 .map(([tag]) => tag);

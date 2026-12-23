@@ -222,6 +222,57 @@ fn instantiate_hr_font(base_font: &HrFont, variations: &[(&str, f32)]) -> HrFont
     base_font.instance_builder().variations(hr_vars).build()
 }
 
+fn pad_ot_tag_bytes(tag: &str) -> Option<[u8; 4]> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() || trimmed.len() > 4 || !trimmed.is_ascii() {
+        return None;
+    }
+    let mut bytes = [b' '; 4];
+    for (i, b) in trimmed.as_bytes().iter().enumerate() {
+        bytes[i] = *b;
+    }
+    Some(bytes)
+}
+
+fn encode_ot_tag_hex(tag: &str) -> Option<String> {
+    let bytes = pad_ot_tag_bytes(tag)?;
+    let mut hex = String::with_capacity(8);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn encode_ot_script_subtag(tag: &str) -> Option<String> {
+    let trimmed = tag.trim();
+    if trimmed.eq_ignore_ascii_case("DFLT") {
+        // HarfBuzz/HarfRust flips case bits on `dflt`/`DFLT` after parsing
+        // `x-hbsc`, so `hbscdflt` resolves to `Tag(DFLT)` whereas hex `DFLT`
+        // would flip to `Tag(dflt)`.
+        return Some("hbscdflt".to_string());
+    }
+    encode_ot_tag_hex(trimmed).map(|hex| format!("hbsc-{hex}"))
+}
+
+fn encode_ot_lang_subtag(tag: &str) -> Option<String> {
+    encode_ot_tag_hex(tag).map(|hex| format!("hbot-{hex}"))
+}
+
+fn build_ot_private_use_language(
+    ot_script: Option<&str>,
+    ot_lang: Option<&str>,
+) -> Option<String> {
+    match (
+        ot_script.and_then(encode_ot_script_subtag),
+        ot_lang.and_then(encode_ot_lang_subtag),
+    ) {
+        (Some(sc), Some(lang)) => Some(format!("x-{sc}-{lang}")),
+        (Some(sc), None) => Some(format!("x-{sc}")),
+        (None, Some(lang)) => Some(format!("x-{lang}")),
+        (None, None) => None,
+    }
+}
+
 fn shape_into_buffer(
     font: &HrFont,
     text: &str,
@@ -246,21 +297,66 @@ fn shape_into_buffer(
             buffer.set_direction(d);
         }
     }
-    if let Some(script_str) = script {
-        if !script_str.is_empty() {
+
+    let script_trimmed = script.map(str::trim).filter(|s| !s.is_empty());
+    let lang_trimmed = language.map(str::trim).filter(|s| !s.is_empty());
+
+    let ot_script_strict = script_trimmed.and_then(|s| s.strip_prefix("ot:"));
+    let ot_script_hybrid = script_trimmed.and_then(|s| s.strip_prefix("ot-hybrid:"));
+    let ot_lang = lang_trimmed.and_then(|s| s.strip_prefix("ot:"));
+
+    if ot_script_strict.is_some() || ot_script_hybrid.is_some() || ot_lang.is_some() {
+        buffer.guess_segment_properties();
+        let detected_script = buffer.script();
+
+        let applied_ot_script: Option<&str> = if let Some(tag) = ot_script_strict {
+            Some(tag)
+        } else if let Some(tag) = ot_script_hybrid {
+            match detected_script {
+                None => Some(tag),
+                Some(sc) => {
+                    let matches = pad_ot_tag_bytes(tag)
+                        .map(|b| sc.tags().as_slice().contains(&Tag::new(&b)))
+                        .unwrap_or(false);
+                    if matches {
+                        Some(tag)
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        let applied_ot_lang: Option<&str> = ot_lang
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("dflt"));
+
+        let hb_tag = build_ot_private_use_language(applied_ot_script, applied_ot_lang);
+
+        if let Some(tag_str) = hb_tag {
+            if let Ok(lang) = Language::from_str(&tag_str) {
+                buffer.set_language(Some(lang));
+            }
+        } else if let Some(raw_lang) = lang_trimmed.filter(|_| ot_lang.is_none()) {
+            if let Ok(lang) = Language::from_str(raw_lang) {
+                buffer.set_language(Some(lang));
+            }
+        }
+    } else {
+        if let Some(script_str) = script_trimmed {
             if let Ok(sc) = Script::from_str(script_str) {
                 buffer.set_script(Some(sc));
             }
         }
-    }
-    if let Some(lang_str) = language {
-        if !lang_str.is_empty() {
+        if let Some(lang_str) = lang_trimmed {
             if let Ok(lang) = Language::from_str(lang_str) {
                 buffer.set_language(Some(lang));
             }
         }
+        buffer.guess_segment_properties();
     }
-    buffer.guess_segment_properties();
 
     let hr_features: Vec<Feature> = features
         .iter()
@@ -372,4 +468,41 @@ pub fn glyph_to_svg_path(ttf_bytes: &[u8], glyph_id: u32, variations: &[(&str, f
         return String::new();
     }
     pen.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_ot_tag_hex_pads_and_formats() {
+        assert_eq!(encode_ot_tag_hex("TRK").as_deref(), Some("54524b20"));
+        assert_eq!(encode_ot_tag_hex("DFLT").as_deref(), Some("44464c54"));
+        assert_eq!(encode_ot_tag_hex("latn").as_deref(), Some("6c61746e"));
+        assert_eq!(encode_ot_tag_hex("dev2").as_deref(), Some("64657632"));
+        assert_eq!(encode_ot_tag_hex(""), None);
+        assert_eq!(encode_ot_tag_hex("TOOLONG"), None);
+    }
+
+    #[test]
+    fn harfrust_accepts_private_use_ot_tags() {
+        let combined = build_ot_private_use_language(Some("dev2"), Some("MAR")).unwrap();
+        let lang = Language::from_str(&combined).expect("valid private-use language tag");
+        let (scripts, langs) = Script::tags_for_language(None, Some(&lang));
+        assert_eq!(scripts.as_slice(), &[Tag::new(b"dev2")]);
+        assert_eq!(langs.as_slice(), &[Tag::new(b"MAR ")]);
+
+        let dflt_only = build_ot_private_use_language(Some("DFLT"), None).unwrap();
+        let lang_dflt = Language::from_str(&dflt_only).expect("valid DFLT script tag");
+        let (scripts2, langs2) = Script::tags_for_language(Some(Script::LATIN), Some(&lang_dflt));
+        assert_eq!(scripts2.as_slice(), &[Tag::new(b"DFLT")]);
+        assert!(langs2.as_slice().is_empty());
+
+        let dflt_with_lang = build_ot_private_use_language(Some("DFLT"), Some("TRK")).unwrap();
+        let lang_dflt_trk = Language::from_str(&dflt_with_lang).expect("valid DFLT+TRK tag");
+        let (scripts3, langs3) =
+            Script::tags_for_language(Some(Script::LATIN), Some(&lang_dflt_trk));
+        assert_eq!(scripts3.as_slice(), &[Tag::new(b"DFLT")]);
+        assert_eq!(langs3.as_slice(), &[Tag::new(b"TRK ")]);
+    }
 }

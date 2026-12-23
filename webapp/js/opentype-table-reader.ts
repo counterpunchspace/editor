@@ -24,6 +24,11 @@ export function get_font_features_with_tables(fontBytes: Uint8Array): string {
     return getRustDocBackend().get_font_features_with_tables!(fontBytes);
 }
 
+export function get_font_language_systems(fontBytes: Uint8Array): string {
+    const fn = getRustDocBackend().get_font_language_systems;
+    return typeof fn === 'function' ? fn(fontBytes) : '{}';
+}
+
 export function get_stylistic_set_names(fontBytes: Uint8Array): string {
     return getRustDocBackend().get_stylistic_set_names!(fontBytes);
 }

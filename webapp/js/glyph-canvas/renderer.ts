@@ -3931,7 +3931,9 @@ export class GlyphCanvasRenderer {
             }
             text = String.fromCodePoint(...codepoints);
         }
-        const cacheKey = `${text}:${blob?.byteLength || 0}`;
+        const shapingOptions =
+            textRun.featuresManager?.getHarfBuzzShapingOptions?.();
+        const cacheKey = `${text}:${blob?.byteLength || 0}:${shapingOptions?.script || ''}:${shapingOptions?.language || ''}`;
         let positioned = this.decomposedPlaceholderCache.get(cacheKey);
         if (!positioned) {
             const buffer = hb.createBuffer();
@@ -3944,6 +3946,18 @@ export class GlyphCanvasRenderer {
             }> = [];
             try {
                 buffer.addText(text);
+                if (
+                    shapingOptions?.script &&
+                    typeof buffer.setScript === 'function'
+                ) {
+                    buffer.setScript(shapingOptions.script);
+                }
+                if (
+                    shapingOptions?.language &&
+                    typeof buffer.setLanguage === 'function'
+                ) {
+                    buffer.setLanguage(shapingOptions.language);
+                }
                 buffer.guessSegmentProperties();
                 const features =
                     textRun.featuresManager?.getHarfBuzzFeatures?.();

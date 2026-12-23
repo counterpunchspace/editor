@@ -111,6 +111,11 @@ initBabelfontWasm.get_font_features_with_tables = jest.fn((fontBytes) =>
         calt: ['GSUB']
     })
 );
+initBabelfontWasm.get_font_language_systems = jest.fn((fontBytes) =>
+    JSON.stringify({
+        DFLT: { dflt: ['calt', 'kern', 'liga'] }
+    })
+);
 initBabelfontWasm.get_stylistic_set_names = jest.fn((fontBytes) =>
     JSON.stringify({ ss01: 'Stylistic Set 1' })
 );

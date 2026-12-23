@@ -1,7 +1,8 @@
 jest.mock('../js/opentype-table-reader', () => ({
     ...jest.requireActual('../js/opentype-table-reader'),
     get_stylistic_set_names: jest.fn(() => JSON.stringify({})),
-    get_font_features_with_tables: jest.fn(() => JSON.stringify({}))
+    get_font_features_with_tables: jest.fn(() => JSON.stringify({})),
+    get_font_language_systems: jest.fn(() => JSON.stringify({}))
 }));
 
 describe('FeaturesManager setEnabledFeatures', () => {
@@ -412,5 +413,192 @@ describe('FeaturesManager setEnabledFeatures', () => {
         GlyphCanvas.prototype.resetForOpenedFontReplacement.call(fakeCanvas);
 
         expect(resetSpy).toHaveBeenCalledTimes(1);
+    });
+
+    test('hides language picker when font only has trivial default language systems', async () => {
+        const {
+            get_font_features_with_tables,
+            get_font_language_systems
+        } = require('../js/opentype-table-reader');
+        get_font_features_with_tables.mockReturnValue(
+            JSON.stringify({ liga: ['GSUB'], dlig: ['GSUB'] })
+        );
+        get_font_language_systems.mockReturnValue(
+            JSON.stringify({ DFLT: { dflt: ['liga', 'dlig'] } })
+        );
+
+        const manager = new FeaturesManager();
+        manager.editingFontBytes = new Uint8Array([1, 2, 3]);
+        document.body.appendChild(manager.createFeaturesSection());
+
+        await manager.updateFeaturesUI();
+        await flushUi();
+
+        expect(
+            manager.featuresSection.querySelector('.editor-language-picker')
+        ).toBeNull();
+        expect(manager.getHarfBuzzShapingOptions()).toEqual({});
+    });
+
+    test('renders grouped language picker, dims unavailable features, and keeps Reset independent', async () => {
+        window.currentFontModel.features.prefixes = {
+            Languagesystems: {
+                code: 'languagesystem DFLT dflt;\nlanguagesystem latn dflt;\nlanguagesystem latn TRK;\nlanguagesystem cyrl dflt;\nlanguagesystem cyrl BGR;'
+            }
+        };
+        const {
+            get_font_features_with_tables,
+            get_font_language_systems
+        } = require('../js/opentype-table-reader');
+        get_font_features_with_tables.mockReturnValue(
+            JSON.stringify({ liga: ['GSUB'], dlig: ['GSUB'] })
+        );
+        get_font_language_systems.mockReturnValue(
+            JSON.stringify({
+                DFLT: { dflt: ['liga', 'dlig'] },
+                latn: { dflt: ['liga', 'dlig'], TRK: ['liga'] },
+                cyrl: { dflt: ['liga'], BGR: ['liga'] }
+            })
+        );
+
+        const manager = new FeaturesManager();
+        manager.editingFontBytes = new Uint8Array([1, 2, 3]);
+        const changeSpy = jest.fn();
+        manager.on('change', changeSpy);
+        document.body.appendChild(manager.createFeaturesSection());
+
+        await manager.updateFeaturesUI();
+        await flushUi();
+
+        const select = manager.featuresSection.querySelector(
+            '.editor-language-picker'
+        );
+        expect(select).not.toBeNull();
+        expect(select.value).toBe('auto');
+
+        // Selecting Latin -> Turkish sets hybrid shaping options and dims dlig.
+        select.value = 'lang:latn:TRK';
+        select.dispatchEvent(new Event('change'));
+        await flushUi();
+
+        expect(manager.getHarfBuzzShapingOptions()).toEqual({
+            script: 'ot-hybrid:latn',
+            language: 'ot:TRK'
+        });
+        expect(changeSpy).toHaveBeenCalledTimes(1);
+
+        const dligButton = manager.featuresSection.querySelector(
+            'button[data-feature-tag="dlig"]'
+        );
+        const ligaButton = manager.featuresSection.querySelector(
+            'button[data-feature-tag="liga"]'
+        );
+        expect(dligButton.disabled).toBe(true);
+        expect(dligButton.parentElement.classList.contains('unavailable')).toBe(
+            true
+        );
+        expect(dligButton.title).toContain('Turkish');
+        expect(ligaButton.disabled).toBe(false);
+
+        // Reset button stays disabled when only language changed, and resetting
+        // OpenType features preserves the chosen language.
+        expect(manager.featureResetButton.disabled).toBe(true);
+        ligaButton.click();
+        expect(manager.featureSettings.liga).toBe(false);
+        expect(manager.featureResetButton.disabled).toBe(false);
+
+        manager.featureResetButton.click();
+        expect(manager.featureSettings.liga).toBe(true);
+        expect(manager.languageSelection).toEqual({
+            kind: 'language',
+            script: 'latn',
+            language: 'TRK'
+        });
+
+        // Selecting a writing-script default uses strict script override.
+        select.value = 'script:DFLT';
+        select.dispatchEvent(new Event('change'));
+        await flushUi();
+        expect(manager.getHarfBuzzShapingOptions()).toEqual({
+            script: 'ot:DFLT'
+        });
+    });
+
+    test('keeps language picker visible even when font has no discretionary features', async () => {
+        window.currentFontModel.features = {
+            prefixes: {
+                Languagesystems: {
+                    code: 'languagesystem DFLT dflt;\nlanguagesystem latn dflt;\nlanguagesystem latn TRK;'
+                }
+            },
+            features: [
+                [
+                    'ccmp',
+                    'feature ccmp { script latn; language TRK; sub i by i.trk; } ccmp;'
+                ]
+            ]
+        };
+        const {
+            get_font_features_with_tables,
+            get_font_language_systems
+        } = require('../js/opentype-table-reader');
+        get_font_features_with_tables.mockReturnValue(
+            JSON.stringify({ ccmp: ['GSUB'] })
+        );
+        get_font_language_systems.mockReturnValue(
+            JSON.stringify({
+                DFLT: { dflt: [] },
+                latn: { dflt: ['ccmp'], TRK: ['ccmp'] }
+            })
+        );
+
+        const manager = new FeaturesManager();
+        manager.editingFontBytes = new Uint8Array([1, 2, 3]);
+        document.body.appendChild(manager.createFeaturesSection());
+
+        await manager.updateFeaturesUI();
+        await flushUi();
+
+        const select = manager.featuresSection.querySelector(
+            '.editor-language-picker'
+        );
+        expect(select).not.toBeNull();
+        expect(
+            manager.featuresSection.querySelector('.feature-reset-button')
+        ).toBeNull();
+    });
+
+    test('treats locl as non-discretionary and computes delta feature overrides', async () => {
+        window.currentFontModel.features.features.push([
+            'locl',
+            'feature locl { script latn; language ROM; sub scedilla by scommaaccent; } locl;'
+        ]);
+
+        const manager = new FeaturesManager();
+        document.body.appendChild(manager.createFeaturesSection());
+
+        await manager.updateFeaturesUI();
+        await flushUi();
+
+        // locl is not exposed as a discretionary sidebar button.
+        expect(
+            manager.featuresSection.querySelector(
+                'button[data-feature-tag="locl"]'
+            )
+        ).toBeNull();
+        expect(manager.getFeatureOverrides()).toEqual({});
+
+        // Applying delta overrides preserves unspecified defaults (liga stays on).
+        await manager.setFeatureOverrides({ dlig: true });
+        expect(manager.featureSettings.liga).toBe(true);
+        expect(manager.featureSettings.dlig).toBe(true);
+        expect(manager.getFeatureOverrides()).toEqual({ dlig: true });
+
+        // Explicitly turning off a default-on feature records a false override.
+        await manager.setFeatureOverrides({ liga: false });
+        expect(manager.getFeatureOverrides()).toEqual({
+            liga: false,
+            dlig: true
+        });
     });
 });
