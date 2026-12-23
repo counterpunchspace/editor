@@ -812,6 +812,128 @@ fn parse_integer(value: &str) -> Result<u32, InspectionError> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SfntNameEntry {
+    pub name_id: u16,
+    pub language: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SfntSummary {
+    pub unicodes: Vec<u32>,
+    pub names: Vec<SfntNameEntry>,
+    pub gsub_scripts: Vec<String>,
+    pub gsub_features: Vec<String>,
+    pub gpos_scripts: Vec<String>,
+    pub gpos_features: Vec<String>,
+}
+
+/// Extract Unicode cmap coverage, decoded `name` table entries, and GSUB/GPOS
+/// script & feature tags using `read_fonts` so callers never hand-parse SFNT
+/// binary tables.
+pub fn inspect_sfnt_summary(bytes: &[u8]) -> SfntSummary {
+    let Ok(font) = FontRef::new(bytes) else {
+        return SfntSummary::default();
+    };
+    let mut out = SfntSummary::default();
+
+    if let Ok(cmap) = font.cmap() {
+        let mut seen = std::collections::BTreeSet::new();
+        for rec in cmap.encoding_records() {
+            let platform_id = rec.platform_id();
+            let encoding_id = rec.encoding_id();
+            let is_unicode = matches!(
+                platform_id,
+                read_fonts::tables::cmap::PlatformId::Unicode
+            ) || (matches!(
+                platform_id,
+                read_fonts::tables::cmap::PlatformId::Windows
+            ) && (encoding_id == 1 || encoding_id == 10));
+            if !is_unicode {
+                continue;
+            }
+            if let Ok(sub) = rec.subtable(cmap.offset_data()) {
+                for (cp, gid) in sub.iter() {
+                    if gid.to_u32() != 0 {
+                        seen.insert(cp);
+                    }
+                }
+            }
+        }
+        out.unicodes = seen.into_iter().collect();
+    }
+
+    if let Ok(name) = font.name() {
+        let string_data = name.string_data();
+        for rec in name.name_record() {
+            let platform_id = rec.platform_id();
+            let encoding_id = rec.encoding_id();
+            let language_id = rec.language_id();
+            let supported = platform_id == 0
+                || (platform_id == 3 && (encoding_id == 1 || encoding_id == 10))
+                || (platform_id == 1 && encoding_id == 0);
+            if !supported {
+                continue;
+            }
+            let Ok(decoded) = rec.string(string_data) else {
+                continue;
+            };
+            let text: String = decoded.chars().collect();
+            let language = if (platform_id == 3 && language_id == 0x0409)
+                || (platform_id == 1 && language_id == 0)
+            {
+                "en".to_string()
+            } else {
+                language_id.to_string()
+            };
+            out.names.push(SfntNameEntry {
+                name_id: rec.name_id().to_u16(),
+                language,
+                text,
+            });
+        }
+    }
+
+    if let Ok(gsub) = font.gsub() {
+        if let Ok(scripts) = gsub.script_list() {
+            out.gsub_scripts = scripts
+                .script_records()
+                .iter()
+                .map(|r| r.script_tag().to_string())
+                .collect();
+        }
+        if let Ok(features) = gsub.feature_list() {
+            out.gsub_features = features
+                .feature_records()
+                .iter()
+                .map(|r| r.feature_tag().to_string())
+                .collect();
+        }
+    }
+
+    if let Ok(gpos) = font.gpos() {
+        if let Ok(scripts) = gpos.script_list() {
+            out.gpos_scripts = scripts
+                .script_records()
+                .iter()
+                .map(|r| r.script_tag().to_string())
+                .collect();
+        }
+        if let Ok(features) = gpos.feature_list() {
+            out.gpos_features = features
+                .feature_records()
+                .iter()
+                .map(|r| r.feature_tag().to_string())
+                .collect();
+        }
+    }
+
+    out
+}
+
 fn font_error(error: impl fmt::Debug) -> InspectionError {
     InspectionError::Font(format!("{error:?}"))
 }

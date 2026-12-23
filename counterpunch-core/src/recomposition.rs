@@ -1334,6 +1334,313 @@ pub fn convert_matching_manual_components_to_automatic(
     preflight
 }
 
+/// Detailed metrics-key resolution result matching the browser/Python API shape.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricsKeyResolution {
+    pub input: String,
+    pub value: Option<f64>,
+    pub error: Option<String>,
+    pub referenced_glyph_names: Vec<String>,
+    pub is_local: bool,
+}
+
+/// Resolve the effective metrics key for `(glyph, drawing, side)` with full
+/// diagnostic details (error messages, referenced glyph names, local flag,
+/// automatic-derived sidebearing elision, and cycle detection).
+pub fn resolve_metrics_key_detailed(
+    layer: &FontLayer,
+    glyph: &Glyph,
+    drawing: &Layer,
+    side: SidebearingSide,
+) -> MetricsKeyResolution {
+    let mut visited = HashSet::new();
+    resolve_metrics_key_detailed_inner(layer, glyph, drawing, side, &mut visited)
+}
+
+fn resolve_metrics_key_detailed_inner(
+    layer: &FontLayer,
+    glyph: &Glyph,
+    drawing: &Layer,
+    side: SidebearingSide,
+    visited: &mut HashSet<(SmolStr, String, SidebearingSide)>,
+) -> MetricsKeyResolution {
+    let is_local = crate::metrics::has_local_metrics_key(drawing, side);
+    let direct_sb = |d: &Layer, s: SidebearingSide| -> f64 {
+        match s {
+            SidebearingSide::Left => drawing_lsb(layer, d),
+            SidebearingSide::Right => drawing_rsb(layer, d),
+        }
+    };
+    let Some(input) = effective_metrics_key(glyph, drawing, side) else {
+        return MetricsKeyResolution {
+            input: String::new(),
+            value: Some(direct_sb(drawing, side)),
+            error: None,
+            referenced_glyph_names: Vec::new(),
+            is_local: false,
+        };
+    };
+
+    let visit_key = (
+        glyph.name.clone(),
+        drawing.id.clone().unwrap_or_default(),
+        side,
+    );
+    if !visited.insert(visit_key.clone()) {
+        return MetricsKeyResolution {
+            input,
+            value: None,
+            error: Some("Metrics key cycle detected".to_string()),
+            referenced_glyph_names: Vec::new(),
+            is_local,
+        };
+    }
+
+    let res = (|| {
+        let parsed = match parse_metrics_key_with_glyphs(&input, |name| {
+            layer.get_glyph(name).is_some()
+        })
+        .or_else(|| parse_metrics_key(&input))
+        {
+            Some(p) => p,
+            None => {
+                return MetricsKeyResolution {
+                    input: input.clone(),
+                    value: None,
+                    error: Some(format!("Invalid metrics key: {input}")),
+                    referenced_glyph_names: Vec::new(),
+                    is_local,
+                };
+            }
+        };
+
+        let referenced_glyph_names = match &parsed {
+            ParsedMetricsKey::GlyphRef {
+                glyph_name: Some(name),
+                ..
+            } => vec![name.clone()],
+            _ => Vec::new(),
+        };
+
+        let is_auto = is_automatic_aligned_drawing(drawing);
+        let is_override_key = matches!(parsed, ParsedMetricsKey::RelativeOffset(_));
+        let automatic_derived_sb = if is_auto && !is_override_key {
+            compute_automatic_layout(layer, glyph, drawing).map(|layout| {
+                match layout.base_bounds {
+                    Some(bounds) => match side {
+                        SidebearingSide::Left => round_metric(bounds[0]) as f64,
+                        SidebearingSide::Right => {
+                            round_metric(layout.base_advance_width - bounds[2]) as f64
+                        }
+                    },
+                    None => match side {
+                        SidebearingSide::Left => 0.0,
+                        SidebearingSide::Right => round_metric(layout.base_advance_width) as f64,
+                    },
+                }
+            })
+        } else {
+            None
+        };
+
+        let make_resolved_or_auto = |resolved_value: f64| -> MetricsKeyResolution {
+            if automatic_derived_sb == Some(resolved_value) {
+                MetricsKeyResolution {
+                    input: String::new(),
+                    value: Some(resolved_value),
+                    error: None,
+                    referenced_glyph_names: referenced_glyph_names.clone(),
+                    is_local: false,
+                }
+            } else {
+                MetricsKeyResolution {
+                    input: input.clone(),
+                    value: Some(resolved_value),
+                    error: None,
+                    referenced_glyph_names: referenced_glyph_names.clone(),
+                    is_local,
+                }
+            }
+        };
+
+        match parsed {
+            ParsedMetricsKey::Absolute(v) => make_resolved_or_auto(round_metric(v) as f64),
+            ParsedMetricsKey::RelativeOffset(delta) => {
+                if !is_auto {
+                    return MetricsKeyResolution {
+                        input: input.clone(),
+                        value: Some(round_metric(delta) as f64),
+                        error: None,
+                        referenced_glyph_names: Vec::new(),
+                        is_local,
+                    };
+                }
+                let base_sb = compute_automatic_layout(layer, glyph, drawing)
+                    .map(|layout| match layout.base_bounds {
+                        Some(bounds) => match side {
+                            SidebearingSide::Left => round_metric(bounds[0]) as f64,
+                            SidebearingSide::Right => {
+                                round_metric(layout.base_advance_width - bounds[2]) as f64
+                            }
+                        },
+                        None => match side {
+                            SidebearingSide::Left => 0.0,
+                            SidebearingSide::Right => {
+                                round_metric(layout.base_advance_width) as f64
+                            }
+                        },
+                    })
+                    .unwrap_or_else(|| {
+                        let first_comp_ref = drawing.shapes.iter().find_map(|s| match s {
+                            Shape::Component(c) => Some(c.reference.as_str()),
+                            _ => None,
+                        });
+                        if let Some(ref_name) = first_comp_ref {
+                            if let Some(rg) = layer.get_glyph(ref_name) {
+                                if let Some(rd) = find_matching_ref_drawing(
+                                    layer,
+                                    rg,
+                                    drawing,
+                                    drawing_station_id(drawing),
+                                )
+                                .or_else(|| rg.layers.first())
+                                {
+                                    let nested = resolve_metrics_key_detailed_inner(
+                                        layer, rg, rd, side, visited,
+                                    );
+                                    if nested.error.is_none() {
+                                        if let Some(v) = nested.value {
+                                            return v;
+                                        }
+                                    }
+                                    return direct_sb(rd, side);
+                                }
+                            }
+                        }
+                        direct_sb(drawing, side)
+                    });
+                MetricsKeyResolution {
+                    input: input.clone(),
+                    value: Some(round_metric(base_sb + delta) as f64),
+                    error: None,
+                    referenced_glyph_names: Vec::new(),
+                    is_local,
+                }
+            }
+            ParsedMetricsKey::GlyphRef {
+                glyph_name,
+                offset_y,
+                op,
+                opposite_side,
+            } => {
+                let (ref_glyph, ref_drawing) = match glyph_name.as_deref() {
+                    Some(name) => {
+                        let Some(rg) = layer.get_glyph(name) else {
+                            return MetricsKeyResolution {
+                                input: input.clone(),
+                                value: None,
+                                error: Some(format!("Unknown glyph reference: {name}")),
+                                referenced_glyph_names,
+                                is_local,
+                            };
+                        };
+                        let Some(rd) = find_matching_ref_drawing(
+                            layer,
+                            rg,
+                            drawing,
+                            drawing_station_id(drawing),
+                        )
+                        .or_else(|| rg.layers.first())
+                        else {
+                            return MetricsKeyResolution {
+                                input: input.clone(),
+                                value: None,
+                                error: Some(format!("Could not resolve glyph {name}")),
+                                referenced_glyph_names,
+                                is_local,
+                            };
+                        };
+                        (rg, rd)
+                    }
+                    None => (glyph, drawing),
+                };
+
+                let target_side = match (side, opposite_side) {
+                    (SidebearingSide::Left, false) | (SidebearingSide::Right, true) => {
+                        SidebearingSide::Left
+                    }
+                    (SidebearingSide::Right, false) | (SidebearingSide::Left, true) => {
+                        SidebearingSide::Right
+                    }
+                };
+
+                let base_value = if let Some(y) = offset_y {
+                    let Some((min_x, max_x)) =
+                        drawing_horizontal_slice_bounds(layer, ref_drawing, y)
+                    else {
+                        return MetricsKeyResolution {
+                            input: input.clone(),
+                            value: None,
+                            error: Some(format!("Could not measure sidebearings at height {y}")),
+                            referenced_glyph_names,
+                            is_local,
+                        };
+                    };
+                    match target_side {
+                        SidebearingSide::Left => min_x,
+                        SidebearingSide::Right => ref_drawing.width as f64 - max_x,
+                    }
+                } else if !is_automatic_aligned_drawing(ref_drawing)
+                    && effective_metrics_key(ref_glyph, ref_drawing, target_side).is_some()
+                {
+                    let nested = resolve_metrics_key_detailed_inner(
+                        layer,
+                        ref_glyph,
+                        ref_drawing,
+                        target_side,
+                        visited,
+                    );
+                    match (nested.error, nested.value) {
+                        (None, Some(v)) => v,
+                        (err, _) => {
+                            return MetricsKeyResolution {
+                                input: input.clone(),
+                                value: None,
+                                error: err,
+                                referenced_glyph_names,
+                                is_local,
+                            };
+                        }
+                    }
+                } else {
+                    direct_sb(ref_drawing, target_side)
+                };
+
+                let resolved = match op {
+                    Some((metrics_op, operand)) => match metrics_op.apply(base_value, operand) {
+                        Some(v) if v.is_finite() => v,
+                        _ => {
+                            return MetricsKeyResolution {
+                                input: input.clone(),
+                                value: None,
+                                error: Some("Invalid metrics-key calculation".to_string()),
+                                referenced_glyph_names,
+                                is_local,
+                            };
+                        }
+                    },
+                    None => base_value,
+                };
+                make_resolved_or_auto(round_metric(resolved) as f64)
+            }
+        }
+    })();
+
+    visited.remove(&visit_key);
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -546,6 +546,17 @@ class PyodideJSBackend:
 
     # ── Drawing mutations ────────────────────────────────────────────────────
 
+    def drawing_bounds(
+        self, glyph_name: str, drawing_id: str, include_anchors: bool
+    ) -> tuple[float, float, float, float] | None:
+        raw = self._js_drawing(glyph_name, drawing_id).getBoundingBox(bool(include_anchors))
+        if raw is None:
+            return None
+        d = _to_py(raw)
+        if not isinstance(d, dict):
+            return None
+        return (float(d["minX"]), float(d["minY"]), float(d["maxX"]), float(d["maxY"]))
+
     def drawing_lsb(self, glyph_name: str, drawing_id: str) -> float:
         return float(self._js_drawing(glyph_name, drawing_id).lsb)
 
@@ -584,6 +595,11 @@ class PyodideJSBackend:
         comp = self._js_drawing(glyph_name, drawing_id).addComponent(str(reference))
         if not automatic:
             comp.automaticAlignment = False
+
+    def decompose_component(self, glyph_name: str, drawing_id: str, shape_index: int) -> int | None:
+        js_shape = self._js_drawing(glyph_name, drawing_id).shapes[int(shape_index)]
+        res = js_shape.asComponent().decompose()
+        return None if res is None else int(res)
 
     def remove_shape(self, glyph_name: str, drawing_id: str, shape_index: int) -> None:
         self._js_drawing(glyph_name, drawing_id).removeShape(int(shape_index))

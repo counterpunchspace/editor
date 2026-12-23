@@ -204,7 +204,9 @@ describe('Mega-Round 31 sync/model audit fixes', () => {
             setKerningPairValueOnStation(station, 'f', 'i', -20, false);
             expect(station.kerning['f:i']).toBe(-20);
             expect(rebuildSpy).toHaveBeenCalledTimes(1);
-            expect(rebuildSpy).toHaveBeenCalledWith('f', 'i');
+            expect(rebuildSpy).toHaveBeenCalledWith('f', 'i', {
+                stationId: 'm1'
+            });
         });
     });
 

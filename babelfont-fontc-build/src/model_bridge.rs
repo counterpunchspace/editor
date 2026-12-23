@@ -2186,20 +2186,27 @@ pub fn doc_drawing_rsb(handle: u32, glyph_idx: usize, layer_idx: usize) -> f64 {
 }
 
 /// Canonical automatic-alignment check (`counterpunch_core::recomposition::is_automatic_aligned_drawing`).
+/// Returns `1` if automatic-aligned, `0` if not, or `-1` if the doc cannot be materialized.
 #[wasm_bindgen]
 pub fn doc_is_automatic_aligned_drawing(
     handle: u32,
     glyph_idx: usize,
     layer_idx: usize,
-) -> bool {
+) -> i8 {
     with_doc_drawing(
         handle,
         glyph_idx,
         layer_idx,
-        || false,
-        |_layer, _g, d| counterpunch_core::recomposition::is_automatic_aligned_drawing(d),
+        || -1i8,
+        |_layer, _g, d| {
+            if counterpunch_core::recomposition::is_automatic_aligned_drawing(d) {
+                1i8
+            } else {
+                0i8
+            }
+        },
     )
-    .unwrap_or(false)
+    .unwrap_or(-1i8)
 }
 
 #[derive(Deserialize)]
@@ -5791,6 +5798,80 @@ pub fn core_normalize_value(v: f64, axis_json: &str, extrapolate: bool) -> Resul
         &axis,
         extrapolate,
     ))
+}
+
+#[wasm_bindgen]
+pub fn doc_resolve_metrics_key(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    side: &str,
+) -> Result<String, JsValue> {
+    let sb_side = match side {
+        "left" => counterpunch_core::metrics::SidebearingSide::Left,
+        "right" => counterpunch_core::metrics::SidebearingSide::Right,
+        other => {
+            return Err(JsValue::from_str(&format!(
+                "Invalid sidebearing side: {other}"
+            )));
+        }
+    };
+    let res = with_doc_drawing(
+        handle,
+        glyph_idx,
+        layer_idx,
+        || None,
+        |layer, g, d| {
+            Some(counterpunch_core::recomposition::resolve_metrics_key_detailed(
+                layer, g, d, sb_side,
+            ))
+        },
+    )?;
+    serde_json::to_string(&res).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn doc_decompose_component_shapes(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    comp_idx: usize,
+) -> Result<String, JsValue> {
+    let paths: Option<Vec<babelfont::Path>> = with_doc_drawing(
+        handle,
+        glyph_idx,
+        layer_idx,
+        || None,
+        |layer, _g, d| {
+            counterpunch_core::metrics::decompose_component_in_layer(layer, d, comp_idx)
+        },
+    )?;
+    let shapes: Option<Vec<babelfont::Shape>> = paths.map(|ps| {
+        ps.into_iter()
+            .filter(|p| !p.nodes.is_empty())
+            .map(babelfont::Shape::Path)
+            .collect()
+    });
+    serde_json::to_string(&shapes).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_rewrite_metrics_key_for_rename(
+    key: &str,
+    renames_json: &str,
+) -> Result<String, JsValue> {
+    let renames: std::collections::HashMap<SmolStr, SmolStr> =
+        serde_json::from_str(renames_json).map_err(err_to_js)?;
+    Ok(
+        counterpunch_core::preflight::rewrite_metrics_key_for_rename(key, &renames)
+            .unwrap_or_else(|| key.to_string()),
+    )
+}
+
+#[wasm_bindgen]
+pub fn core_inspect_sfnt_summary(bytes: &[u8]) -> Result<String, JsValue> {
+    let summary = counterpunch_core::font_introspection::inspect_sfnt_summary(bytes);
+    serde_json::to_string(&summary).map_err(err_to_js)
 }
 
 #[wasm_bindgen]

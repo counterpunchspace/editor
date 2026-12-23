@@ -25,6 +25,10 @@ import {
     getRustDocDrawingRsb,
     getRustDocIsAutomaticAlignedDrawing,
     runRustDrawingMutationWithDiff,
+    runRustMoveAnchorWithDiff,
+    runRustMoveNodeWithDiff,
+    runRustResolveMetricsKey,
+    runRustDecomposeComponentShapes,
     runRustGetAutomaticCompositionLayout,
     runRustGetDrawingCompileBake,
     runRustMutatedGlyphsOp,
@@ -1882,6 +1886,24 @@ function recordAndMarkDirty(
     );
 }
 
+function applyRustDrawingCascadeDiffResult(
+    owner: ModelBase,
+    font: Font | null | undefined,
+    res: { mutated: string[]; diffs: RustCascadeLayerDiff[] }
+): void {
+    if (res.mutated.length === 0 || !font) return;
+    font._invalidateLayoutCachesForGlyphs(res.mutated);
+    if (isModelTrackChangesEnabled(owner)) {
+        try {
+            font._recordRustCascadeDiffs(res.diffs);
+        } catch (err) {
+            font._rollbackRustCascadeDiffs(res.diffs);
+            font._invalidateLayoutCachesForGlyphs(res.mutated);
+            throw err;
+        }
+    }
+}
+
 function canUseDirectRustCascade(owner?: ModelBase): boolean {
     if (suppressMetricsKeyRecomputeDepth > 0) return false;
     if (suppressModelRecordingDepth > 0) return true;
@@ -3197,6 +3219,77 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
             const nodeId = this.data.id;
             const basePath = path.getPath();
             const shapesIndex = basePath.lastIndexOf('shapes');
+            const drawing = getDrawingForSelectableObject(this);
+            const shapeIdx = getPathIndex(path, 'shapes');
+            const addr =
+                nodeId &&
+                shapesIndex >= 0 &&
+                shapeIdx !== null &&
+                suppressMetricsKeyRecomputeDepth === 0 &&
+                drawing &&
+                !(drawing as unknown as { _virtualBackgroundOwner?: unknown })
+                    ._virtualBackgroundOwner
+                    ? drawing._getRustDocAddress()
+                    : null;
+            if (addr && shapeIdx !== null && nodeId && shapesIndex >= 0) {
+                const nextX = axis === 'x' ? value : this.x;
+                const nextY = axis === 'y' ? value : this.y;
+                const font =
+                    ((
+                        drawing?.parent() as Glyph | null
+                    )?.parent() as Font | null) ?? null;
+                const runNodeMoveRust = () => {
+                    assertModelMutationAllowed();
+                    const res = runRustMoveNodeWithDiff(
+                        addr.handle,
+                        addr.glyphIdx,
+                        addr.layerIdx,
+                        shapeIdx,
+                        this._index,
+                        nextX,
+                        nextY,
+                        0
+                    );
+                    if (res) {
+                        applyRustDrawingCascadeDiffResult(this, font, res);
+                        return;
+                    }
+                    const oldX = this.x;
+                    const oldY = this.y;
+                    const oldCoord = axis === 'x' ? oldX : oldY;
+                    this.data[axis] = value;
+                    try {
+                        recordPathChangeAndMarkDirty(
+                            [
+                                ...basePath.slice(0, shapesIndex),
+                                'nodePositionsById',
+                                nodeId
+                            ],
+                            `${oldX} ${oldY}`,
+                            `${nextX} ${nextY}`,
+                            this
+                        );
+                    } catch (error) {
+                        this.data[axis] = oldCoord;
+                        throw error;
+                    }
+                    recomputeMetricsKeysForSelectableObject(this);
+                };
+                if (
+                    bridge &&
+                    !bridge.inTransaction &&
+                    typeof bridge.beginTransaction === 'function'
+                ) {
+                    withBridgeTransaction(
+                        'Move node',
+                        'outline',
+                        null,
+                        runNodeMoveRust,
+                        this
+                    );
+                } else runNodeMoveRust();
+                return;
+            }
             if (nodeId && shapesIndex >= 0) {
                 const oldX = this.x;
                 const oldY = this.y;
@@ -5747,11 +5840,44 @@ export class Component extends SelectableArrayElementBase<
             areSameModelObject(candidate, shape)
         );
         if (index < 0) return null;
-        const pathShapes = this.getTransformedPaths()
-            .filter(
-                (path) => Array.isArray(path.nodes) && path.nodes.length > 0
-            )
-            .map((path) => flattenedPathToStoredShape(path));
+        const addr = drawing._getRustDocAddress();
+        let pathShapes: Babelfont.Shape[] | null = null;
+        if (addr) {
+            const rustShapes = runRustDecomposeComponentShapes(
+                addr.handle,
+                addr.glyphIdx,
+                addr.layerIdx,
+                index
+            );
+            if (rustShapes) {
+                pathShapes = rustShapes
+                    .map((raw) => {
+                        const pathData =
+                            raw &&
+                            typeof raw === 'object' &&
+                            'Path' in raw &&
+                            (raw as { Path?: Babelfont.Path }).Path
+                                ? (raw as { Path: Babelfont.Path }).Path
+                                : (raw as Babelfont.Path);
+                        if (
+                            !pathData ||
+                            !Array.isArray(pathData.nodes) ||
+                            pathData.nodes.length === 0
+                        ) {
+                            return null;
+                        }
+                        return flattenedPathToStoredShape(pathData);
+                    })
+                    .filter((s): s is Babelfont.Path => s !== null);
+            }
+        }
+        if (!pathShapes) {
+            pathShapes = this.getTransformedPaths()
+                .filter(
+                    (path) => Array.isArray(path.nodes) && path.nodes.length > 0
+                )
+                .map((path) => flattenedPathToStoredShape(path));
+        }
         withBridgeTransaction(
             'Decompose component',
             'component-property',
@@ -5842,6 +5968,33 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
             )
         ) {
             return;
+        }
+        const addr =
+            drawing &&
+            suppressModelRecordingDepth === 0 &&
+            suppressMetricsKeyRecomputeDepth === 0 &&
+            !(drawing as unknown as { _virtualBackgroundOwner?: unknown })
+                ._virtualBackgroundOwner
+                ? drawing._getRustDocAddress()
+                : null;
+        if (addr) {
+            const font =
+                ((
+                    drawing?.parent() as Glyph | null
+                )?.parent() as Font | null) ?? null;
+            const res = runRustMoveAnchorWithDiff(
+                addr.handle,
+                addr.glyphIdx,
+                addr.layerIdx,
+                this._index,
+                axis === 'x' ? value : this.x,
+                axis === 'y' ? value : this.y,
+                0
+            );
+            if (res) {
+                applyRustDrawingCascadeDiffResult(this, font, res);
+                return;
+            }
         }
         this._setDataProp(axis, value);
         drawing?.invalidateLayoutCache();
@@ -7315,6 +7468,18 @@ export class Drawing extends ArrayElementBase {
         side: SidebearingSide,
         stack: Set<string> = new Set()
     ): MetricsKeyResolution {
+        if (stack.size === 0 && !this._virtualBackgroundOwner) {
+            const addr = this._getRustDocAddress();
+            if (addr) {
+                const rustRes = runRustResolveMetricsKey(
+                    addr.handle,
+                    addr.glyphIdx,
+                    addr.layerIdx,
+                    side
+                );
+                if (rustRes) return rustRes;
+            }
+        }
         const input = this.getEffectiveSidebearingKey(side);
         const makeResult = (
             value: number | null,
@@ -7686,6 +7851,25 @@ export class Drawing extends ArrayElementBase {
         ) {
             return;
         }
+        const addr =
+            suppressMetricsKeyRecomputeDepth === 0 &&
+            !this._virtualBackgroundOwner
+                ? this._getRustDocAddress()
+                : null;
+        if (addr) {
+            const res = runRustDrawingMutationWithDiff(
+                addr.handle,
+                'doc_set_width_and_cascade_with_diff',
+                addr.glyphIdx,
+                addr.layerIdx,
+                rounded,
+                0
+            );
+            if (res) {
+                applyRustDrawingCascadeDiffResult(this, this.getFont(), res);
+                return;
+            }
+        }
         this._setDataProp('width', rounded);
     }
     /**
@@ -7749,21 +7933,11 @@ export class Drawing extends ArrayElementBase {
                         );
                         return;
                     }
-                    const font = this.getFont();
-                    if (res.mutated.length > 0 && font) {
-                        font._invalidateLayoutCachesForGlyphs(res.mutated);
-                        if (isModelTrackChangesEnabled(this)) {
-                            try {
-                                font._recordRustCascadeDiffs(res.diffs);
-                            } catch (err) {
-                                font._rollbackRustCascadeDiffs(res.diffs);
-                                font._invalidateLayoutCachesForGlyphs(
-                                    res.mutated
-                                );
-                                throw err;
-                            }
-                        }
-                    }
+                    applyRustDrawingCascadeDiffResult(
+                        this,
+                        this.getFont(),
+                        res
+                    );
                 },
                 this
             );
@@ -12907,6 +13081,7 @@ export class Font extends ModelBase {
             throw new Error(sparseRenameBlockedMessage(sparseBlockers));
         const replaceName = (value: string): string =>
             renames.get(value) || value;
+        const renamesJson = JSON.stringify(Object.fromEntries(renames));
         const replaceMetricsKey = (
             value: string | undefined,
             lookup: (glyphName: string) => string | undefined
@@ -12921,8 +13096,16 @@ export class Font extends ModelBase {
                 return value;
             const newName = lookup(parsed.glyphName);
             if (!newName || newName === parsed.glyphName) return value;
-            // Rewrite only the parsed glyph-name segment so prefixes like AA
-            // are never disturbed when renaming A.
+            const wasm = getRustDocBackend();
+            if (
+                typeof wasm.core_rewrite_metrics_key_for_rename === 'function'
+            ) {
+                return wasm.core_rewrite_metrics_key_for_rename(
+                    value,
+                    JSON.stringify({ [parsed.glyphName]: newName })
+                );
+            }
+            // Fallback only if WASM backend is unavailable in isolated unit tests.
             let body = value.trim();
             let prefix = '';
             if (body.startsWith('==')) {
@@ -12940,7 +13123,6 @@ export class Font extends ModelBase {
             if (!body.startsWith(parsed.glyphName)) return value;
             return `${prefix}${mirror}${newName}${body.slice(parsed.glyphName.length)}`;
         };
-        const renamesJson = JSON.stringify(Object.fromEntries(renames));
         const replaceFeatureCode = (code: string): string => {
             if (!code) return code;
             const wasm = getRustDocBackend();

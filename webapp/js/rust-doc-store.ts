@@ -76,7 +76,7 @@ export type RustDocBackend = typeof webWasm & {
         handle: number,
         glyphIdx: number,
         layerIdx: number
-    ): boolean;
+    ): number;
     doc_set_lsb_and_cascade_with_diff?(
         handle: number,
         glyphIdx: number,
@@ -118,6 +118,42 @@ export type RustDocBackend = typeof webWasm & {
         axisJson: string,
         extrapolate: boolean
     ): number;
+    doc_move_anchor_and_cascade_with_diff?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        anchorIdx: number,
+        x: number,
+        y: number,
+        publishMode: number
+    ): string;
+    doc_move_node_and_cascade_with_diff?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number,
+        nodeIdx: number,
+        x: number,
+        y: number,
+        publishMode: number
+    ): string;
+    doc_resolve_metrics_key?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        side: string
+    ): string;
+    doc_decompose_component_shapes?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        compIdx: number
+    ): string;
+    core_rewrite_metrics_key_for_rename?(
+        key: string,
+        renamesJson: string
+    ): string;
+    core_inspect_sfnt_summary?(bytes: Uint8Array): string;
 };
 
 const RUST_DOC_BACKEND_GLOBAL = Symbol.for('counterpunch.rustDocBackend');
@@ -980,9 +1016,14 @@ export function getRustDocIsAutomaticAlignedDrawing(
     const backend = getRustDocBackend();
     if (typeof backend.doc_is_automatic_aligned_drawing !== 'function')
         return null;
-    return Boolean(
-        backend.doc_is_automatic_aligned_drawing(handle, glyphIdx, layerIdx)
+    const raw = backend.doc_is_automatic_aligned_drawing(
+        handle,
+        glyphIdx,
+        layerIdx
     );
+    if (typeof raw === 'boolean') return raw;
+    if (typeof raw !== 'number' || raw < 0) return null;
+    return raw === 1;
 }
 
 export function runRustDrawingMutationWithDiff(
@@ -1007,6 +1048,128 @@ export function runRustDrawingMutationWithDiff(
             mutated: string[];
             diffs: RustCascadeLayerDiff[];
         };
+    } catch {
+        return null;
+    }
+}
+
+export function runRustMoveAnchorWithDiff(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    anchorIdx: number,
+    x: number,
+    y: number,
+    publishMode = 0
+): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_move_anchor_and_cascade_with_diff !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_move_anchor_and_cascade_with_diff(
+            handle,
+            glyphIdx,
+            layerIdx,
+            anchorIdx,
+            x,
+            y,
+            publishMode
+        );
+        clearDocProxyCache(handle);
+        if (!raw) return { mutated: [], diffs: [] };
+        return JSON.parse(raw) as {
+            mutated: string[];
+            diffs: RustCascadeLayerDiff[];
+        };
+    } catch {
+        return null;
+    }
+}
+
+export function runRustMoveNodeWithDiff(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    shapeIdx: number,
+    nodeIdx: number,
+    x: number,
+    y: number,
+    publishMode = 0
+): { mutated: string[]; diffs: RustCascadeLayerDiff[] } | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_move_node_and_cascade_with_diff !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_move_node_and_cascade_with_diff(
+            handle,
+            glyphIdx,
+            layerIdx,
+            shapeIdx,
+            nodeIdx,
+            x,
+            y,
+            publishMode
+        );
+        clearDocProxyCache(handle);
+        if (!raw) return { mutated: [], diffs: [] };
+        return JSON.parse(raw) as {
+            mutated: string[];
+            diffs: RustCascadeLayerDiff[];
+        };
+    } catch {
+        return null;
+    }
+}
+
+export interface RustMetricsKeyResolution {
+    input: string;
+    value: number | null;
+    error: string | null;
+    referencedGlyphNames: string[];
+    isLocal: boolean;
+}
+
+export function runRustResolveMetricsKey(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    side: 'left' | 'right'
+): RustMetricsKeyResolution | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_resolve_metrics_key !== 'function') return null;
+    try {
+        const raw = backend.doc_resolve_metrics_key(
+            handle,
+            glyphIdx,
+            layerIdx,
+            side
+        );
+        if (!raw || raw === 'null') return null;
+        return JSON.parse(raw) as RustMetricsKeyResolution;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustDecomposeComponentShapes(
+    handle: number,
+    glyphIdx: number,
+    layerIdx: number,
+    compIdx: number
+): unknown[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_decompose_component_shapes !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_decompose_component_shapes(
+            handle,
+            glyphIdx,
+            layerIdx,
+            compIdx
+        );
+        if (!raw || raw === 'null') return null;
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : null;
     } catch {
         return null;
     }

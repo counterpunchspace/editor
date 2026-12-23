@@ -318,6 +318,15 @@ pub fn effective_metrics_key(
         .or_else(|| format_specific_metric_string(&glyph.format_specific, glyph_key))
 }
 
+/// Return `true` if `drawing` has a local (drawing-level) metrics key on `side`.
+pub fn has_local_metrics_key(drawing: &Layer, side: SidebearingSide) -> bool {
+    let drawing_key = match side {
+        SidebearingSide::Left => DRAWING_METRIC_LEFT_KEY,
+        SidebearingSide::Right => DRAWING_METRIC_RIGHT_KEY,
+    };
+    format_specific_metric_string(&drawing.format_specific, drawing_key).is_some()
+}
+
 /// Extract the station ID from a drawing's `LayerType`, if any.
 pub fn drawing_station_id(drawing: &Layer) -> Option<&str> {
     match &drawing.master {

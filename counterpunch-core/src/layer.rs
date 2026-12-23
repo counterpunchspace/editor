@@ -732,6 +732,42 @@ impl FontLayer {
         out
     }
 }
+/// Unified zero-copy domain execution trait shared by `FontLayer` (`SessionArena` /
+/// `counterpunch-py`) and `RustDoc` (browser WASM `RustDocStore`).
+///
+/// Any domain query or mutation written against `&FontLayer` / `&mut FontLayer`
+/// runs identically on both storage backends through this trait without duplicating
+/// domain logic.
+pub trait FontDomainStore {
+    fn with_font_layer<R>(&mut self, f: impl FnOnce(&FontLayer) -> R) -> Result<R, String>;
+    fn with_font_layer_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut FontLayer) -> R,
+    ) -> Result<(R, Vec<SmolStr>), String>;
+}
+
+impl FontDomainStore for FontLayer {
+    fn with_font_layer<R>(&mut self, f: impl FnOnce(&FontLayer) -> R) -> Result<R, String> {
+        Ok(f(self))
+    }
+
+    fn with_font_layer_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut FontLayer) -> R,
+    ) -> Result<(R, Vec<SmolStr>), String> {
+        let before: std::collections::HashSet<SmolStr> =
+            self.delta.glyphs.keys().cloned().collect();
+        let result = f(self);
+        let modified: Vec<SmolStr> = self
+            .delta
+            .glyphs
+            .keys()
+            .filter(|k| !before.contains(*k))
+            .cloned()
+            .collect();
+        Ok((result, modified))
+    }
+}
 
 
 pub mod interpolation {

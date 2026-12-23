@@ -186,6 +186,14 @@ class PyO3Backend:
 
     # ── Drawing mutations ────────────────────────────────────────────────────
 
+    def drawing_bounds(
+        self, glyph_name: str, drawing_id: str, include_anchors: bool
+    ) -> tuple[float, float, float, float] | None:
+        raw = _core.drawing_bounds(self._handle, glyph_name, drawing_id, bool(include_anchors))
+        if raw is None:
+            return None
+        return (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+
     def drawing_lsb(self, glyph_name: str, drawing_id: str) -> float:
         return float(_core.drawing_lsb(self._handle, glyph_name, drawing_id))
 
@@ -221,6 +229,9 @@ class PyO3Backend:
 
     def add_component(self, glyph_name: str, drawing_id: str, reference: str, automatic: bool) -> None:
         _core.add_component(self._handle, glyph_name, drawing_id, str(reference), bool(automatic))
+
+    def decompose_component(self, glyph_name: str, drawing_id: str, shape_index: int) -> int | None:
+        return int(_core.decompose_component(self._handle, glyph_name, drawing_id, int(shape_index)))
 
     def remove_shape(self, glyph_name: str, drawing_id: str, shape_index: int) -> None:
         _core.remove_shape(self._handle, glyph_name, drawing_id, int(shape_index))

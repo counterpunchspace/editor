@@ -13,8 +13,7 @@ def test_empty_drawing_bounds_and_canonical_rsb(font: Any) -> None:
 
     # Canonical default width for new station drawings is 500 across both runtimes.
     assert abs(float(reg.width) - 500.0) <= 0.05
-    if hasattr(reg, "getBoundingBox"):
-        assert reg.getBoundingBox(False) is None
+    assert reg.getBoundingBox(False) is None
     assert abs(float(reg.lsb) - 0.0) <= 0.05
     assert abs(float(reg.rsb) - 500.0) <= 0.05
 
@@ -64,3 +63,24 @@ def test_delete_glyphs_cleans_components_kerning_and_groups(font: Any) -> None:
     ad_reg = font.findGlyph("adieresis").findDrawingByStationId("m-reg")
     comp_refs = [c.reference for c in ad_reg.components]
     assert "dieresiscomb" not in comp_refs
+
+
+def test_component_decompose_parity(font: Any) -> None:
+    """Component.decompose() flattens referenced paths identically in CPython and Pyodide."""
+    ad_reg = font.findGlyph("adieresis").findDrawingByStationId("m-reg")
+    comps_before = len(ad_reg.components)
+    paths_before = len(ad_reg.paths)
+    assert comps_before >= 1
+
+    bounds_before = ad_reg.getBoundingBox(False)
+    inserted = ad_reg.components[0].decompose()
+    assert inserted is not None and inserted >= 1
+    assert len(ad_reg.components) == comps_before - 1
+    assert len(ad_reg.paths) == paths_before + inserted
+
+    bounds_after = ad_reg.getBoundingBox(False)
+    assert bounds_before is not None and bounds_after is not None
+    assert abs(float(bounds_after["minX"]) - float(bounds_before["minX"])) <= 0.5
+    assert abs(float(bounds_after["maxX"]) - float(bounds_before["maxX"])) <= 0.5
+    assert abs(float(bounds_after["minY"]) - float(bounds_before["minY"])) <= 0.5
+    assert abs(float(bounds_after["maxY"]) - float(bounds_before["maxY"])) <= 0.5

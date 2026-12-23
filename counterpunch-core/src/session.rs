@@ -689,6 +689,21 @@ impl SessionArena {
         Ok((layer, glyph, drawing))
     }
 
+    pub fn drawing_bounds(
+        &self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        include_anchors: bool,
+    ) -> CoreResult<Option<(f64, f64, f64, f64)>> {
+        let (layer, _, drawing) = self.resolve_drawing(handle, glyph_name, drawing_id)?;
+        Ok(crate::metrics::drawing_bounds_with_anchors(
+            layer,
+            drawing,
+            include_anchors,
+        ))
+    }
+
     pub fn drawing_lsb(
         &self,
         handle: FontHandle,

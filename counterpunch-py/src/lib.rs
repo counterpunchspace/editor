@@ -446,6 +446,8 @@ fn analyze_opentype_code_py(code: &str) -> PyResult<String> {
 
 // ── Drawing, Node, Anchor, Component, Variation, Station Mutations ───────────
 
+arena_pyfn!(fn drawing_bounds(handle: u32, glyph_name: &str, drawing_id: &str, include_anchors: bool) -> Option<(f64, f64, f64, f64)>);
+arena_pyfn!(fn decompose_component(handle: u32, glyph_name: &str, drawing_id: &str, shape_idx: usize) -> usize);
 arena_pyfn!(fn drawing_lsb(handle: u32, glyph_name: &str, drawing_id: &str) -> f64);
 arena_pyfn!(fn drawing_rsb(handle: u32, glyph_name: &str, drawing_id: &str) -> f64);
 arena_pyfn!(fn is_automatic_aligned_drawing(handle: u32, glyph_name: &str, drawing_id: &str) -> bool);
@@ -842,6 +844,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(collect_component_dependent_glyphs, m)?)?;
     m.add_function(wrap_pyfunction!(calculate_outline_compatibility, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_opentype_code_py, m)?)?;
+    m.add_function(wrap_pyfunction!(drawing_bounds, m)?)?;
+    m.add_function(wrap_pyfunction!(decompose_component, m)?)?;
     m.add_function(wrap_pyfunction!(drawing_lsb, m)?)?;
     m.add_function(wrap_pyfunction!(drawing_rsb, m)?)?;
     m.add_function(wrap_pyfunction!(is_automatic_aligned_drawing, m)?)?;

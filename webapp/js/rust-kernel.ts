@@ -144,160 +144,37 @@ function parseSfntTables(bytes: Uint8Array): Map<string, Uint8Array> {
     return tables;
 }
 
-function collectCmapUnicodes(cmap: Uint8Array | null): Set<number> {
-    const unicodes = new Set<number>();
-    if (!cmap || cmap.byteLength < 4) return unicodes;
-    const view = new DataView(cmap.buffer, cmap.byteOffset, cmap.byteLength);
-    const numTables = view.getUint16(2, false);
-    for (let i = 0; i < numTables; i++) {
-        const rec = 4 + i * 8;
-        if (rec + 8 > cmap.byteLength) break;
-        const platformId = view.getUint16(rec, false);
-        const encodingId = view.getUint16(rec + 2, false);
-        const subOffset = view.getUint32(rec + 4, false);
-        const isUnicode =
-            platformId === 0 ||
-            (platformId === 3 && (encodingId === 1 || encodingId === 10));
-        if (!isUnicode || subOffset + 4 > cmap.byteLength) continue;
-        const format = view.getUint16(subOffset, false);
-        if (format === 4 && subOffset + 14 <= cmap.byteLength) {
-            const segCount = view.getUint16(subOffset + 6, false) >> 1;
-            const endCodesOff = subOffset + 14;
-            const startCodesOff = endCodesOff + segCount * 2 + 2;
-            const idDeltaOff = startCodesOff + segCount * 2;
-            const idRangeOff = idDeltaOff + segCount * 2;
-            if (idRangeOff + segCount * 2 > cmap.byteLength) continue;
-            for (let s = 0; s < segCount; s++) {
-                const endCode = view.getUint16(endCodesOff + s * 2, false);
-                const startCode = view.getUint16(startCodesOff + s * 2, false);
-                if (startCode === 0xffff && endCode === 0xffff) break;
-                const idDelta = view.getInt16(idDeltaOff + s * 2, false);
-                const idRangeOffset = view.getUint16(idRangeOff + s * 2, false);
-                for (let cp = startCode; cp <= endCode; cp++) {
-                    let gid = 0;
-                    if (idRangeOffset === 0) {
-                        gid = (cp + idDelta) & 0xffff;
-                    } else {
-                        const ro =
-                            idRangeOff +
-                            s * 2 +
-                            idRangeOffset +
-                            (cp - startCode) * 2;
-                        if (ro + 2 <= cmap.byteLength) {
-                            const glyphIdx = view.getUint16(ro, false);
-                            gid =
-                                glyphIdx === 0
-                                    ? 0
-                                    : (glyphIdx + idDelta) & 0xffff;
-                        }
-                    }
-                    if (gid !== 0) unicodes.add(cp);
-                }
-            }
-        } else if (format === 12 && subOffset + 16 <= cmap.byteLength) {
-            const numGroups = view.getUint32(subOffset + 12, false);
-            for (let g = 0; g < numGroups; g++) {
-                const go = subOffset + 16 + g * 12;
-                if (go + 12 > cmap.byteLength) break;
-                const startChar = view.getUint32(go, false);
-                const endChar = view.getUint32(go + 4, false);
-                const startGlyph = view.getUint32(go + 8, false);
-                for (let cp = startChar; cp <= endChar; cp++) {
-                    if (startGlyph + (cp - startChar) !== 0) {
-                        unicodes.add(cp);
-                    }
-                }
-            }
-        }
-    }
-    return unicodes;
+interface RustSfntSummary {
+    unicodes: number[];
+    names: Array<{ nameId: number; language: string; text: string }>;
+    gsubScripts: string[];
+    gsubFeatures: string[];
+    gposScripts: string[];
+    gposFeatures: string[];
 }
 
-function parseNameTable(
-    nameBytes: Uint8Array | null
-): Array<{ nameId: number; language: string; text: string }> {
-    const entries: Array<{ nameId: number; language: string; text: string }> =
-        [];
-    if (!nameBytes || nameBytes.byteLength < 6) return entries;
-    const view = new DataView(
-        nameBytes.buffer,
-        nameBytes.byteOffset,
-        nameBytes.byteLength
-    );
-    const count = view.getUint16(2, false);
-    const stringOffset = view.getUint16(4, false);
-    for (let i = 0; i < count; i++) {
-        const rec = 6 + i * 12;
-        if (rec + 12 > nameBytes.byteLength) break;
-        const platformId = view.getUint16(rec, false);
-        const encodingId = view.getUint16(rec + 2, false);
-        const languageId = view.getUint16(rec + 4, false);
-        const nameId = view.getUint16(rec + 6, false);
-        const length = view.getUint16(rec + 8, false);
-        const offset = stringOffset + view.getUint16(rec + 10, false);
-        if (offset + length > nameBytes.byteLength) continue;
-        const slice = nameBytes.subarray(offset, offset + length);
-        let text = '';
-        if (
-            platformId === 0 ||
-            (platformId === 3 && (encodingId === 1 || encodingId === 10))
-        ) {
-            const chars: string[] = [];
-            for (let j = 0; j + 1 < slice.byteLength; j += 2) {
-                chars.push(String.fromCharCode((slice[j] << 8) | slice[j + 1]));
-            }
-            text = chars.join('');
-        } else if (platformId === 1 && encodingId === 0) {
-            const chars: string[] = [];
-            for (let j = 0; j < slice.byteLength; j++) {
-                chars.push(String.fromCharCode(slice[j]));
-            }
-            text = chars.join('');
-        } else {
-            continue;
+function inspectSfntSummaryRust(bytes: Uint8Array): RustSfntSummary {
+    const fn = (
+        wasmBindings as {
+            core_inspect_sfnt_summary?: (bytes: Uint8Array) => string;
+        } | null
+    )?.core_inspect_sfnt_summary;
+    if (typeof fn === 'function') {
+        try {
+            const raw = fn(bytes);
+            if (raw) return JSON.parse(raw) as RustSfntSummary;
+        } catch {
+            // Fall through to empty summary on invalid/truncated SFNT bytes.
         }
-        const language =
-            platformId === 3 && languageId === 0x0409
-                ? 'en'
-                : platformId === 1 && languageId === 0
-                  ? 'en'
-                  : String(languageId);
-        entries.push({ nameId, language, text });
     }
-    return entries;
-}
-
-function readOtLayoutTagList(
-    tableBytes: Uint8Array | null,
-    headerListOffsetPos: number
-): string[] {
-    if (!tableBytes || tableBytes.byteLength < headerListOffsetPos + 2) {
-        return [];
-    }
-    const view = new DataView(
-        tableBytes.buffer,
-        tableBytes.byteOffset,
-        tableBytes.byteLength
-    );
-    const listOffset = view.getUint16(headerListOffsetPos, false);
-    if (listOffset === 0 || listOffset + 2 > tableBytes.byteLength) {
-        return [];
-    }
-    const count = view.getUint16(listOffset, false);
-    const tags: string[] = [];
-    for (let i = 0; i < count; i++) {
-        const rec = listOffset + 2 + i * 6;
-        if (rec + 6 > tableBytes.byteLength) break;
-        tags.push(
-            String.fromCharCode(
-                tableBytes[rec],
-                tableBytes[rec + 1],
-                tableBytes[rec + 2],
-                tableBytes[rec + 3]
-            )
-        );
-    }
-    return tags;
+    return {
+        unicodes: [],
+        names: [],
+        gsubScripts: [],
+        gsubFeatures: [],
+        gposScripts: [],
+        gposFeatures: []
+    };
 }
 
 const fnv1aHashByBytes = new WeakMap<Uint8Array, number>();
@@ -314,24 +191,18 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
         },
         createFace(blob: HarfrustCompatBlob): HarfrustCompatFace {
             let tablesCache: Map<string, Uint8Array> | null = null;
-            let namesCache: Array<{
-                nameId: number;
-                language: string;
-                text: string;
-            }> | null = null;
+            let summaryCache: RustSfntSummary | null = null;
             const getTables = (): Map<string, Uint8Array> => {
                 if (!tablesCache) {
                     tablesCache = parseSfntTables(blob.bytes);
                 }
                 return tablesCache;
             };
-            const getNames = () => {
-                if (!namesCache) {
-                    namesCache = parseNameTable(
-                        getTables().get('name') ?? null
-                    );
+            const getSummary = (): RustSfntSummary => {
+                if (!summaryCache) {
+                    summaryCache = inspectSfntSummaryRust(blob.bytes);
                 }
-                return namesCache;
+                return summaryCache;
             };
             return {
                 blob,
@@ -339,28 +210,26 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
                     return getTables().get(tag) ?? null;
                 },
                 collectUnicodes(): Set<number> {
-                    return collectCmapUnicodes(getTables().get('cmap') ?? null);
+                    return new Set(getSummary().unicodes);
                 },
                 getTableScriptTags(tableTag: string): string[] {
-                    return readOtLayoutTagList(
-                        getTables().get(tableTag) ?? null,
-                        4
-                    );
+                    if (tableTag === 'GSUB') return getSummary().gsubScripts;
+                    if (tableTag === 'GPOS') return getSummary().gposScripts;
+                    return [];
                 },
                 getTableFeatureTags(tableTag: string): string[] {
-                    return readOtLayoutTagList(
-                        getTables().get(tableTag) ?? null,
-                        6
-                    );
+                    if (tableTag === 'GSUB') return getSummary().gsubFeatures;
+                    if (tableTag === 'GPOS') return getSummary().gposFeatures;
+                    return [];
                 },
                 listNames(): Array<{ nameId: number; language: string }> {
-                    return getNames().map(({ nameId, language }) => ({
+                    return getSummary().names.map(({ nameId, language }) => ({
                         nameId,
                         language
                     }));
                 },
                 getName(nameId: number, language?: string): string {
-                    const all = getNames();
+                    const all = getSummary().names;
                     if (language) {
                         const exact = all.find(
                             (e) =>
@@ -373,7 +242,7 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
                 },
                 destroy() {
                     tablesCache = null;
-                    namesCache = null;
+                    summaryCache = null;
                 }
             };
         },

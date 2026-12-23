@@ -1195,6 +1195,12 @@ class Component(_ShapeProxy):
         ),
     )
 
+    def decompose(self) -> int | None:
+        """Replace this component with transformed copies of its referenced paths."""
+        return self._font._backend.decompose_component(
+            self._glyph_name, self._drawing_id, self._shape_index
+        )
+
     def __repr__(self) -> str:
         t = self.transform
         parts = [f'"{self.reference}"']
@@ -1339,6 +1345,20 @@ class Drawing(_FontChild):
         lambda self: float(self._font._backend.drawing_rsb(self._glyph_name, self._id)),
         lambda self, v: self._font._backend.set_drawing_rsb(self._glyph_name, self._id, float(v)),
     )
+
+    def getBoundingBox(self, include_anchors: bool = False) -> dict[str, float] | None:
+        """Return the canonical bounding box dict or ``None`` for an empty drawing."""
+        bounds = self._font._backend.drawing_bounds(
+            self._glyph_name, self._id, bool(include_anchors)
+        )
+        if bounds is None:
+            return None
+        return {
+            "minX": bounds[0],
+            "minY": bounds[1],
+            "maxX": bounds[2],
+            "maxY": bounds[3],
+        }
 
     @property
     def shapes(self) -> _DeletableSequence[Shape]:

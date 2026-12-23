@@ -138,7 +138,7 @@ pub fn generate_stable_id() -> String {
 }
 
 }
-pub use layer::interpolation;
+pub use layer::{interpolation, FontDomainStore};
 pub use metrics::kerning;
 pub mod layer;
 pub use metrics::locations;

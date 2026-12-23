@@ -7209,9 +7209,76 @@ impl RustDocStore {
     }
 }
 
+impl crate::FontDomainStore for RustDoc {
+    fn with_font_layer<R>(&mut self, f: impl FnOnce(&FontLayer) -> R) -> Result<R, String> {
+        self.with_layer(f)
+    }
+
+    fn with_font_layer_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut FontLayer) -> R,
+    ) -> Result<(R, Vec<SmolStr>), String> {
+        self.with_layer_mut(f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_domain_store_runs_identically_on_rust_doc_and_font_layer() {
+        use crate::FontDomainStore;
+
+        let font_json = r#"{
+            "upm": 1000,
+            "masters": [{"id": "m1", "name": {"dflt": "Regular"}, "location": {}}],
+            "glyphs": [{
+                "name": "a",
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "l1",
+                    "master": {"type": "DefaultForMaster", "master": "m1"},
+                    "width": 500,
+                    "shapes": [],
+                    "anchors": [],
+                    "format_specific": {"com.schriftgestalt.Glyphs.metricLeft": "=ghost"}
+                }]
+            }]
+        }"#;
+
+        fn resolve_via_store<S: FontDomainStore>(
+            store: &mut S,
+        ) -> crate::recomposition::MetricsKeyResolution {
+            store
+                .with_font_layer(|layer| {
+                    let g = layer.get_glyph("a").unwrap();
+                    let d = &g.layers[0];
+                    crate::recomposition::resolve_metrics_key_detailed(
+                        layer,
+                        g,
+                        d,
+                        crate::metrics::SidebearingSide::Left,
+                    )
+                })
+                .unwrap()
+        }
+
+        let mut rust_doc = RustDoc::from_json_str(font_json).unwrap();
+        let res_doc = resolve_via_store(&mut rust_doc);
+
+        let shared = rust_doc.to_shared_unified_arc().unwrap();
+        let mut font_layer = FontLayer::from_shared(shared);
+        let res_layer = resolve_via_store(&mut font_layer);
+
+        assert_eq!(res_doc, res_layer);
+        assert!(res_doc
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Unknown glyph reference"));
+    }
 
     #[test]
     fn cow_copy_isolates_mutations_and_packs_render_buffer() {
