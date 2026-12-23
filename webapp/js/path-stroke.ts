@@ -177,6 +177,19 @@ function clampJoin(v: number | null): GlyphsJoinCode {
 export function readPathStrokeSettings(
     fs: Record<string, unknown> | null | undefined
 ): PathStrokeSettings | null {
+    if (!fs || typeof fs !== 'object') return null;
+    const wasm = getRustDocBackend() as {
+        core_read_stroke_settings?: (fsJson: string) => string;
+    };
+    if (typeof wasm.core_read_stroke_settings === 'function') {
+        try {
+            const raw = wasm.core_read_stroke_settings(JSON.stringify(fs));
+            if (!raw || raw === 'null') return null;
+            return JSON.parse(raw) as PathStrokeSettings;
+        } catch {
+            // Fall through if WASM backend is unavailable in isolated unit tests.
+        }
+    }
     const attr = glyphsAttrFromFormatSpecific(fs);
     if (!attr) return null;
     const width = readNum(attr.strokeWidth);

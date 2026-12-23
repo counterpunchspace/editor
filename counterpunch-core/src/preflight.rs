@@ -1611,6 +1611,92 @@ pub fn comment_out_feature_lines_referencing_deleted_glyphs(
     out.join("\n")
 }
 
+/// Build a canonical new glyph with a `500.0`-width `DefaultForMaster` drawing
+/// for every station in `layer`. Shared by `SessionArena::add_glyph` and browser WASM.
+pub fn build_new_glyph_in_layer(
+    layer: &FontLayer,
+    name: &str,
+    category: babelfont::GlyphCategory,
+    codepoints: Vec<u32>,
+) -> Result<babelfont::Glyph, String> {
+    if layer.get_glyph(name).is_some() {
+        return Err(format!("Glyph '{name}' already exists"));
+    }
+    let layers: Vec<babelfont::Layer> = layer
+        .stations()
+        .iter()
+        .map(|s| babelfont::Layer {
+            id: Some(crate::handles::generate_stable_id()),
+            width: 500.0,
+            master: babelfont::LayerType::DefaultForMaster(s.id.clone()),
+            ..Default::default()
+        })
+        .collect();
+    Ok(babelfont::Glyph {
+        name: SmolStr::new(name),
+        category,
+        codepoints,
+        layers,
+        exported: true,
+        ..Default::default()
+    })
+}
+
+/// Build a canonical duplicate of `source_name` named `new_name` (stripping
+/// codepoints, assigning globally unique drawing IDs, and remapping
+/// `background_layer_id`), returning `(insert_index, cloned_glyph)`.
+/// Shared by `SessionArena::duplicate_glyph` and browser WASM.
+pub fn build_duplicated_glyph_in_layer(
+    layer: &FontLayer,
+    source_name: &str,
+    new_name: &str,
+) -> Result<(usize, babelfont::Glyph), String> {
+    if layer.get_glyph(new_name).is_some() {
+        return Err(format!("Glyph '{new_name}' already exists"));
+    }
+    let source_idx = layer
+        .glyph_order()
+        .iter()
+        .position(|n| n.as_str() == source_name)
+        .ok_or_else(|| format!("Source glyph '{source_name}' not found"))?;
+    let mut cloned = layer
+        .get_glyph(source_name)
+        .ok_or_else(|| format!("Source glyph '{source_name}' not found"))?
+        .clone();
+    cloned.name = SmolStr::new(new_name);
+    cloned.codepoints.clear();
+
+    let mut used_ids: HashSet<String> = HashSet::new();
+    for gname in layer.glyph_order() {
+        if let Some(g) = layer.get_glyph(&gname) {
+            for l in &g.layers {
+                if let Some(ref id) = l.id {
+                    used_ids.insert(id.clone());
+                }
+            }
+        }
+    }
+    let mut id_map: HashMap<String, String> = HashMap::with_capacity(cloned.layers.len());
+    for d in &mut cloned.layers {
+        let mut new_id = crate::handles::generate_stable_id();
+        while !used_ids.insert(new_id.clone()) {
+            new_id = crate::handles::generate_stable_id();
+        }
+        if let Some(old_id) = d.id.take() {
+            id_map.insert(old_id, new_id.clone());
+        }
+        d.id = Some(new_id);
+    }
+    for d in &mut cloned.layers {
+        if let Some(ref old_bg) = d.background_layer_id {
+            if let Some(new_bg) = id_map.get(old_bg) {
+                d.background_layer_id = Some(new_bg.clone());
+            }
+        }
+    }
+    Ok((source_idx + 1, cloned))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

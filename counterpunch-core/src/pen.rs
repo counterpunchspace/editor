@@ -41,7 +41,7 @@ pub struct PenSkeletonNode {
     pub smooth: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PenPointInput {
     pub id: String,
@@ -49,15 +49,15 @@ pub struct PenPointInput {
     pub t: f64,
     pub left_width: f64,
     pub right_width: f64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_width_in: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_width_in: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub corner_cut: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_depth: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_angle_deg: Option<f64>,
     #[serde(default)]
     pub angle_deg: f64,
@@ -65,7 +65,7 @@ pub struct PenPointInput {
     pub tension_in: f64,
     #[serde(default = "default_pen_tension")]
     pub tension_out: f64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_pos: Option<[f64; 2]>,
 }
 
@@ -2089,6 +2089,187 @@ pub fn expand_pen_path_json_value(path_obj: &serde_json::Value) -> Option<Vec<Pe
         preview_query: None,
     });
     Some(output.contours)
+}
+
+/// Remap existing pen points onto a mutated skeleton path using global closest-pair
+/// 1:1 matching and linearly interpolating widths/angles for any unmatched slot.
+pub fn remap_pen_points_to_skeleton(
+    pen_points: &[PenPointInput],
+    nodes: &[PenSkeletonNode],
+    closed: bool,
+    default_width: f64,
+) -> Vec<PenPointInput> {
+    let segs = parse_skeleton_segments(nodes, closed);
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    struct Slot {
+        segment_index: usize,
+        t: f64,
+        x: f64,
+        y: f64,
+    }
+    let mut slots: Vec<Slot> = Vec::with_capacity(segs.len() + 1);
+    for (i, seg) in segs.iter().enumerate() {
+        let p0 = seg.eval(0.0);
+        slots.push(Slot {
+            segment_index: i,
+            t: 0.0,
+            x: p0.x,
+            y: p0.y,
+        });
+    }
+    if !closed {
+        let last_idx = segs.len() - 1;
+        let p1 = segs[last_idx].eval(1.0);
+        slots.push(Slot {
+            segment_index: last_idx,
+            t: 1.0,
+            x: p1.x,
+            y: p1.y,
+        });
+    }
+    if slots.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<(usize, usize, f64)> =
+        Vec::with_capacity(pen_points.len() * slots.len());
+    for (pi, p) in pen_points.iter().enumerate() {
+        let (ref_x, ref_y) = if let Some(lp) = p.last_pos {
+            (lp[0], lp[1])
+        } else {
+            let clamped_seg = p.segment_index.min(segs.len() - 1);
+            let clamped_t = if p.t >= 0.5 && !closed && clamped_seg == segs.len() - 1 {
+                1.0
+            } else {
+                0.0
+            };
+            let pt = segs[clamped_seg].eval(clamped_t);
+            (pt.x, pt.y)
+        };
+        for (si, slot) in slots.iter().enumerate() {
+            let dx = slot.x - ref_x;
+            let dy = slot.y - ref_y;
+            candidates.push((pi, si, dx * dx + dy * dy));
+        }
+    }
+    candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+    let mut assigned: Vec<Option<PenPointInput>> = vec![None; slots.len()];
+    let mut used_pen = vec![false; pen_points.len()];
+    for (pi, si, _) in candidates {
+        if used_pen[pi] || assigned[si].is_some() {
+            continue;
+        }
+        used_pen[pi] = true;
+        let slot = &slots[si];
+        let mut cloned = pen_points[pi].clone();
+        cloned.segment_index = slot.segment_index;
+        cloned.t = slot.t;
+        cloned.last_pos = Some([slot.x, slot.y]);
+        assigned[si] = Some(cloned);
+    }
+
+    let half_default = (default_width.max(1.0) * 0.5).max(1.0);
+    let n = slots.len();
+    let mut out = Vec::with_capacity(n);
+    for si in 0..n {
+        if let Some(existing) = assigned[si].clone() {
+            out.push(existing);
+            continue;
+        }
+        // Find nearest assigned neighbors before and after `si` for interpolation.
+        let mut prev_idx: Option<(usize, usize)> = None;
+        let mut next_idx: Option<(usize, usize)> = None;
+        for step in 1..n {
+            if prev_idx.is_none() {
+                let candidate = if si >= step {
+                    Some(si - step)
+                } else if closed {
+                    Some(n + si - step)
+                } else {
+                    None
+                };
+                if let Some(ci) = candidate {
+                    if assigned[ci].is_some() {
+                        prev_idx = Some((ci, step));
+                    }
+                }
+            }
+            if next_idx.is_none() {
+                let candidate = if si + step < n {
+                    Some(si + step)
+                } else if closed {
+                    Some((si + step) % n)
+                } else {
+                    None
+                };
+                if let Some(ci) = candidate {
+                    if assigned[ci].is_some() {
+                        next_idx = Some((ci, step));
+                    }
+                }
+            }
+            if prev_idx.is_some() && next_idx.is_some() {
+                break;
+            }
+        }
+        let (lw, rw, angle) = match (prev_idx, next_idx) {
+            (Some((pi, d_prev)), Some((ni, d_next))) => {
+                let a = assigned[pi].as_ref().unwrap();
+                let b = assigned[ni].as_ref().unwrap();
+                let frac = d_prev as f64 / (d_prev + d_next) as f64;
+                (
+                    a.left_width + (b.left_width - a.left_width) * frac,
+                    a.right_width + (b.right_width - a.right_width) * frac,
+                    a.angle_deg + (b.angle_deg - a.angle_deg) * frac,
+                )
+            }
+            (Some((pi, _)), None) => {
+                let a = assigned[pi].as_ref().unwrap();
+                (a.left_width, a.right_width, a.angle_deg)
+            }
+            (None, Some((ni, _))) => {
+                let b = assigned[ni].as_ref().unwrap();
+                (b.left_width, b.right_width, b.angle_deg)
+            }
+            (None, None) => (half_default, half_default, 0.0),
+        };
+        let slot = &slots[si];
+        out.push(PenPointInput {
+            id: crate::handles::generate_stable_id(),
+            segment_index: slot.segment_index,
+            t: slot.t,
+            left_width: lw,
+            right_width: rw,
+            left_width_in: None,
+            right_width_in: None,
+            corner_cut: false,
+            cut_depth: None,
+            cut_angle_deg: None,
+            angle_deg: angle,
+            tension_in: 1.0,
+            tension_out: 1.0,
+            last_pos: Some([slot.x, slot.y]),
+        });
+    }
+    out
+}
+
+/// JSON entry point for WASM / JS callers of `remap_pen_points_to_skeleton`.
+pub fn remap_pen_points_to_skeleton_json(
+    pen_points_json: &str,
+    nodes_json: &str,
+    closed: bool,
+    default_width: f64,
+) -> Result<String, String> {
+    let pen_points: Vec<PenPointInput> = serde_json::from_str(pen_points_json)
+        .map_err(|e| format!("Invalid pen points JSON: {e}"))?;
+    let nodes: Vec<PenSkeletonNode> =
+        serde_json::from_str(nodes_json).map_err(|e| format!("Invalid skeleton nodes JSON: {e}"))?;
+    let remapped = remap_pen_points_to_skeleton(&pen_points, &nodes, closed, default_width);
+    serde_json::to_string(&remapped).map_err(|e| format!("Failed to serialize pen points: {e}"))
 }
 
 /// JSON entry point for WASM / JS callers.

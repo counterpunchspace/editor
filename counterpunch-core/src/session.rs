@@ -1904,30 +1904,13 @@ impl SessionArena {
         codepoints: Vec<u32>,
     ) -> CoreResult<()> {
         let slot = self.slot_mut_writable(handle, "add_glyph")?;
-        if slot.layer.get_glyph(name).is_some() {
-            return Err(CoreError::InvalidArgument(format!(
-                "Glyph '{name}' already exists"
-            )));
-        }
-        let layers: Vec<Layer> = slot
-            .layer
-            .stations()
-            .iter()
-            .map(|s| Layer {
-                id: Some(generate_stable_id()),
-                width: 500.0,
-                master: LayerType::DefaultForMaster(s.id.clone()),
-                ..Default::default()
-            })
-            .collect();
-        let glyph = Glyph {
-            name: SmolStr::new(name),
+        let glyph = crate::preflight::build_new_glyph_in_layer(
+            &slot.layer,
+            name,
             category,
             codepoints,
-            layers,
-            exported: true,
-            ..Default::default()
-        };
+        )
+        .map_err(CoreError::InvalidArgument)?;
         slot.layer.put_glyph(glyph, None);
         Ok(())
     }
@@ -1944,46 +1927,16 @@ impl SessionArena {
                 "Glyph '{new_name}' already exists"
             )));
         }
-        let source_idx = slot
-            .layer
-            .glyph_order()
-            .iter()
-            .position(|n| n.as_str() == source_name);
-        let mut cloned = slot
-            .layer
-            .get_glyph(source_name)
-            .ok_or_else(|| CoreError::GlyphNotFound(source_name.to_string()))?
-            .clone();
-        cloned.name = SmolStr::new(new_name);
-        cloned.codepoints.clear();
-        let mut used_ids: HashSet<String> = HashSet::new();
-        for gname in slot.layer.glyph_order() {
-            if let Some(g) = slot.layer.get_glyph(&gname) {
-                for l in &g.layers {
-                    if let Some(ref id) = l.id {
-                        used_ids.insert(id.clone());
-                    }
-                }
-            }
+        if slot.layer.get_glyph(source_name).is_none() {
+            return Err(CoreError::GlyphNotFound(source_name.to_string()));
         }
-        let mut id_map: HashMap<String, String> = HashMap::with_capacity(cloned.layers.len());
-        for d in &mut cloned.layers {
-            let mut new_id = generate_stable_id();
-            while !used_ids.insert(new_id.clone()) {
-                new_id = generate_stable_id();
-            }
-            if let Some(old_id) = d.id.take() {
-                id_map.insert(old_id, new_id.clone());
-            }
-            d.id = Some(new_id);
-        }
-        for d in &mut cloned.layers {
-            if let Some(old_bg_id) = d.background_layer_id.as_deref() {
-                d.background_layer_id = id_map.get(old_bg_id).cloned();
-            }
-        }
-        slot.layer
-            .put_glyph(cloned, source_idx.map(|idx| idx + 1));
+        let (insert_idx, cloned) = crate::preflight::build_duplicated_glyph_in_layer(
+            &slot.layer,
+            source_name,
+            new_name,
+        )
+        .map_err(CoreError::InvalidArgument)?;
+        slot.layer.put_glyph(cloned, Some(insert_idx));
         Ok(())
     }
 

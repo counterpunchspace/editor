@@ -138,6 +138,53 @@ pub fn inktrap_config_from_format_specific(fs: &FormatSpecific) -> Option<Inktra
     Some(cfg)
 }
 
+/// Read an `InktrapConfig` (including when `enabled == false`) from a raw JSON
+/// `format_specific` object, falling back to `InktrapConfig::default()`.
+pub fn read_inktrap_config_from_json(val: &JsonValue) -> InktrapConfig {
+    let Some(raw) = val
+        .get(INKTRAP_FORMAT_SPECIFIC_KEY)
+        .or_else(|| {
+            val.get(GLYPHS_USER_DATA_KEY)
+                .and_then(|v| v.get(INKTRAP_FORMAT_SPECIFIC_KEY))
+        })
+        .or_else(|| {
+            val.get(GLYPHS_ATTR_KEY)
+                .and_then(|v| v.get(INKTRAP_FORMAT_SPECIFIC_KEY))
+        })
+    else {
+        return InktrapConfig::default();
+    };
+    let mut cfg: InktrapConfig = serde_json::from_value(raw.clone()).unwrap_or_default();
+    let defaults = InktrapConfig::default();
+    if !cfg.angle_threshold.is_finite() {
+        cfg.angle_threshold = defaults.angle_threshold;
+    }
+    if !cfg.depth.is_finite() {
+        cfg.depth = defaults.depth;
+    }
+    if !cfg.end_cap_width.is_finite() {
+        cfg.end_cap_width = defaults.end_cap_width;
+    }
+    if let Some(el) = cfg.entry_length {
+        if !el.is_finite() {
+            cfg.entry_length = None;
+        }
+    }
+    cfg.stations.retain(|_, ov| {
+        if ov.depth.is_some_and(|v| !v.is_finite()) {
+            return false;
+        }
+        if ov.end_cap_width.is_some_and(|v| !v.is_finite()) {
+            return false;
+        }
+        if ov.angle_threshold.is_some_and(|v| !v.is_finite()) {
+            return false;
+        }
+        ov.depth.is_some() || ov.end_cap_width.is_some() || ov.angle_threshold.is_some()
+    });
+    cfg
+}
+
 /// Extract an enabled `InktrapConfig` from a raw JSON `format_specific` object (e.g. WASM bridge).
 pub fn inktrap_config_from_json(val: &JsonValue) -> Option<InktrapConfig> {
     let raw = val

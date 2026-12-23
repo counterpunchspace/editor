@@ -1103,6 +1103,27 @@ export function remapPenPointsToSkeleton(
     closed: boolean,
     defaultWidth: number = 80
 ): PenPointData[] {
+    const wasm = getRustDocBackend() as {
+        core_remap_pen_points_to_skeleton?: (
+            penPointsJson: string,
+            nodesJson: string,
+            closed: boolean,
+            defaultWidth: number
+        ) => string;
+    };
+    if (typeof wasm.core_remap_pen_points_to_skeleton === 'function') {
+        try {
+            const raw = wasm.core_remap_pen_points_to_skeleton(
+                JSON.stringify(penPoints),
+                JSON.stringify(nodes),
+                Boolean(closed),
+                defaultWidth
+            );
+            if (raw) return JSON.parse(raw) as PenPointData[];
+        } catch {
+            // Fall through if WASM backend is unavailable in isolated unit tests.
+        }
+    }
     const slots = buildSkeletonAnchorSlots(nodes, closed);
     if (slots.length === 0) return [];
     const segs = extractSkeletonSegments(nodes, closed);

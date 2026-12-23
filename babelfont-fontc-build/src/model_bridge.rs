@@ -5875,6 +5875,85 @@ pub fn core_inspect_sfnt_summary(bytes: &[u8]) -> Result<String, JsValue> {
 }
 
 #[wasm_bindgen]
+pub fn core_read_stroke_settings(fs_json: &str) -> Result<String, JsValue> {
+    let val: serde_json::Value = serde_json::from_str(fs_json).map_err(err_to_js)?;
+    let out = counterpunch_core::expand_strokes::stroke_settings_from_format_specific_json(&val);
+    serde_json::to_string(&out).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_read_inktrap_config(fs_json: &str) -> Result<String, JsValue> {
+    let val: serde_json::Value = serde_json::from_str(fs_json).map_err(err_to_js)?;
+    let cfg = counterpunch_core::inktrap::read_inktrap_config_from_json(&val);
+    serde_json::to_string(&cfg).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_remap_pen_points_to_skeleton(
+    pen_points_json: &str,
+    nodes_json: &str,
+    closed: bool,
+    default_width: f64,
+) -> Result<String, JsValue> {
+    counterpunch_core::pen::remap_pen_points_to_skeleton_json(
+        pen_points_json,
+        nodes_json,
+        closed,
+        default_width,
+    )
+    .map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn doc_build_new_glyph_json(
+    handle: u32,
+    name: &str,
+    category: &str,
+) -> Result<String, JsValue> {
+    let cat = match category {
+        "Base" => babelfont::GlyphCategory::Base,
+        "Mark" => babelfont::GlyphCategory::Mark,
+        "Ligature" => babelfont::GlyphCategory::Ligature,
+        "Unknown" => babelfont::GlyphCategory::Unknown,
+        other => babelfont::GlyphCategory::Custom(other.to_string()),
+    };
+    with_doc_mut_result(handle, || "null".to_string(), |doc| {
+        let glyph = doc
+            .with_layer(|layer| {
+                counterpunch_core::preflight::build_new_glyph_in_layer(layer, name, cat, Vec::new())
+            })
+            .map_err(err_to_js)?
+            .map_err(err_to_js)?;
+        serde_json::to_string(&glyph).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_build_duplicated_glyph_json(
+    handle: u32,
+    source_name: &str,
+    new_name: &str,
+) -> Result<String, JsValue> {
+    with_doc_mut_result(handle, || "null".to_string(), |doc| {
+        let (insert_index, glyph) = doc
+            .with_layer(|layer| {
+                counterpunch_core::preflight::build_duplicated_glyph_in_layer(
+                    layer,
+                    source_name,
+                    new_name,
+                )
+            })
+            .map_err(err_to_js)?
+            .map_err(err_to_js)?;
+        serde_json::to_string(&serde_json::json!({
+            "insertIndex": insert_index,
+            "glyph": glyph,
+        }))
+        .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
 pub fn core_extend_axes_for_designspace_location(
     axes_json: &str,
     design_loc_json: &str,

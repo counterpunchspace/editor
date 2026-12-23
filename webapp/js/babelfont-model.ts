@@ -29,6 +29,8 @@ import {
     runRustMoveNodeWithDiff,
     runRustResolveMetricsKey,
     runRustDecomposeComponentShapes,
+    runRustBuildNewGlyphJson,
+    runRustBuildDuplicatedGlyphJson,
     runRustGetAutomaticCompositionLayout,
     runRustGetDrawingCompileBake,
     runRustMutatedGlyphsOp,
@@ -13797,45 +13799,61 @@ export class Font extends ModelBase {
         const sourceGlyphIndex = this.findGlyphIndex(glyph.name);
         if (sourceGlyphIndex < 0)
             throw new Error(`Source glyph "${glyph.name}" not found in font`);
-        // Deep clone the glyph data
-        const clonedData = cloneJsonValue(this._doc().glyphs[sourceGlyphIndex]);
-        // Set the new name; duplicates are unencoded.
-        clonedData.name = newName;
-        delete clonedData.codepoints;
-        clonedData.id = generateStableId();
-        // Generate new unique IDs for all drawings and remap background_layer_id
-        if (Array.isArray(clonedData.layers)) {
-            const allExistingDrawingIds =
-                existingDrawingIds ?? this._collectExistingDrawingIds();
-            const remappedDrawingIds = new Map<string, string>();
-            for (const drawing of clonedData.layers) {
-                if (drawing?.id) {
-                    const oldId = String(drawing.id);
-                    let newId: string;
-                    do {
-                        newId = crypto.randomUUID();
-                    } while (allExistingDrawingIds.has(newId));
-                    drawing.id = newId;
-                    allExistingDrawingIds.add(newId);
-                    remappedDrawingIds.set(oldId, newId);
-                }
+        let clonedData: Babelfont.Glyph | null = null;
+        let insertIndex = sourceGlyphIndex + 1;
+        if (this._docHandle > 0 && !existingDrawingIds) {
+            const rustDup = runRustBuildDuplicatedGlyphJson(
+                this._docHandle,
+                glyph.name,
+                newName
+            );
+            if (rustDup?.glyph) {
+                clonedData = rustDup.glyph as unknown as Babelfont.Glyph;
+                if (!clonedData.id) clonedData.id = generateStableId();
+                insertIndex = rustDup.insertIndex;
             }
-            if (remappedDrawingIds.size > 0) {
-                for (const drawing of clonedData.layers) {
-                    const bgId = drawing?.background_layer_id;
-                    if (
-                        typeof bgId === 'string' &&
-                        remappedDrawingIds.has(bgId)
-                    ) {
-                        drawing.background_layer_id =
-                            remappedDrawingIds.get(bgId);
+        }
+        if (!clonedData) {
+            // Fallback for detached/partial fonts or caller-supplied existingDrawingIds.
+            const fallback = cloneJsonValue(
+                this._doc().glyphs[sourceGlyphIndex]
+            ) as Babelfont.Glyph;
+            fallback.name = newName;
+            delete fallback.codepoints;
+            fallback.id = generateStableId();
+            if (Array.isArray(fallback.layers)) {
+                const allExistingDrawingIds =
+                    existingDrawingIds ?? this._collectExistingDrawingIds();
+                const remappedDrawingIds = new Map<string, string>();
+                for (const drawing of fallback.layers) {
+                    if (drawing?.id) {
+                        const oldId = String(drawing.id);
+                        let newId: string;
+                        do {
+                            newId = crypto.randomUUID();
+                        } while (allExistingDrawingIds.has(newId));
+                        drawing.id = newId;
+                        allExistingDrawingIds.add(newId);
+                        remappedDrawingIds.set(oldId, newId);
+                    }
+                }
+                if (remappedDrawingIds.size > 0) {
+                    for (const drawing of fallback.layers) {
+                        const bgId = drawing?.background_layer_id;
+                        if (
+                            typeof bgId === 'string' &&
+                            remappedDrawingIds.has(bgId)
+                        ) {
+                            drawing.background_layer_id =
+                                remappedDrawingIds.get(bgId);
+                        }
                     }
                 }
             }
+            clonedData = fallback;
         }
         // Insert the clone directly after the source glyph
         assertModelMutationAllowed();
-        const insertIndex = sourceGlyphIndex + 1;
         this._doc().glyphs.splice(insertIndex, 0, clonedData);
         this._glyphWrappers = null; // Invalidate cache
         this.invalidateGlyphNameIndex();
@@ -14850,13 +14868,32 @@ export class Font extends ModelBase {
         assertCanAddGlyphs(1);
         if (this._hasKnownGlyphName(name))
             throw new Error(`Glyph “${name}” already exists in the font`);
-        const glyphData: Babelfont.Glyph = {
-            name,
-            category: Glyph.normalizeCategory(category),
-            layers: [],
-            exported: true,
-            id: generateStableId()
-        };
+        const normalizedCategory = Glyph.normalizeCategory(category);
+        const rustGlyph =
+            this._docHandle > 0
+                ? runRustBuildNewGlyphJson(
+                      this._docHandle,
+                      name,
+                      String(normalizedCategory)
+                  )
+                : null;
+        const glyphData: Babelfont.Glyph = rustGlyph
+            ? ({
+                  ...(rustGlyph as unknown as Babelfont.Glyph),
+                  id:
+                      typeof (rustGlyph as { id?: unknown }).id === 'string' &&
+                      (rustGlyph as { id: string }).id.length > 0
+                          ? (rustGlyph as { id: string }).id
+                          : generateStableId()
+              } as Babelfont.Glyph)
+            : {
+                  name,
+                  category: normalizedCategory,
+                  layers: [],
+                  exported: true,
+                  id: generateStableId()
+              };
+        const usedRustGlyph = rustGlyph !== null;
         assertModelMutationAllowed();
         const insertIndex =
             typeof options?.insertIndex === 'number' &&
@@ -14882,21 +14919,23 @@ export class Font extends ModelBase {
             );
         }
         const glyph = new Glyph(this._doc().glyphs, insertIndex, this);
-        withSuppressedModelRecording(() => {
-            for (const station of this._doc().masters) {
-                const stationId = station?.id;
-                if (typeof stationId !== 'string' || !stationId.length)
-                    continue;
-                glyph.addDrawing(
-                    500,
-                    {
-                        type: 'DefaultForMaster',
-                        master: stationId
-                    },
-                    stationId
-                );
-            }
-        });
+        if (!usedRustGlyph) {
+            withSuppressedModelRecording(() => {
+                for (const station of this._doc().masters) {
+                    const stationId = station?.id;
+                    if (typeof stationId !== 'string' || !stationId.length)
+                        continue;
+                    glyph.addDrawing(
+                        500,
+                        {
+                            type: 'DefaultForMaster',
+                            master: stationId
+                        },
+                        stationId
+                    );
+                }
+            });
+        }
         try {
             recordAddAndMarkDirty(['glyphs', name], glyph.toJSON(), this, true);
         } catch (error) {

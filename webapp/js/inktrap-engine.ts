@@ -67,6 +67,17 @@ export function getInktrapConfig(font?: unknown): InktrapConfig {
             : undefined);
     const fs = getFontFormatSpecific(target);
     if (!fs) return { ...DEFAULT_INKTRAP_CONFIG };
+    const wasm = getRustDocBackend() as {
+        core_read_inktrap_config?: (fsJson: string) => string;
+    };
+    if (typeof wasm.core_read_inktrap_config === 'function') {
+        try {
+            const raw = wasm.core_read_inktrap_config(JSON.stringify(fs));
+            if (raw) return JSON.parse(raw) as InktrapConfig;
+        } catch {
+            // Fall through if WASM backend is unavailable in isolated unit tests.
+        }
+    }
     const raw =
         (fs[INKTRAP_FORMAT_SPECIFIC_KEY] as
             Partial<InktrapConfig> | undefined) ??

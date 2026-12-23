@@ -122,6 +122,52 @@ fn json_as_i64(value: &serde_json::Value) -> Option<i64> {
         .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
+/// Extract Glyphs 3 stroke settings from a raw JSON `format_specific` object
+/// using the exact same parsing and clamping rules as `stroke_settings`.
+pub fn stroke_settings_from_format_specific_json(
+    val: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let attr = val.get(GLYPHS_ATTR_KEY)?;
+    let width = attr.get("strokeWidth").and_then(json_as_f64)?;
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    let explicit_height = attr
+        .get("strokeHeight")
+        .and_then(json_as_f64)
+        .filter(|h| h.is_finite() && *h > 0.0);
+    let height = explicit_height.unwrap_or(width);
+    let pos = attr
+        .get("strokePos")
+        .and_then(json_as_f64)
+        .filter(|p| p.is_finite())
+        .map(|p| p.clamp(0.0, 1.0))
+        .unwrap_or(0.5);
+    let cap_start = attr
+        .get("lineCapStart")
+        .and_then(json_as_i64)
+        .map(GlyphsCap::from_code)
+        .unwrap_or(GlyphsCap::Butt) as u8;
+    let cap_end = attr
+        .get("lineCapEnd")
+        .and_then(json_as_i64)
+        .map(GlyphsCap::from_code)
+        .unwrap_or(GlyphsCap::Butt) as u8;
+    let join = attr
+        .get("lineJoin")
+        .and_then(json_as_i64)
+        .map(GlyphsJoin::from_code)
+        .unwrap_or(GlyphsJoin::Miter) as u8;
+    Some(serde_json::json!({
+        "strokeWidth": width,
+        "strokeHeight": height,
+        "strokePos": pos,
+        "lineCapStart": cap_start,
+        "lineCapEnd": cap_end,
+        "lineJoin": join,
+    }))
+}
+
 /// Extract Glyphs 3 stroke settings from a Babelfont `Path`, if stroked.
 pub fn stroke_settings(path: &Path) -> Option<StrokeSettings> {
     let attr = path.format_specific.get(GLYPHS_ATTR_KEY)?;

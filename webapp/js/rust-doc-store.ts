@@ -154,6 +154,24 @@ export type RustDocBackend = typeof webWasm & {
         renamesJson: string
     ): string;
     core_inspect_sfnt_summary?(bytes: Uint8Array): string;
+    core_read_stroke_settings?(fsJson: string): string;
+    core_read_inktrap_config?(fsJson: string): string;
+    core_remap_pen_points_to_skeleton?(
+        penPointsJson: string,
+        nodesJson: string,
+        closed: boolean,
+        defaultWidth: number
+    ): string;
+    doc_build_new_glyph_json?(
+        handle: number,
+        name: string,
+        category: string
+    ): string;
+    doc_build_duplicated_glyph_json?(
+        handle: number,
+        sourceName: string,
+        newName: string
+    ): string;
 };
 
 const RUST_DOC_BACKEND_GLOBAL = Symbol.for('counterpunch.rustDocBackend');
@@ -1170,6 +1188,46 @@ export function runRustDecomposeComponentShapes(
         if (!raw || raw === 'null') return null;
         const parsed = JSON.parse(raw);
         return Array.isArray(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustBuildNewGlyphJson(
+    handle: number,
+    name: string,
+    category: string
+): Record<string, unknown> | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_build_new_glyph_json !== 'function') return null;
+    try {
+        const raw = backend.doc_build_new_glyph_json(handle, name, category);
+        if (!raw || raw === 'null') return null;
+        return JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustBuildDuplicatedGlyphJson(
+    handle: number,
+    sourceName: string,
+    newName: string
+): { insertIndex: number; glyph: Record<string, unknown> } | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_build_duplicated_glyph_json !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_build_duplicated_glyph_json(
+            handle,
+            sourceName,
+            newName
+        );
+        if (!raw || raw === 'null') return null;
+        return JSON.parse(raw) as {
+            insertIndex: number;
+            glyph: Record<string, unknown>;
+        };
     } catch {
         return null;
     }
