@@ -395,7 +395,9 @@ struct CachedGlyphPatchSignature {
     component_refs: Vec<SmolStr>,
     has_component_axes: bool,
     has_smart_component_axes: bool,
-    has_fip001_or_smart_or_var: bool,
+    has_fip001_or_smart: bool,
+    has_feature_variation: bool,
+    has_multi_var_rulesets: bool,
     has_compile_filter_attrs: bool,
     layer_structure_fp: u64,
     anchors_fp: u64,
@@ -461,13 +463,34 @@ fn hash_f64_canonical<H: Hasher>(val: f64, state: &mut H) {
     bits.hash(state);
 }
 
+/// CW-16: Count distinct `feature_variation_rules()` JSON values across resting
+/// layers. `GlyphsBracketLayers` iterates a `HashMap`, so `>= 2` rulesets have
+/// non-deterministic `.VAR.<n>` numbering, whereas `<= 1` ruleset is
+/// deterministically `<name>.VAR.1`.
+fn glyph_distinct_feature_variation_ruleset_count(glyph: &babelfont::Glyph) -> usize {
+    let mut distinct_rulesets: Vec<&[serde_json::Value]> = Vec::new();
+    for layer in &glyph.layers {
+        if layer.is_background {
+            continue;
+        }
+        if let Some(rules) = layer.feature_variation_rules() {
+            let slice = rules.as_slice();
+            if !distinct_rulesets.contains(&slice) {
+                distinct_rulesets.push(slice);
+            }
+        }
+    }
+    distinct_rulesets.len()
+}
+
 fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSignature {
     let mut struct_hasher = std::collections::hash_map::DefaultHasher::new();
     let mut anchors_hasher = std::collections::hash_map::DefaultHasher::new();
     let mut outline_hasher = std::collections::hash_map::DefaultHasher::new();
 
-    let mut has_fip001_or_smart_or_var = false;
+    let mut has_fip001_or_smart = false;
     let mut has_compile_filter_attrs = false;
+    let distinct_var_ruleset_count = glyph_distinct_feature_variation_ruleset_count(glyph);
 
     let resting_layers: Vec<&babelfont::Layer> = glyph
         .layers
@@ -477,11 +500,8 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
     resting_layers.len().hash(&mut struct_hasher);
 
     for layer in &resting_layers {
-        if layer.is_smart_composite()
-            || layer.is_feature_variation()
-            || layer.shapes.iter().any(shape_has_fip001_boolean)
-        {
-            has_fip001_or_smart_or_var = true;
+        if layer.is_smart_composite() || layer.shapes.iter().any(shape_has_fip001_boolean) {
+            has_fip001_or_smart = true;
         }
         if layer.shapes.iter().any(|s| {
             matches!(
@@ -611,7 +631,9 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
             .format_specific
             .get("com.schriftgestalt.Glyphs.smartComponentAxes")
             .is_some(),
-        has_fip001_or_smart_or_var,
+        has_fip001_or_smart,
+        has_feature_variation: distinct_var_ruleset_count > 0,
+        has_multi_var_rulesets: distinct_var_ruleset_count > 1,
         has_compile_filter_attrs,
         layer_structure_fp: struct_hasher.finish(),
         anchors_fp: anchors_hasher.finish(),
@@ -6720,13 +6742,17 @@ fn glyph_has_incompatible_components(glyph: &babelfont::Glyph) -> bool {
 }
 
 /// Precompute base glyph names that have `<name>.VAR.<n>` entries in
-/// `base_glyph_order` in a single O(|base_glyph_order|) pass. For fonts without
-/// bracket layers (the common case), returns `None` with zero heap allocations.
-fn collect_var_suffix_base_names(base_glyph_order: &[SmolStr]) -> Option<HashSet<&str>> {
-    let mut bases: Option<HashSet<&str>> = None;
+/// `base_glyph_order` (with their occurrence count) in a single
+/// O(|base_glyph_order|) pass. For fonts without bracket layers (the common
+/// case), returns `None` with zero heap allocations.
+fn collect_var_suffix_base_names(base_glyph_order: &[SmolStr]) -> Option<HashMap<&str, usize>> {
+    let mut bases: Option<HashMap<&str, usize>> = None;
     for entry in base_glyph_order {
         if let Some((base, _)) = entry.as_str().split_once(".VAR.") {
-            bases.get_or_insert_with(HashSet::new).insert(base);
+            *bases
+                .get_or_insert_with(HashMap::new)
+                .entry(base)
+                .or_insert(0) += 1;
         }
     }
     bases
@@ -6736,8 +6762,9 @@ fn collect_fast_patch_mini_font_from_source(
     subset_font: &babelfont::Font,
     dirty_glyph_names: &[SmolStr],
     options: &CompilationOptions,
-    var_suffix_bases: Option<&HashSet<&str>>,
+    var_suffix_bases: Option<&HashMap<&str, usize>>,
     extra_overlay_components: &[SmolStr],
+    allow_single_var_ruleset: bool,
 ) -> Option<(babelfont::Font, Vec<SmolStr>)> {
     collect_fast_patch_mini_font_from_glyphs(
         subset_font,
@@ -6747,17 +6774,20 @@ fn collect_fast_patch_mini_font_from_source(
         options,
         var_suffix_bases,
         extra_overlay_components,
+        allow_single_var_ruleset,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_fast_patch_mini_font_from_glyphs<'a>(
     header: &babelfont::Font,
     glyphs_for_rev_deps: impl IntoIterator<Item = &'a babelfont::Glyph>,
     get_glyph: impl Fn(&str) -> Option<&'a babelfont::Glyph>,
     dirty_glyph_names: &[SmolStr],
     options: &CompilationOptions,
-    var_suffix_bases: Option<&HashSet<&str>>,
+    var_suffix_bases: Option<&HashMap<&str, usize>>,
     extra_overlay_components: &[SmolStr],
+    allow_single_var_ruleset: bool,
 ) -> Option<(babelfont::Font, Vec<SmolStr>)> {
     if options.skip_outlines || dirty_glyph_names.is_empty() || dirty_glyph_names.len() > 32 {
         return None;
@@ -6765,6 +6795,8 @@ fn collect_fast_patch_mini_font_from_glyphs<'a>(
     if !can_compile_already_filtered(header, options) {
         return None;
     }
+    let effective_allow_single_var = allow_single_var_ruleset
+        && !header.features.prefixes.contains_key("Feature Variation");
 
     // Bug 1B / CM-5: Single-pass reverse component adjacency map + O(V+E) BFS
     // to expand dirty glyphs to any reverse composite dependents in `subset_font`
@@ -6830,7 +6862,11 @@ fn collect_fast_patch_mini_font_from_glyphs<'a>(
                     continue;
                 }
                 let glyph = get_glyph(name.as_str())?;
-                if !glyph_eligible_for_fast_patch(glyph, var_suffix_bases) {
+                if !glyph_eligible_for_fast_patch(
+                    glyph,
+                    var_suffix_bases,
+                    effective_allow_single_var,
+                ) {
                     return None;
                 }
                 push_component_refs(glyph, needed, &mut stack);
@@ -6851,7 +6887,7 @@ fn collect_fast_patch_mini_font_from_glyphs<'a>(
             // dangling component references into `mini_font` (CW-261).
             if glyph_has_subtraction_or_smart_composite(notdef)
                 || notdef.layers.iter().any(|layer| layer.is_feature_variation())
-                || var_suffix_bases.is_some_and(|bases| bases.contains(".notdef"))
+                || var_suffix_bases.is_some_and(|bases| bases.contains_key(".notdef"))
             {
                 return None;
             }
@@ -6897,22 +6933,31 @@ fn collect_fast_patch_mini_font_from_glyphs<'a>(
 
 fn glyph_eligible_for_fast_patch(
     glyph: &babelfont::Glyph,
-    var_suffix_bases: Option<&HashSet<&str>>,
+    var_suffix_bases: Option<&HashMap<&str, usize>>,
+    allow_single_var_ruleset: bool,
 ) -> bool {
-    glyph.exported
-        && !glyph_has_subtraction_or_smart_composite(glyph)
-        && !glyph_has_incompatible_components(glyph)
-        && !glyph
-            .layers
-            .iter()
-            .any(|layer| layer.is_feature_variation())
-        && !var_suffix_bases.is_some_and(|bases| {
-            bases.contains(glyph.name.as_str())
-                || glyph
-                    .production_name
-                    .as_deref()
-                    .is_some_and(|prod| bases.contains(prod))
-        })
+    if !glyph.exported
+        || glyph_has_subtraction_or_smart_composite(glyph)
+        || glyph_has_incompatible_components(glyph)
+    {
+        return false;
+    }
+    let var_ruleset_count = glyph_distinct_feature_variation_ruleset_count(glyph);
+    let matching_var_glyphs = var_suffix_bases.map_or(0, |bases| {
+        let by_name = bases.get(glyph.name.as_str()).copied().unwrap_or(0);
+        let by_prod = glyph
+            .production_name
+            .as_deref()
+            .filter(|&prod| prod != glyph.name.as_str())
+            .and_then(|prod| bases.get(prod).copied())
+            .unwrap_or(0);
+        by_name + by_prod
+    });
+    if allow_single_var_ruleset {
+        var_ruleset_count <= 1 && matching_var_glyphs <= 1
+    } else {
+        var_ruleset_count == 0 && matching_var_glyphs == 0
+    }
 }
 
 fn compile_and_splice_mini_font(
@@ -6935,7 +6980,20 @@ fn compile_and_splice_mini_font(
     // receive `GlyphCategory::Mark` (zeroing their `hmtx` advance in `fontir`)
     // identically between `fast_ttf_patch` preview and full compiles.
     GlyphsData.apply(&mut mini_font).ok()?;
-    let post_dirty_glyphs: Vec<SmolStr> = if options.dont_use_production_names {
+    // CW-16: Synthesize `<name>.VAR.1` glyphs for single-ruleset FeatureVariations
+    // so committed fast-patch compiles and splices both base and variation glyphs
+    // while keeping `base_ttf`'s existing GSUB `rvrn` rules intact.
+    let has_feature_variation = mini_font
+        .glyphs
+        .iter()
+        .any(|g| g.layers.iter().any(|l| l.is_feature_variation()));
+    if has_feature_variation {
+        GlyphsBracketLayers::new(vec![])
+            .apply(&mut mini_font)
+            .ok()?;
+        counterpunch_core::compile::suffix_bracket_layer_production_names(&mut mini_font);
+    }
+    let mut post_dirty_glyphs: Vec<SmolStr> = if options.dont_use_production_names {
         expanded_dirty_glyphs.to_vec()
     } else {
         expanded_dirty_glyphs
@@ -6949,6 +7007,21 @@ fn compile_and_splice_mini_font(
             })
             .collect()
     };
+    if has_feature_variation {
+        let dirty_post_set: HashSet<SmolStr> = post_dirty_glyphs.iter().cloned().collect();
+        for g in mini_font.glyphs.iter() {
+            let post_name = if options.dont_use_production_names {
+                g.name.as_str()
+            } else {
+                g.production_name.as_deref().unwrap_or(g.name.as_str())
+            };
+            if let Some((base, _)) = post_name.split_once(".VAR.") {
+                if dirty_post_set.contains(base) {
+                    post_dirty_glyphs.push(SmolStr::from(post_name));
+                }
+            }
+        }
+    }
 
     let mut mini_opts = options.clone();
     mini_opts.skip_features = true;
@@ -7046,6 +7119,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
                 options,
                 var_suffix_bases.as_ref(),
                 &overlay_component_refs,
+                false,
             )
         }) {
             Some(Some(pair)) => pair,
@@ -7096,6 +7170,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
                             options,
                             var_suffix_bases.as_ref(),
                             &overlay_component_refs,
+                            false,
                         ) {
                             Some(pair) => pair,
                             None => return FastPatchFromSubsetCacheOutcome::Ineligible,
@@ -7134,7 +7209,7 @@ fn try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
         if !overlay_glyph_names.contains(glyph.name.as_str()) {
             continue;
         }
-        if !glyph_eligible_for_fast_patch(glyph, var_suffix_bases.as_ref()) {
+        if !glyph_eligible_for_fast_patch(glyph, var_suffix_bases.as_ref(), false) {
             return FastPatchFromSubsetCacheOutcome::Ineligible;
         }
         for layer in &glyph.layers {
@@ -7207,6 +7282,7 @@ fn try_fast_patch_compiled_ttf_with_gid_map(
         options,
         var_suffix_bases.as_ref(),
         &[],
+        false,
     )?;
     compile_and_splice_mini_font(
         mini_font,
@@ -9967,6 +10043,11 @@ fn reconcile_in_subset_compiled_ttf_delta(
                 let mut any_codepoints_changed = false;
                 let mut any_anchors_changed = false;
                 let mut all_ok = true;
+                let has_feature_variation_prefix = shared
+                    .header
+                    .features
+                    .prefixes
+                    .contains_key("Feature Variation");
 
                 for name in changed_glyphs {
                     let Some(old_sig) = state.glyph_signatures.get(name.as_str()) else {
@@ -9989,8 +10070,12 @@ fn reconcile_in_subset_compiled_ttf_delta(
                         || new_sig.has_component_axes
                         || old_sig.has_smart_component_axes
                         || new_sig.has_smart_component_axes
-                        || old_sig.has_fip001_or_smart_or_var
-                        || new_sig.has_fip001_or_smart_or_var
+                        || old_sig.has_fip001_or_smart
+                        || new_sig.has_fip001_or_smart
+                        || old_sig.has_multi_var_rulesets
+                        || new_sig.has_multi_var_rulesets
+                        || (has_feature_variation_prefix
+                            && (old_sig.has_feature_variation || new_sig.has_feature_variation))
                         || old_sig.has_compile_filter_attrs
                         || new_sig.has_compile_filter_attrs
                         || old_sig.layer_structure_fp != new_sig.layer_structure_fp
@@ -15934,6 +16019,7 @@ fn try_committed_fast_ttf_patch(
                 compilation_options,
                 var_suffix_bases.as_ref(),
                 &[],
+                true,
             )
         }) {
             Some(Some(pair)) => Some(pair),
@@ -15987,6 +16073,7 @@ fn try_committed_fast_ttf_patch(
                         compilation_options,
                         var_suffix_bases.as_ref(),
                         &[],
+                        true,
                     )
                 } else {
                     None
@@ -29832,9 +29919,9 @@ mod tests {
             SmolStr::from("a.alt.VAR.1"),
         ];
         let bases = collect_var_suffix_base_names(&with_var).expect("should find VAR bases");
-        assert!(bases.contains("dollar"));
-        assert!(bases.contains("a.alt"));
-        assert!(!bases.contains("a"));
+        assert_eq!(bases.get("dollar"), Some(&1));
+        assert_eq!(bases.get("a.alt"), Some(&1));
+        assert!(!bases.contains_key("a"));
     }
 
     #[test]
@@ -34929,6 +35016,7 @@ mod tests {
             &edit_opts,
             None,
             &[],
+            false,
         )
         .expect("CW-261: live preview of glyph A should remain eligible for fast_ttf_patch");
 
@@ -34971,6 +35059,7 @@ mod tests {
             &edit_opts,
             None,
             &[],
+            false,
         )
         .expect("CW-261: compatible component .notdef must include component target B");
         assert!(
@@ -35933,6 +36022,7 @@ mod tests {
                 &CompilationOptions::default(),
                 None,
                 &[],
+                false,
             )
             .is_none(),
             "CW-46: unexported intermediate component `_mid` must bail out of fast-patch"
@@ -38052,10 +38142,10 @@ mod tests {
         let mut g = babelfont::Glyph::new("dollar");
         g.exported = true;
         g.production_name = Some("uni0024".into());
-        let mut bases = HashSet::new();
-        bases.insert("uni0024");
+        let mut bases = HashMap::new();
+        bases.insert("uni0024", 1);
         assert!(
-            !glyph_eligible_for_fast_patch(&g, Some(&bases)),
+            !glyph_eligible_for_fast_patch(&g, Some(&bases), false),
             "CW-217: glyph whose production_name matches a .VAR. base must bail out of fast_ttf_patch"
         );
     }
@@ -38547,6 +38637,7 @@ mod tests {
             &opts,
             None,
             &[],
+            false,
         )
         .expect("mini font built");
 
@@ -41183,6 +41274,350 @@ mod tests {
             p_ref.table_data(read_fonts::types::Tag::new(b"hmtx")).map(|d| d.as_bytes().to_vec()),
             f_ref.table_data(read_fonts::types::Tag::new(b"hmtx")).map(|d| d.as_bytes().to_vec()),
             "CW-14: hmtx table must match full fontc byte-for-byte"
+        );
+
+        assert!(crate::model_bridge::doc_close(h));
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw16_single_feature_variation_outline_and_contour_add_hits_committed_fast_ttf_patch_with_exact_parity() {
+        use read_fonts::{FontRef, TableProvider};
+
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        reset_ydoc_set();
+
+        let var_key = babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY;
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            serde_json::json!({
+                "nodes": [
+                    {"x": x0, "y": y0, "nodetype": "Line", "smooth": false},
+                    {"x": x1, "y": y0, "nodetype": "Line", "smooth": false},
+                    {"x": x1, "y": y1, "nodetype": "Line", "smooth": false},
+                    {"x": x0, "y": y1, "nodetype": "Line", "smooth": false}
+                ],
+                "closed": true
+            })
+        };
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "axes": [
+                {
+                    "name": {"dflt": "Weight"},
+                    "tag": "wght",
+                    "min": 400.0,
+                    "default": 400.0,
+                    "max": 900.0
+                }
+            ],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Regular"},
+                    "location": {"wght": 400.0},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                },
+                {
+                    "id": "M2",
+                    "name": {"dflt": "Bold"},
+                    "location": {"wght": 900.0},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                }
+            ],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        {"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []},
+                        {"id": "M2", "width": 600.0, "master": {"type": "DefaultForMaster", "master": "M2"}, "shapes": []}
+                    ]
+                },
+                {
+                    "name": "dollar",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [36],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [rect(40.0, 0.0, 460.0, 700.0)]
+                        },
+                        {
+                            "id": "M2",
+                            "width": 620.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "shapes": [rect(30.0, 0.0, 590.0, 700.0)]
+                        },
+                        {
+                            "id": "M1-var",
+                            "width": 520.0,
+                            "master": {"type": "AssociatedWithMaster", "master": "M1"},
+                            "format_specific": {
+                                (var_key): {"axisRules": [{"min": 600}]}
+                            },
+                            "shapes": [rect(50.0, 50.0, 470.0, 650.0)]
+                        },
+                        {
+                            "id": "M2-var",
+                            "width": 640.0,
+                            "master": {"type": "AssociatedWithMaster", "master": "M2"},
+                            "format_specific": {
+                                (var_key): {"axisRules": [{"min": 600}]}
+                            },
+                            "shapes": [rect(40.0, 50.0, 600.0, 650.0)]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        let _closed = prime_layout_closure_cache("cw16-var-1", r#"["dollar"]"#).unwrap();
+
+        let opts = CompilationOptions::default();
+        let initial_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        let init_order = font_reader::get_glyph_order(&initial_ttf).unwrap();
+        assert!(
+            init_order.iter().any(|n| n == "dollar.VAR.1"),
+            "CW-16: initial compile must synthesize dollar.VAR.1 (got {init_order:?})"
+        );
+
+        // Edit outline nodes AND add a compatible 2nd contour across BOTH base
+        // layers (M1, M2) and variation layers (M1-var, M2-var).
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",0,"shapes"]"#,
+            serde_json::json!([rect(55.0, 10.0, 455.0, 710.0), rect(120.0, 120.0, 200.0, 240.0)])
+                .to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",1,"shapes"]"#,
+            serde_json::json!([rect(45.0, 10.0, 585.0, 710.0), rect(140.0, 120.0, 240.0, 240.0)])
+                .to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",2,"shapes"]"#,
+            serde_json::json!([rect(65.0, 60.0, 480.0, 660.0), rect(150.0, 150.0, 230.0, 280.0)])
+                .to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",3,"shapes"]"#,
+            serde_json::json!([rect(50.0, 60.0, 610.0, 660.0), rect(170.0, 150.0, 270.0, 280.0)])
+                .to_string(),
+        )
+        .unwrap());
+
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["dollar"]"#, false)
+            .unwrap();
+        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None).unwrap();
+
+        let patched_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-16: single-ruleset FeatureVariation outline + contour-add edit must hit committed fast_ttf_patch"
+        );
+
+        invalidate_last_compiled_ttf();
+        let full_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        let p_ref = FontRef::new(&patched_ttf).unwrap();
+        let f_ref = FontRef::new(&full_ttf).unwrap();
+        for tag_bytes in [b"hmtx", b"GSUB"] {
+            let tag = read_fonts::types::Tag::new(tag_bytes);
+            assert_eq!(
+                p_ref.table_data(tag).map(|d| d.as_bytes().to_vec()),
+                f_ref.table_data(tag).map(|d| d.as_bytes().to_vec()),
+                "CW-16: {} table must match fresh full fontc byte-for-byte",
+                std::str::from_utf8(tag_bytes).unwrap()
+            );
+        }
+        // Verify decoded `glyf` outlines + interpolated `gvar` + `hmtx`/`HVAR`
+        // advance widths for every glyph (including `dollar` and `dollar.VAR.1`)
+        // across default (400), mid (650), and bold (900) weight locations.
+        use skrifa::instance::Size;
+        use skrifa::MetadataProvider;
+        let num_glyphs = f_ref.maxp().unwrap().num_glyphs();
+        assert_eq!(p_ref.maxp().unwrap().num_glyphs(), num_glyphs);
+        let p_outlines = p_ref.outline_glyphs();
+        let f_outlines = f_ref.outline_glyphs();
+        let mut var_glyph_paths: Vec<String> = Vec::new();
+        let var_gid = init_order
+            .iter()
+            .position(|n| n == "dollar.VAR.1")
+            .expect("dollar.VAR.1 gid") as u16;
+        for wght in [400.0_f32, 650.0_f32, 900.0_f32] {
+            let p_loc = p_ref.axes().location([(skrifa::Tag::new(b"wght"), wght)]);
+            let f_loc = f_ref.axes().location([(skrifa::Tag::new(b"wght"), wght)]);
+            let p_metrics = p_ref.glyph_metrics(Size::unscaled(), &p_loc);
+            let f_metrics = f_ref.glyph_metrics(Size::unscaled(), &f_loc);
+            for gid in 0..num_glyphs {
+                let gid_sk = skrifa::GlyphId::new(gid as u32);
+                assert_eq!(
+                    p_metrics.advance_width(gid_sk),
+                    f_metrics.advance_width(gid_sk),
+                    "CW-16: advance width mismatch at gid={gid}, wght={wght}"
+                );
+                let mut p_pen = SvgPathPen::default();
+                let mut f_pen = SvgPathPen::default();
+                if let Some(og) = p_outlines.get(gid_sk) {
+                    og.draw(
+                        skrifa::outline::DrawSettings::unhinted(Size::unscaled(), &p_loc),
+                        &mut p_pen,
+                    )
+                    .unwrap();
+                }
+                if let Some(og) = f_outlines.get(gid_sk) {
+                    og.draw(
+                        skrifa::outline::DrawSettings::unhinted(Size::unscaled(), &f_loc),
+                        &mut f_pen,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(
+                    p_pen.0, f_pen.0,
+                    "CW-16: outline mismatch at gid={gid}, wght={wght}"
+                );
+                if gid == var_gid {
+                    var_glyph_paths.push(p_pen.0);
+                }
+            }
+        }
+        assert_ne!(
+            var_glyph_paths[0], var_glyph_paths[2],
+            "CW-16: dollar.VAR.1 must interpolate between wght=400 and wght=900 via gvar"
+        );
+
+        // Fallback 1: changing `axisRules` changes `layer_structure_fp`, so it
+        // must fall back cleanly to full fontc.
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",2,"format_specific"]"#,
+            serde_json::json!({ (var_key): {"axisRules": [{"min": 700}]} }).to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",3,"format_specific"]"#,
+            serde_json::json!({ (var_key): {"axisRules": [{"min": 700}]} }).to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["dollar"]"#, false)
+            .unwrap();
+        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None).unwrap();
+
+        let _axis_rules_ttf =
+            compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            !LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-16: changing axisRules must fall back cleanly to full fontc"
+        );
+
+        // Fallback 2: adding a 2nd distinct variation ruleset must fall back to
+        // full fontc, and subsequent outline edits on that 2-ruleset glyph must
+        // also fall back cleanly (non-deterministic HashMap `.VAR.<n>` numbering).
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers"]"#,
+            serde_json::json!([
+                {
+                    "id": "M1",
+                    "width": 500.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": [rect(55.0, 10.0, 455.0, 710.0)]
+                },
+                {
+                    "id": "M2",
+                    "width": 620.0,
+                    "master": {"type": "DefaultForMaster", "master": "M2"},
+                    "shapes": [rect(45.0, 10.0, 585.0, 710.0)]
+                },
+                {
+                    "id": "M1-var",
+                    "width": 520.0,
+                    "master": {"type": "AssociatedWithMaster", "master": "M1"},
+                    "format_specific": {
+                        (var_key): {"axisRules": [{"min": 700}]}
+                    },
+                    "shapes": [rect(65.0, 60.0, 480.0, 660.0)]
+                },
+                {
+                    "id": "M2-var",
+                    "width": 640.0,
+                    "master": {"type": "AssociatedWithMaster", "master": "M2"},
+                    "format_specific": {
+                        (var_key): {"axisRules": [{"min": 700}]}
+                    },
+                    "shapes": [rect(50.0, 60.0, 610.0, 660.0)]
+                },
+                {
+                    "id": "M1-var2",
+                    "width": 510.0,
+                    "master": {"type": "AssociatedWithMaster", "master": "M1"},
+                    "format_specific": {
+                        (var_key): {"axisRules": [{"max": 500}]}
+                    },
+                    "shapes": [rect(70.0, 80.0, 440.0, 620.0)]
+                },
+                {
+                    "id": "M2-var2",
+                    "width": 630.0,
+                    "master": {"type": "AssociatedWithMaster", "master": "M2"},
+                    "format_specific": {
+                        (var_key): {"axisRules": [{"max": 500}]}
+                    },
+                    "shapes": [rect(60.0, 80.0, 570.0, 620.0)]
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["dollar"]"#, false)
+            .unwrap();
+        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None).unwrap();
+
+        let _two_ruleset_ttf =
+            compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            !LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-16: adding a 2nd distinct variation ruleset must fall back to full fontc"
+        );
+
+        // Now perform a pure outline edit on the 2-ruleset glyph: must still fall back.
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",0,"shapes"]"#,
+            serde_json::json!([rect(60.0, 15.0, 450.0, 705.0)]).to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["dollar"]"#, false)
+            .unwrap();
+        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None).unwrap();
+
+        let _two_ruleset_edit_ttf =
+            compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert!(
+            !LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-16: outline edit on a 2-ruleset FeatureVariation glyph must fall back to full fontc"
         );
 
         assert!(crate::model_bridge::doc_close(h));

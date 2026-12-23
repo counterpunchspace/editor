@@ -1312,6 +1312,7 @@ export type HistoryReplaySessionState =
           baselines: Set<string>;
           dependentTargets: WorkerReplayTarget[];
           dependentRollbacks: HistoryReplayDependentRollback[];
+          preStampedByGlyphId?: Map<string, string>;
       };
 
 export class PatchSyncEngine {
@@ -13196,21 +13197,6 @@ export class PatchSyncEngine {
                     ? this._snapshotGlyphNameMaps()
                     : null;
                 const committed: Array<[string, ChangeLogEntry[]]> = [];
-                const replaySession: Extract<
-                    HistoryReplaySessionState,
-                    { kind: 'replaying' }
-                > = {
-                    kind: 'replaying',
-                    baselines: localUpdateBaselines,
-                    dependentTargets: [],
-                    dependentRollbacks: []
-                };
-                this._historyReplaySession = replaySession;
-                let writtenTargets: WorkerReplayTarget[] = [];
-                let dependentTargets: WorkerReplayTarget[];
-                let dependentRollbacks: HistoryReplayDependentRollback[];
-                let failure: { error: unknown } | null = null;
-                const syncedTargets = new Set<string>();
                 const replayBucketGlyphIds = this._isApplyingRemote
                     ? []
                     : prepared.buckets
@@ -13226,6 +13212,22 @@ export class PatchSyncEngine {
                         token.revision
                     ])
                 );
+                const replaySession: Extract<
+                    HistoryReplaySessionState,
+                    { kind: 'replaying' }
+                > = {
+                    kind: 'replaying',
+                    baselines: localUpdateBaselines,
+                    dependentTargets: [],
+                    dependentRollbacks: [],
+                    preStampedByGlyphId
+                };
+                this._historyReplaySession = replaySession;
+                let writtenTargets: WorkerReplayTarget[] = [];
+                let dependentTargets: WorkerReplayTarget[];
+                let dependentRollbacks: HistoryReplayDependentRollback[];
+                let failure: { error: unknown } | null = null;
+                const syncedTargets = new Set<string>();
                 try {
                     writtenTargets = this._applyHistoryItem(
                         historyItem,
@@ -13274,7 +13276,9 @@ export class PatchSyncEngine {
                     this._historyReplayDrawingSyncTargets(
                         historyItem,
                         scope,
-                        combinedReplayTargets
+                        combinedReplayTargets,
+                        prepared.resettleDerivedDrawings,
+                        prepared.replayEntries
                     );
                 if (drawingSyncTargets) {
                     // CT-30: Skip re-syncing targets already synced from Y.Doc
@@ -13287,8 +13291,11 @@ export class PatchSyncEngine {
                         this._syncJsonFromYDoc(unsyncedDrawingTargets);
                 } else {
                     if (metadataEntries?.length)
-                        this._syncRemoteJsonFromYDoc(metadataEntries);
-                    else this._syncRemoteJsonFromYDoc([entry]);
+                        this._syncRemoteJsonFromYDoc(
+                            metadataEntries,
+                            syncedTargets
+                        );
+                    else this._syncRemoteJsonFromYDoc([entry], syncedTargets);
                     if (dependentTargets.length) {
                         const patchableDependents = dependentTargets.filter(
                             (target) =>
@@ -13310,13 +13317,23 @@ export class PatchSyncEngine {
                 );
                 this._onDirty?.();
                 if (!this._isApplyingRemote) {
-                    const sentGlyphIds =
-                        this._glyphIdsFromDocumentIds(localUpdateBaselines);
+                    const sentGlyphIds = this._glyphIdsFromDocumentIds(
+                        localUpdateBaselines
+                    ).filter((glyphId) =>
+                        this.hasUnsentLocalUpdates(`glyph:${glyphId}`)
+                    );
+                    const sentGlyphIdSet = new Set(sentGlyphIds);
+                    const allPreStampedTokens = [
+                        ...preStampedByGlyphId.entries()
+                    ].map(([glyphId, revision]) => ({ glyphId, revision }));
+                    // Reuse pre-stamped tokens whenever every token stamped
+                    // during replay (including any multi-glyph commit range)
+                    // belongs to a glyph actually being sent; any remaining
+                    // glyphs are lazily stamped by `_withGlyphRevisionCatchUp`.
                     const reusePreStampedTokens =
-                        preStampedTokens.length > 0 &&
-                        sentGlyphIds.length === preStampedTokens.length &&
-                        sentGlyphIds.every((glyphId) =>
-                            preStampedByGlyphId.has(glyphId)
+                        allPreStampedTokens.length > 0 &&
+                        allPreStampedTokens.every((token) =>
+                            sentGlyphIdSet.has(token.glyphId)
                         );
                     this._withGlyphRevisionCatchUp(
                         sentGlyphIds,
@@ -13324,7 +13341,7 @@ export class PatchSyncEngine {
                             this._emitCanonicalLocalUpdatesSince(
                                 localUpdateBaselines
                             ),
-                        reusePreStampedTokens ? preStampedTokens : undefined
+                        reusePreStampedTokens ? allPreStampedTokens : undefined
                     );
                 }
                 this._flushDestroyedGlyphDocs();
@@ -13347,7 +13364,9 @@ export class PatchSyncEngine {
     private _historyReplayDrawingSyncTargets(
         historyItem: HistoryStackItem,
         scope: UndoScope,
-        workerReplayTargets: WorkerReplayTarget[]
+        workerReplayTargets: WorkerReplayTarget[],
+        resettleDerivedDrawings = false,
+        originEntries?: ChangeLogEntry[]
     ): WorkerReplayTarget[] | null {
         if (scope !== 'layer' || !workerReplayTargets.length) return null;
         if (
@@ -13361,14 +13380,21 @@ export class PatchSyncEngine {
                 getDrawingTouchKey(replayTarget.glyphName, replayTarget.layerId)
             )
         );
-        const everyPathCovered = historyItem.touchedPaths.every((path) =>
-            coveredDrawingKeys.has(
-                getDrawingTouchKey(
-                    deriveGlyphNameFromPath(path),
-                    deriveDrawingIdFromPath(path)
+        const pathsToCheck = resettleDerivedDrawings
+            ? (originEntries ?? this._getOriginHistoryEntries(historyItem)).map(
+                  (entry) => entry.path
+              )
+            : historyItem.touchedPaths;
+        const everyPathCovered =
+            pathsToCheck.length > 0 &&
+            pathsToCheck.every((path) =>
+                coveredDrawingKeys.has(
+                    getDrawingTouchKey(
+                        deriveGlyphNameFromPath(path),
+                        deriveDrawingIdFromPath(path)
+                    )
                 )
-            )
-        );
+            );
         return everyPathCovered ? workerReplayTargets : null;
     }
     /** Public JSON of a glyph or drawing root, or null when absent. */
@@ -14442,7 +14468,10 @@ export class PatchSyncEngine {
         }
         return false;
     }
-    private _syncRemoteJsonFromYDoc(remoteEntries?: ChangeLogEntry[]): {
+    private _syncRemoteJsonFromYDoc(
+        remoteEntries?: ChangeLogEntry[],
+        syncedTargets?: ReadonlySet<string>
+    ): {
         wholeGlyphs: Set<string>;
         drawingsByGlyph: Map<string, Set<string>>;
         catalogMutatedGlyphs?: boolean;
@@ -14577,6 +14606,15 @@ export class PatchSyncEngine {
         const drawingsByGlyph = new Map<string, Set<string>>();
         for (const target of drawingTargets.values()) {
             if (glyphNames.has(target.glyphName)) continue;
+            if (syncedTargets?.has(`${target.glyphName}\0${target.layerId}`)) {
+                let ids = drawingsByGlyph.get(target.glyphName);
+                if (!ids) {
+                    ids = new Set<string>();
+                    drawingsByGlyph.set(target.glyphName, ids);
+                }
+                ids.add(target.layerId);
+                continue;
+            }
             if (!this._patchDrawingFromYDoc(target)) {
                 fallbackGlyphNames.add(target.glyphName);
             } else {
@@ -18873,6 +18911,25 @@ export class PatchSyncEngine {
             revision: `${this.windowId}:${++this._glyphRevisionClock}${range}`
         }));
     }
+    private _stampGlyphRevisionInTxn(
+        doc: Y.Doc,
+        glyphId: string,
+        revision: string,
+        generation?: number | null
+    ): void {
+        const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
+        sync.set(GLYPH_SYNC_REVISION_KEY, revision);
+        const resolvedGeneration =
+            generation !== undefined
+                ? generation
+                : this._catalogGenerationForGlyphId(glyphId);
+        // An unchanged value is not written again (no new item).
+        if (
+            resolvedGeneration != null &&
+            sync.get('generation') !== resolvedGeneration
+        )
+            sync.set('generation', resolvedGeneration);
+    }
     private _stampGlyphCatchUpRevisions(
         tokens: Array<{ glyphId: string; revision: string }>
     ): void {
@@ -18881,12 +18938,7 @@ export class PatchSyncEngine {
             const doc = this._wakeGlyphDoc(glyphId);
             if (!doc) continue;
             doc.transact(() => {
-                const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
-                sync.set(GLYPH_SYNC_REVISION_KEY, revision);
-                const generation = this._catalogGenerationForGlyphId(glyphId);
-                // An unchanged value is not written again (no new item).
-                if (generation != null && sync.get('generation') !== generation)
-                    sync.set('generation', generation);
+                this._stampGlyphRevisionInTxn(doc, glyphId, revision);
             }, GLYPH_REVISION_ORIGIN);
         }
     }
@@ -20090,16 +20142,79 @@ export class PatchSyncEngine {
                     doc,
                     documentId,
                     () => {
-                        for (const entry of entries) {
+                        const glyphRootMap = glyphIdForDoc
+                            ? doc.getMap('glyph')
+                            : null;
+                        for (
+                            let entryIdx = 0;
+                            entryIdx < entries.length;
+
+                        ) {
+                            if (glyphRootMap && glyphIdForDoc) {
+                                const first =
+                                    this._extractHistoryReplayNodePositionSetOp(
+                                        entries[entryIdx],
+                                        direction,
+                                        itemRenames,
+                                        glyphIdForDoc
+                                    );
+                                if (first) {
+                                    let runEnd = entryIdx + 1;
+                                    const pairs: Array<[string, unknown]> = [
+                                        [first.nodeId, first.value]
+                                    ];
+                                    while (runEnd < entries.length) {
+                                        const next =
+                                            this._extractHistoryReplayNodePositionSetOp(
+                                                entries[runEnd],
+                                                direction,
+                                                itemRenames,
+                                                glyphIdForDoc
+                                            );
+                                        if (
+                                            !next ||
+                                            next.drawingId !== first.drawingId
+                                        )
+                                            break;
+                                        pairs.push([next.nodeId, next.value]);
+                                        runEnd += 1;
+                                    }
+                                    if (pairs.length >= 2) {
+                                        let batched = false;
+                                        try {
+                                            batched =
+                                                setYDrawingNodePositionsBatch(
+                                                    glyphRootMap,
+                                                    first.drawingId,
+                                                    pairs
+                                                );
+                                        } catch {
+                                            batched = false;
+                                        }
+                                        if (batched) {
+                                            entryIdx = runEnd;
+                                            continue;
+                                        }
+                                    }
+                                    for (let k = entryIdx; k < runEnd; k++) {
+                                        this._applyHistoryReplayEntry(
+                                            entries[k],
+                                            direction,
+                                            itemRenames
+                                        );
+                                    }
+                                    entryIdx = runEnd;
+                                    continue;
+                                }
+                            }
                             this._applyHistoryReplayEntry(
-                                entry,
+                                entries[entryIdx],
                                 direction,
                                 itemRenames
                             );
+                            entryIdx += 1;
                         }
                         if (stampRevision && glyphIdForDoc) {
-                            const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
-                            sync.set(GLYPH_SYNC_REVISION_KEY, stampRevision);
                             let generation =
                                 this._catalogGenerationForGlyphId(
                                     glyphIdForDoc
@@ -20118,11 +20233,12 @@ export class PatchSyncEngine {
                                     replayGlyphCatalog?.[glyphIdForDoc]
                                         ?.generation;
                             }
-                            if (
-                                generation != null &&
-                                sync.get('generation') !== generation
-                            )
-                                sync.set('generation', generation);
+                            this._stampGlyphRevisionInTxn(
+                                doc,
+                                glyphIdForDoc,
+                                stampRevision,
+                                generation ?? null
+                            );
                         }
                     },
                     HISTORY_REPLAY_ORIGIN
@@ -20134,6 +20250,52 @@ export class PatchSyncEngine {
         }
         if (direction === 'redo')
             this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
+    }
+    private _extractHistoryReplayNodePositionSetOp(
+        entry: ChangeLogEntry,
+        direction: 'undo' | 'redo',
+        itemRenames: GlyphRename[],
+        expectedGlyphId: string
+    ): { drawingId: string; nodeId: string; value: unknown } | null {
+        if (entry.op !== 'set' || entry.path === 'font') return null;
+        const replayValue = this._getHistoryReplayValue(entry, direction);
+        if (replayValue === undefined) return null;
+        const path = this._resolveStationPathForHistoryEntry(
+            entry,
+            this._toYDocPath(this._parseEntryPath(entry.path))
+        );
+        if (path[0] === 'glyphs' && path.length >= 2) {
+            path[1] = this._liveGlyphName(String(path[1]), [
+                ...normalizeGlyphRenames(entry.glyphRenames),
+                ...itemRenames
+            ]);
+        }
+        if (
+            path.length === 6 &&
+            path[0] === 'glyphs' &&
+            path[2] === 'layers' &&
+            path[4] === DRAWING_NODE_POSITIONS_KEY
+        ) {
+            if (this._glyphIdByName.get(String(path[1])) !== expectedGlyphId)
+                return null;
+            return {
+                drawingId: String(path[3]),
+                nodeId: String(path[5]),
+                value: replayValue
+            };
+        }
+        if (
+            path.length === 4 &&
+            path[0] === 'layers' &&
+            path[2] === DRAWING_NODE_POSITIONS_KEY
+        ) {
+            return {
+                drawingId: String(path[1]),
+                nodeId: String(path[3]),
+                value: replayValue
+            };
+        }
+        return null;
     }
     private _applyHistoryReplayEntry(
         entry: ChangeLogEntry,
@@ -20345,96 +20507,212 @@ export class PatchSyncEngine {
                 );
             }
         }
+        const targetsByDocumentId = new Map<
+            string,
+            Array<{
+                target: WorkerReplayTarget;
+                key: string;
+                drawingJson: Record<string, unknown> | undefined;
+            }>
+        >();
         for (const target of derivedTargets) {
             const key = `${target.glyphName}\0${target.layerId}`;
-            const changed = this._applySettledDrawingFromFontJson(
-                target.glyphName,
-                target.layerId,
-                derivedDrawingByKey.get(key)
+            const documentId = this.documentIdForPath([
+                'glyphs',
+                target.glyphName
+            ]);
+            let bucket = targetsByDocumentId.get(documentId);
+            if (!bucket) {
+                bucket = [];
+                targetsByDocumentId.set(documentId, bucket);
+            }
+            bucket.push({
+                target,
+                key,
+                drawingJson: derivedDrawingByKey.get(key)
+            });
+        }
+        for (const [documentId, bucket] of targetsByDocumentId) {
+            const changedTargets = this._applySettledDrawingsForDocument(
+                documentId,
+                bucket.map((entry) => ({
+                    glyphName: entry.target.glyphName,
+                    drawingId: entry.target.layerId,
+                    prefetchedDrawingJson: entry.drawingJson
+                }))
             );
-            syncedTargets?.add(key);
+            for (const entry of bucket) syncedTargets?.add(entry.key);
             if (
-                changed &&
-                !historyItemWritesDrawing(item, target) &&
+                changedTargets.length &&
                 this._historyReplaySession.kind === 'replaying'
-            )
-                this._historyReplaySession.dependentTargets.push(target);
+            ) {
+                for (const target of changedTargets) {
+                    if (!historyItemWritesDrawing(item, target))
+                        this._historyReplaySession.dependentTargets.push(
+                            target
+                        );
+                }
+            }
         }
         return normalizeWorkerReplayTargets([
             ...originTargets,
             ...derivedTargets
         ]);
     }
+    private _applySettledDrawingsForDocument(
+        documentId: string,
+        items: Array<{
+            glyphName: string;
+            drawingId: string;
+            prefetchedDrawingJson?: Record<string, unknown> | null;
+        }>
+    ): WorkerReplayTarget[] {
+        const pendingDraws: Array<{
+            glyphName: string;
+            drawingId: string;
+            delta: Record<string, unknown>;
+            yDrawingJson: Record<string, unknown>;
+        }> = [];
+        for (const item of items) {
+            const drawingJson =
+                item.prefetchedDrawingJson ??
+                this._getFontJsonDrawing(item.glyphName, item.drawingId);
+            if (!drawingJson) continue;
+            const glyphMap = this._glyphMapForName(item.glyphName);
+            const drawingsMap =
+                glyphMap instanceof Y.Map ? glyphMap.get('layers') : null;
+            const yDrawingMap =
+                drawingsMap instanceof Y.Map
+                    ? drawingsMap.get(item.drawingId)
+                    : null;
+            if (!(yDrawingMap instanceof Y.Map)) continue;
+            const yDrawingJson = fromYDrawing(yDrawingMap) as Record<
+                string,
+                unknown
+            >;
+            const delta = buildDrawingDiffDelta(
+                drawingJson,
+                yDrawingJson,
+                item.drawingId,
+                cloneHistoryValue
+            );
+            if (!delta) continue;
+            pendingDraws.push({
+                glyphName: item.glyphName,
+                drawingId: item.drawingId,
+                delta,
+                yDrawingJson
+            });
+        }
+        if (!pendingDraws.length) return [];
+        // The JSON can differ from the stored drawing in form only; then the
+        // write changes nothing, and the room must not be baselined (a
+        // baselined glyph gets a revision stamp, which would go unsent).
+        const doc = this._docForId(documentId);
+        if (doc) assertDocumentWritable(doc, documentId, this._brokenScope);
+        const baselined = this._noteHistoryReplayDocument(documentId);
+        const replaySession =
+            this._historyReplaySession.kind === 'replaying'
+                ? this._historyReplaySession
+                : null;
+        const glyphIdForDoc = glyphIdFromDocumentId(documentId);
+        const canStampRevision =
+            !this._isApplyingRemote &&
+            Boolean(glyphIdForDoc) &&
+            Boolean(replaySession?.preStampedByGlyphId) &&
+            !replaySession!.preStampedByGlyphId!.has(glyphIdForDoc!);
+        const changedEntries: typeof pendingDraws = [];
+        let stampedToken: { glyphId: string; revision: string } | null = null;
+        const snapshotsEqual = (a: Uint8Array, b: Uint8Array): boolean => {
+            if (a.byteLength !== b.byteLength) return false;
+            for (let i = 0; i < a.byteLength; i++) {
+                if (a[i] !== b[i]) return false;
+            }
+            return true;
+        };
+        if (doc) {
+            this._transactOrMarkBroken(
+                doc,
+                documentId,
+                () => {
+                    for (const entry of pendingDraws) {
+                        const snapBefore = doc.encodeSnapshot();
+                        this._applyDrawingDelta(
+                            entry.glyphName,
+                            entry.drawingId,
+                            entry.delta
+                        );
+                        const snapAfter = doc.encodeSnapshot();
+                        if (!snapshotsEqual(snapBefore, snapAfter))
+                            changedEntries.push(entry);
+                    }
+                    if (
+                        changedEntries.length > 0 &&
+                        canStampRevision &&
+                        glyphIdForDoc
+                    ) {
+                        const [token] = this._allocateGlyphRevisionTokens([
+                            glyphIdForDoc
+                        ]);
+                        if (token) {
+                            this._stampGlyphRevisionInTxn(
+                                doc,
+                                glyphIdForDoc,
+                                token.revision
+                            );
+                            stampedToken = token;
+                        }
+                    }
+                },
+                HISTORY_REPLAY_ORIGIN
+            );
+        } else {
+            for (const entry of pendingDraws) {
+                this._applyDrawingDelta(
+                    entry.glyphName,
+                    entry.drawingId,
+                    entry.delta
+                );
+                changedEntries.push(entry);
+            }
+        }
+        if (stampedToken && replaySession?.preStampedByGlyphId) {
+            replaySession.preStampedByGlyphId.set(
+                (stampedToken as { glyphId: string; revision: string }).glyphId,
+                (stampedToken as { glyphId: string; revision: string }).revision
+            );
+        }
+        if (doc && changedEntries.length === 0) {
+            if (baselined && replaySession)
+                replaySession.baselines.delete(documentId);
+            return [];
+        }
+        if (replaySession) {
+            for (const entry of changedEntries) {
+                replaySession.dependentRollbacks.push({
+                    documentId,
+                    glyphName: entry.glyphName,
+                    drawingId: entry.drawingId,
+                    beforeJson: entry.yDrawingJson
+                });
+            }
+        }
+        return changedEntries.map((entry) => ({
+            glyphName: entry.glyphName,
+            layerId: entry.drawingId
+        }));
+    }
     private _applySettledDrawingFromFontJson(
         glyphName: string,
         drawingId: string,
         prefetchedDrawingJson?: Record<string, unknown> | null
     ): boolean {
-        const drawingJson =
-            prefetchedDrawingJson ??
-            this._getFontJsonDrawing(glyphName, drawingId);
-        if (!drawingJson) return false;
-        const glyphMap = this._glyphMapForName(glyphName);
-        const drawingsMap =
-            glyphMap instanceof Y.Map ? glyphMap.get('layers') : null;
-        const yDrawingMap =
-            drawingsMap instanceof Y.Map ? drawingsMap.get(drawingId) : null;
-        if (!(yDrawingMap instanceof Y.Map)) return false;
-        const yDrawingJson = fromYDrawing(yDrawingMap) as Record<
-            string,
-            unknown
-        >;
-        const delta = buildDrawingDiffDelta(
-            drawingJson,
-            yDrawingJson,
-            drawingId,
-            cloneHistoryValue
-        );
-        if (!delta) return false;
-        // The JSON can differ from the stored drawing in form only; then the
-        // write changes nothing, and the room must not be baselined (a
-        // baselined glyph gets a revision stamp, which would go unsent).
         const documentId = this.documentIdForPath(['glyphs', glyphName]);
-        const doc = this._docForId(documentId);
-        if (doc) assertDocumentWritable(doc, documentId, this._brokenScope);
-        const baselined = this._noteHistoryReplayDocument(documentId);
-        let didChange = !doc;
-        if (doc) {
-            const observeReplayTransaction = (transaction: Y.Transaction) => {
-                didChange ||=
-                    transaction.changed.size > 0 ||
-                    transaction.deleteSet.clients.size > 0 ||
-                    [...transaction.afterState].some(
-                        ([client, clock]) =>
-                            clock > (transaction.beforeState.get(client) ?? 0)
-                    );
-            };
-            doc.on('afterTransaction', observeReplayTransaction);
-            try {
-                this._transactOrMarkBroken(
-                    doc,
-                    documentId,
-                    () => this._applyDrawingDelta(glyphName, drawingId, delta),
-                    HISTORY_REPLAY_ORIGIN
-                );
-            } finally {
-                doc.off('afterTransaction', observeReplayTransaction);
-            }
-        } else this._applyDrawingDelta(glyphName, drawingId, delta);
-        if (doc && !didChange) {
-            if (baselined && this._historyReplaySession.kind === 'replaying')
-                this._historyReplaySession.baselines.delete(documentId);
-            return false;
-        }
-        if (this._historyReplaySession.kind === 'replaying') {
-            this._historyReplaySession.dependentRollbacks.push({
-                documentId,
-                glyphName,
-                drawingId,
-                beforeJson: yDrawingJson
-            });
-        }
-        return true;
+        return (
+            this._applySettledDrawingsForDocument(documentId, [
+                { glyphName, drawingId, prefetchedDrawingJson }
+            ]).length > 0
+        );
     }
     /**
      * Baseline a room the replay is about to write for the first time, so
