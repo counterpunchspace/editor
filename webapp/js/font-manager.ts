@@ -4064,10 +4064,20 @@ class FontManager {
      * - `'cloud'`: cloud font opened with “Load outlines later” (unloaded
      *   glyphs exist only on the server).
      */
+    private _peekActiveFont(): OpenedFont | null {
+        if (this.currentFontId && this.openedFonts?.get) {
+            return this.openedFonts.get(this.currentFontId) ?? null;
+        }
+        if (Object.prototype.hasOwnProperty.call(this, 'currentFont')) {
+            return (
+                (this as unknown as { currentFont?: OpenedFont | null })
+                    .currentFont ?? null
+            );
+        }
+        return null;
+    }
     getSparseResidencyMode(): SparseResidencyMode {
-        const activeFont = this.currentFontId
-            ? this.openedFonts.get(this.currentFontId)
-            : null;
+        const activeFont = this._peekActiveFont();
         if (activeFont?.isCloudBacked?.() === true) {
             return window.patchSyncEngine?.hasSparseWorkingSet?.() === true
                 ? 'cloud'
@@ -4272,9 +4282,7 @@ class FontManager {
             return;
         }
         if (!this.isLinkedLocalSparseFont()) return;
-        const activeFont = this.currentFontId
-            ? this.openedFonts.get(this.currentFontId)
-            : null;
+        const activeFont = this._peekActiveFont();
         const fontModel = activeFont?.fontModel ?? window.currentFontModel;
         const catalogNames =
             window.patchSyncEngine?.listLiveCatalogGlyphNames?.() ?? [];
@@ -4288,9 +4296,7 @@ class FontManager {
                 purpose: 'ui'
             });
         }
-        const postFont = this.currentFontId
-            ? this.openedFonts.get(this.currentFontId)
-            : null;
+        const postFont = this._peekActiveFont();
         if (!postFont?.isCloudBacked?.() && !this.isHydrationSparse()) {
             window.patchSyncEngine?.setSparseResidency?.(false);
             window.saveButton?.updateButtonState?.();
