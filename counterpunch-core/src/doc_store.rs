@@ -3427,7 +3427,7 @@ impl RustDoc {
             }
 
             let meta_mut = Arc::make_mut(&mut self.meta);
-            let affects_header = k != "glyphOrder" && k != "glyphCatalog";
+            let affects_header = Self::path_affects_header(path);
             if path.len() == 1 {
                 meta_mut.insert(k.clone(), value);
                 self.revision += 1;
@@ -3502,7 +3502,7 @@ impl RustDoc {
             }
 
             let meta_mut = Arc::make_mut(&mut self.meta);
-            let affects_header = k != "glyphOrder" && k != "glyphCatalog";
+            let affects_header = Self::path_affects_header(path);
             if path.len() == 1 {
                 let removed = meta_mut.remove(k).is_some();
                 if removed {
@@ -3592,8 +3592,7 @@ impl RustDoc {
             let len = arr.len() as i32;
             self.revision += 1;
             self.meta_revision += 1;
-            if !matches!(path.first(), Some(PathSeg::Key(k)) if k == "glyphOrder" || k == "glyphCatalog")
-            {
+            if Self::path_affects_header(path) {
                 self.header_revision += 1;
             }
             return len;
@@ -3745,11 +3744,26 @@ impl RustDoc {
         };
         self.revision += 1;
         self.meta_revision += 1;
-        if !matches!(path.first(), Some(PathSeg::Key(k)) if k == "glyphOrder" || k == "glyphCatalog")
-        {
+        if Self::path_affects_header(path) {
             self.header_revision += 1;
         }
         Some(removed)
+    }
+
+    fn path_affects_header(path: &[PathSeg]) -> bool {
+        match path.first() {
+            Some(PathSeg::Key(k)) => match k.as_str() {
+                "glyphOrder" | "glyphCatalog" | "glyphRevisions" | "fontDeps" => false,
+                "format_specific" => !matches!(
+                    path.get(1),
+                    Some(PathSeg::Key(sub))
+                        if sub == "com.counterpunch.tabs"
+                            || sub == "com.schriftgestalt.Glyphs.displayStrings"
+                ),
+                _ => true,
+            },
+            _ => true,
+        }
     }
 
     fn get_meta_array_mut(&mut self, path: &[PathSeg]) -> Option<&mut Vec<Value>> {

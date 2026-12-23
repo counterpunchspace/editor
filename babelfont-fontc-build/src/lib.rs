@@ -9779,14 +9779,16 @@ fn reconcile_kerning_only_compiled_ttf_delta(
             };
             let has_multi_comp_ligature = state.glyph_signatures.keys().any(|name| {
                 shared.get_glyph(name.as_str()).is_some_and(|g| {
-                    g.layers.iter().any(|l| {
-                        !l.is_background
-                            && l.shapes
-                                .iter()
-                                .filter(|s| matches!(s, babelfont::Shape::Component(_)))
-                                .count()
-                                >= 2
-                    })
+                    g.category == babelfont::GlyphCategory::Ligature
+                        && g.layers.iter().any(|l| {
+                            !l.is_background
+                                && layer_is_automatic_aligned(l)
+                                && l.shapes
+                                    .iter()
+                                    .filter(|s| matches!(s, babelfont::Shape::Component(_)))
+                                    .count()
+                                    >= 2
+                        })
                 })
             });
             if epoch_ok && state.non_kerning_header_fp == new_header_fp && !has_multi_comp_ligature
