@@ -982,7 +982,7 @@ pub fn rewrite_feature_code_for_rename(
                 i += 1;
                 while i < bytes.len() && bytes[i] != quote {
                     if bytes[i] == b'\\' {
-                        i += 2;
+                        i = (i + 2).min(bytes.len());
                         continue;
                     }
                     i += 1;
@@ -1841,5 +1841,27 @@ mod tests {
         assert!(compat.compatible, "CW-126: feature variation layer must not mark base glyph incompatible");
         assert_eq!(compat.drawing_count, 2);
         assert!(compat.incompatible_drawing_ids.is_empty());
+    }
+
+    #[test]
+    fn cw1_rewrite_feature_code_unterminated_string_trailing_backslash() {
+        let mut map = HashMap::new();
+        map.insert(SmolStr::new("A"), SmolStr::new("A_renamed"));
+        let code_double = "sub A by B; \"unterminated\\";
+        assert_eq!(
+            rewrite_feature_code_for_rename(code_double, &map),
+            "sub A_renamed by B; \"unterminated\\"
+        );
+        let code_single = "sub A by B; 'unterminated\\";
+        assert_eq!(
+            rewrite_feature_code_for_rename(code_single, &map),
+            "sub A_renamed by B; 'unterminated\\"
+        );
+        // Trailing backslash on first line followed by another line should still rewrite line 2.
+        let code_multiline = "sub A by B; \"unterminated\\\nsub A by C;";
+        assert_eq!(
+            rewrite_feature_code_for_rename(code_multiline, &map),
+            "sub A_renamed by B; \"unterminated\\\nsub A_renamed by C;"
+        );
     }
 }

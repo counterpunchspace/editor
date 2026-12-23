@@ -42,6 +42,8 @@ PACK_FRAME_ERROR = 3
 PACK_FRAME_END = 4
 PACK_FRAME_DEFERRED = 5
 PACK_DIGEST_BYTES = 32
+PACK_OVERHEAD_BYTES = len(PACK_MAGIC) + 8 + PACK_DIGEST_BYTES  # 44-byte header + end frame
+PACK_FRAME_OVERHEAD_BYTES = 8 + PACK_DIGEST_BYTES  # 40-byte frame header + SHA-256 digest
 PACK_BATCH_SIZE = 256
 PACK_CONCURRENCY = 6
 SEED_PACK_MAX_SHARDS = 8000
@@ -184,20 +186,28 @@ def _partition_seed_packs(
 
     packs: list[list[tuple[str, bytes]]] = []
     if normal:
-        total_bytes = sum(len(b) for _, b in normal)
         target_lanes = max(1, min(lanes, len(normal)))
-        lane_byte_cap = min(max_bytes, max(256 * 1024, math.ceil(total_bytes / target_lanes)))
+        total_wire_bytes = (
+            sum(
+                PACK_FRAME_OVERHEAD_BYTES + len(sid.encode("utf-8")) + len(b)
+                for sid, b in normal
+            )
+            + PACK_OVERHEAD_BYTES * target_lanes
+        )
+        lane_byte_cap = min(max_bytes, max(256 * 1024, math.ceil(total_wire_bytes / target_lanes)))
         lane_shard_cap = min(max_shards, max(1, math.ceil(len(normal) / target_lanes)))
         cur: list[tuple[str, bytes]] = []
-        cur_bytes = 0
+        cur_bytes = PACK_OVERHEAD_BYTES
         for item in normal:
-            size = len(item[1])
-            if cur and (len(cur) >= lane_shard_cap or cur_bytes + size > lane_byte_cap):
+            frame_size = (
+                PACK_FRAME_OVERHEAD_BYTES + len(item[0].encode("utf-8")) + len(item[1])
+            )
+            if cur and (len(cur) >= lane_shard_cap or cur_bytes + frame_size > lane_byte_cap):
                 packs.append(cur)
                 cur = []
-                cur_bytes = 0
+                cur_bytes = PACK_OVERHEAD_BYTES
             cur.append(item)
-            cur_bytes += size
+            cur_bytes += frame_size
         if cur:
             packs.append(cur)
     packs.extend(exclusive)
@@ -714,9 +724,9 @@ class CloudSession:
             return {}
         self._ensure_fresh_room_token()
         rep = reporter or CloudProgressReporter("Seeding cloud font", progress)
-        total = len(shards)
         shards_by_id = dict(shards)
-        pending = list(shards)
+        total = len(shards_by_id)
+        pending = list(shards_by_id.items())
         attested: dict[str, dict[str, Any]] = {}
         done_lock = threading.Lock()
         done_count = 0
@@ -758,16 +768,37 @@ class CloudSession:
                 recs, deferred = self._upload_one_seed_pack(packs[0])
                 _record(recs, deferred)
 
-            if next_deferred:
+            missing = [sid for sid, _ in pending if sid not in attested]
+            if missing:
                 if progress_in_round == 0:
-                    raise RuntimeError("Counterpunch collab seed pack made no progress")
-                pending = [
-                    (sid, shards_by_id[sid])
-                    for sid in dict.fromkeys(next_deferred)
-                    if sid in shards_by_id and sid not in attested
-                ]
+                    sample = ", ".join(missing[:5])
+                    raise RuntimeError(
+                        f"Counterpunch collab seed pack made no progress; "
+                        f"{len(missing)} shard(s) unattested ({sample})"
+                    )
+                retry_ids = list(
+                    dict.fromkeys(
+                        [
+                            *(
+                                sid
+                                for sid in next_deferred
+                                if sid in shards_by_id and sid not in attested
+                            ),
+                            *missing,
+                        ]
+                    )
+                )
+                pending = [(sid, shards_by_id[sid]) for sid in retry_ids]
             else:
                 pending = []
+
+        unattested_final = [sid for sid in shards_by_id if sid not in attested]
+        if unattested_final:
+            sample = ", ".join(unattested_final[:5])
+            raise RuntimeError(
+                f"Counterpunch collab seed completed with {len(unattested_final)} "
+                f"unattested shard(s) ({sample})"
+            )
 
         if reporter is None:
             rep.finish("Seeded", total)

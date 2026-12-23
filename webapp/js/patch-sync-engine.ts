@@ -7238,6 +7238,16 @@ export class PatchSyncEngine {
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
+            const glyphShardCounts = new Map<string, number>();
+            for (const shard of shards) {
+                if (shard.documentId.startsWith('glyph:')) {
+                    const glyphId = shard.documentId.slice('glyph:'.length);
+                    glyphShardCounts.set(
+                        glyphId,
+                        (glyphShardCounts.get(glyphId) ?? 0) + 1
+                    );
+                }
+            }
             const nonGlyphShards: EncodedShard[] = [];
             const freshGlyphShards: Array<{
                 shard: EncodedShard;
@@ -7249,7 +7259,8 @@ export class PatchSyncEngine {
                     const glyphId = shard.documentId.slice('glyph:'.length);
                     if (
                         !this._glyphShards.has(glyphId) &&
-                        shard.bytes.byteLength > 0
+                        shard.bytes.byteLength > 0 &&
+                        (glyphShardCounts.get(glyphId) ?? 0) === 1
                     ) {
                         freshGlyphShards.push({ shard, glyphId });
                     } else {
@@ -7274,22 +7285,83 @@ export class PatchSyncEngine {
                         );
                         this._rebuildGlyphNameIndexFromDocs(true);
                         this._rehydrateEntireFontJsonFromYDoc();
-                        const batchResults = hydrateCloudGlyphsBatchInRust(
-                            this._docHandle!,
-                            freshGlyphShards.map(({ glyphId, shard }) => ({
-                                glyphId,
-                                bytes: shard.bytes
-                            }))
+                        const liveCatalogRaw = this._readTopLevelJsonFromY(
+                            CORE_GLYPH_CATALOG_KEY
                         );
+                        const liveCatalog = isPlainRecord(liveCatalogRaw)
+                            ? catalogFromCoreJson({
+                                  [CORE_GLYPH_CATALOG_KEY]: liveCatalogRaw
+                              })?.glyphCatalog
+                            : undefined;
+                        const fontJsonCatalog = this._docView()
+                            ? catalogFromCoreJson(
+                                  this._docView() as Record<string, unknown>
+                              )?.glyphCatalog
+                            : undefined;
+                        const catalog = liveCatalog ?? fontJsonCatalog;
+                        const liveBatchShards: Array<{
+                            shard: EncodedShard;
+                            glyphId: string;
+                        }> = [];
+                        for (const item of freshGlyphShards) {
+                            if (
+                                isCatalogTombstone(catalog, item.glyphId) ||
+                                this._pendingDestroyedGlyphIds.has(item.glyphId)
+                            ) {
+                                this._stateLoadedDocumentIds.add(
+                                    item.shard.documentId
+                                );
+                                this._lastEncodedShardBytes.set(
+                                    item.shard.documentId,
+                                    item.shard.bytes.byteLength
+                                );
+                                continue;
+                            }
+                            liveBatchShards.push(item);
+                        }
+                        const batchResults =
+                            liveBatchShards.length > 0
+                                ? hydrateCloudGlyphsBatchInRust(
+                                      this._docHandle!,
+                                      liveBatchShards.map(
+                                          ({ glyphId, shard }) => ({
+                                              glyphId,
+                                              bytes: shard.bytes
+                                          })
+                                      )
+                                  )
+                                : [];
                         if (
                             batchResults &&
-                            batchResults.length === freshGlyphShards.length
+                            batchResults.length === liveBatchShards.length
                         ) {
                             usedRustBatch = true;
+                            const previousGlyphIdByName = new Map(
+                                this._glyphIdByName
+                            );
+                            const claimGlyphName = (
+                                glyphId: string,
+                                name: string
+                            ): void => {
+                                const holder = this._glyphIdByName.get(name);
+                                if (holder && holder !== glyphId) {
+                                    if (catalog?.[glyphId]?.name !== name)
+                                        return;
+                                    if (
+                                        catalog?.[holder]?.name === name &&
+                                        previousGlyphIdByName.get(name) ===
+                                            holder
+                                    )
+                                        return;
+                                    this._forgetGlyphNameForId(holder);
+                                }
+                                this._glyphIdByName.set(name, glyphId);
+                                this._glyphNameById.set(glyphId, name);
+                            };
                             const fallbackShards: EncodedShard[] = [];
                             for (let i = 0; i < batchResults.length; i++) {
                                 const entry = batchResults[i]!;
-                                const { shard, glyphId } = freshGlyphShards[i]!;
+                                const { shard, glyphId } = liveBatchShards[i]!;
                                 if (!entry.ok) {
                                     fallbackShards.push(shard);
                                     continue;
@@ -7311,15 +7383,12 @@ export class PatchSyncEngine {
                                     shard.documentId,
                                     shard.bytes.byteLength
                                 );
-                                if (entry.storedName) {
-                                    this._glyphNameById.set(
-                                        glyphId,
-                                        entry.storedName
-                                    );
-                                    this._glyphIdByName.set(
-                                        entry.storedName,
-                                        glyphId
-                                    );
+                                if (
+                                    entry.storedName &&
+                                    !isCatalogTombstone(catalog, glyphId) &&
+                                    !this._pendingDestroyedGlyphIds.has(glyphId)
+                                ) {
+                                    claimGlyphName(glyphId, entry.storedName);
                                 }
                             }
                             if (fallbackShards.length > 0) {

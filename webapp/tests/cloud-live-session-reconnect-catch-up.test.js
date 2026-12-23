@@ -48,3 +48,44 @@ test('reconnect catch-up loads only layout rooms whose socket is not synced', as
     await session._catchUpLiveSubsetAndDeps();
     expect(loaded).toEqual(['kerning:1']);
 });
+
+test('CT-3: initial connect catches up stale resident liveGlyphs while still skipping up-to-date ones', async () => {
+    const bridge = {
+        layoutDocumentIds: () => [],
+        retiredLayoutDocumentIds: () => [],
+        listGlyphRevisionTokens: () => [
+            { glyphId: 'g-stale', revision: 'rev-2' },
+            { glyphId: 'g-fresh', revision: 'rev-1' },
+            { glyphId: 'g-nonres', revision: 'rev-1' }
+        ],
+        listLiveGlyphDocumentIds: () => ['glyph:g-stale', 'glyph:g-fresh'],
+        hasResidentGlyphDocument: (docId) =>
+            docId === 'glyph:g-stale' || docId === 'glyph:g-fresh',
+        glyphHasCatchUpRevision: (docId, rev) =>
+            docId === 'glyph:g-fresh' && rev === 'rev-1'
+    };
+    const session = new CloudLiveSession({
+        assetId: 'asset-ct3',
+        websiteBaseUrl: 'https://editor.example',
+        token: 'token',
+        roomUrl: 'wss://rooms.example/room/asset-ct3',
+        bridge,
+        bootstrapMode: 'skip'
+    });
+    session._desiredDocumentIds.add('glyph:g-stale');
+    session._desiredDocumentIds.add('glyph:g-fresh');
+    session._desiredDocumentIds.add('glyph:g-nonres');
+
+    const caughtUp = [];
+    session._catchUpDocumentsOverHttp = jest.fn(async () => {});
+    session.catchUpDocuments = jest.fn(async (targets) => {
+        const ids = targets.map((t) => t.documentId);
+        caughtUp.push(...ids);
+        return ids;
+    });
+
+    await session._catchUpLiveSubsetAndDeps({ isInitialConnect: true });
+
+    expect(caughtUp.sort()).toEqual(['glyph:g-nonres', 'glyph:g-stale']);
+    expect(caughtUp).not.toContain('glyph:g-fresh');
+});

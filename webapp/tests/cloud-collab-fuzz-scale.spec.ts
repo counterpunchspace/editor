@@ -298,6 +298,7 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
                 }
             };
             mainPage.on('response', onResponse);
+            const seedStartMs = Date.now();
             try {
                 await dialog.locator('[data-go]').click();
                 await Promise.race([
@@ -326,6 +327,8 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
             await installEditingFontCompileTracker(mainPage);
             await waitForEditingCompile(mainPage, { settleMs: 0 });
             await waitForCloudLiveIdle(mainPage, 60000);
+            const fustatSeedMs = Date.now() - seedStartMs;
+            record(`fustatSeedMs=${fustatSeedMs}ms`);
 
             expectOpenAndSeedTrafficBudget({
                 label: 'scale: Save As -> Cloud',
@@ -398,6 +401,7 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
             };
             await sparseContext.route(delayPattern, delayRoute);
             const sparseMark = markOpenTraffic(...roomTraffic);
+            const sparseOpenStartMs = Date.now();
             try {
                 await gotoEditorPage(
                     sparsePage,
@@ -415,6 +419,13 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
                     .unroute(delayPattern, delayRoute)
                     .catch(() => {});
             }
+            const fustatHydrateSparseMs = Math.max(
+                0,
+                Date.now() - sparseOpenStartMs - (delayedCount > 0 ? 400 : 0)
+            );
+            record(
+                `fustatHydrateSparseMs=${fustatHydrateSparseMs}ms (delayTarget=${delayTarget})`
+            );
 
             await assertNoSilentBailouts(sparsePage, {
                 label: `scale: sparse open (${delayTarget} race)`,
@@ -610,6 +621,7 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
             const freshPage = await freshContext.newPage();
             const freshErrors = await collectPageErrors(freshPage);
             const freshMark = markOpenTraffic(...roomTraffic);
+            const fullHydrateStartMs = Date.now();
             await gotoEditorPage(
                 freshPage,
                 editorHrefWithTestMode(
@@ -621,6 +633,8 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
             await waitForOpenSessionReady(freshPage, assetId);
             await waitForBridgeReady(freshPage);
             await waitForCloudLiveIdle(freshPage, 60000);
+            const fustatHydrateFullMs = Date.now() - fullHydrateStartMs;
+            record(`fustatHydrateFullMs=${fustatHydrateFullMs}ms`);
 
             await assertNoSilentBailouts(freshPage, {
                 label: 'scale: fresh full open after compaction',
@@ -676,6 +690,17 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
             expect(mainErrors).toEqual([]);
             expect(sparseErrors).toEqual([]);
             expect(freshErrors).toEqual([]);
+            console.log(
+                `[fuzz-scale-timings] ${JSON.stringify({
+                    seed: SEED,
+                    steps: SCALE_STEPS,
+                    glyphCount: afterSave.glyphCount,
+                    delayTarget,
+                    fustatSeedMs,
+                    fustatHydrateFullMs,
+                    fustatHydrateSparseMs
+                })}`
+            );
             record(`done seed=${SEED}`);
         } catch (err) {
             failed = true;

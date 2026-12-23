@@ -183,6 +183,23 @@ fn with_doc_mut_result<R>(
     })
 }
 
+/// Read-only `FontLayer` query helper: uses `store.with_layer_read` so lazy
+/// read caches can populate without checking `assert_handle_writable`, allowing
+/// read-only queries to succeed while the sandbox write guard is active.
+fn with_doc_read_layer_result<R>(
+    handle: u32,
+    default: impl FnOnce() -> R,
+    f: impl FnOnce(&counterpunch_core::FontLayer) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        match store.with_layer_read(handle, f).map_err(err_to_js)? {
+            Some(res) => res,
+            None => Ok(default()),
+        }
+    })
+}
+
 fn assert_yrs_writable() -> Result<(), JsValue> {
     DOC_STORE.with(|cell| {
         if cell.borrow().is_sandbox_guard_active() {
@@ -2391,74 +2408,81 @@ pub fn ydoc_hydrate_cloud_glyphs_batch(handle: u32, packed: &[u8]) -> Result<Str
     let count = u32::from_le_bytes(packed[0..4].try_into().unwrap()) as usize;
     let mut pos = 4usize;
     let mut results: Vec<serde_json::Value> = Vec::with_capacity(count);
-    let mut decoded_glyphs: Vec<serde_json::Value> = Vec::with_capacity(count);
+    let mut upserted_any = false;
 
-    for _ in 0..count {
-        if pos + 4 > packed.len() {
-            return Err(JsValue::from_str("Truncated cloud glyph batch header"));
-        }
-        let id_len = u32::from_le_bytes(packed[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        if pos + id_len + 4 > packed.len() {
-            return Err(JsValue::from_str("Truncated cloud glyph batch id"));
-        }
-        let glyph_id = std::str::from_utf8(&packed[pos..pos + id_len])
-            .map_err(err_to_js)?
-            .to_string();
-        pos += id_len;
-        let bytes_len = u32::from_le_bytes(packed[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        if pos + bytes_len > packed.len() {
-            return Err(JsValue::from_str("Truncated cloud glyph batch bytes"));
-        }
-        let bytes = &packed[pos..pos + bytes_len];
-        pos += bytes_len;
+    DOC_STORE.with(|cell| -> Result<(), JsValue> {
+        let mut store = cell.borrow_mut();
+        let mut doc_opt = store.get_mut(handle);
 
-        match counterpunch_core::ydoc::decode_cloud_glyph_shard_for_hydrate(&glyph_id, bytes) {
-            Ok(hydrated) => {
-                if let Some(glyph_json) = hydrated.glyph_json {
-                    decoded_glyphs.push(glyph_json);
+        for _ in 0..count {
+            if pos + 4 > packed.len() {
+                return Err(JsValue::from_str("Truncated cloud glyph batch header"));
+            }
+            let id_len = u32::from_le_bytes(packed[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + id_len + 4 > packed.len() {
+                return Err(JsValue::from_str("Truncated cloud glyph batch id"));
+            }
+            let glyph_id = std::str::from_utf8(&packed[pos..pos + id_len])
+                .map_err(err_to_js)?
+                .to_string();
+            pos += id_len;
+            let bytes_len = u32::from_le_bytes(packed[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + bytes_len > packed.len() {
+                return Err(JsValue::from_str("Truncated cloud glyph batch bytes"));
+            }
+            let bytes = &packed[pos..pos + bytes_len];
+            pos += bytes_len;
+
+            match counterpunch_core::ydoc::decode_cloud_glyph_shard_for_hydrate(&glyph_id, bytes) {
+                Ok(hydrated) => {
+                    if let Some(glyph_json) = hydrated.glyph_json {
+                        if let Some(doc) = doc_opt.as_deref_mut() {
+                            doc.upsert_glyph(glyph_json);
+                            upserted_any = true;
+                        }
+                    }
+                    results.push(serde_json::json!({
+                        "glyphId": hydrated.glyph_id,
+                        "storedName": hydrated.stored_name,
+                        "syncRevision": hydrated.sync_revision,
+                        "isEmpty": hydrated.is_empty,
+                        "ok": true,
+                    }));
                 }
-                results.push(serde_json::json!({
-                    "glyphId": hydrated.glyph_id,
-                    "storedName": hydrated.stored_name,
-                    "syncRevision": hydrated.sync_revision,
-                    "isEmpty": hydrated.is_empty,
-                    "ok": true,
-                }));
-            }
-            Err(_) => {
-                results.push(serde_json::json!({
-                    "glyphId": glyph_id,
-                    "ok": false,
-                }));
+                Err(_) => {
+                    results.push(serde_json::json!({
+                        "glyphId": glyph_id,
+                        "ok": false,
+                    }));
+                }
             }
         }
-    }
 
-    if !decoded_glyphs.is_empty() {
-        with_doc_mut(handle, |doc| {
-            for glyph_val in decoded_glyphs {
-                doc.upsert_glyph(glyph_val);
+        if upserted_any {
+            if let Some(doc) = doc_opt {
+                doc.align_glyphs_to_glyph_order();
             }
-            doc.align_glyphs_to_glyph_order();
-        });
-    }
+        }
+        Ok(())
+    })?;
 
     to_json_js(&results)
 }
 
 /// Build a canonical Room Layout 2 seed document set directly from `DOC_STORE[handle]`
-/// via shared `counterpunch_core::ydoc::CloudRoomState::seed_from_font_json`,
+/// via streaming `counterpunch_core::ydoc::encode_seed_shards_from_font_json`,
 /// returning packed `[count: u32 LE, (idLen: u32 LE, idUtf8, bytesLen: u32 LE, bytes)...]`.
 #[wasm_bindgen]
 pub fn ydoc_seed_document_set_from_rust_doc(handle: u32) -> Result<Vec<u8>, JsValue> {
     let raw_json = doc_to_json_str(handle).map_err(err_to_js)?;
     let mut font_val: serde_json::Value = from_json_js(&raw_json)?;
     drop(raw_json);
-    let (_state, shards) =
-        counterpunch_core::ydoc::CloudRoomState::seed_from_font_json(&mut font_val, None)
+    let shards =
+        counterpunch_core::ydoc::encode_seed_shards_from_font_json(&mut font_val, None)
             .map_err(err_to_js)?;
+    drop(font_val);
     Ok(pack_hydrated_glyph_shards(shards))
 }
 
@@ -3030,7 +3054,7 @@ fn edit_drawing_and_cascade_with_diff(
             else {
                 return Ok(r#"{"mutated":[],"diffs":[]}"#.to_string());
             };
-            let prev_shared = doc.to_shared_unified().map_err(err_to_js)?;
+            let prev_shared = doc.to_shared_unified_arc().map_err(err_to_js)?;
             let maps = doc.dependency_maps().map_err(err_to_js)?;
             let ((changed, cascaded), modified) = doc
                 .with_layer_mut(|layer| {
@@ -3279,16 +3303,10 @@ pub fn doc_calculate_outline_compatibility(
     handle: u32,
     glyph_name: &str,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "null".to_string(), |doc| {
-        let res = doc
-            .with_layer(|layer| {
-                layer.get_glyph(glyph_name).map(|glyph| {
-                    counterpunch_core::preflight::calculate_outline_compatibility_for_layer(
-                        layer, glyph,
-                    )
-                })
-            })
-            .map_err(err_to_js)?;
+    with_doc_read_layer_result(handle, || "null".to_string(), |layer| {
+        let res = layer.get_glyph(glyph_name).map(|glyph| {
+            counterpunch_core::preflight::calculate_outline_compatibility_for_layer(layer, glyph)
+        });
         serde_json::to_string(&res).map_err(err_to_js)
     })
 }
@@ -3300,12 +3318,8 @@ pub fn doc_preflight_delete_glyphs(
     names_json: &str,
 ) -> Result<String, JsValue> {
     let names = parse_string_list_json(names_json)?;
-    with_doc_mut_result(handle, || "null".to_string(), |doc| {
-        let res = doc
-            .with_layer(|layer| {
-                counterpunch_core::preflight::preflight_delete_glyphs_detailed(layer, &names)
-            })
-            .map_err(err_to_js)?;
+    with_doc_read_layer_result(handle, || "null".to_string(), |layer| {
+        let res = counterpunch_core::preflight::preflight_delete_glyphs_detailed(layer, &names);
         serde_json::to_string(&res).map_err(err_to_js)
     })
 }
@@ -3313,10 +3327,8 @@ pub fn doc_preflight_delete_glyphs(
 /// Preflight manual-to-automatic component conversion in Rust.
 #[wasm_bindgen]
 pub fn doc_preflight_manual_component_conversion(handle: u32) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "null".to_string(), |doc| {
-        let res = doc
-            .with_layer(counterpunch_core::recomposition::preflight_manual_component_conversion)
-            .map_err(err_to_js)?;
+    with_doc_read_layer_result(handle, || "null".to_string(), |layer| {
+        let res = counterpunch_core::recomposition::preflight_manual_component_conversion(layer);
         serde_json::to_string(&res).map_err(err_to_js)
     })
 }
@@ -3649,21 +3661,20 @@ fn with_doc_drawing<R>(
     default: impl FnOnce() -> R,
     f: impl FnOnce(&counterpunch_core::FontLayer, &babelfont::Glyph, &babelfont::Layer) -> R,
 ) -> Result<R, JsValue> {
-    let out = with_doc_mut_result(handle, || None, |doc| {
-        let Some(glyph_name) = doc
-            .glyphs
-            .get(glyph_idx)
+    let glyph_name = DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .and_then(|doc| doc.glyphs.get(glyph_idx))
             .and_then(|s| s.name())
             .map(SmolStr::new)
-        else {
-            return Ok(None);
-        };
-        doc.with_layer(|layer| {
-            layer
-                .get_glyph(glyph_name.as_str())
-                .and_then(|g| g.layers.get(layer_idx).map(|d| f(layer, g, d)))
-        })
-        .map_err(err_to_js)
+    });
+    let Some(glyph_name) = glyph_name else {
+        return Ok(default());
+    };
+    let out = with_doc_read_layer_result(handle, || None, |layer| {
+        Ok(layer
+            .get_glyph(glyph_name.as_str())
+            .and_then(|g| g.layers.get(layer_idx).map(|d| f(layer, g, d))))
     })?;
     Ok(out.unwrap_or_else(default))
 }
@@ -5740,18 +5751,14 @@ pub fn doc_resolve_kerning_pair(
     second_glyph: &str,
     is_rtl: bool,
 ) -> f64 {
-    with_doc_mut_result(handle, || f64::NAN, |doc| {
-        let val = doc
-            .with_layer(|layer| {
-                counterpunch_core::metrics::kerning::resolve_kerning(
-                    layer,
-                    station_id,
-                    first_glyph,
-                    second_glyph,
-                    is_rtl,
-                )
-            })
-            .map_err(err_to_js)?;
+    with_doc_read_layer_result(handle, || f64::NAN, |layer| {
+        let val = counterpunch_core::metrics::kerning::resolve_kerning(
+            layer,
+            station_id,
+            first_glyph,
+            second_glyph,
+            is_rtl,
+        );
         Ok(val.unwrap_or(f64::NAN))
     })
     .unwrap_or(f64::NAN)
@@ -5930,13 +5937,14 @@ pub fn doc_build_new_glyph_json(
         "Unknown" => babelfont::GlyphCategory::Unknown,
         other => babelfont::GlyphCategory::Custom(other.to_string()),
     };
-    with_doc_mut_result(handle, || "null".to_string(), |doc| {
-        let glyph = doc
-            .with_layer(|layer| {
-                counterpunch_core::preflight::build_new_glyph_in_layer(layer, name, cat, Vec::new())
-            })
-            .map_err(err_to_js)?
-            .map_err(err_to_js)?;
+    with_doc_read_layer_result(handle, || "null".to_string(), |layer| {
+        let glyph = counterpunch_core::preflight::build_new_glyph_in_layer(
+            layer,
+            name,
+            cat,
+            Vec::new(),
+        )
+        .map_err(err_to_js)?;
         let mut val = serde_json::to_value(&glyph).map_err(err_to_js)?;
         ensure_glyph_json_resting_layer_arrays(&mut val);
         serde_json::to_string(&val).map_err(err_to_js)
@@ -5949,16 +5957,13 @@ pub fn doc_build_duplicated_glyph_json(
     source_name: &str,
     new_name: &str,
 ) -> Result<String, JsValue> {
-    with_doc_mut_result(handle, || "null".to_string(), |doc| {
-        let (insert_index, glyph) = doc
-            .with_layer(|layer| {
-                counterpunch_core::preflight::build_duplicated_glyph_in_layer(
-                    layer,
-                    source_name,
-                    new_name,
-                )
-            })
-            .map_err(err_to_js)?
+    with_doc_read_layer_result(handle, || "null".to_string(), |layer| {
+        let (insert_index, glyph) =
+            counterpunch_core::preflight::build_duplicated_glyph_in_layer(
+                layer,
+                source_name,
+                new_name,
+            )
             .map_err(err_to_js)?;
         let mut glyph_val = serde_json::to_value(&glyph).map_err(err_to_js)?;
         ensure_glyph_json_resting_layer_arrays(&mut glyph_val);
@@ -7969,5 +7974,68 @@ mod ct4_yrs_ref_tests {
             "CT-164: losing-LWW sync.revision must be extracted before txn.take() runs GC"
         );
         assert!(yrs_doc_destroy(h));
+    }
+
+    #[test]
+    fn cw2_read_only_layer_queries_succeed_under_sandbox_write_guard() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{
+                "id": "M1",
+                "name": {"dflt": "Regular"},
+                "location": {},
+                "kerning": {
+                    "a:b": -40
+                }
+            }],
+            "glyphOrder": ["a", "b"],
+            "glyphs": [
+                {"name": "a", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+                {"name": "b", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+            ]
+        });
+        let guarded_h = doc_open_json(font_json.to_string()).unwrap();
+        let sandbox_h = doc_open_json(font_json.to_string()).unwrap();
+        let token = "cw2-test-guard-token".to_string();
+
+        doc_enter_sandbox_write_guard(sandbox_h, token.clone()).unwrap();
+
+        // Read-only `with_layer` queries on the write-guarded handle must succeed.
+        let compat = doc_calculate_outline_compatibility(guarded_h, "a");
+        let preflight_del = doc_preflight_delete_glyphs(guarded_h, r#"["a"]"#);
+        let preflight_comp = doc_preflight_manual_component_conversion(guarded_h);
+        let kern = doc_resolve_kerning_pair(guarded_h, "M1", "a", "b", false);
+        let bake = doc_drawing_to_compile_bake(guarded_h, 0, 0);
+        let new_glyph = doc_build_new_glyph_json(guarded_h, "c", "Base");
+        let dup_glyph = doc_build_duplicated_glyph_json(guarded_h, "a", "a.copy");
+
+        // Mutations on the write-guarded handle must still be rejected by the
+        // write-guard check used by `with_doc_mut_result` (checked via
+        // `DOC_STORE` directly on native targets since `JsValue::from_str` is
+        // wasm32-only), while the allowed sandbox handle remains writable.
+        let guarded_writable = DOC_STORE.with(|cell| cell.borrow().assert_handle_writable(guarded_h));
+        let sandbox_writable = DOC_STORE.with(|cell| cell.borrow().assert_handle_writable(sandbox_h));
+        let sandbox_mut_res = doc_set_path_json(sandbox_h, r#"["upm"]"#, "2000".to_string());
+
+        // Always exit the guard before asserting so thread-local state stays clean.
+        doc_exit_sandbox_write_guard(token).unwrap();
+        assert!(doc_close(guarded_h));
+        assert!(doc_close(sandbox_h));
+
+        let compat_json = compat.expect("CW-2: outline compatibility read failed under guard");
+        assert_ne!(compat_json, "null", "CW-2: outline compatibility must not return null under guard");
+        let preflight_del_json = preflight_del.expect("CW-2: preflight delete read failed under guard");
+        assert_ne!(preflight_del_json, "null", "CW-2: preflight delete must not return null under guard");
+        let preflight_comp_json = preflight_comp.expect("CW-2: preflight manual component read failed under guard");
+        assert_ne!(preflight_comp_json, "null", "CW-2: preflight manual component must not return null under guard");
+        assert_eq!(kern, -40.0, "CW-2: kerning resolution read failed under guard");
+        assert!(bake.is_ok(), "CW-2: drawing compile bake read failed under guard: {bake:?}");
+        let new_glyph_json = new_glyph.expect("CW-2: build new glyph read failed under guard");
+        assert_ne!(new_glyph_json, "null", "CW-2: build new glyph must not return null under guard");
+        let dup_glyph_json = dup_glyph.expect("CW-2: build duplicated glyph read failed under guard");
+        assert_ne!(dup_glyph_json, "null", "CW-2: build duplicated glyph must not return null under guard");
+        assert!(guarded_writable.is_err(), "CW-2: guarded handle must still reject writes");
+        assert!(sandbox_writable.is_ok(), "CW-2: allowed sandbox handle must remain writable");
+        assert!(sandbox_mut_res.is_ok(), "CW-2: mutation on allowed sandbox handle must succeed");
     }
 }

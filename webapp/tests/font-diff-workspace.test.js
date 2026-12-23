@@ -1,5 +1,8 @@
 import { Font } from '../js/babelfont-model';
-import { applyFontDiffToLiveFont } from '../js/font-diff/font-diff-apply';
+import {
+    applyFontDiffToLiveFont,
+    detectFontDiffConflicts
+} from '../js/font-diff/font-diff-apply';
 import {
     computeFontDiff,
     formatFontDiffBriefSummary
@@ -286,6 +289,89 @@ describe('FontDiff & StagedFontWorkspace', () => {
             ).toBe(777);
         } finally {
             ws.discard();
+            closeRustDoc(liveHandle);
+        }
+    });
+
+    test('PM-3: detectFontDiffConflicts resolves kerning pair and OpenType feature itemIds matching font-diff-model', () => {
+        const baseData = makeFontData();
+        baseData.masters[0].kerning = { 'a:b': -20 };
+        baseData.masters[0].kerning_rtl = { 'alef:beh': -15 };
+        baseData.features = {
+            features: [['liga', { code: 'sub f i by f_i;' }]],
+            classes: [],
+            prefixes: []
+        };
+
+        const cloneJson = (v) => JSON.parse(JSON.stringify(v));
+        const beforeHandle = openRustDoc(cloneJson(baseData));
+        const afterData = cloneJson(baseData);
+        afterData.masters[0].kerning['a:b'] = -40;
+        afterData.masters[0].kerning_rtl['alef:beh'] = -35;
+        afterData.features.features[0][1].code = 'sub f i by fi;';
+        const afterHandle = openRustDoc(afterData);
+
+        const liveData = cloneJson(baseData);
+        liveData.masters[0].kerning['a:b'] = -30;
+        liveData.masters[0].kerning_rtl['alef:beh'] = -25;
+        liveData.features.features[0][1].code = 'sub f l by fl;';
+        const liveHandle = openRustDoc(liveData);
+
+        try {
+            const diff = computeFontDiff(beforeHandle, afterHandle);
+            const conflicts = detectFontDiffConflicts(diff, liveHandle);
+            const conflictIds = conflicts.map((c) => c.itemId);
+
+            // Kerning conflicts match font-diff-model's kern:${stationId}:${direction}:${key}
+            const expectedKernIds = diff.kerning
+                .filter((k) => k.entryType === 'pair')
+                .map((k) => k.id);
+            expect(expectedKernIds).toContain('kern:M1:ltr:a:b');
+            expect(expectedKernIds).toContain('kern:M1:rtl:alef:beh');
+            for (const kid of expectedKernIds) {
+                expect(conflictIds).toContain(kid);
+            }
+
+            // Feature conflicts match font-diff-model's feat:${section}:${tag}:${index}
+            expect(diff.features.length).toBeGreaterThan(0);
+            for (const feat of diff.features) {
+                expect(conflictIds).toContain(feat.id);
+            }
+            expect(
+                conflictIds.some((id) => /^feat:features:liga:\d+$/.test(id))
+            ).toBe(true);
+
+            // Direct kerning pair path operation also resolves to kern:${stationId}:${direction}:${key}
+            const directDiff = {
+                ...diff,
+                kerning: [],
+                features: [],
+                operations: [
+                    {
+                        op: 'set',
+                        path: ['masters', 0, 'kerning', 'a:b'],
+                        oldValue: -20,
+                        newValue: -40
+                    },
+                    {
+                        op: 'set',
+                        path: ['masters', 0, 'kerning_rtl', 'alef:beh'],
+                        oldValue: -15,
+                        newValue: -35
+                    }
+                ]
+            };
+            const directConflicts = detectFontDiffConflicts(
+                directDiff,
+                liveHandle
+            );
+            expect(directConflicts.map((c) => c.itemId)).toEqual([
+                'kern:M1:ltr:a:b',
+                'kern:M1:rtl:alef:beh'
+            ]);
+        } finally {
+            closeRustDoc(beforeHandle);
+            closeRustDoc(afterHandle);
             closeRustDoc(liveHandle);
         }
     });

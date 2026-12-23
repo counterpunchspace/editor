@@ -2526,6 +2526,7 @@ pub fn parse_cpk1_pack_with_receipts(data: &[u8]) -> Result<ParsedCpk1Pack, Stri
     let mut pos = 4usize;
     let n = data.len();
     let mut out = ParsedCpk1Pack::default();
+    let mut saw_end = false;
 
     while pos + 8 <= n {
         let frame_type = data[pos];
@@ -2584,9 +2585,21 @@ pub fn parse_cpk1_pack_with_receipts(data: &[u8]) -> Result<ParsedCpk1Pack, Stri
                     .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(payload).into_owned()));
                 return Err(format!("Collab pack error on shard {:?}: {}", shard_id, err));
             }
-            CPK1_FRAME_END => break,
+            CPK1_FRAME_END => {
+                saw_end = true;
+                break;
+            }
             _ => {}
         }
+    }
+    if !saw_end {
+        if pos < n {
+            return Err("Truncated CPK1 pack frame header".to_string());
+        }
+        return Err("Truncated CPK1 pack stream: missing END frame".to_string());
+    }
+    if pos < n && data[pos..].iter().any(|&b| b != 0) {
+        return Err("Unexpected trailing bytes after CPK1 pack END frame".to_string());
     }
     Ok(out)
 }
@@ -2703,6 +2716,7 @@ pub fn parse_cpk1_seed_response(data: &[u8]) -> Result<ParsedCpk1SeedResponse, S
     let mut pos = 4usize;
     let n = data.len();
     let mut out = ParsedCpk1SeedResponse::default();
+    let mut saw_end = false;
     while pos + 8 <= n {
         let frame_type = data[pos];
         let id_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
@@ -2722,7 +2736,10 @@ pub fn parse_cpk1_seed_response(data: &[u8]) -> Result<ParsedCpk1SeedResponse, S
         let payload = &data[pos..pos + payload_len];
         pos += payload_len;
         match frame_type {
-            CPK1_FRAME_END => break,
+            CPK1_FRAME_END => {
+                saw_end = true;
+                break;
+            }
             CPK1_FRAME_RECEIPT => {
                 let text = std::str::from_utf8(payload).unwrap_or("{}");
                 let sid = serde_json::from_str::<serde_json::Value>(text)
@@ -2768,6 +2785,15 @@ pub fn parse_cpk1_seed_response(data: &[u8]) -> Result<ParsedCpk1SeedResponse, S
             }
             _ => {}
         }
+    }
+    if !saw_end {
+        if pos < n {
+            return Err("Truncated CPK1 seed pack response frame header".to_string());
+        }
+        return Err("Truncated CPK1 seed pack response stream: missing END frame".to_string());
+    }
+    if pos < n && data[pos..].iter().any(|&b| b != 0) {
+        return Err("Unexpected trailing bytes after CPK1 seed response END frame".to_string());
     }
     Ok(out)
 }
@@ -2816,6 +2842,71 @@ mod cpk1_protocol_tests {
         assert_eq!(
             parsed.deferred,
             vec!["glyph:A".to_string(), "glyph:B".to_string()]
+        );
+    }
+
+    #[test]
+    fn ct1_cpk1_pack_rejects_missing_end_and_truncated_trailing_bytes() {
+        // 1. Valid shard frame but missing CPK1_FRAME_END.
+        let mut missing_end = Vec::new();
+        missing_end.extend_from_slice(CPK1_MAGIC);
+        push_cpk1_frame(&mut missing_end, CPK1_FRAME_SHARD, "font-core", b"core");
+        assert!(
+            parse_cpk1_pack_with_receipts(&missing_end).is_err(),
+            "CT-1: pack stream without END frame must fail"
+        );
+
+        // 2. Truncated partial frame header (< 8 bytes) before END.
+        let mut partial_hdr = missing_end.clone();
+        partial_hdr.extend_from_slice(&[CPK1_FRAME_END, 0, 0]);
+        assert!(
+            parse_cpk1_pack_with_receipts(&partial_hdr).is_err(),
+            "CT-1: pack stream with truncated header bytes must fail"
+        );
+
+        // 3. Valid END frame followed by non-zero trailing garbage bytes.
+        let mut trailing = missing_end.clone();
+        push_cpk1_frame(&mut trailing, CPK1_FRAME_END, "", &[]);
+        trailing.extend_from_slice(&[1, 2, 3]);
+        assert!(
+            parse_cpk1_pack_with_receipts(&trailing).is_err(),
+            "CT-1: pack stream with trailing non-zero bytes after END must fail"
+        );
+    }
+
+    #[test]
+    fn ct1_cpk1_seed_response_rejects_missing_end_and_truncated_trailing_bytes() {
+        let mut missing_end = Vec::new();
+        missing_end.extend_from_slice(CPK1_MAGIC);
+        push_cpk1_frame(
+            &mut missing_end,
+            CPK1_FRAME_RECEIPT,
+            "font-core",
+            br#"{"shardId":"font-core","throughLogId":7}"#,
+        );
+        assert!(
+            parse_cpk1_seed_response(&missing_end).is_err(),
+            "CT-1: seed response without END frame must fail"
+        );
+
+        let mut partial_hdr = missing_end.clone();
+        partial_hdr.extend_from_slice(&[CPK1_FRAME_RECEIPT, 0, 0, 4]);
+        assert!(
+            parse_cpk1_seed_response(&partial_hdr).is_err(),
+            "CT-1: seed response with truncated header bytes must fail"
+        );
+
+        let mut valid_with_end = missing_end.clone();
+        push_cpk1_frame(&mut valid_with_end, CPK1_FRAME_END, "", &[]);
+        let ok = parse_cpk1_seed_response(&valid_with_end)
+            .expect("CT-1: well-formed seed response with END frame must parse");
+        assert!(ok.receipts_json.contains_key("font-core"));
+
+        let mut trailing = valid_with_end;
+        trailing.extend_from_slice(&[0xFF, 0x01]);
+        assert!(
+            parse_cpk1_seed_response(&trailing).is_err(),
+            "CT-1: seed response with trailing non-zero bytes after END must fail"
         );
     }
 

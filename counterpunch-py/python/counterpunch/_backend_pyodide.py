@@ -7,6 +7,7 @@ history, linked-window relay, and canvas invalidation stay 100% intact.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 from typing import Any, Callable
 
@@ -43,6 +44,8 @@ def _to_js_value(value: Any) -> Any:
 class PyodideJSBackend:
     """In-browser `babelfont-model.ts` implementation of `ModelBackend`."""
 
+    _CACHE_MAX_ENTRIES = 256
+
     def __init__(
         self,
         js_font: Any,
@@ -50,11 +53,63 @@ class PyodideJSBackend:
         wrap_js_ext: Callable[[Any, str | None, str | None], Any] | None = None,
         unwrap_py_ext: Callable[[Any], Any] | None = None,
         make_selection_proxy: Callable[[Any, PyodideJSBackend], Any] | None = None,
+        owns_js_font: bool = False,
     ) -> None:
         self._js_font = js_font
         self._wrap_js_ext = wrap_js_ext
         self._unwrap_py_ext = unwrap_py_ext
         self._make_selection_proxy = make_selection_proxy
+        self._owns_js_font = bool(owns_js_font)
+        self._closed = False
+        self._mutation_counter: int = 0
+        self._cache_key: tuple[int | None, int] | None = None
+        self._summary_cache: dict[str, Any] | None = None
+        self._glyph_cache: OrderedDict[str, dict[str, Any] | None] = OrderedDict()
+        self._drawing_cache: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+
+    def _doc_revision(self) -> int | None:
+        handle = getattr(self._js_font, "docHandle", None)
+        if not _is_nullish(handle):
+            try:
+                h = int(handle)
+            except Exception:
+                h = 0
+            if h > 0:
+                try:
+                    sym_for = getattr(getattr(js, "Symbol", None), "for", None)
+                    global_this = getattr(js, "globalThis", None)
+                    if sym_for is not None and global_this is not None:
+                        rust_backend = js.Reflect.get(
+                            global_this, sym_for("counterpunch.rustDocBackend")
+                        )
+                        if not _is_nullish(rust_backend):
+                            doc_rev_fn = getattr(rust_backend, "doc_revision", None)
+                            if callable(doc_rev_fn):
+                                return int(doc_rev_fn(h))
+                except Exception:
+                    pass
+        rev_attr = getattr(self._js_font, "docRevision", None)
+        if not _is_nullish(rev_attr):
+            try:
+                return int(rev_attr() if callable(rev_attr) else rev_attr)
+            except Exception:
+                pass
+        return None
+
+    def _invalidate_caches(self) -> None:
+        self._mutation_counter += 1
+        self._cache_key = None
+        self._summary_cache = None
+        self._glyph_cache.clear()
+        self._drawing_cache.clear()
+
+    def _sync_cache_rev(self) -> None:
+        key = (self._doc_revision(), self._mutation_counter)
+        if key != self._cache_key:
+            self._cache_key = key
+            self._summary_cache = None
+            self._glyph_cache.clear()
+            self._drawing_cache.clear()
 
     @property
     def js_font(self) -> Any:
@@ -263,6 +318,9 @@ class PyodideJSBackend:
     # ── Font-level queries & mutations ───────────────────────────────────────
 
     def font_summary(self) -> dict[str, Any]:
+        self._sync_cache_rev()
+        if self._summary_cache is not None:
+            return self._summary_cache
         js_font = self._js_font
         js_glyphs = getattr(js_font, "glyphs", None)
         glyph_order: list[str] = []
@@ -295,7 +353,7 @@ class PyodideJSBackend:
                 entry["id"] = f"instance-{idx}"
             instances.append(entry)
 
-        return {
+        summary = {
             "upm": int(getattr(js_font, "upm", 1000)),
             "version": _to_py_json(getattr(js_font, "version", None)) or [0, 0],
             "glyph_order": glyph_order,
@@ -309,57 +367,91 @@ class PyodideJSBackend:
             "second_kern_groups": _to_py_json(getattr(js_font, "second_kern_groups", None)) or {},
             "format_specific": _to_py_json(getattr(js_font, "format_specific", None)) or {},
         }
+        self._summary_cache = summary
+        return summary
 
     def glyph_json(self, glyph_name: str) -> dict[str, Any] | None:
+        self._sync_cache_rev()
+        if glyph_name in self._glyph_cache:
+            self._glyph_cache.move_to_end(glyph_name)
+            return self._glyph_cache[glyph_name]
         g = self._js_font.findGlyph(glyph_name)
-        if _is_nullish(g):
-            return None
-        return _to_py_json(g.data)
+        val = None if _is_nullish(g) else _to_py_json(g.data)
+        self._glyph_cache[glyph_name] = val
+        if len(self._glyph_cache) > self._CACHE_MAX_ENTRIES:
+            self._glyph_cache.popitem(last=False)
+        return val
 
     def drawing_json(self, glyph_name: str, drawing_id: str) -> dict[str, Any]:
+        self._sync_cache_rev()
+        cache_key = (glyph_name, drawing_id)
+        if cache_key in self._drawing_cache:
+            self._drawing_cache.move_to_end(cache_key)
+            return self._drawing_cache[cache_key]
         d = self._js_drawing(glyph_name, drawing_id)
         data = _to_py_json(d.toJSON())
         if data is None:
             raise KeyError(f"Drawing '{drawing_id}' not found on glyph '{glyph_name}'")
+        self._drawing_cache[cache_key] = data
+        if len(self._drawing_cache) > self._CACHE_MAX_ENTRIES:
+            self._drawing_cache.popitem(last=False)
         return data
 
     def set_font_name(self, field: str, lang: str, value: str) -> None:
-        names = self._js_font.names
-        entry = js.Reflect.get(names, field)
-        if _is_nullish(entry):
-            entry = _to_js_value({lang: str(value)})
-            js.Reflect.set(names, field, entry)
-        else:
-            js.Reflect.set(entry, lang, str(value))
+        try:
+            names = self._js_font.names
+            entry = js.Reflect.get(names, field)
+            if _is_nullish(entry):
+                entry = _to_js_value({lang: str(value)})
+                js.Reflect.set(names, field, entry)
+            else:
+                js.Reflect.set(entry, lang, str(value))
+        finally:
+            self._invalidate_caches()
 
     def set_kern_groups(self, is_first: bool, groups: dict[str, list[str]]) -> None:
-        attr = "first_kern_groups" if is_first else "second_kern_groups"
-        setattr(self._js_font, attr, _to_js_value(groups))
+        try:
+            attr = "first_kern_groups" if is_first else "second_kern_groups"
+            setattr(self._js_font, attr, _to_js_value(groups))
+        finally:
+            self._invalidate_caches()
 
     def find_glyph_by_codepoint(self, codepoint: int) -> str | None:
         g = self._js_font.findGlyphByCodepoint(int(codepoint))
         return None if _is_nullish(g) else str(g.name)
 
     def add_glyph(self, name: str, category: str, codepoints: list[int]) -> None:
-        g = self._js_font.addGlyph(str(name), str(category))
-        if codepoints:
-            g.codepoints = _to_js_value([int(cp) for cp in codepoints])
+        try:
+            g = self._js_font.addGlyph(str(name), str(category))
+            if codepoints:
+                g.codepoints = _to_js_value([int(cp) for cp in codepoints])
+        finally:
+            self._invalidate_caches()
 
     def duplicate_glyph(self, source_name: str, new_name: str) -> None:
-        src = self._js_glyph(source_name)
-        self._js_font.duplicateGlyph(src, str(new_name))
+        try:
+            src = self._js_glyph(source_name)
+            self._js_font.duplicateGlyph(src, str(new_name))
+        finally:
+            self._invalidate_caches()
 
     def rename_glyphs(self, pairs: list[tuple[str, str]]) -> None:
-        self._js_font.renameGlyphs(_to_js_value([[old, new] for old, new in pairs]))
+        try:
+            self._js_font.renameGlyphs(_to_js_value([[old, new] for old, new in pairs]))
+        finally:
+            self._invalidate_caches()
 
     def preflight_delete_glyphs(self, names: list[str]) -> dict[str, Any]:
         return _to_py_json(self._js_font.preflightDeleteGlyphs(_to_js_value(names))) or {}
 
     def delete_glyphs(self, names: list[str]) -> int:
-        before = int(self._js_font.glyphCount)
-        self._js_font.deleteGlyphs(_to_js_value(names))
-        after = int(self._js_font.glyphCount)
-        return max(0, before - after)
+        try:
+            before = int(self._js_font.glyphCount)
+            self._js_font.deleteGlyphs(_to_js_value(names))
+            after = int(self._js_font.glyphCount)
+            return max(0, before - after)
+        finally:
+            self._invalidate_caches()
 
     def find_direct_component_dependents(self, component_glyph_name: str) -> list[str]:
         res = self._js_font.findDirectGlyphsUsingComponent(str(component_glyph_name))
@@ -376,29 +468,38 @@ class PyodideJSBackend:
         return _to_py_json(self._js_font.preflightManualComponentConversion()) or {}
 
     def convert_matching_manual_components_to_automatic(self) -> dict[str, Any]:
-        res = self._js_font.convertMatchingManualComponentsToAutomatic()
-        converted = getattr(res, "convertedGlyphNames", None)
-        names = _to_py_json(getattr(js.Array, "from")(converted)) if not _is_nullish(converted) else []
-        return {
-            "convertedGlyphNames": names or [],
-            "compositeGlyphCount": int(getattr(res, "compositeGlyphCount", 0)),
-        }
+        try:
+            res = self._js_font.convertMatchingManualComponentsToAutomatic()
+            converted = getattr(res, "convertedGlyphNames", None)
+            names = _to_py_json(getattr(js.Array, "from")(converted)) if not _is_nullish(converted) else []
+            return {
+                "convertedGlyphNames": names or [],
+                "compositeGlyphCount": int(getattr(res, "compositeGlyphCount", 0)),
+            }
+        finally:
+            self._invalidate_caches()
 
     def recompose_for_kerning_group_membership(self, pair_side: str, glyph_names: list[str]) -> set[str]:
-        res = self._js_font.rebuildAutomaticCompositesForKerningGroupMembership(
-            str(pair_side), _to_js_value(glyph_names)
-        )
-        if _is_nullish(res):
-            return set()
-        arr = getattr(js.Array, "from")(res)
-        return set(_to_py_json(arr) or [])
+        try:
+            res = self._js_font.rebuildAutomaticCompositesForKerningGroupMembership(
+                str(pair_side), _to_js_value(glyph_names)
+            )
+            if _is_nullish(res):
+                return set()
+            arr = getattr(js.Array, "from")(res)
+            return set(_to_py_json(arr) or [])
+        finally:
+            self._invalidate_caches()
 
     def get_plugin_setting(self, plugin_id: str, setting_id: str) -> Any:
         val = self._js_font.getPluginSetting(str(plugin_id), str(setting_id))
         return _to_py_json(val)
 
     def set_plugin_setting(self, plugin_id: str, setting_id: str, value: Any) -> None:
-        self._js_font.setPluginSetting(str(plugin_id), str(setting_id), _to_js_value(value))
+        try:
+            self._js_font.setPluginSetting(str(plugin_id), str(setting_id), _to_js_value(value))
+        finally:
+            self._invalidate_caches()
 
     def analyze_opentype_code(self, code: str) -> dict[str, bool]:
         res = _to_py_json(self._js_font.analyzeOpenTypeCode(str(code))) or {}
@@ -409,13 +510,16 @@ class PyodideJSBackend:
 
     def expand_strokes(self, remove_overlaps: bool = True) -> None:
         _ = remove_overlaps
-        for i in range(int(self._js_font.glyphs.length)):
-            g = js.Reflect.get(self._js_font.glyphs, i)
-            drawings = getattr(g, "drawings", None)
-            if _is_nullish(drawings):
-                continue
-            for j in range(int(drawings.length)):
-                js.Reflect.get(drawings, j).expandStrokes()
+        try:
+            for i in range(int(self._js_font.glyphs.length)):
+                g = js.Reflect.get(self._js_font.glyphs, i)
+                drawings = getattr(g, "drawings", None)
+                if _is_nullish(drawings):
+                    continue
+                for j in range(int(drawings.length)):
+                    js.Reflect.get(drawings, j).expandStrokes()
+        finally:
+            self._invalidate_caches()
 
     def copy_font(self, automatics: bool | None = None) -> PyodideJSBackend:
         _ = automatics
@@ -425,56 +529,86 @@ class PyodideJSBackend:
             wrap_js_ext=self._wrap_js_ext,
             unwrap_py_ext=self._unwrap_py_ext,
             make_selection_proxy=self._make_selection_proxy,
+            owns_js_font=True,
         )
 
     def close(self) -> None:
-        # PyodideJSBackend borrows a live JS Font owned by the browser editor
-        # (e.g. window.currentFontModel). Never close its RustDocStore handle
-        # when a Python wrapper is garbage-collected or exited.
-        return
+        # Borrowed JS Fonts owned by the browser editor (e.g. window.currentFontModel)
+        # must never be closed when a Python wrapper is garbage-collected or exited.
+        # Owned clones (from `copy_font()`) release their RustDocStore handle once.
+        if self._closed:
+            return
+        self._closed = True
+        self._invalidate_caches()
+        if not self._owns_js_font:
+            return
+        close_fn = getattr(self._js_font, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     # ── Station mutations ────────────────────────────────────────────────────
 
     def set_station_metric(self, station_id: str, metric_name: str, value: int) -> None:
-        st = self._js_station(station_id)
-        js.Reflect.set(st.metrics, metric_name, int(round(float(value))))
+        try:
+            st = self._js_station(station_id)
+            js.Reflect.set(st.metrics, metric_name, int(round(float(value))))
+        finally:
+            self._invalidate_caches()
 
     def set_station_name(self, station_id: str, lang: str, value: str) -> None:
-        st = self._js_station(station_id)
-        name_obj = st.name
-        if _is_nullish(name_obj):
-            st.name = _to_js_value({lang: str(value)})
-        else:
-            js.Reflect.set(name_obj, lang, str(value))
+        try:
+            st = self._js_station(station_id)
+            name_obj = st.name
+            if _is_nullish(name_obj):
+                st.name = _to_js_value({lang: str(value)})
+            else:
+                js.Reflect.set(name_obj, lang, str(value))
+        finally:
+            self._invalidate_caches()
 
     def set_kerning_pair(self, station_id: str, pair_key: str, value: int | None) -> None:
-        st = self._js_station(station_id)
-        if value is None:
-            js.Reflect.deleteProperty(st.kerning, pair_key)
-        else:
-            js.Reflect.set(st.kerning, pair_key, int(round(float(value))))
+        try:
+            st = self._js_station(station_id)
+            if value is None:
+                js.Reflect.deleteProperty(st.kerning, pair_key)
+            else:
+                js.Reflect.set(st.kerning, pair_key, int(round(float(value))))
+        finally:
+            self._invalidate_caches()
 
     def set_kerning_rtl_pair(self, station_id: str, pair_key: str, value: int | None) -> None:
-        st = self._js_station(station_id)
-        if value is None:
-            js.Reflect.deleteProperty(st.kerning_rtl, pair_key)
-        else:
-            js.Reflect.set(st.kerning_rtl, pair_key, int(round(float(value))))
+        try:
+            st = self._js_station(station_id)
+            if value is None:
+                js.Reflect.deleteProperty(st.kerning_rtl, pair_key)
+            else:
+                js.Reflect.set(st.kerning_rtl, pair_key, int(round(float(value))))
+        finally:
+            self._invalidate_caches()
 
     def add_station_guide(self, station_id: str, x: float, y: float, angle: float, name: str | None) -> str:
-        st = self._js_station(station_id)
-        pos = _to_js_value({"x": float(x), "y": float(y), "angle": float(angle)})
-        guide = st.addGuide(pos, name) if name is not None else st.addGuide(pos)
-        gid = getattr(guide, "id", None)
-        return "" if _is_nullish(gid) else str(gid)
+        try:
+            st = self._js_station(station_id)
+            pos = _to_js_value({"x": float(x), "y": float(y), "angle": float(angle)})
+            guide = st.addGuide(pos, name) if name is not None else st.addGuide(pos)
+            gid = getattr(guide, "id", None)
+            return "" if _is_nullish(gid) else str(gid)
+        finally:
+            self._invalidate_caches()
 
     def remove_station_guide(self, station_id: str, guide_index: int) -> None:
-        self._js_station(station_id).removeGuide(int(guide_index))
+        try:
+            self._js_station(station_id).removeGuide(int(guide_index))
+        finally:
+            self._invalidate_caches()
 
     # ── Glyph mutations ──────────────────────────────────────────────────────
 
     def set_glyph_codepoints(self, glyph_name: str, codepoints: list[int]) -> None:
-        self._js_glyph(glyph_name).codepoints = _to_js_value([int(cp) for cp in codepoints])
+        try:
+            self._js_glyph(glyph_name).codepoints = _to_js_value([int(cp) for cp in codepoints])
+        finally:
+            self._invalidate_caches()
 
     def add_drawing(
         self,
@@ -484,63 +618,81 @@ class PyodideJSBackend:
         master_id: str | None,
         requested_id: str | None,
     ) -> str:
-        g = self._js_glyph(glyph_name)
-        st_obj: dict[str, Any] = {"type": master_type}
-        if master_id is not None:
-            st_obj["master"] = master_id
-        js_st = _to_js_value(st_obj)
-        d = (
-            g.addDrawing(float(width), js_st, requested_id)
-            if requested_id is not None
-            else g.addDrawing(float(width), js_st)
-        )
-        return str(d.id)
+        try:
+            g = self._js_glyph(glyph_name)
+            st_obj: dict[str, Any] = {"type": master_type}
+            if master_id is not None:
+                st_obj["master"] = master_id
+            js_st = _to_js_value(st_obj)
+            d = (
+                g.addDrawing(float(width), js_st, requested_id)
+                if requested_id is not None
+                else g.addDrawing(float(width), js_st)
+            )
+            return str(d.id)
+        finally:
+            self._invalidate_caches()
 
     def add_background_drawing(self, glyph_name: str, foreground_drawing_id: str) -> str:
-        g = self._js_glyph(glyph_name)
-        fg = self._js_drawing(glyph_name, foreground_drawing_id)
-        bg = g.addBackgroundDrawing(fg)
-        return str(bg.id)
+        try:
+            g = self._js_glyph(glyph_name)
+            fg = self._js_drawing(glyph_name, foreground_drawing_id)
+            bg = g.addBackgroundDrawing(fg)
+            return str(bg.id)
+        finally:
+            self._invalidate_caches()
 
     def remove_drawing_by_id(self, glyph_name: str, drawing_id: str) -> None:
-        self._js_glyph(glyph_name).removeDrawingById(str(drawing_id))
+        try:
+            self._js_glyph(glyph_name).removeDrawingById(str(drawing_id))
+        finally:
+            self._invalidate_caches()
 
     def calculate_outline_compatibility(self, glyph_name: str) -> dict[str, Any]:
         return _to_py_json(self._js_glyph(glyph_name).calculateOutlineCompatibility()) or {}
 
     def add_feature_variation(self, glyph_name: str, axis_rules: list[dict[str, Any]]) -> str:
-        fv = self._js_glyph(glyph_name).addFeatureVariation(_to_js_value(axis_rules))
-        # Match canonical familyId serialization used by Glyph.getFeatureVariationDrawingEntries
-        return json.dumps(axis_rules, separators=(",", ":")) if _is_nullish(getattr(fv, "id", None)) else str(fv.id)
+        try:
+            fv = self._js_glyph(glyph_name).addFeatureVariation(_to_js_value(axis_rules))
+            # Match canonical familyId serialization used by Glyph.getFeatureVariationDrawingEntries
+            return json.dumps(axis_rules, separators=(",", ":")) if _is_nullish(getattr(fv, "id", None)) else str(fv.id)
+        finally:
+            self._invalidate_caches()
 
     def set_feature_variation_axis_rules(
         self, glyph_name: str, family_id: str, axis_rules: list[dict[str, Any]]
     ) -> str:
-        js_glyph = self._js_glyph(glyph_name)
-        fvs = js_glyph.featureVariations
-        if not _is_nullish(fvs):
-            for i in range(int(fvs.length)):
-                fv = js.Reflect.get(fvs, i)
-                rules = _to_py_json(getattr(fv, "axisRules", None))
-                cur_fid = json.dumps(rules, separators=(",", ":")) if isinstance(rules, list) else str(getattr(fv, "id", ""))
-                if cur_fid == family_id or str(getattr(fv, "id", "")) == family_id:
-                    updated = fv.setAxisRules(_to_js_value(axis_rules))
-                    uid = getattr(updated, "id", None)
-                    return json.dumps(axis_rules, separators=(",", ":")) if _is_nullish(uid) else str(uid)
-        raise KeyError(f"FeatureVariationGlyph '{family_id}' not found on glyph '{glyph_name}'")
+        try:
+            js_glyph = self._js_glyph(glyph_name)
+            fvs = js_glyph.featureVariations
+            if not _is_nullish(fvs):
+                for i in range(int(fvs.length)):
+                    fv = js.Reflect.get(fvs, i)
+                    rules = _to_py_json(getattr(fv, "axisRules", None))
+                    cur_fid = json.dumps(rules, separators=(",", ":")) if isinstance(rules, list) else str(getattr(fv, "id", ""))
+                    if cur_fid == family_id or str(getattr(fv, "id", "")) == family_id:
+                        updated = fv.setAxisRules(_to_js_value(axis_rules))
+                        uid = getattr(updated, "id", None)
+                        return json.dumps(axis_rules, separators=(",", ":")) if _is_nullish(uid) else str(uid)
+            raise KeyError(f"FeatureVariationGlyph '{family_id}' not found on glyph '{glyph_name}'")
+        finally:
+            self._invalidate_caches()
 
     def remove_feature_variation(self, glyph_name: str, family_id: str) -> None:
-        js_glyph = self._js_glyph(glyph_name)
-        fvs = js_glyph.featureVariations
-        if not _is_nullish(fvs):
-            for i in range(int(fvs.length)):
-                fv = js.Reflect.get(fvs, i)
-                rules = _to_py_json(getattr(fv, "axisRules", None))
-                cur_fid = json.dumps(rules, separators=(",", ":")) if isinstance(rules, list) else str(getattr(fv, "id", ""))
-                if cur_fid == family_id or str(getattr(fv, "id", "")) == family_id:
-                    js_glyph.removeFeatureVariation(fv)
-                    return
-        js_glyph.removeFeatureVariation(str(family_id))
+        try:
+            js_glyph = self._js_glyph(glyph_name)
+            fvs = js_glyph.featureVariations
+            if not _is_nullish(fvs):
+                for i in range(int(fvs.length)):
+                    fv = js.Reflect.get(fvs, i)
+                    rules = _to_py_json(getattr(fv, "axisRules", None))
+                    cur_fid = json.dumps(rules, separators=(",", ":")) if isinstance(rules, list) else str(getattr(fv, "id", ""))
+                    if cur_fid == family_id or str(getattr(fv, "id", "")) == family_id:
+                        js_glyph.removeFeatureVariation(fv)
+                        return
+            js_glyph.removeFeatureVariation(str(family_id))
+        finally:
+            self._invalidate_caches()
 
     # ── Drawing mutations ────────────────────────────────────────────────────
 
@@ -548,9 +700,9 @@ class PyodideJSBackend:
         self, glyph_name: str, drawing_id: str, include_anchors: bool
     ) -> tuple[float, float, float, float] | None:
         raw = self._js_drawing(glyph_name, drawing_id).getBoundingBox(bool(include_anchors))
-        if raw is None:
+        if _is_nullish(raw):
             return None
-        d = _to_py(raw)
+        d = _to_py_json(raw)
         if not isinstance(d, dict):
             return None
         return (float(d["minX"]), float(d["minY"]), float(d["maxX"]), float(d["maxY"]))
@@ -562,19 +714,34 @@ class PyodideJSBackend:
         return float(self._js_drawing(glyph_name, drawing_id).rsb)
 
     def set_drawing_width(self, glyph_name: str, drawing_id: str, width: float) -> None:
-        self._js_drawing(glyph_name, drawing_id).width = float(width)
+        try:
+            self._js_drawing(glyph_name, drawing_id).width = float(width)
+        finally:
+            self._invalidate_caches()
 
     def set_drawing_lsb(self, glyph_name: str, drawing_id: str, lsb: float) -> None:
-        self._js_drawing(glyph_name, drawing_id).lsb = float(lsb)
+        try:
+            self._js_drawing(glyph_name, drawing_id).lsb = float(lsb)
+        finally:
+            self._invalidate_caches()
 
     def set_drawing_rsb(self, glyph_name: str, drawing_id: str, rsb: float) -> None:
-        self._js_drawing(glyph_name, drawing_id).rsb = float(rsb)
+        try:
+            self._js_drawing(glyph_name, drawing_id).rsb = float(rsb)
+        finally:
+            self._invalidate_caches()
 
     def set_drawing_location(self, glyph_name: str, drawing_id: str, location: list[tuple[str, float]]) -> None:
-        self._js_drawing(glyph_name, drawing_id).location = _to_js_value({k: float(v) for k, v in location})
+        try:
+            self._js_drawing(glyph_name, drawing_id).location = _to_js_value({k: float(v) for k, v in location})
+        finally:
+            self._invalidate_caches()
 
     def set_drawing_name(self, glyph_name: str, drawing_id: str, name: str | None) -> None:
-        self._js_drawing(glyph_name, drawing_id).name = name
+        try:
+            self._js_drawing(glyph_name, drawing_id).name = name
+        finally:
+            self._invalidate_caches()
 
     def is_automatic_aligned_drawing(self, glyph_name: str, drawing_id: str) -> bool:
         return bool(self._js_drawing(glyph_name, drawing_id).isAutomaticAlignedDrawing())
@@ -583,27 +750,45 @@ class PyodideJSBackend:
         return _to_py_json(self._js_drawing(glyph_name, drawing_id).toCompileJSON()) or {}
 
     def add_path(self, glyph_name: str, drawing_id: str, closed: bool) -> None:
-        self._js_drawing(glyph_name, drawing_id).addPath(bool(closed))
+        try:
+            self._js_drawing(glyph_name, drawing_id).addPath(bool(closed))
+        finally:
+            self._invalidate_caches()
 
     def expand_drawing_strokes(self, glyph_name: str, drawing_id: str, remove_overlaps: bool) -> None:
         _ = remove_overlaps
-        self._js_drawing(glyph_name, drawing_id).expandStrokes()
+        try:
+            self._js_drawing(glyph_name, drawing_id).expandStrokes()
+        finally:
+            self._invalidate_caches()
 
     def add_component(self, glyph_name: str, drawing_id: str, reference: str, automatic: bool) -> None:
-        comp = self._js_drawing(glyph_name, drawing_id).addComponent(str(reference))
-        if not automatic:
-            comp.automaticAlignment = False
+        try:
+            comp = self._js_drawing(glyph_name, drawing_id).addComponent(str(reference))
+            if not automatic:
+                comp.automaticAlignment = False
+        finally:
+            self._invalidate_caches()
 
     def decompose_component(self, glyph_name: str, drawing_id: str, shape_index: int) -> int | None:
-        js_shape = self._js_drawing(glyph_name, drawing_id).shapes[int(shape_index)]
-        res = js_shape.asComponent().decompose()
-        return None if res is None else int(res)
+        try:
+            js_shape = self._js_drawing(glyph_name, drawing_id).shapes[int(shape_index)]
+            res = js_shape.asComponent().decompose()
+            return None if res is None else int(res)
+        finally:
+            self._invalidate_caches()
 
     def remove_shape(self, glyph_name: str, drawing_id: str, shape_index: int) -> None:
-        self._js_drawing(glyph_name, drawing_id).removeShape(int(shape_index))
+        try:
+            self._js_drawing(glyph_name, drawing_id).removeShape(int(shape_index))
+        finally:
+            self._invalidate_caches()
 
     def add_anchor(self, glyph_name: str, drawing_id: str, x: float, y: float, name: str) -> None:
-        self._js_drawing(glyph_name, drawing_id).addAnchor(float(x), float(y), str(name))
+        try:
+            self._js_drawing(glyph_name, drawing_id).addAnchor(float(x), float(y), str(name))
+        finally:
+            self._invalidate_caches()
 
     def update_anchor(
         self,
@@ -614,61 +799,82 @@ class PyodideJSBackend:
         y: float | None,
         name: str | None,
     ) -> None:
-        anc = self._js_anchor(glyph_name, drawing_id, anchor_index)
-        if x is not None:
-            anc.x = float(x)
-        if y is not None:
-            anc.y = float(y)
-        if name is not None:
-            anc.name = str(name)
+        try:
+            anc = self._js_anchor(glyph_name, drawing_id, anchor_index)
+            if x is not None:
+                anc.x = float(x)
+            if y is not None:
+                anc.y = float(y)
+            if name is not None:
+                anc.name = str(name)
+        finally:
+            self._invalidate_caches()
 
     def remove_anchor(self, glyph_name: str, drawing_id: str, anchor_index: int) -> None:
-        self._js_drawing(glyph_name, drawing_id).removeAnchor(int(anchor_index))
+        try:
+            self._js_drawing(glyph_name, drawing_id).removeAnchor(int(anchor_index))
+        finally:
+            self._invalidate_caches()
 
     def add_drawing_guide(
         self, glyph_name: str, drawing_id: str, x: float, y: float, angle: float, name: str | None
     ) -> str:
-        d = self._js_drawing(glyph_name, drawing_id)
-        pos = _to_js_value({"x": float(x), "y": float(y), "angle": float(angle)})
-        guide = d.addGuide(pos, name) if name is not None else d.addGuide(pos)
-        gid = getattr(guide, "id", None)
-        return "" if _is_nullish(gid) else str(gid)
+        try:
+            d = self._js_drawing(glyph_name, drawing_id)
+            pos = _to_js_value({"x": float(x), "y": float(y), "angle": float(angle)})
+            guide = d.addGuide(pos, name) if name is not None else d.addGuide(pos)
+            gid = getattr(guide, "id", None)
+            return "" if _is_nullish(gid) else str(gid)
+        finally:
+            self._invalidate_caches()
 
     def remove_drawing_guide(self, glyph_name: str, drawing_id: str, guide_index: int) -> None:
-        self._js_drawing(glyph_name, drawing_id).removeGuide(int(guide_index))
+        try:
+            self._js_drawing(glyph_name, drawing_id).removeGuide(int(guide_index))
+        finally:
+            self._invalidate_caches()
 
     # ── Path / Node / Component mutations ────────────────────────────────────
 
     def set_path_is_subtraction(self, glyph_name: str, drawing_id: str, shape_index: int, is_subtraction: bool) -> None:
-        self._js_path(glyph_name, drawing_id, shape_index).boolean.isSubtraction = bool(is_subtraction)
+        try:
+            self._js_path(glyph_name, drawing_id, shape_index).boolean.isSubtraction = bool(is_subtraction)
+        finally:
+            self._invalidate_caches()
 
     def set_path_stroke_json(self, glyph_name: str, drawing_id: str, shape_index: int, patch_json: str | None) -> None:
-        stroke = self._js_path(glyph_name, drawing_id, shape_index).stroke
-        if patch_json is None:
-            stroke.clear()
-            return
-        patch = json.loads(patch_json)
-        opts: dict[str, Any] = {}
-        if "strokeWidth" in patch:
-            opts["width"] = patch["strokeWidth"]
-        if "strokeHeight" in patch:
-            opts["height"] = patch["strokeHeight"]
-        if "strokePos" in patch:
-            opts["position"] = patch["strokePos"]
-        if "lineCapStart" in patch:
-            opts["capStart"] = patch["lineCapStart"]
-        if "lineCapEnd" in patch:
-            opts["capEnd"] = patch["lineCapEnd"]
-        if "lineJoin" in patch:
-            opts["join"] = patch["lineJoin"]
-        stroke.set(_to_js_value(opts))
+        try:
+            stroke = self._js_path(glyph_name, drawing_id, shape_index).stroke
+            if patch_json is None:
+                stroke.clear()
+                return
+            patch = json.loads(patch_json)
+            opts: dict[str, Any] = {}
+            if "strokeWidth" in patch:
+                opts["width"] = patch["strokeWidth"]
+            if "strokeHeight" in patch:
+                opts["height"] = patch["strokeHeight"]
+            if "strokePos" in patch:
+                opts["position"] = patch["strokePos"]
+            if "lineCapStart" in patch:
+                opts["capStart"] = patch["lineCapStart"]
+            if "lineCapEnd" in patch:
+                opts["capEnd"] = patch["lineCapEnd"]
+            if "lineJoin" in patch:
+                opts["join"] = patch["lineJoin"]
+            stroke.set(_to_js_value(opts))
+        finally:
+            self._invalidate_caches()
 
     def expand_path_stroke(
         self, glyph_name: str, drawing_id: str, shape_index: int, remove_overlaps: bool
     ) -> int:
         _ = remove_overlaps
-        expanded = self._js_path(glyph_name, drawing_id, shape_index).stroke.expand()
-        return 0 if _is_nullish(expanded) else int(expanded.length)
+        try:
+            expanded = self._js_path(glyph_name, drawing_id, shape_index).stroke.expand()
+            return 0 if _is_nullish(expanded) else int(expanded.length)
+        finally:
+            self._invalidate_caches()
 
     def insert_node(
         self,
@@ -681,34 +887,49 @@ class PyodideJSBackend:
         nodetype: str,
         smooth: bool,
     ) -> None:
-        self._js_path(glyph_name, drawing_id, shape_index).insertNode(
-            int(node_index), float(x), float(y), str(nodetype), bool(smooth)
-        )
+        try:
+            self._js_path(glyph_name, drawing_id, shape_index).insertNode(
+                int(node_index), float(x), float(y), str(nodetype), bool(smooth)
+            )
+        finally:
+            self._invalidate_caches()
 
     def remove_node(self, glyph_name: str, drawing_id: str, shape_index: int, node_index: int) -> None:
-        self._js_path(glyph_name, drawing_id, shape_index).removeNode(int(node_index))
+        try:
+            self._js_path(glyph_name, drawing_id, shape_index).removeNode(int(node_index))
+        finally:
+            self._invalidate_caches()
 
     def set_node_position(
         self, glyph_name: str, drawing_id: str, shape_index: int, node_index: int, x: float, y: float
     ) -> None:
-        n = self._js_node(glyph_name, drawing_id, shape_index, node_index)
-        n.x = float(x)
-        n.y = float(y)
+        try:
+            n = self._js_node(glyph_name, drawing_id, shape_index, node_index)
+            n.x = float(x)
+            n.y = float(y)
+        finally:
+            self._invalidate_caches()
 
     def set_node_pen_points_json(
         self, glyph_name: str, drawing_id: str, shape_index: int, node_index: int, payload: str | None
     ) -> None:
-        n = self._js_node(glyph_name, drawing_id, shape_index, node_index)
-        n.clearPenPoints()
-        if payload:
-            for spec in json.loads(payload):
-                opts = dict(spec)
-                if "strokePos" in opts:
-                    opts["position"] = opts.pop("strokePos")
-                n.addPenPoint(_to_js_value(opts))
+        try:
+            n = self._js_node(glyph_name, drawing_id, shape_index, node_index)
+            n.clearPenPoints()
+            if payload:
+                for spec in json.loads(payload):
+                    opts = dict(spec)
+                    if "strokePos" in opts:
+                        opts["position"] = opts.pop("strokePos")
+                    n.addPenPoint(_to_js_value(opts))
+        finally:
+            self._invalidate_caches()
 
     def set_component_reference(self, glyph_name: str, drawing_id: str, shape_index: int, reference: str) -> None:
-        self._js_component(glyph_name, drawing_id, shape_index).reference = str(reference)
+        try:
+            self._js_component(glyph_name, drawing_id, shape_index).reference = str(reference)
+        finally:
+            self._invalidate_caches()
 
     def set_component_transform(
         self,
@@ -721,15 +942,18 @@ class PyodideJSBackend:
         rotation: float | None = None,
         skew: tuple[float, float] | None = None,
     ) -> None:
-        tr = self._js_component(glyph_name, drawing_id, shape_index).transform
-        if translation is not None:
-            tr.translation = _to_js_value([float(translation[0]), float(translation[1])])
-        if scale is not None:
-            tr.scale = _to_js_value([float(scale[0]), float(scale[1])])
-        if rotation is not None:
-            tr.rotation = float(rotation)
-        if skew is not None:
-            tr.skew = _to_js_value([float(skew[0]), float(skew[1])])
+        try:
+            tr = self._js_component(glyph_name, drawing_id, shape_index).transform
+            if translation is not None:
+                tr.translation = _to_js_value([float(translation[0]), float(translation[1])])
+            if scale is not None:
+                tr.scale = _to_js_value([float(scale[0]), float(scale[1])])
+            if rotation is not None:
+                tr.rotation = float(rotation)
+            if skew is not None:
+                tr.skew = _to_js_value([float(skew[0]), float(skew[1])])
+        finally:
+            self._invalidate_caches()
 
     def get_component_automatic_alignment(self, glyph_name: str, drawing_id: str, shape_index: int) -> bool:
         return bool(self._js_component(glyph_name, drawing_id, shape_index).automaticAlignment)
@@ -737,7 +961,10 @@ class PyodideJSBackend:
     def set_component_automatic_alignment(
         self, glyph_name: str, drawing_id: str, shape_index: int, automatic: bool
     ) -> None:
-        self._js_component(glyph_name, drawing_id, shape_index).automaticAlignment = bool(automatic)
+        try:
+            self._js_component(glyph_name, drawing_id, shape_index).automaticAlignment = bool(automatic)
+        finally:
+            self._invalidate_caches()
 
     # ── GUI-only extension forwarding (preserves 100% browser interactivity) ─
 
@@ -752,18 +979,24 @@ class PyodideJSBackend:
                 if kwargs:
                     raise TypeError("Keyword arguments are not supported on JS extension methods")
                 unwrapped = [self._unwrap_py_ext(a) if self._unwrap_py_ext else _to_js_value(a) for a in args]
-                res = raw(*unwrapped)
+                try:
+                    res = raw(*unwrapped)
+                finally:
+                    self._invalidate_caches()
                 return self._wrap_js_ext(res, cls_name, name) if self._wrap_js_ext else res
             return _method
         return self._wrap_js_ext(raw, cls_name, name) if self._wrap_js_ext else raw
 
     def ext_setattr(self, obj: Any, name: str, value: Any) -> bool:
-        js_obj = self.resolve_js_object(obj)
-        cls_name = type(obj).__name__
-        if cls_name == "Drawing" and name == "selection":
-            if self._unwrap_py_ext is not None:
-                setattr(js_obj, name, self._unwrap_py_ext(("__selection__", value)))
-                return True
-        unwrapped = self._unwrap_py_ext(value) if self._unwrap_py_ext else _to_js_value(value)
-        setattr(js_obj, name, unwrapped)
-        return True
+        try:
+            js_obj = self.resolve_js_object(obj)
+            cls_name = type(obj).__name__
+            if cls_name == "Drawing" and name == "selection":
+                if self._unwrap_py_ext is not None:
+                    setattr(js_obj, name, self._unwrap_py_ext(("__selection__", value)))
+                    return True
+            unwrapped = self._unwrap_py_ext(value) if self._unwrap_py_ext else _to_js_value(value)
+            setattr(js_obj, name, unwrapped)
+            return True
+        finally:
+            self._invalidate_caches()

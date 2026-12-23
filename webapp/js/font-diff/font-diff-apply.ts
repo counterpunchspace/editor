@@ -103,15 +103,70 @@ export function readKeyedPathFromRustDoc(
     return cursor;
 }
 
-function resolveItemIdForPath(path: readonly (string | number)[]): string {
+function resolveItemIdForPath(
+    path: readonly (string | number)[],
+    opIndex: number,
+    diff: FontDiff,
+    liveHandle: number,
+    op?: SyntheticChangeOperation
+): string {
     if (path[0] === 'glyphs' && typeof path[1] === 'string') {
         return `glyph:${path[1]}`;
     }
     if (path[0] === 'features') {
-        return `feat:${path.slice(1).map(String).join(':')}`;
+        const matchedFeature = diff.features.find((f) =>
+            f.operationIndices.includes(opIndex)
+        );
+        if (matchedFeature) {
+            return matchedFeature.id;
+        }
+        const sectionRaw = path[1];
+        const section =
+            sectionRaw === 'classes'
+                ? 'classes'
+                : sectionRaw === 'prefixes'
+                  ? 'prefixes'
+                  : 'features';
+        let tag = path.slice(2).join('.') || section;
+        if (section === 'features' && typeof path[2] === 'number') {
+            const tuple = Array.isArray(op?.newValue)
+                ? op.newValue
+                : Array.isArray(op?.oldValue)
+                  ? op.oldValue
+                  : readKeyedPathFromRustDoc(liveHandle, [
+                        'features',
+                        'features',
+                        path[2]
+                    ]);
+            if (Array.isArray(tuple) && typeof tuple[0] === 'string') {
+                tag = tuple[0];
+            }
+        }
+        return `feat:${section}:${tag}:${opIndex}`;
     }
     if (path[0] === 'first_kern_groups' || path[0] === 'second_kern_groups') {
         return `kern-group:${String(path[0])}:${String(path[1] ?? '')}`;
+    }
+    if (
+        path[0] === 'masters' &&
+        (path[2] === 'kerning' || path[2] === 'kerning_rtl') &&
+        path[3] != null
+    ) {
+        const direction = path[2] === 'kerning_rtl' ? 'rtl' : 'ltr';
+        const key = String(path[3]);
+        const stationIdRaw =
+            typeof path[1] === 'number'
+                ? readKeyedPathFromRustDoc(liveHandle, [
+                      'masters',
+                      path[1],
+                      'id'
+                  ])
+                : path[1];
+        const stationId =
+            typeof stationIdRaw === 'string' && stationIdRaw
+                ? stationIdRaw
+                : String(path[1] ?? '');
+        return `kern:${stationId}:${direction}:${key}`;
     }
     return `info:${path.map(String).join('.')}`;
 }
@@ -126,10 +181,17 @@ export function detectFontDiffConflicts(
 ): FontDiffConflict[] {
     if (diff.isEmpty) return [];
     const conflicts: FontDiffConflict[] = [];
-    for (const op of diff.operations) {
+    for (let opIndex = 0; opIndex < diff.operations.length; opIndex += 1) {
+        const op = diff.operations[opIndex]!;
         const liveValue = readKeyedPathFromRustDoc(liveHandle, op.path);
         const pathStr = op.path.map(String).join('.');
-        const itemId = resolveItemIdForPath(op.path);
+        const itemId = resolveItemIdForPath(
+            op.path,
+            opIndex,
+            diff,
+            liveHandle,
+            op
+        );
 
         if (op.op === 'add') {
             if (
@@ -170,6 +232,64 @@ export function detectFontDiffConflicts(
             !isDeepEqual(liveValue, op.oldValue) &&
             !isDeepEqual(liveValue, op.newValue)
         ) {
+            if (op.path[0] === 'masters' && op.path.length === 1) {
+                const pairItems = diff.kerning.filter(
+                    (k) =>
+                        k.entryType === 'pair' &&
+                        k.stationId !== null &&
+                        k.direction !== null &&
+                        k.operationIndices.includes(opIndex)
+                );
+                if (pairItems.length > 0 && Array.isArray(liveValue)) {
+                    const liveByStationId = new Map<
+                        string,
+                        Record<string, unknown>
+                    >();
+                    for (const m of liveValue) {
+                        if (isPlainObject(m) && typeof m.id === 'string') {
+                            liveByStationId.set(m.id, m);
+                        }
+                    }
+                    let emittedPairConflict = false;
+                    for (const k of pairItems) {
+                        const prefix = `kern:${k.stationId}:${k.direction}:`;
+                        const key = k.id.startsWith(prefix)
+                            ? k.id.slice(prefix.length)
+                            : `${k.left}:${k.right}`;
+                        const liveMaster = liveByStationId.get(k.stationId!);
+                        const kernField =
+                            k.direction === 'rtl' ? 'kerning_rtl' : 'kerning';
+                        const liveMap =
+                            liveMaster && isPlainObject(liveMaster[kernField])
+                                ? (liveMaster[kernField] as Record<
+                                      string,
+                                      unknown
+                                  >)
+                                : {};
+                        const livePairVal = liveMap[key] ?? null;
+                        if (
+                            !isDeepEqual(livePairVal, k.beforeValue) &&
+                            !isDeepEqual(livePairVal, k.afterValue)
+                        ) {
+                            emittedPairConflict = true;
+                            conflicts.push({
+                                itemId: k.id,
+                                path: `masters.${k.stationId}.${kernField}.${key}`,
+                                reason: 'Modified in the live font since the staged copy was created.',
+                                baseValue: cloneJsonValue(k.beforeValue),
+                                liveValue: cloneJsonValue(livePairVal),
+                                proposedValue: cloneJsonValue(k.afterValue)
+                            });
+                        }
+                    }
+                    const hasStationInfoDiff = diff.fontInfo.some((info) =>
+                        info.operationIndices.includes(opIndex)
+                    );
+                    if (emittedPairConflict && !hasStationInfoDiff) {
+                        continue;
+                    }
+                }
+            }
             conflicts.push({
                 itemId,
                 path: pathStr,

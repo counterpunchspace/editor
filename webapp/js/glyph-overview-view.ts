@@ -1281,7 +1281,9 @@ export class GlyphOverviewView {
         this.markViewportFullRepaint();
         this.renderByViewMode();
         this.scheduleViewportPaint();
+        this.onVisibleGlyphIdsUpdated();
     }
+    protected onVisibleGlyphIdsUpdated(): void {}
     protected computeVisibleGlyphIds(): string[] {
         const visibleIds: string[] = [];
         // Walk font order (glyphOrderIds), not Map insertion order — new

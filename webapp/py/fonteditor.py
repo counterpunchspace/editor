@@ -6,6 +6,7 @@ from collections.abc import MutableMapping, MutableSequence
 from copy import deepcopy
 from keyword import iskeyword
 import json
+import weakref
 
 import js
 import pyodide.ffi
@@ -98,8 +99,10 @@ def _wrap_unified_font(js_font):
             return None
         if _is_unified_model_obj(val):
             return val
-        font_w = holder.get('font')
-        backend = holder.get('backend')
+        font_ref = holder.get('font')
+        backend_ref = holder.get('backend')
+        font_w = font_ref() if font_ref is not None else None
+        backend = backend_ref() if backend_ref is not None else None
         if backend is not None and font_w is not None and not _is_python_scalar_or_container(val):
             wrapped_model = backend.wrap_js_model(val, font_w)
             if wrapped_model is not None:
@@ -112,7 +115,9 @@ def _wrap_unified_font(js_font):
         return _unwrap_py_value(val)
 
     def _make_sel_proxy(js_drawing, backend):
-        return DrawingSelectionProxy(js_drawing, backend=backend, font_wrapper=holder.get('font'))
+        font_ref = holder.get('font')
+        font_w = font_ref() if font_ref is not None else None
+        return DrawingSelectionProxy(js_drawing, backend=backend, font_wrapper=font_w)
 
     backend = _PyodideJSBackend(
         js_font,
@@ -121,8 +126,8 @@ def _wrap_unified_font(js_font):
         make_selection_proxy=_make_sel_proxy,
     )
     font_w = _UnifiedFont(backend)
-    holder['backend'] = backend
-    holder['font'] = font_w
+    holder['backend'] = weakref.ref(backend)
+    holder['font'] = weakref.ref(font_w)
     return font_w
 
 

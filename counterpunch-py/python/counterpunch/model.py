@@ -1891,7 +1891,7 @@ class Font(_ModelBase):
                 resolved_name = "Untitled"
         reporter = CloudProgressReporter("Seeding cloud font", progress)
         reporter.update("Preparing shards…", 0, 0)
-        raw_shards = _core.export_cloud_seed_document_set(self._handle, bool(attach))
+        raw_shards = _core.export_cloud_seed_document_set(self._handle, False)
         shards = [(str(sid), bytes(buf)) for sid, buf in raw_shards]
         session, asset_id = seed_cloud_room(
             resolved_name,
@@ -1900,8 +1900,13 @@ class Font(_ModelBase):
             api_url=api_url,
             reporter=reporter,
         )
-        reporter.finish("Seeded", len(shards))
         if attach:
+            from counterpunch._backend_pyo3 import PyO3Backend
+
+            new_handle = _core.open_cloud_document_set(shards, False)
+            old_backend = self._backend
+            self._backend = PyO3Backend(new_handle)
+            old_backend.close()
             self._cloud_context = {
                 "session": session,
                 "room_id": asset_id,
@@ -1910,6 +1915,7 @@ class Font(_ModelBase):
                 "read_only": False,
                 "sync": "manual",
             }
+        reporter.finish("Seeded", len(shards))
         return asset_id
 
     def _fetch_session_updates(self, session: Any, shard_ids: list[str]) -> list[tuple[str, bytes]]:

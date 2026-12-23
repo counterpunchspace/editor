@@ -4930,11 +4930,12 @@ export class CloudLiveSession {
                 documentId !== FONT_DEPS_DOCUMENT_ID &&
                 documentId.startsWith('glyph:')
         );
+        const isInitialConnect = options?.isInitialConnect === true;
         const liveGlyphSet = new Set(liveGlyphs);
         const staleResident = collectStaleResidentGlyphIds(
             this._options.bridge,
             {
-                excludeDocumentIds: liveGlyphSet,
+                excludeDocumentIds: isInitialConnect ? undefined : liveGlyphSet,
                 residentOnly: true
             }
         ).map(glyphDocumentId);
@@ -4954,13 +4955,14 @@ export class CloudLiveSession {
                     httpPendingGlyphs.push(record.documentId);
             }
         }
-        const isInitialConnect = options?.isInitialConnect === true;
         // On a fresh initial connect right after HTTP pack hydrate, resident
         // glyphs were just loaded via `/pack` (which already folds live DO
         // tails). Any glyph edited remotely between `/pack` and WebSocket sync
-        // appears in `staleResident`; any non-resident live glyph is still
-        // included. Skipping already-resident, up-to-date glyphs avoids waking
-        // per-glyph Durable Objects on every open.
+        // appears in `staleResident` (including resident glyphs in
+        // `liveGlyphSet`, since `excludeDocumentIds` is omitted on initial
+        // connect); any non-resident live glyph is still included. Skipping
+        // already-resident, up-to-date glyphs avoids waking per-glyph Durable
+        // Objects on every open.
         const liveGlyphsForCatchUp = isInitialConnect
             ? liveGlyphs.filter(
                   (docId) =>

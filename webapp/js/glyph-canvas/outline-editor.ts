@@ -13396,6 +13396,17 @@ export class OutlineEditor {
                 const clonedForModel = cloneJsonValue(
                     modelShape.toJSON()
                 ) as Babelfont.Shape;
+                delete (clonedForModel as unknown as Record<string, unknown>)
+                    .id;
+                if (
+                    'nodes' in clonedForModel &&
+                    Array.isArray((clonedForModel as Babelfont.Path).nodes)
+                ) {
+                    for (const node of (clonedForModel as Babelfont.Path)
+                        .nodes) {
+                        delete (node as unknown as Record<string, unknown>).id;
+                    }
+                }
                 const addedShape = currentDrawingModel.addShape(clonedForModel);
                 if (currentDrawingData.shapes!.length === shapesBefore) {
                     const clonedForData = cloneJsonValue(
@@ -13456,11 +13467,14 @@ export class OutlineEditor {
                     const cloned = cloneJsonValue(
                         sourceShape.toJSON()
                     ) as Babelfont.Shape;
+                    delete (cloned as unknown as Record<string, unknown>).id;
                     if (
                         'nodes' in cloned &&
                         Array.isArray((cloned as Babelfont.Path).nodes)
                     ) {
                         for (const node of (cloned as Babelfont.Path).nodes) {
+                            delete (node as unknown as Record<string, unknown>)
+                                .id;
                             node.x += deltaX;
                             node.y += deltaY;
                         }

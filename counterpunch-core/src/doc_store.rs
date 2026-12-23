@@ -7153,6 +7153,21 @@ impl RustDocStore {
         self.docs.get_mut(&handle)
     }
 
+    /// Execute a purely read-only `FontLayer` query against `handle` even while
+    /// the sandbox write guard is active. Only lazy read caches on `RustDoc`
+    /// (`cached_header` / `cached_shared`) may be populated; the closure only
+    /// receives an immutable `&FontLayer`.
+    pub fn with_layer_read<R>(
+        &mut self,
+        handle: u32,
+        f: impl FnOnce(&FontLayer) -> R,
+    ) -> Result<Option<R>, String> {
+        let Some(doc) = self.docs.get_mut(&handle) else {
+            return Ok(None);
+        };
+        doc.with_layer(f).map(Some)
+    }
+
     /// PM-298: O(|glyphs|) pointer-identity diff between two CoW `RustDoc` snapshots.
     /// Returns only glyphs that were added, removed, or whose underlying `Arc` differs
     /// (`!GlyphSlot::ptr_eq`), with zero JSON serialization of untouched glyphs.

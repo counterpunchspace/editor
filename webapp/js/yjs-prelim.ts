@@ -81,13 +81,27 @@ export const generateStableId = (): string =>
         : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
 export function ensureShapeIds(shapes: unknown[]): void {
+    const seenShapeIds = new Set<string>();
+    const seenNodeIds = new Set<string>();
     for (const s of shapes) {
         if (!isPlainObject(s)) continue;
-        if (typeof s.id !== 'string' || !s.id) s.id = generateStableId();
-        if (Array.isArray(s.nodes))
-            for (const n of s.nodes)
-                if (isPlainObject(n) && (typeof n.id !== 'string' || !n.id))
+        if (typeof s.id !== 'string' || !s.id || seenShapeIds.has(s.id)) {
+            s.id = generateStableId();
+        }
+        seenShapeIds.add(s.id as string);
+        if (Array.isArray(s.nodes)) {
+            for (const n of s.nodes) {
+                if (!isPlainObject(n)) continue;
+                if (
+                    typeof n.id !== 'string' ||
+                    !n.id ||
+                    seenNodeIds.has(n.id)
+                ) {
                     n.id = generateStableId();
+                }
+                seenNodeIds.add(n.id as string);
+            }
+        }
     }
 }
 

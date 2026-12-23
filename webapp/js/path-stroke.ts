@@ -1,6 +1,9 @@
 import type { Babelfont } from './babelfont';
 import { generateStableId } from './change-bridge-ydoc';
-import { glyphsAttrFromFormatSpecific } from './punch-fill-contours';
+import {
+    GLYPHS_ATTR_KEY,
+    glyphsAttrFromFormatSpecific
+} from './punch-fill-contours';
 import { getRustDocBackend } from './rust-doc-store';
 import { lruGet, lruSet } from './type-guards';
 
@@ -178,20 +181,37 @@ export function readPathStrokeSettings(
     fs: Record<string, unknown> | null | undefined
 ): PathStrokeSettings | null {
     if (!fs || typeof fs !== 'object') return null;
+    const attr = glyphsAttrFromFormatSpecific(fs);
+    if (!attr || attr.strokeWidth === undefined || attr.strokeWidth === null) {
+        return null;
+    }
     const wasm = getRustDocBackend() as {
         core_read_stroke_settings?: (fsJson: string) => string;
     };
     if (typeof wasm.core_read_stroke_settings === 'function') {
         try {
-            const raw = wasm.core_read_stroke_settings(JSON.stringify(fs));
+            const strokeAttr: Record<string, unknown> = {
+                strokeWidth: attr.strokeWidth
+            };
+            if (attr.strokeHeight !== undefined)
+                strokeAttr.strokeHeight = attr.strokeHeight;
+            if (attr.strokePos !== undefined)
+                strokeAttr.strokePos = attr.strokePos;
+            if (attr.lineCapStart !== undefined)
+                strokeAttr.lineCapStart = attr.lineCapStart;
+            if (attr.lineCapEnd !== undefined)
+                strokeAttr.lineCapEnd = attr.lineCapEnd;
+            if (attr.lineJoin !== undefined)
+                strokeAttr.lineJoin = attr.lineJoin;
+            const raw = wasm.core_read_stroke_settings(
+                JSON.stringify({ [GLYPHS_ATTR_KEY]: strokeAttr })
+            );
             if (!raw || raw === 'null') return null;
             return JSON.parse(raw) as PathStrokeSettings;
         } catch {
             // Fall through if WASM backend is unavailable in isolated unit tests.
         }
     }
-    const attr = glyphsAttrFromFormatSpecific(fs);
-    if (!attr) return null;
     const width = readNum(attr.strokeWidth);
     if (width === null || width <= 0) return null;
     const rawH = readNum(attr.strokeHeight);

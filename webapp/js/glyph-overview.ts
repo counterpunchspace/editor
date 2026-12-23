@@ -412,6 +412,7 @@ class GlyphOverview extends GlyphOverviewView {
     private preDoubleClickTimestamp = 0;
     /** Names to select after the next overview rebuild (paste / duplicate). */
     private pendingSelectGlyphNames: string[] | null = null;
+    private pendingForceRevealGlyphId: string | null = null;
     /** Bumps to cancel stale post-layout selection reveals. */
     private selectionRevealGeneration = 0;
     /** Bumps only when a new paste/duplicate force-reveal supersedes another. */
@@ -1703,8 +1704,18 @@ class GlyphOverview extends GlyphOverviewView {
     private forceRevealSelectedGlyphs(): void {
         const selectedIds = this.getSelectedGlyphs();
         if (!selectedIds.length) {
+            this.pendingForceRevealGlyphId = null;
             return;
         }
+        const targetId = selectedIds[0];
+        if (
+            this.viewMode !== 'grid' &&
+            !this.visibleGlyphIds.includes(targetId)
+        ) {
+            this.pendingForceRevealGlyphId = targetId;
+            return;
+        }
+        this.pendingForceRevealGlyphId = null;
         const generation = ++this.forceRevealGeneration;
         const reveal = () => {
             if (generation !== this.forceRevealGeneration) {
@@ -1737,6 +1748,16 @@ class GlyphOverview extends GlyphOverviewView {
 
     private scheduleSelectedGlyphsReveal(): void {
         this.scheduleGlyphIdsReveal(this.getSelectedGlyphs());
+    }
+
+    protected override onVisibleGlyphIdsUpdated(): void {
+        if (
+            this.pendingForceRevealGlyphId &&
+            this.visibleGlyphIds.includes(this.pendingForceRevealGlyphId) &&
+            this.getSelectedGlyphs().includes(this.pendingForceRevealGlyphId)
+        ) {
+            this.forceRevealSelectedGlyphs();
+        }
     }
 
     /**

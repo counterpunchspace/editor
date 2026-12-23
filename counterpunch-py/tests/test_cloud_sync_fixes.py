@@ -1271,3 +1271,147 @@ def test_export_cloud_seed_document_set_round_trip() -> None:
             assert rt.findStation("m1").kerning["A:B"] == -45
     finally:
         font.close()
+
+
+def test_ct5_partition_seed_packs_accounts_for_cpk1_framing_overhead() -> None:
+    """CT-5: _partition_seed_packs accounts for CPK1 44-byte header/trailer + 40+id_len per frame."""
+    from counterpunch.cloud import (
+        PACK_FRAME_OVERHEAD_BYTES,
+        PACK_OVERHEAD_BYTES,
+        _partition_seed_packs,
+    )
+
+    # Choose a tight max_bytes cap so raw payload sums would fit in 1 pack,
+    # while wire size with CPK1 framing overhead must split across packs.
+    shards = [(f"glyph:unicodé-{i:04d}", b"x" * 100) for i in range(40)]
+    max_bytes = 2000
+    packs = _partition_seed_packs(shards, lanes=1, max_bytes=max_bytes)
+    assert len(packs) > 1
+    flattened = [sid for pack in packs for sid, _ in pack]
+    assert flattened == [sid for sid, _ in shards]
+    for pack in packs:
+        wire_size = PACK_OVERHEAD_BYTES + sum(
+            PACK_FRAME_OVERHEAD_BYTES + len(sid.encode("utf-8")) + len(payload)
+            for sid, payload in pack
+        )
+        assert wire_size <= max_bytes
+
+
+def test_ct5_seed_shards_retries_or_raises_on_unattested_shards() -> None:
+    """CT-5: seed_shards must never silently succeed when non-deferred shards lack attestation."""
+    from counterpunch.cloud import CloudSession
+
+    # Case 1: Server omits a shard without deferring it, then attests it on retry.
+    session = CloudSession(
+        asset_id="asset-1",
+        api_token="tok",
+        api_url="https://example.test",
+        read_only=False,
+        room_token="rtok",
+        room_url="https://rooms.example.test/room/asset-1",
+        room_token_acquired_at=1e12,
+    )
+    calls: list[list[str]] = []
+
+    def _upload_partial_then_complete(pack: list[tuple[str, bytes]]):
+        sids = [sid for sid, _ in pack]
+        calls.append(sids)
+        if len(calls) == 1:
+            # Attest only the first shard; silently omit the rest (deferred=[])
+            return {sids[0]: {"shardId": sids[0]}}, []
+        return {sid: {"shardId": sid} for sid in sids}, []
+
+    with patch.object(session, "_upload_one_seed_pack", side_effect=_upload_partial_then_complete):
+        attested = session.seed_shards(
+            [("font-core", b"1"), ("glyph:g1", b"2")],
+            progress=False,
+        )
+    assert set(attested.keys()) == {"font-core", "glyph:g1"}
+    assert len(calls) == 2
+
+    # Case 2: Server silently drops a shard permanently -> must raise RuntimeError.
+    session2 = CloudSession(
+        asset_id="asset-2",
+        api_token="tok",
+        api_url="https://example.test",
+        read_only=False,
+        room_token="rtok",
+        room_url="https://rooms.example.test/room/asset-2",
+        room_token_acquired_at=1e12,
+    )
+
+    def _upload_drops_g1(pack: list[tuple[str, bytes]]):
+        return {sid: {"shardId": sid} for sid, _ in pack if sid != "glyph:g1"}, []
+
+    with patch.object(session2, "_upload_one_seed_pack", side_effect=_upload_drops_g1):
+        with pytest.raises(RuntimeError, match="unattested"):
+            session2.seed_shards(
+                [("font-core", b"1"), ("glyph:g1", b"2")],
+                progress=False,
+            )
+
+
+def test_ct5_save_to_cloud_does_not_corrupt_state_on_failure_and_attaches_on_success() -> None:
+    """CT-5: Font.save_to_cloud exports with attach=False first and only swaps/attaches on success."""
+    from counterpunch import _core
+    import counterpunch.cloud as cloud_mod
+
+    font = cp.Font.from_json_string(_make_minimal_font_json((".notdef", "A")))
+    try:
+        original_handle = font._handle
+        original_backend = font._backend
+        export_calls: list[tuple[int, bool]] = []
+        fake_shards = [("font-core", b"core-bytes"), ("glyph:g1", b"g1-bytes")]
+
+        def _fake_export(handle: int, attach: bool):
+            export_calls.append((handle, attach))
+            return fake_shards
+
+        # 1. Failure path: seed_cloud_room raises -> handle, backend, and _cloud_context untouched.
+        with (
+            patch.object(_core, "export_cloud_seed_document_set", side_effect=_fake_export, create=True),
+            patch.object(cloud_mod, "seed_cloud_room", side_effect=RuntimeError("network down")),
+        ):
+            with pytest.raises(RuntimeError, match="network down"):
+                font.save_to_cloud("TestFont", token="tok", attach=True, progress=False)
+
+        assert export_calls == [(original_handle, False)]
+        assert font._backend is original_backend
+        assert font._handle == original_handle
+        assert font._cloud_context is None
+
+        # 2. Success path with attach=True: opens hydrated cloud doc set, swaps backend, closes old handle.
+        new_handle = 999999
+        closed_handles: list[int] = []
+        fake_session = object()
+
+        def _fake_open_cloud(docs, read_only):
+            assert docs == fake_shards
+            assert read_only is False
+            return new_handle
+
+        orig_close = original_backend.close
+
+        def _track_close():
+            closed_handles.append(original_handle)
+            orig_close()
+
+        with (
+            patch.object(_core, "export_cloud_seed_document_set", side_effect=_fake_export, create=True),
+            patch.object(_core, "open_cloud_document_set", side_effect=_fake_open_cloud),
+            patch.object(cloud_mod, "seed_cloud_room", return_value=(fake_session, "asset-ok")),
+            patch.object(original_backend, "close", side_effect=_track_close),
+        ):
+            asset_id = font.save_to_cloud("TestFont", token="tok", attach=True, progress=False)
+
+        assert asset_id == "asset-ok"
+        assert export_calls[-1] == (original_handle, False)
+        assert closed_handles == [original_handle]
+        assert font._handle == new_handle
+        assert font._cloud_context is not None
+        assert font._cloud_context["room_id"] == "asset-ok"
+        assert font._cloud_context["session"] is fake_session
+        # Prevent __del__/finally from calling _core.close_font on fake handle 999999
+        font._backend._closed = True
+    finally:
+        font.close()
