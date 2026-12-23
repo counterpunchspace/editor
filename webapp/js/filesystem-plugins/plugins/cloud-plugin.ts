@@ -134,6 +134,7 @@ import {
     depsGlyphNamesFromCommittedEntries,
     pathFromCommittedEntry,
     committedChangeAffectsResidentClosure,
+    encodeCoreDocStateVector,
     extractRoleFromRoomToken,
     fetchCloudWebsite,
     formatCloudDebugTimestamp,
@@ -165,6 +166,7 @@ export {
     pathFromCommittedEntry,
     committedChangeAffectsResidentClosure,
     decodeBase64UrlJson,
+    encodeCoreDocStateVector,
     extractRoleFromRoomToken,
     normalizeCloudComponentTransform,
     formatCloudByteCount,
@@ -2324,6 +2326,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     shards,
                     changeVersion:
                         window.fontManager?.currentFont?.changeVersion,
+                    coreStateVector: encodeCoreDocStateVector(bridge),
                     plainFontJson,
                     ...(hasLiveCloudSession
                         ? { deferredNormalization: true }

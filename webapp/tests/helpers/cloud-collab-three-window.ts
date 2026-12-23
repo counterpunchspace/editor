@@ -629,6 +629,8 @@ export interface CloudRoomTraffic {
     }[];
     /** Socket opens and closes, in order. */
     sockets: { url: string; event: 'open' | 'close' }[];
+    /** Room-token HTTP requests observed on the website origin. */
+    roomTokenRequests?: { url: string; method: string; page: Page | null }[];
     /** Running count of binary WebSocket frames (O(1) quiet signature). */
     binaryFrameCount: number;
     /** Listeners notified on any binary frame, room HTTP request, or socket event. */
@@ -725,6 +727,7 @@ export function recordCloudRoomTraffic(
         frames: [],
         requests: [],
         sockets: [],
+        roomTokenRequests: [],
         binaryFrameCount: 0,
         onActivity: new Set()
     };
@@ -786,11 +789,26 @@ export function recordCloudRoomTraffic(
     context.pages().forEach(watchPage);
     context.on('page', watchPage);
     context.on('request', (request) => {
-        if (!/\/room\//.test(request.url())) {
+        const reqUrl = request.url();
+        if (/\/api\/cloud\/assets\/[^/]+\/room-token(?:\?|$)/.test(reqUrl)) {
+            traffic.roomTokenRequests?.push({
+                url: reqUrl,
+                method: request.method(),
+                page: (() => {
+                    try {
+                        return request.frame().page();
+                    } catch {
+                        return null;
+                    }
+                })()
+            });
+            return;
+        }
+        if (!/\/room\//.test(reqUrl)) {
             return;
         }
         const record: CloudRoomTraffic['requests'][number] = {
-            url: request.url(),
+            url: reqUrl,
             method: request.method(),
             body: request.postDataBuffer()?.toString('latin1') ?? '',
             page: (() => {
@@ -1799,4 +1817,196 @@ export function expectMinimalRoomTraffic(options: {
             `${label}: ${name} touches no room`
         ).toEqual({ requests: {}, frames: {} });
     }
+}
+
+export type OpenTrafficMark = {
+    requestCounts: number[];
+    roomTokenCounts: number[];
+};
+
+export function markOpenTraffic(
+    ...recorders: CloudRoomTraffic[]
+): OpenTrafficMark {
+    return {
+        requestCounts: recorders.map((r) => r.requests.length),
+        roomTokenCounts: recorders.map((r) => r.roomTokenRequests?.length ?? 0)
+    };
+}
+
+/**
+ * Assert that a cloud window opened without hitting silent fallback/bailout
+ * paths: no 8s `startup-ready-timeout-waiting`, no unexpected `_scheduleOpenRetry`,
+ * and at most one `font-core` `/pack` fetch (unless retries were fault-injected).
+ */
+export async function assertNoSilentBailouts(
+    page: Page,
+    options: {
+        label: string;
+        allowRetry?: boolean;
+        recorders?: CloudRoomTraffic[];
+        since?: OpenTrafficMark;
+    }
+): Promise<void> {
+    const { label, allowRetry = false, recorders, since } = options;
+    const diag = await page.evaluate(() => ({
+        timeoutMarks: performance
+            .getEntriesByType('mark')
+            .filter(
+                (m) =>
+                    m.name === 'cp:font.lifecycle.startup-ready-timeout-waiting'
+            )
+            .map((m) => Math.round(m.startTime)),
+        openRetryCount: Number(
+            (window as any).cloudPlugin?._openRetryCount ?? 0
+        )
+    }));
+    expect(
+        diag.timeoutMarks,
+        `${label}: must not hit startup-ready-timeout-waiting`
+    ).toEqual([]);
+    if (!allowRetry) {
+        expect(
+            diag.openRetryCount,
+            `${label}: must not silently trigger _scheduleOpenRetry`
+        ).toBe(0);
+    }
+    if (recorders && recorders.length > 0 && !allowRetry) {
+        const fontCorePacks = recorders.flatMap((recorder, idx) =>
+            recorder.requests
+                .slice(since?.requestCounts[idx] ?? 0)
+                .filter((req) => {
+                    if (
+                        req.page !== page ||
+                        req.method !== 'POST' ||
+                        req.status === -1 ||
+                        !/\/pack(?:\?|$)/.test(req.url)
+                    ) {
+                        return false;
+                    }
+                    try {
+                        const parsed = JSON.parse(req.body) as {
+                            ids?: unknown[];
+                        };
+                        return (
+                            Array.isArray(parsed?.ids) &&
+                            parsed.ids.includes('font-core')
+                        );
+                    } catch {
+                        return req.body.includes('font-core');
+                    }
+                })
+        );
+        expect(
+            fontCorePacks.length,
+            `${label}: expected at most 1 font-core /pack fetch on healthy open (saw ${fontCorePacks.map((r) => `${r.status ?? '?'} ${r.body.slice(0, 120)}`).join(' | ')})`
+        ).toBeLessThanOrEqual(1);
+    }
+}
+
+/**
+ * Assert DO-cost and HTTP traffic budgets on cloud seed (`Save As -> Cloud`)
+ * and cloud open / reload paths.
+ */
+export function expectOpenAndSeedTrafficBudget(options: {
+    label: string;
+    mode: 'seed' | 'open';
+    page: Page;
+    recorders: CloudRoomTraffic[];
+    since?: OpenTrafficMark;
+    allowRetry?: boolean;
+    maxGlyphLiveRequests?: number;
+    maxRoomTokenRequests?: number;
+}): {
+    packRequests: number;
+    fontCorePackRequests: number;
+    glyphLiveRequests: string[];
+    glyphPutStateRequests: string[];
+    roomTokenRequests: number;
+} {
+    const {
+        label,
+        mode,
+        page,
+        recorders,
+        since,
+        allowRetry = false,
+        maxGlyphLiveRequests = 0,
+        maxRoomTokenRequests = 1
+    } = options;
+    const pageRequests = recorders.flatMap((recorder, idx) =>
+        recorder.requests
+            .slice(since?.requestCounts[idx] ?? 0)
+            .filter((req) => req.page === page)
+    );
+    const pageRoomTokens = recorders.flatMap((recorder, idx) =>
+        (recorder.roomTokenRequests ?? [])
+            .slice(since?.roomTokenCounts[idx] ?? 0)
+            .filter((req) => req.page === page && req.method === 'POST')
+    );
+    const packRequests = pageRequests.filter(
+        (req) => req.method === 'POST' && /\/pack(?:\?|$)/.test(req.url)
+    );
+    const fontCorePackRequests = packRequests.filter((req) => {
+        if (req.status === -1) return false;
+        try {
+            const parsed = JSON.parse(req.body) as { ids?: unknown[] };
+            return (
+                Array.isArray(parsed?.ids) && parsed.ids.includes('font-core')
+            );
+        } catch {
+            return req.body.includes('font-core');
+        }
+    });
+    const glyphLiveRequests = pageRequests
+        .filter(
+            (req) =>
+                req.method === 'GET' &&
+                /glyph(?:%2F|%3A|\/|:)[^/?]+\/live(?:\?|$)/i.test(req.url)
+        )
+        .map((req) => req.url);
+    const glyphPutStateRequests = pageRequests
+        .filter(
+            (req) =>
+                req.method === 'PUT' &&
+                /glyph(?:%2F|%3A|\/|:)[^/?]+\/state(?:\?|$)/i.test(req.url)
+        )
+        .map((req) => req.url);
+
+    if (mode === 'seed') {
+        expect(
+            packRequests.length,
+            `${label}: cloud seed must use POST /pack batching`
+        ).toBeGreaterThanOrEqual(1);
+        expect(
+            glyphPutStateRequests,
+            `${label}: cloud seed must not fall back to per-glyph PUT /state`
+        ).toEqual([]);
+        expect(
+            glyphLiveRequests.length,
+            `${label}: cloud seed must not wake per-glyph DOs via GET /live`
+        ).toBeLessThanOrEqual(maxGlyphLiveRequests);
+    } else {
+        expect(
+            glyphLiveRequests.length,
+            `${label}: cloud open must not wake per-glyph DOs via GET /live (saw ${glyphLiveRequests.slice(0, 5).join(', ')})`
+        ).toBeLessThanOrEqual(maxGlyphLiveRequests);
+        if (!allowRetry) {
+            expect(
+                fontCorePackRequests.length,
+                `${label}: healthy cloud open must fetch font-core /pack at most once`
+            ).toBeLessThanOrEqual(1);
+            expect(
+                pageRoomTokens.length,
+                `${label}: healthy cloud open must request at most ${maxRoomTokenRequests} POST /room-token`
+            ).toBeLessThanOrEqual(maxRoomTokenRequests);
+        }
+    }
+
+    return {
+        packRequests: packRequests.length,
+        fontCorePackRequests: fontCorePackRequests.length,
+        glyphLiveRequests,
+        glyphPutStateRequests,
+        roomTokenRequests: pageRoomTokens.length
+    };
 }

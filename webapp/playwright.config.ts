@@ -221,7 +221,8 @@ export default defineConfig({
             testIgnore: [
                 '**/cloud-collab-preview-smoke.spec.ts',
                 '**/cloud-collab-product-smoke.spec.ts',
-                '**/cloud-collab-fuzz.spec.ts'
+                '**/cloud-collab-fuzz.spec.ts',
+                '**/cloud-collab-fuzz-scale.spec.ts'
             ],
             timeout: 480000,
             // Each retry reseeds fonts on shared staging (up to 1,000 glyph
@@ -270,6 +271,30 @@ export default defineConfig({
                                   1000
                           );
                       })(),
+                      retries: 0,
+                      use: {
+                          ...devices['Desktop Chrome'],
+                          launchOptions: {
+                              ...CLOUD_COLLAB_LAUNCH_BROWSER,
+                              args: [
+                                  '--enable-features=SharedArrayBuffer',
+                                  '--disable-http2',
+                                  '--disable-extensions',
+                                  '--disable-component-extensions-with-background-pages',
+                                  '--disable-background-networking',
+                                  '--disable-sync',
+                                  '--no-default-browser-check',
+                                  '--no-first-run'
+                              ],
+                              chromiumSandbox: false
+                          },
+                          contextOptions: {}
+                      }
+                  },
+                  {
+                      name: 'cloud-collab-fuzz-scale',
+                      testMatch: ['**/cloud-collab-fuzz-scale.spec.ts'],
+                      timeout: 900_000,
                       retries: 0,
                       use: {
                           ...devices['Desktop Chrome'],

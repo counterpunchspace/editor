@@ -112,11 +112,27 @@ export type PyPeerFaultReport = {
     remainingRules: number;
 };
 
+export type PyPeerTraffic = {
+    roomTokenRequests: number;
+    getGlyphLiveRequests: number;
+    packRequests: number;
+    seedPackRequests: number;
+};
+
 export type PyPeerFreshVerifyResult = {
     ok: true;
     snapshot: PyPeerSnapshot;
+    traffic?: PyPeerTraffic;
     sfnt: { valid: boolean; byteLength: number };
     shaped?: PyShapedGlyph[];
+};
+
+export type PyPeerSaveToCloudResult = {
+    ok: true;
+    assetId: string;
+    shardCount: number;
+    progressTickCount: number;
+    traffic: PyPeerTraffic;
 };
 
 const EDITOR_ROOT = path.resolve(__dirname, '../../..');
@@ -475,6 +491,7 @@ export class CloudCollabPyPeer {
                 'Cookie': `session=${this.ownerSession.sessionToken}`,
                 'Content-Type': 'application/json',
                 'Origin': this.apiUrl,
+                'Sec-Fetch-Site': 'same-origin',
                 ...cloudCollabOperatorBrowserHeaders()
             },
             failOnStatusCode: false
@@ -505,8 +522,9 @@ export class CloudCollabPyPeer {
                 `${this.apiUrl}/api/auth/tokens?id=${encodeURIComponent(id)}`,
                 {
                     headers: {
-                        Cookie: `session=${this.ownerSession.sessionToken}`,
-                        Origin: this.apiUrl,
+                        'Cookie': `session=${this.ownerSession.sessionToken}`,
+                        'Origin': this.apiUrl,
+                        'Sec-Fetch-Site': 'same-origin',
                         ...cloudCollabOperatorBrowserHeaders()
                     },
                     failOnStatusCode: false
@@ -808,6 +826,29 @@ export class CloudCollabPyPeer {
             );
         }
         return resp;
+    }
+
+    async freshVerifyRaw(options?: {
+        glyphNames?: string[];
+        newPrefix?: string;
+    }): Promise<PyPeerFreshVerifyResult> {
+        return this.sendCommand<PyPeerFreshVerifyResult>({
+            cmd: 'fresh_verify',
+            api_url: this.apiUrl,
+            token: this.apiToken,
+            room_id: this.roomId,
+            glyph_names: options?.glyphNames ?? this.glyphNames,
+            new_prefix: options?.newPrefix ?? this.newPrefix
+        });
+    }
+
+    async saveToCloud(name: string): Promise<PyPeerSaveToCloudResult> {
+        return this.sendCommand<PyPeerSaveToCloudResult>({
+            cmd: 'save_to_cloud',
+            name,
+            api_url: this.apiUrl,
+            token: this.apiToken
+        });
     }
 
     async close(): Promise<void> {

@@ -34,6 +34,7 @@ function parseArgs(argv) {
     const options = {
         build: true,
         buildOnly: false,
+        scale: false,
         port: 9100,
         portExplicit: false
     };
@@ -54,6 +55,7 @@ function parseArgs(argv) {
             options.portExplicit = true;
         } else if (arg === '--no-build') options.build = false;
         else if (arg === '--build-only') options.buildOnly = true;
+        else if (arg === '--scale') options.scale = true;
         else throw new Error(`Unknown option ${arg}`);
     }
     if (!options.buildOnly && !options.seed) {
@@ -232,12 +234,15 @@ async function main() {
     console.log(
         `[fuzz-replay] seed ${options.seed} against ${editorUrl}${options.stopAt ? `, stop at ${options.stopAt}` : ''} (output: ${outputDir})`
     );
+    const project = options.scale
+        ? 'cloud-collab-fuzz-scale'
+        : 'cloud-collab-fuzz';
     const child = spawn(
         'npx',
         [
             'playwright',
             'test',
-            '--project=cloud-collab-fuzz',
+            `--project=${project}`,
             '--reporter=list',
             `--output=${outputDir}`
         ],

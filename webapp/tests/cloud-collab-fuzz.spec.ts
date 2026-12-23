@@ -53,9 +53,12 @@ import {
 } from './helpers/cloud-collab-session';
 import {
     assertServiceReachable,
+    assertNoSilentBailouts,
     collectPageErrors,
     editorHrefWithTestMode,
+    expectOpenAndSeedTrafficBudget,
     gotoEditorPage,
+    markOpenTraffic,
     overviewTileDigest,
     overviewTileState,
     paintOverviewTiles,
@@ -654,6 +657,13 @@ test.describe('cloud collaboration fuzz', () => {
             await loadFuzzFont(mainPage, familyName);
             await waitForEditingCompile(mainPage, { settleMs: 0 });
             record('setup: save to cloud');
+            expect(
+                await mainPage.evaluate(
+                    () => (window as any).saveButton?.canSaveAs?.() ?? null
+                ),
+                'setup: local font must allow Save As before cloud seed'
+            ).toBe(true);
+            const seedTrafficMark = markOpenTraffic(...roomTraffic);
             // Save with several catalog and kerning rooms, so edits cross
             // rooms as they do in large fonts.
             await mainPage.evaluate((layout) => {
@@ -673,6 +683,13 @@ test.describe('cloud collaboration fuzz', () => {
             await installEditingFontCompileTracker(mainPage);
             await waitForEditingCompile(mainPage, { settleMs: 0 });
             await waitForCloudLiveIdle(mainPage);
+            expectOpenAndSeedTrafficBudget({
+                label: 'setup: save to cloud',
+                mode: 'seed',
+                page: mainPage,
+                recorders: roomTraffic,
+                since: seedTrafficMark
+            });
             record('setup: start counterpunch-py peer');
             pyPeerPromise = CloudCollabPyPeer.start({
                 request,
@@ -714,15 +731,27 @@ test.describe('cloud collaboration fuzz', () => {
             const openCloudWindow = async (
                 context: BrowserContext,
                 href: string,
-                options?: { allowSyncing?: boolean }
+                options?: {
+                    allowSyncing?: boolean;
+                    allowRetry?: boolean;
+                    label?: string;
+                    expectedAssetId?: string;
+                    maxGlyphLiveRequests?: number;
+                    maxRoomTokenRequests?: number;
+                }
             ) => {
                 const page = await context.newPage();
                 captureConsole(page);
                 const errors = await collectPageErrors(page);
+                const openTrafficMark = markOpenTraffic(...roomTraffic);
+                const openLabel = options?.label ?? `openCloudWindow(${href})`;
                 await gotoEditorPage(page, editorHrefWithTestMode(href));
                 await waitForCanvasReady(page);
                 await waitForFontLoaded(page);
-                await waitForOpenSessionReady(page, assetId);
+                await waitForOpenSessionReady(
+                    page,
+                    options?.expectedAssetId ?? assetId
+                );
                 await waitForBridgeReady(page, { settleMs: 0 });
                 try {
                     await page.waitForFunction(
@@ -808,6 +837,23 @@ test.describe('cloud collaboration fuzz', () => {
                 }
                 await installEditingFontCompileTracker(page);
                 await waitForEditingCompile(page, { settleMs: 0 });
+                await assertNoSilentBailouts(page, {
+                    label: openLabel,
+                    allowRetry: options?.allowRetry === true,
+                    recorders: roomTraffic,
+                    since: openTrafficMark
+                });
+                expectOpenAndSeedTrafficBudget({
+                    label: openLabel,
+                    mode: 'open',
+                    page,
+                    recorders: roomTraffic,
+                    since: openTrafficMark,
+                    allowRetry: options?.allowRetry === true,
+                    maxGlyphLiveRequests:
+                        options?.maxGlyphLiveRequests ?? FUZZ_GLYPHS.length,
+                    maxRoomTokenRequests: options?.maxRoomTokenRequests ?? 1
+                });
                 return { page, errors };
             };
 
@@ -857,7 +903,11 @@ test.describe('cloud collaboration fuzz', () => {
                 (async () => {
                     const { page, errors } = await openCloudWindow(
                         inviteeContext,
-                        editorHref
+                        editorHref,
+                        {
+                            label: 'setup: open I',
+                            maxGlyphLiveRequests: 0
+                        }
                     );
                     await openEditor(page);
                     const { linked, errors: linkedErrors } =
@@ -867,7 +917,11 @@ test.describe('cloud collaboration fuzz', () => {
                 (async () => {
                     const { page, errors } = await openCloudWindow(
                         ownerSecondContext,
-                        editorHref
+                        editorHref,
+                        {
+                            label: 'setup: open O2',
+                            maxGlyphLiveRequests: 0
+                        }
                     );
                     await openEditor(page);
                     return { page, errors };
@@ -6391,6 +6445,60 @@ test.describe('cloud collaboration fuzz', () => {
                 STEPS >= 10 ? Math.floor(STEPS * 0.7) : -1;
             for (; step < STEPS; step++) {
                 await runStep(step);
+                if (pyPeer && !FUZZ_KINDS && step > 0 && step % 8 === 3) {
+                    const pyKind = random() < 0.5 ? 'outline_node' : 'kerning';
+                    const pyBefore = flatten(snapshot);
+                    if (pyKind === 'outline_node') {
+                        const pyGlyph = pick(['l', 'o']);
+                        const pyDx = pick([3, -3, 5, -5]);
+                        const pyDy = pick([2, -2, 4, -4]);
+                        record(
+                            `Phase 1 interleaved counterpunch-py edit at step ${step}: outline_node ${pyGlyph}/M1 (${pyDx}, ${pyDy})`
+                        );
+                        const pyRes = await pyPeer.applyBidirectionalEdit(
+                            'outline_node',
+                            {
+                                glyph: pyGlyph,
+                                drawing: 'M1',
+                                dx: pyDx,
+                                dy: pyDy
+                            }
+                        );
+                        expect(
+                            pyRes.push.pushed_shards.length,
+                            `Phase 1 interleaved py outline_node at step ${step} pushed shards`
+                        ).toBeGreaterThan(0);
+                    } else {
+                        const pyKernVal = pick([-25, -15, -35, -10]);
+                        record(
+                            `Phase 1 interleaved counterpunch-py edit at step ${step}: kerning a:o=${pyKernVal}`
+                        );
+                        const pyRes = await pyPeer.applyBidirectionalEdit(
+                            'kerning',
+                            {
+                                station: 'M1',
+                                ltr: ['a', 'o', pyKernVal]
+                            }
+                        );
+                        expect(
+                            pyRes.push.pushed_shards.length,
+                            `Phase 1 interleaved py kerning at step ${step} pushed shards`
+                        ).toBeGreaterThan(0);
+                    }
+                    snapshot = await checkAll(
+                        `after Phase 1 interleaved counterpunch-py edit at step ${step}`,
+                        { convergeTimeout: 120000 }
+                    );
+                    pyPeerNeedsFullPull = false;
+                    const pyChanged = changedKeys(pyBefore, flatten(snapshot));
+                    if (pyChanged.length) {
+                        changeLog.push({
+                            step: step + 0.25,
+                            keys: pyChanged,
+                            by: null
+                        });
+                    }
+                }
                 if (step === midLoopOfflineStep) {
                     record(
                         `mid-loop micro-offline at step ${step}: O2 offline (2 edits + 1 undo)`
@@ -17020,7 +17128,11 @@ test.describe('cloud collaboration fuzz', () => {
                 }
                 const reopened = await openCloudWindow(
                     ownerSecondContext,
-                    editorHref
+                    editorHref,
+                    {
+                        label: 'Phase 3c: O2 reopen with offline WAL',
+                        maxRoomTokenRequests: 2
+                    }
                 );
                 await openEditor(reopened.page);
                 windows[2].page = reopened.page;
@@ -30426,6 +30538,7 @@ test.describe('cloud collaboration fuzz', () => {
             // ── Phase 4a: main window I reloads (L2 auto-closes), then I reopens L2 ─
             record('I reload while L2 is open');
             inviteeErrors.length = 0;
+            const reloadTrafficMark = markOpenTraffic(...roomTraffic);
             await inviteePage.reload();
             await expect
                 .poll(() => inviteeLinkedPage.isClosed(), {
@@ -30448,6 +30561,19 @@ test.describe('cloud collaboration fuzz', () => {
             );
             await installEditingFontCompileTracker(inviteePage);
             await waitForEditingCompile(inviteePage, { settleMs: 0 });
+            await assertNoSilentBailouts(inviteePage, {
+                label: 'Phase 4a: I reload',
+                recorders: roomTraffic,
+                since: reloadTrafficMark
+            });
+            expectOpenAndSeedTrafficBudget({
+                label: 'Phase 4a: I reload',
+                mode: 'open',
+                page: inviteePage,
+                recorders: roomTraffic,
+                since: reloadTrafficMark,
+                maxGlyphLiveRequests: FUZZ_GLYPHS.length
+            });
             await openEditor(inviteePage);
             await loadCatalogGlyphs(inviteePage);
             record('I reopens fresh linked window L2 after reload');
@@ -51317,7 +51443,11 @@ test.describe('cloud collaboration fuzz', () => {
             let freshErrors: string[];
             try {
                 ({ page: freshPage, errors: freshErrors } =
-                    await openCloudWindow(freshContext, editorHref));
+                    await openCloudWindow(freshContext, editorHref, {
+                        allowRetry: true,
+                        label: 'Phase 5: freshPage (with deliberate /room-token retry)',
+                        maxGlyphLiveRequests: FUZZ_GLYPHS.length
+                    }));
             } finally {
                 await freshContext
                     .unroute(
@@ -51716,6 +51846,10 @@ test.describe('cloud collaboration fuzz', () => {
                     'Phase 5: counterpunch-py fresh compile() produced valid SFNT'
                 ).toBe(true);
                 expect(
+                    pyFresh.traffic?.getGlyphLiveRequests ?? 0,
+                    'Phase 5: counterpunch-py fresh open_cloud must not wake per-glyph DOs via GET /live'
+                ).toBe(0);
+                expect(
                     (pyFresh.shaped ?? []).map((g) => Math.round(g.x_advance)),
                     'Phase 5: counterpunch-py fresh shape() advances match M editing compile'
                 ).toEqual(
@@ -51723,6 +51857,124 @@ test.describe('cloud collaboration fuzz', () => {
                         Math.round(g.advance)
                     )
                 );
+            }
+            // Phase 5 (entry-point guards + cold-start ?sparse=true race injection):
+            // Verify full cloud window allows Save As, while a fresh ?sparse=true
+            // window with injected WASM-or-/pack cold-start delay opens cleanly
+            // with 0 retries / 0 startup timeouts / 0 per-glyph /live DO wakeups
+            // and refuses Save As with the “Load outlines later” notice.
+            expect(
+                await freshPage.evaluate(
+                    () => (window as any).saveButton?.canSaveAs?.() ?? null
+                ),
+                'Phase 5: full cloud freshPage must allow Save As'
+            ).toBe(true);
+            {
+                const delayTarget = random() < 0.5 ? 'wasm' : 'pack';
+                record(
+                    `Phase 5: fresh ?sparse=true cold-start race (${delayTarget} +400ms delay) & Save As guard`
+                );
+                const sparseContext = await newContext(ownerSession);
+                let delayedCount = 0;
+                const delayPattern =
+                    delayTarget === 'wasm' ? '**/*.wasm' : '**/room/**/pack';
+                const delayRoute = async (route: any) => {
+                    try {
+                        if (delayedCount === 0) {
+                            delayedCount += 1;
+                            await new Promise((r) => setTimeout(r, 400));
+                        }
+                        await route.fallback();
+                    } catch {
+                        /* context closed */
+                    }
+                };
+                await sparseContext.route(delayPattern, delayRoute);
+                const sparseHref = editorHref.includes('?')
+                    ? `${editorHref}&sparse=true`
+                    : `${editorHref}?sparse=true`;
+                let sparsePage: Page;
+                let sparseErrors: string[];
+                try {
+                    ({ page: sparsePage, errors: sparseErrors } =
+                        await openCloudWindow(sparseContext, sparseHref, {
+                            label: `Phase 5: freshSparsePage (${delayTarget} race)`,
+                            maxGlyphLiveRequests: FUZZ_GLYPHS.length
+                        }));
+                } finally {
+                    await sparseContext
+                        .unroute(delayPattern, delayRoute)
+                        .catch(() => {});
+                }
+                expect(sparseErrors).toEqual([]);
+                const sparseGuard = await sparsePage.evaluate(() => ({
+                    mode:
+                        (
+                            window as any
+                        ).fontManager?.getSparseResidencyMode?.() ?? null,
+                    canSaveAs: (window as any).saveButton?.canSaveAs?.() ?? null
+                }));
+                expect(sparseGuard.mode).toBe('cloud');
+                expect(sparseGuard.canSaveAs).toBe(false);
+                await sparsePage.evaluate(() => {
+                    void (window as any).saveFontAs?.();
+                });
+                await expect(
+                    sparsePage.locator('.font-window-notice', {
+                        hasText: 'Load outlines later'
+                    })
+                ).toBeVisible({ timeout: 10000 });
+                await expect(
+                    sparsePage.locator('.font-window-save-as')
+                ).toHaveCount(0);
+                await sparsePage.close();
+            }
+            // Phase 5b: counterpunch-py seeds a fresh cloud room from the
+            // converged font, and a fresh browser window opens it and matches M.
+            if (pyPeer) {
+                record(
+                    'Phase 5b: counterpunch-py save_to_cloud() -> fresh browser parity'
+                );
+                const pySeeded = await pyPeer.saveToCloud(
+                    `${familyName}-PySeeded`
+                );
+                expect(pySeeded.assetId).toBeTruthy();
+                expect(
+                    pySeeded.traffic.seedPackRequests,
+                    'Phase 5b: counterpunch-py save_to_cloud must use POST /pack'
+                ).toBeGreaterThanOrEqual(1);
+                expect(
+                    pySeeded.traffic.getGlyphLiveRequests,
+                    'Phase 5b: counterpunch-py save_to_cloud must not wake per-glyph DOs'
+                ).toBe(0);
+                expect(
+                    pySeeded.progressTickCount,
+                    'Phase 5b: counterpunch-py save_to_cloud must emit progress callbacks'
+                ).toBeGreaterThan(0);
+                const pySeededHref = `${LOCAL_EDITOR_ORIGIN}/?file=cloud:///${encodeURIComponent(pySeeded.assetId)}`;
+                const pySeededContext = await newContext(ownerSession);
+                const { page: pySeededPage, errors: pySeededErrors } =
+                    await openCloudWindow(pySeededContext, pySeededHref, {
+                        expectedAssetId: pySeeded.assetId,
+                        label: 'Phase 5b: browser open of counterpunch-py seeded room',
+                        maxGlyphLiveRequests: 0
+                    });
+                expect(pySeededErrors).toEqual([]);
+                await openEditor(pySeededPage);
+                await loadCatalogGlyphs(pySeededPage);
+                await expect
+                    .poll(
+                        async () =>
+                            flatten(await readFuzzSnapshot(pySeededPage)),
+                        {
+                            timeout: 60000,
+                            message:
+                                'Phase 5b: browser open of counterpunch-py seeded room matches converged snapshot',
+                            intervals: [50, 100, 200]
+                        }
+                    )
+                    .toEqual(flatten(snapshot));
+                await pySeededPage.close();
             }
             expect(freshErrors).toEqual([]);
             logAppTimings();

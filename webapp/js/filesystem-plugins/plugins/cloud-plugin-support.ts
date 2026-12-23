@@ -833,6 +833,7 @@ export type CloudSaveSeedCapture = {
     byteLength: number;
     captureEncodeMs: number;
     changeVersion?: number;
+    coreStateVector?: Uint8Array | null;
     deferredNormalization?: boolean;
 };
 
@@ -919,9 +920,25 @@ export type CloudPreparedSeedShards = {
     bridge: PatchSyncEngine;
     shards: EncodedShard[];
     changeVersion: number | undefined;
+    coreStateVector?: Uint8Array | null;
     deferredNormalization?: boolean;
     plainFontJson?: Record<string, unknown>;
 };
+
+export function encodeCoreDocStateVector(
+    bridge: PatchSyncEngine | null | undefined
+): Uint8Array | null {
+    const sv = bridge?.encodeDocumentStateVector?.(FONT_CORE_DOCUMENT_ID);
+    return sv && sv.byteLength > 0 ? sv : null;
+}
+
+function sameOptionalBytes(
+    a: Uint8Array | null | undefined,
+    b: Uint8Array | null | undefined
+): boolean {
+    if (!a || !b) return false;
+    return uint8ArraysEqual(a, b);
+}
 
 export async function captureCloudSaveSeedState(
     preferredBridge?: PatchSyncEngine | null,
@@ -942,12 +959,17 @@ export async function captureCloudSaveSeedState(
         throw new Error('No active font data to save to cloud');
     }
     const currentChangeVersion = window.fontManager?.currentFont?.changeVersion;
+    const currentCoreStateVector = encodeCoreDocStateVector(bridge);
     const canReusePreEncoded =
         !!preEncoded &&
         preEncoded.bridge === bridge &&
         preEncoded.shards.length > 0 &&
         (preEncoded.deferredNormalization === true ||
-            preEncoded.changeVersion === currentChangeVersion);
+            (preEncoded.changeVersion === currentChangeVersion &&
+                sameOptionalBytes(
+                    preEncoded.coreStateVector,
+                    currentCoreStateVector
+                )));
     const fontJson =
         (canReusePreEncoded && preEncoded?.plainFontJson) || snapshot;
     validateCloudExportForFontOpen(fontJson, 'save');
@@ -975,6 +997,7 @@ export async function captureCloudSaveSeedState(
         ...(typeof currentChangeVersion === 'number'
             ? { changeVersion: currentChangeVersion }
             : {}),
+        coreStateVector: currentCoreStateVector,
         ...(canReusePreEncoded && preEncoded?.deferredNormalization
             ? { deferredNormalization: true }
             : {})
@@ -1023,11 +1046,13 @@ export async function recaptureCloudSaveSeedAfterDisconnect(
             ? liveBridge
             : capture.bridge;
     const currentChangeVersion = window.fontManager?.currentFont?.changeVersion;
+    const currentCoreStateVector = encodeCoreDocStateVector(bridge);
     if (
         bridge === capture.bridge &&
         !capture.deferredNormalization &&
         typeof capture.changeVersion === 'number' &&
-        currentChangeVersion === capture.changeVersion
+        currentChangeVersion === capture.changeVersion &&
+        sameOptionalBytes(capture.coreStateVector, currentCoreStateVector)
     ) {
         return { seed: capture, changedShards: [] };
     }

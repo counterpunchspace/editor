@@ -41,6 +41,10 @@ class _FaultInjector:
         self._post_live_txn_ids: list[str] = []
         self._post_live_seqs: list[int] = []
         self._room_token_requests: int = 0
+        self._total_room_token_requests: int = 0
+        self._total_get_glyph_live_requests: int = 0
+        self._total_pack_requests: int = 0
+        self._total_seed_pack_requests: int = 0
 
     def install(self) -> None:
         with self._lock:
@@ -82,6 +86,19 @@ class _FaultInjector:
                 self._post_live_seqs = []
                 self._room_token_requests = 0
             return report
+
+    def snapshot_traffic(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "roomTokenRequests": self._total_room_token_requests,
+                "getGlyphLiveRequests": self._total_get_glyph_live_requests,
+                "packRequests": self._total_pack_requests,
+                "seedPackRequests": self._total_seed_pack_requests,
+            }
+
+    def diff_traffic(self, before: dict[str, int]) -> dict[str, int]:
+        after = self.snapshot_traffic()
+        return {k: after[k] - before.get(k, 0) for k in after}
 
     def _wrapped_urlopen(self, url: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(url, urllib.request.Request):
@@ -125,6 +142,20 @@ class _FaultInjector:
                     self._post_live_seqs.append(req_seq)
             if req_method == "POST" and "/room-token" in req_url:
                 self._room_token_requests += 1
+                self._total_room_token_requests += 1
+            if req_method == "GET" and "/live" in req_url and (
+                "glyph%2F" in req_url
+                or "glyph%3A" in req_url
+                or "/glyph/" in req_url
+                or "glyph:" in req_url
+            ):
+                self._total_get_glyph_live_requests += 1
+            if req_method == "POST" and "/pack" in req_url:
+                self._total_pack_requests += 1
+                if isinstance(url, urllib.request.Request):
+                    ct = (url.get_header("Content-type") or "").lower()
+                    if "shard-pack" in ct:
+                        self._total_seed_pack_requests += 1
             for rule in self._rules:
                 if int(rule.get("remaining", 0)) <= 0:
                     continue
@@ -1029,6 +1060,7 @@ def main() -> int:
                         push_result = font.push()
                         resp = {"ok": True, "push": push_result}
                 elif cmd == "fresh_verify":
+                    traffic_before = fault_injector.snapshot_traffic()
                     fresh = Font.open_cloud(
                         str(req["room_id"]),
                         token=str(req["token"]),
@@ -1036,6 +1068,7 @@ def main() -> int:
                         read_only=True,
                     )
                     try:
+                        traffic_diff = fault_injector.diff_traffic(traffic_before)
                         glyph_names = [str(n) for n in (req.get("glyph_names") or [])]
                         new_prefix = str(req.get("new_prefix", "fuzz."))
                         snapshot = _build_snapshot(fresh, glyph_names, new_prefix=new_prefix)
@@ -1045,6 +1078,7 @@ def main() -> int:
                         resp = {
                             "ok": True,
                             "snapshot": snapshot,
+                            "traffic": traffic_diff,
                             "sfnt": {
                                 "valid": valid_sfnt,
                                 "byteLength": len(ttf),
@@ -1057,6 +1091,34 @@ def main() -> int:
                             resp["shaped"] = _format_shaped(shaped)
                     finally:
                         fresh.close()
+                elif cmd == "save_to_cloud":
+                    if font is None:
+                        raise RuntimeError("save_to_cloud called before open")
+                    _pull_all_including_new_shards(font)
+                    traffic_before = fault_injector.snapshot_traffic()
+                    progress_ticks: list[dict[str, Any]] = []
+                    def _on_progress(ev: Any) -> None:
+                        progress_ticks.append(
+                            {
+                                "phase": getattr(ev, "phase", None),
+                                "completed": getattr(ev, "completed", None),
+                                "total": getattr(ev, "total", None),
+                            }
+                        )
+                    saved = font.save_to_cloud(
+                        str(req["name"]),
+                        token=str(req["token"]),
+                        api_url=str(req["api_url"]),
+                        progress=_on_progress,
+                    )
+                    traffic_diff = fault_injector.diff_traffic(traffic_before)
+                    resp = {
+                        "ok": True,
+                        "assetId": str(saved["asset_id"]),
+                        "shardCount": int(saved.get("shard_count", 0)),
+                        "progressTickCount": len(progress_ticks),
+                        "traffic": traffic_diff,
+                    }
                 elif cmd == "close":
                     if font is not None:
                         font.close()

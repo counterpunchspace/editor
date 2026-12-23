@@ -106,6 +106,7 @@ export interface CloudPluginOpenHost {
     _websiteBaseUrl: string;
     _activeAssetId: string | null;
     _openAssetState: OpenAssetState;
+    _openRetryCount?: number;
     _cancelPendingBootstrap?: (() => void) | null;
     _pendingSparseHydration: boolean;
     _sparsePreviewOnly: boolean;
@@ -169,6 +170,7 @@ export const cloudPluginOpenMethods = {
         assetId: string,
         options?: { sparseHydration?: boolean }
     ): void {
+        this._openRetryCount = (this._openRetryCount ?? 0) + 1;
         this._cancelOpenRetry();
         const sparseHydration = options?.sparseHydration === true;
         const deadline = Date.now() + OPEN_RETRY_DEADLINE_MS;
