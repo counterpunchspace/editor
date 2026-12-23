@@ -18225,16 +18225,6 @@ export class PatchSyncEngine {
     private _reduceToNetChangingOperations(
         operations: TransactionBufferedOperation[]
     ): TransactionBufferedOperation[] {
-        const pathsOverlap = (
-            a: (string | number)[],
-            b: (string | number)[]
-        ): boolean => {
-            const minLen = Math.min(a.length, b.length);
-            for (let i = 0; i < minLen; i += 1) {
-                if (String(a[i]) !== String(b[i])) return false;
-            }
-            return true;
-        };
         type Slot = {
             pathKey: string;
             applyPath: (string | number)[];
@@ -18246,6 +18236,34 @@ export class PatchSyncEngine {
         };
         const slots: Slot[] = [];
         const lastSlotIndexByPathKey = new Map<string, number>();
+        // Track the latest slot index touching each stringified path (for
+        // ancestor/same-path overlap checks) and each strict prefix (for
+        // descendant overlap checks) so overlap detection stays O(path depth)
+        // instead of scanning all prior slots in O(N^2).
+        const lastExactSlotByOverlapKey = new Map<string, number>();
+        const lastDescendantSlotByPrefixKey = new Map<string, number>();
+        const buildOverlapPrefixes = (
+            applyPath: (string | number)[]
+        ): string[] => {
+            const prefixes: string[] = [''];
+            let acc = '';
+            for (let i = 0; i < applyPath.length; i += 1) {
+                const segStr = String(applyPath[i]);
+                acc = i === 0 ? `${segStr.length}:${segStr}` : `${acc},${segStr.length}:${segStr}`;
+                prefixes.push(acc);
+            }
+            return prefixes;
+        };
+        const recordSlotOverlap = (
+            prefixes: string[],
+            slotIdx: number
+        ): void => {
+            const fullKey = prefixes[prefixes.length - 1];
+            lastExactSlotByOverlapKey.set(fullKey, slotIdx);
+            for (let i = 0; i < prefixes.length - 1; i += 1) {
+                lastDescendantSlotByPrefixKey.set(prefixes[i], slotIdx);
+            }
+        };
         for (const operation of operations) {
             const applyPath = this._toYDocPath(
                 operation.applyPath ?? operation.path
@@ -18256,6 +18274,7 @@ export class PatchSyncEngine {
                 if (i > 0) pathKey += '\u0000';
                 pathKey += typeof seg === 'number' ? `#${seg}` : `$${seg}`;
             }
+            const overlapPrefixes = buildOverlapPrefixes(applyPath);
             const finalValue =
                 operation.op === 'remove'
                     ? undefined
@@ -18279,7 +18298,9 @@ export class PatchSyncEngine {
                 operation.op === 'remove' ||
                 isSnapshotOp
             ) {
-                lastSlotIndexByPathKey.set(pathKey, slots.length);
+                const slotIdx = slots.length;
+                lastSlotIndexByPathKey.set(pathKey, slotIdx);
+                recordSlotOverlap(overlapPrefixes, slotIdx);
                 slots.push({
                     pathKey,
                     applyPath,
@@ -18297,10 +18318,21 @@ export class PatchSyncEngine {
             let mergeIndex = -1;
             if (priorIndex !== undefined && slots[priorIndex].coalesceable) {
                 let blocked = false;
-                for (let i = slots.length - 1; i > priorIndex; i -= 1) {
-                    if (pathsOverlap(slots[i].applyPath, applyPath)) {
-                        blocked = true;
-                        break;
+                const fullOverlapKey =
+                    overlapPrefixes[overlapPrefixes.length - 1];
+                const lastDescendant =
+                    lastDescendantSlotByPrefixKey.get(fullOverlapKey);
+                if (lastDescendant !== undefined && lastDescendant > priorIndex)
+                    blocked = true;
+                if (!blocked) {
+                    for (let i = 0; i < overlapPrefixes.length; i += 1) {
+                        const lastExact = lastExactSlotByOverlapKey.get(
+                            overlapPrefixes[i]
+                        );
+                        if (lastExact !== undefined && lastExact > priorIndex) {
+                            blocked = true;
+                            break;
+                        }
                     }
                 }
                 if (!blocked) mergeIndex = priorIndex;
@@ -18309,7 +18341,9 @@ export class PatchSyncEngine {
                 slots[mergeIndex].last = operation;
                 slots[mergeIndex].finalValue = finalValue;
             } else {
-                lastSlotIndexByPathKey.set(pathKey, slots.length);
+                const slotIdx = slots.length;
+                lastSlotIndexByPathKey.set(pathKey, slotIdx);
+                recordSlotOverlap(overlapPrefixes, slotIdx);
                 slots.push({
                     pathKey,
                     applyPath,

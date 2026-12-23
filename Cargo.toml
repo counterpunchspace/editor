@@ -12,6 +12,26 @@ lto = true
 codegen-units = 1
 strip = true
 
+# CW-12: Speed up hot compile/patch crates while keeping the rest of the
+# WASM bundle size-optimized at opt-level = "s".
+[profile.release.package.fontbe]
+opt-level = 3
+
+[profile.release.package.fontir]
+opt-level = 3
+
+[profile.release.package.write-fonts]
+opt-level = 3
+
+[profile.release.package.read-fonts]
+opt-level = 3
+
+[profile.release.package.kurbo]
+opt-level = 3
+
+[profile.release.package.babelfont-fontc-web]
+opt-level = 3
+
 # Fast incremental dev profile: keeps dependencies (fontc, harfrust, babelfont,
 # yrs, skrifa) optimized at opt-level 2 while compiling workspace crates
 # incrementally without LTO (~5–10s per edit instead of ~60–95s).

@@ -402,18 +402,24 @@ struct CachedGlyphPatchSignature {
     outline_width_fp: u64,
 }
 
-/// CW-9: Accumulated committed changes applied to `SHARED_ACTIVE_FONT` since
-/// `LAST_COMPILED_TTF_CACHE` was last built or spliced.
+/// CW-9 / CW-13: Accumulated committed changes applied to `SHARED_ACTIVE_FONT`
+/// since `LAST_COMPILED_TTF_CACHE` was last built or spliced.
 #[derive(Default, Clone, Debug)]
 struct CommittedTtfDirtyDelta {
     /// `FONT_CACHE_EPOCH` that this delta has reconciled up to.
     reconciled_epoch: u64,
-    /// In-subset source glyph names whose outlines or widths changed.
+    /// In-subset source glyph names whose outlines, widths, or closed exported
+    /// component refs changed.
     dirty_outline_glyphs: HashSet<SmolStr>,
     /// True if kerning-only metadata changed (`GPOS` splice needed).
     kerning_changed: bool,
     /// True if any in-subset glyph's `codepoints` changed (`cmap` splice needed).
     codepoints_changed: bool,
+    /// CW-13: True if any in-subset glyph's `anchors` changed (`GPOS` splice needed).
+    anchors_changed: bool,
+    /// CW-13: In-subset source glyph names whose `codepoints` or `anchors` changed
+    /// (so `glyph_signatures` can be updated incrementally on fast-patch hit).
+    dirty_meta_glyphs: HashSet<SmolStr>,
     /// True if an ineligible change occurred (forces full `fontc` fallback).
     ineligible: bool,
 }
@@ -539,7 +545,7 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
             hash_f64_canonical(anchor.y, &mut anchors_hasher);
         }
 
-        // Outline + width fingerprint (and per-layer component reference sequence in struct_hasher)
+        // Outline + width fingerprint (including component references and transforms)
         hash_f32_canonical(layer.width, &mut outline_hasher);
         layer.shapes.len().hash(&mut outline_hasher);
         for shape in &layer.shapes {
@@ -556,7 +562,6 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
                     }
                 }
                 babelfont::Shape::Component(c) => {
-                    c.reference.hash(&mut struct_hasher);
                     1u8.hash(&mut outline_hasher);
                     c.reference.hash(&mut outline_hasher);
                     for coeff in c.transform.as_affine().as_coeffs() {
@@ -9857,7 +9862,9 @@ fn reconcile_in_subset_compiled_ttf_delta(
                 false
             } else {
                 let mut new_dirty_outlines: Vec<SmolStr> = Vec::new();
+                let mut new_dirty_meta: Vec<SmolStr> = Vec::new();
                 let mut any_codepoints_changed = false;
+                let mut any_anchors_changed = false;
                 let mut all_ok = true;
 
                 for name in changed_glyphs {
@@ -9877,7 +9884,6 @@ fn reconcile_in_subset_compiled_ttf_delta(
                         || old_sig.category != new_sig.category
                         || old_sig.production_name != new_sig.production_name
                         || old_sig.metric_left != new_sig.metric_left
-                        || old_sig.component_refs != new_sig.component_refs
                         || old_sig.has_component_axes
                         || new_sig.has_component_axes
                         || old_sig.has_smart_component_axes
@@ -9887,10 +9893,35 @@ fn reconcile_in_subset_compiled_ttf_delta(
                         || old_sig.has_compile_filter_attrs
                         || new_sig.has_compile_filter_attrs
                         || old_sig.layer_structure_fp != new_sig.layer_structure_fp
-                        || old_sig.anchors_fp != new_sig.anchors_fp
                     {
                         all_ok = false;
                         break;
+                    }
+                    // CW-13(B): Allow closed exported component swaps/adds/removes
+                    // whenever the glyph is exported and every ref in
+                    // `new_sig.component_refs` is already exported and present in
+                    // `entry.name_to_gid` (matching CW-304).
+                    let comp_refs_changed = old_sig.component_refs != new_sig.component_refs;
+                    if comp_refs_changed {
+                        let closed_exported_swap = old_sig.exported
+                            && new_sig.exported
+                            && new_sig.component_refs.iter().all(|ref_name| {
+                                let Some(ref_glyph) = shared.get_glyph(ref_name.as_str()) else {
+                                    return false;
+                                };
+                                if !ref_glyph.exported {
+                                    return false;
+                                }
+                                entry.name_to_gid.contains_key(ref_name.as_str())
+                                    || ref_glyph
+                                        .production_name
+                                        .as_deref()
+                                        .is_some_and(|pn| entry.name_to_gid.contains_key(pn))
+                            });
+                        if !closed_exported_swap {
+                            all_ok = false;
+                            break;
+                        }
                     }
                     let cp_changed = old_sig.codepoints != new_sig.codepoints;
                     if cp_changed {
@@ -9900,7 +9931,16 @@ fn reconcile_in_subset_compiled_ttf_delta(
                         }
                         any_codepoints_changed = true;
                     }
-                    if old_sig.outline_width_fp != new_sig.outline_width_fp {
+                    // CW-13(C): Record anchor edits for GPOS splice instead of
+                    // invalidating `LAST_COMPILED_TTF_CACHE`.
+                    let anchors_changed = old_sig.anchors_fp != new_sig.anchors_fp;
+                    if anchors_changed {
+                        any_anchors_changed = true;
+                    }
+                    if cp_changed || anchors_changed {
+                        new_dirty_meta.push(SmolStr::new(name.as_str()));
+                    }
+                    if comp_refs_changed || old_sig.outline_width_fp != new_sig.outline_width_fp {
                         new_dirty_outlines.push(SmolStr::new(name.as_str()));
                     }
                 }
@@ -9917,7 +9957,11 @@ fn reconcile_in_subset_compiled_ttf_delta(
                     for g in new_dirty_outlines {
                         delta.dirty_outline_glyphs.insert(g);
                     }
+                    for g in new_dirty_meta {
+                        delta.dirty_meta_glyphs.insert(g);
+                    }
                     delta.codepoints_changed |= any_codepoints_changed;
+                    delta.anchors_changed |= any_anchors_changed;
                     delta.dirty_outline_glyphs.len() <= 32
                 } else {
                     false
@@ -15869,11 +15913,10 @@ fn try_committed_fast_ttf_patch(
         patched_ttf = Some(spliced);
     }
 
-    // 2. Kerning-only GPOS splice.
-    if delta.kerning_changed
-        && !compilation_options.skip_features
-        && !compilation_options.skip_kerning
-    {
+    // 2. Kerning / anchor GPOS (and GDEF) splice.
+    let need_gpos_splice = !compilation_options.skip_features
+        && ((delta.kerning_changed && !compilation_options.skip_kerning) || delta.anchors_changed);
+    if need_gpos_splice {
         let (owned, _) = take_or_build_filtered_base_font_owned(
             prepared_subset_key,
             current_filter_epoch,
@@ -15881,8 +15924,8 @@ fn try_committed_fast_ttf_patch(
             compilation_options,
             closure_subset,
         )?;
-        let prepared = prepare_kerning_gpos_font(&owned, &[], compilation_options);
-        drop(owned);
+        let keep_anchors = delta.anchors_changed || font_has_exported_anchors(&owned);
+        let prepared = prepare_gpos_font_owned(owned, keep_anchors, &[], compilation_options);
         let Some((gpos_font, gpos_opts)) = prepared else {
             return Ok(None);
         };
@@ -15941,13 +15984,63 @@ fn try_committed_fast_ttf_patch(
         Some(bytes) => Arc::new(bytes),
         None => Arc::clone(&base_ttf),
     };
-    store_last_compiled_ttf_with_overlay_arc(
-        prepared_subset_key,
-        current_cache_epoch,
-        compilation_options,
-        Arc::clone(&result_arc),
-        CompiledTtfOverlayKind::Clean,
-    );
+    // CW-13(A): Update `LAST_COMPILED_TTF_CACHE` in place instead of calling
+    // `store_last_compiled_ttf_with_overlay_arc` (avoids re-parsing
+    // `extract_ttf_glyph_order`, rebuilding `name_to_gid`, and re-hashing
+    // every glyph in the subset).
+    let mut updated_sigs: Vec<(SmolStr, CachedGlyphPatchSignature)> =
+        Vec::with_capacity(delta.dirty_outline_glyphs.len() + delta.dirty_meta_glyphs.len());
+    for name in delta.dirty_outline_glyphs.iter().chain(
+        delta
+            .dirty_meta_glyphs
+            .iter()
+            .filter(|n| !delta.dirty_outline_glyphs.contains(*n)),
+    ) {
+        if let Some(g) = shared.get_glyph(name.as_str()) {
+            updated_sigs.push((name.clone(), compute_glyph_patch_signature(g)));
+        }
+    }
+    let new_ttf_hash = if !Arc::ptr_eq(&result_arc, &base_ttf) {
+        Some(fnv1a_32_bytes(result_arc.as_slice()))
+    } else {
+        None
+    };
+    let updated_in_place = {
+        let mut guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+        if let Some(ref mut entry) = *guard {
+            if entry.subset_key.as_str() == prepared_subset_key
+                && entry.options_compile_fp == options_fp
+                && matches!(entry.overlay, CompiledTtfOverlayKind::Clean)
+                && entry.committed_patch_state.is_some()
+            {
+                entry.ttf_bytes = Arc::clone(&result_arc);
+                if let Some(h) = new_ttf_hash {
+                    entry.ttf_hash = h;
+                }
+                entry.base_font_cache_epoch = current_cache_epoch;
+                if let Some(ref mut state) = entry.committed_patch_state {
+                    for (name, sig) in updated_sigs {
+                        state.glyph_signatures.insert(name, sig);
+                    }
+                    state.pending_delta = None;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !updated_in_place {
+        store_last_compiled_ttf_with_overlay_arc(
+            prepared_subset_key,
+            current_cache_epoch,
+            compilation_options,
+            Arc::clone(&result_arc),
+            CompiledTtfOverlayKind::Clean,
+        );
+    }
     #[cfg(test)]
     LAST_COMMITTED_COMPILE_USED_FAST_PATCH.store(true, Ordering::Relaxed);
     perf_mark(&format!(
@@ -39240,10 +39333,18 @@ mod tests {
             let (_, refs) = entry.glyph_topology.get("comp").unwrap();
             assert_eq!(refs, &vec![SmolStr::new_static("b")]);
         }
-        assert!(
-            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
-            "CW-304: in-subset component swap must still invalidate LAST_COMPILED_TTF_CACHE"
-        );
+        {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            let delta = guard
+                .as_ref()
+                .and_then(|e| e.committed_patch_state.as_ref())
+                .and_then(|s| s.pending_delta.as_ref())
+                .expect("CW-13: closed exported component swap must keep LAST_COMPILED_TTF_CACHE with pending_delta");
+            assert!(
+                delta.dirty_outline_glyphs.contains("comp"),
+                "CW-13: closed exported component swap must mark comp dirty"
+            );
+        }
 
         // 2. Swap comp's component to "off_target" (NOT in glyph_topology):
         //    MUST invalidate SUBSET_HEADER_CACHE and bump SUBSET_FEATURES_EPOCH!
@@ -39736,7 +39837,7 @@ mod tests {
             "CW-9: spliced GPOS must match full fontc GPOS"
         );
 
-        // 2. Anchor edit on "a" (mark-positioning glyph) -> must fall back to full fontc.
+        // 2. Anchor edit on "a" (mark-positioning glyph) -> CW-13 uses GPOS fast_ttf_patch!
         assert!(crate::model_bridge::doc_set_path_json(
             h,
             r#"["glyphs",1,"layers",0,"anchors",0,"x"]"#,
@@ -39745,16 +39846,33 @@ mod tests {
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
         sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            let delta = guard
+                .as_ref()
+                .and_then(|e| e.committed_patch_state.as_ref())
+                .and_then(|s| s.pending_delta.as_ref())
+                .expect("CW-13: anchor edit must record pending_delta on LAST_COMPILED_TTF_CACHE");
+            assert!(delta.anchors_changed);
+        }
+        let anchor_patched = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
         assert!(
-            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
-            "CW-9: anchor edit must invalidate LAST_COMPILED_TTF_CACHE"
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-13: anchor edit must use committed GPOS splice fast path"
         );
-        let _closed_anchor =
-            prime_layout_closure_cache("cw9-fb-anchor", r#"["a","b","acutecomb"]"#).unwrap();
-        let _after_anchor = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
-        assert!(
-            !LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
-            "CW-9: anchor edit must fall back to full fontc"
+        invalidate_last_compiled_ttf();
+        let anchor_full = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+        assert_eq!(
+            FontRef::new(&anchor_patched)
+                .unwrap()
+                .table_data(tag_gpos)
+                .map(|d| d.as_bytes().to_vec()),
+            FontRef::new(&anchor_full)
+                .unwrap()
+                .table_data(tag_gpos)
+                .map(|d| d.as_bytes().to_vec()),
+            "CW-13: anchor-spliced GPOS must match full fontc GPOS"
         );
 
         // 3. Free drawing addition on "a" -> must fall back to full fontc.
@@ -39810,6 +39928,464 @@ mod tests {
         );
         let _after_axis = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
         assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        assert!(crate::model_bridge::doc_close(h));
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw13_closed_exported_component_swap_fast_patch_matches_full_fontc() {
+        use read_fonts::{FontRef, TableProvider};
+        use skrifa::prelude::{LocationRef, Size};
+        use skrifa::MetadataProvider;
+
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        reset_ydoc_set();
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "axes": [{
+                "name": {"dflt": "Weight"},
+                "tag": "wght",
+                "min": 100.0,
+                "default": 100.0,
+                "max": 900.0
+            }],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Thin"},
+                    "location": {"wght": 100.0},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                },
+                {
+                    "id": "M2",
+                    "name": {"dflt": "Black"},
+                    "location": {"wght": 900.0},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                }
+            ],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        {"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []},
+                        {"id": "M2", "width": 600.0, "master": {"type": "DefaultForMaster", "master": "M2"}, "shapes": []}
+                    ]
+                },
+                {
+                    "name": "a",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [97],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 40.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 460.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 460.0, "y": 500.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 40.0, "y": 500.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        },
+                        {
+                            "id": "M2",
+                            "width": 620.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 20.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 600.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 600.0, "y": 540.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 20.0, "y": 540.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        }
+                    ]
+                },
+                {
+                    "name": "b",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [98],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 540.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 60.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 480.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 480.0, "y": 700.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 60.0, "y": 700.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        },
+                        {
+                            "id": "M2",
+                            "width": 680.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 30.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 650.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 650.0, "y": 730.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 30.0, "y": 730.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        }
+                    ]
+                },
+                {
+                    "name": "comp",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [99],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [{
+                                "reference": "a",
+                                "transform": {"translation": [10.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "order": "Glyphs"}
+                            }]
+                        },
+                        {
+                            "id": "M2",
+                            "width": 620.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "shapes": [{
+                                "reference": "a",
+                                "transform": {"translation": [20.0, 10.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "order": "Glyphs"}
+                            }]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("cw13-comp-1", r#"["a","b","comp"]"#).unwrap();
+        let opts = CompilationOptions::default();
+        let _initial_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        // Capture glyph_order Arc pointer to verify CW-13(A) updates LAST_COMPILED_TTF_CACHE in place.
+        let initial_glyph_order_arc = {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            Arc::clone(&guard.as_ref().unwrap().glyph_order)
+        };
+
+        // Swap comp's component from "a" -> "b" in both stations + update width.
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",3,"layers",0,"shapes",0,"reference"]"#,
+            r#""b""#.to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",3,"layers",1,"shapes",0,"reference"]"#,
+            r#""b""#.to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",3,"layers",0,"width"]"#,
+            "540".to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",3,"layers",1,"width"]"#,
+            "680".to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["comp"]"#, false)
+            .unwrap();
+        sync_shared_font_on_worker(r#"["comp"]"#, false, Some(false), None, None).unwrap();
+
+        let patched_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-13: closed exported component swap must use committed fast_ttf_patch"
+        );
+        {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            let entry = guard.as_ref().unwrap();
+            assert!(
+                Arc::ptr_eq(&entry.glyph_order, &initial_glyph_order_arc),
+                "CW-13(A): fast-patch hit must update LAST_COMPILED_TTF_CACHE in place without rebuilding glyph_order"
+            );
+            let state = entry.committed_patch_state.as_ref().unwrap();
+            assert!(state.pending_delta.is_none());
+            assert_eq!(
+                state.glyph_signatures.get("comp").unwrap().component_refs,
+                vec![SmolStr::new_static("b")]
+            );
+        }
+
+        // Compare glyf/gvar/hmtx/HVAR across wght=100, 500, 900 against full fontc::generate_font.
+        invalidate_last_compiled_ttf();
+        let full_ttf = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        let patched_font = FontRef::new(&patched_ttf).unwrap();
+        let full_font = FontRef::new(&full_ttf).unwrap();
+        let num_glyphs = full_font.maxp().unwrap().num_glyphs();
+        assert_eq!(patched_font.maxp().unwrap().num_glyphs(), num_glyphs);
+
+        let patched_outlines = patched_font.outline_glyphs();
+        let full_outlines = full_font.outline_glyphs();
+        for wght in [100.0f32, 500.0, 900.0] {
+            let p_loc = patched_font.axes().location([("wght", wght)]);
+            let f_loc = full_font.axes().location([("wght", wght)]);
+            let p_metrics =
+                patched_font.glyph_metrics(Size::unscaled(), LocationRef::new(p_loc.coords()));
+            let f_metrics =
+                full_font.glyph_metrics(Size::unscaled(), LocationRef::new(f_loc.coords()));
+            for gid in 0..num_glyphs {
+                let gid_sk = skrifa::GlyphId::new(gid as u32);
+                assert_eq!(
+                    p_metrics.advance_width(gid_sk),
+                    f_metrics.advance_width(gid_sk),
+                    "CW-13: component swap advance width mismatch at gid={gid}, wght={wght}"
+                );
+                let mut p_pen = SvgPathPen::default();
+                let mut f_pen = SvgPathPen::default();
+                let p_settings = skrifa::outline::DrawSettings::unhinted(
+                    Size::unscaled(),
+                    LocationRef::new(p_loc.coords()),
+                );
+                let f_settings = skrifa::outline::DrawSettings::unhinted(
+                    Size::unscaled(),
+                    LocationRef::new(f_loc.coords()),
+                );
+                if let Some(og) = patched_outlines.get(gid_sk) {
+                    og.draw(p_settings, &mut p_pen).unwrap();
+                }
+                if let Some(og) = full_outlines.get(gid_sk) {
+                    og.draw(f_settings, &mut f_pen).unwrap();
+                }
+                assert_eq!(
+                    p_pen.0, f_pen.0,
+                    "CW-13: component swap outline mismatch at gid={gid}, wght={wght}"
+                );
+            }
+        }
+
+        assert!(crate::model_bridge::doc_close(h));
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw13_anchor_move_gpos_splice_matches_full_fontc() {
+        use read_fonts::FontRef;
+
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        reset_ydoc_set();
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "axes": [{
+                "name": {"dflt": "Weight"},
+                "tag": "wght",
+                "min": 100.0,
+                "default": 100.0,
+                "max": 900.0
+            }],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Thin"},
+                    "location": {"wght": 100.0},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                },
+                {
+                    "id": "M2",
+                    "name": {"dflt": "Black"},
+                    "location": {"wght": 900.0},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                }
+            ],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        {"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []},
+                        {"id": "M2", "width": 600.0, "master": {"type": "DefaultForMaster", "master": "M2"}, "shapes": []}
+                    ]
+                },
+                {
+                    "name": "a",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [97],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "anchors": [{"name": "top", "x": 250.0, "y": 540.0}],
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 40.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 460.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 460.0, "y": 500.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 40.0, "y": 500.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        },
+                        {
+                            "id": "M2",
+                            "width": 620.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "anchors": [{"name": "top", "x": 310.0, "y": 560.0}],
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 20.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 600.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 600.0, "y": 540.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 20.0, "y": 540.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        }
+                    ]
+                },
+                {
+                    "name": "acutecomb",
+                    "category": "Mark",
+                    "exported": true,
+                    "codepoints": [769],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 0.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "anchors": [{"name": "_top", "x": 50.0, "y": 540.0}],
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 20.0, "y": 580.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 90.0, "y": 580.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 120.0, "y": 720.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 50.0, "y": 720.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        },
+                        {
+                            "id": "M2",
+                            "width": 0.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "anchors": [{"name": "_top", "x": 60.0, "y": 560.0}],
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 10.0, "y": 600.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 110.0, "y": 600.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 140.0, "y": 750.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 40.0, "y": 750.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("cw13-anchor-1", r#"["a","acutecomb"]"#).unwrap();
+        let opts = CompilationOptions::default();
+        let _initial_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        // 1. Move "top" anchor on "a" across both stations.
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",0,"anchors",0,"x"]"#,
+            "295".to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",1,"anchors",0,"y"]"#,
+            "610".to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+
+        let patched1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-13: anchor move on base glyph must use committed GPOS splice fast path"
+        );
+
+        // 2. Immediately follow up by moving "_top" anchor on "acutecomb" to verify
+        //    incremental glyph_signatures update across consecutive fast-patch hits.
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",2,"layers",0,"anchors",0,"x"]"#,
+            "85".to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["acutecomb"]"#, false)
+            .unwrap();
+        sync_shared_font_on_worker(r#"["acutecomb"]"#, false, Some(false), None, None).unwrap();
+
+        let patched2 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-13: consecutive anchor move on mark glyph must also use committed GPOS splice fast path"
+        );
+        assert_ne!(patched1.as_slice(), patched2.as_slice());
+
+        // Compare final GPOS and GDEF tables byte-for-byte against full fontc::generate_font.
+        invalidate_last_compiled_ttf();
+        let full_ttf = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        let patched_ref = FontRef::new(&patched2).unwrap();
+        let full_ref = FontRef::new(&full_ttf).unwrap();
+        for tag_bytes in [b"GPOS", b"GDEF"] {
+            let tag = read_fonts::types::Tag::new(tag_bytes);
+            assert_eq!(
+                patched_ref.table_data(tag).map(|d| d.as_bytes().to_vec()),
+                full_ref.table_data(tag).map(|d| d.as_bytes().to_vec()),
+                "CW-13: anchor-spliced {} table must match full fontc byte-for-byte",
+                tag
+            );
+        }
 
         assert!(crate::model_bridge::doc_close(h));
         reset_ydoc_set();

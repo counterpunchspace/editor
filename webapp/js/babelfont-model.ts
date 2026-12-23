@@ -3255,6 +3255,7 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
             const drawing = getDrawingForSelectableObject(this);
             const shapeIdx = getPathIndex(path, 'shapes');
             const addr =
+                !bridge?.inTransaction &&
                 nodeId &&
                 shapesIndex >= 0 &&
                 shapeIdx !== null &&
@@ -3345,6 +3346,7 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                         this.data[axis] = oldCoord;
                         throw error;
                     }
+                    drawing?.invalidateLayoutCache();
                     recomputeMetricsKeysForSelectableObject(this);
                 };
                 if (
@@ -6003,7 +6005,9 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
         ) {
             return;
         }
+        const bridge = getPatchSyncEngine();
         const addr =
+            !bridge?.inTransaction &&
             drawing &&
             suppressModelRecordingDepth === 0 &&
             suppressMetricsKeyRecomputeDepth === 0 &&
@@ -6038,6 +6042,7 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
         }
         this._setDataProp(axis, value);
         drawing?.invalidateLayoutCache();
+        recomputeMetricsKeysForSelectableObject(this);
     }
     get x(): number {
         return this.data.x;
