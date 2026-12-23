@@ -849,7 +849,13 @@ class CloudSession:
             auth_error_label="Counterpunch cloud asset delete auth failed",
         )
 
-    def push_shard_update(self, shard_id: str, update_bytes: bytes) -> dict[str, object]:
+    def push_shard_update(
+        self,
+        shard_id: str,
+        update_bytes: bytes,
+        *,
+        glyph_meta: dict[str, object] | None = None,
+    ) -> dict[str, object]:
         """Push one incremental Yjs v1 update to `POST /room/:id/shards/:path/live`.
 
         Oversized updates (> MAX_YJS_PACKET_BYTES - 1024) are automatically split
@@ -889,6 +895,7 @@ class CloudSession:
                     part_index=part_index,
                     part_total=part_total,
                     base_txn_id=base_txn_id,
+                    glyph_meta=glyph_meta,
                 )
                 self._inflight_multipart[mp_key] = (base_txn_id, part_hashes, part_index + 1)
             self._inflight_multipart.pop(mp_key, None)
@@ -898,7 +905,7 @@ class CloudSession:
             self._inflight_multipart.pop(key, None)
         for key in [k for k in self._inflight_push_seq if k[0] == shard_id and k[2] > 1]:
             self._inflight_push_seq.pop(key, None)
-        return self._push_single_shard_update(shard_id, update_bytes)
+        return self._push_single_shard_update(shard_id, update_bytes, glyph_meta=glyph_meta)
 
     def _push_single_shard_update(
         self,
@@ -908,6 +915,7 @@ class CloudSession:
         part_index: int = 0,
         part_total: int = 1,
         base_txn_id: str | None = None,
+        glyph_meta: dict[str, object] | None = None,
     ) -> dict[str, object]:
         """Push one sized Yjs v1 update to `POST /room/:id/shards/:path/live`."""
         self._ensure_fresh_room_token()
@@ -934,8 +942,33 @@ class CloudSession:
             else root_txn_id
         )
         is_glyph_shard = shard_id.startswith("glyph:")
+        glyph_name: str | None = None
+        changed_layer_ids: list[str] = []
+        root_changed = True
+        if is_glyph_shard and isinstance(glyph_meta, dict):
+            raw_name = glyph_meta.get("glyph_name")
+            raw_layers = glyph_meta.get("changed_layer_ids")
+            if isinstance(raw_name, str) and raw_name:
+                glyph_name = raw_name
+            if isinstance(raw_layers, list):
+                changed_layer_ids = [
+                    str(lid) for lid in raw_layers if isinstance(lid, str) and lid
+                ]
+            root_changed = bool(glyph_meta.get("root_changed", True))
+
+        use_layer_scoped_meta = (
+            is_glyph_shard
+            and not root_changed
+            and glyph_name is not None
+            and len(changed_layer_ids) > 0
+        )
+
         changes: list[dict[str, object]] = []
-        if not is_glyph_shard:
+        if is_glyph_shard:
+            if use_layer_scoped_meta:
+                for lid in changed_layer_ids:
+                    changes.append({"path": f"glyphs.{glyph_name}:layers.{lid}", "op": "set"})
+        else:
             if shard_id == "features":
                 changes.append({"path": "features", "op": "set"})
             elif shard_id.startswith("kerning:"):
@@ -963,14 +996,18 @@ class CloudSession:
             "editType": "outline" if is_glyph_shard else "font",
             "editSource": "counterpunch-py",
             "compileChangeSource": "remote",
-            "changedGlyphNames": [],
-            "changedLayerIds": [],
+            "changedGlyphNames": [glyph_name] if use_layer_scoped_meta and glyph_name else [],
+            "changedLayerIds": list(changed_layer_ids) if use_layer_scoped_meta else [],
             "workerReplayTargets": [],
             "historyItemId": root_txn_id,
             "historyAction": "edit",
-            "undoScope": "glyph" if is_glyph_shard else "font",
+            "undoScope": (
+                "layer"
+                if use_layer_scoped_meta and len(changed_layer_ids) == 1
+                else ("glyph" if is_glyph_shard else "font")
+            ),
         }
-        if is_glyph_shard:
+        if is_glyph_shard and not use_layer_scoped_meta:
             metadata["allGlyphsChanged"] = True
         envelope: dict[str, object] = {
             "schemaVersion": 1,

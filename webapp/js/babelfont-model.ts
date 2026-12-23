@@ -5688,7 +5688,8 @@ export class Component extends SelectableArrayElementBase<
         const comp = this;
         const guardTranslation = () => {
             if (!comp.automaticAlignment) return;
-            const glyphName = getDrawingForSelectableObject(comp)?.parent?.name;
+            const glyphName =
+                getDrawingForSelectableObject(comp)?.parent()?.name;
             const inGlyph = glyphName ? ` in “${glyphName}”` : '';
             throw new Error(
                 `Cannot manually move automatically aligned component “${comp.reference}”${inGlyph}. Move the matching anchor on the base or mark glyph instead, or set component.automaticAlignment = false first.`
@@ -5740,7 +5741,7 @@ export class Component extends SelectableArrayElementBase<
                     METRIC_UPDATE_EPSILON
             ) {
                 const glyphName =
-                    getDrawingForSelectableObject(this)?.parent?.name;
+                    getDrawingForSelectableObject(this)?.parent()?.name;
                 const inGlyph = glyphName ? ` in “${glyphName}”` : '';
                 throw new Error(
                     `Cannot manually move automatically aligned component “${this.reference}”${inGlyph}. Move the matching anchor on the base or mark glyph instead, or set component.automaticAlignment = false first.`

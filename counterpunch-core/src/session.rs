@@ -324,6 +324,20 @@ impl SessionArena {
         &mut self,
         handle: FontHandle,
     ) -> CoreResult<Vec<(String, Vec<u8>)>> {
+        let updates = self.export_cloud_push_updates_with_meta(handle)?;
+        Ok(updates
+            .into_iter()
+            .map(|u| (u.shard_id, u.update_bytes))
+            .collect())
+    }
+
+    /// CT-6: Like `export_cloud_push_updates`, returning per-glyph-shard
+    /// layer/root mutation metadata alongside each Yjs v1 diff.
+    #[cfg(feature = "ydoc")]
+    pub fn export_cloud_push_updates_with_meta(
+        &mut self,
+        handle: FontHandle,
+    ) -> CoreResult<Vec<crate::ydoc::CloudPushShardUpdate>> {
         let (report, font, has_pending) = {
             let slot = self.slot(handle)?;
             if slot.options.read_only {
@@ -350,7 +364,7 @@ impl SessionArena {
 
         let slot = self.slot_mut_unchecked(handle)?;
         let state = slot.cloud_state.as_mut().unwrap();
-        state.encode_push_updates(&font, &dirty_glyphs, &removed_glyphs, core_dirty)
+        state.encode_push_updates_with_meta(&font, &dirty_glyphs, &removed_glyphs, core_dirty)
     }
 
     /// Mark pending local cloud edits as pushed (re-bases the CoW layer so

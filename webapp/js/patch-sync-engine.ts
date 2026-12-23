@@ -13725,6 +13725,13 @@ export class PatchSyncEngine {
                         parts
                     );
             }
+            const wholeDocumentTouchBefore =
+                options?.fromCollaborator &&
+                wholeDocumentGlyphEntries.length > 0 &&
+                resolvedDocumentId.startsWith('glyph:') &&
+                !createdGlyphRollback
+                    ? this._readCatchUpDescription(resolvedDocumentId)
+                    : null;
             try {
                 didChange = applyUpdatesWithIntegrity(
                     targetDoc,
@@ -13788,13 +13795,107 @@ export class PatchSyncEngine {
             this._bindAppliedGlyphDocument(resolvedDocumentId);
             this._renameWholeDocumentGlyphEntries(wholeDocumentGlyphEntries);
             if (options?.fromCollaborator) {
-                const collabTouchEntries = effectiveRemoteEntries.filter(
-                    (entry) =>
-                        !entry.compileChangeSource ||
-                        !NON_UNDO_COMPILE_CHANGE_SOURCES.has(
-                            entry.compileChangeSource
+                let narrowedWholeDocEntries: ChangeLogEntry[] | null = null;
+                if (wholeDocumentTouchBefore?.kind === 'glyph') {
+                    const afterDesc =
+                        this._readCatchUpDescription(resolvedDocumentId);
+                    const beforeRoot = {
+                        glyphs: [wholeDocumentTouchBefore.snapshot]
+                    };
+                    const afterRoot = {
+                        glyphs:
+                            afterDesc?.kind === 'glyph'
+                                ? [afterDesc.snapshot]
+                                : []
+                    };
+                    const timestamp = Date.now();
+                    const historyItemId = `whole-doc-touch-${resolvedDocumentId}-${timestamp}`;
+                    const diffedEntries = diffFontDataToPatchPairs(
+                        beforeRoot,
+                        afterRoot
+                    ).flatMap(({ forward, inverse }) => {
+                        const path = forward.path;
+                        if (
+                            path[0] === GLYPH_REVISIONS_KEY ||
+                            path[0] === FONT_DEPS_ENTRY_PATH ||
+                            path[0] === 'glyphOrder'
                         )
-                );
+                            return [];
+                        const glyphName =
+                            path[0] === 'glyphs' && path.length >= 2
+                                ? String(path[1])
+                                : null;
+                        const drawingId =
+                            glyphName &&
+                            path[2] === 'layers' &&
+                            path.length >= 4
+                                ? String(path[3])
+                                : null;
+                        return [
+                            this._createSyntheticLogEntry({
+                                timestamp,
+                                windowId: 'remote',
+                                transactionLabel: 'Collaborator edit',
+                                historyItemId,
+                                op:
+                                    forward.op === 'replace'
+                                        ? 'set'
+                                        : forward.op,
+                                undoScope: drawingId
+                                    ? 'layer'
+                                    : glyphName
+                                      ? 'glyph'
+                                      : 'font',
+                                path: joinPathWithGlyphSeparator(path),
+                                oldValue:
+                                    inverse.op === 'remove'
+                                        ? undefined
+                                        : inverse.value,
+                                newValue:
+                                    forward.op === 'remove'
+                                        ? undefined
+                                        : forward.value
+                            })
+                        ];
+                    });
+                    const allDrawingScoped =
+                        diffedEntries.length > 0 &&
+                        diffedEntries.every((entry) => {
+                            const segs = historyPathSegments(
+                                String(entry.path || '')
+                            );
+                            return (
+                                segs.length >= 4 &&
+                                segs[0] === 'glyphs' &&
+                                segs[2] === 'layers' &&
+                                Boolean(segs[3])
+                            );
+                        });
+                    if (allDrawingScoped) {
+                        narrowedWholeDocEntries = diffedEntries;
+                    }
+                }
+                const isUndoRelevant = (entry: ChangeLogEntry) =>
+                    !entry.compileChangeSource ||
+                    !NON_UNDO_COMPILE_CHANGE_SOURCES.has(
+                        entry.compileChangeSource
+                    );
+                const eligibleDescribedEntries =
+                    describedEntries.filter(isUndoRelevant);
+                const eligibleWholeDocEntries = wholeDocumentGlyphEntries
+                    .map(({ entry }) => entry)
+                    .filter(isUndoRelevant);
+                const collabTouchEntries =
+                    narrowedWholeDocEntries &&
+                    eligibleWholeDocEntries.length > 0
+                        ? [
+                              ...eligibleDescribedEntries,
+                              ...narrowedWholeDocEntries
+                          ]
+                        : [
+                              ...eligibleDescribedEntries,
+                              ...eligibleWholeDocEntries
+                          ];
                 if (collabTouchEntries.length > 0) {
                     this._noteCollaboratorTouches(
                         collabTouchEntries.flatMap(conflictTouchPathsForEntry),

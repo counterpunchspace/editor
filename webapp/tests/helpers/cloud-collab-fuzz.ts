@@ -3814,7 +3814,9 @@ async function applyExtendedFuzzEdit(
                                 const [x, y] = transform.translation ?? [0, 0];
                                 component.transform = {
                                     ...transform,
-                                    translation: [x + step.dx, y + step.dy],
+                                    translation: component.automaticAlignment
+                                        ? [x, y]
+                                        : [x + step.dx, y + step.dy],
                                     scale: [
                                         step.scale,
                                         step.scaleY ?? step.scale

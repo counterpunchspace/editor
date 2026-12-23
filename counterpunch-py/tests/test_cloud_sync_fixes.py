@@ -1415,3 +1415,267 @@ def test_ct5_save_to_cloud_does_not_corrupt_state_on_failure_and_attaches_on_suc
         font._backend._closed = True
     finally:
         font.close()
+
+
+def test_ct6_layer_scoped_glyph_push_envelope_and_fallback() -> None:
+    """CT-6: Single-layer glyph edits (including automatic composite cascade) emit
+    layer-scoped changes without allGlyphsChanged; root/fallback edits keep allGlyphsChanged."""
+    font_json = json.dumps(
+        {
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01T00:00:00Z",
+            "axes": [
+                {
+                    "name": {"dflt": "Weight"},
+                    "tag": "wght",
+                    "min": 400.0,
+                    "default": 400.0,
+                    "max": 700.0,
+                }
+            ],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Regular"},
+                    "location": {"wght": 400.0},
+                    "metrics": {"Ascender": 800, "Descender": -200},
+                    "kerning": {},
+                    "guides": [],
+                },
+                {
+                    "id": "M2",
+                    "name": {"dflt": "Bold"},
+                    "location": {"wght": 700.0},
+                    "metrics": {"Ascender": 800, "Descender": -200},
+                    "kerning": {},
+                    "guides": [],
+                },
+            ],
+            "instances": [],
+            "glyphs": [
+                {
+                    "name": "l",
+                    "exported": True,
+                    "category": "Base",
+                    "codepoints": [108],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 250,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [
+                                {
+                                    "closed": True,
+                                    "nodes": [
+                                        {"x": 40, "y": 0, "nodetype": "Line", "smooth": False},
+                                        {"x": 210, "y": 0, "nodetype": "Line", "smooth": False},
+                                        {"x": 210, "y": 700, "nodetype": "Line", "smooth": False},
+                                        {"x": 40, "y": 700, "nodetype": "Line", "smooth": False},
+                                    ],
+                                }
+                            ],
+                            "anchors": [],
+                            "guides": [],
+                        },
+                        {
+                            "id": "M2",
+                            "width": 300,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "shapes": [
+                                {
+                                    "closed": True,
+                                    "nodes": [
+                                        {"x": 30, "y": 0, "nodetype": "Line", "smooth": False},
+                                        {"x": 270, "y": 0, "nodetype": "Line", "smooth": False},
+                                        {"x": 270, "y": 700, "nodetype": "Line", "smooth": False},
+                                        {"x": 30, "y": 700, "nodetype": "Line", "smooth": False},
+                                    ],
+                                }
+                            ],
+                            "anchors": [],
+                            "guides": [],
+                        },
+                    ],
+                },
+                {
+                    "name": "idotless",
+                    "exported": True,
+                    "category": "Base",
+                    "codepoints": [305],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 250,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [
+                                {
+                                    "reference": "l",
+                                    "transform": {
+                                        "translation": [0.0, 0.0],
+                                        "rotation": 0.0,
+                                        "scale": [1.0, 1.0],
+                                        "skew": [0.0, 0.0],
+                                        "t_center": [0.0, 0.0],
+                                    },
+                                    "format_specific": {
+                                        "com.schriftgestalt.Glyphs.alignment": 1,
+                                    },
+                                }
+                            ],
+                            "anchors": [],
+                            "guides": [],
+                        },
+                        {
+                            "id": "M2",
+                            "width": 300,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "shapes": [
+                                {
+                                    "reference": "l",
+                                    "transform": {
+                                        "translation": [0.0, 0.0],
+                                        "rotation": 0.0,
+                                        "scale": [1.0, 1.0],
+                                        "skew": [0.0, 0.0],
+                                        "t_center": [0.0, 0.0],
+                                    },
+                                    "format_specific": {
+                                        "com.schriftgestalt.Glyphs.alignment": 1,
+                                    },
+                                }
+                            ],
+                            "anchors": [],
+                            "guides": [],
+                        },
+                    ],
+                },
+            ],
+            "features": {"classes": {}, "prefixes": {}, "features": []},
+            "names": {"family_name": {"dflt": "CT6Cascade"}},
+        }
+    )
+
+    seed_font = cp.Font.from_json_string(font_json)
+    try:
+        seed_shards = [
+            (sid, bytes(raw))
+            for sid, raw in _core.export_cloud_seed_document_set(seed_font._handle, False)
+        ]
+    finally:
+        seed_font.close()
+
+    font = cp.Font.from_cloud_snapshot(seed_shards)
+    try:
+        session = CloudSession(
+            asset_id="asset-ct6",
+            api_token="api-tok",
+            api_url="https://counterpunch.space",
+            read_only=False,
+            room_token="room-tok",
+            room_url="https://rooms.counterpunch.space/r/asset-ct6",
+            room_token_acquired_at=time.monotonic(),
+        )
+        font._cloud_context = {"session": session, "read_only": False}
+
+        posted: list[tuple[str, dict[str, Any]]] = []
+
+        class FakeResp:
+            headers: dict[str, str] = {}
+
+            def __init__(self, body: bytes = b'{"ok": true}') -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> FakeResp:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                pass
+
+        def fake_urlopen(req: Any, **kwargs: Any) -> FakeResp:
+            if req.full_url.endswith("/live") and req.get_method() == "POST":
+                body = json.loads(req.data.decode("utf-8"))
+                posted.append((req.full_url, body))
+                return FakeResp(b'{"ok": true}')
+            return FakeResp(_encode_cpk1({}))
+
+        # 1. Edit l/M1 width -> cascades to idotless/M1 only (M2 untouched on both)
+        font.glyphs["l"].drawings[0].width = 285
+        with (
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            patch.object(session, "fetch_shard_updates", return_value=[]),
+        ):
+            font.push()
+
+        glyph_envelopes: dict[str, dict[str, Any]] = {}
+        for _url, body in posted:
+            env = body["collaborationMessages"][0]
+            names = env["metadata"]["changedGlyphNames"]
+            if names:
+                glyph_envelopes[names[0]] = env
+
+        assert set(glyph_envelopes.keys()) == {"l", "idotless"}
+        for gname in ("l", "idotless"):
+            env = glyph_envelopes[gname]
+            assert env["changes"] == [{"path": f"glyphs.{gname}:layers.M1", "op": "set"}]
+            assert env["metadata"]["changedGlyphNames"] == [gname]
+            assert env["metadata"]["changedLayerIds"] == ["M1"]
+            assert env["metadata"]["undoScope"] == "layer"
+            assert "allGlyphsChanged" not in env["metadata"]
+
+        # 2. Edit both M1 and M2 on l -> both layers reported, undoScope == "glyph", no allGlyphsChanged
+        posted.clear()
+        font.glyphs["l"].drawings[0].width = 295
+        font.glyphs["l"].drawings[1].width = 345
+        with (
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            patch.object(session, "fetch_shard_updates", return_value=[]),
+        ):
+            font.push()
+
+        l_env = next(
+            body["collaborationMessages"][0]
+            for _url, body in posted
+            if body["collaborationMessages"][0]["metadata"]["changedGlyphNames"] == ["l"]
+        )
+        assert l_env["changes"] == [
+            {"path": "glyphs.l:layers.M1", "op": "set"},
+            {"path": "glyphs.l:layers.M2", "op": "set"},
+        ]
+        assert l_env["metadata"]["changedLayerIds"] == ["M1", "M2"]
+        assert l_env["metadata"]["undoScope"] == "glyph"
+        assert "allGlyphsChanged" not in l_env["metadata"]
+
+        # 3. Edit glyph root field (codepoints) -> root_changed=True -> keeps allGlyphsChanged=True
+        posted.clear()
+        font.glyphs["idotless"].codepoints.append(0xE001)
+        with (
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            patch.object(session, "fetch_shard_updates", return_value=[]),
+        ):
+            font.push()
+
+        glyph_posts = [
+            body["collaborationMessages"][0]
+            for url, body in posted
+            if "/shards/glyph/" in url
+        ]
+        assert len(glyph_posts) == 1
+        assert glyph_posts[0]["changes"] == []
+        assert glyph_posts[0]["metadata"]["allGlyphsChanged"] is True
+        assert glyph_posts[0]["metadata"]["undoScope"] == "glyph"
+
+        # 4. Direct push_shard_update without glyph_meta falls back to allGlyphsChanged=True
+        posted.clear()
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            session.push_shard_update("glyph:g-fallback", b"\x00")
+        assert len(posted) == 1
+        fb_env = posted[0][1]["collaborationMessages"][0]
+        assert fb_env["changes"] == []
+        assert fb_env["metadata"]["allGlyphsChanged"] is True
+        assert fb_env["metadata"]["undoScope"] == "glyph"
+    finally:
+        font.close()

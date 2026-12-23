@@ -1994,6 +1994,7 @@ class Font(_ModelBase):
 
     def push(self) -> dict[str, Any]:
         """Push dirty local shards to the connected Counterpunch Cloud room."""
+        import inspect
         from counterpunch import _core
 
         if not self._cloud_context or "session" not in self._cloud_context:
@@ -2001,9 +2002,22 @@ class Font(_ModelBase):
         if self._cloud_context.get("read_only"):
             raise PermissionError("Cannot push changes from a read-only cloud font")
         session = self._cloud_context["session"]
+        accepts_glyph_meta = False
+        try:
+            sig = inspect.signature(session.push_shard_update)
+            accepts_glyph_meta = "glyph_meta" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_glyph_meta = False
         pushed: list[str] = []
-        for shard_id, raw_update in _core.export_cloud_push_updates(self._handle):
-            session.push_shard_update(shard_id, bytes(raw_update))
+        for shard_id, raw_update, glyph_meta in _core.export_cloud_push_updates_with_meta(
+            self._handle
+        ):
+            if accepts_glyph_meta and glyph_meta is not None:
+                session.push_shard_update(shard_id, bytes(raw_update), glyph_meta=glyph_meta)
+            else:
+                session.push_shard_update(shard_id, bytes(raw_update))
             _core.commit_cloud_push_shard(self._handle, shard_id)
             pushed.append(shard_id)
         _core.commit_cloud_push(self._handle)

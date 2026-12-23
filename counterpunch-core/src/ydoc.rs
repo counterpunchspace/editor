@@ -209,6 +209,33 @@ fn parse_room_layout_from_doc<T: ReadTxn>(txn: &T) -> Option<RoomLayout> {
 
 // ── Live Cloud Room State (Bidirectional yrs Engine) ────────────────────────
 
+/// Per-glyph-shard mutation summary captured during `stage_local_edits` /
+/// `encode_push_updates` so cloud push envelopes can advertise exact layer-level
+/// changes instead of falling back to `allGlyphsChanged: true` (CT-6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlyphShardPushMeta {
+    pub glyph_name: String,
+    pub changed_layer_ids: Vec<String>,
+    pub root_changed: bool,
+}
+
+/// One incremental Yjs v1 shard diff plus optional glyph-level mutation metadata
+/// (populated for `glyph:*` shards).
+#[derive(Debug, Clone)]
+pub struct CloudPushShardUpdate {
+    pub shard_id: String,
+    pub update_bytes: Vec<u8>,
+    pub glyph_meta: Option<GlyphShardPushMeta>,
+}
+
+/// Result of syncing a single glyph JSON into its `yrs::Map`, reporting which
+/// drawing/layer IDs actually mutated and whether any glyph-root field changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlyphSyncReport {
+    pub changed_layer_ids: Vec<String>,
+    pub root_changed: bool,
+}
+
 /// Persistent per-font cloud room state holding live `yrs::Doc` shards so
 /// Counterpunch Python can hydrate, receive concurrent remote updates, and
 /// encode minimal incremental Yjs v1 diffs on `font.push()`.
@@ -221,6 +248,9 @@ pub struct CloudRoomState {
     /// Keeps `font.push()` retry-safe and ensures CT-15 rebase migration only
     /// reports keys actually modified locally (ignoring historical deletions).
     pending_base_sv: HashMap<String, yrs::Snapshot>,
+    /// CT-6: Accumulated per-glyph-shard layer/root mutation metadata for
+    /// uncommitted `glyph:*` shards so retries preserve exact layer scopes.
+    pending_glyph_push_meta: HashMap<String, GlyphShardPushMeta>,
 }
 
 impl CloudRoomState {
@@ -299,6 +329,7 @@ impl CloudRoomState {
             glyph_name_to_shard: HashMap::new(),
             room_layout,
             pending_base_sv: HashMap::new(),
+            pending_glyph_push_meta: HashMap::new(),
         };
         let font = state.hydrate_font()?;
         Ok((state, font))
@@ -680,6 +711,7 @@ impl CloudRoomState {
             glyph_name_to_shard,
             room_layout: Some(layout),
             pending_base_sv: HashMap::new(),
+            pending_glyph_push_meta: HashMap::new(),
         };
         Ok((Some(state), shards))
     }
@@ -850,6 +882,7 @@ impl CloudRoomState {
     /// Clear uncommitted push state after the server has accepted every shard.
     pub fn commit_push(&mut self) {
         self.pending_base_sv.clear();
+        self.pending_glyph_push_meta.clear();
     }
 
     /// CT-159: Clear uncommitted push state for a single shard right after the
@@ -857,6 +890,7 @@ impl CloudRoomState {
     /// already-accepted shards.
     pub fn commit_push_shard(&mut self, shard_id: &str) {
         self.pending_base_sv.remove(shard_id);
+        self.pending_glyph_push_meta.remove(shard_id);
     }
 
     /// Re-hydrate a `babelfont::Font` from the current live `yrs::Doc` shards.
@@ -1135,6 +1169,7 @@ impl CloudRoomState {
             if let Some(shard_id) = self.glyph_name_to_shard.remove(name) {
                 self.docs.remove(&shard_id);
                 self.pending_base_sv.remove(&shard_id);
+                self.pending_glyph_push_meta.remove(&shard_id);
                 if let Some(gid) = shard_id.strip_prefix("glyph:") {
                     removed_shard_ids.push(gid.to_string());
                 }
@@ -1171,15 +1206,37 @@ impl CloudRoomState {
             }
 
             let glyph_gid = shard_id.strip_prefix("glyph:").map(str::to_string);
-            self.mutate_shard_tracked(shard_id, true, |txn| {
+            let mut sync_report = GlyphSyncReport::default();
+            let mutated = self.mutate_shard_tracked(shard_id.clone(), true, |txn| {
                 let glyph_map = txn.get_or_insert_map("glyph");
                 if is_new {
                     if let Some(gid) = glyph_gid.as_deref() {
                         glyph_map.insert(txn, "id", Any::String(gid.into()));
                     }
                 }
-                sync_glyph_json_into_ymap(txn, &glyph_map, &glyph_json)
+                sync_report = sync_glyph_json_into_ymap_tracked(txn, &glyph_map, &glyph_json)?;
+                if is_new {
+                    sync_report.root_changed = true;
+                }
+                Ok(())
             })?;
+            if mutated {
+                let entry = self
+                    .pending_glyph_push_meta
+                    .entry(shard_id)
+                    .or_insert_with(|| GlyphShardPushMeta {
+                        glyph_name: glyph_name.clone(),
+                        changed_layer_ids: Vec::new(),
+                        root_changed: false,
+                    });
+                entry.glyph_name = glyph_name;
+                entry.root_changed |= sync_report.root_changed;
+                for lid in sync_report.changed_layer_ids {
+                    if !entry.changed_layer_ids.contains(&lid) {
+                        entry.changed_layer_ids.push(lid);
+                    }
+                }
+            }
         }
 
         // CT-26: Reconcile catalog metadata for added & modified glyphs (even when `touched_core` is false).
@@ -1306,13 +1363,13 @@ impl CloudRoomState {
 
     /// CW-240: Snapshot `doc_id` before running `f` inside a mutable transaction
     /// and record `before_snap` in `pending_base_sv` whenever the transaction
-    /// produced new blocks or deletions.
+    /// produced new blocks or deletions. Returns `true` if the shard mutated.
     fn mutate_shard_tracked<F>(
         &mut self,
         doc_id: String,
         create_if_missing: bool,
         f: F,
-    ) -> CoreResult<()>
+    ) -> CoreResult<bool>
     where
         F: FnOnce(&mut TransactionMut<'_>) -> CoreResult<()>,
     {
@@ -1320,7 +1377,7 @@ impl CloudRoomState {
             self.docs.entry(doc_id.clone()).or_insert_with(Doc::new)
         } else {
             let Some(doc) = self.docs.get_mut(&doc_id) else {
-                return Ok(());
+                return Ok(false);
             };
             doc
         };
@@ -1330,10 +1387,11 @@ impl CloudRoomState {
             f(&mut txn)?;
             !txn.delete_set().is_empty()
         };
-        if had_deletes || doc.transact().state_vector() != before_snap.state_map {
+        let mutated = had_deletes || doc.transact().state_vector() != before_snap.state_map;
+        if mutated {
             self.pending_base_sv.entry(doc_id).or_insert(before_snap);
         }
-        Ok(())
+        Ok(mutated)
     }
 
     /// Encode minimal incremental Yjs v1 updates (`encode_diff_v1`) for every
@@ -1347,6 +1405,24 @@ impl CloudRoomState {
         removed_glyphs: &[String],
         core_dirty: bool,
     ) -> CoreResult<Vec<(String, Vec<u8>)>> {
+        let updates =
+            self.encode_push_updates_with_meta(font, dirty_glyphs, removed_glyphs, core_dirty)?;
+        Ok(updates
+            .into_iter()
+            .map(|u| (u.shard_id, u.update_bytes))
+            .collect())
+    }
+
+    /// CT-6: Like `encode_push_updates`, but also returns per-glyph-shard
+    /// layer/root mutation metadata so cloud push envelopes can advertise exact
+    /// layer-scoped changes instead of `allGlyphsChanged: true`.
+    pub fn encode_push_updates_with_meta(
+        &mut self,
+        font: &Font,
+        dirty_glyphs: &[String],
+        removed_glyphs: &[String],
+        core_dirty: bool,
+    ) -> CoreResult<Vec<CloudPushShardUpdate>> {
         self.stage_local_edits(font, dirty_glyphs, removed_glyphs, core_dirty)?;
 
         // Emit diffs for every shard with uncommitted mutations relative to its
@@ -1372,7 +1448,7 @@ impl CloudRoomState {
                 .cmp(&push_shard_phase(b))
                 .then_with(|| a.cmp(b))
         });
-        let mut out: Vec<(String, Vec<u8>)> = Vec::with_capacity(pending_keys.len());
+        let mut out: Vec<CloudPushShardUpdate> = Vec::with_capacity(pending_keys.len());
         for shard_id in pending_keys {
             let Some(base_snap) = self.pending_base_sv.get(&shard_id) else {
                 continue;
@@ -1387,7 +1463,12 @@ impl CloudRoomState {
             let txn = doc.transact();
             let diff = txn.encode_diff_v1(&base_snap.state_map);
             if !diff.is_empty() {
-                out.push((shard_id, diff));
+                let glyph_meta = self.pending_glyph_push_meta.get(&shard_id).cloned();
+                out.push(CloudPushShardUpdate {
+                    shard_id,
+                    update_bytes: diff,
+                    glyph_meta,
+                });
             }
         }
 
@@ -1905,9 +1986,20 @@ pub fn sync_glyph_json_into_ymap(
     glyph_map: &MapRef,
     glyph_json: &JsonValue,
 ) -> CoreResult<()> {
+    sync_glyph_json_into_ymap_tracked(txn, glyph_map, glyph_json).map(|_| ())
+}
+
+pub fn sync_glyph_json_into_ymap_tracked(
+    txn: &mut TransactionMut<'_>,
+    glyph_map: &MapRef,
+    glyph_json: &JsonValue,
+) -> CoreResult<GlyphSyncReport> {
     let Some(obj) = glyph_json.as_object() else {
         return Err(CoreError::Hydration("Glyph JSON is not an object".into()));
     };
+
+    let sv_root_before = txn.state_vector();
+    let ds_root_before = txn.delete_set().clone();
 
     // Scalar fields
     for key in ["name", "category", "exported"] {
@@ -1953,8 +2045,12 @@ pub fn sync_glyph_json_into_ymap(
 
     // Layers map + layerOrder array
     let layers_map = get_or_insert_child_map(txn, glyph_map, "layers");
+    let mut root_changed =
+        txn.state_vector() != sv_root_before || *txn.delete_set() != ds_root_before;
+
     let mut desired_layer_ids: Vec<String> = Vec::new();
     let mut desired_layer_set: HashSet<String> = HashSet::new();
+    let mut changed_layer_ids: Vec<String> = Vec::new();
 
     if let Some(JsonValue::Array(layers)) = obj.get("layers") {
         for layer_val in layers {
@@ -1970,18 +2066,38 @@ pub fn sync_glyph_json_into_ymap(
             desired_layer_ids.push(lid.clone());
             desired_layer_set.insert(lid.clone());
 
+            let existed = layers_map.get(txn, lid.as_str()).is_some();
+            let sv_layer_before = txn.state_vector();
+            let ds_layer_before = txn.delete_set().clone();
             let drawing_map = get_or_insert_child_map(txn, &layers_map, &lid);
             sync_drawing_json_into_ymap(txn, &drawing_map, &lid, lobj)?;
+            let layer_changed = !existed
+                || txn.state_vector() != sv_layer_before
+                || *txn.delete_set() != ds_layer_before;
+            if layer_changed {
+                changed_layer_ids.push(lid);
+            }
+            if !existed {
+                root_changed = true;
+            }
         }
     }
 
+    let sv_tail_before = txn.state_vector();
+    let ds_tail_before = txn.delete_set().clone();
     // Remove deleted layers
     retain_ymap_keys(txn, &layers_map, |k| desired_layer_set.contains(k));
 
     // Update `layerOrder` in place (CT-25)
     diff_yarray_strings(txn, glyph_map, "layerOrder", &desired_layer_ids);
+    if txn.state_vector() != sv_tail_before || *txn.delete_set() != ds_tail_before {
+        root_changed = true;
+    }
 
-    Ok(())
+    Ok(GlyphSyncReport {
+        changed_layer_ids,
+        root_changed,
+    })
 }
 
 pub fn sync_drawing_json_into_ymap(
@@ -5831,6 +5947,162 @@ pub fn reconstruct_shapes_from_geometry(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ct6_encode_push_updates_with_meta_tracks_layer_and_root_changes() {
+        use crate::ydoc::{CloudRoomState, GlyphShardPushMeta};
+        use babelfont::Font;
+        let font_json = json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01T00:00:00Z",
+            "axes": [
+                {
+                    "name": {"dflt": "Weight"},
+                    "tag": "wght",
+                    "min": 400.0,
+                    "default": 400.0,
+                    "max": 700.0
+                }
+            ],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Regular"},
+                    "location": {"wght": 400.0},
+                    "metrics": {"Ascender": 800, "Descender": -200},
+                    "kerning": {},
+                    "guides": []
+                },
+                {
+                    "id": "M2",
+                    "name": {"dflt": "Bold"},
+                    "location": {"wght": 700.0},
+                    "metrics": {"Ascender": 800, "Descender": -200},
+                    "kerning": {},
+                    "guides": []
+                }
+            ],
+            "instances": [],
+            "glyphs": [
+                {
+                    "name": "idotless",
+                    "exported": true,
+                    "category": "Base",
+                    "codepoints": [305],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 250.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [],
+                            "anchors": [],
+                            "guides": []
+                        },
+                        {
+                            "id": "M2",
+                            "width": 300.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "shapes": [],
+                            "anchors": [],
+                            "guides": []
+                        }
+                    ]
+                }
+            ],
+            "features": {"classes": {}, "prefixes": {}, "features": []},
+            "names": {"family_name": {"dflt": "CT6Test"}}
+        });
+
+        let mut font: Font = serde_json::from_value(font_json).unwrap();
+        let (mut state, _shards) = CloudRoomState::seed_from_font(&font, None).unwrap();
+
+        // 1. Edit only M1 width -> changed_layer_ids == ["M1"], root_changed == false
+        font.glyphs.get_mut("idotless").unwrap().layers[0].width = 280.0;
+        let updates = state
+            .encode_push_updates_with_meta(&font, &["idotless".to_string()], &[], false)
+            .unwrap();
+        let g_upd = updates
+            .iter()
+            .find(|u| u.shard_id.starts_with("glyph:"))
+            .expect("expected glyph shard update");
+        assert_eq!(
+            g_upd.glyph_meta,
+            Some(GlyphShardPushMeta {
+                glyph_name: "idotless".to_string(),
+                changed_layer_ids: vec!["M1".to_string()],
+                root_changed: false,
+            })
+        );
+
+        // Retry before commit_push must preserve the exact same glyph_meta
+        let retry_updates = state
+            .encode_push_updates_with_meta(&font, &["idotless".to_string()], &[], false)
+            .unwrap();
+        let g_retry = retry_updates
+            .iter()
+            .find(|u| u.shard_id.starts_with("glyph:"))
+            .expect("expected glyph shard update on retry");
+        assert_eq!(g_retry.glyph_meta, g_upd.glyph_meta);
+
+        // Commit push clears pending meta
+        state.commit_push();
+
+        // 2. Edit both M1 and M2 -> changed_layer_ids == ["M1", "M2"], root_changed == false
+        {
+            let g = font.glyphs.get_mut("idotless").unwrap();
+            g.layers[0].width = 290.0;
+            g.layers[1].width = 340.0;
+        }
+        let both_updates = state
+            .encode_push_updates_with_meta(&font, &["idotless".to_string()], &[], false)
+            .unwrap();
+        let g_both = both_updates
+            .iter()
+            .find(|u| u.shard_id.starts_with("glyph:"))
+            .expect("expected glyph shard update for both layers");
+        assert_eq!(
+            g_both.glyph_meta,
+            Some(GlyphShardPushMeta {
+                glyph_name: "idotless".to_string(),
+                changed_layer_ids: vec!["M1".to_string(), "M2".to_string()],
+                root_changed: false,
+            })
+        );
+        state.commit_push();
+
+        // 3. Edit glyph-root field (codepoints) -> root_changed == true
+        font.glyphs
+            .get_mut("idotless")
+            .unwrap()
+            .codepoints
+            .push(0xE001);
+        let root_updates = state
+            .encode_push_updates_with_meta(&font, &["idotless".to_string()], &[], false)
+            .unwrap();
+        let g_root = root_updates
+            .iter()
+            .find(|u| u.shard_id.starts_with("glyph:"))
+            .expect("expected glyph shard update for root change");
+        let meta = g_root.glyph_meta.as_ref().expect("glyph_meta present");
+        assert_eq!(meta.glyph_name, "idotless");
+        assert!(meta.root_changed);
+        assert!(meta.changed_layer_ids.is_empty());
+        state.commit_push();
+
+        // 4. Delete a layer -> root_changed == true
+        font.glyphs.get_mut("idotless").unwrap().layers.pop();
+        let del_updates = state
+            .encode_push_updates_with_meta(&font, &["idotless".to_string()], &[], false)
+            .unwrap();
+        let g_del = del_updates
+            .iter()
+            .find(|u| u.shard_id.starts_with("glyph:"))
+            .expect("expected glyph shard update for deleted layer");
+        let del_meta = g_del.glyph_meta.as_ref().expect("glyph_meta present");
+        assert_eq!(del_meta.glyph_name, "idotless");
+        assert!(del_meta.root_changed);
+    }
 
     #[test]
     fn cw228_delete_ypath_by_id_numeric_id_deletes_matching_id_not_index() {

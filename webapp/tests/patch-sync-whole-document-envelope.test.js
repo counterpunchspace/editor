@@ -136,6 +136,165 @@ describe('an envelope widened to its whole document', () => {
         sender.destroy();
         receiver.destroy();
     });
+
+    test('CT-6: a remote allGlyphsChanged update that only mutates layers.M1 does not block undo/redo on layers.M2', () => {
+        const makeTwoStationFont = () => ({
+            upm: 1000,
+            version: [1, 0],
+            names: { familyName: 'TwoStations' },
+            axes: [],
+            masters: [
+                { id: 'M1', name: 'Regular', location: {} },
+                { id: 'M2', name: 'Bold', location: {} }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    id: 'id-A',
+                    production_name: null,
+                    category: 'Base',
+                    codepoints: [],
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: []
+                        },
+                        {
+                            id: 'M2',
+                            master: { type: 'DefaultForMaster', master: 'M2' },
+                            width: 600,
+                            shapes: [],
+                            anchors: []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        const sender = new PatchSyncEngine('sender-ct6');
+        const receiver = new PatchSyncEngine('receiver-ct6');
+        sender.initFromJson(makeTwoStationFont());
+        receiver.setFontJson(makeTwoStationFont());
+        receiver.applyDocumentSetState(sender.encodeDocumentSet());
+
+        // Receiver makes a local edit on layers.M2.
+        receiver.getDocView().glyphs[0].layers[1].width = 650;
+        receiver.syncGlyphFromJson(
+            'A',
+            'M2 width edit',
+            undefined,
+            undefined,
+            'M2',
+            undefined,
+            undefined,
+            undefined,
+            'test-sync',
+            null
+        );
+        expect(receiver.canUndo('A', 'M2', null, 'canvas')).toBe(true);
+
+        // Collaborator (sender) edits ONLY layers.M1, delivered as a widened
+        // allGlyphsChanged: true envelope.
+        let captured = null;
+        sender.onLocalUpdate((update, message) => {
+            captured = { update, message };
+        });
+        sender.getDocView().glyphs[0].layers[0].width = 777;
+        sender.syncGlyphFromJson(
+            'A',
+            'M1 width edit',
+            undefined,
+            undefined,
+            'M1',
+            undefined,
+            undefined,
+            undefined,
+            'test-sync',
+            null
+        );
+
+        const docId = sender.documentIdForPath(['glyphs', 'A']);
+        const committed = [];
+        receiver.onCommittedChange((entries) => committed.push(...entries));
+
+        receiver.applyRemoteUpdate(
+            captured.update,
+            undefined,
+            [widen(captured.message)],
+            docId,
+            { captureInUndo: false, fromCollaborator: true }
+        );
+
+        // Committed entry stays whole-glyph so downstream replay targets are intact.
+        expect(committed.some((item) => item.path === 'glyphs.A:')).toBe(true);
+        // Collaborator touches are narrowed to layers.M1, not glyph-wide glyphs.A:.
+        expect(
+            receiver._collaboratorTouches.some((t) => t.path === 'glyphs.A:')
+        ).toBe(false);
+        expect(
+            receiver._collaboratorTouches.some((t) =>
+                String(t.path).startsWith('glyphs.A:layers.M1')
+            )
+        ).toBe(true);
+
+        // Undo and redo on layers.M2 remain unblocked and work cleanly.
+        const undoItem = receiver._resolveUndoHistoryItem('A', 'M2', 'undo');
+        expect(undoItem).toBeTruthy();
+        expect(receiver._getReplayEligibility(undoItem, 'undo')).toBe('ok');
+
+        const undoResult = receiver.undo('A', 'M2', null, 'canvas');
+        expect(undoResult).toBeTruthy();
+        expect(receiver.getDocView().glyphs[0].layers[1].width).toBe(600);
+        expect(receiver.getDocView().glyphs[0].layers[0].width).toBe(777);
+
+        expect(receiver.canRedo('A', 'M2', null, 'canvas')).toBe(true);
+        const redoResult = receiver.redo('A', 'M2', null, 'canvas');
+        expect(redoResult).toBeTruthy();
+        expect(receiver.getDocView().glyphs[0].layers[1].width).toBe(650);
+
+        sender.destroy();
+        receiver.destroy();
+    });
+
+    test('CT-6: falls back to glyph-wide collaborator touch when a glyph-root key changes', () => {
+        const { sender, receiver, senderFont } = pair('ct6-root-fallback');
+        let captured = null;
+        sender.onLocalUpdate((update, message) => {
+            captured = { update, message };
+        });
+        senderFont.glyphs[0].codepoints = [65];
+        sender.syncGlyphFromJson(
+            'A',
+            'Codepoint edit',
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            'test-sync',
+            null
+        );
+
+        receiver.applyRemoteUpdate(
+            captured.update,
+            undefined,
+            [widen(captured.message)],
+            sender.documentIdForPath(['glyphs', 'A']),
+            { captureInUndo: false, fromCollaborator: true }
+        );
+
+        expect(
+            receiver._collaboratorTouches.some((t) => t.path === 'glyphs.A:')
+        ).toBe(true);
+
+        sender.destroy();
+        receiver.destroy();
+    });
 });
 
 describe('document load notifications', () => {

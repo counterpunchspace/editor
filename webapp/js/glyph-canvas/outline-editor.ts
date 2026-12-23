@@ -13824,8 +13824,12 @@ export class OutlineEditor {
                 : decomposedTransform;
             const modelShape =
                 currentDrawingModel?.shapes?.[componentSnapshot.componentIndex];
-            if (modelShape?.isComponent?.())
-                modelShape.asComponent().transform = decomposedTransform;
+            if (modelShape?.isComponent?.()) {
+                const comp = modelShape.asComponent();
+                if (comp.automaticAlignment)
+                    comp._setTransformInternal(decomposedTransform);
+                else comp.transform = decomposedTransform;
+            }
         }
         if (snapshot.components.length > 0) {
             currentDrawingModel?.applyAutomaticCompositionToDrawingData?.(

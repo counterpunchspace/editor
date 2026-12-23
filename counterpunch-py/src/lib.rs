@@ -16,7 +16,7 @@ use counterpunch_core::{CoreError, FontHandle, FontOpenOptions, SessionArena};
 use indexmap::IndexMap;
 use pyo3::exceptions::{PyKeyError, PyPermissionError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict};
 use smol_str::SmolStr;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -181,6 +181,31 @@ fn export_cloud_push_updates<'py>(
         .into_iter()
         .map(|(id, buf)| (id, PyBytes::new(py, &buf)))
         .collect())
+}
+
+#[pyfunction]
+fn export_cloud_push_updates_with_meta<'py>(
+    py: Python<'py>,
+    handle: u32,
+) -> PyResult<Vec<(String, Bound<'py, PyBytes>, Option<Bound<'py, PyDict>>)>> {
+    let updates = lock_arena()
+        .export_cloud_push_updates_with_meta(FontHandle(handle))
+        .map_err(map_err)?;
+    let mut out = Vec::with_capacity(updates.len());
+    for u in updates {
+        let meta_dict = match u.glyph_meta {
+            Some(meta) => {
+                let d = PyDict::new(py);
+                d.set_item("glyph_name", meta.glyph_name)?;
+                d.set_item("changed_layer_ids", meta.changed_layer_ids)?;
+                d.set_item("root_changed", meta.root_changed)?;
+                Some(d)
+            }
+            None => None,
+        };
+        out.push((u.shard_id, PyBytes::new(py, &u.update_bytes), meta_dict));
+    }
+    Ok(out)
 }
 arena_pyfn!(fn commit_cloud_push(handle: u32) -> ());
 arena_pyfn!(fn commit_cloud_push_shard(handle: u32, shard_id: &str) -> ());
@@ -818,6 +843,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cloud_dirty_shard_ids, m)?)?;
     m.add_function(wrap_pyfunction!(apply_cloud_remote_updates, m)?)?;
     m.add_function(wrap_pyfunction!(export_cloud_push_updates, m)?)?;
+    m.add_function(wrap_pyfunction!(export_cloud_push_updates_with_meta, m)?)?;
     m.add_function(wrap_pyfunction!(commit_cloud_push, m)?)?;
     m.add_function(wrap_pyfunction!(commit_cloud_push_shard, m)?)?;
     m.add_function(wrap_pyfunction!(copy_font, m)?)?;
