@@ -381,6 +381,50 @@ pub fn fnv1a_32_bytes(bytes: &[u8]) -> u32 {
     h
 }
 
+/// CW-9: Compact per-glyph signature captured when a `Clean` TTF is stored in
+/// `LAST_COMPILED_TTF_CACHE`, used by `sync_shared_font_on_worker` to classify
+/// committed in-subset edits as fast-patch-eligible (outline/width or codepoints)
+/// vs structural/anchor/filter edits that must fall back to full `fontc`.
+#[derive(Clone, PartialEq, Eq)]
+struct CachedGlyphPatchSignature {
+    exported: bool,
+    category: babelfont::GlyphCategory,
+    production_name: Option<SmolStr>,
+    codepoints: Vec<u32>,
+    metric_left: Option<String>,
+    component_refs: Vec<SmolStr>,
+    has_component_axes: bool,
+    has_smart_component_axes: bool,
+    has_fip001_or_smart_or_var: bool,
+    has_compile_filter_attrs: bool,
+    layer_structure_fp: u64,
+    anchors_fp: u64,
+    outline_width_fp: u64,
+}
+
+/// CW-9: Accumulated committed changes applied to `SHARED_ACTIVE_FONT` since
+/// `LAST_COMPILED_TTF_CACHE` was last built or spliced.
+#[derive(Default, Clone, Debug)]
+struct CommittedTtfDirtyDelta {
+    /// `FONT_CACHE_EPOCH` that this delta has reconciled up to.
+    reconciled_epoch: u64,
+    /// In-subset source glyph names whose outlines or widths changed.
+    dirty_outline_glyphs: HashSet<SmolStr>,
+    /// True if kerning-only metadata changed (`GPOS` splice needed).
+    kerning_changed: bool,
+    /// True if any in-subset glyph's `codepoints` changed (`cmap` splice needed).
+    codepoints_changed: bool,
+    /// True if an ineligible change occurred (forces full `fontc` fallback).
+    ineligible: bool,
+}
+
+/// CW-9: Baseline signatures + pending dirty delta for a `Clean` cached TTF.
+struct CommittedTtfPatchState {
+    non_kerning_header_fp: u64,
+    glyph_signatures: HashMap<SmolStr, CachedGlyphPatchSignature>,
+    pending_delta: Option<CommittedTtfDirtyDelta>,
+}
+
 /// Cached last compiled TTF for surgical binary glyf/gvar/hmtx/HVAR patching (P2).
 struct CompiledTtfCacheEntry {
     subset_key: String,
@@ -391,6 +435,260 @@ struct CompiledTtfCacheEntry {
     ttf_bytes: Arc<Vec<u8>>,
     ttf_hash: u32,
     overlay: CompiledTtfOverlayKind,
+    committed_patch_state: Option<CommittedTtfPatchState>,
+}
+
+#[cfg(test)]
+static LAST_COMMITTED_COMPILE_USED_FAST_PATCH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn hash_f32_canonical<H: Hasher>(val: f32, state: &mut H) {
+    let bits = if val == 0.0 { 0.0f32.to_bits() } else { val.to_bits() };
+    bits.hash(state);
+}
+
+fn hash_f64_canonical<H: Hasher>(val: f64, state: &mut H) {
+    let bits = if val == 0.0 { 0.0f64.to_bits() } else { val.to_bits() };
+    bits.hash(state);
+}
+
+fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSignature {
+    let mut struct_hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut anchors_hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut outline_hasher = std::collections::hash_map::DefaultHasher::new();
+
+    let mut has_fip001_or_smart_or_var = false;
+    let mut has_compile_filter_attrs = false;
+
+    let resting_layers: Vec<&babelfont::Layer> = glyph
+        .layers
+        .iter()
+        .filter(|l| !l.is_background)
+        .collect();
+    resting_layers.len().hash(&mut struct_hasher);
+
+    for layer in &resting_layers {
+        if layer.is_smart_composite()
+            || layer.is_feature_variation()
+            || layer.shapes.iter().any(shape_has_fip001_boolean)
+        {
+            has_fip001_or_smart_or_var = true;
+        }
+        if layer.shapes.iter().any(|s| {
+            matches!(
+                s,
+                babelfont::Shape::Path(p) if counterpunch_core::expand_strokes::path_has_stroke(p)
+            )
+        }) {
+            has_compile_filter_attrs = true;
+        }
+
+        // Layer structural identity (master, free-drawing location, smart location, metrics keys, component list)
+        layer.id.hash(&mut struct_hasher);
+        match &layer.master {
+            babelfont::LayerType::DefaultForMaster(id) => {
+                0u8.hash(&mut struct_hasher);
+                id.hash(&mut struct_hasher);
+            }
+            babelfont::LayerType::AssociatedWithMaster(id) => {
+                1u8.hash(&mut struct_hasher);
+                id.hash(&mut struct_hasher);
+            }
+            babelfont::LayerType::FreeFloating => {
+                2u8.hash(&mut struct_hasher);
+            }
+        }
+        if let Some(loc) = &layer.location {
+            1u8.hash(&mut struct_hasher);
+            let mut entries: Vec<_> = loc.iter().collect();
+            entries.sort_by_key(|(tag, _)| *tag);
+            entries.len().hash(&mut struct_hasher);
+            for (tag, coord) in entries {
+                tag.hash(&mut struct_hasher);
+                hash_f64_canonical(coord.to_f64(), &mut struct_hasher);
+            }
+        } else {
+            0u8.hash(&mut struct_hasher);
+        }
+        {
+            let sloc = &layer.smart_component_location;
+            sloc.len().hash(&mut struct_hasher);
+            let mut entries: Vec<_> = sloc.iter().collect();
+            entries.sort_by_key(|(k, _)| k.as_str());
+            for (k, v) in entries {
+                k.hash(&mut struct_hasher);
+                hash_f64_canonical(v.to_f64(), &mut struct_hasher);
+            }
+        }
+        layer_is_automatic_aligned(layer).hash(&mut struct_hasher);
+        for key in [
+            "com.schriftgestalt.Glyphs.layer.metricLeft",
+            "com.schriftgestalt.Glyphs.layer.metricRight",
+            "com.schriftgestalt.Glyphs.layer.metricWidth",
+            "com.counterpunch.automaticSidebearing",
+        ] {
+            layer
+                .format_specific
+                .get(key)
+                .and_then(|v| serde_json::to_string(v).ok())
+                .hash(&mut struct_hasher);
+        }
+
+        // Anchors fingerprint
+        layer.anchors.len().hash(&mut anchors_hasher);
+        for anchor in &layer.anchors {
+            anchor.name.hash(&mut anchors_hasher);
+            hash_f64_canonical(anchor.x, &mut anchors_hasher);
+            hash_f64_canonical(anchor.y, &mut anchors_hasher);
+        }
+
+        // Outline + width fingerprint (and per-layer component reference sequence in struct_hasher)
+        hash_f32_canonical(layer.width, &mut outline_hasher);
+        layer.shapes.len().hash(&mut outline_hasher);
+        for shape in &layer.shapes {
+            match shape {
+                babelfont::Shape::Path(p) => {
+                    0u8.hash(&mut outline_hasher);
+                    p.closed.hash(&mut outline_hasher);
+                    p.nodes.len().hash(&mut outline_hasher);
+                    for n in &p.nodes {
+                        hash_f64_canonical(n.x, &mut outline_hasher);
+                        hash_f64_canonical(n.y, &mut outline_hasher);
+                        std::mem::discriminant(&n.nodetype).hash(&mut outline_hasher);
+                        n.smooth.hash(&mut outline_hasher);
+                    }
+                }
+                babelfont::Shape::Component(c) => {
+                    c.reference.hash(&mut struct_hasher);
+                    1u8.hash(&mut outline_hasher);
+                    c.reference.hash(&mut outline_hasher);
+                    for coeff in c.transform.as_affine().as_coeffs() {
+                        hash_f64_canonical(coeff, &mut outline_hasher);
+                    }
+                    let mut loc_entries: Vec<_> = c.location.iter().collect();
+                    loc_entries.sort_by_key(|(k, _)| k.as_str());
+                    loc_entries.len().hash(&mut outline_hasher);
+                    for (k, v) in loc_entries {
+                        k.hash(&mut outline_hasher);
+                        hash_f64_canonical(v.to_f64(), &mut outline_hasher);
+                    }
+                }
+                babelfont::Shape::FormatSpecific(fs) => {
+                    has_compile_filter_attrs = true;
+                    2u8.hash(&mut outline_hasher);
+                    serde_json::to_string(fs).ok().hash(&mut outline_hasher);
+                }
+            }
+        }
+    }
+
+    CachedGlyphPatchSignature {
+        exported: glyph.exported,
+        category: glyph.category.clone(),
+        production_name: glyph.production_name.clone(),
+        codepoints: glyph.codepoints.clone(),
+        metric_left: format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY),
+        component_refs: collect_component_refs(glyph),
+        has_component_axes: !glyph.component_axes.is_empty(),
+        has_smart_component_axes: glyph
+            .format_specific
+            .get("com.schriftgestalt.Glyphs.smartComponentAxes")
+            .is_some(),
+        has_fip001_or_smart_or_var,
+        has_compile_filter_attrs,
+        layer_structure_fp: struct_hasher.finish(),
+        anchors_fp: anchors_hasher.finish(),
+        outline_width_fp: outline_hasher.finish(),
+    }
+}
+
+fn compute_non_kerning_header_fp(
+    shared: &counterpunch_core::doc_store::SharedUnifiedFont,
+) -> u64 {
+    let h = shared.header.as_ref();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    h.upm.hash(&mut hasher);
+    h.version.hash(&mut hasher);
+    h.axes.len().hash(&mut hasher);
+    for axis in &h.axes {
+        axis.tag.hash(&mut hasher);
+        serde_json::to_string(axis).ok().hash(&mut hasher);
+    }
+    h.masters.len().hash(&mut hasher);
+    for master in &h.masters {
+        master.id.hash(&mut hasher);
+        serde_json::to_string(&master.location).ok().hash(&mut hasher);
+        serde_json::to_string(&master.metrics).ok().hash(&mut hasher);
+        serde_json::to_string(&master.format_specific)
+            .ok()
+            .hash(&mut hasher);
+    }
+    serde_json::to_string(&h.instances).ok().hash(&mut hasher);
+    serde_json::to_string(&h.features).ok().hash(&mut hasher);
+    serde_json::to_string(&h.names).ok().hash(&mut hasher);
+    serde_json::to_string(&h.date).ok().hash(&mut hasher);
+    h.note.hash(&mut hasher);
+    serde_json::to_string(&h.custom_ot_values)
+        .ok()
+        .hash(&mut hasher);
+    serde_json::to_string(&h.cross_axis_mappings)
+        .ok()
+        .hash(&mut hasher);
+    serde_json::to_string(&h.variation_sequences)
+        .ok()
+        .hash(&mut hasher);
+    serde_json::to_string(&clone_font_format_specific_for_compile(&h.format_specific))
+        .ok()
+        .hash(&mut hasher);
+    shared.glyphs.len().hash(&mut hasher);
+    for g in &shared.glyphs {
+        g.name.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn build_committed_ttf_patch_state_for_subset(
+    subset_key: &str,
+    glyph_order: &[SmolStr],
+) -> Option<CommittedTtfPatchState> {
+    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+    let shared = shared_guard.as_deref()?;
+    let non_kerning_header_fp = compute_non_kerning_header_fp(shared);
+
+    // Prefer `SUBSET_HEADER_CACHE`'s source glyph names (handles production names
+    // when `!dont_use_production_names`) without nesting mutexes (CW-05).
+    let header_retained: Option<Vec<SmolStr>> = {
+        let h_guard = lock_unpoisoned(&SUBSET_HEADER_CACHE);
+        h_guard
+            .as_ref()
+            .filter(|e| e.subset_key == subset_key)
+            .map(|e| e.retained_glyph_names.clone())
+    };
+
+    let mut glyph_signatures: HashMap<SmolStr, CachedGlyphPatchSignature> =
+        HashMap::with_capacity(glyph_order.len());
+    if let Some(retained) = header_retained {
+        for name in retained {
+            if let Some(g) = shared.get_glyph(name.as_str()) {
+                glyph_signatures.insert(g.name.clone(), compute_glyph_patch_signature(g));
+            }
+        }
+    } else {
+        for post_name in glyph_order {
+            if post_name.contains(".VAR.") {
+                continue;
+            }
+            if let Some(g) = shared.get_glyph(post_name.as_str()) {
+                glyph_signatures.insert(g.name.clone(), compute_glyph_patch_signature(g));
+            }
+        }
+    }
+
+    Some(CommittedTtfPatchState {
+        non_kerning_header_fp,
+        glyph_signatures,
+        pending_delta: None,
+    })
 }
 
 fn build_glyph_name_to_gid_map(glyph_order: &[SmolStr]) -> HashMap<SmolStr, u16> {
@@ -2773,7 +3071,6 @@ pub fn sync_shared_font_on_worker(
         let should_clear_outlines = clear_outlines.unwrap_or(true) || shared_guard.is_none();
         clear_subset_and_header_caches();
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
-        invalidate_last_compiled_ttf();
         if should_invalidate_closure {
             invalidate_feature_and_closure_caches();
         }
@@ -2814,11 +3111,31 @@ pub fn sync_shared_font_on_worker(
                 );
             }
         }
-        let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        let prev_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+        let next_epoch = prev_epoch + 1;
         FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
         FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
         rotate_debug_font_caches_for_document_epoch(next_epoch);
         clear_preview_overlay_internal();
+
+        // CW-9: On a pure kerning-only metadata edit (no non-kerning header
+        // changes and no multi-component ligatures in the cached subset), keep
+        // `LAST_COMPILED_TTF_CACHE` warm with `kerning_changed = true` so the
+        // committed compile can splice `GPOS` in < 100ms instead of full `fontc`.
+        let kerning_only_candidate = meta_changed
+            && changed_glyphs.is_empty()
+            && !should_invalidate_closure
+            && !should_clear_outlines
+            && clear_ligature_outlines_only.unwrap_or(false);
+        if kerning_only_candidate {
+            if let Some(shared) = shared_guard.as_deref() {
+                reconcile_kerning_only_compiled_ttf_delta(shared, prev_epoch, next_epoch);
+            } else {
+                invalidate_last_compiled_ttf();
+            }
+        } else {
+            invalidate_last_compiled_ttf();
+        }
 
         return Ok(format!(
             r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{},"layoutClosureCleared":{}}}"#,
@@ -3349,7 +3666,18 @@ pub fn sync_shared_font_on_worker(
             *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
             FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
         }
-        invalidate_last_compiled_ttf();
+        // CW-9: Track eligible committed in-subset delta (outline/width or codepoints)
+        // on `LAST_COMPILED_TTF_CACHE` instead of unconditionally invalidating it.
+        reconcile_in_subset_compiled_ttf_delta(
+            shared,
+            prev_epoch,
+            next_epoch,
+            &changed_glyphs,
+            deleted_glyph,
+            closure_invalidated,
+            subset_cleared,
+            subset_cache_was_warm || header_topology_unchanged,
+        );
         if deleted_glyph {
             invalidate_feature_and_closure_caches();
             layout_closure_cleared = true;
@@ -6103,6 +6431,11 @@ fn store_last_compiled_ttf_with_overlay_arc(
     };
     let name_to_gid = build_glyph_name_to_gid_map(&glyph_order);
     let ttf_hash = fnv1a_32_bytes(ttf_bytes.as_slice());
+    let committed_patch_state = if matches!(overlay, CompiledTtfOverlayKind::Clean) {
+        build_committed_ttf_patch_state_for_subset(subset_key, &glyph_order)
+    } else {
+        None
+    };
     let mut guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
     *guard = None;
     *guard = Some(CompiledTtfCacheEntry {
@@ -6114,6 +6447,7 @@ fn store_last_compiled_ttf_with_overlay_arc(
         ttf_bytes,
         ttf_hash,
         overlay,
+        committed_patch_state,
     });
 }
 
@@ -9387,14 +9721,208 @@ fn reconcile_off_subset_compiled_caches(
         let ttf_touched = touched_names
             .iter()
             .any(|name| entry.name_to_gid.contains_key(name.as_str()));
-        if preserved_subset_key.as_deref() == Some(entry.subset_key.as_str())
-            && entry.base_font_cache_epoch == prev_epoch
-            && !ttf_touched
-        {
-            entry.base_font_cache_epoch = next_epoch;
+        let subset_matches = preserved_subset_key.as_deref() == Some(entry.subset_key.as_str());
+        if subset_matches && !ttf_touched {
+            if let Some(ref mut state) = entry.committed_patch_state {
+                if let Some(ref mut delta) = state.pending_delta {
+                    if !delta.ineligible && delta.reconciled_epoch == prev_epoch {
+                        delta.reconciled_epoch = next_epoch;
+                        return;
+                    }
+                    *ttf_guard = None;
+                    return;
+                }
+            }
+            if entry.base_font_cache_epoch == prev_epoch {
+                entry.base_font_cache_epoch = next_epoch;
+            } else {
+                *ttf_guard = None;
+            }
         } else {
             *ttf_guard = None;
         }
+    }
+}
+
+/// CW-9: Record a pure kerning-only committed edit against `LAST_COMPILED_TTF_CACHE`
+/// when all non-kerning header fields are unchanged and no multi-component ligatures
+/// exist in the cached subset; otherwise invalidate `LAST_COMPILED_TTF_CACHE`.
+fn reconcile_kerning_only_compiled_ttf_delta(
+    shared: &counterpunch_core::doc_store::SharedUnifiedFont,
+    prev_epoch: u64,
+    next_epoch: u64,
+) {
+    if counterpunch_core::inktrap::inktrap_config_from_format_specific(
+        &shared.header.format_specific,
+    )
+    .is_some()
+    {
+        invalidate_last_compiled_ttf();
+        return;
+    }
+    let new_header_fp = compute_non_kerning_header_fp(shared);
+    let mut ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+    let eligible = if let Some(ref mut entry) = *ttf_guard {
+        if !matches!(entry.overlay, CompiledTtfOverlayKind::Clean) {
+            false
+        } else if let Some(ref mut state) = entry.committed_patch_state {
+            let epoch_ok = match state.pending_delta.as_ref() {
+                None => entry.base_font_cache_epoch == prev_epoch,
+                Some(d) => !d.ineligible && d.reconciled_epoch == prev_epoch,
+            };
+            let has_multi_comp_ligature = state.glyph_signatures.keys().any(|name| {
+                shared.get_glyph(name.as_str()).is_some_and(|g| {
+                    g.layers.iter().any(|l| {
+                        !l.is_background
+                            && l.shapes
+                                .iter()
+                                .filter(|s| matches!(s, babelfont::Shape::Component(_)))
+                                .count()
+                                >= 2
+                    })
+                })
+            });
+            if epoch_ok && state.non_kerning_header_fp == new_header_fp && !has_multi_comp_ligature
+            {
+                let delta = state
+                    .pending_delta
+                    .get_or_insert_with(|| CommittedTtfDirtyDelta {
+                        reconciled_epoch: next_epoch,
+                        ..Default::default()
+                    });
+                delta.reconciled_epoch = next_epoch;
+                delta.kerning_changed = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !eligible {
+        *ttf_guard = None;
+    }
+}
+
+/// CW-9: Record eligible committed in-subset glyph edits (outline/width or
+/// codepoints-only) against `LAST_COMPILED_TTF_CACHE`. Any structural, topology,
+/// anchor, component-ref, free-drawing, or compile-filter change invalidates
+/// `LAST_COMPILED_TTF_CACHE` cleanly so the next compile runs full `fontc`.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_in_subset_compiled_ttf_delta(
+    shared: &counterpunch_core::doc_store::SharedUnifiedFont,
+    prev_epoch: u64,
+    next_epoch: u64,
+    changed_glyphs: &[String],
+    deleted_glyph: bool,
+    closure_invalidated: bool,
+    subset_cleared: bool,
+    topology_preserved: bool,
+) {
+    if deleted_glyph
+        || closure_invalidated
+        || subset_cleared
+        || !topology_preserved
+        || counterpunch_core::inktrap::inktrap_config_from_format_specific(
+            &shared.header.format_specific,
+        )
+        .is_some()
+    {
+        invalidate_last_compiled_ttf();
+        return;
+    }
+
+    let mut ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+    let eligible = if let Some(ref mut entry) = *ttf_guard {
+        if !matches!(entry.overlay, CompiledTtfOverlayKind::Clean) {
+            false
+        } else if let Some(ref mut state) = entry.committed_patch_state {
+            let epoch_ok = match state.pending_delta.as_ref() {
+                None => entry.base_font_cache_epoch == prev_epoch,
+                Some(d) => !d.ineligible && d.reconciled_epoch == prev_epoch,
+            };
+            if !epoch_ok {
+                false
+            } else {
+                let mut new_dirty_outlines: Vec<SmolStr> = Vec::new();
+                let mut any_codepoints_changed = false;
+                let mut all_ok = true;
+
+                for name in changed_glyphs {
+                    let Some(old_sig) = state.glyph_signatures.get(name.as_str()) else {
+                        if entry.name_to_gid.contains_key(name.as_str()) {
+                            all_ok = false;
+                            break;
+                        }
+                        continue;
+                    };
+                    let Some(new_glyph) = shared.get_glyph(name.as_str()) else {
+                        all_ok = false;
+                        break;
+                    };
+                    let new_sig = compute_glyph_patch_signature(new_glyph);
+                    if old_sig.exported != new_sig.exported
+                        || old_sig.category != new_sig.category
+                        || old_sig.production_name != new_sig.production_name
+                        || old_sig.metric_left != new_sig.metric_left
+                        || old_sig.component_refs != new_sig.component_refs
+                        || old_sig.has_component_axes
+                        || new_sig.has_component_axes
+                        || old_sig.has_smart_component_axes
+                        || new_sig.has_smart_component_axes
+                        || old_sig.has_fip001_or_smart_or_var
+                        || new_sig.has_fip001_or_smart_or_var
+                        || old_sig.has_compile_filter_attrs
+                        || new_sig.has_compile_filter_attrs
+                        || old_sig.layer_structure_fp != new_sig.layer_structure_fp
+                        || old_sig.anchors_fp != new_sig.anchors_fp
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                    let cp_changed = old_sig.codepoints != new_sig.codepoints;
+                    if cp_changed {
+                        if new_sig.category == babelfont::GlyphCategory::Unknown {
+                            all_ok = false;
+                            break;
+                        }
+                        any_codepoints_changed = true;
+                    }
+                    if old_sig.outline_width_fp != new_sig.outline_width_fp {
+                        new_dirty_outlines.push(SmolStr::new(name.as_str()));
+                    }
+                }
+
+                if all_ok {
+                    let delta =
+                        state
+                            .pending_delta
+                            .get_or_insert_with(|| CommittedTtfDirtyDelta {
+                                reconciled_epoch: next_epoch,
+                                ..Default::default()
+                            });
+                    delta.reconciled_epoch = next_epoch;
+                    for g in new_dirty_outlines {
+                        delta.dirty_outline_glyphs.insert(g);
+                    }
+                    delta.codepoints_changed |= any_codepoints_changed;
+                    delta.dirty_outline_glyphs.len() <= 32
+                } else {
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !eligible {
+        *ttf_guard = None;
     }
 }
 
@@ -15158,10 +15686,275 @@ fn compile_cached_font_from_last_layout_closure_with_options(
     compile_cached_font_from_last_layout_closure_arc(compilation_options).map(Arc::unwrap_or_clone)
 }
 
+/// CW-9: Attempt a surgical committed `fast_ttf_patch` (outlines/widths,
+/// kerning GPOS, and/or cmap) against `LAST_COMPILED_TTF_CACHE` when its
+/// `pending_delta` is eligible and reconciled to `current_cache_epoch`.
+/// Returns `Ok(Some(ttf_arc))` on fast-patch hit, or `Ok(None)` to fall back
+/// cleanly to full `fontc::generate_font`.
+fn try_committed_fast_ttf_patch(
+    prepared_subset_key: &str,
+    current_filter_epoch: u64,
+    current_cache_epoch: u64,
+    compilation_options: &CompilationOptions,
+    closure_subset: &[String],
+) -> Result<Option<Arc<Vec<u8>>>, JsValue> {
+    if compilation_options.skip_outlines {
+        return Ok(None);
+    }
+    let options_fp = options_compile_fingerprint(compilation_options);
+
+    // CW-05: Snapshot cached TTF metadata and drop `LAST_COMPILED_TTF_CACHE`
+    // immediately before touching any other cache or compiling.
+    let cached = {
+        let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+        guard.as_ref().and_then(|entry| {
+            if entry.subset_key.as_str() != prepared_subset_key
+                || !matches!(entry.overlay, CompiledTtfOverlayKind::Clean)
+                || entry.options_compile_fp != options_fp
+            {
+                return None;
+            }
+            let state = entry.committed_patch_state.as_ref()?;
+            let delta = state.pending_delta.as_ref()?;
+            if delta.ineligible || delta.reconciled_epoch != current_cache_epoch {
+                return None;
+            }
+            Some((
+                Arc::clone(&entry.ttf_bytes),
+                Arc::clone(&entry.glyph_order),
+                Arc::clone(&entry.name_to_gid),
+                delta.clone(),
+            ))
+        })
+    };
+    let Some((base_ttf, base_glyph_order, base_name_to_gid, delta)) = cached else {
+        return Ok(None);
+    };
+
+    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+    let Some(shared) = shared_guard.as_deref() else {
+        return Ok(None);
+    };
+    if counterpunch_core::inktrap::inktrap_config_from_format_specific(
+        &shared.header.format_specific,
+    )
+    .is_some()
+    {
+        return Ok(None);
+    }
+    if !can_compile_already_filtered(shared.header.as_ref(), compilation_options) {
+        return Ok(None);
+    }
+
+    let mut patched_ttf: Option<Vec<u8>> = None;
+
+    // 1. Outline / width splice (`glyf` / `loca` / `gvar` / `hmtx` / `HVAR`).
+    if !delta.dirty_outline_glyphs.is_empty() {
+        let dirty_vec: Vec<SmolStr> = delta.dirty_outline_glyphs.iter().cloned().collect();
+        if dirty_vec.len() > 32 {
+            return Ok(None);
+        }
+        let var_suffix_bases = collect_var_suffix_base_names(&base_glyph_order);
+        let mini_pair = match with_fresh_subset_font_cache(prepared_subset_key, |subset_font| {
+            collect_fast_patch_mini_font_from_source(
+                subset_font,
+                &dirty_vec,
+                compilation_options,
+                var_suffix_bases.as_ref(),
+                &[],
+            )
+        }) {
+            Some(Some(pair)) => Some(pair),
+            Some(None) => None,
+            None => {
+                // CW-05: Read retained source glyph names from `SUBSET_HEADER_CACHE`
+                // (if warm) and release the lock before building `mini_font` from `shared`.
+                let source_names: Option<Vec<SmolStr>> = {
+                    let h_guard = lock_unpoisoned(&SUBSET_HEADER_CACHE);
+                    let current_feat_ep = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
+                    warm_subset_header_entry(&h_guard, current_feat_ep, shared.header_revision)
+                        .filter(|e| e.subset_key == prepared_subset_key)
+                        .map(|e| e.retained_glyph_names.clone())
+                };
+                let seed_names: Option<Vec<&str>> = if let Some(ref names) = source_names {
+                    Some(names.iter().map(SmolStr::as_str).collect())
+                } else if compilation_options.dont_use_production_names {
+                    Some(base_glyph_order.iter().map(SmolStr::as_str).collect())
+                } else {
+                    None
+                };
+                if let Some(seeds) = seed_names {
+                    let mut subset_glyphs: Vec<&babelfont::Glyph> = Vec::with_capacity(seeds.len());
+                    let mut seen: HashSet<&str> = HashSet::with_capacity(seeds.len());
+                    let mut stack: Vec<&str> = seeds;
+                    while let Some(name) = stack.pop() {
+                        if !seen.insert(name) {
+                            continue;
+                        }
+                        if let Some(g) = shared.get_glyph(name) {
+                            subset_glyphs.push(g);
+                            for l in &g.layers {
+                                if l.is_background {
+                                    continue;
+                                }
+                                for s in &l.shapes {
+                                    if let babelfont::Shape::Component(c) = s {
+                                        if !seen.contains(c.reference.as_str()) {
+                                            stack.push(c.reference.as_str());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    collect_fast_patch_mini_font_from_glyphs(
+                        shared.header.as_ref(),
+                        subset_glyphs,
+                        |name| shared.get_glyph(name),
+                        &dirty_vec,
+                        compilation_options,
+                        var_suffix_bases.as_ref(),
+                        &[],
+                    )
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some((mut mini_font, expanded_dirty_glyphs)) = mini_pair else {
+            return Ok(None);
+        };
+
+        // Conservative compile-filter guard: bail out if any glyph in `mini_font`
+        // has stroked paths (pen/stroke) or booleans/smart-composites.
+        let has_stroked_path = mini_font.glyphs.iter().any(|g| {
+            g.layers.iter().any(|l| {
+                !l.is_background
+                    && l.shapes.iter().any(|s| {
+                        matches!(
+                            s,
+                            babelfont::Shape::Path(p)
+                                if counterpunch_core::expand_strokes::path_has_stroke(p)
+                        )
+                    })
+            })
+        });
+        if has_stroked_path {
+            return Ok(None);
+        }
+
+        bake_automatic_sidebearing_offsets_in_font(&mut mini_font, &HashSet::new());
+
+        let input_slice = patched_ttf.as_deref().unwrap_or(base_ttf.as_slice());
+        let Some(spliced) = compile_and_splice_mini_font(
+            mini_font,
+            &expanded_dirty_glyphs,
+            compilation_options,
+            input_slice,
+            &base_glyph_order,
+            Some(&base_name_to_gid),
+        ) else {
+            return Ok(None);
+        };
+        patched_ttf = Some(spliced);
+    }
+
+    // 2. Kerning-only GPOS splice.
+    if delta.kerning_changed
+        && !compilation_options.skip_features
+        && !compilation_options.skip_kerning
+    {
+        let (owned, _) = take_or_build_filtered_base_font_owned(
+            prepared_subset_key,
+            current_filter_epoch,
+            current_cache_epoch,
+            compilation_options,
+            closure_subset,
+        )?;
+        let prepared = prepare_kerning_gpos_font(&owned, &[], compilation_options);
+        drop(owned);
+        let Some((gpos_font, gpos_opts)) = prepared else {
+            return Ok(None);
+        };
+        let input_slice = patched_ttf.as_deref().unwrap_or(base_ttf.as_slice());
+        let Some(spliced) =
+            run_gpos_fontc_and_splice(gpos_font, gpos_opts, input_slice, &base_glyph_order)
+        else {
+            return Ok(None);
+        };
+        patched_ttf = Some(spliced);
+    }
+
+    // 3. Codepoints-only cmap splice.
+    if delta.codepoints_changed {
+        let mut prod_name_to_source: Option<HashMap<&str, &babelfont::Glyph>> = None;
+        let mut mappings: Vec<(u32, u16)> = Vec::new();
+        for (gid, post_name) in base_glyph_order.iter().enumerate() {
+            let pname = post_name.as_str();
+            if pname == ".notdef" || pname.contains(".VAR.") {
+                continue;
+            }
+            let glyph = if let Some(g) = shared.get_glyph(pname) {
+                g
+            } else {
+                let map = prod_name_to_source.get_or_insert_with(|| {
+                    let mut m = HashMap::with_capacity(closure_subset.len());
+                    for src_name in closure_subset {
+                        if let Some(g) = shared.get_glyph(src_name.as_str()) {
+                            if let Some(ref pn) = g.production_name {
+                                m.insert(pn.as_str(), g);
+                            }
+                        }
+                    }
+                    m
+                });
+                let Some(&g) = map.get(pname) else {
+                    return Ok(None);
+                };
+                g
+            };
+            if !glyph.exported {
+                return Ok(None);
+            }
+            for &cp in &glyph.codepoints {
+                mappings.push((cp, gid as u16));
+            }
+        }
+        let input_slice = patched_ttf.as_deref().unwrap_or(base_ttf.as_slice());
+        let Ok(spliced) = fast_ttf_patch::splice_cmap_into_ttf(input_slice, &mappings) else {
+            return Ok(None);
+        };
+        patched_ttf = Some(spliced);
+    }
+
+    let result_arc = match patched_ttf {
+        Some(bytes) => Arc::new(bytes),
+        None => Arc::clone(&base_ttf),
+    };
+    store_last_compiled_ttf_with_overlay_arc(
+        prepared_subset_key,
+        current_cache_epoch,
+        compilation_options,
+        Arc::clone(&result_arc),
+        CompiledTtfOverlayKind::Clean,
+    );
+    #[cfg(test)]
+    LAST_COMMITTED_COMPILE_USED_FAST_PATCH.store(true, Ordering::Relaxed);
+    perf_mark(&format!(
+        "{}:compile_cached_font_from_last_layout_closure.committed_fast_patch.hit{}",
+        PERF_PREFIX,
+        current_perf_trace_suffix()
+    ));
+    Ok(Some(result_arc))
+}
+
 fn compile_cached_font_from_last_layout_closure_arc(
     compilation_options: CompilationOptions,
 ) -> Result<Arc<Vec<u8>>, JsValue> {
     let _compile_span = PerfSpan::start("compile_cached_font_from_last_layout_closure.total");
+    #[cfg(test)]
+    LAST_COMMITTED_COMPILE_USED_FAST_PATCH.store(false, Ordering::Relaxed);
 
     let _closure_fetch_span =
         PerfSpan::start("compile_cached_font_from_last_layout_closure.fetch_last_closure");
@@ -15201,8 +15994,13 @@ fn compile_cached_font_from_last_layout_closure_arc(
         let cached_ttf = {
             let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
             guard.as_ref().and_then(|entry| {
+                let has_pending_delta = entry
+                    .committed_patch_state
+                    .as_ref()
+                    .is_some_and(|s| s.pending_delta.is_some());
                 if entry.subset_key.as_str() == prepared_subset_key.as_ref()
                     && entry.base_font_cache_epoch == current_cache_epoch
+                    && !has_pending_delta
                     && matches!(entry.overlay, CompiledTtfOverlayKind::Clean)
                     && entry.options_compile_fp == options_fp
                 {
@@ -15219,6 +16017,21 @@ fn compile_cached_font_from_last_layout_closure_arc(
                 current_perf_trace_suffix()
             ));
             return Ok(ttf_arc);
+        }
+
+        // CW-9: Surgical committed `fast_ttf_patch` for eligible outline/width,
+        // kerning-only, and codepoints-only edits, falling back seamlessly to
+        // full `fontc::generate_font` on any cache miss, filter, or splice error.
+        if !overlay_is_compile_filter {
+            if let Some(patched_arc) = try_committed_fast_ttf_patch(
+                &prepared_subset_key,
+                current_filter_epoch,
+                current_cache_epoch,
+                &compilation_options,
+                &closure_subset,
+            )? {
+                return Ok(patched_arc);
+            }
         }
     }
 
@@ -24391,6 +25204,7 @@ mod tests {
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             ttf_hash: 0,
             overlay: CompiledTtfOverlayKind::Clean,
+            committed_patch_state: None,
         });
         let filter_epoch_before = FILTER_EPOCH.load(Ordering::Relaxed);
 
@@ -25608,6 +26422,7 @@ mod tests {
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             ttf_hash: 0,
             overlay: CompiledTtfOverlayKind::Clean,
+            committed_patch_state: None,
         });
 
         // Re-seed existing glyph shard "gid-a" with no membership or component changes.
@@ -28300,6 +29115,7 @@ mod tests {
             overlay: CompiledTtfOverlayKind::PreviewOutlines {
                 dirty_glyphs: vec![SmolStr::from("A")],
             },
+            committed_patch_state: None,
         });
         clear_preview_overlay_internal();
         assert!(
@@ -28320,6 +29136,7 @@ mod tests {
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             ttf_hash: 0,
             overlay: CompiledTtfOverlayKind::Clean,
+            committed_patch_state: None,
         });
         clear_preview_overlay_internal();
         assert!(
@@ -28694,6 +29511,7 @@ mod tests {
             ttf_bytes: Arc::new(vec![0u8; 2048]),
             ttf_hash: 0,
             overlay: CompiledTtfOverlayKind::Clean,
+            committed_patch_state: None,
         });
 
         let stats_json = get_cache_memory_stats().expect("get_cache_memory_stats");
@@ -28993,6 +29811,7 @@ mod tests {
             ttf_bytes: Arc::new(vec![1, 2, 3]),
             ttf_hash: 0,
             overlay: CompiledTtfOverlayKind::PreviewKerning,
+            committed_patch_state: None,
         });
         assert!(
             lookup_patchable_ttf_base_with_gpos_flag("a\u{1f}b", 7, fp, None, false, true)
@@ -29710,6 +30529,7 @@ mod tests {
             } else {
                 CompiledTtfOverlayKind::Clean
             },
+            committed_patch_state: None,
         };
 
         // Preview-only kerning TTF entry must be cleared by clear_preview_kerning_overlay().
@@ -34222,6 +35042,7 @@ mod tests {
             ])),
             ttf_hash: 0,
             overlay: CompiledTtfOverlayKind::Clean,
+            committed_patch_state: None,
         });
 
         // 1. Simple outline + width edit on glyph A (same topology):
@@ -34400,6 +35221,7 @@ mod tests {
             ttf_bytes: Arc::new(vec![1, 2, 3, 4]),
             ttf_hash: 0,
             overlay: CompiledTtfOverlayKind::Clean,
+            committed_patch_state: None,
         });
 
         let graph = gsub_closure::GsubClosureGraph::build(&font).expect("build gsub graph");
@@ -36171,6 +36993,7 @@ mod tests {
             ttf_bytes: Arc::clone(&ttf_arc),
             ttf_hash,
             overlay: CompiledTtfOverlayKind::Clean,
+            committed_patch_state: None,
         });
         assert!(
             shared_last_compiled_ttf_if_len_and_hash(ttf_arc.len(), ttf_hash)
@@ -38085,7 +38908,9 @@ mod tests {
         );
         assert_eq!(ttf2.as_slice(), ttf1.as_slice());
 
-        // In-subset edit on "a" must STILL invalidate LAST_COMPILED_TTF_CACHE and recompile.
+        // CW-9: In-subset width edit on "a" marks a pending committed dirty delta on
+        // LAST_COMPILED_TTF_CACHE (base_font_cache_epoch stays behind current_epoch so
+        // CW-301 verbatim cache hit never serves stale bytes) and splices via fast_ttf_patch.
         assert!(
             crate::model_bridge::doc_set_path_json(
                 h,
@@ -38096,12 +38921,26 @@ mod tests {
         );
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
         sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
-        assert!(
-            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
-            "CW-301: in-subset edit must invalidate LAST_COMPILED_TTF_CACHE"
-        );
+        {
+            let ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            let entry = ttf_guard
+                .as_ref()
+                .expect("CW-9: eligible in-subset width edit preserves LAST_COMPILED_TTF_CACHE with pending_delta");
+            assert_ne!(
+                entry.base_font_cache_epoch,
+                FONT_CACHE_EPOCH.load(Ordering::Relaxed),
+                "CW-301/CW-9: base_font_cache_epoch must not advance on in-subset edit"
+            );
+            let delta = entry
+                .committed_patch_state
+                .as_ref()
+                .and_then(|s| s.pending_delta.as_ref())
+                .expect("CW-9: pending_delta must be recorded");
+            assert!(delta.dirty_outline_glyphs.contains("a"));
+        }
         let _closed2 = prime_layout_closure_cache("cw300-rev-2", r#"["a"]"#).unwrap();
         let ttf3 = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert!(LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
         assert_ne!(Arc::as_ptr(&ttf3), ttf1_ptr);
         assert_ne!(ttf3.as_slice(), ttf1.as_slice());
 
@@ -38419,6 +39258,549 @@ mod tests {
             SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed) > feat_epoch_before,
             "CW-304: component swap to off-subset target must bump SUBSET_FEATURES_EPOCH"
         );
+
+        assert!(crate::model_bridge::doc_close(h));
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw9_committed_outline_width_edit_fast_patch_matches_full_fontc() {
+        use read_fonts::{FontRef, TableProvider};
+        use skrifa::prelude::{LocationRef, Size};
+        use skrifa::MetadataProvider;
+
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        reset_ydoc_set();
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "axes": [{
+                "name": {"dflt": "Weight"},
+                "tag": "wght",
+                "min": 100.0,
+                "default": 100.0,
+                "max": 900.0
+            }],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Thin"},
+                    "location": {"wght": 100.0},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                },
+                {
+                    "id": "M2",
+                    "name": {"dflt": "Black"},
+                    "location": {"wght": 900.0},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                }
+            ],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        {"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []},
+                        {"id": "M2", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M2"}, "shapes": []}
+                    ]
+                },
+                {
+                    "name": "a",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [97],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "anchors": [{"name": "top", "x": 250.0, "y": 550.0}],
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 50.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 450.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 450.0, "y": 500.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 50.0, "y": 500.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        },
+                        {
+                            "id": "M2",
+                            "width": 600.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "anchors": [{"name": "top", "x": 300.0, "y": 550.0}],
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 40.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 560.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 560.0, "y": 520.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 40.0, "y": 520.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        }
+                    ]
+                },
+                {
+                    "name": "b",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [98],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 520.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 50.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 470.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 470.0, "y": 700.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 50.0, "y": 700.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        },
+                        {
+                            "id": "M2",
+                            "width": 620.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 40.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 580.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 580.0, "y": 720.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 40.0, "y": 720.0, "nodetype": "Line", "smooth": false}
+                                ],
+                                "closed": true
+                            }]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("cw9-outline-1", r#"["a","b"]"#).unwrap();
+        let opts = CompilationOptions::default();
+        let _initial_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        // Edit outline node + width on "a" at both M1 and M2 (anchors unchanged).
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",0,"width"]"#,
+            "540".to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",0,"shapes",0,"nodes",1,"x"]"#,
+            "490".to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",1,"width"]"#,
+            "680".to_string(),
+        )
+        .unwrap());
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",1,"shapes",0,"nodes",2,"y"]"#,
+            "560".to_string(),
+        )
+        .unwrap());
+
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+
+        let patched_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-9: committed outline/width edit must use fast_ttf_patch"
+        );
+
+        // Compile a fresh full fontc reference for exact comparison.
+        invalidate_last_compiled_ttf();
+        let full_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        // Compare hmtx + HVAR advances and glyf + gvar outlines across wght=100, 500, 900.
+        let patched_font = FontRef::new(&patched_ttf).unwrap();
+        let full_font = FontRef::new(&full_ttf).unwrap();
+        let num_glyphs = full_font.maxp().unwrap().num_glyphs();
+        assert_eq!(patched_font.maxp().unwrap().num_glyphs(), num_glyphs);
+
+        let patched_outlines = patched_font.outline_glyphs();
+        let full_outlines = full_font.outline_glyphs();
+        for wght in [100.0f32, 500.0, 900.0] {
+            let p_loc = patched_font.axes().location([("wght", wght)]);
+            let f_loc = full_font.axes().location([("wght", wght)]);
+            let p_metrics = patched_font.glyph_metrics(Size::unscaled(), LocationRef::new(p_loc.coords()));
+            let f_metrics = full_font.glyph_metrics(Size::unscaled(), LocationRef::new(f_loc.coords()));
+            for gid in 0..num_glyphs {
+                let gid_sk = skrifa::GlyphId::new(gid as u32);
+                assert_eq!(
+                    p_metrics.advance_width(gid_sk),
+                    f_metrics.advance_width(gid_sk),
+                    "CW-9: advance width mismatch at gid={gid}, wght={wght}"
+                );
+                let mut p_pen = SvgPathPen::default();
+                let mut f_pen = SvgPathPen::default();
+                let p_settings = skrifa::outline::DrawSettings::unhinted(
+                    Size::unscaled(),
+                    LocationRef::new(p_loc.coords()),
+                );
+                let f_settings = skrifa::outline::DrawSettings::unhinted(
+                    Size::unscaled(),
+                    LocationRef::new(f_loc.coords()),
+                );
+                if let Some(og) = patched_outlines.get(gid_sk) {
+                    og.draw(p_settings, &mut p_pen).unwrap();
+                }
+                if let Some(og) = full_outlines.get(gid_sk) {
+                    og.draw(f_settings, &mut f_pen).unwrap();
+                }
+                assert_eq!(
+                    p_pen.0, f_pen.0,
+                    "CW-9: outline mismatch at gid={gid}, wght={wght}"
+                );
+            }
+        }
+
+        assert!(crate::model_bridge::doc_close(h));
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[derive(Default)]
+    struct SvgPathPen(String);
+    impl skrifa::outline::OutlinePen for SvgPathPen {
+        fn move_to(&mut self, x: f32, y: f32) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "M{x:.3},{y:.3}");
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "L{x:.3},{y:.3}");
+        }
+        fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "Q{cx0:.3},{cy0:.3} {x:.3},{y:.3}");
+        }
+        fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "C{cx0:.3},{cy0:.3} {cx1:.3},{cy1:.3} {x:.3},{y:.3}");
+        }
+        fn close(&mut self) {
+            self.0.push('Z');
+        }
+    }
+
+    #[test]
+    fn cw9_committed_codepoint_edit_splice_cmap_matches_full_fontc() {
+        use read_fonts::{FontRef, TableProvider};
+
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        reset_ydoc_set();
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "axes": [],
+            "masters": [{
+                "id": "M1",
+                "name": {"dflt": "Regular"},
+                "location": {},
+                "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+            }],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]
+                },
+                {
+                    "name": "a",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [97],
+                    "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]
+                },
+                {
+                    "name": "b",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [98],
+                    "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("cw9-cmap-1", r#"["a","b"]"#).unwrap();
+        let opts = CompilationOptions::default();
+        let _initial_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+
+        // Change "a" codepoints from [0x61] to BMP + supplementary [0x00E1, 0x1F600].
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"codepoints"]"#,
+            "[225, 128512]".to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+
+        {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            let delta = guard
+                .as_ref()
+                .and_then(|e| e.committed_patch_state.as_ref())
+                .and_then(|s| s.pending_delta.as_ref())
+                .expect("CW-9: codepoints-only edit must record pending_delta");
+            assert!(delta.codepoints_changed);
+            assert!(delta.dirty_outline_glyphs.is_empty());
+        }
+
+        let patched_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-9: codepoints-only edit must use splice_cmap_into_ttf fast path"
+        );
+
+        invalidate_last_compiled_ttf();
+        let full_ttf = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        let patched_cmap = FontRef::new(&patched_ttf).unwrap().cmap().unwrap();
+        let full_cmap = FontRef::new(&full_ttf).unwrap().cmap().unwrap();
+        for cp in [0x0061u32, 0x0062, 0x00E1, 0x1F600, 0x0063] {
+            assert_eq!(
+                patched_cmap.map_codepoint(cp),
+                full_cmap.map_codepoint(cp),
+                "CW-9: cmap lookup mismatch for U+{cp:04X}"
+            );
+        }
+        assert!(patched_cmap.map_codepoint(0x0061u32).is_none());
+        assert!(patched_cmap.map_codepoint(0x00E1u32).is_some());
+        assert!(patched_cmap.map_codepoint(0x1F600u32).is_some());
+
+        assert!(crate::model_bridge::doc_close(h));
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw9_kerning_fast_patch_and_structural_anchor_fea_axis_fallbacks() {
+        use read_fonts::FontRef;
+
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        reset_ydoc_set();
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "axes": [{
+                "name": {"dflt": "Weight"},
+                "tag": "wght",
+                "min": 100.0,
+                "default": 100.0,
+                "max": 900.0
+            }],
+            "masters": [{
+                "id": "M1",
+                "name": {"dflt": "Regular"},
+                "location": {"wght": 100.0},
+                "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500},
+                "kerning": {"a:b": -20}
+            }],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]
+                },
+                {
+                    "name": "a",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [97],
+                    "layers": [{
+                        "id": "M1",
+                        "width": 500.0,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "anchors": [{"name": "top", "x": 250.0, "y": 550.0}],
+                        "shapes": [{
+                            "nodes": [
+                                {"x": 50.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                {"x": 450.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                {"x": 450.0, "y": 500.0, "nodetype": "Line", "smooth": false},
+                                {"x": 50.0, "y": 500.0, "nodetype": "Line", "smooth": false}
+                            ],
+                            "closed": true
+                        }]
+                    }]
+                },
+                {
+                    "name": "b",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [98],
+                    "layers": [{
+                        "id": "M1",
+                        "width": 500.0,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "shapes": []
+                    }]
+                },
+                {
+                    "name": "acutecomb",
+                    "category": "Mark",
+                    "exported": true,
+                    "codepoints": [769],
+                    "layers": [{
+                        "id": "M1",
+                        "width": 0.0,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "anchors": [{"name": "_top", "x": 50.0, "y": 550.0}],
+                        "shapes": []
+                    }]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("cw9-fb-1", r#"["a","b","acutecomb"]"#).unwrap();
+        let opts = CompilationOptions::default();
+        let _initial_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+
+        // 1. Kerning-only edit -> uses committed GPOS fast_ttf_patch and matches full fontc GPOS!
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["masters",0,"kerning"]"#,
+            r#"{"a:b":-65}"#.to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, "[]", true).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true)).unwrap();
+        let kern_patched = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-9: kerning-only edit must use committed GPOS splice fast path"
+        );
+        invalidate_last_compiled_ttf();
+        let kern_full = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+        let tag_gpos = read_fonts::types::Tag::new(b"GPOS");
+        assert_eq!(
+            FontRef::new(&kern_patched)
+                .unwrap()
+                .table_data(tag_gpos)
+                .map(|d| d.as_bytes().to_vec()),
+            FontRef::new(&kern_full)
+                .unwrap()
+                .table_data(tag_gpos)
+                .map(|d| d.as_bytes().to_vec()),
+            "CW-9: spliced GPOS must match full fontc GPOS"
+        );
+
+        // 2. Anchor edit on "a" (mark-positioning glyph) -> must fall back to full fontc.
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",1,"layers",0,"anchors",0,"x"]"#,
+            "310".to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
+            "CW-9: anchor edit must invalidate LAST_COMPILED_TTF_CACHE"
+        );
+        let _closed_anchor =
+            prime_layout_closure_cache("cw9-fb-anchor", r#"["a","b","acutecomb"]"#).unwrap();
+        let _after_anchor = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            !LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "CW-9: anchor edit must fall back to full fontc"
+        );
+
+        // 3. Free drawing addition on "a" -> must fall back to full fontc.
+        assert!(crate::model_bridge::doc_array_splice_discard(
+            h,
+            r#"["glyphs",1,"layers"]"#,
+            1,
+            0,
+            r#"[{"id":"FREE1","width":520.0,"master":"FreeFloating","location":{"wght":500.0},"shapes":[]}]"#
+                .to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
+            "CW-9: adding a free drawing must invalidate LAST_COMPILED_TTF_CACHE"
+        );
+        let _closed_free =
+            prime_layout_closure_cache("cw9-fb-free", r#"["a","b","acutecomb"]"#).unwrap();
+        let _after_free = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        // 4. FEA / metadata edit -> must fall back to full fontc.
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["features","features"]"#,
+            r#"[["ss01",{"code":"sub a by b;","automatic":false}]]"#.to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, "[]", true).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), Some(false), None).unwrap();
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
+            "CW-9: FEA edit must invalidate LAST_COMPILED_TTF_CACHE"
+        );
+        let _closed2 = prime_layout_closure_cache("cw9-fb-2", r#"["a","b","acutecomb"]"#).unwrap();
+        let _after_fea = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        // 5. Axis / station metadata edit -> must fall back to full fontc.
+        assert!(crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["axes",0,"max"]"#,
+            "800".to_string(),
+        )
+        .unwrap());
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, "[]", true).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(false), Some(true), None).unwrap();
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
+            "CW-9: axis edit must invalidate LAST_COMPILED_TTF_CACHE"
+        );
+        let _after_axis = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
 
         assert!(crate::model_bridge::doc_close(h));
         reset_ydoc_set();

@@ -207,6 +207,23 @@ describe('committed-change-policy (PM-301 & PM-296 part 1)', () => {
         ).toBe(false);
     });
 
+    test('PM-7: isOverviewOutlineUnaffectedEntry returns true for glyph metadata-only paths', () => {
+        expect(
+            isOverviewOutlineUnaffectedEntry({ path: 'glyphs.a.codepoints' })
+        ).toBe(true);
+        expect(
+            isOverviewOutlineUnaffectedEntry({
+                path: 'glyphs.a.production_name'
+            })
+        ).toBe(true);
+        expect(
+            isOverviewOutlineUnaffectedEntry({ path: 'glyphs.a.note' })
+        ).toBe(true);
+        expect(
+            isOverviewOutlineUnaffectedEntry({ path: 'glyphs.a:layers.M1' })
+        ).toBe(false);
+    });
+
     test('isDirectSidebearingUndoRedo delegates to hasSidebearingVisualAnchor', () => {
         expect(
             isDirectSidebearingUndoRedo({

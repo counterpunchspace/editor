@@ -49883,7 +49883,9 @@ test.describe('cloud collaboration fuzz', () => {
 
                     // 4. Invitee I sets Pair B = V_newer on the new kerning:3..8
                     //    shards; M deletes Pair C on the rebased kerning:3..8
-                    //    shards (FH-20); poll M until V_newer lands in kerning:3..8.
+                    //    shards (FH-20); poll M until V_newer lands in
+                    //    kerning:3..8 and poll I until M's Pair C deletion
+                    //    lands with its tombstone in kerning:3..8 (FH-6).
                     await applyFuzzEdit(mainPage, {
                         kind: 'kern-delete',
                         master: 'M1',
@@ -49921,6 +49923,39 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .toBe(vNewer);
+                    const pairCKey = `M1|l|${pairC}`;
+                    await expect
+                        .poll(
+                            () =>
+                                inviteePage.evaluate((targetKey) => {
+                                    const engine = (window as any)
+                                        .patchSyncEngine;
+                                    for (let i = 3; i < 9; i++) {
+                                        const doc =
+                                            engine?.getDocumentInstance?.(
+                                                `kerning:${i}`
+                                            );
+                                        const map = doc?.getMap?.('kerning');
+                                        if (
+                                            map &&
+                                            !map.has(targetKey) &&
+                                            doc?.hasDeletedMapKey?.(
+                                                'kerning',
+                                                targetKey
+                                            ) === true
+                                        ) {
+                                            return true;
+                                        }
+                                    }
+                                    return false;
+                                }, pairCKey),
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100, 200],
+                                message: `room layout rebase (FH-6): M's delete of ${pairC} landed with tombstone in I's kerning:3..8 shards`
+                            }
+                        )
+                        .toBe(true);
 
                     // 5. Bring O2 back online; wait for O2 to adopt the rebased
                     //    layout, replay its retired-room WAL, and let forwarding

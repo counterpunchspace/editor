@@ -630,6 +630,16 @@ export function isOverviewOutlineUnaffectedEntry(
         OVERVIEW_OUTLINE_UNAFFECTED_STATION_FIELDS.has(segments[2])
     )
         return true;
+    // PM-7: Metadata-only glyph edits (codepoints, production_name, note) do
+    // not alter rendered overview outlines or tile membership.
+    if (
+        segments[0] === 'glyphs' &&
+        segments.length >= 3 &&
+        (segments[2] === 'codepoints' ||
+            segments[2] === 'production_name' ||
+            segments[2] === 'note')
+    )
+        return true;
     return false;
 }
 

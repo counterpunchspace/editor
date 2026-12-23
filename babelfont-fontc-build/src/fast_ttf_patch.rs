@@ -33,6 +33,7 @@ const TAG_HVAR: Tag = Tag::new(b"HVAR");
 const TAG_FVAR: Tag = Tag::new(b"fvar");
 const TAG_GPOS: Tag = Tag::new(b"GPOS");
 const TAG_GDEF: Tag = Tag::new(b"GDEF");
+const TAG_CMAP: Tag = Tag::new(b"cmap");
 
 // Composite glyph flags (OpenType glyf specification)
 const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
@@ -931,6 +932,81 @@ pub fn splice_gpos_into_ttf(
     Some(builder.build())
 }
 
+/// Rebuild the `cmap` table (format 4 + format 12, identical to `fontc`) from
+/// `(codepoint, gid)` mappings and splice it into `base_ttf`, copying all other
+/// tables verbatim.
+///
+/// Returns `Err` if `base_ttf` cannot be parsed, has a format 14 UVS subtable,
+/// any mapping references an out-of-range GID or invalid Unicode scalar value,
+/// or `write_fonts` returns an error (caller falls back cleanly to full `fontc`).
+pub fn splice_cmap_into_ttf(
+    base_ttf: &[u8],
+    mappings: &[(u32, u16)],
+) -> Result<Vec<u8>, String> {
+    use read_fonts::tables::cmap::CmapSubtable;
+    use write_fonts::{tables::cmap::Cmap, types::GlyphId16};
+
+    let base_font = FontRef::new(base_ttf).map_err(|e| format!("parse base TTF: {e}"))?;
+    let num_glyphs = base_font
+        .maxp()
+        .map_err(|e| format!("read base maxp: {e}"))?
+        .num_glyphs();
+
+    // Preserve format 14 UVS subtables by falling back to full fontc if present.
+    if let Ok(base_cmap) = base_font.cmap() {
+        for rec in base_cmap.encoding_records() {
+            if let Ok(CmapSubtable::Format14(_)) = rec.subtable(base_cmap.offset_data()) {
+                return Err("base cmap contains format 14 UVS subtable".to_string());
+            }
+        }
+    }
+
+    let mut char_mappings: Vec<(char, write_fonts::types::GlyphId)> =
+        Vec::with_capacity(mappings.len());
+    for &(cp, gid) in mappings {
+        if gid >= num_glyphs {
+            return Err(format!(
+                "cmap mapping U+{cp:04X} -> GID {gid} out of range (num_glyphs={num_glyphs})"
+            ));
+        }
+        let ch = char::from_u32(cp)
+            .ok_or_else(|| format!("invalid Unicode scalar value U+{cp:04X}"))?;
+        char_mappings.push((ch, GlyphId16::new(gid).into()));
+    }
+
+    let cmap = Cmap::from_mappings(char_mappings)
+        .map_err(|e| format!("Cmap::from_mappings failed: {e:?}"))?;
+    let new_cmap =
+        write_fonts::dump_table(&cmap).map_err(|e| format!("dump_table(cmap) failed: {e:?}"))?;
+
+    let mut builder = FontBuilder::new();
+    builder.add_raw(TAG_CMAP, new_cmap);
+
+    for record in base_font.table_directory.table_records() {
+        let tag = record.tag();
+        if tag == TAG_CMAP {
+            continue;
+        }
+        let raw = base_font
+            .table_data(tag)
+            .ok_or_else(|| format!("missing table data for {tag}"))?
+            .as_bytes();
+        if tag == TAG_HEAD {
+            if raw.len() < 54 {
+                return Err("base head table shorter than 54 bytes".to_string());
+            }
+            let mut head = raw.to_vec();
+            head[8..12].copy_from_slice(&0u32.to_be_bytes());
+            head[20..36].fill(0);
+            builder.add_raw(TAG_HEAD, head);
+        } else {
+            builder.add_raw(tag, raw);
+        }
+    }
+
+    Ok(builder.build())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,6 +1216,47 @@ mod tests {
             read_u16_be(&new_hhea, 10),
             Some(600),
             "hhea.advanceWidthMax must decrease to exact max_adv when widest glyph is narrowed"
+        );
+    }
+
+    #[test]
+    fn cw9_splice_cmap_into_ttf_handles_bmp_supplementary_and_errors() {
+        // Minimal font with maxp (3 glyphs) + head (54 bytes) + initial cmap.
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes()); // version 0.5
+        maxp[4..6].copy_from_slice(&3u16.to_be_bytes()); // numGlyphs = 3
+        let head = vec![0u8; 54];
+        let init_cmap = write_fonts::tables::cmap::Cmap::from_mappings([(
+            'a',
+            write_fonts::types::GlyphId16::new(1).into(),
+        )])
+        .unwrap();
+        let mut builder = FontBuilder::new();
+        builder.add_raw(TAG_MAXP, maxp);
+        builder.add_raw(TAG_HEAD, head);
+        builder.add_raw(TAG_CMAP, write_fonts::dump_table(&init_cmap).unwrap());
+        let base_ttf = builder.build();
+
+        // 1. Splice BMP + supplementary codepoints -> format 4 + format 12.
+        let patched = splice_cmap_into_ttf(&base_ttf, &[(0x0061, 1), (0x00E9, 2), (0x1F600, 2)])
+            .expect("splice_cmap_into_ttf should succeed");
+        let font = FontRef::new(&patched).unwrap();
+        let cmap = font.cmap().unwrap();
+        assert_eq!(cmap.map_codepoint(0x0061u32), Some(read_fonts::types::GlyphId::new(1)));
+        assert_eq!(cmap.map_codepoint(0x00E9u32), Some(read_fonts::types::GlyphId::new(2)));
+        assert_eq!(cmap.map_codepoint(0x1F600u32), Some(read_fonts::types::GlyphId::new(2)));
+        assert_eq!(cmap.map_codepoint(0x0062u32), None);
+
+        // 2. Out-of-range GID must return Err.
+        assert!(
+            splice_cmap_into_ttf(&base_ttf, &[(0x0061, 3)]).is_err(),
+            "GID >= num_glyphs must fail cleanly"
+        );
+
+        // 3. Invalid Unicode scalar value (surrogate) must return Err.
+        assert!(
+            splice_cmap_into_ttf(&base_ttf, &[(0xD800, 1)]).is_err(),
+            "surrogate codepoint must fail cleanly"
         );
     }
 }
