@@ -439,6 +439,12 @@ impl CloudRoomState {
         root_obj.remove("glyphCatalog");
         root_obj.remove("codepointIndex");
         root_obj.insert("glyphOrder".to_string(), JsonValue::Array(glyph_order));
+        root_obj
+            .entry("variation_sequences".to_string())
+            .or_insert_with(|| JsonValue::Object(JsonMap::new()));
+        root_obj
+            .entry("cross_axis_mappings".to_string())
+            .or_insert_with(|| JsonValue::Array(Vec::new()));
 
         let mut kerning_entries: Vec<(String, String, String, JsonValue)> = Vec::new();
         if let Some(JsonValue::Array(masters)) = root_obj.get_mut("masters") {
