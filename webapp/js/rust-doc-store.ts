@@ -62,8 +62,11 @@ let cachedBackend: RustDocBackend | null = null;
  * share the single live `RustDocStore` instance initialized by `bootstrap.js`.
  */
 export function registerRustDocBackend(backend: RustDocBackend): void {
+    if (isNodeRuntime() || typeof backend?.doc_open_json !== 'function') {
+        return;
+    }
     cachedBackend = backend;
-    if (!isNodeRuntime() && typeof globalThis !== 'undefined') {
+    if (typeof globalThis !== 'undefined') {
         (globalThis as Record<symbol, unknown>)[RUST_DOC_BACKEND_GLOBAL] =
             backend;
     }

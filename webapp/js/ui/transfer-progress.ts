@@ -94,6 +94,7 @@ export async function runWithTransferProgress<T>(
     let cancelling = false;
     let paintRafId: number | null = null;
     let paintQueued = false;
+    let lastUpdatePaintAt = -Infinity;
 
     const overlay = document.createElement('div');
     overlay.className = 'info-popup-overlay transfer-progress-overlay';
@@ -158,8 +159,17 @@ export async function runWithTransferProgress<T>(
 
     function schedulePaint(immediate: boolean): void {
         if (closed) return;
-        if (immediate || typeof requestAnimationFrame !== 'function') {
+        const now =
+            typeof performance !== 'undefined' && performance.now
+                ? performance.now()
+                : Date.now();
+        if (
+            immediate ||
+            now - lastUpdatePaintAt >= 16 ||
+            typeof requestAnimationFrame !== 'function'
+        ) {
             cancelScheduledPaint();
+            lastUpdatePaintAt = now;
             paint();
             return;
         }
@@ -169,6 +179,10 @@ export async function runWithTransferProgress<T>(
             paintRafId = null;
             paintQueued = false;
             if (!closed) {
+                lastUpdatePaintAt =
+                    typeof performance !== 'undefined' && performance.now
+                        ? performance.now()
+                        : Date.now();
                 paint();
             }
         });

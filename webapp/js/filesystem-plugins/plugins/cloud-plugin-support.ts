@@ -936,6 +936,7 @@ function sameOptionalBytes(
     a: Uint8Array | null | undefined,
     b: Uint8Array | null | undefined
 ): boolean {
+    if (!a && !b) return true;
     if (!a || !b) return false;
     return uint8ArraysEqual(a, b);
 }

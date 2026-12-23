@@ -13,7 +13,7 @@ import { fetchCloudDocumentStateWithLogId } from '../../cloud-adapter-bootstrap'
 import { beginLoadingCursor, endLoadingCursor } from '../../loading-cursor';
 import { readUrlState } from '../../url-state';
 import { ensureRustKernelReady } from '../../rust-kernel';
-import { yieldToUi } from '../../yield-to-ui';
+import { isRustDocReady } from '../../rust-doc-store';
 import { CloudAdapter } from '../../cloud-adapter';
 import type { FontModelReadyDetail } from '../../change-bridge-init';
 import {
@@ -477,7 +477,9 @@ export const cloudPluginOpenMethods = {
         // Start loading the Rust WASM kernel in parallel with room-token and
         // font-core/font-deps HTTP fetches so `new CloudDocumentSet()` never
         // races WASM initialization and triggers a 1s cold-start retry.
-        const rustKernelReady = ensureRustKernelReady().catch(() => undefined);
+        const rustKernelReady = isRustDocReady()
+            ? null
+            : ensureRustKernelReady().catch(() => undefined);
 
         let { token, roomUrl } = await this._fetchRoomToken(assetId);
         if (isSuperseded()) {
@@ -530,7 +532,9 @@ export const cloudPluginOpenMethods = {
                     if (!coreBytes?.byteLength) {
                         return;
                     }
-                    await rustKernelReady;
+                    if (rustKernelReady) {
+                        await rustKernelReady;
+                    }
                     const documentSet = new CloudDocumentSet();
                     const applyUpdates = (
                         entries: Iterable<readonly [string, Uint8Array]>
@@ -765,7 +769,6 @@ export const cloudPluginOpenMethods = {
                             completed: session.total,
                             total: session.total
                         });
-                        await yieldToUi();
                         validateCloudExportForFontOpen(hydratedFontJson);
 
                         this._disconnectCurrent({ preserveOpeningState: true });

@@ -4065,7 +4065,10 @@ class FontManager {
      *   glyphs exist only on the server).
      */
     getSparseResidencyMode(): SparseResidencyMode {
-        if (this.currentFont?.isCloudBacked?.() === true) {
+        const activeFont = this.currentFontId
+            ? this.openedFonts.get(this.currentFontId)
+            : null;
+        if (activeFont?.isCloudBacked?.() === true) {
             return window.patchSyncEngine?.hasSparseWorkingSet?.() === true
                 ? 'cloud'
                 : 'full';
@@ -4269,8 +4272,10 @@ class FontManager {
             return;
         }
         if (!this.isLinkedLocalSparseFont()) return;
-        const fontModel =
-            this.currentFont?.fontModel ?? window.currentFontModel;
+        const activeFont = this.currentFontId
+            ? this.openedFonts.get(this.currentFontId)
+            : null;
+        const fontModel = activeFont?.fontModel ?? window.currentFontModel;
         const catalogNames =
             window.patchSyncEngine?.listLiveCatalogGlyphNames?.() ?? [];
         const missing = catalogNames.filter(
@@ -4283,7 +4288,10 @@ class FontManager {
                 purpose: 'ui'
             });
         }
-        if (!this.currentFont?.isCloudBacked?.() && !this.isHydrationSparse()) {
+        const postFont = this.currentFontId
+            ? this.openedFonts.get(this.currentFontId)
+            : null;
+        if (!postFont?.isCloudBacked?.() && !this.isHydrationSparse()) {
             window.patchSyncEngine?.setSparseResidency?.(false);
             window.saveButton?.updateButtonState?.();
         }

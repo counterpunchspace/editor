@@ -5569,6 +5569,7 @@ export class Component extends SelectableArrayElementBase<
                     if (Array.isArray(tr)) {
                         return new Proxy(tr, {
                             set(t, idx, val, rec) {
+                                assertModelMutationAllowed();
                                 if (
                                     idx === '0' ||
                                     idx === '1' ||
@@ -5585,6 +5586,7 @@ export class Component extends SelectableArrayElementBase<
                 return Reflect.get(target, prop, receiver);
             },
             set(target, prop, value, receiver) {
+                assertModelMutationAllowed();
                 if (prop === 'translation') {
                     guardTranslation();
                 }
@@ -5593,6 +5595,7 @@ export class Component extends SelectableArrayElementBase<
         });
     }
     set transform(value: Babelfont.DecomposedAffine) {
+        assertModelMutationAllowed();
         if (this.automaticAlignment) {
             const current = this._getLiveProp('transform') as
                 Babelfont.DecomposedAffine | undefined;

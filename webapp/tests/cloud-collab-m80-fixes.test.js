@@ -133,6 +133,9 @@ describe('Cycle 80 cloud/collab audit fixes (CL-1)', () => {
 
             // Trigger the first scheduled retry (1000ms base delay).
             await jest.advanceTimersByTimeAsync(1100);
+            for (let i = 0; i < 6; i += 1) {
+                await Promise.resolve();
+            }
 
             expect(plugin._attachLiveSession).toHaveBeenCalledTimes(1);
             expect(plugin.openAssetState.kind).toBe('retry-scheduled');

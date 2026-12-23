@@ -519,7 +519,9 @@ describe('split binary-font assistant tools', () => {
                     arguments: JSON.stringify({ target: 'subset' })
                 }
             })
-        ).rejects.toThrow('target "subset" requires text (string).');
+        ).rejects.toThrow(
+            'target "subset" requires text (string) or glyphNames (string[]).'
+        );
     });
 
     test('rejects non-object feature input for shape_binary_font', async () => {

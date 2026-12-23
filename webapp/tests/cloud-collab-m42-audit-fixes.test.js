@@ -329,6 +329,14 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                 coreCheckpointLogId: 1,
                 attestations: []
             });
+            const { CloudAdapter } = require('../js/cloud-adapter');
+            jest.spyOn(
+                CloudAdapter.prototype,
+                'seedDocumentSet'
+            ).mockResolvedValue({
+                coreCheckpointLogId: 1,
+                attestations: []
+            });
             const supportMod = require('../js/filesystem-plugins/plugins/cloud-plugin-support');
             jest.spyOn(
                 supportMod,
