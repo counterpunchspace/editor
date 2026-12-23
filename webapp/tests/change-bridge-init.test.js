@@ -439,10 +439,8 @@ describe('handleRemoteChangeRefresh', () => {
             expect(
                 glyphCanvas.requestRepaintAfterCompile
             ).toHaveBeenCalledTimes(1);
-            expect(requestCompile).toHaveBeenCalledWith(
-                'change-bridge-local',
-                null
-            );
+            // PM-10: background-only undo/redo repaints the canvas without triggering a font compile.
+            expect(requestCompile).not.toHaveBeenCalled();
         }
     );
 

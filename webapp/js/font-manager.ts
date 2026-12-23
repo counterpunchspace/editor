@@ -905,8 +905,8 @@ export class OpenedFont {
             (options?.keepPendingCompile === true && this.needsRecompile);
         if (!this.isCloudBacked()) this.hasUnsavedChanges = true;
         this.changeVersion++;
-        this.compileRequestVersion++;
         if (requestEditingCompile) {
+            this.compileRequestVersion++;
             (window as any).fontManager?.recordEditingCompileRequestContext?.(
                 this.compileRequestVersion,
                 options?.compileContext
