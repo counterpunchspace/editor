@@ -6419,6 +6419,12 @@ pub fn get_font_features_with_tables(font_bytes: &[u8]) -> Result<String, JsValu
 }
 
 #[wasm_bindgen]
+pub fn get_font_language_systems(font_bytes: &[u8]) -> Result<String, JsValue> {
+    counterpunch_core::font_reader::get_font_language_systems(font_bytes)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+#[wasm_bindgen]
 pub fn get_font_axes(font_bytes: &[u8]) -> Result<String, JsValue> {
     counterpunch_core::font_reader::get_font_axes(font_bytes).map_err(|e| JsValue::from_str(&e))
 }

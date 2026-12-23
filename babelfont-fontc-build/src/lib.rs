@@ -52,8 +52,8 @@ fn parse_json_js<T: DeserializeOwned>(raw: &str, context: &'static str) -> Resul
 #[cfg(test)]
 use counterpunch_core::font_reader;
 pub use model_bridge::{
-    get_font_axes, get_font_features_with_tables, get_glyph_name, get_glyph_order,
-    get_stylistic_set_names,
+    get_font_axes, get_font_features_with_tables, get_font_language_systems, get_glyph_name,
+    get_glyph_order, get_stylistic_set_names,
 };
 
 pub use counterpunch_core::font_introspection;

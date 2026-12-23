@@ -19,7 +19,8 @@ export interface AppState {
     text?: string | null;
     cursor?: number | null;
     location?: string | null; // JSON-encoded userspace location
-    features?: string | null; // Comma-separated list of active features
+    features?: string | null; // Comma-separated delta feature overrides (e.g. "ss01,-liga")
+    lang?: string | null; // OpenType writing script & language (e.g. "latn:ROM", "DFLT:dflt")
     lineheight?: number | null;
     align?: TextAlign | null;
     /** Cloud sparse residency. `true` writes `sparse=true`; `false` removes it. */
@@ -188,6 +189,10 @@ export function readUrlState(): AppState {
     const features = urlParams.get('features');
     if (features) state.features = features;
 
+    // OpenType language system
+    const lang = urlParams.get('lang');
+    if (lang) state.lang = lang;
+
     const lineheight = parseLineHeightPercent(urlParams.get('lineheight'));
     if (lineheight !== null) state.lineheight = lineheight;
 
@@ -276,4 +281,43 @@ export function encodeFeatures(features: string[]): string {
 export function decodeFeatures(encoded: string): string[] | null {
     if (!encoded) return null;
     return encoded.split(',').filter((f) => f.length > 0);
+}
+
+/**
+ * Encode delta OpenType feature overrides (`{ ss01: true, liga: false }` -> `"ss01,-liga"`).
+ */
+export function encodeFeatureOverrides(
+    overrides: Record<string, boolean>
+): string {
+    const parts: string[] = [];
+    for (const [tag, enabled] of Object.entries(overrides)) {
+        const clean = tag.trim();
+        if (!clean) continue;
+        parts.push(enabled ? clean : `-${clean}`);
+    }
+    return parts.join(',');
+}
+
+/**
+ * Decode delta OpenType feature overrides (`"ss01,-liga"` -> `{ ss01: true, liga: false }`).
+ */
+export function decodeFeatureOverrides(
+    encoded: string
+): Record<string, boolean> | null {
+    if (!encoded) return null;
+    const overrides: Record<string, boolean> = {};
+    for (const raw of encoded.split(',')) {
+        const token = raw.trim();
+        if (!token) continue;
+        if (token.startsWith('-')) {
+            const tag = token.slice(1).trim();
+            if (tag) overrides[tag] = false;
+        } else if (token.startsWith('+')) {
+            const tag = token.slice(1).trim();
+            if (tag) overrides[tag] = true;
+        } else {
+            overrides[token] = true;
+        }
+    }
+    return Object.keys(overrides).length > 0 ? overrides : null;
 }

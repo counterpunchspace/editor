@@ -16,8 +16,7 @@ export const DEFAULT_ON_FEATURES = new Set([
     'clig', // Contextual Ligatures - "This feature should be active by default"
     'liga', // Standard Ligatures - "This feature serves a critical function in some contexts and should be active by default"
     'kern', // Kerning - "In most horizontal text layout, this feature should be active by default"
-    'cpsp', // Capital Spacing - "This feature should be on by default"
-    'locl' // Localized Forms - "This feature should always be applied" (technically required, but discretionary in implementation)
+    'cpsp' // Capital Spacing - "This feature should be on by default"
 ]);
 
 const numberedTags = (prefix: string, count: number): string[] =>
@@ -612,7 +611,7 @@ export interface OpentypeFeatureInfo {
  * @example
  * const info = getOpentypeFeatureInfo();
  * console.log(info.default_on);
- * // ['calt', 'clig', 'liga', 'kern', 'cpsp', 'locl']
+ * // ['calt', 'clig', 'liga', 'kern', 'cpsp']
  */
 export function getOpentypeFeatureInfo(): OpentypeFeatureInfo {
     return {
@@ -789,6 +788,249 @@ export function resolveFeatureClassGlyphs(
     });
 
     return allGlyphs;
+}
+
+export const OPENTYPE_SCRIPT_NAMES: Record<string, string> = {
+    DFLT: 'Default',
+    latn: 'Latin',
+    cyrl: 'Cyrillic',
+    grek: 'Greek',
+    arab: 'Arabic',
+    hebr: 'Hebrew',
+    deva: 'Devanagari',
+    dev2: 'Devanagari v.2',
+    beng: 'Bengali',
+    bng2: 'Bengali v.2',
+    gujr: 'Gujarati',
+    gjr2: 'Gujarati v.2',
+    guru: 'Gurmukhi',
+    gur2: 'Gurmukhi v.2',
+    knda: 'Kannada',
+    knd2: 'Kannada v.2',
+    mlym: 'Malayalam',
+    mlm2: 'Malayalam v.2',
+    orya: 'Odia',
+    ory2: 'Odia v.2',
+    taml: 'Tamil',
+    tml2: 'Tamil v.2',
+    telu: 'Telugu',
+    tel2: 'Telugu v.2',
+    sinh: 'Sinhala',
+    thai: 'Thai',
+    lao: 'Lao',
+    khmr: 'Khmer',
+    mymr: 'Myanmar',
+    mym2: 'Myanmar v.2',
+    tibt: 'Tibetan',
+    hang: 'Hangul',
+    hani: 'CJK Ideographic',
+    kana: 'Kana',
+    bopo: 'Bopomofo',
+    armn: 'Armenian',
+    geor: 'Georgian',
+    ethi: 'Ethiopic',
+    cher: 'Cherokee',
+    cans: 'Canadian Syllabics',
+    syrc: 'Syriac',
+    thaa: 'Thaana',
+    nko: 'N’Ko',
+    adlm: 'Adlam',
+    tfng: 'Tifinagh',
+    mong: 'Mongolian',
+    copt: 'Coptic',
+    java: 'Javanese',
+    bali: 'Balinese',
+    sund: 'Sundanese',
+    math: 'Mathematical',
+    musc: 'Musical Symbols'
+};
+
+export const OPENTYPE_LANGUAGE_NAMES: Record<string, string> = {
+    dflt: 'Default',
+    AFK: 'Afrikaans',
+    AKA: 'Akan',
+    AMH: 'Amharic',
+    APPH: 'Phonetic (Americanist)',
+    ARA: 'Arabic',
+    ARG: 'Aragonese',
+    ASM: 'Assamese',
+    AST: 'Asturian',
+    AZE: 'Azerbaijani',
+    BEL: 'Belarusian',
+    BEN: 'Bengali',
+    BGR: 'Bulgarian',
+    BOS: 'Bosnian',
+    BRE: 'Breton',
+    BRM: 'Burmese',
+    CAT: 'Catalan',
+    CEB: 'Cebuano',
+    CHE: 'Chechen',
+    CHU: 'Church Slavic',
+    COS: 'Corsican',
+    CRT: 'Crimean Tatar',
+    CSY: 'Czech',
+    CYM: 'Welsh',
+    DAN: 'Danish',
+    DEU: 'German',
+    DGR: 'Dogri',
+    ELL: 'Greek',
+    ENG: 'English',
+    ESP: 'Spanish',
+    ETI: 'Estonian',
+    EUQ: 'Basque',
+    EWE: 'Ewe',
+    FAR: 'Persian',
+    FIN: 'Finnish',
+    FOS: 'Faroese',
+    FRA: 'French',
+    FRI: 'Frisian',
+    GAE: 'Scottish Gaelic',
+    GAL: 'Galician',
+    GUJ: 'Gujarati',
+    HAU: 'Hausa',
+    HIN: 'Hindi',
+    HRV: 'Croatian',
+    HUN: 'Hungarian',
+    HYE: 'Armenian',
+    IND: 'Indonesian',
+    IPPH: 'Phonetic (IPA)',
+    IRI: 'Irish',
+    ISL: 'Icelandic',
+    ITA: 'Italian',
+    IWR: 'Hebrew',
+    JAN: 'Japanese',
+    JAV: 'Javanese',
+    JII: 'Yiddish',
+    KAN: 'Kannada',
+    KAT: 'Georgian',
+    KAZ: 'Kazakh',
+    KHM: 'Khmer',
+    KIR: 'Kyrgyz',
+    KOK: 'Konkani',
+    KOR: 'Korean',
+    KSH: 'Kashmiri',
+    KUR: 'Kurdish',
+    LAO: 'Lao',
+    LAT: 'Latin',
+    LTH: 'Lithuanian',
+    LTZ: 'Luxembourgish',
+    LVI: 'Latvian',
+    MAH: 'Marshallese',
+    MAL: 'Malayalam',
+    MAR: 'Marathi',
+    MKD: 'Macedonian',
+    MLR: 'Malayalam Reformed',
+    MLY: 'Malay',
+    MOL: 'Moldavian',
+    MON: 'Mongolian',
+    MSY: 'Malay (Arabic)',
+    MTS: 'Maltese',
+    NAV: 'Navajo',
+    NEP: 'Nepali',
+    NLD: 'Dutch',
+    NOR: 'Norwegian',
+    NSM: 'Northern Sami',
+    NYN: 'Norwegian Nynorsk',
+    OCI: 'Occitan',
+    ORI: 'Odia',
+    PAN: 'Punjabi',
+    PAS: 'Pashto',
+    PGR: 'Polytonic Greek',
+    PLK: 'Polish',
+    PTG: 'Portuguese',
+    ROM: 'Romanian',
+    RUS: 'Russian',
+    SAN: 'Sanskrit',
+    SIN: 'Sinhala',
+    SKY: 'Slovak',
+    SLV: 'Slovenian',
+    SND: 'Sindhi',
+    SQI: 'Albanian',
+    SRB: 'Serbian',
+    SVE: 'Swedish',
+    SWA: 'Swahili',
+    TAM: 'Tamil',
+    TAT: 'Tatar',
+    TEL: 'Telugu',
+    TGK: 'Tajik',
+    THA: 'Thai',
+    TIB: 'Tibetan',
+    TRK: 'Turkish',
+    TUK: 'Turkmen',
+    UIG: 'Uyghur',
+    UKR: 'Ukrainian',
+    URD: 'Urdu',
+    UZB: 'Uzbek',
+    VIT: 'Vietnamese',
+    WEL: 'Welsh',
+    YIC: 'Yi Classic',
+    YIM: 'Yi Modern',
+    ZHH: 'Chinese (Hong Kong)',
+    ZHP: 'Chinese (Phonetic)',
+    ZHS: 'Chinese (Simplified)',
+    ZHT: 'Chinese (Traditional)'
+};
+
+export function getOpenTypeScriptName(tag: string): string {
+    const trimmed = tag.trim();
+    return OPENTYPE_SCRIPT_NAMES[trimmed] || trimmed;
+}
+
+export function getOpenTypeLanguageName(tag: string): string {
+    const trimmed = tag.trim();
+    if (trimmed.toLowerCase() === 'dflt') {
+        return 'Default';
+    }
+    return OPENTYPE_LANGUAGE_NAMES[trimmed] || trimmed;
+}
+
+export function extractFontLanguageSystemPairs(
+    features: FontFeaturesLike | null | undefined
+): Record<string, string[]> {
+    const map = new Map<string, Set<string>>();
+    if (!features) {
+        return {};
+    }
+
+    const allCode: string[] = [];
+    if (features.prefixes) {
+        Object.values(features.prefixes).forEach((prefix) => {
+            if (prefix?.code) {
+                allCode.push(prefix.code);
+            }
+        });
+    }
+    if (features.features) {
+        features.features.forEach(([, codeData]) => {
+            if (codeData?.code) {
+                allCode.push(codeData.code);
+            }
+        });
+    }
+
+    const languageSystemRegex = /languagesystem\s+(\w+)\s+(\w+)\s*;/gi;
+    allCode.forEach((code) => {
+        // Strip single-line `#` comments before matching.
+        const stripped = code.replace(/#[^\n]*/g, '');
+        let match: RegExpExecArray | null;
+        while ((match = languageSystemRegex.exec(stripped)) !== null) {
+            const scriptTag = match[1].trim();
+            const langTag = match[2].trim();
+            if (!scriptTag || !langTag) continue;
+            let langs = map.get(scriptTag);
+            if (!langs) {
+                langs = new Set<string>();
+                map.set(scriptTag, langs);
+            }
+            langs.add(langTag);
+        }
+    });
+
+    const result: Record<string, string[]> = {};
+    for (const [scriptTag, langs] of map.entries()) {
+        result[scriptTag] = Array.from(langs);
+    }
+    return result;
 }
 
 export function extractFontLanguageSystems(

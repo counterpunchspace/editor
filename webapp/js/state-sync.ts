@@ -86,33 +86,36 @@ export function enableSync() {
         }
     }
 
-    // Same race as axes: updateFeaturesUI can fill default-off states after
-    // URL restore wrote enabled tags into StateManager. Push those tags back
-    // onto FeaturesManager and reshape so `?features=` survives reload.
+    // Same race as axes: updateFeaturesUI can fill default states after
+    // URL restore wrote feature overrides or language into StateManager.
+    // Push those back onto FeaturesManager and reshape so `?features=` and
+    // `?lang=` survive reload.
     const featuresManager = window.glyphCanvas?.featuresManager;
     if (featuresManager && window.stateManager) {
-        const restored =
-            window.stateManager.editor_opentype_features_in_subset || {};
-        const enabledTags = Object.entries(restored)
-            .filter(([, enabled]) => enabled)
-            .map(([tag]) => tag);
+        let needsReshape = false;
 
-        if (enabledTags.length > 0) {
-            let needsReshape = false;
-            for (const tag of enabledTags) {
-                if (featuresManager.featureSettings[tag] !== true) {
-                    featuresManager.featureSettings[tag] = true;
-                    needsReshape = true;
-                }
+        const restoredOverrides =
+            window.stateManager.editor_opentype_feature_overrides || {};
+        if (Object.keys(restoredOverrides).length > 0) {
+            if (featuresManager.applyFeatureOverrides(restoredOverrides)) {
+                needsReshape = true;
             }
-            featuresManager.syncFeatureButtonEnabledClasses();
-            featuresManager.updateFeatureResetButton();
-            // Do not reshape over a live outline session that started after
-            // restore (tests and users can enter edit before this compile
-            // finishes). Feature tags are already on FeaturesManager.
-            if (needsReshape && !window.glyphCanvas?.outlineEditor?.active) {
-                featuresManager.call('change');
-            }
+        }
+
+        const restoredLang = window.stateManager.editor_opentype_language;
+        if (
+            typeof restoredLang === 'string' &&
+            restoredLang.length > 0 &&
+            featuresManager.setLanguageFromUrlParam(restoredLang)
+        ) {
+            needsReshape = true;
+        }
+
+        // Do not reshape over a live outline session that started after
+        // restore (tests and users can enter edit before this compile
+        // finishes). Feature overrides and language are already on FeaturesManager.
+        if (needsReshape && !window.glyphCanvas?.outlineEditor?.active) {
+            featuresManager.call('change');
         }
     }
 
@@ -354,6 +357,10 @@ export function initStateSync(glyphCanvas: GlyphCanvas) {
                 featuresInSubset;
             window.stateManager.editor_opentype_features_not_in_subset =
                 featuresNotInSubset;
+            window.stateManager.editor_opentype_feature_overrides =
+                glyphCanvas.featuresManager!.getFeatureOverrides();
+            window.stateManager.editor_opentype_language =
+                glyphCanvas.featuresManager!.getUrlLanguageParam();
 
             const enabledInSubsetCount =
                 Object.values(featuresInSubset).filter(Boolean).length;

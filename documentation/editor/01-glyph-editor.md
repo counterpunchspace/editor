@@ -35,4 +35,16 @@ Next to the Tabs dropdown sit **line height** (`100%` = one em / `upm`), **point
   - In **outline mode**: press once to frame the active glyph, press again to zoom out to a 25% line overview.
   - In **text mode**: press once for the line overview, press again to fit the entire text run.
 
+## OpenType features and language picker
+
+The right sidebar lists your font’s variable axes and discretionary **OpenType Features**. Click any feature tag to toggle it on or off on the live canvas, or click **Reset** to return all feature toggles to their defaults.
+
+When your font defines more than one writing script or any language-specific lookups (such as localized forms in `locl`), a **language picker** appears at the top of the OpenType Features section. It groups languages under their writing script alongside **Default (Auto)**:
+
+- Choose **Default (Auto)** to let the shaper detect each run’s writing script automatically.
+- Choose **Default (`dflt`)** under a writing script to force that writing script (for example, to test `DFLT` fallback or neutral characters).
+- Choose a **language** (such as **Turkish (`TRK`)** or **Urdu (`URD`)**) to preview its localized shaping without breaking runs of another writing script in mixed text. Features that are not registered for the selected writing script and language are dimmed.
+
+Non-default feature overrides (`?features=ss01,-liga`) and the selected language (`?lang=latn:ROM`) are stored in the URL so reloads and linked windows keep your exact proofing setup.
+
 Next: [Outline drawing](02-outline-drawing.md), [Automatic composition](07-automatic-composition.md), [Axes and stations](03-axes-stations.md), or [Keyboard shortcuts](../reference/keyboard-shortcuts.md#editor).

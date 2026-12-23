@@ -10,7 +10,7 @@ import { Logger } from './logger';
 import { runBridgeUndoRedo } from './change-bridge-init';
 import { getUndoRedoContext } from './undo-redo-context';
 import {
-    encodeFeatures,
+    encodeFeatureOverrides,
     encodeLocation,
     encodeTextForUrl,
     formatUrl
@@ -203,11 +203,10 @@ function applyCurrentEditorStateToUrl(url: URL): void {
     const cursorPosition = window.stateManager?.editor_cursor_position;
     const editorMode = window.stateManager?.editor_mode;
     const variationLocation = window.stateManager?.editor_variation_location;
-    const activeFeatures = Object.entries(
-        window.stateManager?.editor_opentype_features_in_subset || {}
-    )
-        .filter(([, enabled]) => enabled)
-        .map(([tag]) => tag);
+    const featureOverrides =
+        window.stateManager?.editor_opentype_feature_overrides || {};
+    const encodedOverrides = encodeFeatureOverrides(featureOverrides);
+    const otLang = window.stateManager?.editor_opentype_language;
 
     if (typeof editorFile === 'string' && editorFile.length > 0) {
         url.searchParams.set('file', editorFile);
@@ -248,10 +247,16 @@ function applyCurrentEditorStateToUrl(url: URL): void {
         url.searchParams.delete('location');
     }
 
-    if (activeFeatures.length > 0) {
-        url.searchParams.set('features', encodeFeatures(activeFeatures));
+    if (encodedOverrides.length > 0) {
+        url.searchParams.set('features', encodedOverrides);
     } else {
         url.searchParams.delete('features');
+    }
+
+    if (typeof otLang === 'string' && otLang.length > 0) {
+        url.searchParams.set('lang', otLang);
+    } else {
+        url.searchParams.delete('lang');
     }
 
     const lineHeight = parseLineHeightPercent(
