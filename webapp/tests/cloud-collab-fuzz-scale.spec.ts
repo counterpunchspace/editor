@@ -128,11 +128,6 @@ async function applyBrowserGlyphEdit(
                 w.fontManager?.getSparseResidencyMode?.() === 'cloud' &&
                 typeof w.fontManager?.ensureSparseHydration === 'function'
             ) {
-                if (
-                    typeof w.glyphCanvas?.textRunEditor?.setText === 'function'
-                ) {
-                    w.glyphCanvas.textRunEditor.setText(name);
-                }
                 for (let attempt = 0; attempt < 3; attempt++) {
                     const blockers: string[] =
                         w.patchSyncEngine?.listSparseWriteBlockers?.([name]) ??

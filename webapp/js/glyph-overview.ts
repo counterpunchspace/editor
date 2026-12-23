@@ -240,11 +240,21 @@ class GlyphOverview extends GlyphOverviewView {
     public flushPendingHiddenGlyphSync(): void {
         if (!this.pendingHiddenGlyphSync) return;
         this.pendingHiddenGlyphSync = false;
-        const glyphs = listOverviewGlyphRecords({
-            fontJson: window.fontManager?.currentFont?.babelfontData as
-                Record<string, unknown> | null | undefined,
-            hydratedGlyphs: window.currentFontModel?.glyphs || []
-        }).map((glyph) => ({
+        const fontJson = window.fontManager?.currentFont?.babelfontData as
+            | Record<string, unknown>
+            | null
+            | undefined;
+        const hydratedGlyphNames = fontJson?.glyphCatalog
+            ? window.currentFontModel?.glyphNames
+            : undefined;
+        const glyphs = listOverviewGlyphRecords(
+            hydratedGlyphNames
+                ? { fontJson, hydratedGlyphNames }
+                : {
+                      fontJson,
+                      hydratedGlyphs: window.currentFontModel?.glyphs || []
+                  }
+        ).map((glyph) => ({
             id: glyph.id,
             name: glyph.name,
             codepoints: glyph.codepoints

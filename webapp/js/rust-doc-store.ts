@@ -40,6 +40,18 @@ export type RustDocBackend = typeof webWasm & {
         glyphName: string,
         drawingId: string
     ): string | undefined | null;
+    rust_doc_drawing_merge_to_yrs?(
+        docHandle: number,
+        yrsHandle: number,
+        mapId: number,
+        glyphName: string,
+        drawingId: string,
+        captureBefore: boolean
+    ): string;
+    yrs_map_drawing_fingerprint?(
+        yrsHandle: number,
+        mapId: number
+    ): string | undefined;
     doc_reorder_glyphs?(
         handle: number,
         keepIndices: Uint32Array
@@ -1483,7 +1495,8 @@ function getDocReadWindow(backend: RustDocBackend, handle: number) {
         win.rev = rev;
         win.glyphs.clear();
     }
-    if (win.topoRev !== topoRev || win.metaRev !== metaRev) {
+    const hasTopoRev = typeof backend.doc_topology_revision === 'function';
+    if (win.topoRev !== topoRev || (!hasTopoRev && win.metaRev !== metaRev)) {
         win.topoRev = topoRev;
         win.glyphNames = null;
         win.glyphCodepoints.clear();
@@ -2124,11 +2137,14 @@ export function snapshotRustDocProxy<T>(value: T): T {
  * materializing full glyph/drawing JSON on the JS heap (CW-88).
  */
 export function computeRustDocDrawingFingerprint(
-    glyphs: unknown,
+    glyphsOrHandle: unknown,
     glyphName: string,
     drawingId: string
 ): string | null {
-    const handle = getRustDocHandle(glyphs);
+    const handle =
+        typeof glyphsOrHandle === 'number'
+            ? glyphsOrHandle
+            : getRustDocHandle(glyphsOrHandle);
     if (handle === null) return null;
     const backend = getRustDocBackend();
     if (typeof backend.doc_compute_drawing_fingerprint !== 'function')

@@ -335,15 +335,281 @@ impl CloudRoomState {
         Ok((state, font))
     }
 
+    /// Normalize a single serialized glyph JSON object for canonical Room Layout 2
+    /// seeding: sets its stable `id` and restores `"master": {"type": "FreeFloating"}`
+    /// where `babelfont::Layer` omitted the default `LayerType::FreeFloating`.
+    fn normalize_seed_glyph_json(g: &mut JsonValue, gid: &str) {
+        if let Some(obj) = g.as_object_mut() {
+            obj.insert("id".to_string(), JsonValue::String(gid.to_string()));
+            if let Some(layers_val) = obj.get_mut("layers") {
+                let normalize_layer = |layer: &mut JsonValue| {
+                    if let Some(lobj) = layer.as_object_mut() {
+                        if !lobj.contains_key("master")
+                            || matches!(lobj.get("master"), Some(JsonValue::Null))
+                        {
+                            lobj.insert(
+                                "master".to_string(),
+                                serde_json::json!({ "type": "FreeFloating" }),
+                            );
+                        }
+                    }
+                };
+                match layers_val {
+                    JsonValue::Array(arr) => {
+                        for layer in arr.iter_mut() {
+                            normalize_layer(layer);
+                        }
+                    }
+                    JsonValue::Object(map) => {
+                        for layer in map.values_mut() {
+                            normalize_layer(layer);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// Build a canonical Room Layout 2 sharded `yrs::Doc` set from a `babelfont::Font`
     /// for cloud seeding (`POST /room/:id/pack` + `POST /api/cloud/assets/:id/finalize`).
+    ///
+    /// CT-11: Serializes only font header fields via `serialize_font_header_fields`
+    /// and serializes/writes each `&babelfont::Glyph` one at a time so no monolithic
+    /// full-font `serde_json::Value` DOM is held in memory.
     pub fn seed_from_font(
         font: &Font,
         existing_glyph_ids: Option<&HashMap<String, String>>,
     ) -> CoreResult<(Self, Vec<(String, Vec<u8>)>)> {
-        let mut font_val = serde_json::to_value(font)
-            .map_err(|e| CoreError::Hydration(format!("Failed to serialize font for seed: {e}")))?;
-        Self::seed_from_font_json(&mut font_val, existing_glyph_ids)
+        let glyph_count = font.glyphs.len();
+
+        // 1. Assign stable glyph IDs and collect glyph order + name -> id map
+        // directly from typed `babelfont::Glyph`s without JSON serialization.
+        let mut glyph_ids: Vec<String> = Vec::with_capacity(glyph_count);
+        let mut glyph_order: Vec<JsonValue> = Vec::with_capacity(glyph_count);
+        let mut id_by_name: HashMap<String, String> = HashMap::with_capacity(glyph_count);
+        for g in font.glyphs.iter() {
+            let name = g.name.as_str();
+            let existing_id = existing_glyph_ids
+                .and_then(|m| m.get(name))
+                .map(|s| s.strip_prefix("glyph:").unwrap_or(s).to_string())
+                .filter(|s| !s.is_empty());
+            let gid = existing_id.unwrap_or_else(crate::handles::generate_stable_id);
+            if !name.is_empty() {
+                id_by_name.insert(name.to_string(), gid.clone());
+                glyph_order.push(JsonValue::String(name.to_string()));
+            }
+            glyph_ids.push(gid);
+        }
+
+        // 2. Serialize header fields only (no `glyphs`), extract features + kerning.
+        let mut root_obj = serialize_font_header_fields(font)?;
+        let features_val = root_obj.remove("features");
+        root_obj.remove("glyphCatalog");
+        root_obj.remove("codepointIndex");
+        root_obj.insert("glyphOrder".to_string(), JsonValue::Array(glyph_order));
+        root_obj
+            .entry("variation_sequences".to_string())
+            .or_insert_with(|| JsonValue::Object(JsonMap::new()));
+        root_obj
+            .entry("cross_axis_mappings".to_string())
+            .or_insert_with(|| JsonValue::Array(Vec::new()));
+
+        let mut kerning_entries: Vec<(String, String, String, JsonValue)> = Vec::new();
+        if let Some(JsonValue::Array(masters)) = root_obj.get_mut("masters") {
+            for m in masters.iter_mut() {
+                let Some(mobj) = m.as_object_mut() else {
+                    continue;
+                };
+                let master_id = mobj
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let kern_l = mobj.remove("kerning");
+                for (pair, val) in ydoc_write::flatten_kerning_map(kern_l.as_ref()) {
+                    kerning_entries.push((master_id.clone(), "l".to_string(), pair, val));
+                }
+                let kern_r = mobj.remove("kerning_rtl");
+                for (pair, val) in ydoc_write::flatten_kerning_map(kern_r.as_ref()) {
+                    kerning_entries.push((master_id.clone(), "r".to_string(), pair, val));
+                }
+            }
+        }
+
+        let layout = choose_room_layout(glyph_count, kerning_entries.len());
+        let catalog_buckets = layout.catalog_buckets;
+        let kerning_buckets = layout.kerning_buckets;
+        let total_shards = 3 + catalog_buckets as usize + kerning_buckets as usize + glyph_count;
+
+        let mut docs: HashMap<String, Doc> = HashMap::with_capacity(total_shards);
+        let mut shards: Vec<(String, Vec<u8>)> = Vec::with_capacity(total_shards);
+
+        // 3. Build & encode font-core doc.
+        {
+            let core_val = JsonValue::Object(root_obj);
+            let core_doc = Doc::new();
+            {
+                let layout_map = core_doc.get_or_insert_map("layout");
+                let font_map = core_doc.get_or_insert_map("font");
+                let mut txn = core_doc.transact_mut();
+                layout_map.insert(&mut txn, "version", Any::BigInt(layout.version as i64));
+                layout_map.insert(
+                    &mut txn,
+                    "catalogBuckets",
+                    Any::BigInt(layout.catalog_buckets as i64),
+                );
+                layout_map.insert(
+                    &mut txn,
+                    "kerningBuckets",
+                    Any::BigInt(layout.kerning_buckets as i64),
+                );
+                ydoc_write::json_to_core_font_map(&mut txn, &font_map, &core_val)
+                    .map_err(CoreError::Hydration)?;
+            }
+            shards.push(("font-core".to_string(), encode_ydoc_state(&core_doc)));
+            docs.insert("font-core".to_string(), core_doc);
+        }
+
+        // 4. Stream each `&babelfont::Glyph` one at a time to populate `font-deps`,
+        // `catalog:<n>`, and `glyph:<id>` without holding a full-font JSON DOM.
+        let mut glyph_shards: Vec<(String, Vec<u8>)> = Vec::with_capacity(glyph_count);
+        let mut glyph_name_to_shard: HashMap<String, String> = HashMap::with_capacity(glyph_count);
+        {
+            let catalog_docs: Vec<Doc> = (0..catalog_buckets).map(|_| Doc::new()).collect();
+            let deps_doc = Doc::new();
+            {
+                let deps_root = deps_doc.get_or_insert_map("deps");
+                let mut deps_txn = deps_doc.transact_mut();
+                let edges_map: MapRef =
+                    deps_root.insert(&mut deps_txn, "edges", yrs::MapPrelim::<Any>::new());
+                let rev_map: MapRef = deps_root.insert(
+                    &mut deps_txn,
+                    "sourceRevision",
+                    yrs::MapPrelim::<Any>::new(),
+                );
+                let catalog_maps: Vec<MapRef> = catalog_docs
+                    .iter()
+                    .map(|d| d.get_or_insert_map("catalog"))
+                    .collect();
+                let mut catalog_txns: Vec<_> =
+                    catalog_docs.iter().map(|d| d.transact_mut()).collect();
+
+                for (glyph, gid) in font.glyphs.iter().zip(glyph_ids.iter()) {
+                    let mut gval = serde_json::to_value(glyph).map_err(|e| {
+                        CoreError::Hydration(format!(
+                            "Failed to serialize glyph {} for seed: {e}",
+                            glyph.name
+                        ))
+                    })?;
+                    Self::normalize_seed_glyph_json(&mut gval, gid);
+
+                    let (comp_ids, dep_edges) = collect_glyph_dep_edges(&gval, gid, &id_by_name);
+                    if !dep_edges.is_empty() {
+                        let src_map: MapRef = edges_map.insert(
+                            &mut deps_txn,
+                            gid.as_str(),
+                            yrs::MapPrelim::<Any>::new(),
+                        );
+                        for (tid, kind) in &dep_edges {
+                            src_map.insert(&mut deps_txn, tid.as_str(), *kind);
+                        }
+                    }
+                    rev_map.insert(&mut deps_txn, gid.as_str(), "0");
+
+                    let entry = build_glyph_catalog_entry_json(&gval, gid, comp_ids);
+                    let bucket = bucket_for(gid, catalog_buckets) as usize;
+                    ydoc_write::set_json_map_entry(
+                        &mut catalog_txns[bucket],
+                        &catalog_maps[bucket],
+                        gid,
+                        &entry,
+                    )
+                    .map_err(CoreError::Hydration)?;
+
+                    let gdoc = Doc::new();
+                    {
+                        let gmap = gdoc.get_or_insert_map("glyph");
+                        let mut gtxn = gdoc.transact_mut();
+                        ydoc_write::fill_glyph_ymap(&mut gtxn, &gmap, &gval)
+                            .map_err(CoreError::Hydration)?;
+                    }
+                    let sid = format!("glyph:{gid}");
+                    let bytes = encode_ydoc_state(&gdoc);
+                    if !glyph.name.is_empty() {
+                        glyph_name_to_shard.insert(glyph.name.to_string(), sid.clone());
+                    }
+                    glyph_shards.push((sid.clone(), bytes));
+                    docs.insert(sid, gdoc);
+                }
+            }
+
+            shards.push(("font-deps".to_string(), encode_ydoc_state(&deps_doc)));
+            drop(deps_doc);
+
+            // 5. Build & encode features doc (kept in same shard order as `seed_from_font_json`).
+            {
+                let features_doc = Doc::new();
+                if let Some(ref fval) = features_val {
+                    let font_map = features_doc.get_or_insert_map("font");
+                    let mut txn = features_doc.transact_mut();
+                    ydoc_write::set_json_map_entry(&mut txn, &font_map, "features", fval)
+                        .map_err(CoreError::Hydration)?;
+                }
+                drop(features_val);
+                shards.push(("features".to_string(), encode_ydoc_state(&features_doc)));
+                docs.insert("features".to_string(), features_doc);
+            }
+
+            for (i, cdoc) in catalog_docs.into_iter().enumerate() {
+                let sid = format!("catalog:{i}");
+                shards.push((sid.clone(), encode_ydoc_state(&cdoc)));
+                docs.insert(sid, cdoc);
+            }
+        }
+        drop(id_by_name);
+
+        // 6. Build & encode kerning:<n> docs.
+        {
+            let kerning_docs: Vec<Doc> = (0..kerning_buckets).map(|_| Doc::new()).collect();
+            {
+                let kerning_maps: Vec<MapRef> = kerning_docs
+                    .iter()
+                    .map(|d| d.get_or_insert_map("kerning"))
+                    .collect();
+                let mut kerning_txns: Vec<_> =
+                    kerning_docs.iter().map(|d| d.transact_mut()).collect();
+                for (master_id, dir, pair, val) in kerning_entries {
+                    let first_side = pair.split(':').next().unwrap_or(&pair);
+                    let bucket = bucket_for(first_side, kerning_buckets) as usize;
+                    let key = format!("{master_id}|{dir}|{pair}");
+                    ydoc_write::set_json_map_entry(
+                        &mut kerning_txns[bucket],
+                        &kerning_maps[bucket],
+                        &key,
+                        &val,
+                    )
+                    .map_err(CoreError::Hydration)?;
+                }
+            }
+            for (i, kdoc) in kerning_docs.into_iter().enumerate() {
+                let sid = format!("kerning:{i}");
+                shards.push((sid.clone(), encode_ydoc_state(&kdoc)));
+                docs.insert(sid, kdoc);
+            }
+        }
+
+        // 7. Append already-encoded `glyph:<id>` shards in canonical order.
+        shards.extend(glyph_shards);
+
+        let state = Self {
+            docs,
+            glyph_name_to_shard,
+            room_layout: Some(layout),
+            pending_base_sv: HashMap::new(),
+            pending_glyph_push_meta: HashMap::new(),
+        };
+        Ok((state, shards))
     }
 
     /// Build a canonical Room Layout 2 sharded `yrs::Doc` set from a Babelfont

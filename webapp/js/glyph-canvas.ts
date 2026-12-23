@@ -1685,7 +1685,9 @@ class GlyphCanvas {
         this.onTextChange();
     }
     private _fontModelSyncRafId: number | null = null;
-    _lastCompiledAxesSignature: string | null = null;
+    _lastCompiledAxesSignature: Array<
+        [string, unknown, unknown, unknown, boolean]
+    > | null = null;
     _lastCompiledSubsetKey: string | null = null;
     private _lastPropertyPanelSignature: string | null = null;
     _suppressCursorMovedPropertyPanelUpdate = false;
@@ -3888,12 +3890,22 @@ class GlyphCanvas {
             ) ||
             fontModel?.stations?.[0] ||
             null;
-        const rawFont =
-            typeof (fontModel as { toJSON?: () => unknown } | undefined)
-                ?.toJSON === 'function'
-                ? (fontModel as { toJSON: () => unknown }).toJSON()
-                : fontModel;
-        const docHandle = getRustDocHandle(rawFont);
+        const rawDocHandle = (fontModel as { docHandle?: number } | undefined)
+            ?.docHandle;
+        const docHandle =
+            typeof rawDocHandle === 'number' && rawDocHandle > 0
+                ? rawDocHandle
+                : getRustDocHandle(
+                      typeof (
+                          fontModel as
+                              | { getRustDocView?: () => unknown }
+                              | undefined
+                      )?.getRustDocView === 'function'
+                          ? (
+                                fontModel as { getRustDocView: () => unknown }
+                            ).getRustDocView()
+                          : fontModel
+                  );
         let docRevision: number | null = null;
         const stationId = station?.id || '';
         if (docHandle !== null) {
@@ -13170,20 +13182,32 @@ function setupFontLoadingListener() {
                     } else {
                         const axesList =
                             fontManager.currentFont?.fontModel?.axes ?? [];
-                        const currentAxesSignature = JSON.stringify(
-                            axesList.map((ax: any) => [
-                                ax?.tag ?? ax?.id ?? '',
-                                ax?.min,
-                                ax?.default,
-                                ax?.max,
-                                ax?.hidden === true
-                            ])
-                        );
+                        const currentAxesSignature: Array<
+                            [string, unknown, unknown, unknown, boolean]
+                        > = axesList.map((ax: any) => [
+                            String(ax?.tag ?? ax?.id ?? ''),
+                            ax?.min,
+                            ax?.default,
+                            ax?.max,
+                            ax?.hidden === true
+                        ]);
+                        const prevAxesSignature = gc._lastCompiledAxesSignature;
+                        const axesSignatureEqual =
+                            prevAxesSignature !== null &&
+                            prevAxesSignature.length ===
+                                currentAxesSignature.length &&
+                            prevAxesSignature.every((prev, index) => {
+                                const cur = currentAxesSignature[index];
+                                return (
+                                    prev[0] === cur[0] &&
+                                    prev[1] === cur[1] &&
+                                    prev[2] === cur[2] &&
+                                    prev[3] === cur[3] &&
+                                    prev[4] === cur[4]
+                                );
+                            });
                         skipAxesUIUpdate =
-                            gc.initialFontLoaded &&
-                            gc._lastCompiledAxesSignature !== null &&
-                            gc._lastCompiledAxesSignature ===
-                                currentAxesSignature;
+                            gc.initialFontLoaded && axesSignatureEqual;
                         gc._lastCompiledAxesSignature = currentAxesSignature;
                     }
                     const rawSubsetKey =

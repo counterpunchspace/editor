@@ -329,10 +329,15 @@ async function applyStateToManagers(
     epoch: number = startupStateEpoch
 ): Promise<void> {
     // 1. Apply OpenType language and delta feature overrides FIRST (before text)
+    let languageApplied = false;
+    let featureOverridesApplied = false;
     if (glyphCanvas.featuresManager) {
         const restoredLang = window.stateManager.editor_opentype_language;
         if (typeof restoredLang === 'string' && restoredLang.length > 0) {
-            glyphCanvas.featuresManager.setLanguageFromUrlParam(restoredLang);
+            languageApplied =
+                glyphCanvas.featuresManager.setLanguageFromUrlParam(
+                    restoredLang
+                );
         }
 
         const overrides =
@@ -340,6 +345,7 @@ async function applyStateToManagers(
         if (Object.keys(overrides).length > 0) {
             console.log('Applying feature overrides:', overrides);
             await glyphCanvas.featuresManager.setFeatureOverrides(overrides);
+            featureOverridesApplied = true;
             if (epoch !== startupStateEpoch) {
                 return;
             }
@@ -385,6 +391,7 @@ async function applyStateToManagers(
 
     // 3. Apply text buffer
     const textBuffer = window.stateManager.editor_text_buffer;
+    let textBufferApplied = false;
     if (glyphCanvas.textRunEditor) {
         glyphCanvas.textRunEditor.applyLayoutSettingsFromState();
         textLayoutControls.render();
@@ -393,7 +400,17 @@ async function applyStateToManagers(
         if (!userTextBufferHasBeenWritten()) {
             console.log('Applying text:', textBuffer);
             glyphCanvas.textRunEditor.setTextBuffer(textBuffer);
+            textBufferApplied = true;
         }
+    }
+    if (
+        languageApplied &&
+        !featureOverridesApplied &&
+        !textBufferApplied &&
+        glyphCanvas.featuresManager &&
+        !glyphCanvas.outlineEditor?.active
+    ) {
+        glyphCanvas.featuresManager.call?.('change');
     }
 
     // 4-5. Apply cursor + mode. URL `cursor` is a caret offset in text

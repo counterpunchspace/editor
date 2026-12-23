@@ -12935,6 +12935,13 @@ export class Font extends ModelBase {
     private invalidateGlyphNameIndex(): void {
         glyphCodepointIndexCache.delete(this);
     }
+    /**
+     * Resident glyph names in font order, read directly from RustDocStore
+     * without materializing JS `Glyph` wrapper objects or walking Proxies.
+     */
+    get glyphNames(): string[] {
+        return this._readResidentGlyphNames();
+    }
     private _readResidentGlyphNames(): string[] {
         if (this._docHandle > 0) {
             try {
@@ -13721,10 +13728,7 @@ export class Font extends ModelBase {
      */
     getGlyphNamesByLengthDesc(): string[] {
         if (!this._glyphNamesByLengthDesc) {
-            const names: string[] = [];
-            for (const g of this._doc().glyphs) {
-                if (g && g.name) names.push(g.name);
-            }
+            const names = this.glyphNames.filter(Boolean);
             names.sort((a, b) => b.length - a.length);
             this._glyphNamesByLengthDesc = names;
         }
@@ -13734,8 +13738,8 @@ export class Font extends ModelBase {
     _getGlyphNameSet(): ReadonlySet<string> {
         if (!this._glyphNameSet) {
             const names = new Set<string>();
-            for (const g of this._doc().glyphs) {
-                if (g && g.name) names.add(g.name);
+            for (const name of this.glyphNames) {
+                if (name) names.add(name);
             }
             this._glyphNameSet = names;
         }

@@ -140,8 +140,8 @@ if [ "$SKIP_WASM_OPT" = "1" ]; then
 else
     WASM_OPT_BIN="$(command -v wasm-opt || find "$HOME/.cache/.wasm-pack" "$HOME/Library/Caches/.wasm-pack" -name wasm-opt 2>/dev/null | head -n 1 || true)"
     if [ -n "$WASM_OPT_BIN" ] && [ -x "$WASM_OPT_BIN" ]; then
-        echo "🗜️  Optimizing WASM with $WASM_OPT_BIN -O2..."
-        "$WASM_OPT_BIN" -O2 \
+        echo "🗜️  Optimizing WASM with $WASM_OPT_BIN -Os..."
+        "$WASM_OPT_BIN" -Os \
             --enable-threads \
             --enable-bulk-memory \
             --enable-mutable-globals \

@@ -6416,6 +6416,114 @@ pub fn doc_compute_drawing_fingerprint(
     })
 }
 
+/// CW-20: Compute the drawing fingerprint directly from a Yrs drawing `Y.Map`
+/// without serializing the drawing or its `format_specific` across WASM/JS.
+#[wasm_bindgen]
+pub fn yrs_map_drawing_fingerprint(
+    yrs_handle: u32,
+    map_id: u32,
+) -> Result<Option<String>, JsValue> {
+    with_yrs_map(yrs_handle, map_id, |txn, m| {
+        let mut traces = Vec::new();
+        let (val, _fs_ymap, _has_fs) =
+            counterpunch_core::ydoc_read::from_ydrawing_map_without_fs(txn, m, None, &mut traces)
+                .map_err(|e| JsValue::from_str(&e.prefixed()))?;
+        Ok(counterpunch_core::preflight::compute_drawing_fingerprint_from_json(&val))
+    })
+}
+
+/// CW-20: Read a target drawing from `DOC_STORE` as an in-process `serde_json::Value`,
+/// diff it against a Yrs drawing `Y.Map`, and merge the delta inside a single Yrs
+/// transaction without crossing WASM/JS with full drawing JSON or `encodeSnapshot()`.
+#[wasm_bindgen]
+pub fn rust_doc_drawing_merge_to_yrs(
+    doc_handle: u32,
+    yrs_handle: u32,
+    map_id: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    capture_before: bool,
+) -> Result<String, JsValue> {
+    let target: Option<serde_json::Value> = DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let doc = store
+            .get(doc_handle)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid RustDoc handle: {doc_handle}")))?;
+        let Some(&g_idx) = doc.glyph_index.get(glyph_name) else {
+            return Ok(None);
+        };
+        let layer_idx = match &doc.glyphs[g_idx] {
+            counterpunch_core::doc_store::GlyphSlot::Typed(t) => t
+                .glyph
+                .layers
+                .iter()
+                .position(|l| l.id.as_deref() == Some(drawing_id)),
+            counterpunch_core::doc_store::GlyphSlot::Raw(v) => v
+                .get("layers")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().position(|l| {
+                        l.get("id").and_then(serde_json::Value::as_str) == Some(drawing_id)
+                    })
+                }),
+        };
+        let Some(l_idx) = layer_idx else {
+            return Ok(None);
+        };
+        let path = [
+            PathSeg::Key("glyphs".to_string()),
+            PathSeg::Index(g_idx),
+            PathSeg::Key("layers".to_string()),
+            PathSeg::Index(l_idx),
+        ];
+        Ok::<_, JsValue>(doc.get_path(&path).map(|cow| cow.into_owned()))
+    })?;
+    let Some(target) = target else {
+        return Ok(r#"{"changed":false,"late":[]}"#.to_string());
+    };
+
+    with_yrs_map_mut(yrs_handle, map_id, |txn, m| {
+        use yrs::ReadTxn;
+        let mut traces = Vec::new();
+        let current = counterpunch_core::ydoc_read::from_ydrawing_map(
+            txn,
+            m,
+            Some(glyph_name),
+            &mut traces,
+        )
+        .map_err(|e| JsValue::from_str(&e.prefixed()))?;
+        let Some(diff) = counterpunch_core::ydoc_path::build_drawing_diff_delta(
+            &target,
+            Some(&current),
+            drawing_id,
+            false,
+            false,
+        ) else {
+            return Ok(r#"{"changed":false,"late":[]}"#.to_string());
+        };
+        let Some(delta_obj) = diff.get("delta").and_then(serde_json::Value::as_object) else {
+            return Ok(r#"{"changed":false,"late":[]}"#.to_string());
+        };
+        let sv_before = txn.state_vector();
+        let ds_before = txn.delete_set().clone();
+        let late =
+            counterpunch_core::ydoc_path::merge_drawing_delta_into_ymap(txn, m, delta_obj)
+                .map_err(err_to_js)?;
+        let changed = txn.state_vector() != sv_before || *txn.delete_set() != ds_before;
+        let mut out =
+            serde_json::Map::with_capacity(if changed && capture_before { 3 } else { 2 });
+        out.insert("changed".to_string(), serde_json::Value::Bool(changed));
+        out.insert(
+            "late".to_string(),
+            serde_json::to_value(&late).map_err(err_to_js)?,
+        );
+        if changed && capture_before {
+            out.insert("beforeJson".to_string(), current);
+        }
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
 
 #[wasm_bindgen]
 pub fn get_glyph_name(font_bytes: &[u8], glyph_id: u16) -> Result<String, JsValue> {
@@ -8060,5 +8168,180 @@ mod ct4_yrs_ref_tests {
         assert!(guarded_writable.is_err(), "CW-2: guarded handle must still reject writes");
         assert!(sandbox_writable.is_ok(), "CW-2: allowed sandbox handle must remain writable");
         assert!(sandbox_mut_res.is_ok(), "CW-2: mutation on allowed sandbox handle must succeed");
+    }
+
+    #[test]
+    fn cw20_rust_doc_drawing_merge_to_yrs_and_fingerprint_parity() {
+        let initial_drawing = serde_json::json!({
+            "id": "M1",
+            "width": 500.0,
+            "master": { "type": "DefaultForMaster", "master": "M1" },
+            "shapes": [{
+                "id": "p1",
+                "closed": true,
+                "nodes": [
+                    { "id": "n1", "x": 10.0, "y": 20.0, "nodetype": "Line" },
+                    { "id": "n2", "x": 110.0, "y": 20.0, "nodetype": "Line" },
+                    { "id": "n3", "x": 110.0, "y": 120.0, "nodetype": "Line" }
+                ]
+            }],
+            "anchors": [{ "id": "a1", "name": "top", "x": 60.0, "y": 150.0 }],
+            "guides": [],
+            "format_specific": { "com.example.note": "before" }
+        });
+        let updated_drawing = serde_json::json!({
+            "id": "M1",
+            "width": 620.0,
+            "master": { "type": "DefaultForMaster", "master": "M1" },
+            "shapes": [{
+                "id": "p1",
+                "closed": true,
+                "nodes": [
+                    { "id": "n1", "x": 10.0, "y": 20.0, "nodetype": "Line" },
+                    { "id": "n2", "x": 140.0, "y": 20.0, "nodetype": "Line" },
+                    { "id": "n3", "x": 140.0, "y": 120.0, "nodetype": "Line" }
+                ]
+            }],
+            "anchors": [
+                { "id": "a1", "name": "top", "x": 75.0, "y": 160.0 },
+                { "id": "a2", "name": "bottom", "x": 75.0, "y": -20.0 }
+            ],
+            "guides": [],
+            "format_specific": { "com.example.note": "after" }
+        });
+        let font_initial = serde_json::json!({
+            "upm": 1000,
+            "masters": [{ "id": "M1", "name": { "dflt": "Regular" }, "location": {} }],
+            "glyphOrder": ["A"],
+            "glyphs": [{
+                "name": "A",
+                "category": "Base",
+                "exported": true,
+                "layers": [initial_drawing]
+            }]
+        });
+        let font_updated = serde_json::json!({
+            "upm": 1000,
+            "masters": [{ "id": "M1", "name": { "dflt": "Regular" }, "location": {} }],
+            "glyphOrder": ["A"],
+            "glyphs": [{
+                "name": "A",
+                "category": "Base",
+                "exported": true,
+                "layers": [updated_drawing]
+            }]
+        });
+
+        // Build two identical Yrs drawing maps: one updated via `rust_doc_drawing_merge_to_yrs`
+        // and one via the reference `from_ydrawing_map` + `build_drawing_diff_delta` +
+        // `merge_drawing_delta_into_ymap` path.
+        let make_yrs_drawing = |glyph_json: &serde_json::Value| -> (u32, u32) {
+            let h = yrs_doc_create(Some(42.0), false);
+            let map_id = YRS_DOC_ARENA.with(|arena| {
+                let mut borrow = arena.borrow_mut();
+                let entry = borrow.get_mut(&h).unwrap();
+                let gmap = entry.doc.get_or_insert_map("glyph");
+                {
+                    let mut txn = entry.doc.transact_mut();
+                    counterpunch_core::ydoc_write::fill_glyph_ymap(&mut txn, &gmap, glyph_json)
+                        .unwrap();
+                }
+                let dmap = {
+                    let txn = entry.doc.transact();
+                    let layers = match gmap.get(&txn, "layers").unwrap() {
+                        yrs::types::Value::YMap(m) => m,
+                        _ => panic!("expected layers YMap"),
+                    };
+                    match layers.get(&txn, "M1").unwrap() {
+                        yrs::types::Value::YMap(m) => m,
+                        _ => panic!("expected M1 drawing YMap"),
+                    }
+                };
+                entry.intern_map(dmap)
+            });
+            (h, map_id)
+        };
+
+        let doc_initial = doc_open_json(font_initial.to_string()).unwrap();
+        let doc_updated = doc_open_json(font_updated.to_string()).unwrap();
+        let (yrs_fast, map_fast) = make_yrs_drawing(&font_initial["glyphs"][0]);
+        let (yrs_ref, map_ref) = make_yrs_drawing(&font_initial["glyphs"][0]);
+
+        // 1. Fingerprint parity between `yrs_map_drawing_fingerprint` and `doc_compute_drawing_fingerprint`.
+        let fp_doc_initial = doc_compute_drawing_fingerprint(doc_initial, "A", "M1");
+        let fp_yrs_initial = yrs_map_drawing_fingerprint(yrs_fast, map_fast).unwrap();
+        assert!(fp_doc_initial.is_some());
+        assert_eq!(fp_yrs_initial, fp_doc_initial);
+
+        // 2. Unchanged case: merging `doc_initial` into `yrs_fast` reports changed=false and omits beforeJson.
+        let noop_raw =
+            rust_doc_drawing_merge_to_yrs(doc_initial, yrs_fast, map_fast, "A", "M1", true)
+                .unwrap();
+        let noop: serde_json::Value = serde_json::from_str(&noop_raw).unwrap();
+        assert_eq!(noop["changed"], serde_json::Value::Bool(false));
+        assert!(noop.get("beforeJson").is_none());
+
+        // 3. Changed case (capture_before=true): reports changed=true, includes beforeJson,
+        // and produces the exact same drawing state as the reference pipeline.
+        let merged_raw =
+            rust_doc_drawing_merge_to_yrs(doc_updated, yrs_fast, map_fast, "A", "M1", true)
+                .unwrap();
+        let merged: serde_json::Value = serde_json::from_str(&merged_raw).unwrap();
+        assert_eq!(merged["changed"], serde_json::Value::Bool(true));
+        assert_eq!(merged["beforeJson"]["width"].as_f64(), Some(500.0));
+        assert_eq!(
+            merged["beforeJson"]["format_specific"]["com.example.note"],
+            serde_json::json!("before")
+        );
+
+        // Apply the same change to `yrs_ref` via the reference path.
+        let (doc_ref, dmap_ref) = clone_yrs_map(yrs_ref, map_ref).unwrap();
+        {
+            let mut txn = doc_ref.transact_mut();
+            let mut traces = Vec::new();
+            let cur =
+                counterpunch_core::ydoc_read::from_ydrawing_map(&txn, &dmap_ref, Some("A"), &mut traces)
+                    .unwrap();
+            let diff = counterpunch_core::ydoc_path::build_drawing_diff_delta(
+                &font_updated["glyphs"][0]["layers"][0],
+                Some(&cur),
+                "M1",
+                false,
+                false,
+            )
+            .expect("expected non-empty diff");
+            let delta_obj = diff["delta"].as_object().unwrap();
+            counterpunch_core::ydoc_path::merge_drawing_delta_into_ymap(&mut txn, &dmap_ref, delta_obj)
+                .unwrap();
+        }
+
+        // Compare resulting drawings from both Yrs maps.
+        let read_back = |h: u32, mid: u32| -> serde_json::Value {
+            let (d, m) = clone_yrs_map(h, mid).unwrap();
+            let txn = d.transact();
+            let mut traces = Vec::new();
+            counterpunch_core::ydoc_read::from_ydrawing_map(&txn, &m, Some("A"), &mut traces)
+                .unwrap()
+        };
+        assert_eq!(read_back(yrs_fast, map_fast), read_back(yrs_ref, map_ref));
+
+        // 4. Fingerprint parity after mutation.
+        let fp_doc_updated = doc_compute_drawing_fingerprint(doc_updated, "A", "M1");
+        let fp_yrs_updated = yrs_map_drawing_fingerprint(yrs_fast, map_fast).unwrap();
+        assert_eq!(fp_yrs_updated, fp_doc_updated);
+        assert_ne!(fp_yrs_updated, fp_yrs_initial);
+
+        // 5. Re-running merge with capture_before=false on already-synced doc is a no-op.
+        let again_raw =
+            rust_doc_drawing_merge_to_yrs(doc_updated, yrs_fast, map_fast, "A", "M1", false)
+                .unwrap();
+        let again: serde_json::Value = serde_json::from_str(&again_raw).unwrap();
+        assert_eq!(again["changed"], serde_json::Value::Bool(false));
+        assert!(again.get("beforeJson").is_none());
+
+        assert!(doc_close(doc_initial));
+        assert!(doc_close(doc_updated));
+        assert!(yrs_doc_destroy(yrs_fast));
+        assert!(yrs_doc_destroy(yrs_ref));
     }
 }

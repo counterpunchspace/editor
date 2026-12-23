@@ -730,29 +730,47 @@ export function listOverviewGlyphRecords(options: {
         name?: string;
         codepoints?: readonly number[];
     }[];
+    hydratedGlyphNames?: readonly string[];
 }): OverviewGlyphRecord[] {
     const hydratedGlyphs = options.hydratedGlyphs || [];
     const hydratedByName = new Map<
         string,
         { name?: string; codepoints?: readonly number[] }
     >();
+    const hydratedNameSet = new Set<string>();
     for (const glyph of hydratedGlyphs) {
         const name = typeof glyph?.name === 'string' ? glyph.name : '';
         if (!name) {
             continue;
         }
         hydratedByName.set(name, glyph);
+        hydratedNameSet.add(name);
+    }
+    if (options.hydratedGlyphNames) {
+        for (const name of options.hydratedGlyphNames) {
+            if (typeof name === 'string' && name) {
+                hydratedNameSet.add(name);
+            }
+        }
     }
     const owned = options.fontJson
         ? catalogFromCoreJson(options.fontJson)
         : null;
     if (!owned) {
-        return [...hydratedByName.entries()].map(([name, glyph]) => ({
+        if (hydratedByName.size > 0) {
+            return [...hydratedByName.entries()].map(([name, glyph]) => ({
+                id: name,
+                name,
+                codepoints: Array.isArray(glyph.codepoints)
+                    ? Array.from(glyph.codepoints)
+                    : [],
+                hydrated: true
+            }));
+        }
+        return [...hydratedNameSet].map((name) => ({
             id: name,
             name,
-            codepoints: Array.isArray(glyph.codepoints)
-                ? Array.from(glyph.codepoints)
-                : [],
+            codepoints: [],
             hydrated: true
         }));
     }
@@ -776,7 +794,7 @@ export function listOverviewGlyphRecords(options: {
             name: entry.name,
             glyphId: entry.glyphId,
             codepoints: Array.isArray(entry.codepoints) ? entry.codepoints : [],
-            hydrated: hydratedByName.has(entry.name)
+            hydrated: hydratedNameSet.has(entry.name)
         });
     };
     for (const name of order) {
@@ -788,15 +806,16 @@ export function listOverviewGlyphRecords(options: {
     for (const entry of liveEntries) {
         pushEntry(entry);
     }
-    for (const [name, glyph] of hydratedByName.entries()) {
+    for (const name of hydratedNameSet) {
         if (seen.has(name)) {
             continue;
         }
         seen.add(name);
+        const glyph = hydratedByName.get(name);
         records.push({
             id: name,
             name,
-            codepoints: Array.isArray(glyph.codepoints)
+            codepoints: Array.isArray(glyph?.codepoints)
                 ? Array.from(glyph.codepoints)
                 : [],
             hydrated: true

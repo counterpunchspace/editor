@@ -393,14 +393,33 @@ export function shouldBumpSparseTopologyVersionForWorkerUpdate(params: {
         origin,
         nonGlyphChangeHints
     } = params;
+    const hasUnloadedAddedComponentRefs = (): boolean => {
+        const addedRefs =
+            collectAddedComponentReferencesForSparseTopology(changeLogEntries);
+        if (addedRefs === null) return true;
+        const isSparse = bridge.hasSparseWorkingSet?.() === true;
+        for (const ref of addedRefs) {
+            if (isSparse) {
+                const docId = bridge.glyphDocumentIdForName?.(ref);
+                const resident =
+                    typeof docId === 'string' &&
+                    bridge.hasResidentGlyphDocument?.(docId) === true &&
+                    bridge.isSparseWorkingGlyphName?.(ref) !== false;
+                if (!resident) return true;
+            } else if (!window.currentFontModel?.findGlyph?.(ref)) {
+                return true;
+            }
+        }
+        return false;
+    };
     if (glyphRenamesLength > 0) return true;
     if (hasTopologyNonGlyphHint) {
-        // PM-353: Local pure glyph-delete (+ glyphOrder) cannot introduce
-        // unloaded glyphs or expand sparse dependencies, so skip bumping
-        // sparseTopologyVersion (preventing a phantom sparse-hydration storm).
-        // Remote deletes/adds, renames, feature edits, and catalog/font-deps
-        // changes still bump.
-        const isPureLocalGlyphDeleteAndOrder =
+        // PM-353 / PM-17: Local pure glyph-delete or glyph-add (+ glyphOrder)
+        // with no unloaded component references cannot expand sparse
+        // dependencies, so skip bumping sparseTopologyVersion (preventing a
+        // phantom sparse-hydration storm). Remote deletes/adds, renames,
+        // feature edits, and catalog/font-deps changes still bump.
+        const isPureLocalGlyphAddOrDeleteAndOrder =
             origin === 'local' &&
             !invalidateLayoutClosure &&
             Array.isArray(nonGlyphChangeHints) &&
@@ -420,32 +439,26 @@ export function shouldBumpSparseTopologyVersionForWorkerUpdate(params: {
                 return (
                     segments.length === 2 &&
                     segments[0] === 'glyphs' &&
-                    entry.op === 'remove'
+                    (entry.op === 'remove' || entry.op === 'add')
                 );
             });
-        if (!isPureLocalGlyphDeleteAndOrder) return true;
+        if (!isPureLocalGlyphAddOrDeleteAndOrder) return true;
+        const hasGlyphAdd = changeLogEntries.some((entry) => {
+            const path = typeof entry.path === 'string' ? entry.path : '';
+            const segments = getPathSegments(path);
+            return (
+                segments.length === 2 &&
+                segments[0] === 'glyphs' &&
+                entry.op === 'add'
+            );
+        });
+        if (hasGlyphAdd && hasUnloadedAddedComponentRefs()) return true;
     }
     if (!invalidateLayoutClosure) return false;
     if (typeof documentId !== 'string' || !documentId.startsWith('glyph:')) {
         return true;
     }
-    const addedRefs =
-        collectAddedComponentReferencesForSparseTopology(changeLogEntries);
-    if (addedRefs === null) return true;
-    const isSparse = bridge.hasSparseWorkingSet?.() === true;
-    for (const ref of addedRefs) {
-        if (isSparse) {
-            const docId = bridge.glyphDocumentIdForName?.(ref);
-            const resident =
-                typeof docId === 'string' &&
-                bridge.hasResidentGlyphDocument?.(docId) === true &&
-                bridge.isSparseWorkingGlyphName?.(ref) !== false;
-            if (!resident) return true;
-        } else if (!window.currentFontModel?.findGlyph?.(ref)) {
-            return true;
-        }
-    }
-    return false;
+    return hasUnloadedAddedComponentRefs();
 }
 
 export function buildCascadingRecompositionOperations(
@@ -2437,11 +2450,21 @@ async function refreshGlyphOverviewFromCommittedEntries(
             // hidden; `overviewVisibilityObserver` flushes it on show.
             window.glyphOverviewInstance.markPendingHiddenGlyphSync();
         } else {
-            const glyphs = listOverviewGlyphRecords({
-                fontJson: window.fontManager?.currentFont?.babelfontData as
-                    Record<string, unknown> | null | undefined,
-                hydratedGlyphs: window.currentFontModel?.glyphs || []
-            }).map((glyph) => ({
+            const fontJson = window.fontManager?.currentFont?.babelfontData as
+                | Record<string, unknown>
+                | null
+                | undefined;
+            const hydratedGlyphNames = fontJson?.glyphCatalog
+                ? window.currentFontModel?.glyphNames
+                : undefined;
+            const glyphs = listOverviewGlyphRecords(
+                hydratedGlyphNames
+                    ? { fontJson, hydratedGlyphNames }
+                    : {
+                          fontJson,
+                          hydratedGlyphs: window.currentFontModel?.glyphs || []
+                      }
+            ).map((glyph) => ({
                 id: glyph.id,
                 name: glyph.name,
                 codepoints: glyph.codepoints

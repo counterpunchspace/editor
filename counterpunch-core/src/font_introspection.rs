@@ -1308,7 +1308,7 @@ fn collect_layout_table_language_systems<'a>(
     let feature_tags: Vec<String> = feature_list
         .feature_records()
         .iter()
-        .map(|r| r.feature_tag().to_string())
+        .map(|r| r.feature_tag().to_string().trim().to_string())
         .collect();
 
     let record_lang_sys = |lang_sys: read_fonts::tables::layout::LangSys<'_>,
@@ -1337,11 +1337,12 @@ fn collect_layout_table_language_systems<'a>(
             record_lang_sys(default_lang_sys, feats);
         }
         for lang_record in script.lang_sys_records() {
+            let Ok(lang_sys) = lang_record.lang_sys(script.offset_data()) else {
+                continue;
+            };
             let lang_tag = lang_record.lang_sys_tag().to_string().trim().to_string();
             let feats = langs.entry(lang_tag).or_default();
-            if let Ok(lang_sys) = lang_record.lang_sys(script.offset_data()) {
-                record_lang_sys(lang_sys, feats);
-            }
+            record_lang_sys(lang_sys, feats);
         }
     }
 }

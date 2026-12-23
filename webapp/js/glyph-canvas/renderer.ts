@@ -3933,7 +3933,8 @@ export class GlyphCanvasRenderer {
         }
         const shapingOptions =
             textRun.featuresManager?.getHarfBuzzShapingOptions?.();
-        const cacheKey = `${text}:${blob?.byteLength || 0}:${shapingOptions?.script || ''}:${shapingOptions?.language || ''}`;
+        const features = textRun.featuresManager?.getHarfBuzzFeatures?.();
+        const cacheKey = `${text}:${blob?.byteLength || 0}:${shapingOptions?.script || ''}:${shapingOptions?.language || ''}:${features || ''}`;
         let positioned = this.decomposedPlaceholderCache.get(cacheKey);
         if (!positioned) {
             const buffer = hb.createBuffer();
@@ -3959,8 +3960,6 @@ export class GlyphCanvasRenderer {
                     buffer.setLanguage(shapingOptions.language);
                 }
                 buffer.guessSegmentProperties();
-                const features =
-                    textRun.featuresManager?.getHarfBuzzFeatures?.();
                 if (features) hb.shape(hbFont, buffer, features);
                 else hb.shape(hbFont, buffer);
                 glyphs = buffer.json();

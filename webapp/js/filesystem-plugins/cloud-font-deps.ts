@@ -857,33 +857,42 @@ export function computeSparseHydrationPartition(options: {
         }
         return false;
     };
-    const working = new Set(nestedParts);
-    for (const id of [...working]) {
+    const newlyRequestedWorking = new Set(nestedParts);
+    for (const id of [...newlyRequestedWorking]) {
         if (reverseWorking.has(id) || seedIds.has(id) || layoutSet.has(id)) {
             continue;
         }
         if (
-            isMetricsStemOf(id, working) ||
+            isMetricsStemOf(id, newlyRequestedWorking) ||
             isMetricsStemOf(id, reverseWorking)
         ) {
-            working.delete(id);
+            newlyRequestedWorking.delete(id);
         }
     }
     // Already-chosen glyphs stay working. They do not start another reverse
     // or forward close, so a new composite or base is discovered only when
     // the caller passes those glyphs as seeds. They are editable, so their
     // write dependents below must still be resident.
+    // Emit surviving `previousWorkingIds` first (oldest-to-newest) and append
+    // newly requested working IDs at the tail (newest-last) so
+    // `trimPreviousWorkingIds` (`extras.slice(-(budget - required.length))`)
+    // evicts least-recently-requested glyphs instead of newest ones.
+    const survivingPreviousWorking: string[] = [];
     for (const id of previousWorkingIds) {
         if (
             !id ||
-            working.has(id) ||
-            isMetricsStemOf(id, working) ||
+            newlyRequestedWorking.has(id) ||
+            isMetricsStemOf(id, newlyRequestedWorking) ||
             isMetricsStemOf(id, reverseWorking)
         ) {
             continue;
         }
-        working.add(id);
+        survivingPreviousWorking.push(id);
     }
+    const working = new Set([
+        ...survivingPreviousWorking,
+        ...newlyRequestedWorking
+    ]);
     const metricsPool = closeSet([...working], options.edges, {
         kind: 'metrics-key'
     });

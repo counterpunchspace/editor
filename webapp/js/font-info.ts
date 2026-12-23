@@ -7440,7 +7440,20 @@ class FontInfoManager {
             )
             .sort((a, b) => a[0] - b[0]);
         const newMap = sortedMap.length > 0 ? sortedMap : null;
-        if (JSON.stringify(previousMap) === JSON.stringify(newMap)) return;
+        const axisMapsEqual = (
+            a: [number, number][] | null | undefined,
+            b: [number, number][] | null | undefined
+        ): boolean => {
+            if (a === b) return true;
+            if (!a || !b || a.length !== b.length) return false;
+            for (let i = 0; i < a.length; i += 1) {
+                if (a[i]?.[0] !== b[i]?.[0] || a[i]?.[1] !== b[i]?.[1]) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (axisMapsEqual(previousMap, newMap)) return;
         const changes: Array<{
             op?: 'set' | 'remove';
             path: (string | number)[];
@@ -9461,11 +9474,7 @@ class FontInfoManager {
             return;
         let updateReferences = false;
         if (type === 'class') {
-            const plan = planClassReferenceRename(
-                cloneJsonValue(features),
-                oldName,
-                newName
-            );
+            const plan = planClassReferenceRename(features, oldName, newName);
             if (plan.count > 0) {
                 const references =
                     plan.count === 1
@@ -9518,7 +9527,7 @@ class FontInfoManager {
                 map[newName] = entry;
                 if (updateReferences && type === 'class') {
                     const freshPlan = planClassReferenceRename(
-                        cloneJsonValue(doc),
+                        doc,
                         oldName,
                         newName
                     );

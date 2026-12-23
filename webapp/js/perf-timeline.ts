@@ -25,6 +25,7 @@ let timelineEntryCounter = 0;
 
 const TIMELINE_PRUNE_INTERVAL = 200;
 const TIMELINE_MAX_RETAINED_ENTRIES = 200;
+const MAX_ACTIVE_SPANS = 256;
 
 function isRetainedLifecycleLabel(label: string): boolean {
     return label.startsWith(`${MARK_PREFIX}:font.lifecycle.`);
@@ -179,6 +180,18 @@ export function timelineSpanStart(
     const startMark = toLabel(`${spanId}:start`) + suffix;
 
     activeSpans.set(spanId, { stage, startMark, contextSuffix: suffix });
+    while (activeSpans.size > MAX_ACTIVE_SPANS) {
+        const oldestKey = activeSpans.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestSpan = activeSpans.get(oldestKey);
+        activeSpans.delete(oldestKey);
+        if (
+            oldestSpan &&
+            typeof globalThis.performance?.clearMarks === 'function'
+        ) {
+            globalThis.performance.clearMarks(oldestSpan.startMark);
+        }
+    }
     if (canMark()) {
         if (options.detail !== undefined) {
             globalThis.performance.mark(startMark, { detail: options.detail });

@@ -452,6 +452,8 @@ export class GlyphOverviewView {
     protected lastContainerWidth = 0;
     protected lastContainerHeight = 0;
     protected lastLinesColumnCount = 0;
+    protected lastAppliedTileWidth = 0;
+    protected lastAppliedTileHeight = 0;
     protected lineBreakFocusLock: ResizeFocusAnchor | null = null;
     protected lineBreakFocusLockTimer: number | null = null;
     protected readonly lineBreakFocusLockSettleMs = 250;
@@ -1871,10 +1873,22 @@ export class GlyphOverviewView {
     protected applyOverviewTileLayout(): void {
         if (!this.container) return;
         const dims = this.getTileDimensions();
-        this.container.style.setProperty('--tile-width', `${dims.width}px`);
-        this.container.style.setProperty('--tile-height', `${dims.height}px`);
-        this.lastLinesColumnCount = 0;
-        this.syncLinesModeColumnsFromContainer();
+        const dimsChanged =
+            dims.width !== this.lastAppliedTileWidth ||
+            dims.height !== this.lastAppliedTileHeight;
+        if (dimsChanged) {
+            this.lastAppliedTileWidth = dims.width;
+            this.lastAppliedTileHeight = dims.height;
+            this.container.style.setProperty('--tile-width', `${dims.width}px`);
+            this.container.style.setProperty(
+                '--tile-height',
+                `${dims.height}px`
+            );
+            this.lastLinesColumnCount = 0;
+        }
+        if (dimsChanged || this.lastLinesColumnCount === 0) {
+            this.syncLinesModeColumnsFromContainer();
+        }
     }
     /**
      * @returns true when the integer column count changed (line-breaking).
@@ -2294,7 +2308,35 @@ export class GlyphOverviewView {
             this.searchTerms.length === 0 && this.activeFilterResults === null
                 ? [...this.glyphOrderIds]
                 : this.computeVisibleGlyphIds();
-        this.renderByViewMode();
+        const canTailAppendLinesMode =
+            this.viewMode === 'lines' &&
+            !this.shouldVirtualizeLinesMode() &&
+            !this.linesVirtualizationActive &&
+            this.searchTerms.length === 0 &&
+            this.activeFilterResults === null &&
+            removedIds.length === 0 &&
+            addedIds.length > 0 &&
+            previousIds.length + addedIds.length ===
+                this.glyphOrderIds.length &&
+            this.container.classList.contains('glyph-overview-lines-mode') &&
+            this.container.children.length === previousIds.length &&
+            previousIds.every((id, i) => this.glyphOrderIds[i] === id) &&
+            addedIds.every(
+                (id, i) => this.glyphOrderIds[previousIds.length + i] === id
+            );
+        if (canTailAppendLinesMode) {
+            const fragment = document.createDocumentFragment();
+            for (const id of addedIds) {
+                const tile = this.tiles.get(id);
+                if (!tile) continue;
+                if (tile.element.style.display !== '')
+                    tile.element.style.display = '';
+                fragment.appendChild(tile.element);
+            }
+            this.container.appendChild(fragment);
+        } else {
+            this.renderByViewMode();
+        }
         if (this.intersectionObserver) {
             for (const id of addedIds) {
                 const tile = this.tiles.get(id);
@@ -2302,7 +2344,9 @@ export class GlyphOverviewView {
                     this.intersectionObserver.observe(tile.element);
             }
         }
-        this.container.scrollTop = savedScrollTop;
+        if (savedScrollTop !== 0 && !canTailAppendLinesMode) {
+            this.container.scrollTop = savedScrollTop;
+        }
         if (addedIds.length > 0) {
             if (this.isOverviewHidden()) {
                 this.pendingHiddenFullOutlineRender = {
@@ -3116,7 +3160,6 @@ export class GlyphOverviewView {
                     if (message.includes('No font loaded')) {
                         glyphIds.forEach((id) => this.pendingGlyphIds.add(id));
                         skipRescheduleInFinally = true;
-                        timelineSpanEnd(batchSpanId);
                         return;
                     }
                     throw error;
@@ -3271,8 +3314,8 @@ export class GlyphOverviewView {
                 this.outlinePaintAllowed
             )
                 this.scheduleBatchRender();
+            timelineSpanEnd(batchSpanId);
         }
-        timelineSpanEnd(batchSpanId);
     }
     private async renderFallbackSingleGlyphTiles(
         fontComp: NonNullable<typeof window.fontCompilation>,

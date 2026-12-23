@@ -413,6 +413,59 @@ export const mergeDrawingDeltaIntoYMap = (
         ))
             lateChild(dm, k);
 };
+export const settleYDrawingFromRustDoc = (
+    docHandle: number,
+    yDrawingMap: M,
+    glyphName: string,
+    drawingId: string,
+    captureBefore: boolean
+): {
+    changed: boolean;
+    late: string[];
+    beforeJson?: R;
+} | null => {
+    if (!hasDoc(yDrawingMap)) return null;
+    const backend = b();
+    if (typeof backend.rust_doc_drawing_merge_to_yrs !== 'function')
+        return null;
+    const res = mTxn(yDrawingMap, (h, r) => {
+        const raw = backend.rust_doc_drawing_merge_to_yrs!(
+            docHandle,
+            h,
+            r,
+            glyphName,
+            drawingId,
+            Boolean(captureBefore)
+        );
+        return typeof raw === 'string' && raw.length > 0
+            ? (P(raw) as {
+                  changed?: boolean;
+                  late?: string[];
+                  beforeJson?: R;
+              } | null)
+            : null;
+    });
+    if (!res || typeof res !== 'object') return null;
+    const late = Array.isArray(res.late) ? res.late : [];
+    for (const k of late) lateChild(yDrawingMap, k);
+    return {
+        changed: Boolean(res.changed),
+        late,
+        ...(res.beforeJson !== undefined ? { beforeJson: res.beforeJson } : {})
+    };
+};
+export const computeYDrawingFingerprint = (yDrawingMap: M): string | null => {
+    if (!hasDoc(yDrawingMap)) return null;
+    const backend = b();
+    if (typeof backend.yrs_map_drawing_fingerprint !== 'function') return null;
+    const fp = call(() =>
+        backend.yrs_map_drawing_fingerprint!(
+            yDrawingMap.doc!.handle,
+            yDrawingMap.rustRefId
+        )
+    );
+    return typeof fp === 'string' && fp.length > 0 ? fp : null;
+};
 export const buildDrawingDiffDeltaWithOldValues = (
     d: R,
     base: R | null | undefined,

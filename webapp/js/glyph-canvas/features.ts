@@ -4,6 +4,7 @@ import {
     get_stylistic_set_names
 } from '../opentype-table-reader';
 import {
+    DEFAULT_ON_FEATURES,
     extractFontLanguageSystemPairs,
     getOpenTypeLanguageName,
     getOpenTypeScriptName,
@@ -624,7 +625,10 @@ export class FeaturesManager {
     getFeatureOverrides(): Record<string, boolean> {
         const overrides: Record<string, boolean> = {};
         for (const [tag, enabled] of Object.entries(this.featureSettings)) {
-            const defaultVal = this.defaultFeatureSettings[tag] === true;
+            const defaultVal =
+                tag in this.defaultFeatureSettings
+                    ? this.defaultFeatureSettings[tag] === true
+                    : DEFAULT_ON_FEATURES.has(tag);
             if (enabled !== defaultVal) {
                 overrides[tag] = enabled;
             }
@@ -878,8 +882,7 @@ export class FeaturesManager {
         const generation = ++this.renderGeneration;
         const { groups: languageGroups } = this.getLanguageSystemGroups();
         const showLanguagePicker = hasNonTrivialLanguageSystems(languageGroups);
-        const canValidateLanguageSelection =
-            this.editingFontBytes !== null || languageGroups.length > 0;
+        const canValidateLanguageSelection = this.editingFontBytes !== null;
         if (
             canValidateLanguageSelection &&
             (!showLanguagePicker ||
@@ -888,7 +891,16 @@ export class FeaturesManager {
                     languageGroups
                 ))
         ) {
+            const wasNonAuto = this.languageSelection.kind !== 'auto';
             this.languageSelection = { kind: 'auto' };
+            if (wasNonAuto) {
+                if (this.languageSelect) {
+                    this.languageSelect.value = encodeLanguageSystemSelection(
+                        this.languageSelection
+                    );
+                }
+                this.call('change');
+            }
         }
 
         const features = await this.getDiscretionaryFeatures();

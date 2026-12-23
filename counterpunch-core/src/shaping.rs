@@ -306,6 +306,14 @@ fn shape_into_buffer(
     let ot_lang = lang_trimmed.and_then(|s| s.strip_prefix("ot:"));
 
     if ot_script_strict.is_some() || ot_script_hybrid.is_some() || ot_lang.is_some() {
+        // CW-17: Preserve explicit ISO script when paired with an `ot:` language tag.
+        if ot_script_strict.is_none() && ot_script_hybrid.is_none() {
+            if let Some(s) = script_trimmed {
+                if let Ok(sc) = Script::from_str(s) {
+                    buffer.set_script(Some(sc));
+                }
+            }
+        }
         buffer.guess_segment_properties();
         let detected_script = buffer.script();
 
@@ -336,7 +344,17 @@ fn shape_into_buffer(
         let hb_tag = build_ot_private_use_language(applied_ot_script, applied_ot_lang);
 
         if let Some(tag_str) = hb_tag {
-            if let Ok(lang) = Language::from_str(&tag_str) {
+            // CW-17: Preserve explicit BCP-47 language when paired with an `ot:` script tag.
+            let lang_tag = if ot_lang.is_none() {
+                if let Some(raw_lang) = lang_trimmed {
+                    format!("{raw_lang}-{tag_str}")
+                } else {
+                    tag_str
+                }
+            } else {
+                tag_str
+            };
+            if let Ok(lang) = Language::from_str(&lang_tag) {
                 buffer.set_language(Some(lang));
             }
         } else if let Some(raw_lang) = lang_trimmed.filter(|_| ot_lang.is_none()) {
@@ -504,5 +522,43 @@ mod tests {
             Script::tags_for_language(Some(Script::LATIN), Some(&lang_dflt_trk));
         assert_eq!(scripts3.as_slice(), &[Tag::new(b"DFLT")]);
         assert_eq!(langs3.as_slice(), &[Tag::new(b"TRK ")]);
+    }
+
+    #[test]
+    fn cw17_mixed_iso_script_and_ot_language_preserves_script() {
+        // Apply ISO script ("Arab") before guess_segment_properties() when paired
+        // with an `ot:` language ("ot:URD") on neutral/Latin text.
+        let mut buffer = Buffer::new();
+        buffer.push_str("123");
+        let sc = Script::from_str("Arab").expect("valid ISO script");
+        buffer.set_script(Some(sc));
+        buffer.guess_segment_properties();
+        assert_eq!(buffer.script(), Some(Script::ARABIC));
+
+        let hb_tag = build_ot_private_use_language(None, Some("URD")).unwrap();
+        let lang = Language::from_str(&hb_tag).expect("valid ot lang tag");
+        buffer.set_language(Some(lang));
+
+        let (scripts, langs) = Script::tags_for_language(buffer.script(), buffer.language());
+        assert_eq!(scripts.as_slice(), &[Tag::new(b"arab")]);
+        assert_eq!(langs.as_slice(), &[Tag::new(b"URD ")]);
+    }
+
+    #[test]
+    fn cw17_mixed_ot_script_and_bcp47_language_preserves_language() {
+        // Combine BCP-47 language ("tr") with `ot:` script private-use tag ("x-hbscdflt" / "x-hbsc-...").
+        let hb_tag = build_ot_private_use_language(Some("DFLT"), None).unwrap();
+        let combined = format!("tr-{hb_tag}");
+        let lang = Language::from_str(&combined).expect("valid combined BCP-47 + ot script tag");
+        let (scripts, langs) = Script::tags_for_language(Some(Script::LATIN), Some(&lang));
+        assert_eq!(scripts.as_slice(), &[Tag::new(b"DFLT")]);
+        assert_eq!(langs.as_slice(), &[Tag::new(b"TRK ")]);
+
+        let hb_dev2 = build_ot_private_use_language(Some("dev2"), None).unwrap();
+        let combined_mr = format!("mr-{hb_dev2}");
+        let lang_mr = Language::from_str(&combined_mr).expect("valid mr + dev2 tag");
+        let (scripts2, langs2) = Script::tags_for_language(None, Some(&lang_mr));
+        assert_eq!(scripts2.as_slice(), &[Tag::new(b"dev2")]);
+        assert_eq!(langs2.as_slice(), &[Tag::new(b"MAR ")]);
     }
 }

@@ -39,6 +39,28 @@ struct FontSlot {
     cloud_state: Option<crate::ydoc::CloudRoomState>,
 }
 
+/// CW-21: Canonical in-place import normalization on a typed `babelfont::Font`
+/// (ensures every drawing has a non-empty `id` and links `FreeFloating`
+/// non-background drawings whose `id` matches a known station ID).
+fn normalize_imported_drawings_font(font: &mut Font) {
+    let known_station_ids: HashSet<String> =
+        font.masters.iter().map(|m| m.id.clone()).collect();
+    for glyph in font.glyphs.iter_mut() {
+        for layer in &mut glyph.layers {
+            if layer.id.as_deref().map(str::is_empty).unwrap_or(true) {
+                layer.id = Some(generate_stable_id());
+            }
+            if matches!(layer.master, LayerType::FreeFloating) && !layer.is_background {
+                if let Some(id) = layer.id.as_deref() {
+                    if known_station_ids.contains(id) {
+                        layer.master = LayerType::DefaultForMaster(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "ydoc")]
 fn dirty_report_cloud_inputs(report: &DirtyReport) -> (Vec<String>, Vec<String>, bool) {
     let dirty_glyphs: Vec<String> = report
@@ -99,16 +121,28 @@ impl SessionArena {
     }
 
     /// Parse Babelfont JSON and insert it into the arena.
+    ///
+    /// CW-21: Single-pass `serde_json::from_str::<Font>` + in-place drawing
+    /// normalization (matching `open_path`), falling back to the legacy
+    /// `serde_json::Value` normalizer only when raw JSON uses untagged legacy
+    /// `master` representations.
     pub fn open_json(
         &mut self,
         json_str: &str,
         options: FontOpenOptions,
     ) -> CoreResult<FontHandle> {
-        let mut val: serde_json::Value = serde_json::from_str(json_str)
-            .map_err(|e| CoreError::Serialization(format!("Invalid Babelfont JSON: {e}")))?;
-        crate::preflight::normalize_imported_drawings_json(&mut val);
-        let font: Font = serde_json::from_value(val)
-            .map_err(|e| CoreError::Serialization(format!("Invalid Babelfont JSON: {e}")))?;
+        let mut font: Font = match serde_json::from_str(json_str) {
+            Ok(f) => f,
+            Err(direct_err) => {
+                let mut val: serde_json::Value = serde_json::from_str(json_str).map_err(|_| {
+                    CoreError::Serialization(format!("Invalid Babelfont JSON: {direct_err}"))
+                })?;
+                crate::preflight::normalize_imported_drawings_json(&mut val);
+                serde_json::from_value(val)
+                    .map_err(|e| CoreError::Serialization(format!("Invalid Babelfont JSON: {e}")))?
+            }
+        };
+        normalize_imported_drawings_font(&mut font);
         Ok(self.open_font(font, options))
     }
 

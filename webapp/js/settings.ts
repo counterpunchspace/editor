@@ -128,7 +128,7 @@ const APP_SETTINGS = {
         /** Fail closed if one hydrate/seed batch exceeds this many downloaded bytes. */
         HYDRATE_BATCH_MAX_BYTES: 8 * 1024 * 1024,
         /** Estimated bytes used to preflight residency when shard sizes are unknown. */
-        SPARSE_ESTIMATED_BYTES_PER_GLYPH: 24 * 1024
+        SPARSE_ESTIMATED_BYTES_PER_GLYPH: 16 * 1024
     },
 
     // Outline editor display settings

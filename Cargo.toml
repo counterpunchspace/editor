@@ -12,48 +12,32 @@ lto = true
 codegen-units = 1
 strip = true
 
-# CW-12: Speed up hot compile/patch crates while keeping the rest of the
-# WASM bundle size-optimized at opt-level = "s".
+# CW-19: Keep only hot shaping/geometry/CRDT/build crates at opt-level 3,
+# step compiler/model crates to opt-level 2, and let the rest inherit
+# workspace [profile.release] opt-level = "s" for smaller WASM size.
 [profile.release.package.fontbe]
-opt-level = 3
-
-[profile.release.package.fontir]
-opt-level = 3
-
-[profile.release.package.write-fonts]
-opt-level = 3
-
-[profile.release.package.read-fonts]
 opt-level = 3
 
 [profile.release.package.kurbo]
 opt-level = 3
 
-[profile.release.package.babelfont-fontc-web]
-opt-level = 3
-
-# CW-15: Restore full speed on hot model/shaping/compile/CRDT crates while
-# keeping the rest of the WASM bundle size-optimized at opt-level = "s".
-[profile.release.package.counterpunch-core]
-opt-level = 3
-
-[profile.release.package.fea-rs]
-opt-level = 3
-
 [profile.release.package.harfrust]
-opt-level = 3
-
-[profile.release.package.skrifa]
 opt-level = 3
 
 [profile.release.package.yrs]
 opt-level = 3
 
-[profile.release.package.font-types]
-opt-level = 3
+[profile.release.package.counterpunch-core]
+opt-level = 2
 
-[profile.release.package.serde_json]
-opt-level = 3
+[profile.release.package.write-fonts]
+opt-level = 2
+
+[profile.release.package.fontir]
+opt-level = 2
+
+[profile.release.package.read-fonts]
+opt-level = 2
 
 # Fast incremental dev profile: keeps dependencies (fontc, harfrust, babelfont,
 # yrs, skrifa) optimized at opt-level 2 while compiling workspace crates

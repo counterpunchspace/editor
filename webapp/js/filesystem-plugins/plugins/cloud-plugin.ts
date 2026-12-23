@@ -2940,7 +2940,6 @@ export class CloudPlugin extends FilesystemPlugin {
                 return false;
             bridge.replaceSparseWorkingGlyphIds?.(mergedWorkingIds);
             this._lastOverviewHydrationChangedResidency = true;
-            window.dispatchEvent(new CustomEvent('fontModelSync'));
             return true;
         };
         const hydrationSignal = this._getHydrationAbortSignal();

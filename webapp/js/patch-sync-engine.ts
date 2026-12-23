@@ -77,7 +77,9 @@ import {
     writeDrawingFormatSpecific,
     buildDrawingDiffDelta,
     buildDrawingDiffDeltaWithOldValues,
-    mergeDrawingDeltaIntoYMap
+    computeYDrawingFingerprint,
+    mergeDrawingDeltaIntoYMap,
+    settleYDrawingFromRustDoc
 } from './change-bridge-ydoc';
 import {
     assertDrawingGeometryComplete,
@@ -2034,14 +2036,8 @@ export class PatchSyncEngine {
         this._encodedDocCache.clear();
         this._encodedDocCacheBytes = 0;
     }
-    private _encodeDocCached(doc: Y.Doc): Uint8Array {
-        const hit = this._encodedDocCache.get(doc);
-        if (hit) {
-            this._encodedDocCache.delete(doc);
-            this._encodedDocCache.set(doc, hit);
-            return hit;
-        }
-        const bytes = Y.encodeStateAsUpdate(doc);
+    private _setEncodedDocCache(doc: Y.Doc, bytes: Uint8Array): void {
+        this._deleteEncodedDocCache(doc);
         if (bytes.byteLength <= PatchSyncEngine.MAX_ENCODED_DOC_CACHE_BYTES) {
             while (
                 this._encodedDocCache.size > 0 &&
@@ -2055,6 +2051,16 @@ export class PatchSyncEngine {
             this._encodedDocCache.set(doc, bytes);
             this._encodedDocCacheBytes += bytes.byteLength;
         }
+    }
+    private _encodeDocCached(doc: Y.Doc): Uint8Array {
+        const hit = this._encodedDocCache.get(doc);
+        if (hit) {
+            this._encodedDocCache.delete(doc);
+            this._encodedDocCache.set(doc, hit);
+            return hit;
+        }
+        const bytes = Y.encodeStateAsUpdate(doc);
+        this._setEncodedDocCache(doc, bytes);
         return bytes;
     }
     private _bindDocUpdates(doc: Y.Doc, documentId: string): void {
@@ -7228,7 +7234,7 @@ export class PatchSyncEngine {
                 this._brokenScope
             );
             if (cacheFresh && wasAbsent && shard.bytes.byteLength > 0) {
-                this._encodedDocCache.set(doc, shard.bytes);
+                this._setEncodedDocCache(doc, shard.bytes);
             }
             this._noteShardCheckpoint(doc, shard);
             this._stateLoadedDocumentIds.add(shard.documentId);
@@ -17007,22 +17013,43 @@ export class PatchSyncEngine {
                     !modelDrawing
                 )
                     continue;
+                if (!knownDiffering) {
+                    const directModelFp = computeRustDocDrawingFingerprint(
+                        (fontModel as Unsafe).docHandle ??
+                            (modelDrawing as Unsafe)._data ??
+                            (fontModel as Unsafe)._data,
+                        target.glyphName,
+                        target.layerId
+                    );
+                    const directYFp =
+                        directModelFp !== null
+                            ? computeYDrawingFingerprint(drawingMap)
+                            : null;
+                    if (directModelFp !== null && directYFp !== null) {
+                        if (directModelFp === directYFp) continue;
+                    } else {
+                        const recordForFp = (
+                            typeof modelDrawing.toJSON === 'function'
+                                ? modelDrawing.toJSON()
+                                : modelDrawing
+                        ) as Record<string, unknown>;
+                        if (
+                            drawingFingerprint(recordForFp) ===
+                            drawingFingerprint(
+                                fromYDrawingWithoutFormatSpecific(
+                                    drawingMap,
+                                    fromYDrawing
+                                )
+                            )
+                        )
+                            continue;
+                    }
+                }
                 const record = (
                     typeof modelDrawing.toJSON === 'function'
                         ? modelDrawing.toJSON()
                         : modelDrawing
                 ) as Record<string, unknown>;
-                if (
-                    !knownDiffering &&
-                    drawingFingerprint(record) ===
-                        drawingFingerprint(
-                            fromYDrawingWithoutFormatSpecific(
-                                drawingMap,
-                                fromYDrawing
-                            )
-                        )
-                )
-                    continue;
                 const writes = pendingWrites.get(glyphId) ?? [];
                 writes.push({ target, drawingMap, record });
                 pendingWrites.set(glyphId, writes);
@@ -17113,23 +17140,38 @@ export class PatchSyncEngine {
         const glyphId = this._glyphIdByName.get(target.glyphName);
         const shard = glyphId ? this._glyphShards.get(glyphId) : undefined;
         if (!shard || !modelDrawing) return false;
-        const record =
-            typeof modelDrawing.toJSON === 'function'
-                ? modelDrawing.toJSON()
-                : modelDrawing;
+        const directModelFp = computeRustDocDrawingFingerprint(
+            (fontModel as Unsafe).docHandle ??
+                (modelDrawing as Unsafe)._data ??
+                (fontModel as Unsafe)._data,
+            target.glyphName,
+            target.layerId
+        );
+        let cachedModelFp: string | null = null;
+        const getModelFp = (): string => {
+            if (cachedModelFp === null) {
+                const record =
+                    typeof modelDrawing.toJSON === 'function'
+                        ? modelDrawing.toJSON()
+                        : modelDrawing;
+                cachedModelFp = drawingFingerprint(record);
+            }
+            return cachedModelFp;
+        };
         const differsFromDoc = (doc: Y.Doc): boolean => {
             const drawingMap = (
                 doc.getMap('glyph').get('layers') as Y.Map<unknown> | undefined
             )?.get(target.layerId);
+            if (!(drawingMap instanceof Y.Map)) return false;
+            if (directModelFp !== null) {
+                const directYFp = computeYDrawingFingerprint(drawingMap);
+                if (directYFp !== null) return directModelFp !== directYFp;
+            }
             return (
-                drawingMap instanceof Y.Map &&
-                drawingFingerprint(record) !==
-                    drawingFingerprint(
-                        fromYDrawingWithoutFormatSpecific(
-                            drawingMap,
-                            fromYDrawing
-                        )
-                    )
+                getModelFp() !==
+                drawingFingerprint(
+                    fromYDrawingWithoutFormatSpecific(drawingMap, fromYDrawing)
+                )
             );
         };
         if (shard.kind === 'live') return differsFromDoc(shard.doc);
@@ -18560,19 +18602,19 @@ export class PatchSyncEngine {
                     : first.op === 'add'
                       ? ('add' as const)
                       : last.op;
-            const clonedOldValue = cloneHistoryValue(entry.originalValue);
-            const clonedFinalValue =
-                last.op === 'remove'
-                    ? undefined
-                    : cloneHistoryValue(entry.finalValue);
+            // Buffered operations are already deep-cloned when pushed into
+            // `_tx.bufferedOperations`; reuse `entry.originalValue` and
+            // `entry.finalValue` directly instead of cloning a second time.
+            const originalValue = entry.originalValue;
+            const finalValue =
+                last.op === 'remove' ? undefined : entry.finalValue;
             collapsed.push({
                 ...last,
                 op: collapsedOp,
-                oldValue: clonedOldValue,
-                newValue:
-                    last.op === 'remove' ? last.newValue : clonedFinalValue,
-                applyOldValue: clonedOldValue,
-                applyNewValue: clonedFinalValue
+                oldValue: originalValue,
+                newValue: last.op === 'remove' ? last.newValue : finalValue,
+                applyOldValue: originalValue,
+                applyNewValue: finalValue
             });
         }
         return collapsed;
@@ -20622,25 +20664,39 @@ export class PatchSyncEngine {
             prefetchedDrawingJson?: Record<string, unknown> | null;
         }>
     ): WorkerReplayTarget[] {
+        const docHandle = getRustDocHandle(this._docView());
+        const canDirectSettle =
+            docHandle !== null &&
+            typeof getRustDocBackend().rust_doc_drawing_merge_to_yrs ===
+                'function';
+        const directItems: Array<{
+            glyphName: string;
+            drawingId: string;
+            yDrawingMap: Y.Map<unknown>;
+        }> = [];
         const pendingDraws: Array<{
             glyphName: string;
             drawingId: string;
             delta: Record<string, unknown>;
             yDrawingJson: Record<string, unknown>;
         }> = [];
-        for (const item of items) {
+        const buildSlowPendingDraw = (
+            item: {
+                glyphName: string;
+                drawingId: string;
+                prefetchedDrawingJson?: Record<string, unknown> | null;
+            },
+            yDrawingMap: Y.Map<unknown>
+        ): {
+            glyphName: string;
+            drawingId: string;
+            delta: Record<string, unknown>;
+            yDrawingJson: Record<string, unknown>;
+        } | null => {
             const drawingJson =
                 item.prefetchedDrawingJson ??
                 this._getFontJsonDrawing(item.glyphName, item.drawingId);
-            if (!drawingJson) continue;
-            const glyphMap = this._glyphMapForName(item.glyphName);
-            const drawingsMap =
-                glyphMap instanceof Y.Map ? glyphMap.get('layers') : null;
-            const yDrawingMap =
-                drawingsMap instanceof Y.Map
-                    ? drawingsMap.get(item.drawingId)
-                    : null;
-            if (!(yDrawingMap instanceof Y.Map)) continue;
+            if (!drawingJson) return null;
             const yDrawingJson = fromYDrawing(yDrawingMap) as Record<
                 string,
                 unknown
@@ -20651,15 +20707,35 @@ export class PatchSyncEngine {
                 item.drawingId,
                 cloneHistoryValue
             );
-            if (!delta) continue;
-            pendingDraws.push({
+            if (!delta) return null;
+            return {
                 glyphName: item.glyphName,
                 drawingId: item.drawingId,
                 delta,
                 yDrawingJson
-            });
+            };
+        };
+        for (const item of items) {
+            const glyphMap = this._glyphMapForName(item.glyphName);
+            const drawingsMap =
+                glyphMap instanceof Y.Map ? glyphMap.get('layers') : null;
+            const yDrawingMap =
+                drawingsMap instanceof Y.Map
+                    ? drawingsMap.get(item.drawingId)
+                    : null;
+            if (!(yDrawingMap instanceof Y.Map)) continue;
+            if (canDirectSettle && item.prefetchedDrawingJson == null) {
+                directItems.push({
+                    glyphName: item.glyphName,
+                    drawingId: item.drawingId,
+                    yDrawingMap
+                });
+                continue;
+            }
+            const slow = buildSlowPendingDraw(item, yDrawingMap);
+            if (slow) pendingDraws.push(slow);
         }
-        if (!pendingDraws.length) return [];
+        if (!directItems.length && !pendingDraws.length) return [];
         // The JSON can differ from the stored drawing in form only; then the
         // write changes nothing, and the room must not be baselined (a
         // baselined glyph gets a revision stamp, which would go unsent).
@@ -20676,7 +20752,11 @@ export class PatchSyncEngine {
             Boolean(glyphIdForDoc) &&
             Boolean(replaySession?.preStampedByGlyphId) &&
             !replaySession!.preStampedByGlyphId!.has(glyphIdForDoc!);
-        const changedEntries: typeof pendingDraws = [];
+        const changedEntries: Array<{
+            glyphName: string;
+            drawingId: string;
+            yDrawingJson?: Record<string, unknown>;
+        }> = [];
         let stampedToken: { glyphId: string; revision: string } | null = null;
         const snapshotsEqual = (a: Uint8Array, b: Uint8Array): boolean => {
             if (a.byteLength !== b.byteLength) return false;
@@ -20690,6 +20770,39 @@ export class PatchSyncEngine {
                 doc,
                 documentId,
                 () => {
+                    for (const item of directItems) {
+                        const directRes = settleYDrawingFromRustDoc(
+                            docHandle!,
+                            item.yDrawingMap,
+                            item.glyphName,
+                            item.drawingId,
+                            Boolean(replaySession)
+                        );
+                        if (directRes !== null) {
+                            if (directRes.changed) {
+                                changedEntries.push({
+                                    glyphName: item.glyphName,
+                                    drawingId: item.drawingId,
+                                    yDrawingJson: directRes.beforeJson
+                                });
+                            }
+                            continue;
+                        }
+                        const slow = buildSlowPendingDraw(
+                            item,
+                            item.yDrawingMap
+                        );
+                        if (!slow) continue;
+                        const snapBefore = doc.encodeSnapshot();
+                        this._applyDrawingDelta(
+                            slow.glyphName,
+                            slow.drawingId,
+                            slow.delta
+                        );
+                        const snapAfter = doc.encodeSnapshot();
+                        if (!snapshotsEqual(snapBefore, snapAfter))
+                            changedEntries.push(slow);
+                    }
                     for (const entry of pendingDraws) {
                         const snapBefore = doc.encodeSnapshot();
                         this._applyDrawingDelta(
@@ -20722,6 +20835,16 @@ export class PatchSyncEngine {
                 HISTORY_REPLAY_ORIGIN
             );
         } else {
+            for (const item of directItems) {
+                const slow = buildSlowPendingDraw(item, item.yDrawingMap);
+                if (!slow) continue;
+                this._applyDrawingDelta(
+                    slow.glyphName,
+                    slow.drawingId,
+                    slow.delta
+                );
+                changedEntries.push(slow);
+            }
             for (const entry of pendingDraws) {
                 this._applyDrawingDelta(
                     entry.glyphName,
@@ -20744,12 +20867,14 @@ export class PatchSyncEngine {
         }
         if (replaySession) {
             for (const entry of changedEntries) {
-                replaySession.dependentRollbacks.push({
-                    documentId,
-                    glyphName: entry.glyphName,
-                    drawingId: entry.drawingId,
-                    beforeJson: entry.yDrawingJson
-                });
+                if (entry.yDrawingJson) {
+                    replaySession.dependentRollbacks.push({
+                        documentId,
+                        glyphName: entry.glyphName,
+                        drawingId: entry.drawingId,
+                        beforeJson: entry.yDrawingJson
+                    });
+                }
             }
         }
         return changedEntries.map((entry) => ({
