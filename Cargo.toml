@@ -32,6 +32,32 @@ opt-level = 3
 [profile.release.package.babelfont-fontc-web]
 opt-level = 3
 
+# CW-15: Restore full speed on hot model/shaping/compile/CRDT crates while
+# keeping the rest of the WASM bundle size-optimized at opt-level = "s".
+[profile.release.package.counterpunch-core]
+opt-level = 3
+
+[profile.release.package.babelfont]
+opt-level = 3
+
+[profile.release.package.fea-rs]
+opt-level = 3
+
+[profile.release.package.harfrust]
+opt-level = 3
+
+[profile.release.package.skrifa]
+opt-level = 3
+
+[profile.release.package.yrs]
+opt-level = 3
+
+[profile.release.package.font-types]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
 # Fast incremental dev profile: keeps dependencies (fontc, harfrust, babelfont,
 # yrs, skrifa) optimized at opt-level 2 while compiling workspace crates
 # incrementally without LTO (~5–10s per edit instead of ~60–95s).

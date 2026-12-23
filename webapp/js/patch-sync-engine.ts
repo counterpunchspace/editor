@@ -302,6 +302,7 @@ import {
     assertEncodableLiveDoc
 } from './cloud-document-encode-gate';
 import {
+    estimatePendingShardBytes,
     measureShardBytesForSubmit,
     evaluateCollabSubmit,
     type CollabSubmitDecision,
@@ -17439,8 +17440,14 @@ export class PatchSyncEngine {
      * as several room transactions, split between values). The room's size
      * counts the values it replaces as gone: the cloud collects them.
      */
+    private _measureShardEncodedBytes(doc: Y.Doc): number {
+        return doc.gc
+            ? this._encodeDocCached(doc).byteLength
+            : collectedEncodedByteLength(doc);
+    }
     private _estimateCommitSubmitRequests(
-        operations: TransactionBufferedOperation[]
+        operations: TransactionBufferedOperation[],
+        preWriteMeasuredBytes?: Map<string, number>
     ): CollabSubmitRequest[] {
         const byDocument = new Map<
             string,
@@ -17495,10 +17502,9 @@ export class PatchSyncEngine {
                     let replaced = 0;
                     for (const item of size.operations)
                         replaced += jsonByteLength(item.oldValue);
-                    const preWriteBytes = doc.gc
-                        ? this._encodeDocCached(doc).byteLength
-                        : collectedEncodedByteLength(doc);
+                    const preWriteBytes = this._measureShardEncodedBytes(doc);
                     this._lastEncodedShardBytes.set(documentId, preWriteBytes);
+                    preWriteMeasuredBytes?.set(documentId, preWriteBytes);
                     return Math.max(0, preWriteBytes + size.total - replaced);
                 }
             });
@@ -17779,9 +17785,13 @@ export class PatchSyncEngine {
             this._routeOperationsThroughPendingRenames(effectiveOperations);
         // Permission is decided before anything is written: a refused commit
         // never reaches a document, so it leaves no clock behind unsent.
+        const preWriteMeasuredBytes = new Map<string, number>();
         if (!this._isApplyingRemote && this._hasCollabSubmitGate()) {
             const decision = this._askCollabSubmitPermission(
-                this._estimateCommitSubmitRequests(routedOperations)
+                this._estimateCommitSubmitRequests(
+                    routedOperations,
+                    preWriteMeasuredBytes
+                )
             );
             if (!decision.allowed) {
                 this._rejectLocalCollabSubmit(decision);
@@ -18077,19 +18087,40 @@ export class PatchSyncEngine {
                         // queued updates are sent all the same.
                         const doc = this._docForId(documentId);
                         if (doc && this._hasCollabSubmitGate()) {
-                            const measured = measureShardBytesForSubmit({
-                                lastEncodedBytes:
-                                    this._lastEncodedShardBytes.get(
-                                        documentId
-                                    ) || 0,
-                                packetBytes: update.byteLength,
-                                encodeFullShard: () =>
-                                    collectedEncodedByteLength(doc)
-                            });
-                            this._lastEncodedShardBytes.set(
-                                documentId,
-                                measured.shardBytes
-                            );
+                            const preWriteBytes =
+                                preWriteMeasuredBytes.get(documentId);
+                            if (preWriteBytes !== undefined) {
+                                // PM-9: `_estimateCommitSubmitRequests` already
+                                // measured this shard synchronously before
+                                // writing. `preWriteBytes + update.byteLength`
+                                // is a safe upper bound on the post-write
+                                // collected size, avoiding a second synchronous
+                                // full-shard encode/collect in the same commit.
+                                // If the upper bound reaches `MAX_SHARD_BYTES`,
+                                // the next commit's pre-write check re-measures
+                                // before allowing any write.
+                                this._lastEncodedShardBytes.set(
+                                    documentId,
+                                    estimatePendingShardBytes(
+                                        preWriteBytes,
+                                        update.byteLength
+                                    )
+                                );
+                            } else {
+                                const measured = measureShardBytesForSubmit({
+                                    lastEncodedBytes:
+                                        this._lastEncodedShardBytes.get(
+                                            documentId
+                                        ) || 0,
+                                    packetBytes: update.byteLength,
+                                    encodeFullShard: () =>
+                                        this._measureShardEncodedBytes(doc)
+                                });
+                                this._lastEncodedShardBytes.set(
+                                    documentId,
+                                    measured.shardBytes
+                                );
+                            }
                         }
                         const docEntries =
                             entriesByDocumentId.get(documentId) ?? [];
