@@ -22,8 +22,8 @@ use crate::recomposition::{
 };
 use crate::sparse_save::{save_package_sparse_in_place, PackageFormat, SparseSavePlan};
 use babelfont::{
-    Anchor, Component, Font, Glyph, GlyphCategory, Layer, LayerType, MetricType, Node, NodeType,
-    Path, Shape,
+    Anchor, Component, Font, Glyph, GlyphCategory, Guide, Layer, LayerType, MetricType, Node,
+    NodeType, Path, Position, Shape,
 };
 use fontdrasil::coords::{DesignCoord, DesignLocation};
 use smol_str::SmolStr;
@@ -1198,6 +1198,91 @@ impl SessionArena {
         )
     }
 
+    /// Add a guide to a drawing.
+    pub fn add_drawing_guide(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        x: f64,
+        y: f64,
+        angle: f64,
+        name: Option<String>,
+    ) -> CoreResult<String> {
+        let x = Self::validate_finite_coord(x, "guide x")?;
+        let y = Self::validate_finite_coord(y, "guide y")?;
+        let angle = Self::validate_finite_coord(angle, "guide angle")?;
+        self.mutate_drawing(
+            handle,
+            "add_drawing_guide",
+            glyph_name,
+            drawing_id,
+            false,
+            |drawing| {
+                let guide_id = generate_stable_id();
+                drawing.guides.push(Guide {
+                    id: Some(guide_id.clone()),
+                    pos: Position {
+                        x: x as f32,
+                        y: y as f32,
+                        angle: angle as f32,
+                    },
+                    name: name.filter(|s| !s.is_empty()),
+                    color: None,
+                    format_specific: Default::default(),
+                });
+                Ok(guide_id)
+            },
+        )
+    }
+
+    /// Remove a guide from a drawing by index.
+    pub fn remove_drawing_guide(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        guide_index: usize,
+    ) -> CoreResult<()> {
+        self.mutate_drawing(
+            handle,
+            "remove_drawing_guide",
+            glyph_name,
+            drawing_id,
+            false,
+            |drawing| {
+                if guide_index >= drawing.guides.len() {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "guide index {guide_index} out of range"
+                    )));
+                }
+                drawing.guides.remove(guide_index);
+                Ok(())
+            },
+        )
+    }
+
+    /// Set a drawing's optional name.
+    pub fn set_drawing_name(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        name: Option<String>,
+    ) -> CoreResult<()> {
+        self.mutate_drawing(
+            handle,
+            "set_drawing_name",
+            glyph_name,
+            drawing_id,
+            false,
+            |drawing| {
+                drawing.name = name;
+                Ok(())
+            },
+        )
+    }
+
     /// Set a glyph's Unicode codepoints list.
     pub fn set_glyph_codepoints(
         &mut self,
@@ -2134,6 +2219,60 @@ impl SessionArena {
         self.mutate_station(handle, station_id, "set_station_metric", |station| {
             station.metrics.insert(metric_type, value);
         })?;
+        Ok(())
+    }
+
+    /// Add a guide to a station.
+    pub fn add_station_guide(
+        &mut self,
+        handle: FontHandle,
+        station_id: &str,
+        x: f64,
+        y: f64,
+        angle: f64,
+        name: Option<String>,
+    ) -> CoreResult<String> {
+        let x = Self::validate_finite_coord(x, "guide x")?;
+        let y = Self::validate_finite_coord(y, "guide y")?;
+        let angle = Self::validate_finite_coord(angle, "guide angle")?;
+        let guide_id = generate_stable_id();
+        let id_clone = guide_id.clone();
+        self.mutate_station(handle, station_id, "add_station_guide", |station| {
+            station.guides.push(Guide {
+                id: Some(id_clone),
+                pos: Position {
+                    x: x as f32,
+                    y: y as f32,
+                    angle: angle as f32,
+                },
+                name: name.filter(|s| !s.is_empty()),
+                color: None,
+                format_specific: Default::default(),
+            });
+        })?;
+        Ok(guide_id)
+    }
+
+    /// Remove a guide from a station by index.
+    pub fn remove_station_guide(
+        &mut self,
+        handle: FontHandle,
+        station_id: &str,
+        guide_index: usize,
+    ) -> CoreResult<()> {
+        let mut out_of_range = false;
+        self.mutate_station(handle, station_id, "remove_station_guide", |station| {
+            if guide_index >= station.guides.len() {
+                out_of_range = true;
+                return;
+            }
+            station.guides.remove(guide_index);
+        })?;
+        if out_of_range {
+            return Err(CoreError::InvalidArgument(format!(
+                "guide index {guide_index} out of range"
+            )));
+        }
         Ok(())
     }
 

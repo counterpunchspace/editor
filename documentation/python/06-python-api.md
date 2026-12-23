@@ -1,918 +1,436 @@
 # Python API
 
-*Auto-generated from JavaScript object model introspection*
+*Auto-generated from Counterpunch’s unified Python Font Object Model (`counterpunch/model.py`)*
 
+Counterpunch uses one shared Python Font Object Model across both the in-browser editor (Pyodide) and the standalone `counterpunch` Python package (`counterpunch-py`).
 
 ## Table of Contents
 
-
 - [Overview](#overview)
 - [Class Reference](#class-reference)
-  - [Font](#font) - 
-  - [Glyph](#glyph) - 
-  - [FeatureVariationGlyph](#featurevariationglyph) - An authorable view over one conditional Glyphs feature-variation drawing family.
-  - [Drawing](#drawing) - A glyph’s drawing at a station, or a free drawing at a location of its own
-  - [Shape](#shape) - Shape wrapper that can contain either a Component or a Path
-  - [Path](#path) - Path (contour) in a drawing
-  - [PathStroke](#pathstroke) - Live Glyphs 3 stroke settings on a Path (`path.stroke`).
-Backed directly by `format_specific["com.schriftgestalt.Glyphs.attr"]`.
-  - [PathBoolean](#pathboolean) - Non-destructive FIP001 boolean settings on a Path (`path.boolean`).
-  - [Node](#node) - Point in a path
-  - [PenPoint](#penpoint) - Glyphs 4 pen point attached to a `Node` (`node.penPoint` / `node.penPoints`).
-Modulates stroke width, height, calligraphic angle, and position at `t = 0`
-(on the node) or `0 < t < 1` (along the outgoing segment).
-  - [Component](#component) - 
-  - [Anchor](#anchor) - Anchor point in a drawing
-  - [Guide](#guide) - 
-  - [Axis](#axis) - Variation axis in a variable font
-  - [Station](#station) - A station: a font-wide named location in the designspace that carries metrics, kerning and guides
-  - [Instance](#instance) - Named instance in a variable font
-- [Complete Examples](#complete-examples)
-- [Tips and Best Practices](#tips-and-best-practices)
+  - [Font](#font) — Counterpunch Font object model, unified across standalone `counterpunch-py` and in-browser Pyodide.
+  - [Glyph](#glyph) — A glyph in a `Font`.
+  - [FeatureVariationGlyph](#featurevariationglyph) — An authorable view over one conditional Glyphs feature-variation drawing family.
+  - [Drawing](#drawing) — A glyph’s drawing at a station, or a free drawing at a location of its own.
+  - [Shape](#shape) — Shape wrapper that contains either a `Path` or a `Component`.
+  - [Path](#path) — Path (contour) in a `Drawing`.
+  - [PathStroke](#pathstroke) — Live Glyphs 3 stroke settings on a `Path` (`path.stroke`).
+  - [PathBoolean](#pathboolean) — Non-destructive FIP001 boolean settings on a `Path` (`path.boolean`).
+  - [Node](#node) — Point in a `Path`.
+  - [PenPoint](#penpoint) — Glyphs 4 pen point attached to a `Node` (`node.penPoint` / `node.penPoints`).
+  - [Component](#component) — Component referencing another glyph inside a `Drawing`.
+  - [Anchor](#anchor) — Anchor point in a `Drawing`.
+  - [Guide](#guide) — Guideline attached to a `Drawing` or `Station`.
+  - [Axis](#axis) — Variation axis in a variable font.
+  - [Station](#station) — A station: a font-wide named location in the designspace carrying metrics, kerning, and guides.
+  - [Instance](#instance) — Named instance in a variable font.
+- [Browser Editor Extensions](#browser-editor-extensions)
 
 ---
 
 ## Overview
 
-The Font Object Model provides an object-oriented interface for manipulating font data.
-All objects are lightweight facades over the underlying JSON data - changes are immediately
-reflected in the font structure.
+All objects in the hierarchy are live facades over the underlying font document—mutations take effect immediately. Every object supports `parent()` for navigating up to the root `Font`, value equality (`==`), hashing, and clean `repr()`/`str()` output.
 
-### Accessing the Font Model
+### Addressing Named Objects
 
-```python
-# Get the current font (fonteditor module is pre-loaded)
-font = Font()
-```
-
-### Dictionary Access (Python wrappers)
-
-Dictionary-like object model fields are wrapped as live Python mappings.
-Use attribute access when the name is a Python identifier, including I18N
-language tags (`name.dflt`) and designspace locations (`location.wght`).
-Do not use `.get()`. Index kerning by pair key
-(`kerning["A:V"]`).
+Every named collection provides `find*` helpers so you never need to scan lists manually:
 
 ```python
-font = Font()
-station = font.stations[0]
-
-# Pair-key kerning dictionary
-station.kerning["A:V"] = -80
-
-# Per-station vertical metrics
-xh = station.metrics.XHeight
-station.metrics.Ascender = 800
-
-# I18N: language tags are attributes
-print(font.names.family_name.dflt)
-font.names.family_name.dflt = "My Family"
-font.names.family_name.de = "Meine Familie"
-font.names.family_name.fr = "Ma Famille"
-print(station.name.dflt)
-station.name.dflt = "Standard"
-
-# Designspace location
-print(station.location)
-print(station.location.wght)
-
-# Optional snapshot copy when needed
-kerning_snapshot = station.kerning.as_dict()
-```
-
-### System Notifications
-
-`Notification(title, body="")` posts an OS notification. The first call may ask the browser for permission. The open font family name is included when a font is open. Repeating the same title and body shows the banner again without stacking a new Notification Center item.
-
-```python
-Notification("Export complete", "MyFont.otf written")
-```
-
-Use this for a requested action finishing, not as automatic confirmation of routine edits.
-
-### Shared Plugin Context
-
-```python
-ctx = Context()
-ctx.runCount = getattr(ctx, "runCount", 0) + 1
-SetContextPatch({"lastRun": {"count": ctx.runCount}})
-```
-
-### Parent Navigation
-
-All objects in the hierarchy have a `parent()` method that returns their parent object,
-allowing navigation up the object tree to the root Font object.
-
-**Example:**
-```python
-# Navigate from node up to font
-node = font.glyphs[0].drawings[0].paths[0].nodes[0]
-path = node.parent()      # Path object
-shape = path.parent()     # Shape object
-drawing = shape.parent()    # Drawing object
-glyph = drawing.parent()    # Glyph object
-font = glyph.parent()     # Font object
+glyph = font.findGlyph("a")                 # or font.glyphs["a"]
+axis = font.findAxisByTag("wght")           # or font.findAxisByName("Weight")
+station = font.findStationByName("Regular") # or font.findStation(station_id)
+instance = font.findInstanceByName("Bold")  # or font.findInstance(instance_id)
+drawing = glyph.findDrawingByStationId(station.id)  # or glyph.findDrawingByName("Regular")
+anchor = drawing.findAnchor("top")
+guide = drawing.findGuide("x-height")       # or station.findGuide("x-height")
 ```
 
 ---
-
 
 ## Class Reference
 
-
 ## Font
+
+Counterpunch Font object model, unified across standalone `counterpunch-py` and in-browser Pyodide.
 
 **Access:**
 ```python
-# fonteditor module is pre-loaded
+# In the browser editor (fonteditor is preloaded):
 font = Font()
+
+# In standalone Python (counterpunch-py):
+from counterpunch import Font
+font = Font.open("MyFont.glyphspackage", automatics=True)
 ```
 
 ### Properties
 
 #### Read/Write Properties
 
-- **`upm`** (float | int)
-- **`version`** ([number, number])
-- **`axes`** (list[[Axis](#axis)] | None)
-- **`instances`** (list[[Instance](#instance)] | None)
-- **`stations`** (list[[Station](#station)] | None)
-- **`note`** (str | None)
-- **`date`** (str)
-- **`names`** (Names): OpenType name table. Fields are attributes (`family_name`,
-`preferred_subfamily_name`, `full_name`, `copyright`, `unique_id`,
-`version`, `postscript_name`, `trademark`, `manufacturer`, `designer`,
-`description`, `manufacturer_url`, `designer_url`, `license`,
-`license_url`, `typographic_family`, `typographic_subfamily`,
-`compatible_full_name`, `sample_text`, `postscript_cid_name`,
-`wws_family_name`, `wws_subfamily_name`,
-`variations_postscript_name_prefix`). Access language tags as attributes
-(`font.names.family_name.dflt`). Do not use `.get()`.
-
-**Example:**
-```python
-print(font.names.family_name.dflt)
-font.names.family_name.dflt = "My Family"
-```
-- **`custom_ot_values`** (dict[str, Any] | None): Font-wide OpenType table overrides as a live dict (not a list).
-Known keys include `head_flags`, `head_lowest_rec_ppem`,
-`os2_us_weight_class`, `os2_us_width_class`, `os2_fs_type`,
-`os2_family_class`, `os2_panose`, `os2_unicode_range1`–`4`,
-`os2_vendor_id`, `os2_fs_selection`, `os2_code_page_range1`/`2`,
-`cff_blue_values`, `cff_other_blues`, `cff_family_blues`,
-`cff_family_other_blues`, `cff_stem_snap_h`, `cff_stem_snap_v`.
-Station-varying metrics belong on `Station.metrics`, not here.
-
-**Example:**
-```python
-font.custom_ot_values.os2_us_weight_class = 400
-```
-- **`variation_sequences`** (dict | None): Unicode Variation Sequences mapped to glyph names. Nested as
-selector codepoint → unicode → glyph name when present.
-- **`cross_axis_mappings`** (list[Babelfont.CrossAxisMapping] | None): Cross-axis mappings (avar2) mapping input designspace coordinates to
-output coordinates.
-- **`features`** (dict): OpenType features as a live dict with `classes`, `prefixes`, `features`,
-and optional `include_paths`. Class/prefix values are `{ code, automatic? }`.
-`features` is a list of `[tag, code_dict]` pairs. Class names have no
-leading `@`.
-
-**Example:**
-```python
-font.features.classes["vowels"].code
-font.features.features[0][0]  # feature tag
-```
-- **`first_kern_groups`** (dict | None): Kerning groups for the first (left, in LTR) operand: group name (no `@`)
-→ glyph names. Generally keyed by the glyph's *right-side* profile.
-- **`second_kern_groups`** (dict | None): Kerning groups for the second (right, in LTR) operand: group name (no `@`)
-→ glyph names. Generally keyed by the glyph's *left-side* profile.
-- **`source`** (str | None)
+- **`first_kern_groups`** (`Any`)
+- **`second_kern_groups`** (`Any`)
 
 #### Read-Only Properties
 
-- **`MAX_HYDRATED_DRAWING_WRAPPER_GLYPHS`** (Any)
-- **`topologyVersion`** (float | int)
-- **`docHandle`** (float | int): Rust `RustDocStore` handle backing this font in WASM linear memory.
-- **`glyphCount`** (float | int)
-- **`glyphs`** (list[[Glyph](#glyph)])
-- **`counterpunchManagesFeatures`** (bool): Whether Counterpunch regenerates automatic OpenType features after glyph
-operations. An unset font infers it from existing generator stamps.
+- **`upm`** (`Any`)
+- **`names`** (`Any`)
+- **`features`** (`Any`)
+- **`axes`** (`Any`)
+- **`stations`** (`Any`)
+- **`instances`** (`Any`)
+- **`glyphs`** (`Any`)
 
 ### Methods
 
-#### `consumeLastAutomaticCompositeRebuildUsedRustCascade() -> bool`
-#### `deferMetricsKeyRecompute(glyphName: str, stationId: str | None = None) -> None`
-#### `flushDeferredMetricsKeyRecomputes() -> None`
-#### `consumeLastFlushedMetricsKeyTargets() -> Set<string> | None`
-#### `clearDeferredMetricsKeyRecomputes() -> None`
-#### `getRustDocView() -> Babelfont.Font`
-Stateless Rust-backed Proxy view over this font document (zero JS heap copy).
+#### `@classmethod open(path: str | FsPath, *, automatics: bool, read_only: bool = False) -> Font`
+Open a local font source (`.babelfont`, `.glyphs`, `.glyphspackage`, `.ufo`, `.designspace`, `.vfj`, `.ttf`/`.otf`).
 
-#### `toJSON() -> Babelfont.Font`
-#### `rebuildAutomaticCompositesForGlyphs(changedGlyphNames: Set<string> | None = None, options: { allowedGlyphNames?: Set<string>; preferredDrawingId?: string | null; preferredSourceGlyphName?: string | null; preserveGlyphNames?: Set<string>; stationId?: string; } | None = None) -> Set<string>`
-#### `rebuildAutomaticCompositesForKerningPair(firstKey: str, secondKey: str) -> Set<string>`
-Collect composite glyph names that reference any glyph matching a
-kerning operand (`glyphName` or `@groupName`) via the reverse component
-index.
+#### `@classmethod fromJSONString(json_str: str, *, automatics: bool = True, read_only: bool = False) -> Font`
+Create a `Font` instance from a Babelfont JSON string.
 
-#### `rebuildAutomaticCompositesForKerningGroupMembership(_pairSide: 'first' | 'second', glyphNames: Iterable<string>) -> Set<string>`
-Rebuild automatic ligatures that use one of these glyphs as the
-corresponding unattached-base operand after a kern-group membership edit.
+#### `@classmethod from_json_string(json_str: str, *, automatics: bool = True, read_only: bool = False) -> Font`
+Create a `Font` instance from a Babelfont JSON string.
 
-#### `preflightManualComponentConversion() -> { convertibleGlyphNames: string[]; compositeGlyphCount: number; }`
-Enable automatic alignment only on glyphs where every non-empty
-foreground drawing preflights: the composition engine can place every
-component (anchor attachment, unattached non-mark bases including
-ligatures with LTR kerning, or a single non-mark component), and the
-result matches stored translations and width on all of those drawings.
-Manual components that would move, or drawings whose advance would
-change, stay manual.
+#### `@classmethod from_cloud_snapshot(documents: Iterable[tuple[str, bytes]], *, read_only: bool = False) -> Font`
+Hydrate a `Font` from raw `(shard_id, yjs_update_bytes)` documents.
 
-`compositeGlyphCount` is how many glyphs have at least one component.
-`convertedGlyphNames` is the subset that this run marked automatic.
+#### `@classmethod open_cloud(room_id: str, *, token: str | None = None, api_url: str | None = None, read_only: bool = False, sync: Literal['manual', 'auto'] = 'manual', progress: Any = True) -> Font`
+Open a Counterpunch Cloud room by asset/room ID.
 
-#### `convertMatchingManualComponentsToAutomatic() -> { convertedGlyphNames: Set<string>; compositeGlyphCount: number; }`
-#### `collectMetricsKeyDependentGlyphs(sourceGlyphNames: Iterable<string>) -> Set<string>`
-Collect glyphs whose metrics keys / automatic-offset edges depend on the
-given source glyphs, whether or not their stored sidebearings currently
-need updating. Used by cascading commit so live-already-synced
-dependents are still persisted into Yjs.
+#### `save_to_cloud(name: str | None = None, *, token: str | None = None, api_url: str | None = None, attach: bool = True, progress: Any = True) -> str`
+Seed this font to Counterpunch Cloud as a new asset and return its asset ID.
 
-#### `collectMetricsKeyPrerequisiteGlyphs(glyphNames: Iterable<string>) -> Set<string>`
-Return the transitive metrics-key prerequisites of glyphs that must be
-recomposed live. A visible glyph can reference a hidden glyph through a
-metrics key (for example a.ss03 =|n); its value is not correct until the
-hidden reference and its own prerequisites have settled. The live
-recomposition closure uses this to close its allowed mutation set before
-running the same work queue as the all-scope commit path.
+#### `cloud_shard_ids() -> list[str]`
 
-#### `recomputeMetricsKeys(changedGlyphNames: Set<string> | None = None, options: { allowedGlyphNames?: Set<string>; skipAutomaticCompositeRebuild?: boolean; skipInitialAutomaticCompositeRebuild?: boolean; preserveGlyphNames?: Set<string>; stationId?: string; } | None = None) -> Set<string>`
-#### `setCounterpunchManagesFeatures(on: bool) -> None`
-Set the switch as an undoable edit.
+#### `apply_cloud_updates(updates: Iterable[tuple[str, bytes]]) -> None`
 
-#### `findGlyph(name: str) -> [Glyph](#glyph) | None`
-Find a glyph by name
+#### `export_cloud_updates() -> list[tuple[str, bytes]]`
 
-**Example:**
-```python
-glyph = font.findGlyph("A")
-if glyph:
-    print(glyph.name)
-```
+#### `commit_cloud_push() -> None`
 
-#### `renameGlyphs(renameMap: GlyphRenameMap, options: GlyphRenameOptions | None = None) -> None`
-Rename glyphs and every font-owned reference to them in one undoable
-transaction. The mapping is simultaneous, so swaps are safe.
-`referenceRewires` is the Rename Glyph(s) dialog's optional plan:
-for glyphs in the rename set, component bases and metrics keys that
-are not themselves being renamed are rewritten to those targets.
+#### `pull(shard_ids: Iterable[str] | None = None) -> list[str]`
+Pull incremental remote updates from the connected Counterpunch Cloud room.
 
-#### `resolveGlyphView(name: str) -> [Glyph](#glyph) | FeatureVariationGlyph | None`
-Resolve an editor glyph token to an authorable drawing view. A literal glyph
-name resolves to its persisted Glyph; `base.feaVar.N` resolves to the
-corresponding synthetic feature-variation family.
+#### `push() -> dict[str, Any]`
+Push dirty local shards to the connected Counterpunch Cloud room.
 
-#### `findGlyphByCodepoint(codepoint: float | int) -> [Glyph](#glyph) | None`
-Find a glyph by codepoint
+#### `copy(*, automatics: bool | None = None) -> Font`
+Create an isolated O(1) copy-on-write clone of this font.
 
-**Example:**
-```python
-glyph = font.findGlyphByCodepoint(0x0041)  # Find 'A'
-```
+#### `apply_delta(source: Font) -> dict[str, Any]`
+Promote edits from a `copy()` branch back onto this font atomically.
 
-#### `getForwardComponentIndex() -> Map<string, Set<string>>`
-#### `invalidateReverseComponentIndex() -> None`
-#### `carryPureTopologyCachesFrom(prev: [Font](#font)) -> None`
-Carry pure glyph-topology caches (`_reverseComponentIndex`,
-`_forwardComponentIndex`, `_glyphNamesByLengthDesc`, `_glyphNameSet`)
-from a previous `Font` wrapper backed by the same `RustDocStore` handle
-when the sync did not touch glyph membership, names, or component shapes.
-`_metricsKeyDependencyEntries` is left null so metrics-key edits rebuild
-it lazily on demand.
-
-#### `invalidateReverseComponentIndexForGlyphs(glyphNames: list[readonly string]) -> None`
-Incrementally update cached component & metrics-key dependency graphs
-for a small set of modified glyphs without re-scanning the entire font.
-
-#### `invalidateMetricsKeyDependencyEntries() -> None`
-Drop only the metrics-key dependency cache. Call when a metrics key is
-added, changed, or removed without the glyph set changing.
-
-#### `getGlyphNamesByLengthDesc() -> list[str]`
-Returns glyph names sorted by length descending, cached. Used by metrics-key
-parsing for longest-prefix matching. Cache is invalidated when glyphs are
-added/removed/renamed (see `invalidateReverseComponentIndex`).
-
-#### `findDirectGlyphsUsingComponent(componentGlyphName: str) -> list[str]`
-#### `collectComponentDependentGlyphs(componentGlyphNames: Iterable<string>, options: { includeSourceGlyphNames?: boolean; retainGlyphNames?: Set<string>; } | None = None) -> Set<string>`
-#### `invalidateLayoutCachesForGlyphs(glyphNames: Iterable<string>) -> None`
-Invalidate automatic composition layout caches for all drawings
-of the specified glyphs. Call before recomputing compositions
-so that stale cached layouts from a previous frame are not reused.
-
-#### `findGlyphsUsingComponent(componentGlyphName: str) -> list[str]`
-Find all glyphs that reference a given glyph as a component
-This recursively finds glyphs at each nesting level
-
-**Example:**
-```python
-glyphs = font.findGlyphsUsingComponent("o")
-# Returns ["ö", "õ", "ø", ...] if they use "o" as a component
-```
-
-#### `duplicateGlyph(glyph: [Glyph](#glyph), newName: str, existingDrawingIds: Set<string> | None = None) -> [Glyph](#glyph)`
-#### `allocateUniqueGlyphName(baseName: str) -> str`
-Next free glyph name using Glyphs-style .001 / .002 suffixes.
-`a` → `a`; if taken → `a.001`, then `a.002`, …
-
-#### `duplicateGlyphs(names: Iterable<string>) -> list[[Glyph](#glyph)]`
-Duplicate each named glyph under a unique .001-style name.
-Each clone is inserted directly after its source, loses codepoints,
-regenerates drawing IDs, and keeps station references.
-
-#### `findAxisByTag(tag: str) -> [Axis](#axis) | None`
-Find an axis by tag
-
-**Example:**
-```python
-weight_axis = font.findAxisByTag("wght")
-```
-
-#### `findStation(id: str) -> [Station](#station) | None`
-Find a station by ID
-
-#### `getStationTopologyGate() -> StationTopologyGate`
-Whether stations may be added, removed, or reinterpolated now. Cloud
-fonts refuse while some glyphs are not downloaded.
-
-#### `addStation(station: Babelfont.Master | None = None, options: AddStationOptions | None = None) -> Promise<Station | null>`
-#### `addAxisWithStationCopies(plan: AxisStationCopyPlan, label: str) -> Promise<void>`
-Adds an axis and copies existing stations along it as one undo step.
-The worker writes the core document once and each glyph's new drawings
-in a single transaction per glyph.
-
-#### `removeStationsByIds(stationIds: list[str]) -> Promise<boolean>`
-#### `findInsertIndexAfterName(baseName: str) -> float | int`
-Index at which to insert a new glyph that belongs with `baseName`.
-Strips a trailing `.NNN` so clipboard names like `a.001` still land
-with the `a` / `a.NNN` family. Prefers immediately after the last
-existing family sibling; otherwise appends.
-
-#### `addGlyph(name: str, category: Babelfont.GlyphCategory | str, options: { insertIndex?: number } | None = None) -> [Glyph](#glyph)`
-Add a new glyph to the font.
-
-Seeds one empty DefaultForMaster drawing for every font station, using
-`Glyph.addDrawing()` so Python and the UI share the same constructor.
-
-**Example:**
-```python
-glyph = font.addGlyph("myGlyph", "Base")
-```
-
-#### `addGlyphs(glyphs: Array<{ name: string; codepoints: number[]; category?: Babelfont.GlyphCategory | string; }>) -> list[[Glyph](#glyph)]`
-Add several Unicode-backed glyphs as one undoable document edit.
-
-#### `preflightDeleteGlyphs(names: Iterable<string>) -> GlyphDeletePreflight`
-Count cleanup hits for a proposed glyph deletion and collect preview
-details for the confirm dialog.
-
-#### `deleteGlyphs(names: Iterable<string>) -> None`
-Delete glyphs and clean font-owned references in one undoable
-transaction. Always cleans features/classes/prefixes, metrics keys,
-components, kerning (LTR + RTL), and kern-group membership (dropping
-empty groups).
-
-#### `removeGlyph(name: str) -> bool`
-Remove a glyph by name
-
-**Example:**
-```python
-font.removeGlyph("oldGlyph")
-```
-
-#### `toJSONString(options: { compileFacing?: boolean; glyphBodies?: ReadonlySet<string>; } | None = None) -> str`
-Serialize the font back to a `.babelfont` JSON string, indented by two
-spaces for readable diffs.
-
-With `glyphBodies`, only those glyphs keep their outlines, anchors,
-guides and drawing libs; every other glyph keeps its drawing metadata
-(ids, stations, widths) as a cheap stub. Serializers that write some
-glyphs' files still see the whole glyph set and every station's drawings.
-
-A large font's string can go over the engine's string length limit;
-`toJSONParts` serializes glyph by glyph instead.
-
-#### `toJSONParts(options: { compileFacing?: boolean; glyphBodies?: ReadonlySet<string>; } | None = None) -> BabelfontJsonParts`
-The same JSON as `toJSONString`, one string per glyph: see
-`BabelfontJsonParts`. No string holds the whole font.
-
-#### `fromJSONString(json: str) -> [Font](#font)`
-Create a Font instance from JSON string
-
-#### `fromData(data: Babelfont.Font) -> [Font](#font)`
-Create a Font instance from parsed JSON data
-
-#### `toString() -> str`
-#### `analyzeFeatureTables(featureTag: str) -> { hasGSUB: boolean; hasGPOS: boolean; }`
-Analyze a feature's code to determine if it contains GSUB and/or GPOS rules
-
-**Example:**
-```python
-const analysis = font.analyzeFeatureTables("liga")
-if (analysis.hasGSUB) console.log("Feature has substitution rules")
-```
-
-#### `analyzeOpenTypeCode(code: str) -> { hasGSUB: boolean; hasGPOS: boolean; }`
-Analyze OpenType feature code to determine if it contains GSUB and/or GPOS rules
-This is a general-purpose method that can analyze code from features, prefixes, or other sources
-
-**Example:**
-```python
-const analysis = font.analyzeOpenTypeCode("substitute a by b;")
-if (analysis.hasGSUB) console.log("Code contains substitution rules")
-```
-
-#### `analyzePrefix(prefixName: str) -> { hasGSUB: boolean; hasGPOS: boolean; }`
-Analyze a prefix's code to determine if it contains GSUB and/or GPOS rules
-
-**Example:**
-```python
-const analysis = font.analyzePrefix("myLookup")
-if (analysis.hasGSUB) console.log("Prefix contains substitution rules")
-```
-
-#### `copy() -> [Font](#font)`
-Create an isolated O(1) copy-on-write clone of this font (`trackChanges = false`)
-directly in Rust `RustDocStore` (Arc-per-glyph sharing, zero JS heap copy).
-Mutations on the clone never touch Yjs, undo history, or UI state, and
-can be compiled or shaped via `compile()` / `shape()` in Rust.
-
-#### `compile(options: RustCompileOptions | None = None) -> Uint8Array`
-Compile this font (live or `copy()` clone) to binary TTF bytes via the
-shared Rust `counterpunch-core` (`fontc`) kernel.
-
-#### `shape(text: str, location: dict | None = None, number>, features: list[str] | None = None) -> list[unknown]`
-Compile and shape `text` using pure-Rust `harfrust` inside the shared
-Rust WASM kernel.
+#### `dirty_report() -> dict[str, Any]`
+Return a summary of glyphs and metadata modified in this session.
 
 #### `close() -> None`
-Release the associated Rust `RustDocStore` handle immediately.
+Release underlying native/session resources.
+
+#### `save(path: str | FsPath | None = None) -> dict[str, Any] | None`
+Save the font (in-place sparse save when `path` is omitted).
+
+#### `toJSONString() -> str`
+Serialize the font to a Babelfont JSON string.
+
+#### `expandStrokes(remove_overlaps: bool = True) -> None`
+Expand all stroked paths in the font into closed contours.
+
+#### `expand_strokes(remove_overlaps: bool = True) -> None`
+Expand all stroked paths in the font into closed contours.
+
+#### `compile(*, subset: Iterable[str] | None = None, skip_features: bool = False, produce_varc_table: bool = False, feature_overlay: str | None = None, compile_filters: Iterable[Any] | None = None) -> bytes`
+Compile this font to binary TTF bytes via `fontc`.
+
+#### `shape(text: str, *, location: dict[str, float] | None = None, features: Iterable[str] | None = None, subset: Iterable[str] | None = None, skip_features: bool = False) -> list[ShapedGlyph]`
+Compile and shape `text` using pure-Rust `harfrust`.
+
+#### `findAxisByTag(tag: str) -> Axis | None`
+Find an axis by its 4-character OpenType tag (e.g. `'wght'`).
+
+#### `findAxisById(axis_id: str) -> Axis | None`
+Find an axis by its ID.
+
+#### `findAxisByName(name: str) -> Axis | None`
+Find an axis by its localized name (checks default language first).
+
+#### `findStation(station_id: str) -> Station | None`
+Find a station by ID.
+
+#### `findStationById(station_id: str) -> Station | None`
+Find a station by ID.
+
+#### `findStationByName(name: str) -> Station | None`
+Find a station by its localized name (checks default language first).
+
+#### `findInstance(instance_id: str) -> Instance | None`
+Find a named instance by ID.
+
+#### `findInstanceById(instance_id: str) -> Instance | None`
+Find a named instance by ID.
+
+#### `findInstanceByName(name: str) -> Instance | None`
+Find a named instance by its localized name (checks default language first).
+
+#### `findGlyph(name: str) -> Glyph | None`
+Find a glyph by name.
+
+#### `findGlyphByCodepoint(codepoint: int) -> Glyph | None`
+Find a glyph by Unicode codepoint.
+
+#### `addGlyph(name: str, category: str = 'Base', *, codepoints: list[int] | None = None) -> Glyph`
+Add a new glyph to the font.
+
+#### `duplicateGlyph(glyph: Glyph, new_name: str) -> Glyph`
+Duplicate `glyph` under `new_name`.
+
+#### `renameGlyphs(rename_map: Iterable[tuple[str, str]] | dict[str, str]) -> None`
+Simultaneously rename glyphs and update all font-owned references.
+
+#### `preflightDeleteGlyphs(names: Iterable[str]) -> dict[str, Any]`
+Count cleanup hits for a proposed glyph deletion.
+
+#### `deleteGlyphs(names: Iterable[str]) -> int`
+Delete glyphs and clean all font-owned references.
+
+#### `findDirectGlyphsUsingComponent(component_glyph_name: str) -> list[str]`
+Return glyph names that directly reference `component_glyph_name`.
+
+#### `collectComponentDependentGlyphs(seeds: Iterable[str]) -> set[str]`
+Return all glyphs that transitively depend on any glyph in `seeds`.
+
+#### `preflightManualComponentConversion() -> dict[str, Any]`
+Preflight which manual composites can be converted to automatic alignment.
+
+#### `convertMatchingManualComponentsToAutomatic() -> dict[str, Any]`
+Convert eligible manual composites to automatic alignment.
+
+#### `rebuildAutomaticCompositesForKerningGroupMembership(pair_side: str, glyph_names: Iterable[str]) -> set[str]`
+Rebuild automatic ligatures affected by a kerning-group membership change.
+
+#### `getPluginSetting(plugin_id: str, setting_id: str) -> Any`
+Read a font-stored plugin setting.
+
+#### `setPluginSetting(plugin_id: str, setting_id: str, value: Any) -> None`
+Write a font-stored plugin setting.
+
+#### `analyzeOpenTypeCode(code: str) -> dict[str, bool]`
+Analyze OpenType feature code for GSUB/GPOS rules.
 
 ---
-
 
 ## Glyph
 
+A glyph in a `Font`.
+
 **Access:**
 ```python
-glyph = font.glyphs[0]
-# or
-glyph = font.findGlyph("A")
+glyph = font.findGlyph("A")  # or font.glyphs["A"] / font.glyphs[0]
 ```
 
 ### Properties
 
-#### Read/Write Properties
-
-- **`leftMetricsKey`** (str | None)
-- **`rightMetricsKey`** (str | None)
-- **`name`** (str)
-- **`production_name`** (str | None)
-- **`category`** (Babelfont.GlyphCategory)
-- **`codepoints`** (list[float | int] | None)
-- **`exported`** (bool | None)
-- **`direction`** (Babelfont.Direction | None)
-
 #### Read-Only Properties
 
-- **`featureVariations`** (list[FeatureVariationGlyph]): Synthetic, authorable views over this glyph's raw Glyphs feature-variation drawings.
-- **`BUILTIN_CATEGORIES`** (Any)
-- **`id`** (str)
-- **`glyphData`** (dict | None): Read-only Unicode metadata from the bundled Glyph Data catalog.
-Encoded base glyphs win over editable glyph names; dotted glyphs inherit
-the identity of their base glyph before a name fallback is attempted.
-A glyph with several code points (`Delta` as U+0394 and U+2206) uses
-its first one.
-Fields include `character`, `glyph_name`, `name`, `codepoint`,
-`general_category`, `category`, `script`, `script_extensions`, `block`,
-`age`, `joining_type`, `joining_group`, `decomposition`,
-`combining_class`, `bidi_class`, `uppercase`, `lowercase`, `titlecase`.
-- **`hasQaIssues`** (bool): Whether built-in Auto QA reports anything for this glyph, the same
-checks as `qa` without building the messages. Read-only.
-
-**Example:**
-```python
-if glyph.hasQaIssues:
-    print(glyph.name)
-```
-- **`qa`** (list[GlyphQaMessage]): Read-only quality-assurance messages for this glyph. Built-in Auto QA
-plus future plugin checks. Each item is a dict with `sourceId`,
-`severity`, `checkId`, `message`, and `messageId`. Empty when no
-checks fire. Does not write the font.
-
-**Example:**
-```python
-for message in glyph.qa:
-    print(message.checkId, message.message)
-```
-- **`drawings`** (list[[Drawing](#drawing)] | None)
-- **`isCompatible`** (bool): Returns True/False based on whether the outline structure (components + paths + anchors) is compatible across all main drawings of this glyph.
+- **`name`** (`str`)
+- **`codepoints`** (`_CodepointsProxy`): Live list of Unicode codepoints assigned to this glyph.
+- **`drawings`** (`Sequence[Drawing]`): Foreground drawings of this glyph.
+- **`anchors`** (`Sequence[Anchor]`): All anchors across all drawings of this glyph.
+- **`featureVariations`** (`Sequence[FeatureVariationGlyph]`): Synthetic authorable views over this glyph’s feature-variation drawing families.
 
 ### Methods
 
-#### `getPathSegment() -> list[(string | number)]`
-#### `getFeatureVariationDrawingEntries(familyId: str | None = None) -> Array<{ familyId: string; drawing: Drawing }>`
-#### `addFeatureVariation(axisRules: list[dict]) -> FeatureVariationGlyph`
-Create one associated feature-variation drawing for every base drawing,
-copying each drawing's materialized background when present.
+#### `parent() -> Font`
+Return the parent `Font`.
 
-#### `removeFeatureVariation(featureVariation: FeatureVariationGlyph | str) -> None`
-Delete every raw drawing belonging to a feature-variation family.
+#### `findFeatureVariation(name: str) -> FeatureVariationGlyph | None`
+Find a feature-variation family on this glyph by name or family ID.
 
-#### `normalizeCategory(value: Babelfont.GlyphCategory | str | None) -> Babelfont.GlyphCategory`
-#### `applyComputedAnchors(anchorNames: list[str]) -> bool`
-Copy computed component-stack anchors onto every foreground drawing.
-An empty list writes every computed anchor; otherwise only the named
-anchors that exist in the computed set are added or updated.
+#### `findDrawingById(drawing_id: str) -> Drawing | None`
+Find a drawing on this glyph by ID.
 
-Only use this for advanced mark placement (for example, overriding where
-subsequent marks attach on top of a composite glyph). To move components
-in automatically composed glyphs, move the anchors in the underlying
-base or mark glyphs instead.
+#### `findDrawingByStationId(station_id: str) -> Drawing | None`
+Find a foreground drawing on this glyph by station ID.
 
-**Example:**
-```python
-glyph.applyComputedAnchors()
-glyph.applyComputedAnchors(["top"])
-```
+#### `findDrawingByName(name: str) -> Drawing | None`
+Find a foreground drawing on this glyph by explicit or computed name.
 
-#### `addDrawing(width: float | int, station: dict | None = None, requestedDrawingId: str | None | None = None) -> [Drawing](#drawing)`
+#### `addDrawing(width: float, station: dict[str, Any] | None = None, requestedDrawingId: str | None = None) -> Drawing`
 Add a new drawing to the glyph.
 
-Default drawings (`DefaultForMaster`) use the station id as the drawing id so fontc
-can resolve each source to a station location.
+#### `addBackgroundDrawing(foreground: Drawing) -> Drawing`
+Add a paired background drawing for `foreground`.
 
-**Example:**
-```python
-drawing = glyph.addDrawing(500)  # 500 units wide
-drawing = glyph.addDrawing(500, {"type": "DefaultForMaster", "master": station.id}, station.id)
-```
+#### `removeDrawingById(drawing_id: str) -> None`
+Remove a drawing by its ID.
 
-#### `addBackgroundDrawing(foreground: [Drawing](#drawing)) -> [Drawing](#drawing)`
-#### `removeDrawing(index: float | int) -> None`
-Remove a drawing at the specified index
+#### `calculateOutlineCompatibility() -> dict[str, Any]`
+Compare outline structure compatibility across main drawings of this glyph.
 
-#### `removeDrawingById(id: str) -> None`
-Remove a drawing by its backing-array ID.
+#### `addFeatureVariation(axis_rules: list[dict[str, Any]]) -> FeatureVariationGlyph`
+Create a feature-variation drawing family for this glyph.
 
-#### `findDrawingById(id: str) -> [Drawing](#drawing) | None`
-Find a drawing by ID
+#### `removeFeatureVariation(fv: FeatureVariationGlyph | str) -> None`
+Delete every drawing belonging to a feature-variation family.
 
-#### `findDrawingByStationId(stationId: str) -> [Drawing](#drawing) | None`
-Find a drawing by station ID
+#### `getFeatureVariationDrawingEntries(family_id: str | None = None) -> list[dict[str, Any]]`
+List raw feature-variation drawing entries on this glyph.
 
-#### `calculateOutlineCompatibility() -> { compatible: boolean; drawingCount: number; referenceDrawingId?: string; incompatibleDrawingIds: string[]; }`
-Compare outline structure across main drawings (the same list shown in the UI).
-
-Source fingerprints include path `fip001-boolean` flags. When any path in
-this glyph or its component tree is a subtraction cutter, compatibility
-also ANDs post-boolean (Linesweeper) fingerprints from the compile worker.
-
-#### `toString() -> str`
 ---
-
 
 ## FeatureVariationGlyph
 
 An authorable view over one conditional Glyphs feature-variation drawing family.
 
+**Access:**
+```python
+fv = glyph.featureVariations[0]
+```
+
 ### Properties
 
-All properties are read-only:
+#### Read-Only Properties
 
-- **`name`** (str)
-- **`axisRules`** (list[dict]): Shared Glyphs feature-variation conditions. Each item is `{ min?, max? }`
-for the corresponding font axis (same order as `font.axes`).
-
-**Example:**
-```python
-feature_variation.axisRules[0].min
-```
-- **`drawings`** (list[[Drawing](#drawing)])
+- **`id`** (`str`)
+- **`name`** (`str`)
+- **`drawings`** (`list[Drawing]`)
 
 ### Methods
 
-#### `setAxisRules(axisRules: list[dict]) -> FeatureVariationGlyph`
-Replace the shared Glyphs feature-variation rules on every raw family drawing.
+#### `parent() -> Glyph`
+Return the owning `Glyph`.
 
-#### `findDrawingById(id: str) -> [Drawing](#drawing) | None`
-#### `findDrawingByStationId(stationId: str) -> [Drawing](#drawing) | None`
-#### `addDrawing(width: float | int, station: dict | None = None, requestedDrawingId: str | None | None = None) -> [Drawing](#drawing)`
-#### `removeDrawing(index: float | int) -> None`
-#### `removeDrawingById(id: str) -> None`
-#### `toString() -> str`
+#### `setAxisRules(axis_rules: list[dict[str, Any]]) -> FeatureVariationGlyph`
+Replace the shared feature-variation axis rules on every drawing in this family.
+
+#### `findDrawingById(drawing_id: str) -> Drawing | None`
+Find a drawing in this variation family by ID.
+
+#### `findDrawingByStationId(station_id: str) -> Drawing | None`
+Find a drawing in this variation family by station ID.
+
+#### `findDrawingByName(name: str) -> Drawing | None`
+Find a drawing in this variation family by explicit or computed name.
+
 ---
-
 
 ## Drawing
 
-A glyph’s drawing at a station, or a free drawing at a location of its own
+A glyph’s drawing at a station, or a free drawing at a location of its own.
 
 **Access:**
 ```python
-drawing = glyph.drawings[0]
+drawing = glyph.findDrawingByStationId(station.id)  # or glyph.drawings[0]
 ```
 
 ### Properties
 
 #### Read/Write Properties
 
-- **`leftMetricsKey`** (str | None)
-- **`rightMetricsKey`** (str | None)
-- **`width`** (float | int)
-- **`lsb`** (float | int): Get the left sidebearing (LSB) - the distance from x=0 to the left edge of the bounding box
-- **`rsb`** (float | int): Get the right sidebearing (RSB) - the distance from the right edge of the bounding box to the advance width
-- **`linked`** (bool): Whether this drawing is linked for editor multi-drawing operations.
-This is editor-only runtime state keyed by glyph and drawing ID; it is not persisted into font data.
-- **`name`** (str | None)
-- **`id`** (str | None)
-- **`station`** (dict | None): Tagged drawing-to-station link: `{ "type": "DefaultForMaster", "master": id }`,
-`"AssociatedWithMaster"`, or `"FreeFloating"` (`master` optional).
-
-**Example:**
-```python
-drawing.station["type"]  # `type` is a Python keyword
-drawing.station.master
-```
-- **`smart_component_location`** (dict[str, float | int] | None): Smart-component location: glyph-axis tag → userspace value.
-- **`selection`** (list[SelectableDrawingObject]): Current UI selection on this drawing.
-Assign a node, anchor, component, guide, or a list of them to replace the selection.
-- **`color`** (dict | None): RGBA color channels `r`, `g`, `b`, `a`.
-- **`drawing_index`** (float | int | None)
-- **`is_background`** (bool | None)
-- **`background_drawing_id`** (str | None)
-- **`location`** (dict[str, float | int] | None): The free drawing’s own designspace location. Access axis tags as attributes
-(`drawing.location.wght`). Absent when the drawing sits at its station.
+- **`name`** (`Any`)
+- **`location`** (`Any`)
+- **`width`** (`Any`)
+- **`lsb`** (`Any`)
+- **`rsb`** (`Any`)
 
 #### Read-Only Properties
 
-- **`guides`** (list[[Guide](#guide)] | None)
-- **`paths`** (list[[Path](#path)]): Direct path objects in this drawing, ready to use without Shape.asPath()
-
-**Example:**
-```python
-path = drawing.paths[0]
-```
-- **`components`** (list[[Component](#component)]): Direct component objects in this drawing, ready to use without Shape.asComponent()
-
-**Example:**
-```python
-component = drawing.components[0]
-```
-- **`anchors`** (list[[Anchor](#anchor)] | None)
-- **`backgroundDrawing`** ([Drawing](#drawing)): The paired background drawing. Empty backgrounds are transient until a path
-or component is added, so merely accessing this property does not alter
-the glyph.
-- **`fingerprint`** (str): Returns a normalized outline-compatibility fingerprint for this drawing.
-The fingerprint includes components, paths, and anchors, with anchors
-sorted by name and guides excluded.
+- **`id`** (`str`)
+- **`is_background`** (`bool`)
+- **`background_drawing_id`** (`Any`)
+- **`station`** (`dict`)
+- **`shapes`** (`_DeletableSequence[Shape]`): All shapes (paths and components) in this drawing.
+- **`paths`** (`Sequence[Path]`): Direct `Path` objects in this drawing.
+- **`components`** (`Sequence[Component]`): Direct `Component` objects in this drawing.
+- **`anchors`** (`_DeletableSequence[Anchor]`): Anchors stored directly on this drawing.
+- **`guides`** (`_DeletableSequence[Guide]`): Guidelines stored on this drawing.
 
 ### Methods
 
-#### `toJSON() -> Unsafe`
-[object Object],[object Object],[object Object]
+#### `parent() -> Glyph`
+Return the owning `Glyph`.
 
-#### `toCompileJSON() -> Unsafe`
-Compile-facing serialization: applies automatic `=+/-=` left offsets to
-component translates so fontc / worker preview see physical ink and
-advance. Must not be written back into the resting model or Yjs.
+#### `findAnchor(anchor_name: str) -> Anchor | None`
+Find a stored anchor on this drawing by name.
 
-#### `invalidateShapeCache() -> None`
-Force shape wrapper rebuild on next access.
-Call after replacing `data.shapes` externally so that
-setDirectSidebearing operates on the current shapes array.
+#### `findGuide(guide_name: str) -> Guide | None`
+Find a guide on this drawing by name.
 
-#### `invalidateContentCaches() -> None`
-#### `invalidateLayoutCache() -> None`
-Invalidate only the automatic composition layout cache.
-Cheaper than full invalidateContentCaches() when only
-anchor/composition state has changed (not shapes/guides).
+#### `addGuide(pos: dict[str, Any], name: str | None = None, color: dict[str, Any] | None = None) -> Guide`
+Add a new guide to this drawing.
 
-#### `getAutomaticCompositionSourceCacheKey() -> object`
-#### `syncFromEditorDrawingData(drawingData: { width?: number; height?: number; vertWidth?: number; shapes?: Unsafe[]; anchors?: Unsafe[]; guides?: Unsafe[]; format_specific?: Record<string, Unsafe>; }) -> None`
-Bulk-sync mutable properties from the outline editor's working
-copy into this drawing's model data. Skips the expensive toJSON()
-round-trip and layout recomputation that would otherwise occur
-for automatic-aligned drawings.
-
-Must be called inside withSuppressedModelRecording so that the
-individual property mutations don't trigger recordAndMarkDirty.
-
-#### `clearEffectiveSidebearingKey(side: SidebearingSide) -> None`
-#### `setDirectSidebearing(side: SidebearingSide, value: float | int) -> None`
-#### `translateMaterializedBackgroundDrawingContentsX(deltaX: float | int) -> None`
-Keep an existing background drawing aligned with a foreground X shift.
-Virtual empty backgrounds remain unmaterialized and are intentionally ignored.
-
-#### `recomputeOwnMetricsKeys() -> bool`
-Resolve and apply this drawing's own metrics keys (left/right)
-without scanning the full font. Use during interactive editing
-(keyboard/mouse) where only the current drawing needs updating.
-
-#### `isVariationDrawing() -> bool`
-True for a drawing of a variation: one that replaces its glyph inside
-an axis range, listed under the glyph's variations.
-
-**Example:**
-```python
-if drawing.isVariationDrawing(): print("variation")
-```
+#### `removeGuide(index: int) -> None`
+Remove a guide at the specified index.
 
 #### `isAutomaticAlignedDrawing() -> bool`
-#### `matchesAutomaticCompositionPreflight() -> bool`
-In-memory preflight for migrating manual composites. The composition
-engine must be able to place every component, and the result must match
-stored translations and width. Eligible layouts today: unattached
-non-mark bases (including ligatures, using LTR kerning between them),
-two or more components where every non-base attaches by anchors, or a
-single component whose referenced glyph is not a mark (Unicode general
-category does not start with M). Does not mutate the drawing.
+Return whether this drawing is automatically composed and aligned.
 
-#### `assignAutomaticCompositeKerningGroups() -> bool`
-Copy kerning groups from resolved automatic bases onto this glyph.
-Invoked only when enabling automatic alignment makes the drawing automatic.
+#### `addPath(closed: bool = True) -> Path`
+Add a new path to the drawing.
 
-#### `getAutomaticComponentTargetAnchorOptions(component: [Component](#component)) -> list[str]`
-#### `rebuildAutomaticComposition(_sourceDataCache: WeakMap<object | None = None, unknown>) -> bool`
-#### `applyAutomaticCompositionToDrawingData(drawingData: { shapes?: Unsafe[]; width?: number; }) -> bool`
-Apply automatic component anchoring and derived width to mutable drawing
-data using canonical Rust layout computation.
+#### `expandStrokes(removeOverlaps: bool = False) -> None`
+Expand all stroked paths in this drawing into closed contours.
 
-#### `resolveMetricsKey(side: SidebearingSide, stack: Set<string>) -> MetricsKeyResolution`
-#### `applySidebearingInput(side: SidebearingSide, rawValue: str) -> MetricsKeyResolution`
-#### `getPathSegment() -> list[(string | number)]`
-#### `getStation() -> [Station](#station) | None`
-Get the resolved station object for this drawing.
-Returns a Station only when this drawing is a DefaultForMaster drawing.
+#### `addComponent(reference: str, *, automatic: bool = False) -> Component`
+Add a new component referencing `reference` to this drawing.
+
+#### `removeShape(index: int) -> None`
+Remove a shape at the specified index.
+
+#### `addAnchor(x: float, y: float, name: str = '') -> Anchor`
+Add a new anchor to the drawing.
+
+#### `removeAnchor(index: int) -> None`
+Remove an anchor at the specified index.
+
+#### `toJSON() -> dict[str, Any]`
+Return the resting Babelfont JSON dict for this drawing.
+
+#### `toCompileJSON() -> dict[str, Any]`
+Return the compile-facing Babelfont JSON dict for this drawing.
+
+#### `getStationId() -> str | None`
+Return the station ID linked to this drawing, if any.
+
+#### `getStation() -> Station | None`
+Return the resolved `Station` object for this drawing, if any.
 
 #### `getComputedName() -> str`
-#### `findAnchor(anchorName: str) -> [Anchor](#anchor) | None`
-#### `computedAnchors() -> ComputedAnchorMap`
-Anchors inherited from this drawing’s component stack, in this drawing’s
-coordinate space. Stored anchors on this drawing are not included; later
-components overwrite earlier names. Nested components are walked
-recursively unless this drawing already stores an incoming attachment
-anchor (`_top`, `_bottom`, …): those nested shapes are drawings, not
-identity, so their anchors are omitted.
+Return the explicit drawing name, or a computed name from its station/location.
 
-Use anchor propagation only for advanced mark placement (such as
-attaching additional marks onto a composite glyph). To move components
-in automatically composed glyphs, move the anchors in the underlying
-base or mark glyphs instead.
-
-**Example:**
-```python
-anchors = drawing.computedAnchors()
-top = anchors["top"]
-```
-
-#### `addShape(shape: Babelfont.Shape) -> [Shape](#shape)`
-Add a new shape to the drawing
-
-#### `addPath(closed: bool | dict, Unsafe>) -> [Path](#path)`
-Add a new path to the drawing
-
-**Example:**
-```python
-path = drawing.addPath(closed=True)
-```
-
-#### `expandStrokes() -> None`
-Expand all stroked paths in this drawing into editable closed contours in one undoable edit.
-
-**Example:**
-```python
-drawing.expandStrokes()
-```
-
-#### `addComponent(reference: str, transform: list[float | int] | dict | None = None) -> [Component](#component)`
-Add a new component to the drawing. If the drawing is then eligible for
-automatic composition (component-only, and the engine can place every
-component — including unattached non-mark bases as a ligature), automatic
-alignment is enabled on every component and the drawing is recomposed in
-the same transaction.
-
-**Example:**
-```python
-component = drawing.addComponent("A")
-# With transformation matrix (legacy 6-element format converted to DecomposedAffine)
-component = drawing.addComponent("acutecomb", [1, 0, 0, 1, 250, 500])
-```
-
-#### `insertShapeAt(index: float | int, shape: Babelfont.Shape) -> [Shape](#shape)`
-Insert a new shape at the specified index
-
-#### `moveShapes(indexes: list[float | int], command: ShapeZOrderCommand) -> Map<number, number>`
-Move selected shapes as a unit in z-order. Linked drawings with a matching
-fingerprint receive the same index permutation.
-
-`backward` / `forward` swap each selected index with the adjacent
-unselected neighbor so relative selection order is preserved.
-`back` / `front` extract the selection in current order and insert it
-at the start or end.
-
-#### `splitOpenPathAtNode(pathOrIndex: float | int | [Shape](#shape) | [Path](#path), nodeIndex: float | int) -> { shapeIndex: number; insertedShapeIndex: number } | None`
-Split an open path into two open paths at an interior on-curve node.
-
-#### `connectOpenPathEndpoints(sourcePathOrIndex: float | int | [Shape](#shape) | [Path](#path), sourceEdge: 'start' | 'end', targetPathOrIndex: float | int | [Shape](#shape) | [Path](#path), targetEdge: 'start' | 'end') -> { shapeIndex: number; boundaryNodeIndex: number; closed: boolean; } | None`
-Connect two open-path endpoints or close a single open path by merging its endpoints.
-
-#### `removeShape(shapeOrIndex: float | int | [Shape](#shape) | [Path](#path) | [Component](#component), options: { skipAutomaticRebuild?: boolean } | None = None) -> None`
-Remove a shape at the specified index
-
-#### `addAnchor(x: float | int, y: float | int, name: str | None = None) -> [Anchor](#anchor)`
-Add a new anchor to the drawing
-
-**Example:**
-```python
-anchor = drawing.addAnchor(250, 700, "top")
-```
-
-#### `addGuide(pos: dict, name: str | None = None, color: dict | None = None) -> [Guide](#guide)`
-#### `removeAnchor(index: float | int) -> None`
-Remove an anchor at the specified index
-
-#### `removeGuide(index: float | int) -> None`
-#### `processPathSegments(pathData: { nodes: Unsafe[]; closed?: boolean; }) -> Array<{ points: Array<{ x: number; y: number }>; type: 'line' | 'quadratic' | 'cubic'; }>`
-Process a path into Bezier curve segments
-Handles the babelfont node format where:
-- Nodes can have 'type' (lowercase: o, c, l, q, etc.) or 'nodetype' (capitalized: OffCurve, Curve, Line, etc.)
-- Segments are sequences: [oncurve] [offcurve*] [oncurve]
-- For closed paths, the path can start with offcurve nodes
-
-#### `getPathSegmentDescriptors(pathData: { nodes: Unsafe[]; closed?: boolean; }) -> Array<{ segmentId: number; type: 'line' | 'quadratic' | 'cubic'; points: Array<{ x: number; y: number }>; startNodeIndex: number; endNodeIndex: number; controlNodeIndices: number[]; runStartNodeIndex: number; runEndNodeIndex: number; runControlNodeIndices: number[]; segmentIndexInRun: number; wrapsAround: boolean; }>`
-#### `calculatePathBounds(pathData: { nodes?: Unsafe[]; closed?: boolean; }) -> GlyphBounds | None`
-#### `calculateShapeBounds(shapes: list[Unsafe] | None, parentTransform: list[float | int]) -> GlyphBounds | None`
-#### `calculateSvgPathBounds(pathData: str) -> GlyphBounds | None`
-#### `getAllPaths() -> list[Babelfont.Path]`
-Get all paths in this drawing including transformed paths from components (recursively flattened)
-
-#### `calculateBoundingBox(drawingData: Unsafe, includeAnchors: bool, font: [Font](#font) | None = None, stationId: str | None = None, matchingSource: [Drawing](#drawing) | None = None) -> GlyphBounds | None`
-Calculate bounding box for drawing data
-
-#### `getBoundingBox(includeAnchors: bool) -> GlyphBounds | None`
-Calculate bounding box for this drawing
-
-#### `intersectPathsWithLine(paths: Array<{ nodes?: Unsafe[]; closed?: boolean }>, p1: { x: number; y: number }, p2: { x: number; y: number }) -> Array<{ x: number; y: number; t: number }>`
-Intersections of a line segment with already-flattened paths.
-Points are sorted by t along the line (0 at p1, 1 at p2).
-
-#### `getIntersectionsOnLine(p1: { x: number; y: number }, p2: { x: number; y: number }, includeComponents: bool) -> Array<{ x: number; y: number; t: number }>`
-Calculate intersections between a line segment and all paths in this drawing
-
-#### `getSidebearingsAtHeight(y: float | int) -> { left: number; right: number; } | None`
-Calculate sidebearings at a given Y height by measuring distance from glyph edges to first/last outline intersections
-
-#### `getMatchingDrawingOnGlyph(glyphName: str) -> [Drawing](#drawing) | None`
-Find the exact matching stored drawing on another glyph for this drawing's
-effective designspace location.
-Background drawings resolve through their partner foreground drawing.
-
-#### `toString() -> str`
 ---
-
 
 ## Shape
 
-Shape wrapper that can contain either a Component or a Path
+Shape wrapper that contains either a `Path` or a `Component`.
 
 **Access:**
 ```python
-path = drawing.paths[0]
-shape = path.parent()
+shape = drawing.shapes[0]
 ```
 
 ### Methods
 
-#### `getPathSegment() -> list[(string | number)]`
-#### `isComponent() -> bool`
-Check if this shape is a component
+#### `parent() -> Drawing`
+Return the owning `Drawing`.
 
 #### `isPath() -> bool`
-Check if this shape is a path
+Check whether this shape is a `Path`.
 
-#### `asComponent() -> [Component](#component)`
-Get as Component (throws if not a component)
+#### `isComponent() -> bool`
+Check whether this shape is a `Component`.
 
-#### `asPath() -> [Path](#path)`
-Get as Path (throws if not a path)
+#### `asPath() -> Path`
+Return this shape as a `Path` (raises `TypeError` if not a path).
 
-#### `toString() -> str`
+#### `asComponent() -> Component`
+Return this shape as a `Component` (raises `TypeError` if not a component).
+
 ---
-
 
 ## Path
 
-Path (contour) in a drawing
+Path (contour) in a `Drawing`.
 
 **Access:**
 ```python
@@ -923,53 +441,33 @@ path = drawing.paths[0]
 
 #### Read/Write Properties
 
-- **`nodes`** (list[[Node](#node)])
-- **`closed`** (bool)
-- **`format_specific`** (dict | None)
-- **`boolean`** ([PathBoolean](#pathboolean)): Non-destructive FIP001 boolean settings for this path (`path.boolean.isSubtraction`, `path.boolean.operation`).
-- **`stroke`** ([PathStroke](#pathstroke)): Live Glyphs 3 stroke settings for this path (`path.stroke.width`, `path.stroke.capStart`, `path.stroke.expand()`).
+- **`boolean`** (`PathBoolean`): Non-destructive FIP001 boolean settings for this path.
+- **`stroke`** (`PathStroke`): Live Glyphs 3 stroke settings for this path.
 
 #### Read-Only Properties
 
-- **`id`** (str | None): Stable identifier for CRDT addressing. Generated on load; preserved across edits.
+- **`closed`** (`bool`)
+- **`nodes`** (`_DeletableSequence[Node]`): Nodes belonging to this path.
 
 ### Methods
 
-#### `withDrawingFingerprintChangeEvent(fn: () => T) -> T`
-#### `getPathSegment() -> list[(string | number)]`
-#### `insertNode(index: float | int, x: float | int, y: float | int, nodetype: Babelfont.NodeType, smooth: bool | None = None) -> [Node](#node)`
-Insert a node at the specified index
+#### `parent() -> Shape`
+Return the wrapping `Shape`.
 
-**Example:**
-```python
-path.insertNode(1, 150, 250, "Line")  # Insert at index 1
-```
+#### `insertNode(index: int, x: float, y: float, nodetype: str = 'Line', smooth: bool = False) -> Node`
+Insert a node at the specified index.
 
-#### `removeNode(index: float | int) -> None`
-Remove a node at the specified index
+#### `appendNode(x: float, y: float, nodetype: str = 'Line', smooth: bool = False) -> Node`
+Append a node to the end of the path.
 
-**Example:**
-```python
-path.removeNode(0)  # Remove first node
-```
+#### `removeNode(index: int) -> None`
+Remove a node at the specified index.
 
-#### `appendNode(x: float | int, y: float | int, nodetype: Babelfont.NodeType, smooth: bool | None = None) -> [Node](#node)`
-Append a node to the end of the path
-
-**Example:**
-```python
-path.appendNode(100, 200, "Line")
-path.appendNode(300, 400, "Curve", smooth=True)
-```
-
-#### `toString() -> str`
 ---
-
 
 ## PathStroke
 
-Live Glyphs 3 stroke settings on a Path (`path.stroke`).
-Backed directly by `format_specific["com.schriftgestalt.Glyphs.attr"]`.
+Live Glyphs 3 stroke settings on a `Path` (`path.stroke`).
 
 **Access:**
 ```python
@@ -980,42 +478,36 @@ stroke = path.stroke
 
 #### Read/Write Properties
 
-- **`width`** (float | int | None): Primary horizontal stroke width in font units (`None` when unstroked). Setting `<= 0` or `None` disables stroking.
-- **`height`** (float | int | None): Optional vertical nib height for calligraphic contrast (`None` means uniform nib equal to `width`).
-- **`position`** (float | int): Stroke alignment relative to the skeleton path: `0.0` outside, `0.5` center, `1.0` inside.
-- **`capStart`** (StrokeCapStyle): Start cap style for open paths: `"butt"`, `"round"`, `"roundInscribed"`, or `"square"`.
-- **`capEnd`** (StrokeCapStyle): End cap style for open paths: `"butt"`, `"round"`, `"roundInscribed"`, or `"square"`.
-- **`join`** (StrokeJoinStyle): Corner join style: `"miter"`, `"round"`, or `"bevel"`.
+- **`width`** (`float | None`)
+- **`height`** (`float | None`)
+- **`position`** (`float`)
+- **`capStart`** (`str`)
+- **`capEnd`** (`str`)
+- **`join`** (`str`)
 
 #### Read-Only Properties
 
-- **`enabled`** (bool): Whether live stroking is active on this path (`width > 0`).
+- **`enabled`** (`bool`)
 
 ### Methods
 
-#### `set(options: PathStrokeOptions | None) -> None`
-Update multiple stroke properties in a single undoable edit.
-Pass `cap` to set both `capStart` and `capEnd` at once, or `None` to clear stroking.
+#### `parent() -> Path`
+Return the owning `Path`.
 
-**Example:**
-```python
-path.stroke.set({"width": 80, "height": 48, "cap": "round", "join": "round"})
-```
+#### `set(options: dict[str, Any] | None = None, **kwargs: Any) -> None`
+Update multiple stroke properties in a single edit.
 
 #### `clear() -> None`
 Remove all stroke attributes from this path.
 
-#### `expand() -> list[[Path](#path)]`
+#### `expand(removeOverlaps: bool = False) -> list[Path]`
 Bake this stroked path into editable closed contours on its parent drawing.
-Returns the newly created `Path` objects.
 
-#### `toString() -> str`
 ---
-
 
 ## PathBoolean
 
-Non-destructive FIP001 boolean settings on a Path (`path.boolean`).
+Non-destructive FIP001 boolean settings on a `Path` (`path.boolean`).
 
 **Access:**
 ```python
@@ -1024,23 +516,24 @@ boolean = path.boolean
 
 ### Properties
 
-All properties are read/write:
+#### Read/Write Properties
 
-- **`isSubtraction`** (bool): Whether this path subtracts from shapes below it (`fip001-boolean`).
-- **`operation`** ('subtraction' | None): Active FIP001 boolean operation (`"subtraction"` or `None`).
+- **`isSubtraction`** (`bool`)
+- **`operation`** (`str | None`)
 
 ### Methods
+
+#### `parent() -> Path`
+Return the owning `Path`.
 
 #### `clear() -> None`
 Clear any FIP001 boolean operation, restoring a normal additive path.
 
-#### `toString() -> str`
 ---
-
 
 ## Node
 
-Point in a path
+Point in a `Path`.
 
 **Access:**
 ```python
@@ -1051,52 +544,36 @@ node = path.nodes[0]
 
 #### Read/Write Properties
 
-- **`x`** (float | int)
-- **`y`** (float | int)
-- **`nodetype`** (Babelfont.NodeType)
-- **`smooth`** (bool | None)
-- **`format_specific`** (dict | None): Format-specific metadata on this node (e.g. Glyphs 4 `userData.penPoints`).
+- **`x`** (`Any`)
+- **`y`** (`Any`)
 
 #### Read-Only Properties
 
-- **`penPoints`** (list[[PenPoint](#penpoint)]): Glyphs 4 pen points attached to this node and its outgoing segment, sorted by `t`.
-
-**Example:**
-```python
-pp = node.addPenPoint({"width": 80, "height": 24, "angle": 30})
-node.penPoints
-```
-- **`penPoint`** ([PenPoint](#penpoint) | None): The pen point anchored directly on this node (`t == 1.0` on its incoming segment),
-or `None` if absent. Matches Glyphs 4 `GSPenPoint` incoming-segment ownership.
+- **`id`** (`Any`)
+- **`nodetype`** (`str`)
+- **`smooth`** (`bool`)
+- **`penPoints`** (`list[PenPoint]`): Glyphs 4 pen points attached to this node and its incoming segment, sorted by `t`.
+- **`penPoint`** (`PenPoint | None`): The pen point sitting directly on this node (`t == 1.0`), if any.
 
 ### Methods
 
-#### `getPathSegment() -> list[(string | number)]`
-#### `addPenPoint(options: { t?: number; width?: number | null; height?: number | null; angle?: number | null; position?: number | null; progIn?: number | null; progOut?: number | null; } | None = None) -> [PenPoint](#penpoint)`
-Add a Glyphs 4 pen point along this node’s incoming segment (`t = 1.0` on the node by default,
-`t = 0.0` at the previous on-curve node, `0 < t < 1` mid-segment).
+#### `parent() -> Path`
+Return the owning `Path`.
 
-**Example:**
-```python
-pp = node.addPenPoint({"width": 96, "height": 32, "angle": 35})
-mid = node.addPenPoint({"t": 0.5, "width": 120, "progIn": 0.5, "progOut": 1.5})
-```
+#### `addPenPoint(options: dict[str, Any] | None = None, *, t: float | None = None, width: float | None = None, height: float | None = None, angle: float | None = None, position: float | None = None, progIn: float | None = None, progOut: float | None = None) -> PenPoint`
+Add or update a Glyphs 4 pen point along this node’s incoming segment.
 
-#### `removePenPoint(indexOrPenPoint: float | int | [PenPoint](#penpoint)) -> None`
-Remove a pen point from this node by index or `PenPoint` reference.
+#### `removePenPoint(index_or_pp: int | PenPoint) -> None`
+Remove a pen point by index or `PenPoint` reference.
 
 #### `clearPenPoints() -> None`
 Remove all pen points attached to this node.
 
-#### `toString() -> str`
 ---
-
 
 ## PenPoint
 
 Glyphs 4 pen point attached to a `Node` (`node.penPoint` / `node.penPoints`).
-Modulates stroke width, height, calligraphic angle, and position at `t = 0`
-(on the node) or `0 < t < 1` (along the outgoing segment).
 
 **Access:**
 ```python
@@ -1105,29 +582,32 @@ pp = node.penPoint  # or node.penPoints[0]
 
 ### Properties
 
-All properties are read/write:
+#### Read/Write Properties
 
-- **`t`** (float | int): Position along the node’s incoming segment (`0` = previous on-curve node, `1` = on this node).
-- **`width`** (float | int | None): Horizontal nib width override in font units (`None` inherits path stroke width).
-- **`height`** (float | int | None): Vertical nib height override (`None` inherits path height or own width).
-- **`angle`** (float | int): Calligraphic nib rotation in degrees counter-clockwise (default `0`).
-- **`position`** (float | int | None): Stroke alignment override (`0.0` outside, `0.5` center, `1.0` inside; `None` inherits path).
-- **`progIn`** (float | int): Incoming transition progression (`1.0` smooth default, `0.0` linear).
-- **`progOut`** (float | int): Outgoing transition progression (`1.0` smooth default, `0.0` linear).
+- **`t`** (`float`)
+- **`width`** (`float | None`)
+- **`height`** (`float | None`)
+- **`angle`** (`float`)
+- **`position`** (`float | None`)
+- **`progIn`** (`float`)
+- **`progOut`** (`float`)
 
 ### Methods
 
-#### `set(options: { t?: number; width?: number | null; height?: number | null; angle?: number | null; position?: number | null; progIn?: number | null; progOut?: number | null; }) -> None`
+#### `parent() -> Node`
+Return the owning `Node`.
+
+#### `set(options: dict[str, Any] | None = None, **kwargs: Any) -> None`
 Update multiple pen-point properties in one edit.
 
 #### `remove() -> None`
 Remove this pen point from its owning node.
 
-#### `toString() -> str`
 ---
 
-
 ## Component
+
+Component referencing another glyph inside a `Drawing`.
 
 **Access:**
 ```python
@@ -1136,521 +616,171 @@ component = drawing.components[0]
 
 ### Properties
 
-All properties are read/write:
+#### Read/Write Properties
 
-- **`reference`** (str)
-- **`transform`** (dict): Decomposed affine: `translation` [x, y], `scale` [x, y],
-`rotation` (degrees), `skew` [x, y], `order` (`Glyphs` or
-`RestOfTheWorld`).
+- **`reference`** (`Any`)
+- **`automaticAlignment`** (`Any`)
 
-When `component.automaticAlignment` is `true`, `translation` is managed
-automatically from anchor attachment and cannot be moved manually; move
-the anchor on the base or mark glyph instead, or set
-`component.automaticAlignment = false` first.
+#### Read-Only Properties
 
-**Example:**
-```python
-component.transform.translation = [10, 0]
-```
-- **`location`** (dict[str, float | int] | None): Variable-component location. Access axis tags as attributes
-(`component.location.wght`).
-- **`anchor`** (str | None): Glyphs attachment anchor name stored in format_specific.
-- **`automaticAlignment`** (bool): Whether this component explicitly opts into Glyphs automatic alignment.
-Unlike isAutomaticAligned(), this is per-component metadata and does not
-depend on the rest of its containing drawing.
+- **`transform`** (`Any`)
 
 ### Methods
 
-#### `getPathSegment() -> list[(string | number)]`
-#### `isAutomaticAligned() -> bool`
-Returns whether every component in the containing drawing explicitly opts
-into Glyphs automatic alignment.
-
-#### `hasExplicitManualAlignment() -> bool`
-Returns whether this component itself carries Glyphs' explicit manual
-alignment metadata, independent of the drawing's effective state.
-
-#### `toAffineArray() -> list[float | int]`
-Convert transform to affine matrix array [a, b, c, d, e, f]
-Uses the proper DecomposedAffineTransform utility
-
-#### `toString() -> str`
-#### `decompose() -> float | int | None`
-Replace this component with its recursively flattened outlines in place.
-Nested components are expanded with accumulated transforms. Returns the
-number of paths inserted, or `None` if the component is not on a drawing.
-
-**Example:**
-```python
-count = component.decompose()
-```
-
-#### `getTransformedPaths() -> list[Babelfont.Path]`
-Get all paths from this component with transforms applied recursively
-Automatically determines the correct station by walking up the parent chain
+#### `parent() -> Shape`
+Return the wrapping `Shape`.
 
 ---
-
 
 ## Anchor
 
-Anchor point in a drawing
+Anchor point in a `Drawing`.
 
 **Access:**
 ```python
-anchor = drawing.anchors[0]
-```
-
-### Properties
-
-All properties are read/write:
-
-- **`x`** (float | int)
-- **`y`** (float | int)
-- **`name`** (str | None)
-
-### Methods
-
-#### `getPathSegment() -> list[(string | number)]`
-#### `toString() -> str`
----
-
-
-## Guide
-
-**Access:**
-```python
-guide = drawing.guides[0]
-# or
-guide = station.guides[0]
-```
-
-### Properties
-
-All properties are read/write:
-
-- **`selected`** (bool): Whether this guide is selected in the active outline editor.
-- **`pos`** (dict): Guide position: `x`, `y`, optional `angle` in degrees.
-
-**Example:**
-```python
-guide.pos.y = 700
-```
-- **`name`** (str | None)
-- **`color`** (dict | None): RGBA color channels `r`, `g`, `b`, `a`.
-
-### Methods
-
-#### `getPathSegment() -> list[(string | number)]`
-#### `toString() -> str`
----
-
-
-## Axis
-
-Variation axis in a variable font
-
-**Access:**
-```python
-axis = font.axes[0]
-# or
-axis = font.findAxisByTag("wght")
-```
-
-### Properties
-
-All properties are read/write:
-
-- **`name`** (I18NDictionary): Localized axis name. Access language tags as attributes
-(`axis.name.dflt`). Do not use `.get()`.
-- **`tag`** (str)
-- **`id`** (str)
-- **`min`** (float | int | None)
-- **`max`** (float | int | None)
-- **`default`** (float | int | None)
-- **`map`** (list[[number, number]] | None): avar mapping: list of `[userspace, designspace]` coordinate pairs.
-- **`hidden`** (bool | None)
-- **`values`** (list[float | int] | None)
-
-### Methods
-
-#### `getPathSegment() -> list[(string | number)]`
-#### `toString() -> str`
----
-
-
-## Station
-
-A station: a font-wide named location in the designspace that carries metrics, kerning and guides
-
-**Access:**
-```python
-station = font.stations[0]
-# or
-station = font.findStation("station-id")
+anchor = drawing.findAnchor("top")  # or drawing.anchors[0]
 ```
 
 ### Properties
 
 #### Read/Write Properties
 
-- **`name`** (I18NDictionary): Localized station name. Access language tags as attributes
-(`station.name.dflt`). Do not use `.get()`.
-- **`id`** (str)
-- **`location`** (dict[str, float | int] | None): Station location in designspace. Access axis tags as attributes
-(`station.location.wght`).
-
-**Example:**
-```python
-print(station.location)
-print(station.location.wght)
-```
-- **`metrics`** (StationMetrics): Per-station vertical metrics. Access as attributes: `XHeight`, `CapHeight`,
-`Ascender`, `Descender`, `ItalicAngle`, `HheaAscender`, `HheaDescender`,
-`HheaLineGap`, `WinAscent`, `WinDescent`, `TypoAscender`, `TypoDescender`,
-`TypoLineGap`, `SubscriptXSize`, `SubscriptYSize`, `SubscriptXOffset`,
-`SubscriptYOffset`, `SuperscriptXSize`, `SuperscriptYSize`,
-`SuperscriptXOffset`, `SuperscriptYOffset`, `StrikeoutSize`,
-`StrikeoutPosition`, `UnderlinePosition`, `UnderlineThickness`,
-`HheaCaretSlopeRise`, `HheaCaretSlopeRun`, `HheaCaretOffset`.
-
-**Example:**
-```python
-xh = station.metrics.XHeight
-station.metrics.Ascender = 800
-```
-- **`kerning`** (dict): LTR kerning: pair key `"left:right"` → value. Keys are glyph names or
-`@groupName` (first vs second group from key position).
-
-**Example:**
-```python
-station.kerning["A:V"] = -80
-```
-- **`kerning_rtl`** (dict): RTL kerning: pair key `"first:second"` → value, same operand rules
-as LTR.
-
-**Example:**
-```python
-station.kerning_rtl["reh-ar:alef-ar"] = -80
-```
-- **`custom_ot_values`** (dict[str, Any] | None): Per-station OpenType table overrides as a live dict (not a list).
-Same keys as `Font.custom_ot_values`. Station-varying vertical metrics
-belong on `metrics`, not here.
+- **`name`** (`Any`)
+- **`x`** (`Any`)
+- **`y`** (`Any`)
 
 #### Read-Only Properties
 
-- **`guides`** (list[[Guide](#guide)] | None)
+- **`id`** (`Any`)
 
 ### Methods
 
-#### `getPathSegment() -> list[(string | number)]`
-#### `addGuide(pos: dict, name: str | None = None, color: dict | None = None) -> [Guide](#guide)`
-#### `removeGuide(index: float | int) -> None`
-#### `reinterpolateDrawings() -> Promise<void>`
-#### `delete() -> Promise<boolean>`
-#### `toString() -> str`
+#### `parent() -> Drawing`
+Return the owning `Drawing`.
+
 ---
 
+## Guide
 
-## Instance
-
-Named instance in a variable font
+Guideline attached to a `Drawing` or `Station`.
 
 **Access:**
 ```python
-instance = font.instances[0]
+guide = drawing.findGuide("x-height")  # or station.findGuide("x-height")
 ```
 
 ### Properties
 
-All properties are read/write:
+#### Read-Only Properties
 
-- **`id`** (str)
-- **`name`** (I18NDictionary): Localized instance name. Access language tags as attributes
-(`instance.name.dflt`). Do not use `.get()`.
-- **`location`** (dict[str, float | int] | None): Instance location in designspace. Access axis tags as attributes
-(`instance.location.wght`).
-- **`custom_names`** (Names): Same OpenType name-table fields as `Font.names`. Access language tags as
-attributes (`instance.custom_names.family_name.dflt`). Do not use
-`.get()`.
-- **`variable`** (bool | None)
-- **`linked_style`** (str | None)
+- **`id`** (`str | None`)
+- **`name`** (`str | None`)
+- **`pos`** (`dict[str, Any] | None`)
+- **`color`** (`dict[str, Any] | None`)
 
 ### Methods
 
-#### `getPathSegment() -> list[(string | number)]`
-#### `toString() -> str`
----
-
-
-## Complete Examples
-
-### Example 1: Creating a Simple Glyph
-
-```python
-# Get the font
-font = Font()
-
-# Create a new glyph
-glyph = font.addGlyph("myGlyph", "Base")
-
-# Add a drawing
-drawing = glyph.addDrawing(500)  # 500 units wide
-
-# Create a rectangle path
-path = drawing.addPath(closed=True)
-path.appendNode(100, 0, "Line")
-path.appendNode(400, 0, "Line")
-path.appendNode(400, 700, "Line")
-path.appendNode(100, 700, "Line")
-
-print(f"Created glyph: {glyph.name}")
-```
-
-### Example 2: Modifying Existing Glyphs
-
-```python
-font = Font()
-
-# Find glyph A
-glyph_a = font.findGlyph("A")
-if glyph_a:
-    drawing = glyph_a.drawings[0]
-    
-    # Modify all nodes
-    for path in drawing.paths:
-        for node in path.nodes:
-            node.x += 10  # Shift 10 units right
-            node.y += 5   # Shift 5 units up
-    
-    # Add an anchor
-    drawing.addAnchor(250, 700, "top")
-    
-    print(f"Modified {glyph_a.name}")
-```
-
-### Example 3: Working with Components
-
-```python
-font = Font()
-
-# Create a glyph with a component
-glyph = font.addGlyph("Aacute", "Base")
-drawing = glyph.addDrawing(600)
-
-# Add base letter component
-base = drawing.addComponent("A")
-
-# Add accent component with transformation
-# Transform: [scaleX, skewX, skewY, scaleY, translateX, translateY]
-accent = drawing.addComponent("acutecomb", [1, 0, 0, 1, 250, 500])
-
-print(f"Created {glyph.name} with components")
-```
-
-### Example 4: Iterating Through Font
-
-```python
-font = Font()
-
-# Count nodes across all glyphs
-total_nodes = 0
-for glyph in font.glyphs:
-    if glyph.drawings:
-        for drawing in glyph.drawings:
-            for path in drawing.paths:
-                total_nodes += len(path.nodes)
-
-print(f"Total nodes in font: {total_nodes}")
-```
-
-### Example 5: Working with Variable Fonts
-
-```python
-font = Font()
-
-# Check if font has axes
-if font.axes:
-    print("Variable font axes:")
-    for axis in font.axes:
-        print(f"  {axis.tag}: {axis.min} - {axis.max} (default: {axis.default})")
-    
-    # Check stations
-    if font.stations:
-        print(f"\nFont has {len(font.stations)} stations:")
-        for station in font.stations:
-            location_str = ", ".join(f"{k}={v}" for k, v in (station.location or {}).items())
-            print(f"  Station: {location_str}")
-```
-
-### Example 6: Batch Processing Glyphs
-
-```python
-font = Font()
-
-# Scale all glyphs by 1.5x
-scale_factor = 1.5
-
-for glyph in font.glyphs:
-    if glyph.drawings:
-        for drawing in glyph.drawings:
-            # Scale width
-            drawing.width *= scale_factor
-            
-            # Scale all outline paths
-            for path in drawing.paths:
-                for node in path.nodes:
-                    node.x *= scale_factor
-                    node.y *= scale_factor
-            
-            # Scale anchors
-            if drawing.anchors:
-                for anchor in drawing.anchors:
-                    anchor.x *= scale_factor
-                    anchor.y *= scale_factor
-
-print(f"Scaled {len(font.glyphs)} glyphs by {scale_factor}x")
-```
-
-### Example 7: Kerning and i18n Dictionaries
-
-```python
-font = Font()
-station = font.stations[0]
-
-# Pair-key kerning
-station.kerning["A:V"] = -90
-station.kerning["A:W"] = -70
-
-# Read values
-av_value = station.kerning["A:V"]
-print(f"A/V kerning: {av_value}")
-
-# Update localized names
-font.names.family_name.dflt = "Counterpunch Sans"
-font.names.family_name.de = "Counterpunch Sans DE"
-font.names.family_name.fr = "Counterpunch Sans FR"
-```
-
-### Example 8: Editing OpenType Features List
-
-```python
-font = Font()
-
-# features is a live list-like wrapper
-feature_items = font.features.features
-
-# Append a new feature tuple: [tag, code-record]
-feature_items.append(["liga", {"code": "sub f i by fi;"}])
-
-# Insert at the top
-feature_items.insert(0, ["kern", {"code": "pos A V -80;"}])
-
-# Remove entries with normal list operations
-if len(feature_items) > 5:
-    feature_items.pop()
-
-del feature_items[0]
-```
+#### `parent() -> Drawing | Station | None`
+Return the owning `Drawing` or `Station`, if known.
 
 ---
 
-## Tips and Best Practices
+## Axis
 
-### Performance
+Variation axis in a variable font.
 
-- Changes to properties are immediately reflected in the underlying JSON data
-- No need to "save" or "commit" changes - they are live
-- Dictionary-like fields are live Python mappings (no routine `.to_py()` needed)
-- Array fields (for example `font.features.features`) are live list-like wrappers
-- For batch operations, group changes together to minimize redraws
-
-### Type Checking
-
+**Access:**
 ```python
-# Use the filtered convenience collections when you know what you want
-for path in drawing.paths:
-    # Work with path
-
-for component in drawing.components:
-    # Work with component
+axis = font.findAxisByTag("wght")  # or font.findAxisByName("Weight")
 ```
 
-### Safe Property Access
+### Properties
 
-```python
-# Check for optional properties
-if glyph.drawings:
-    for drawing in glyph.drawings:
-        for path in drawing.paths:
-            for node in path.nodes:
-                print(f"Node at ({node.x}, {node.y})")
-```
+#### Read-Only Properties
 
-### Guardrails for Dictionary Fields
+- **`id`** (`str`)
+- **`tag`** (`str`)
+- **`name`** (`dict`)
+- **`min`** (`float`)
+- **`default`** (`float`)
+- **`max`** (`float`)
 
-Dictionary-like fields reject scalar overwrite assignments to prevent broken model state.
+### Methods
 
-```python
-# ❌ Avoid replacing a language table with a string
-# font.names.family_name = "My Font"
-# font.names.family_name.get("dflt")
-
-# ✅ Language tags are attributes
-font.names.family_name.dflt = "My Font"
-
-# ✅ Or replace with a full mapping
-font.names.family_name = {
-    "dflt": "My Font",
-    "de": "Meine Schrift"
-}
-```
-
-### Accessing Nodes Example
-
-```python
-# Direct access (may fail if properties are None)
-# glyph.drawings[0].paths[0].nodes  # DON'T DO THIS
-
-# Safe access with checks:
-drawing = glyph.drawings[0] if glyph.drawings else None
-if drawing and drawing.paths:
-    path = drawing.paths[0]
-    nodes = path.nodes
-    print(f"Path has {len(nodes)} nodes")
-```
-
-### Coordinate System
-
-- Origin (0, 0) is at the baseline on the left
-- Y-axis points upward
-- All coordinates are in font units (1/upm of the em square)
-
-### Common Issues
-
-**Q: Why does `glyph.drawings[0].paths[0].nodes` fail?**
-
-A: Optional properties may be `None`. Use safe access:
-```python
-# Check each step
-if glyph.drawings and len(glyph.drawings) > 0:
-    drawing = glyph.drawings[0]
-    if drawing.paths and len(drawing.paths) > 0:
-        path = drawing.paths[0]
-        nodes = path.nodes  # Now safe to access
-```
-
-**Q: How do I access only paths or only components in a drawing?**
-
-A: Use `drawing.paths` and `drawing.components` directly:
-```python
-for path in drawing.paths:
-    print(len(path.nodes))
-
-for component in drawing.components:
-    print(component.reference)
-```
+#### `parent() -> Font`
+Return the parent `Font`.
 
 ---
 
-*Generated by `scripts/generate-api-docs.mjs`*
+## Station
+
+A station: a font-wide named location in the designspace carrying metrics, kerning, and guides.
+
+**Access:**
+```python
+station = font.findStationByName("Regular")  # or font.findStation(id)
+```
+
+### Properties
+
+#### Read-Only Properties
+
+- **`id`** (`str`)
+- **`name`** (`_AttrDictProxy`): Localized station name (`station.name.dflt`).
+- **`location`** (`dict`)
+- **`metrics`** (`_AttrDictProxy`): Per-station vertical metrics (e.g. `XHeight`, `CapHeight`, `Ascender`, `Descender`).
+- **`guides`** (`_DeletableSequence[Guide]`): Guidelines attached to this station.
+- **`kerning`** (`_AttrDictProxy`): LTR kerning pairs keyed by `'left:right'` or `('left', 'right')`.
+- **`kerning_rtl`** (`_AttrDictProxy`): RTL kerning pairs keyed by `'first:second'` or `('first', 'second')`.
+
+### Methods
+
+#### `parent() -> Font`
+Return the parent `Font`.
+
+#### `findGuide(guide_name: str) -> Guide | None`
+Find a guide on this station by name.
+
+#### `addGuide(pos: dict[str, Any], name: str | None = None, color: dict[str, Any] | None = None) -> Guide`
+Add a new guide to this station.
+
+#### `removeGuide(index: int) -> None`
+Remove a guide at the specified index.
+
+---
+
+## Instance
+
+Named instance in a variable font.
+
+**Access:**
+```python
+instance = font.findInstanceByName("Bold")  # or font.instances[0]
+```
+
+### Properties
+
+#### Read-Only Properties
+
+- **`id`** (`str`)
+- **`name`** (`dict`)
+- **`location`** (`dict`)
+
+### Methods
+
+#### `parent() -> Font`
+Return the parent `Font`.
+
+---
+
+## Browser Editor Extensions
+
+When running inside the Counterpunch browser editor (Pyodide), the preloaded `fonteditor` module exposes additional session helpers and UI-bound properties:
+
+- **Global accessors:** `Font()`, `OtherFonts()`, `Glyph()`, `Drawing()`, `Station()`, `Context()`, `SetContextPatch(patch)`, `Notification(title, body="")`.
+- **Drawing UI properties:** `drawing.selection` (live editable selection list), `drawing.linked`, `drawing.computedAnchors()`, `drawing.backgroundDrawing`.
+- **Glyph editor metadata:** `glyph.glyphData`, `glyph.hasQaIssues`, `glyph.qa`.
+
+---
+
+*Generated by `scripts/generate-api-docs.py`*

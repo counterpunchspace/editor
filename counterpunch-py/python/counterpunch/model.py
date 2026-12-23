@@ -1,74 +1,55 @@
-"""Handle-based Python Font Object Model backed directly by Rust `counterpunch._core`.
+"""Unified Python Font Object Model for Counterpunch.
 
-Every Python object (`Font`, `Glyph`, `Drawing`, `Path`, `Node`, `Component`,
-`Anchor`, `Guide`, `Axis`, `Station`, `Instance`, `FeatureVariationGlyph`) holds
-only an opaque integer `font_handle` + stable identifier; zero font geometry or
-JSON copies are retained in Python memory.
+Single source of truth for all 16 Font Object Model classes (`Font`, `Glyph`,
+`FeatureVariationGlyph`, `Drawing`, `Shape`, `Path`, `PathStroke`,
+`PathBoolean`, `Node`, `PenPoint`, `Component`, `Anchor`, `Guide`, `Axis`,
+`Station`, `Instance`), shared by both:
+
+- Standalone CPython (`counterpunch-py`), backed by `PyO3Backend` (`counterpunch._core`).
+- In-browser Pyodide (`webapp/py/fonteditor.py`), backed by `PyodideJSBackend`
+  (`babelfont-model.ts` → `patch-sync-engine.ts` → `rust-yrs`).
 """
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Iterator, MutableMapping, MutableSequence, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import json
-import math
 from pathlib import Path as FsPath
-from typing import Any, Callable, Iterable, Literal, TypeVar
+from typing import Any, Callable, Iterable, Literal
 
-T = TypeVar("T")
+from counterpunch._backend import ModelBackend
 
-from counterpunch import _core
-from counterpunch.cloud import (
-    CloudProgressReporter,
-    ProgressCallback,
-    fetch_cloud_room_documents,
-    resolve_api_token,
-    seed_cloud_room,
+try:
+    from counterpunch import _core  # type: ignore[attr-defined]
+except ImportError:  # Pure-Python environment (e.g. Pyodide)
+    _core = None  # type: ignore[assignment]
+
+
+def _require_core() -> Any:
+    if _core is None:
+        raise RuntimeError("Native counterpunch._core extension is not available in this environment")
+    return _core
+from counterpunch._proxies import (
+    _AttrDictProxy,
+    _CodepointsProxy,
+    _DeletableSequence,
+    _ReadOnlySequence,
+    _format_repr_degrees,
+    _format_repr_location,
+    _format_repr_name,
+    _format_repr_number,
+    _i18n_name_matches_any,
+    _i18n_name_matches_default,
+    _normalize_kerning_key,
 )
-
-
-def _format_repr_number(value: float | int) -> str:
-    """Match JS `String(Number(value.toFixed(4)))` in `babelfont-model.ts`."""
-    rounded = round(float(value), 4)
-    if rounded == 0.0:
-        return "0"
-    if rounded.is_integer():
-        return str(int(rounded))
-    text = f"{rounded:.4f}".rstrip("0").rstrip(".")
-    return "0" if text in ("", "-0") else text
-
-
-def _format_repr_degrees(radians: float) -> str:
-    return f"{_format_repr_number((float(radians) * 180.0) / math.pi)}°"
-
-
-def _format_repr_location(location: Any) -> str:
-    if not location:
-        return ""
-    items = location.items() if hasattr(location, "items") else []
-    return " ".join(f"{axis}={_format_repr_number(float(val))}" for axis, val in items)
-
-
-def _format_repr_name(name: Any) -> str:
-    if isinstance(name, str):
-        return name
-    if hasattr(name, "as_dict"):
-        name = name.as_dict()
-    if isinstance(name, dict):
-        for k in ("dflt", "en"):
-            if name.get(k):
-                return str(name[k])
-        for val in name.values():
-            if val:
-                return str(val)
-    return "unnamed"
 
 
 def _data_prop(key: str, coerce: Callable[[Any], Any] | None = None, default: Any = None) -> property:
     def _get(self: Any) -> Any:
         raw = self._data().get(key, default) if default is not None or coerce is None else self._data()[key]
         return coerce(raw) if coerce is not None else raw
+
     return property(_get)
 
 
@@ -78,6 +59,8 @@ def _dict_prop(key: str) -> property:
 
 @dataclass(frozen=True)
 class ShapedGlyph:
+    """One shaped glyph entry returned by `Font.shape()` or `shape_ttf_bytes()`."""
+
     glyph_id: int
     glyph_name: str
     cluster: int
@@ -87,217 +70,74 @@ class ShapedGlyph:
     y_offset: int
 
 
-def _normalize_kerning_key(key: Any) -> str:
-    return f"{key[0]}:{key[1]}" if isinstance(key, tuple) and len(key) == 2 else str(key)
+class _ModelBase:
+    """Base class for all Font Object Model wrappers."""
 
-
-def _resolve_index(items: Sequence[Any], index: int) -> int:
-    n = len(items)
-    idx = index if index >= 0 else n + index
-    if idx < 0 or idx >= n:
-        raise IndexError(index)
-    return idx
-
-
-class _SequenceProxy(Sequence[T]):
-    """Shared Sequence implementation for read-only and deletable live sequence views."""
-
-    def _items_list(self) -> list[T]:
+    def _get_backend(self) -> ModelBackend:
         raise NotImplementedError
 
-    def __len__(self) -> int:
-        return len(self._items_list())
-    def __getitem__(self, index: int | slice) -> Any:
-        return self._items_list()[index]
+    def _identity_key(self) -> tuple[Any, ...]:
+        raise NotImplementedError
 
-    def __iter__(self) -> Iterator[T]:
-        return iter(self._items_list())
-    def __contains__(self, value: object) -> bool:
-        return value in self._items_list()
     def __eq__(self, other: object) -> bool:
-        if isinstance(other, _SequenceProxy):
-            return self._items_list() == other._items_list()
-        if isinstance(other, (list, tuple)):
-            return self._items_list() == list(other)
-        return NotImplemented
+        return isinstance(other, type(self)) and self._identity_key() == other._identity_key()
 
-    def to_py(self) -> list[T]:
-        return self._items_list()
+    def __hash__(self) -> int:
+        return hash((type(self).__name__, *self._identity_key()))
 
-    def __repr__(self) -> str:
-        return repr(self._items_list())
+    def __str__(self) -> str:
+        return self.__repr__()
 
-    __str__ = __repr__
-
-
-class _ReadOnlySequence(_SequenceProxy[T]):
-    def __init__(self, items: list[T]) -> None:
-        self._items = tuple(items)
-
-    def _items_list(self) -> list[T]:
-        return list(self._items)
-
-
-class _DeletableSequence(_SequenceProxy[T]):
-    def __init__(self, read_fn: Callable[[], list[T]], delete_fn: Callable[[int], None]) -> None:
-        self._read_fn = read_fn
-        self._delete_fn = delete_fn
-
-    def _items_list(self) -> list[T]:
-        return self._read_fn()
-    def __delitem__(self, index: int) -> None:
-        self._delete_fn(_resolve_index(self._read_fn(), index))
-    def pop(self, index: int = -1) -> T:
-        items = self._read_fn()
-        idx = _resolve_index(items, index)
-        item = items[idx]
-        self._delete_fn(idx)
-        return item
-
-
-class _CodepointsProxy(MutableSequence[int]):
-    """Live MutableSequence over `glyph.codepoints`."""
-    def __init__(self, font: Font, glyph_name: str) -> None:
-        self._font = font
-        self._glyph_name = glyph_name
-
-    def _read(self) -> list[int]:
-        g = self._font._glyph_json(self._glyph_name)
-        if g is None:
-            raise KeyError(f"Glyph '{self._glyph_name}' not found")
-        return [int(cp) for cp in (g.get("codepoints") or [])]
-    def _write(self, cps: list[int]) -> None:
-        _core.set_glyph_codepoints(self._font._handle, self._glyph_name, [int(cp) for cp in cps])
-
-    def __len__(self) -> int:
-        return len(self._read())
-    def __getitem__(self, index: int | slice) -> Any:
-        return self._read()[index]
-    def __setitem__(self, index: int | slice, value: Any) -> None:
-        cps = self._read()
-        cps[index] = [int(v) for v in value] if isinstance(index, slice) else int(value)
-        self._write(cps)
-    def __delitem__(self, index: int | slice) -> None:
-        cps = self._read()
-        del cps[index]
-        self._write(cps)
-    def insert(self, index: int, value: int) -> None:
-        cps = self._read()
-        cps.insert(index, int(value))
-        self._write(cps)
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, _CodepointsProxy):
-            return self._read() == other._read()
-        if isinstance(other, (list, tuple)):
-            return self._read() == list(other)
-        return NotImplemented
-
-    def to_py(self) -> list[int]:
-        return self._read()
-
-    def __repr__(self) -> str:
-        return repr(self._read())
-
-    __str__ = __repr__
-
-
-class _AttrDictProxy(MutableMapping[str, Any]):
-    """Live mapping supporting both subscript (`m["A:V"]`) and attribute (`m.dflt`) access."""
-
-    def __init__(
-        self,
-        read_fn: Callable[[], dict[str, Any]],
-        write_fn: Callable[[str, Any], None] | None = None,
-        delete_fn: Callable[[str], None] | None = None,
-        normalize_key: Callable[[Any], str] | None = None,
-    ) -> None:
-        object.__setattr__(self, "_read_fn", read_fn)
-        object.__setattr__(self, "_write_fn", write_fn)
-        object.__setattr__(self, "_delete_fn", delete_fn)
-        object.__setattr__(self, "_normalize_key", normalize_key)
-    def _norm(self, key: Any) -> Any:
-        norm = object.__getattribute__(self, "_normalize_key")
-        return norm(key) if norm is not None else key
-
-    def as_dict(self) -> dict[str, Any]:
-        return dict(self._read_fn())
-
-    to_py = as_dict
-    def __getitem__(self, key: Any) -> Any:
-        k, data = self._norm(key), self._read_fn()
-        if k not in data:
-            raise KeyError(key)
-        return data[k]
-    def __setitem__(self, key: Any, value: Any) -> None:
-        if self._write_fn is None:
-            raise TypeError("This mapping is read-only")
-        self._write_fn(self._norm(key), value)
-    def __delitem__(self, key: Any) -> None:
-        if self._delete_fn is None:
-            raise TypeError("This mapping does not support item deletion")
-        k = self._norm(key)
-        if k not in self._read_fn():
-            raise KeyError(key)
-        self._delete_fn(k)
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._read_fn())
-
-    def __len__(self) -> int:
-        return len(self._read_fn())
-    def __contains__(self, key: object) -> bool:
-        return self._norm(key) in self._read_fn()
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
-            raise AttributeError(name)
-        data = self._read_fn()
-        if name in data:
-            return data[name]
-        raise AttributeError(name)
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+        return self._get_backend().ext_getattr(self, name)
+
     def __setattr__(self, name: str, value: Any) -> None:
-        if name.startswith("_"):
+        if name.startswith("_") or hasattr(type(self), name):
             object.__setattr__(self, name, value)
-        else:
-            self[name] = value
-    def __delattr__(self, name: str) -> None:
-        if name.startswith("_"):
-            object.__delattr__(self, name)
-        else:
-            del self[name]
-    def __or__(self, other: Any) -> dict[str, Any]:
-        if isinstance(other, (dict, MutableMapping)):
-            return {**self.as_dict(), **other}
-        return NotImplemented
-    def __ror__(self, other: Any) -> dict[str, Any]:
-        if isinstance(other, (dict, MutableMapping)):
-            return {**dict(other), **self.as_dict()}
-        return NotImplemented
+            return
+        try:
+            backend = self._get_backend()
+        except Exception:
+            object.__setattr__(self, name, value)
+            return
+        if not backend.ext_setattr(self, name, value):
+            object.__setattr__(self, name, value)
 
-    def __repr__(self) -> str:
-        return repr(self.as_dict())
 
-    __str__ = __repr__
+class _FontChild(_ModelBase):
+    _font: Font
+
+    def _get_backend(self) -> ModelBackend:
+        return self._font._backend
 
 
 class _FontNamesProxy:
+    """Live view over `font.names` (OpenType name table)."""
+
     def __init__(self, font: Font) -> None:
         self._font = font
 
     @staticmethod
     def _canonical_field(field: str) -> str:
         return "typographic_subfamily" if field == "style_name" else field
+
     def _field_proxy(self, field: str) -> _AttrDictProxy:
         canonical = self._canonical_field(field)
         return _AttrDictProxy(
             read_fn=lambda: self._font._summary()["names"].get(canonical) or {},
-            write_fn=lambda lang, val: _core.set_font_name(self._font._handle, canonical, lang, str(val)),
+            write_fn=lambda lang, val: self._font._backend.set_font_name(canonical, lang, str(val)),
         )
+
     def __getattr__(self, name: str) -> _AttrDictProxy:
         if name.startswith("_"):
             raise AttributeError(name)
         return self._field_proxy(name)
+
     def __getitem__(self, key: str) -> _AttrDictProxy:
         return self._field_proxy(str(key))
+
     def __contains__(self, key: object) -> bool:
         return ("typographic_subfamily" if key == "style_name" else key) in self.as_dict()
 
@@ -316,6 +156,8 @@ class _FontNamesProxy:
 
 
 class _FeaturesProxy:
+    """Live view over `font.features` (`classes`, `prefixes`, `features`)."""
+
     def __init__(self, font: Font) -> None:
         self._font = font
 
@@ -341,19 +183,24 @@ class _FeaturesProxy:
 
 
 class _TransformProxy:
+    """Live decomposed affine transform on a `Component`."""
+
     def __init__(self, font: Font, glyph_name: str, drawing_id: str, shape_index: int) -> None:
-        self._font, self._glyph_name, self._drawing_id, self._shape_index = (
-            font, glyph_name, drawing_id, shape_index
-        )
+        self._font = font
+        self._glyph_name = glyph_name
+        self._drawing_id = drawing_id
+        self._shape_index = shape_index
 
     def _data(self) -> dict[str, Any]:
         return self._font._drawing_json(self._glyph_name, self._drawing_id)["shapes"][self._shape_index].get("transform") or {}
+
     def _pair(self, key: str, default: tuple[float, float]) -> list[float]:
         val = self._data().get(key)
         return [float(val[0]), float(val[1])] if val else [default[0], default[1]]
+
     def _set(self, **kwargs: Any) -> None:
-        _core.set_component_transform(
-            self._font._handle, self._glyph_name, self._drawing_id, self._shape_index, **kwargs
+        self._font._backend.set_component_transform(
+            self._glyph_name, self._drawing_id, self._shape_index, **kwargs
         )
 
     translation = property(
@@ -374,7 +221,12 @@ class _TransformProxy:
     )
 
     def as_dict(self) -> dict[str, Any]:
-        return {"translation": self.translation, "scale": self.scale, "rotation": self.rotation, "skew": self.skew}
+        return {
+            "translation": self.translation,
+            "scale": self.scale,
+            "rotation": self.rotation,
+            "skew": self.skew,
+        }
 
     to_py = as_dict
 
@@ -384,41 +236,36 @@ class _TransformProxy:
     __str__ = __repr__
 
 
-class _HandleProxy:
-    def _identity_key(self) -> tuple[Any, ...]:
-        raise NotImplementedError
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, type(self)) and self._identity_key() == other._identity_key()
-
-    def __hash__(self) -> int:
-        return hash((type(self).__name__, *self._identity_key()))
-
-    def __str__(self) -> str:
-        return self.__repr__()
-
-
-class _ShapeProxy(_HandleProxy):
+class _ShapeProxy(_FontChild):
     def __init__(self, font: Font, glyph_name: str, drawing_id: str, shape_index: int) -> None:
-        self._font, self._glyph_name, self._drawing_id, self._shape_index = (
-            font, glyph_name, drawing_id, shape_index
-        )
+        self._font = font
+        self._glyph_name = glyph_name
+        self._drawing_id = drawing_id
+        self._shape_index = shape_index
 
     def _data(self) -> dict[str, Any]:
         return self._font._drawing_json(self._glyph_name, self._drawing_id)["shapes"][self._shape_index]
 
     def _identity_key(self) -> tuple[Any, ...]:
-        return (self._font._handle, self._glyph_name, self._drawing_id, self._shape_index)
+        return (self._font._backend.identity, self._glyph_name, self._drawing_id, self._shape_index)
 
 
-class Axis(_HandleProxy):
+class Axis(_FontChild):
+    """Variation axis in a variable font."""
+
     def __init__(self, font: Font, axis_tag: str) -> None:
-        self._font, self._tag = font, axis_tag
+        self._font = font
+        self._tag = axis_tag
 
     def _data(self) -> dict[str, Any]:
         for ax in self._font._summary()["axes"]:
             if ax.get("tag") == self._tag or ax.get("id") == self._tag:
                 return ax
         raise KeyError(f"Axis '{self._tag}' not found")
+
+    def parent(self) -> Font:
+        """Return the parent `Font`."""
+        return self._font
 
     @property
     def id(self) -> str:
@@ -431,7 +278,7 @@ class Axis(_HandleProxy):
     max = _data_prop("max", float)
 
     def _identity_key(self) -> tuple[Any, ...]:
-        return (self._font._handle, self._tag)
+        return (self._font._backend.identity, self._tag)
 
     def __repr__(self) -> str:
         d = self._data()
@@ -441,20 +288,49 @@ class Axis(_HandleProxy):
         return f'<Axis "{_format_repr_name(d.get("name"))}" tag="{self.tag}" {lo}-{df}-{hi}>'
 
 
-class Guide:
-    def __init__(self, data: dict[str, Any]) -> None:
-        self._data = data
+class Guide(_ModelBase):
+    """Guideline attached to a `Drawing` or `Station`."""
 
-    id = property(lambda self: self._data.get("id"))
-    name = property(lambda self: self._data.get("name"))
-    pos = property(lambda self: self._data.get("pos"))
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Guide):
-            return False
-        return self.id == other.id if (self.id and other.id) else self._data == other._data
+    def __init__(
+        self,
+        data: dict[str, Any],
+        *,
+        owner: Drawing | Station | None = None,
+        index: int | None = None,
+    ) -> None:
+        self._data_dict = data
+        self._owner = owner
+        self._guide_index = index
 
-    def __hash__(self) -> int:
-        return hash(("Guide", self.id if self.id else json.dumps(self._data, sort_keys=True)))
+    def _get_backend(self) -> ModelBackend:
+        if self._owner is not None:
+            return self._owner._get_backend()
+        raise AttributeError("Detached Guide has no backend")
+
+    def parent(self) -> Drawing | Station | None:
+        """Return the owning `Drawing` or `Station`, if known."""
+        return self._owner
+
+    @property
+    def id(self) -> str | None:
+        return self._data_dict.get("id")
+
+    @property
+    def name(self) -> str | None:
+        return self._data_dict.get("name")
+
+    @property
+    def pos(self) -> dict[str, Any] | None:
+        return self._data_dict.get("pos")
+
+    @property
+    def color(self) -> dict[str, Any] | None:
+        return self._data_dict.get("color")
+
+    def _identity_key(self) -> tuple[Any, ...]:
+        if self.id:
+            return (self.id,)
+        return (json.dumps(self._data_dict, sort_keys=True),)
 
     def __repr__(self) -> str:
         name = f' "{self.name}"' if self.name else ""
@@ -464,12 +340,13 @@ class Guide:
         angle_text = f" angle={angle_str}°" if angle_str != "0" else ""
         return f"<Guide{name} ({_format_repr_number(x)}, {_format_repr_number(y)}){angle_text}>"
 
-    __str__ = __repr__
 
+class Station(_FontChild):
+    """A station: a font-wide named location in the designspace carrying metrics, kerning, and guides."""
 
-class Station(_HandleProxy):
     def __init__(self, font: Font, station_id: str) -> None:
-        self._font, self._id = font, station_id
+        self._font = font
+        self._id = station_id
 
     def _data(self) -> dict[str, Any]:
         for st in self._font._summary()["stations"]:
@@ -477,33 +354,92 @@ class Station(_HandleProxy):
                 return st
         raise KeyError(f"Station '{self._id}' not found")
 
-    id = property(lambda self: self._id)
-    name = _dict_prop("name")
+    def parent(self) -> Font:
+        """Return the parent `Font`."""
+        return self._font
+
+    @property
+    def id(self) -> str:
+        return self._id
+
+    @property
+    def name(self) -> _AttrDictProxy:
+        """Localized station name (`station.name.dflt`)."""
+        setter = getattr(self._font._backend, "set_station_name", None)
+        return _AttrDictProxy(
+            read_fn=lambda: self._data().get("name") or {},
+            write_fn=(lambda lang, val: setter(self._id, lang, str(val))) if callable(setter) else None,
+        )
+
     location = _dict_prop("location")
 
     @property
     def metrics(self) -> _AttrDictProxy:
+        """Per-station vertical metrics (e.g. `XHeight`, `CapHeight`, `Ascender`, `Descender`)."""
         return _AttrDictProxy(
             read_fn=lambda: self._data().get("metrics") or {},
-            write_fn=lambda k, v: _core.set_station_metric(self._font._handle, self._id, k, int(round(float(v)))),
+            write_fn=lambda k, v: self._font._backend.set_station_metric(self._id, k, int(round(float(v)))),
         )
 
     @property
-    def guides(self) -> Sequence[Guide]:
-        return _ReadOnlySequence([Guide(g) for g in (self._data().get("guides") or [])])
-    def _kerning_proxy(self, field: str, setter: Callable[[int, str, str, int | None], None]) -> _AttrDictProxy:
+    def guides(self) -> _DeletableSequence[Guide]:
+        """Guidelines attached to this station."""
+        return _DeletableSequence(
+            lambda: [
+                Guide(g, owner=self, index=i)
+                for i, g in enumerate(self._data().get("guides") or [])
+            ],
+            self.removeGuide,
+        )
+
+    def findGuide(self, guide_name: str) -> Guide | None:
+        """Find a guide on this station by name."""
+        for guide in self.guides:
+            if guide.name == guide_name:
+                return guide
+        return None
+
+    def addGuide(
+        self,
+        pos: dict[str, Any],
+        name: str | None = None,
+        color: dict[str, Any] | None = None,
+    ) -> Guide:
+        """Add a new guide to this station."""
+        _ = color
+        x = float(pos.get("x", 0.0))
+        y = float(pos.get("y", 0.0))
+        angle = float(pos.get("angle", 0.0))
+        self._font._backend.add_station_guide(self._id, x, y, angle, name)
+        guides = self._data().get("guides") or []
+        return Guide(guides[-1], owner=self, index=len(guides) - 1)
+
+    def removeGuide(self, index: int) -> None:
+        """Remove a guide at the specified index."""
+        self._font._backend.remove_station_guide(self._id, int(index))
+
+    def _kerning_proxy(
+        self, field: str, setter: Callable[[str, str, int | None], None]
+    ) -> _AttrDictProxy:
         return _AttrDictProxy(
             read_fn=lambda: self._data().get(field) or {},
-            write_fn=lambda k, v: setter(self._font._handle, self._id, k, int(round(float(v)))),
-            delete_fn=lambda k: setter(self._font._handle, self._id, k, None),
+            write_fn=lambda k, v: setter(self._id, k, int(round(float(v)))),
+            delete_fn=lambda k: setter(self._id, k, None),
             normalize_key=_normalize_kerning_key,
         )
 
-    kerning = property(lambda self: self._kerning_proxy("kerning", _core.set_kerning_pair))
-    kerning_rtl = property(lambda self: self._kerning_proxy("kerning_rtl", _core.set_kerning_rtl_pair))
+    @property
+    def kerning(self) -> _AttrDictProxy:
+        """LTR kerning pairs keyed by `'left:right'` or `('left', 'right')`."""
+        return self._kerning_proxy("kerning", self._font._backend.set_kerning_pair)
+
+    @property
+    def kerning_rtl(self) -> _AttrDictProxy:
+        """RTL kerning pairs keyed by `'first:second'` or `('first', 'second')`."""
+        return self._kerning_proxy("kerning_rtl", self._font._backend.set_kerning_rtl_pair)
 
     def _identity_key(self) -> tuple[Any, ...]:
-        return (self._font._handle, self._id)
+        return (self._font._backend.identity, self._id)
 
     def __repr__(self) -> str:
         d = self._data()
@@ -511,9 +447,12 @@ class Station(_HandleProxy):
         return f'<Station "{_format_repr_name(d.get("name"))}" id="{self.id}"{" " + loc if loc else ""}>'
 
 
-class Instance(_HandleProxy):
+class Instance(_FontChild):
+    """Named instance in a variable font."""
+
     def __init__(self, font: Font, instance_id: str) -> None:
-        self._font, self._id = font, instance_id
+        self._font = font
+        self._id = instance_id
 
     def _data(self) -> dict[str, Any]:
         for inst in self._font._summary()["instances"]:
@@ -521,12 +460,19 @@ class Instance(_HandleProxy):
                 return inst
         raise KeyError(f"Instance '{self._id}' not found")
 
-    id = property(lambda self: self._id)
+    def parent(self) -> Font:
+        """Return the parent `Font`."""
+        return self._font
+
+    @property
+    def id(self) -> str:
+        return self._id
+
     name = _dict_prop("name")
     location = _dict_prop("location")
 
     def _identity_key(self) -> tuple[Any, ...]:
-        return (self._font._handle, self._id)
+        return (self._font._backend.identity, self._id)
 
     def __repr__(self) -> str:
         d = self._data()
@@ -534,18 +480,27 @@ class Instance(_HandleProxy):
         return f'<Instance "{_format_repr_name(d.get("name"))}"{" " + loc if loc else ""}>'
 
 
-class Node(_HandleProxy):
+class Node(_FontChild):
+    """Point in a `Path`."""
+
     def __init__(self, font: Font, glyph_name: str, drawing_id: str, shape_index: int, node_index: int) -> None:
-        self._font, self._glyph_name, self._drawing_id, self._shape_index, self._node_index = (
-            font, glyph_name, drawing_id, shape_index, node_index
-        )
+        self._font = font
+        self._glyph_name = glyph_name
+        self._drawing_id = drawing_id
+        self._shape_index = shape_index
+        self._node_index = node_index
 
     def _data(self) -> dict[str, Any]:
         return self._font._drawing_json(self._glyph_name, self._drawing_id)["shapes"][self._shape_index]["nodes"][self._node_index]
+
     def _set_pos(self, x: float, y: float) -> None:
-        _core.set_node_position(
-            self._font._handle, self._glyph_name, self._drawing_id, self._shape_index, self._node_index, float(x), float(y)
+        self._font._backend.set_node_position(
+            self._glyph_name, self._drawing_id, self._shape_index, self._node_index, float(x), float(y)
         )
+
+    def parent(self) -> Path:
+        """Return the owning `Path`."""
+        return Path(self._font, self._glyph_name, self._drawing_id, self._shape_index)
 
     id = _data_prop("id")
     x = property(lambda self: float(self._data()["x"]), lambda self, v: self._set_pos(v, self.y))
@@ -587,22 +542,18 @@ class Node(_HandleProxy):
     def _write_pen_points(self, specs: list[dict[str, Any]]) -> None:
         sorted_specs = sorted(specs, key=lambda e: float(e.get("t", 0.0)))
         payload = None if not sorted_specs else json.dumps(sorted_specs)
-        _core.set_node_pen_points_json(
-            self._font._handle,
-            self._glyph_name,
-            self._drawing_id,
-            self._shape_index,
-            self._node_index,
-            payload,
+        self._font._backend.set_node_pen_points_json(
+            self._glyph_name, self._drawing_id, self._shape_index, self._node_index, payload
         )
 
     @property
     def penPoints(self) -> list[PenPoint]:
+        """Glyphs 4 pen points attached to this node and its incoming segment, sorted by `t`."""
         return [PenPoint(self, i) for i in range(len(self._raw_pen_points()))]
 
     @property
     def penPoint(self) -> PenPoint | None:
-        """The pen point sitting directly on this node (`t == 1.0` on its incoming segment), if any."""
+        """The pen point sitting directly on this node (`t == 1.0`), if any."""
         for i, spec in enumerate(self._raw_pen_points()):
             if abs(float(spec.get("t", 0.0)) - 1.0) < 1e-5:
                 return PenPoint(self, i)
@@ -620,6 +571,7 @@ class Node(_HandleProxy):
         progIn: float | None = None,
         progOut: float | None = None,
     ) -> PenPoint:
+        """Add or update a Glyphs 4 pen point along this node’s incoming segment."""
         if self.nodetype == "OffCurve":
             raise ValueError("Pen points can only be attached to on-curve nodes.")
         merged = dict(options or {})
@@ -669,6 +621,7 @@ class Node(_HandleProxy):
         return PenPoint(self, final_idx)
 
     def removePenPoint(self, index_or_pp: int | PenPoint) -> None:
+        """Remove a pen point by index or `PenPoint` reference."""
         idx = index_or_pp._index if isinstance(index_or_pp, PenPoint) else int(index_or_pp)
         specs = self._raw_pen_points()
         if 0 <= idx < len(specs):
@@ -676,11 +629,18 @@ class Node(_HandleProxy):
             self._write_pen_points(specs)
 
     def clearPenPoints(self) -> None:
+        """Remove all pen points attached to this node."""
         if self._raw_pen_points():
             self._write_pen_points([])
 
     def _identity_key(self) -> tuple[Any, ...]:
-        return (self._font._handle, self._glyph_name, self._drawing_id, self._shape_index, self._node_index)
+        return (
+            self._font._backend.identity,
+            self._glyph_name,
+            self._drawing_id,
+            self._shape_index,
+            self._node_index,
+        )
 
     def __repr__(self) -> str:
         d = self._data()
@@ -694,6 +654,10 @@ class PenPoint:
     def __init__(self, node: Node, index: int) -> None:
         self._node = node
         self._index = index
+
+    def parent(self) -> Node:
+        """Return the owning `Node`."""
+        return self._node
 
     def _read(self) -> dict[str, Any] | None:
         specs = self._node._raw_pen_points()
@@ -814,11 +778,13 @@ class PenPoint:
         self._update(progOut=value)
 
     def set(self, options: dict[str, Any] | None = None, **kwargs: Any) -> None:
+        """Update multiple pen-point properties in one edit."""
         merged = dict(options or {})
         merged.update(kwargs)
         self._update(**merged)
 
     def remove(self) -> None:
+        """Remove this pen point from its owning node."""
         self._node.removePenPoint(self._index)
 
     def __repr__(self) -> str:
@@ -835,6 +801,8 @@ class PenPoint:
         if "strokePos" in r:
             parts.append(f"position={_format_repr_number(r['strokePos'])}")
         return f"<PenPoint {' '.join(parts)}>"
+
+    __str__ = __repr__
 
 
 _GLYPHS_ATTR_KEY = "com.schriftgestalt.Glyphs.attr"
@@ -921,10 +889,14 @@ def _stroke_options_to_patch(options: dict[str, Any]) -> dict[str, Any]:
 
 
 class PathStroke:
-    """Live Glyphs 3 stroke settings on a Path (`path.stroke`)."""
+    """Live Glyphs 3 stroke settings on a `Path` (`path.stroke`)."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
+
+    def parent(self) -> Path:
+        """Return the owning `Path`."""
+        return self._path
 
     def _attr(self) -> dict[str, Any]:
         fs = self._path._data().get("format_specific") or {}
@@ -932,8 +904,7 @@ class PathStroke:
         return attr if isinstance(attr, dict) else {}
 
     def _apply(self, patch: dict[str, Any] | None) -> None:
-        _core.set_path_stroke_json(
-            self._path._font._handle,
+        self._path._font._backend.set_path_stroke_json(
             self._path._glyph_name,
             self._path._drawing_id,
             self._path._shape_index,
@@ -1008,6 +979,7 @@ class PathStroke:
         self._apply({"lineJoin": _join_name_to_code(value)})
 
     def set(self, options: dict[str, Any] | None = None, **kwargs: Any) -> None:
+        """Update multiple stroke properties in a single edit."""
         if options is None and not kwargs:
             self._apply(None)
             return
@@ -1016,11 +988,12 @@ class PathStroke:
         self._apply(_stroke_options_to_patch(merged))
 
     def clear(self) -> None:
+        """Remove all stroke attributes from this path."""
         self._apply(None)
 
     def expand(self, removeOverlaps: bool = False) -> list[Path]:
-        count = _core.expand_path_stroke(
-            self._path._font._handle,
+        """Bake this stroked path into editable closed contours on its parent drawing."""
+        count = self._path._font._backend.expand_path_stroke(
             self._path._glyph_name,
             self._path._drawing_id,
             self._path._shape_index,
@@ -1046,12 +1019,18 @@ class PathStroke:
             f" capStart={self.capStart!r} capEnd={self.capEnd!r} join={self.join!r}>"
         )
 
+    __str__ = __repr__
+
 
 class PathBoolean:
-    """Non-destructive FIP001 boolean settings on a Path (`path.boolean`)."""
+    """Non-destructive FIP001 boolean settings on a `Path` (`path.boolean`)."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
+
+    def parent(self) -> Path:
+        """Return the owning `Path`."""
+        return self._path
 
     @property
     def isSubtraction(self) -> bool:
@@ -1063,8 +1042,7 @@ class PathBoolean:
 
     @isSubtraction.setter
     def isSubtraction(self, value: bool) -> None:
-        _core.set_path_is_subtraction(
-            self._path._font._handle,
+        self._path._font._backend.set_path_is_subtraction(
             self._path._glyph_name,
             self._path._drawing_id,
             self._path._shape_index,
@@ -1087,6 +1065,7 @@ class PathBoolean:
             )
 
     def clear(self) -> None:
+        """Clear any FIP001 boolean operation, restoring a normal additive path."""
         self.isSubtraction = False
 
     def __bool__(self) -> bool:
@@ -1095,12 +1074,21 @@ class PathBoolean:
     def __repr__(self) -> str:
         return f"<PathBoolean operation={self.operation!r}>"
 
+    __str__ = __repr__
+
 
 class Path(_ShapeProxy):
+    """Path (contour) in a `Drawing`."""
+
     closed = _data_prop("closed", bool, True)
+
+    def parent(self) -> Shape:
+        """Return the wrapping `Shape`."""
+        return Shape(self._font, self._glyph_name, self._drawing_id, self._shape_index)
 
     @property
     def boolean(self) -> PathBoolean:
+        """Non-destructive FIP001 boolean settings for this path."""
         return PathBoolean(self)
 
     @boolean.setter
@@ -1121,6 +1109,7 @@ class Path(_ShapeProxy):
 
     @property
     def stroke(self) -> PathStroke:
+        """Live Glyphs 3 stroke settings for this path."""
         return PathStroke(self)
 
     @stroke.setter
@@ -1134,6 +1123,7 @@ class Path(_ShapeProxy):
 
     @property
     def nodes(self) -> _DeletableSequence[Node]:
+        """Nodes belonging to this path."""
         return _DeletableSequence(
             lambda: [
                 Node(self._font, self._glyph_name, self._drawing_id, self._shape_index, i)
@@ -1141,18 +1131,37 @@ class Path(_ShapeProxy):
             ],
             self.removeNode,
         )
-    def __len__(self) -> int: return len(self._data().get("nodes") or [])
-    def __iter__(self) -> Iterator[Node]: return iter(self.nodes)
-    def __getitem__(self, index: int | slice) -> Any: return self.nodes[index]
-    def __contains__(self, value: object) -> bool: return value in self.nodes
+
+    def __len__(self) -> int:
+        return len(self._data().get("nodes") or [])
+
+    def __iter__(self) -> Iterator[Node]:
+        return iter(self.nodes)
+
+    def __getitem__(self, index: int | slice) -> Any:
+        return self.nodes[index]
+
+    def __contains__(self, value: object) -> bool:
+        return value in self.nodes
+
     def insertNode(self, index: int, x: float, y: float, nodetype: str = "Line", smooth: bool = False) -> Node:
-        _core.insert_node(
-            self._font._handle, self._glyph_name, self._drawing_id, self._shape_index,
+        """Insert a node at the specified index."""
+        self._font._backend.insert_node(
+            self._glyph_name, self._drawing_id, self._shape_index,
             int(index), float(x), float(y), nodetype, bool(smooth),
         )
         return Node(self._font, self._glyph_name, self._drawing_id, self._shape_index, int(index))
+
+    def appendNode(self, x: float, y: float, nodetype: str = "Line", smooth: bool = False) -> Node:
+        """Append a node to the end of the path."""
+        idx = len(self)
+        return self.insertNode(idx, x, y, nodetype, smooth)
+
     def removeNode(self, index: int) -> None:
-        _core.remove_node(self._font._handle, self._glyph_name, self._drawing_id, self._shape_index, int(index))
+        """Remove a node at the specified index."""
+        self._font._backend.remove_node(
+            self._glyph_name, self._drawing_id, self._shape_index, int(index)
+        )
 
     def __repr__(self) -> str:
         d = self._data()
@@ -1160,21 +1169,29 @@ class Path(_ShapeProxy):
 
 
 class Component(_ShapeProxy):
+    """Component referencing another glyph inside a `Drawing`."""
+
+    def parent(self) -> Shape:
+        """Return the wrapping `Shape`."""
+        return Shape(self._font, self._glyph_name, self._drawing_id, self._shape_index)
+
     reference = property(
         lambda self: str(self._data()["reference"]),
-        lambda self, v: _core.set_component_reference(
-            self._font._handle, self._glyph_name, self._drawing_id, self._shape_index, str(v)
+        lambda self, v: self._font._backend.set_component_reference(
+            self._glyph_name, self._drawing_id, self._shape_index, str(v)
         ),
     )
     transform = property(
         lambda self: _TransformProxy(self._font, self._glyph_name, self._drawing_id, self._shape_index)
     )
     automaticAlignment = property(
-        lambda self: bool(_core.get_component_automatic_alignment(
-            self._font._handle, self._glyph_name, self._drawing_id, self._shape_index
-        )),
-        lambda self, v: _core.set_component_automatic_alignment(
-            self._font._handle, self._glyph_name, self._drawing_id, self._shape_index, bool(v)
+        lambda self: bool(
+            self._font._backend.get_component_automatic_alignment(
+                self._glyph_name, self._drawing_id, self._shape_index
+            )
+        ),
+        lambda self, v: self._font._backend.set_component_automatic_alignment(
+            self._glyph_name, self._drawing_id, self._shape_index, bool(v)
         ),
     )
 
@@ -1183,44 +1200,75 @@ class Component(_ShapeProxy):
         parts = [f'"{self.reference}"']
         tr, sc, sk = t.translation, t.scale, t.skew
         translate = f"({_format_repr_number(tr[0])}, {_format_repr_number(tr[1])})"
-        if translate != "(0, 0)": parts.append(f"translate={translate}")
+        if translate != "(0, 0)":
+            parts.append(f"translate={translate}")
         rotate = _format_repr_degrees(t.rotation)
-        if rotate != "0°": parts.append(f"rotate={rotate}")
+        if rotate != "0°":
+            parts.append(f"rotate={rotate}")
         scale = f"({_format_repr_number(sc[0])}, {_format_repr_number(sc[1])})"
-        if scale != "(1, 1)": parts.append(f"scale={scale}")
+        if scale != "(1, 1)":
+            parts.append(f"scale={scale}")
         skew = f"({_format_repr_degrees(sk[0])}, {_format_repr_degrees(sk[1])})"
-        if skew != "(0°, 0°)": parts.append(f"skew={skew}")
+        if skew != "(0°, 0°)":
+            parts.append(f"skew={skew}")
         return f"<Component {' '.join(parts)}>"
 
 
 class Shape(_ShapeProxy):
-    def isPath(self) -> bool: return "nodes" in self._data()
-    def isComponent(self) -> bool: return "reference" in self._data()
+    """Shape wrapper that contains either a `Path` or a `Component`."""
+
+    def parent(self) -> Drawing:
+        """Return the owning `Drawing`."""
+        return Drawing(self._font, self._glyph_name, self._drawing_id)
+
+    def isPath(self) -> bool:
+        """Check whether this shape is a `Path`."""
+        return "nodes" in self._data()
+
+    def isComponent(self) -> bool:
+        """Check whether this shape is a `Component`."""
+        return "reference" in self._data()
 
     def asPath(self) -> Path:
-        if not self.isPath(): raise TypeError("Shape is not a Path")
+        """Return this shape as a `Path` (raises `TypeError` if not a path)."""
+        if not self.isPath():
+            raise TypeError("Shape is not a Path")
         return Path(self._font, self._glyph_name, self._drawing_id, self._shape_index)
 
     def asComponent(self) -> Component:
-        if not self.isComponent(): raise TypeError("Shape is not a Component")
+        """Return this shape as a `Component` (raises `TypeError` if not a component)."""
+        if not self.isComponent():
+            raise TypeError("Shape is not a Component")
         return Component(self._font, self._glyph_name, self._drawing_id, self._shape_index)
 
     def __repr__(self) -> str:
-        if self.isComponent(): return f"<Shape:{self.asComponent()!r}>"
-        if self.isPath(): return f"<Shape:{self.asPath()!r}>"
+        if self.isComponent():
+            return f"<Shape:{self.asComponent()!r}>"
+        if self.isPath():
+            return f"<Shape:{self.asPath()!r}>"
         return "<Shape>"
 
 
-class Anchor(_HandleProxy):
+class Anchor(_FontChild):
+    """Anchor point in a `Drawing`."""
+
     def __init__(self, font: Font, glyph_name: str, drawing_id: str, anchor_index: int) -> None:
-        self._font, self._glyph_name, self._drawing_id, self._anchor_index = (
-            font, glyph_name, drawing_id, anchor_index
-        )
+        self._font = font
+        self._glyph_name = glyph_name
+        self._drawing_id = drawing_id
+        self._anchor_index = anchor_index
 
     def _data(self) -> dict[str, Any]:
         return self._font._drawing_json(self._glyph_name, self._drawing_id)["anchors"][self._anchor_index]
+
     def _update(self, x: float | None = None, y: float | None = None, name: str | None = None) -> None:
-        _core.update_anchor(self._font._handle, self._glyph_name, self._drawing_id, self._anchor_index, x, y, name)
+        self._font._backend.update_anchor(
+            self._glyph_name, self._drawing_id, self._anchor_index, x, y, name
+        )
+
+    def parent(self) -> Drawing:
+        """Return the owning `Drawing`."""
+        return Drawing(self._font, self._glyph_name, self._drawing_id)
 
     id = _data_prop("id")
     name = property(lambda self: str(self._data().get("name", "")), lambda self, v: self._update(name=str(v)))
@@ -1228,7 +1276,7 @@ class Anchor(_HandleProxy):
     y = property(lambda self: float(self._data()["y"]), lambda self, v: self._update(y=float(v)))
 
     def _identity_key(self) -> tuple[Any, ...]:
-        return (self._font._handle, self._glyph_name, self._drawing_id, self._anchor_index)
+        return (self._font._backend.identity, self._glyph_name, self._drawing_id, self._anchor_index)
 
     def __repr__(self) -> str:
         d = self._data()
@@ -1236,129 +1284,286 @@ class Anchor(_HandleProxy):
         return f"<Anchor{name} ({_format_repr_number(d['x'])}, {_format_repr_number(d['y'])})>"
 
 
-class Drawing(_HandleProxy):
+class Drawing(_FontChild):
+    """A glyph’s drawing at a station, or a free drawing at a location of its own."""
+
     def __init__(self, font: Font, glyph_name: str, drawing_id: str) -> None:
-        self._font, self._glyph_name, self._id = font, glyph_name, drawing_id
+        self._font = font
+        self._glyph_name = glyph_name
+        self._id = drawing_id
 
     def _data(self) -> dict[str, Any]:
         return self._font._drawing_json(self._glyph_name, self._id)
 
-    id = property(lambda self: self._id)
+    def parent(self) -> Glyph:
+        """Return the owning `Glyph`."""
+        return Glyph(self._font, self._glyph_name)
+
+    @property
+    def id(self) -> str:
+        return self._id
+
+    name = property(
+        lambda self: self._data().get("name"),
+        lambda self, v: self._font._backend.set_drawing_name(
+            self._glyph_name, self._id, None if v is None else str(v)
+        ),
+    )
     is_background = _data_prop("is_background", bool, False)
     background_drawing_id = _data_prop("background_layer_id")
     station = _dict_prop("master")
+
     def _set_location_coord(self, tag: str, coord: float) -> None:
         cur = dict(self._data().get("location") or {})
         cur[tag] = float(coord)
         self.location = cur
 
     location = property(
-        lambda self: _AttrDictProxy(read_fn=lambda: self._data().get("location") or {}, write_fn=self._set_location_coord),
-        lambda self, v: _core.set_drawing_location(self._font._handle, self._glyph_name, self._id, [(str(k), float(val)) for k, val in v.items()]),
+        lambda self: _AttrDictProxy(
+            read_fn=lambda: self._data().get("location") or {},
+            write_fn=self._set_location_coord,
+        ),
+        lambda self, v: self._font._backend.set_drawing_location(
+            self._glyph_name, self._id, [(str(k), float(val)) for k, val in v.items()]
+        ),
     )
     width = property(
         lambda self: float(self._data()["width"]),
-        lambda self, v: _core.set_drawing_width(self._font._handle, self._glyph_name, self._id, float(v)),
+        lambda self, v: self._font._backend.set_drawing_width(self._glyph_name, self._id, float(v)),
     )
     lsb = property(
-        lambda self: float(_core.drawing_lsb(self._font._handle, self._glyph_name, self._id)),
-        lambda self, v: _core.set_drawing_lsb(self._font._handle, self._glyph_name, self._id, float(v)),
+        lambda self: float(self._font._backend.drawing_lsb(self._glyph_name, self._id)),
+        lambda self, v: self._font._backend.set_drawing_lsb(self._glyph_name, self._id, float(v)),
     )
     rsb = property(
-        lambda self: float(_core.drawing_rsb(self._font._handle, self._glyph_name, self._id)),
-        lambda self, v: _core.set_drawing_rsb(self._font._handle, self._glyph_name, self._id, float(v)),
+        lambda self: float(self._font._backend.drawing_rsb(self._glyph_name, self._id)),
+        lambda self, v: self._font._backend.set_drawing_rsb(self._glyph_name, self._id, float(v)),
     )
 
     @property
     def shapes(self) -> _DeletableSequence[Shape]:
+        """All shapes (paths and components) in this drawing."""
         return _DeletableSequence(
-            lambda: [Shape(self._font, self._glyph_name, self._id, i) for i in range(len(self._data().get("shapes") or []))],
+            lambda: [
+                Shape(self._font, self._glyph_name, self._id, i)
+                for i in range(len(self._data().get("shapes") or []))
+            ],
             self.removeShape,
         )
 
     @property
     def paths(self) -> Sequence[Path]:
+        """Direct `Path` objects in this drawing."""
         return _ReadOnlySequence([
             Path(self._font, self._glyph_name, self._id, i)
-            for i, s in enumerate(self._data().get("shapes") or []) if "nodes" in s
+            for i, s in enumerate(self._data().get("shapes") or [])
+            if "nodes" in s
         ])
 
     @property
     def components(self) -> Sequence[Component]:
+        """Direct `Component` objects in this drawing."""
         return _ReadOnlySequence([
             Component(self._font, self._glyph_name, self._id, i)
-            for i, s in enumerate(self._data().get("shapes") or []) if "reference" in s
+            for i, s in enumerate(self._data().get("shapes") or [])
+            if "reference" in s
         ])
 
     @property
     def anchors(self) -> _DeletableSequence[Anchor]:
+        """Anchors stored directly on this drawing."""
         return _DeletableSequence(
-            lambda: [Anchor(self._font, self._glyph_name, self._id, i) for i in range(len(self._data().get("anchors") or []))],
+            lambda: [
+                Anchor(self._font, self._glyph_name, self._id, i)
+                for i in range(len(self._data().get("anchors") or []))
+            ],
             self.removeAnchor,
         )
 
-    def isAutomaticAlignedDrawing(self) -> bool:
-        return bool(_core.is_automatic_aligned_drawing(self._font._handle, self._glyph_name, self._id))
-    def addPath(self, closed: bool = True) -> Path:
-        _core.add_path(self._font._handle, self._glyph_name, self._id, bool(closed))
-        return Path(self._font, self._glyph_name, self._id, len(self._data().get("shapes") or []) - 1)
-    def expandStrokes(self, removeOverlaps: bool = False) -> None:
-        _core.expand_drawing_strokes(
-            self._font._handle, self._glyph_name, self._id, bool(removeOverlaps)
+    @property
+    def guides(self) -> _DeletableSequence[Guide]:
+        """Guidelines stored on this drawing."""
+        return _DeletableSequence(
+            lambda: [
+                Guide(g, owner=self, index=i)
+                for i, g in enumerate(self._data().get("guides") or [])
+            ],
+            self.removeGuide,
         )
+
+    def findAnchor(self, anchor_name: str) -> Anchor | None:
+        """Find a stored anchor on this drawing by name."""
+        for anchor in self.anchors:
+            if anchor.name == anchor_name:
+                return anchor
+        return None
+
+    def findGuide(self, guide_name: str) -> Guide | None:
+        """Find a guide on this drawing by name."""
+        for guide in self.guides:
+            if guide.name == guide_name:
+                return guide
+        return None
+
+    def addGuide(
+        self,
+        pos: dict[str, Any],
+        name: str | None = None,
+        color: dict[str, Any] | None = None,
+    ) -> Guide:
+        """Add a new guide to this drawing."""
+        _ = color
+        x = float(pos.get("x", 0.0))
+        y = float(pos.get("y", 0.0))
+        angle = float(pos.get("angle", 0.0))
+        self._font._backend.add_drawing_guide(self._glyph_name, self._id, x, y, angle, name)
+        guides = self._data().get("guides") or []
+        return Guide(guides[-1], owner=self, index=len(guides) - 1)
+
+    def removeGuide(self, index: int) -> None:
+        """Remove a guide at the specified index."""
+        self._font._backend.remove_drawing_guide(self._glyph_name, self._id, int(index))
+
+    def isAutomaticAlignedDrawing(self) -> bool:
+        """Return whether this drawing is automatically composed and aligned."""
+        return bool(self._font._backend.is_automatic_aligned_drawing(self._glyph_name, self._id))
+
+    def addPath(self, closed: bool = True) -> Path:
+        """Add a new path to the drawing."""
+        self._font._backend.add_path(self._glyph_name, self._id, bool(closed))
+        return Path(self._font, self._glyph_name, self._id, len(self._data().get("shapes") or []) - 1)
+
+    def expandStrokes(self, removeOverlaps: bool = False) -> None:
+        """Expand all stroked paths in this drawing into closed contours."""
+        self._font._backend.expand_drawing_strokes(self._glyph_name, self._id, bool(removeOverlaps))
+
     def addComponent(self, reference: str, *, automatic: bool = False) -> Component:
-        _core.add_component(self._font._handle, self._glyph_name, self._id, str(reference), bool(automatic))
+        """Add a new component referencing `reference` to this drawing."""
+        self._font._backend.add_component(self._glyph_name, self._id, str(reference), bool(automatic))
         return Component(self._font, self._glyph_name, self._id, len(self._data().get("shapes") or []) - 1)
+
     def removeShape(self, index: int) -> None:
-        _core.remove_shape(self._font._handle, self._glyph_name, self._id, int(index))
+        """Remove a shape at the specified index."""
+        self._font._backend.remove_shape(self._glyph_name, self._id, int(index))
+
     def addAnchor(self, x: float, y: float, name: str = "") -> Anchor:
-        _core.add_anchor(self._font._handle, self._glyph_name, self._id, float(x), float(y), str(name))
+        """Add a new anchor to the drawing."""
+        self._font._backend.add_anchor(self._glyph_name, self._id, float(x), float(y), str(name))
         return Anchor(self._font, self._glyph_name, self._id, len(self._data().get("anchors") or []) - 1)
+
     def removeAnchor(self, index: int) -> None:
-        _core.remove_anchor(self._font._handle, self._glyph_name, self._id, int(index))
-    def toJSON(self) -> dict[str, Any]: return self._data()
+        """Remove an anchor at the specified index."""
+        self._font._backend.remove_anchor(self._glyph_name, self._id, int(index))
+
+    def toJSON(self) -> dict[str, Any]:
+        """Return the resting Babelfont JSON dict for this drawing."""
+        return self._data()
+
     def toCompileJSON(self) -> dict[str, Any]:
-        return json.loads(_core.to_compile_drawing_json(self._font._handle, self._glyph_name, self._id))
+        """Return the compile-facing Babelfont JSON dict for this drawing."""
+        return self._font._backend.to_compile_drawing_json(self._glyph_name, self._id)
 
     def getStationId(self) -> str | None:
+        """Return the station ID linked to this drawing, if any."""
         master = self._data().get("master") or {}
         mid = master.get("master") if isinstance(master, dict) else None
         return mid if isinstance(mid, str) and mid else None
 
     def getStation(self) -> Station | None:
+        """Return the resolved `Station` object for this drawing, if any."""
         sid = self.getStationId()
         return self._font.findStation(sid) if sid else None
 
+    def getComputedName(self) -> str:
+        """Return the explicit drawing name, or a computed name from its station/location."""
+        explicit = self.name
+        if explicit:
+            return str(explicit)
+        station = self.getStation()
+        if station is not None:
+            return _format_repr_name(station.name)
+        loc = _format_repr_location(self._data().get("location"))
+        return loc or self._id
+
     def _identity_key(self) -> tuple[Any, ...]:
-        return (self._font._handle, self._glyph_name, self._id)
+        return (self._font._backend.identity, self._glyph_name, self._id)
 
     def __repr__(self) -> str:
         d = self._data()
         return f'<Drawing width={_format_repr_number(d.get("width", 0))} station="{self.getStationId() or "none"}" shapes={len(d.get("shapes") or [])}>'
 
 
-class FeatureVariationGlyph(_HandleProxy):
+class FeatureVariationGlyph(_ModelBase):
+    """An authorable view over one conditional Glyphs feature-variation drawing family."""
+
     def __init__(self, glyph: Glyph, family_id: str) -> None:
-        self._glyph, self.id = glyph, family_id
+        self._glyph = glyph
+        self._id = family_id
+
+    @property
+    def id(self) -> str:
+        return self._id
+
+    def _get_backend(self) -> ModelBackend:
+        return self._glyph._font._backend
+
+    def parent(self) -> Glyph:
+        """Return the owning `Glyph`."""
+        return self._glyph
+
     def setAxisRules(self, axis_rules: list[dict[str, Any]]) -> FeatureVariationGlyph:
-        new_id = _core.set_feature_variation_axis_rules(
-            self._glyph._font._handle, self._glyph.name, self.id, json.dumps(axis_rules)
+        """Replace the shared feature-variation axis rules on every drawing in this family."""
+        new_id = self._glyph._font._backend.set_feature_variation_axis_rules(
+            self._glyph.name, self.id, axis_rules
         )
         return FeatureVariationGlyph(self._glyph, new_id)
 
-    name = property(lambda self: self._glyph.name)
-    drawings = property(lambda self: [e["drawing"] for e in self._glyph.getFeatureVariationDrawingEntries(self.id)])
+    @property
+    def name(self) -> str:
+        return self._glyph.name
+
+    @property
+    def drawings(self) -> list[Drawing]:
+        return [e["drawing"] for e in self._glyph.getFeatureVariationDrawingEntries(self.id)]
+
+    def findDrawingById(self, drawing_id: str) -> Drawing | None:
+        """Find a drawing in this variation family by ID."""
+        for drawing in self.drawings:
+            if drawing.id == drawing_id:
+                return drawing
+        return None
+
+    def findDrawingByStationId(self, station_id: str) -> Drawing | None:
+        """Find a drawing in this variation family by station ID."""
+        for drawing in self.drawings:
+            if drawing.getStationId() == station_id:
+                return drawing
+        return None
+
+    def findDrawingByName(self, name: str) -> Drawing | None:
+        """Find a drawing in this variation family by explicit or computed name."""
+        drawings = self.drawings
+        for drawing in drawings:
+            if drawing.name == name:
+                return drawing
+        for drawing in drawings:
+            if drawing.getComputedName() == name:
+                return drawing
+        return None
 
     def _identity_key(self) -> tuple[Any, ...]:
-        return (self._glyph._font._handle, self._glyph.name, self.id)
+        return (self._glyph._font._backend.identity, self._glyph.name, self.id)
 
     def __repr__(self) -> str:
         return f'<FeatureVariationGlyph "{self.name}" {len(self.drawings)} drawings>'
 
 
-class Glyph(_HandleProxy):
+class Glyph(_FontChild):
+    """A glyph in a `Font`."""
+
     def __init__(self, font: Font, name: str) -> None:
-        self._font, self._name = font, name
+        self._font = font
+        self._name = name
 
     def _data(self) -> dict[str, Any]:
         g = self._font._glyph_json(self._name)
@@ -1366,25 +1571,62 @@ class Glyph(_HandleProxy):
             raise KeyError(f"Glyph '{self._name}' not found")
         return g
 
-    name = property(lambda self: self._name)
-    codepoints = property(lambda self: _CodepointsProxy(self._font, self._name))
+    def parent(self) -> Font:
+        """Return the parent `Font`."""
+        return self._font
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def codepoints(self) -> _CodepointsProxy:
+        """Live list of Unicode codepoints assigned to this glyph."""
+        return _CodepointsProxy(
+            read_fn=lambda: list(self._data().get("codepoints") or []),
+            write_fn=lambda cps: self._font._backend.set_glyph_codepoints(self._name, cps),
+        )
 
     @property
     def drawings(self) -> Sequence[Drawing]:
+        """Foreground drawings of this glyph."""
         return _ReadOnlySequence([
             Drawing(self._font, self._name, str(d["id"]))
-            for d in (self._data().get("layers") or []) if d.get("id")
+            for d in (self._data().get("layers") or [])
+            if d.get("id") and not d.get("is_background")
         ])
 
     @property
     def anchors(self) -> Sequence[Anchor]:
+        """All anchors across all drawings of this glyph."""
         return _ReadOnlySequence([a for drawing in self.drawings for a in drawing.anchors])
+
+    @property
+    def featureVariations(self) -> Sequence[FeatureVariationGlyph]:
+        """Synthetic authorable views over this glyph’s feature-variation drawing families."""
+        seen: list[str] = []
+        for entry in self.getFeatureVariationDrawingEntries():
+            fid = entry["familyId"]
+            if fid not in seen:
+                seen.append(fid)
+        return _ReadOnlySequence([FeatureVariationGlyph(self, fid) for fid in seen])
+
+    def findFeatureVariation(self, name: str) -> FeatureVariationGlyph | None:
+        """Find a feature-variation family on this glyph by name or family ID."""
+        for fv in self.featureVariations:
+            if fv.id == name or fv.name == name:
+                return fv
+        return None
+
     def findDrawingById(self, drawing_id: str) -> Drawing | None:
+        """Find a drawing on this glyph by ID."""
         for d in self._data().get("layers") or []:
             if d.get("id") == drawing_id:
                 return Drawing(self._font, self._name, drawing_id)
         return None
+
     def findDrawingByStationId(self, station_id: str) -> Drawing | None:
+        """Find a foreground drawing on this glyph by station ID."""
         layers = [d for d in (self._data().get("layers") or []) if not d.get("is_background")]
         for d in layers:
             m = d.get("master") or {}
@@ -1394,27 +1636,59 @@ class Glyph(_HandleProxy):
             if (d.get("master") or {}).get("master") == station_id:
                 return Drawing(self._font, self._name, str(d["id"]))
         return None
-    def addDrawing(self, width: float, station: dict[str, Any] | None = None, requestedDrawingId: str | None = None) -> Drawing:
+
+    def findDrawingByName(self, name: str) -> Drawing | None:
+        """Find a foreground drawing on this glyph by explicit or computed name."""
+        drawings = list(self.drawings)
+        for drawing in drawings:
+            if drawing.name == name:
+                return drawing
+        for drawing in drawings:
+            if drawing.getComputedName() == name:
+                return drawing
+        return None
+
+    def addDrawing(
+        self,
+        width: float,
+        station: dict[str, Any] | None = None,
+        requestedDrawingId: str | None = None,
+    ) -> Drawing:
+        """Add a new drawing to the glyph."""
         st = station or {"type": "FreeFloating"}
-        did = _core.add_drawing(
-            self._font._handle, self._name, float(width), str(st.get("type", "FreeFloating")), st.get("master"), requestedDrawingId
+        did = self._font._backend.add_drawing(
+            self._name, float(width), str(st.get("type", "FreeFloating")), st.get("master"), requestedDrawingId
         )
         return Drawing(self._font, self._name, did)
+
     def addBackgroundDrawing(self, foreground: Drawing) -> Drawing:
-        return Drawing(self._font, self._name, _core.add_background_drawing(self._font._handle, self._name, foreground.id))
+        """Add a paired background drawing for `foreground`."""
+        did = self._font._backend.add_background_drawing(self._name, foreground.id)
+        return Drawing(self._font, self._name, did)
+
     def removeDrawingById(self, drawing_id: str) -> None:
-        _core.remove_drawing_by_id(self._font._handle, self._name, drawing_id)
+        """Remove a drawing by its ID."""
+        self._font._backend.remove_drawing_by_id(self._name, drawing_id)
 
     def calculateOutlineCompatibility(self) -> dict[str, Any]:
-        return json.loads(_core.calculate_outline_compatibility(self._font._handle, self._name))
+        """Compare outline structure compatibility across main drawings of this glyph."""
+        return self._font._backend.calculate_outline_compatibility(self._name)
+
     def addFeatureVariation(self, axis_rules: list[dict[str, Any]]) -> FeatureVariationGlyph:
-        return FeatureVariationGlyph(self, _core.add_feature_variation(self._font._handle, self._name, json.dumps(axis_rules)))
+        """Create a feature-variation drawing family for this glyph."""
+        fid = self._font._backend.add_feature_variation(self._name, axis_rules)
+        return FeatureVariationGlyph(self, fid)
+
     def removeFeatureVariation(self, fv: FeatureVariationGlyph | str) -> None:
-        _core.remove_feature_variation(self._font._handle, self._name, fv if isinstance(fv, str) else fv.id)
+        """Delete every drawing belonging to a feature-variation family."""
+        self._font._backend.remove_feature_variation(self._name, fv if isinstance(fv, str) else fv.id)
+
     def getFeatureVariationDrawingEntries(self, family_id: str | None = None) -> list[dict[str, Any]]:
+        """List raw feature-variation drawing entries on this glyph."""
         entries = []
         for d in self._data().get("layers") or []:
-            if d.get("is_background"): continue
+            if d.get("is_background"):
+                continue
             attrs = (d.get("format_specific") or {}).get("com.schriftgestalt.Glyphs.attr")
             if isinstance(attrs, dict) and isinstance(attrs.get("axisRules"), list):
                 fid = json.dumps(attrs["axisRules"], separators=(",", ":"))
@@ -1423,7 +1697,7 @@ class Glyph(_HandleProxy):
         return entries
 
     def _identity_key(self) -> tuple[Any, ...]:
-        return (self._font._handle, self._name)
+        return (self._font._backend.identity, self._name)
 
     def __repr__(self) -> str:
         cps = self.codepoints
@@ -1432,57 +1706,106 @@ class Glyph(_HandleProxy):
 
 
 class _GlyphCollection(Sequence[Glyph]):
+    """Live glyph collection supporting indexing by position or glyph name (`font.glyphs["a"]`)."""
+
     def __init__(self, font: Font) -> None:
         self._font = font
 
     def _order(self) -> list[str]:
         return list(self._font._summary()["glyph_order"])
-    def __len__(self) -> int: return len(self._order())
+
+    def __len__(self) -> int:
+        return len(self._order())
+
     def __getitem__(self, index: int | str | slice) -> Any:
         if isinstance(index, str):
             g = self._font.findGlyph(index)
-            if g is None: raise KeyError(index)
+            if g is None:
+                raise KeyError(index)
             return g
         order = self._order()
         return [Glyph(self._font, n) for n in order[index]] if isinstance(index, slice) else Glyph(self._font, order[index])
 
     def __iter__(self) -> Iterator[Glyph]:
-        for name in self._order(): yield Glyph(self._font, name)
+        for name in self._order():
+            yield Glyph(self._font, name)
+
     def __contains__(self, item: object) -> bool:
-        if isinstance(item, str): return item in self._order()
-        if isinstance(item, Glyph): return item._font._handle == self._font._handle and item._name in self._order()
+        if isinstance(item, str):
+            return item in self._order()
+        if isinstance(item, Glyph):
+            return item._font._backend.identity == self._font._backend.identity and item._name in self._order()
         return False
+
     def get(self, name: str, default: Any = None) -> Any:
         g = self._font.findGlyph(str(name))
         return g if g is not None else default
-    def __repr__(self) -> str: return repr(list(self))
+
+    def __repr__(self) -> str:
+        return repr(list(self))
+
     __str__ = __repr__
 
 
-class Font(_HandleProxy):
-    """Counterpunch Font handle backed directly by Rust `counterpunch-core`."""
-    def __init__(self, _handle: int, *, _cloud_context: dict[str, Any] | None = None) -> None:
-        self._handle = int(_handle)
-        self._closed = False
+class Font(_ModelBase):
+    """Counterpunch Font object model, unified across standalone `counterpunch-py` and in-browser Pyodide."""
+
+    def __init__(
+        self,
+        _handle_or_backend: int | ModelBackend,
+        *,
+        _cloud_context: dict[str, Any] | None = None,
+    ) -> None:
+        if isinstance(_handle_or_backend, int):
+            from counterpunch._backend_pyo3 import PyO3Backend
+
+            backend: ModelBackend = PyO3Backend(_handle_or_backend)
+        else:
+            backend = _handle_or_backend
+        self._backend: ModelBackend = backend
         self._cloud_context = _cloud_context
-        self._cache_rev: int = -1
-        self._summary_cache: dict[str, Any] | None = None
-        self._glyph_cache: OrderedDict[str, dict[str, Any] | None] = OrderedDict()
+
+    def _get_backend(self) -> ModelBackend:
+        return self._backend
+
+    @property
+    def _handle(self) -> int:
+        handle = getattr(self._backend, "handle", None)
+        if handle is None:
+            raise RuntimeError("This Font is not backed by a native PyO3 handle")
+        return int(handle)
+
+    @property
+    def _summary_cache(self) -> dict[str, Any] | None:
+        return getattr(self._backend, "_summary_cache", None)
+
+    @property
+    def _glyph_cache(self) -> Any:
+        return getattr(self._backend, "_glyph_cache", None)
 
     @classmethod
     def open(cls, path: str | FsPath, *, automatics: bool, read_only: bool = False) -> Font:
+        """Open a local font source (`.babelfont`, `.glyphs`, `.glyphspackage`, `.ufo`, `.designspace`, `.vfj`, `.ttf`/`.otf`)."""
         if not isinstance(automatics, bool):
             raise TypeError("automatics must be a bool (True or False)")
+        from counterpunch import _core
+
         return cls(_core.open_path(str(path), automatics, bool(read_only)))
 
     @classmethod
     def fromJSONString(cls, json_str: str, *, automatics: bool = True, read_only: bool = False) -> Font:
+        """Create a `Font` instance from a Babelfont JSON string."""
+        from counterpunch import _core
+
         return cls(_core.open_json(json_str, bool(automatics), bool(read_only)))
 
     from_json_string = fromJSONString
 
     @classmethod
     def from_cloud_snapshot(cls, documents: Iterable[tuple[str, bytes]], *, read_only: bool = False) -> Font:
+        """Hydrate a `Font` from raw `(shard_id, yjs_update_bytes)` documents."""
+        from counterpunch import _core
+
         return cls(_core.open_cloud_document_set([(str(d), bytes(r)) for d, r in documents], bool(read_only)))
 
     @classmethod
@@ -1494,10 +1817,14 @@ class Font(_HandleProxy):
         api_url: str | None = None,
         read_only: bool = False,
         sync: Literal["manual", "auto"] = "manual",
-        progress: bool | ProgressCallback | None = True,
+        progress: Any = True,
     ) -> Font:
+        """Open a Counterpunch Cloud room by asset/room ID."""
         if sync not in ("manual", "auto"):
             raise ValueError("sync must be 'manual' or 'auto'")
+        from counterpunch import _core
+        from counterpunch.cloud import CloudProgressReporter, fetch_cloud_room_documents, resolve_api_token
+
         resolved_token = resolve_api_token(token)
         reporter = CloudProgressReporter("Loading cloud font", progress)
         session, docs = fetch_cloud_room_documents(
@@ -1530,9 +1857,12 @@ class Font(_HandleProxy):
         token: str | None = None,
         api_url: str | None = None,
         attach: bool = True,
-        progress: bool | ProgressCallback | None = True,
+        progress: Any = True,
     ) -> str:
         """Seed this font to Counterpunch Cloud as a new asset and return its asset ID."""
+        from counterpunch import _core
+        from counterpunch.cloud import CloudProgressReporter, resolve_api_token, seed_cloud_room
+
         resolved_token = resolve_api_token(token)
         resolved_name = (name or "").strip()
         if not resolved_name:
@@ -1561,30 +1891,55 @@ class Font(_HandleProxy):
                 "sync": "manual",
             }
         return asset_id
+
     def _fetch_session_updates(self, session: Any, shard_ids: list[str]) -> list[tuple[str, bytes]]:
-        return list(session.fetch_shard_updates(shard_ids)) if hasattr(session, "fetch_shard_updates") else list(session.fetch_pack_shards(shard_ids).items())
-    def cloud_shard_ids(self) -> list[str]: return list(_core.cloud_shard_ids(self._handle))
+        return (
+            list(session.fetch_shard_updates(shard_ids))
+            if hasattr(session, "fetch_shard_updates")
+            else list(session.fetch_pack_shards(shard_ids).items())
+        )
+
+    def cloud_shard_ids(self) -> list[str]:
+        from counterpunch import _core
+
+        return list(_core.cloud_shard_ids(self._handle))
+
     def apply_cloud_updates(self, updates: Iterable[tuple[str, bytes]]) -> None:
+        from counterpunch import _core
+
         _core.apply_cloud_remote_updates(self._handle, [(str(s), bytes(r)) for s, r in updates])
+
     def export_cloud_updates(self) -> list[tuple[str, bytes]]:
+        from counterpunch import _core
+
         return [(sid, bytes(raw)) for sid, raw in _core.export_cloud_push_updates(self._handle)]
-    def commit_cloud_push(self) -> None: _core.commit_cloud_push(self._handle)
+
+    def commit_cloud_push(self) -> None:
+        from counterpunch import _core
+
+        _core.commit_cloud_push(self._handle)
+
     def pull(self, shard_ids: Iterable[str] | None = None) -> list[str]:
+        """Pull incremental remote updates from the connected Counterpunch Cloud room."""
+        core = _require_core()
+
         if not self._cloud_context or "session" not in self._cloud_context:
             raise RuntimeError("Font is not connected to a live cloud session")
         session = self._cloud_context["session"]
         discover_new = shard_ids is None
         if discover_new:
-            target_ids = list(_core.cloud_shard_ids(self._handle))
-            if "font-core" not in target_ids: target_ids.insert(0, "font-core")
+            target_ids = list(core.cloud_shard_ids(self._handle))
+            if "font-core" not in target_ids:
+                target_ids.insert(0, "font-core")
         else:
             target_ids = list(shard_ids)
-        if not target_ids: return []
+        if not target_ids:
+            return []
         updates = self._fetch_session_updates(session, target_ids)
         fetched_sids: set[str] = {sid for sid, _ in updates}
         if discover_new and "font-core" in fetched_sids:
             core_raws = [raw for sid, raw in updates if sid == "font-core" and raw]
-            discovered = json.loads(_core.discover_cloud_core_shards(core_raws)) if core_raws else {}
+            discovered = json.loads(core.discover_cloud_core_shards(core_raws)) if core_raws else {}
             active_layout_ids = list(dict.fromkeys(discovered.get("layout_shard_ids", [])))
             active_catalog_ids = {lid for lid in active_layout_ids if lid.startswith("catalog:")}
             layout_ids = [lid for lid in active_layout_ids if lid not in fetched_sids]
@@ -1601,16 +1956,20 @@ class Font(_HandleProxy):
                 and (not active_catalog_ids or sid in active_catalog_ids)
             ]
             if catalog_docs:
-                glyph_ids = list(dict.fromkeys(glyph_ids + _core.discover_cloud_catalog_glyphs(catalog_docs)))
+                glyph_ids = list(dict.fromkeys(glyph_ids + core.discover_cloud_catalog_glyphs(catalog_docs)))
             missing = [sid for sid in glyph_ids if sid not in fetched_sids]
             if missing:
                 extra = self._fetch_session_updates(session, missing)
                 updates.extend(extra)
                 fetched_sids.update(sid for sid, _ in extra)
-        if updates: _core.apply_cloud_remote_updates(self._handle, updates)
+        if updates:
+            core.apply_cloud_remote_updates(self._handle, updates)
         return sorted(fetched_sids)
 
     def push(self) -> dict[str, Any]:
+        """Push dirty local shards to the connected Counterpunch Cloud room."""
+        from counterpunch import _core
+
         if not self._cloud_context or "session" not in self._cloud_context:
             raise RuntimeError("Font is not connected to a live cloud session")
         if self._cloud_context.get("read_only"):
@@ -1624,141 +1983,266 @@ class Font(_HandleProxy):
         _core.commit_cloud_push(self._handle)
         if pushed:
             remote_updates = self._fetch_session_updates(session, pushed)
-            if remote_updates: _core.apply_cloud_remote_updates(self._handle, remote_updates)
+            if remote_updates:
+                _core.apply_cloud_remote_updates(self._handle, remote_updates)
         return {"pushed_shards": pushed}
-    def copy(self, *, automatics: bool | None = None) -> Font: return Font(_core.copy_font(self._handle, automatics))
-    def apply_delta(self, source: Font) -> dict[str, Any]: return json.loads(_core.apply_delta(self._handle, source._handle))
-    def dirty_report(self) -> dict[str, Any]: return json.loads(_core.dirty_report_json(self._handle))
+
+    def copy(self, *, automatics: bool | None = None) -> Font:
+        """Create an isolated O(1) copy-on-write clone of this font."""
+        return Font(self._backend.copy_font(automatics))
+
+    def apply_delta(self, source: Font) -> dict[str, Any]:
+        """Promote edits from a `copy()` branch back onto this font atomically."""
+        from counterpunch import _core
+
+        return json.loads(_core.apply_delta(self._handle, source._handle))
+
+    def dirty_report(self) -> dict[str, Any]:
+        """Return a summary of glyphs and metadata modified in this session."""
+        from counterpunch import _core
+
+        return json.loads(_core.dirty_report_json(self._handle))
 
     def close(self) -> None:
-        if not self._closed:
-            _core.drop_font(self._handle)
-            self._closed = True
-            self._summary_cache = None
-            self._glyph_cache.clear()
-    def __enter__(self) -> Font: return self
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None: self.close()
+        """Release underlying native/session resources."""
+        self._backend.close()
+
+    def __enter__(self) -> Font:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     def __del__(self) -> None:
-        try: self.close()
-        except Exception: pass
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def save(self, path: str | FsPath | None = None) -> dict[str, Any] | None:
+        """Save the font (in-place sparse save when `path` is omitted)."""
+        from counterpunch import _core
+
         raw = _core.save_font(self._handle, str(path) if path is not None else None)
         return json.loads(raw) if raw is not None else None
-    def toJSONString(self) -> str: return _core.to_json_string(self._handle)
+
+    def toJSONString(self) -> str:
+        """Serialize the font to a Babelfont JSON string."""
+        return self._backend.to_json_string()
 
     def expandStrokes(self, remove_overlaps: bool = True) -> None:
-        _core.expand_strokes(self._handle, bool(remove_overlaps))
+        """Expand all stroked paths in the font into closed contours."""
+        self._backend.expand_strokes(bool(remove_overlaps))
 
     expand_strokes = expandStrokes
 
     def compile(
-        self, *, subset: Iterable[str] | None = None, skip_features: bool = False,
-        produce_varc_table: bool = False, feature_overlay: str | None = None,
+        self,
+        *,
+        subset: Iterable[str] | None = None,
+        skip_features: bool = False,
+        produce_varc_table: bool = False,
+        feature_overlay: str | None = None,
         compile_filters: Iterable[Any] | None = None,
     ) -> bytes:
+        """Compile this font to binary TTF bytes via `fontc`."""
+        from counterpunch import _core
+
         subset_list = list(subset) if subset is not None else None
         if compile_filters:
             from counterpunch.compile_filters import run_compile_filters
+
             with self.copy() as filtered:
                 run_compile_filters(filtered, list(compile_filters), subset=subset_list)
-                return _core.compile_font(filtered._handle, subset_list, bool(skip_features), bool(produce_varc_table), feature_overlay)
-        return _core.compile_font(self._handle, subset_list, bool(skip_features), bool(produce_varc_table), feature_overlay)
+                return _core.compile_font(
+                    filtered._handle, subset_list, bool(skip_features), bool(produce_varc_table), feature_overlay
+                )
+        return _core.compile_font(
+            self._handle, subset_list, bool(skip_features), bool(produce_varc_table), feature_overlay
+        )
 
     def shape(
-        self, text: str, *, location: dict[str, float] | None = None,
-        features: Iterable[str] | None = None, subset: Iterable[str] | None = None, skip_features: bool = False,
+        self,
+        text: str,
+        *,
+        location: dict[str, float] | None = None,
+        features: Iterable[str] | None = None,
+        subset: Iterable[str] | None = None,
+        skip_features: bool = False,
     ) -> list[ShapedGlyph]:
-        return shape_ttf_bytes(self.compile(subset=subset, skip_features=skip_features), text, location=location, features=features)
-
-    def _sync_cache_rev(self) -> int:
-        rev = _core.font_revision(self._handle)
-        if rev != self._cache_rev:
-            self._cache_rev, self._summary_cache = rev, None
-            self._glyph_cache.clear()
-        return rev
+        """Compile and shape `text` using pure-Rust `harfrust`."""
+        return shape_ttf_bytes(
+            self.compile(subset=subset, skip_features=skip_features),
+            text,
+            location=location,
+            features=features,
+        )
 
     def _summary(self) -> dict[str, Any]:
-        self._sync_cache_rev()
-        if self._summary_cache is None:
-            self._summary_cache = json.loads(_core.font_summary_json(self._handle))
-        return self._summary_cache
+        return self._backend.font_summary()
+
     def _glyph_json(self, glyph_name: str) -> dict[str, Any] | None:
-        self._sync_cache_rev()
-        if glyph_name in self._glyph_cache:
-            self._glyph_cache.move_to_end(glyph_name)
-            return self._glyph_cache[glyph_name]
-        raw = _core.get_glyph_json(self._handle, glyph_name)
-        val = json.loads(raw) if raw is not None else None
-        self._glyph_cache[glyph_name] = val
-        if len(self._glyph_cache) > 256:
-            self._glyph_cache.popitem(last=False)
-        return val
+        return self._backend.glyph_json(glyph_name)
+
     def _drawing_json(self, glyph_name: str, drawing_id: str) -> dict[str, Any]:
-        g = self._glyph_json(glyph_name)
-        if g is None: raise KeyError(f"Glyph '{glyph_name}' not found")
-        for d in g.get("layers") or []:
-            if d.get("id") == drawing_id: return d
-        raise KeyError(f"Drawing '{drawing_id}' not found on glyph '{glyph_name}'")
+        return self._backend.drawing_json(glyph_name, drawing_id)
 
     upm = property(lambda self: int(self._summary()["upm"]))
     names = property(lambda self: _FontNamesProxy(self))
     features = property(lambda self: _FeaturesProxy(self))
-    axes = property(lambda self: _ReadOnlySequence([Axis(self, str(ax.get("tag") or ax.get("id"))) for ax in self._summary()["axes"]]))
-    stations = property(lambda self: _ReadOnlySequence([Station(self, str(st["id"])) for st in self._summary()["stations"]]))
-    instances = property(lambda self: _ReadOnlySequence([Instance(self, str(inst["id"])) for inst in self._summary()["instances"]]))
+    axes = property(
+        lambda self: _ReadOnlySequence([
+            Axis(self, str(ax.get("tag") or ax.get("id"))) for ax in self._summary()["axes"]
+        ])
+    )
+    stations = property(
+        lambda self: _ReadOnlySequence([Station(self, str(st["id"])) for st in self._summary()["stations"]])
+    )
+    instances = property(
+        lambda self: _ReadOnlySequence([Instance(self, str(inst["id"])) for inst in self._summary()["instances"]])
+    )
     glyphs = property(lambda self: _GlyphCollection(self))
     first_kern_groups = property(
         lambda self: dict(self._summary()["first_kern_groups"]),
-        lambda self, v: _core.set_kern_groups(self._handle, True, json.dumps(v)),
+        lambda self, v: self._backend.set_kern_groups(True, v),
     )
     second_kern_groups = property(
         lambda self: dict(self._summary()["second_kern_groups"]),
-        lambda self, v: _core.set_kern_groups(self._handle, False, json.dumps(v)),
+        lambda self, v: self._backend.set_kern_groups(False, v),
     )
+
+    # ── Lookup methods (`find*`) ─────────────────────────────────────────────
+
     def findAxisByTag(self, tag: str) -> Axis | None:
+        """Find an axis by its 4-character OpenType tag (e.g. `'wght'`)."""
         return Axis(self, tag) if any(ax.get("tag") == tag for ax in self._summary()["axes"]) else None
+
+    def findAxisById(self, axis_id: str) -> Axis | None:
+        """Find an axis by its ID."""
+        for ax in self._summary()["axes"]:
+            if ax.get("id") == axis_id:
+                return Axis(self, str(ax.get("tag") or ax.get("id")))
+        return None
+
+    def findAxisByName(self, name: str) -> Axis | None:
+        """Find an axis by its localized name (checks default language first)."""
+        axes = self._summary()["axes"]
+        for ax in axes:
+            if _i18n_name_matches_default(ax.get("name"), name):
+                return Axis(self, str(ax.get("tag") or ax.get("id")))
+        for ax in axes:
+            if _i18n_name_matches_any(ax.get("name"), name):
+                return Axis(self, str(ax.get("tag") or ax.get("id")))
+        return None
+
     def findStation(self, station_id: str) -> Station | None:
+        """Find a station by ID."""
         return Station(self, station_id) if any(st.get("id") == station_id for st in self._summary()["stations"]) else None
+
+    findStationById = findStation
+
+    def findStationByName(self, name: str) -> Station | None:
+        """Find a station by its localized name (checks default language first)."""
+        stations = self._summary()["stations"]
+        for st in stations:
+            if _i18n_name_matches_default(st.get("name"), name):
+                return Station(self, str(st["id"]))
+        for st in stations:
+            if _i18n_name_matches_any(st.get("name"), name):
+                return Station(self, str(st["id"]))
+        return None
+
+    def findInstance(self, instance_id: str) -> Instance | None:
+        """Find a named instance by ID."""
+        return Instance(self, instance_id) if any(inst.get("id") == instance_id for inst in self._summary()["instances"]) else None
+
+    findInstanceById = findInstance
+
+    def findInstanceByName(self, name: str) -> Instance | None:
+        """Find a named instance by its localized name (checks default language first)."""
+        instances = self._summary()["instances"]
+        for inst in instances:
+            if _i18n_name_matches_default(inst.get("name"), name):
+                return Instance(self, str(inst["id"]))
+        for inst in instances:
+            if _i18n_name_matches_any(inst.get("name"), name):
+                return Instance(self, str(inst["id"]))
+        return None
+
     def findGlyph(self, name: str) -> Glyph | None:
+        """Find a glyph by name."""
         return Glyph(self, name) if self._glyph_json(name) is not None else None
+
     def findGlyphByCodepoint(self, codepoint: int) -> Glyph | None:
-        name = _core.find_glyph_by_codepoint(self._handle, int(codepoint))
+        """Find a glyph by Unicode codepoint."""
+        name = self._backend.find_glyph_by_codepoint(int(codepoint))
         return Glyph(self, name) if name is not None else None
+
+    # ── Font mutations & queries ─────────────────────────────────────────────
+
     def addGlyph(self, name: str, category: str = "Base", *, codepoints: list[int] | None = None) -> Glyph:
-        _core.add_glyph(self._handle, str(name), str(category), list(codepoints or []))
+        """Add a new glyph to the font."""
+        self._backend.add_glyph(str(name), str(category), list(codepoints or []))
         return Glyph(self, str(name))
+
     def duplicateGlyph(self, glyph: Glyph, new_name: str) -> Glyph:
-        _core.duplicate_glyph(self._handle, glyph.name, str(new_name))
+        """Duplicate `glyph` under `new_name`."""
+        self._backend.duplicate_glyph(glyph.name, str(new_name))
         return Glyph(self, str(new_name))
+
     def renameGlyphs(self, rename_map: Iterable[tuple[str, str]] | dict[str, str]) -> None:
-        pairs = [(str(k), str(v)) for k, v in rename_map.items()] if isinstance(rename_map, dict) else [(str(a), str(b)) for a, b in rename_map]
-        _core.rename_glyphs(self._handle, pairs)
+        """Simultaneously rename glyphs and update all font-owned references."""
+        pairs = (
+            [(str(k), str(v)) for k, v in rename_map.items()]
+            if isinstance(rename_map, dict)
+            else [(str(a), str(b)) for a, b in rename_map]
+        )
+        self._backend.rename_glyphs(pairs)
+
     def preflightDeleteGlyphs(self, names: Iterable[str]) -> dict[str, Any]:
-        return json.loads(_core.preflight_delete_glyphs(self._handle, [str(n) for n in names]))
+        """Count cleanup hits for a proposed glyph deletion."""
+        return self._backend.preflight_delete_glyphs([str(n) for n in names])
+
     def deleteGlyphs(self, names: Iterable[str]) -> int:
-        return int(_core.delete_glyphs(self._handle, [str(n) for n in names]))
+        """Delete glyphs and clean all font-owned references."""
+        return self._backend.delete_glyphs([str(n) for n in names])
+
     def findDirectGlyphsUsingComponent(self, component_glyph_name: str) -> list[str]:
-        return list(_core.find_direct_component_dependents(self._handle, str(component_glyph_name)))
+        """Return glyph names that directly reference `component_glyph_name`."""
+        return self._backend.find_direct_component_dependents(str(component_glyph_name))
+
     def collectComponentDependentGlyphs(self, seeds: Iterable[str]) -> set[str]:
-        return set(_core.collect_component_dependent_glyphs(self._handle, [str(s) for s in seeds]))
+        """Return all glyphs that transitively depend on any glyph in `seeds`."""
+        return self._backend.collect_component_dependent_glyphs([str(s) for s in seeds])
+
     def preflightManualComponentConversion(self) -> dict[str, Any]:
-        return json.loads(_core.preflight_manual_component_conversion(self._handle))
+        """Preflight which manual composites can be converted to automatic alignment."""
+        return self._backend.preflight_manual_component_conversion()
+
     def convertMatchingManualComponentsToAutomatic(self) -> dict[str, Any]:
-        return json.loads(_core.convert_matching_manual_components_to_automatic(self._handle))
-    def rebuildAutomaticCompositesForKerningGroupMembership(self, pair_side: str, glyph_names: Iterable[str]) -> set[str]:
-        _ = pair_side
-        names = [str(n) for n in glyph_names]
-        if not names:
-            return set()
-        return set(_core.recompose_for_kerning_group_membership(self._handle, names))
+        """Convert eligible manual composites to automatic alignment."""
+        return self._backend.convert_matching_manual_components_to_automatic()
+
+    def rebuildAutomaticCompositesForKerningGroupMembership(
+        self, pair_side: str, glyph_names: Iterable[str]
+    ) -> set[str]:
+        """Rebuild automatic ligatures affected by a kerning-group membership change."""
+        return self._backend.recompose_for_kerning_group_membership(pair_side, [str(n) for n in glyph_names])
+
     def getPluginSetting(self, plugin_id: str, setting_id: str) -> Any:
-        raw = _core.get_plugin_setting(self._handle, str(plugin_id), str(setting_id))
-        return json.loads(raw) if raw is not None else None
+        """Read a font-stored plugin setting."""
+        return self._backend.get_plugin_setting(str(plugin_id), str(setting_id))
+
     def setPluginSetting(self, plugin_id: str, setting_id: str, value: Any) -> None:
-        _core.set_plugin_setting(self._handle, str(plugin_id), str(setting_id), json.dumps(value))
+        """Write a font-stored plugin setting."""
+        self._backend.set_plugin_setting(str(plugin_id), str(setting_id), value)
+
     def analyzeOpenTypeCode(self, code: str) -> dict[str, bool]:
-        return json.loads(_core.analyze_opentype_code_py(str(code)))
-    def _identity_key(self) -> tuple[Any, ...]: return (self._handle,)
+        """Analyze OpenType feature code for GSUB/GPOS rules."""
+        return self._backend.analyze_opentype_code(str(code))
+
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._backend.identity,)
 
     def __repr__(self) -> str:
         s = self._summary()
@@ -1769,12 +2253,21 @@ class Font(_HandleProxy):
 
 
 def shape_ttf_bytes(
-    ttf_bytes: bytes, text: str, *, location: dict[str, float] | None = None, features: Iterable[str] | None = None,
+    ttf_bytes: bytes,
+    text: str,
+    *,
+    location: dict[str, float] | None = None,
+    features: Iterable[str] | None = None,
 ) -> list[ShapedGlyph]:
     """Shape `text` directly against compiled TTF/OTF bytes via pure-Rust `harfrust`."""
-    raw = json.loads(_core.shape_ttf(
-        bytes(ttf_bytes), str(text),
-        [(str(k), float(v)) for k, v in (location or {}).items()],
-        [str(f) for f in (features or ())],
-    ))
+    from counterpunch import _core
+
+    raw = json.loads(
+        _core.shape_ttf(
+            bytes(ttf_bytes),
+            str(text),
+            [(str(k), float(v)) for k, v in (location or {}).items()],
+            [str(f) for f in (features or ())],
+        )
+    )
     return [ShapedGlyph(**item) for item in raw]

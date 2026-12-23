@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""API Documentation Generator — Unified Python Model Introspection.
+
+Generates `API.md` (repo root) and `documentation/python/06-python-api.md`
+directly from the single shared Python Font Object Model in
+`counterpunch-py/python/counterpunch/model.py`.
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MODEL_PATH = REPO_ROOT / "counterpunch-py" / "python" / "counterpunch" / "model.py"
+API_MD_PATH = REPO_ROOT / "API.md"
+HANDBOOK_MD_PATH = REPO_ROOT / "documentation" / "python" / "06-python-api.md"
+
+CLASS_ORDER = [
+    "Font",
+    "Glyph",
+    "FeatureVariationGlyph",
+    "Drawing",
+    "Shape",
+    "Path",
+    "PathStroke",
+    "PathBoolean",
+    "Node",
+    "PenPoint",
+    "Component",
+    "Anchor",
+    "Guide",
+    "Axis",
+    "Station",
+    "Instance",
+]
+
+ACCESS_SNIPPETS: dict[str, str] = {
+    "Font": (
+        "# In the browser editor (fonteditor is preloaded):\n"
+        "font = Font()\n\n"
+        "# In standalone Python (counterpunch-py):\n"
+        'from counterpunch import Font\n'
+        'font = Font.open("MyFont.glyphspackage", automatics=True)'
+    ),
+    "Glyph": 'glyph = font.findGlyph("A")  # or font.glyphs["A"] / font.glyphs[0]',
+    "FeatureVariationGlyph": "fv = glyph.featureVariations[0]",
+    "Drawing": 'drawing = glyph.findDrawingByStationId(station.id)  # or glyph.drawings[0]',
+    "Shape": "shape = drawing.shapes[0]",
+    "Path": "path = drawing.paths[0]",
+    "PathStroke": "stroke = path.stroke",
+    "PathBoolean": "boolean = path.boolean",
+    "Node": "node = path.nodes[0]",
+    "PenPoint": "pp = node.penPoint  # or node.penPoints[0]",
+    "Component": "component = drawing.components[0]",
+    "Anchor": 'anchor = drawing.findAnchor("top")  # or drawing.anchors[0]',
+    "Guide": 'guide = drawing.findGuide("x-height")  # or station.findGuide("x-height")',
+    "Axis": 'axis = font.findAxisByTag("wght")  # or font.findAxisByName("Weight")',
+    "Station": 'station = font.findStationByName("Regular")  # or font.findStation(id)',
+    "Instance": 'instance = font.findInstanceByName("Bold")  # or font.instances[0]',
+}
+
+
+def _unparse(node: ast.AST | None) -> str:
+    if node is None:
+        return "Any"
+    return ast.unparse(node)
+
+
+def _format_args(args: ast.arguments) -> str:
+    parts: list[str] = []
+    positional = list(args.posonlyargs) + list(args.args)
+    if positional and positional[0].arg in ("self", "cls"):
+        positional = positional[1:]
+    defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+    for arg, default in zip(positional, defaults):
+        ann = f": {_unparse(arg.annotation)}" if arg.annotation else ""
+        if default is not None:
+            parts.append(f"{arg.arg}{ann} = {_unparse(default)}")
+        else:
+            parts.append(f"{arg.arg}{ann}")
+    if args.vararg:
+        ann = f": {_unparse(args.vararg.annotation)}" if args.vararg.annotation else ""
+        parts.append(f"*{args.vararg.arg}{ann}")
+    elif args.kwonlyargs:
+        parts.append("*")
+    for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+        ann = f": {_unparse(arg.annotation)}" if arg.annotation else ""
+        if default is not None:
+            parts.append(f"{arg.arg}{ann} = {_unparse(default)}")
+        else:
+            parts.append(f"{arg.arg}{ann}")
+    if args.kwarg:
+        ann = f": {_unparse(args.kwarg.annotation)}" if args.kwarg.annotation else ""
+        parts.append(f"**{args.kwarg.arg}{ann}")
+    return ", ".join(parts)
+
+
+def _parse_class(cls_node: ast.ClassDef) -> dict:
+    doc = ast.get_docstring(cls_node) or ""
+    props: dict[str, dict] = {}
+    methods: list[dict] = []
+
+    for item in cls_node.body:
+        if isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name):
+            name = item.targets[0].id
+            if name.startswith("_"):
+                continue
+            val = item.value
+            if isinstance(val, ast.Call) and isinstance(val.func, ast.Name):
+                fn = val.func.id
+                if fn == "property":
+                    rw = len(val.args) >= 2
+                    props[name] = {"name": name, "type": "Any", "rw": rw, "doc": ""}
+                elif fn == "_data_prop":
+                    ptype = "Any"
+                    if len(val.args) >= 2 and isinstance(val.args[1], ast.Name):
+                        ptype = val.args[1].id
+                    props[name] = {"name": name, "type": ptype, "rw": False, "doc": ""}
+                elif fn == "_dict_prop":
+                    props[name] = {"name": name, "type": "dict", "rw": False, "doc": ""}
+            elif isinstance(val, ast.Name) and not val.id.startswith("_"):
+                # Method alias like `findStationById = findStation`
+                target = next((m for m in methods if m["name"] == val.id), None)
+                if target is not None:
+                    alias = dict(target)
+                    alias["name"] = name
+                    methods.append(alias)
+        elif isinstance(item, ast.FunctionDef):
+            name = item.name
+            if name.startswith("_"):
+                continue
+            decorators = [ast.unparse(d) for d in item.decorator_list]
+            if "property" in decorators:
+                props[name] = {
+                    "name": name,
+                    "type": _unparse(item.returns) if item.returns else "Any",
+                    "rw": False,
+                    "doc": ast.get_docstring(item) or "",
+                }
+            elif any(d.endswith(".setter") for d in decorators):
+                if name in props:
+                    props[name]["rw"] = True
+            else:
+                methods.append(
+                    {
+                        "name": name,
+                        "args": _format_args(item.args),
+                        "returns": _unparse(item.returns) if item.returns else "None",
+                        "doc": ast.get_docstring(item) or "",
+                        "classmethod": "classmethod" in decorators,
+                    }
+                )
+
+    return {
+        "name": cls_node.name,
+        "doc": doc,
+        "props": list(props.values()),
+        "methods": methods,
+    }
+
+
+def generate() -> str:
+    tree = ast.parse(MODEL_PATH.read_text(encoding="utf-8"), filename=str(MODEL_PATH))
+    classes_by_name: dict[str, dict] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in CLASS_ORDER:
+            classes_by_name[node.name] = _parse_class(node)
+
+    lines: list[str] = [
+        "# Python API",
+        "",
+        "*Auto-generated from Counterpunch’s unified Python Font Object Model (`counterpunch/model.py`)*",
+        "",
+        "Counterpunch uses one shared Python Font Object Model across both the in-browser editor (Pyodide) and the standalone `counterpunch` Python package (`counterpunch-py`).",
+        "",
+        "## Table of Contents",
+        "",
+        "- [Overview](#overview)",
+        "- [Class Reference](#class-reference)",
+    ]
+
+    for cls_name in CLASS_ORDER:
+        info = classes_by_name.get(cls_name)
+        if not info:
+            continue
+        summary = info["doc"].splitlines()[0] if info["doc"] else ""
+        lines.append(f"  - [{cls_name}](#{cls_name.lower()}) — {summary}" if summary else f"  - [{cls_name}](#{cls_name.lower()})")
+
+    lines.extend(
+        [
+            "- [Browser Editor Extensions](#browser-editor-extensions)",
+            "",
+            "---",
+            "",
+            "## Overview",
+            "",
+            "All objects in the hierarchy are live facades over the underlying font document—mutations take effect immediately. Every object supports `parent()` for navigating up to the root `Font`, value equality (`==`), hashing, and clean `repr()`/`str()` output.",
+            "",
+            "### Addressing Named Objects",
+            "",
+            "Every named collection provides `find*` helpers so you never need to scan lists manually:",
+            "",
+            "```python",
+            'glyph = font.findGlyph("a")                 # or font.glyphs["a"]',
+            'axis = font.findAxisByTag("wght")           # or font.findAxisByName("Weight")',
+            'station = font.findStationByName("Regular") # or font.findStation(station_id)',
+            'instance = font.findInstanceByName("Bold")  # or font.findInstance(instance_id)',
+            'drawing = glyph.findDrawingByStationId(station.id)  # or glyph.findDrawingByName("Regular")',
+            'anchor = drawing.findAnchor("top")',
+            'guide = drawing.findGuide("x-height")       # or station.findGuide("x-height")',
+            "```",
+            "",
+            "---",
+            "",
+            "## Class Reference",
+            "",
+        ]
+    )
+
+    for cls_name in CLASS_ORDER:
+        info = classes_by_name.get(cls_name)
+        if not info:
+            continue
+        lines.append(f"## {cls_name}")
+        lines.append("")
+        if info["doc"]:
+            lines.append(info["doc"])
+            lines.append("")
+        snippet = ACCESS_SNIPPETS.get(cls_name)
+        if snippet:
+            lines.extend(["**Access:**", "```python", snippet, "```", ""])
+
+        rw_props = [p for p in info["props"] if p["rw"]]
+        ro_props = [p for p in info["props"] if not p["rw"]]
+        if rw_props or ro_props:
+            lines.append("### Properties")
+            lines.append("")
+            if rw_props:
+                lines.append("#### Read/Write Properties")
+                lines.append("")
+                for p in rw_props:
+                    desc = f": {p['doc']}" if p["doc"] else ""
+                    lines.append(f"- **`{p['name']}`** (`{p['type']}`){desc}")
+                lines.append("")
+            if ro_props:
+                lines.append("#### Read-Only Properties")
+                lines.append("")
+                for p in ro_props:
+                    desc = f": {p['doc']}" if p["doc"] else ""
+                    lines.append(f"- **`{p['name']}`** (`{p['type']}`){desc}")
+                lines.append("")
+
+        if info["methods"]:
+            lines.append("### Methods")
+            lines.append("")
+            for m in info["methods"]:
+                prefix = "@classmethod " if m["classmethod"] else ""
+                lines.append(f"#### `{prefix}{m['name']}({m['args']}) -> {m['returns']}`")
+                if m["doc"]:
+                    lines.append(m["doc"])
+                lines.append("")
+
+        lines.extend(["---", ""])
+
+    lines.extend(
+        [
+            "## Browser Editor Extensions",
+            "",
+            "When running inside the Counterpunch browser editor (Pyodide), the preloaded `fonteditor` module exposes additional session helpers and UI-bound properties:",
+            "",
+            "- **Global accessors:** `Font()`, `OtherFonts()`, `Glyph()`, `Drawing()`, `Station()`, `Context()`, `SetContextPatch(patch)`, `Notification(title, body=\"\")`.",
+            "- **Drawing UI properties:** `drawing.selection` (live editable selection list), `drawing.linked`, `drawing.computedAnchors()`, `drawing.backgroundDrawing`.",
+            "- **Glyph editor metadata:** `glyph.glyphData`, `glyph.hasQaIssues`, `glyph.qa`.",
+            "",
+            "---",
+            "",
+            "*Generated by `scripts/generate-api-docs.py`*",
+            "",
+        ]
+    )
+
+    return "\n".join(lines)
+
+
+def main() -> None:
+    content = generate()
+    API_MD_PATH.write_text(content, encoding="utf-8")
+    HANDBOOK_MD_PATH.write_text(content, encoding="utf-8")
+    print(f"Wrote {API_MD_PATH.relative_to(REPO_ROOT)} and {HANDBOOK_MD_PATH.relative_to(REPO_ROOT)}")
+
+
+if __name__ == "__main__":
+    main()

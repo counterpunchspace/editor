@@ -102,11 +102,11 @@ def test_path_container_protocol_and_is_subtraction(font) -> None:
     assert p0[0] in p0
     assert [n.x for n in p0] == [n.x for n in p0.nodes]
 
-    assert p0.isSubtraction is False
-    p0.isSubtraction = True
-    assert p0.isSubtraction is True
-    p0.isSubtraction = False
-    assert p0.isSubtraction is False
+    assert p0.boolean.isSubtraction is False
+    p0.boolean.isSubtraction = True
+    assert p0.boolean.isSubtraction is True
+    p0.boolean.isSubtraction = False
+    assert p0.boolean.isSubtraction is False
 
 
 def test_kerning_tuple_keys_and_dict_union(font) -> None:

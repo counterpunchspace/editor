@@ -31,6 +31,7 @@ TEST_MODULES = [
     "test_cloning_and_serialization",
     "test_repr_and_str",
     "test_pythonic_parity",
+    "test_find_and_surface_parity",
 ]
 
 

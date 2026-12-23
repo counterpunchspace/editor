@@ -10,6 +10,16 @@ import json
 import js
 import pyodide.ffi
 
+try:
+    from counterpunch.model import Font as _UnifiedFont, _ModelBase as _UnifiedModelBase
+    from counterpunch._backend_pyodide import PyodideJSBackend as _PyodideJSBackend
+    _UNIFIED_MODEL_AVAILABLE = True
+except ImportError:
+    _UnifiedFont = None
+    _UnifiedModelBase = None
+    _PyodideJSBackend = None
+    _UNIFIED_MODEL_AVAILABLE = False
+
 _JS_UNDEFINED_TYPE = getattr(pyodide.ffi, 'JsUndefined', None)
 
 _DICT_LIKE_FIELDS_BY_CLASS = {
@@ -70,9 +80,59 @@ def _infer_model_class_name(value):
     return _get_constructor_name(value)
 
 
+def _is_unified_model_obj(value):
+    return _UNIFIED_MODEL_AVAILABLE and isinstance(value, _UnifiedModelBase)
+
+
+def _is_real_js_font(value):
+    if not _UNIFIED_MODEL_AVAILABLE or _infer_model_class_name(value) != 'Font':
+        return False
+    return _is_js_function(getattr(value, 'toJSON', None))
+
+
+def _wrap_unified_font(js_font):
+    holder = {}
+
+    def _wrap_ext(val, owner_cls=None, attr_name=None):
+        if _is_js_null_or_undefined(val):
+            return None
+        if _is_unified_model_obj(val):
+            return val
+        font_w = holder.get('font')
+        backend = holder.get('backend')
+        if backend is not None and font_w is not None and not _is_python_scalar_or_container(val):
+            wrapped_model = backend.wrap_js_model(val, font_w)
+            if wrapped_model is not None:
+                return wrapped_model
+        return _wrap_js_value(val, owner_cls, attr_name)
+
+    def _unwrap_ext(val):
+        if isinstance(val, tuple) and len(val) == 2 and val[0] == '__selection__':
+            return _unwrap_drawing_selection_value(val[1])
+        return _unwrap_py_value(val)
+
+    def _make_sel_proxy(js_drawing, backend):
+        return DrawingSelectionProxy(js_drawing, backend=backend, font_wrapper=holder.get('font'))
+
+    backend = _PyodideJSBackend(
+        js_font,
+        wrap_js_ext=_wrap_ext,
+        unwrap_py_ext=_unwrap_ext,
+        make_selection_proxy=_make_sel_proxy,
+    )
+    font_w = _UnifiedFont(backend)
+    holder['backend'] = backend
+    holder['font'] = font_w
+    return font_w
+
+
 def _as_model_proxy(value):
     if value is None or _is_js_null_or_undefined(value):
         return None
+    if _is_unified_model_obj(value):
+        return value
+    if _is_real_js_font(value):
+        return _wrap_unified_font(value)
     return value if isinstance(value, ModelObjectProxy) else ModelObjectProxy(_unwrap_py_value(value))
 
 
@@ -186,6 +246,7 @@ def _is_plain_js_object(value):
 
 
 def _unwrap_py_value(value):
+    if _is_unified_model_obj(value): return value._get_backend().resolve_js_object(value)
     if isinstance(value, (ModelObjectProxy, LiveDictProxy)): return value._js_obj
     if isinstance(value, LiveMapProxy): return value._js_map
     if isinstance(value, LiveListProxy): return value._js_array
@@ -197,14 +258,14 @@ def _unwrap_py_value(value):
 def _unwrap_nested_proxies(value):
     if isinstance(value, dict): return {k: _unwrap_nested_proxies(v) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)): return [_unwrap_nested_proxies(v) for v in value]
-    if isinstance(value, (ModelObjectProxy, LiveDictProxy, LiveMapProxy, LiveListProxy)):
+    if _is_unified_model_obj(value) or isinstance(value, (ModelObjectProxy, LiveDictProxy, LiveMapProxy, LiveListProxy)):
         return _unwrap_py_value(value)
     return value
 
 
 def _materialize_py_value(value):
     if isinstance(value, (LiveDictProxy, LiveMapProxy, LiveListProxy)): return value.to_py()
-    if isinstance(value, ModelObjectProxy): return value
+    if _is_unified_model_obj(value) or isinstance(value, ModelObjectProxy): return value
     if _is_js_map(value) or _is_plain_js_object(value):
         wrapped = _wrap_js_value(value)
         if wrapped is not value and hasattr(wrapped, 'to_py'):
@@ -448,7 +509,10 @@ class DeletableListProxy(LiveListProxy):
 
 
 class DrawingSelectionProxy(MutableSequence):
-    def __init__(self, drawing_js_obj): self._drawing_js_obj = drawing_js_obj
+    def __init__(self, drawing_js_obj, backend=None, font_wrapper=None):
+        self._drawing_js_obj = drawing_js_obj
+        self._backend = backend
+        self._font_wrapper = font_wrapper
 
     def _get_selection(self):
         getter = getattr(self._drawing_js_obj, '_getSelectionSnapshotForPython', None)
@@ -461,10 +525,17 @@ class DrawingSelectionProxy(MutableSequence):
         else: setattr(self._drawing_js_obj, 'selection', unwrapped)
     def __len__(self): return int(self._get_selection().length)
 
+    def _wrap_item(self, raw_item):
+        if self._backend is not None and self._font_wrapper is not None and not _is_js_null_or_undefined(raw_item):
+            wrapped = self._backend.wrap_js_model(raw_item, self._font_wrapper)
+            if wrapped is not None:
+                return wrapped
+        return _wrap_js_value(raw_item)
+
     def __getitem__(self, index):
         sel = self._get_selection()
         if isinstance(index, slice): return [self[i] for i in range(*index.indices(len(self)))]
-        return _wrap_js_value(_js_get(sel, index))
+        return self._wrap_item(_js_get(sel, index))
 
     def __setitem__(self, index, value):
         cur = self[:]
@@ -485,7 +556,7 @@ class DrawingSelectionProxy(MutableSequence):
     def remove(self, value):
         cur = self[:]
         for i, item in enumerate(cur):
-            if item is value or (isinstance(item, ModelObjectProxy) and isinstance(value, ModelObjectProxy) and item._js_obj is value._js_obj):
+            if item is value or item == value or (isinstance(item, ModelObjectProxy) and isinstance(value, ModelObjectProxy) and item._js_obj is value._js_obj):
                 del cur[i]
                 self._replace(cur)
                 return

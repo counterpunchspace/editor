@@ -340,11 +340,11 @@ test('Python in the live runtime: node history and model mapping access', async 
 
         const probe = await runPythonJson(page, PYTHON_MODEL_ACCESS_PROBE);
 
-        expect(probe.name_type).toBe('LiveDictProxy');
-        expect(probe.location_type).toBe('LiveDictProxy');
-        expect(probe.metrics_type).toBe('LiveDictProxy');
-        expect(probe.names_type).toBe('LiveDictProxy');
-        expect(probe.family_name_type).toBe('LiveDictProxy');
+        expect(probe.name_type).toBe('_AttrDictProxy');
+        expect(probe.location_type).toBe('_AttrDictProxy');
+        expect(probe.metrics_type).toBe('_AttrDictProxy');
+        expect(probe.names_type).toBe('_FontNamesProxy');
+        expect(probe.family_name_type).toBe('_AttrDictProxy');
         expect(probe.name_to_py_type).toBe('dict');
         expect(probe.contains_object_object).toBe(false);
         expect(probe.contains_jsproxy).toBe(false);
@@ -382,7 +382,7 @@ test('Python in the live runtime: node history and model mapping access', async 
 
         expect(probe.anchor_lookup_error).toBeNull();
         expect(probe.glyph_anchor_lookup_error).toBeNull();
-        expect(probe.glyph_anchors_type).toBe('list');
+        expect(probe.glyph_anchors_type).toBe('_ReadOnlySequence');
 
         const missingAttrError = await page.evaluate(async () => {
             const win = window as any;

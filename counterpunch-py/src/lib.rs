@@ -544,6 +544,20 @@ arena_pyfn!(
 );
 arena_pyfn!(fn add_anchor(handle: u32, glyph_name: &str, drawing_id: &str, x: f64, y: f64, name: String) -> String);
 arena_pyfn!(fn remove_anchor(handle: u32, glyph_name: &str, drawing_id: &str, anchor_index: usize) -> ());
+arena_pyfn!(
+    #[pyo3(signature = (handle, glyph_name, drawing_id, x, y, angle=0.0, name=None))]
+    fn add_drawing_guide(handle: u32, glyph_name: &str, drawing_id: &str, x: f64, y: f64, angle: f64, name: Option<String>) -> String
+);
+arena_pyfn!(fn remove_drawing_guide(handle: u32, glyph_name: &str, drawing_id: &str, guide_index: usize) -> ());
+arena_pyfn!(
+    #[pyo3(signature = (handle, glyph_name, drawing_id, name=None))]
+    fn set_drawing_name(handle: u32, glyph_name: &str, drawing_id: &str, name: Option<String>) -> ()
+);
+arena_pyfn!(
+    #[pyo3(signature = (handle, station_id, x, y, angle=0.0, name=None))]
+    fn add_station_guide(handle: u32, station_id: &str, x: f64, y: f64, angle: f64, name: Option<String>) -> String
+);
+arena_pyfn!(fn remove_station_guide(handle: u32, station_id: &str, guide_index: usize) -> ());
 arena_pyfn!(fn set_glyph_codepoints(handle: u32, glyph_name: &str, codepoints: Vec<u32>) -> ());
 arena_pyfn!(fn set_path_is_subtraction(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, is_subtraction: bool) -> ());
 #[pyfunction]
@@ -845,6 +859,11 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(update_anchor, m)?)?;
     m.add_function(wrap_pyfunction!(add_anchor, m)?)?;
     m.add_function(wrap_pyfunction!(remove_anchor, m)?)?;
+    m.add_function(wrap_pyfunction!(add_drawing_guide, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_drawing_guide, m)?)?;
+    m.add_function(wrap_pyfunction!(set_drawing_name, m)?)?;
+    m.add_function(wrap_pyfunction!(add_station_guide, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_station_guide, m)?)?;
     m.add_function(wrap_pyfunction!(set_glyph_codepoints, m)?)?;
     m.add_function(wrap_pyfunction!(set_path_is_subtraction, m)?)?;
     m.add_function(wrap_pyfunction!(set_path_stroke_json, m)?)?;
