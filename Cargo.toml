@@ -37,9 +37,6 @@ opt-level = 3
 [profile.release.package.counterpunch-core]
 opt-level = 3
 
-[profile.release.package.babelfont]
-opt-level = 3
-
 [profile.release.package.fea-rs]
 opt-level = 3
 

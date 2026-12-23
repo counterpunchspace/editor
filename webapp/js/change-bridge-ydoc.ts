@@ -679,6 +679,38 @@ export const setYPath = (
         if (isYMap(d)) for (const k of late) lateChild(d, k);
     }
 };
+export const setYDrawingNodePositionsBatch = (
+    root: M,
+    drawingId: string,
+    entries: Array<[string, unknown]>
+): boolean => {
+    if (!entries.length || !hasDoc(root)) return false;
+    const backend = b();
+    if (typeof backend.yrs_drawing_set_node_positions !== 'function')
+        return false;
+    const normalizedEntries = entries.map(([nodeId, value]) => [
+        nodeId,
+        value !== undefined ? normalizeValueForYDocWrite(value) : null
+    ]);
+    const late = mTxn(root, (h, r) => {
+        const raw = backend.yrs_drawing_set_node_positions!(
+            h,
+            r,
+            drawingId,
+            J(normalizedEntries)
+        );
+        if (typeof raw === 'string' && raw.length > 0) {
+            const parsed = P(raw);
+            return Array.isArray(parsed) ? (parsed as string[]) : [];
+        }
+        return [];
+    });
+    if (late.length) {
+        const d = getYPath(root, ['layers', drawingId]);
+        if (isYMap(d)) for (const k of late) lateChild(d, k);
+    }
+    return true;
+};
 export const deleteYPath = (root: M, path: PSeg): void => {
     if (path.length && hasDoc(root))
         mTxn(

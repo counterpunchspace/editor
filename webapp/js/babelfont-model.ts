@@ -5919,16 +5919,7 @@ export class Component extends SelectableArrayElementBase<
             'component-property',
             null,
             () => {
-                drawing.removeShape(index, { skipAutomaticRebuild: true });
-                for (
-                    let pathOffset = 0;
-                    pathOffset < pathShapes.length;
-                    pathOffset++
-                )
-                    drawing.insertShapeAt(
-                        index + pathOffset,
-                        pathShapes[pathOffset]
-                    );
+                drawing.replaceShapeWithShapes(index, pathShapes);
             },
             drawing
         );
@@ -8658,6 +8649,41 @@ export class Drawing extends ArrayElementBase {
         return this.withFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
             return this._insertShapeRecordAt(index, shape, shape);
+        });
+    }
+    /**
+     * PM-11a: Atomically replace the shape at `index` with `replacementShapes`
+     * in a single `shapes` splice and a single change-log record.
+     */
+    replaceShapeWithShapes(
+        index: number,
+        replacementShapes: Babelfont.Shape[]
+    ): void {
+        assertModelMutationAllowed();
+        this.withFingerprintChangeEvent(() => {
+            const shapes = this.data.shapes;
+            if (!Array.isArray(shapes)) return;
+            if (index < 0 || index >= shapes.length) return;
+            assertModelMutationAllowed();
+            const oldShapes = cloneForHistory(shapes);
+            shapes.splice(index, 1, ...replacementShapes);
+            const nextShapes = cloneForHistory(shapes);
+            this._shapeWrappers = null;
+            this.invalidateLayoutCache();
+            try {
+                recordPathChangeAndMarkDirty(
+                    [...this.getPath(), 'shapes'],
+                    oldShapes,
+                    nextShapes,
+                    this
+                );
+            } catch (error) {
+                this.data.shapes = oldShapes;
+                this._shapeWrappers = null;
+                this.invalidateLayoutCache();
+                throw error;
+            }
+            recomputeMetricsKeysForModelDrawing(this);
         });
     }
     /**

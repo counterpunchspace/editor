@@ -16,6 +16,7 @@ import {
     type WorkerReplayTarget
 } from './change-log';
 import { isRecord } from './type-guards';
+import type { Font } from './babelfont-model';
 import type { CompileEditStamp } from './edit-intent';
 import {
     FONT_DEPS_ENTRY_PATH,
@@ -1036,4 +1037,84 @@ export function entriesTouchOnlyGlyphs(entries: ChangeLogEntry[]): boolean {
         const segments = getPathSegments(entry.path ?? '');
         return segments.length >= 2 && segments[0] === 'glyphs';
     });
+}
+
+function isBackgroundDrawingRootEntry(
+    entry: ChangeLogEntry,
+    segments: string[],
+    fontModel?: Font | null
+): boolean {
+    if (
+        segments.length !== 4 ||
+        segments[0] !== 'glyphs' ||
+        segments[2] !== 'layers'
+    )
+        return false;
+    if (
+        fontModel?.findGlyph?.(segments[1])?.findDrawingById?.(segments[3])
+            ?.is_background === true
+    )
+        return true;
+    return (
+        (isRecord(entry.oldValue) && entry.oldValue.is_background === true) ||
+        (isRecord(entry.newValue) && entry.newValue.is_background === true)
+    );
+}
+
+/**
+ * PM-10: Return true only when every semantic entry in `entries` touches
+ * exclusively background drawings (or a foreground drawing's
+ * `background_layer_id` link, or a glyph's `layerOrder` accompanied by a
+ * background drawing add/remove). Background drawings are never compiled into
+ * the editing/export font binary, so edits that touch only background drawings
+ * can skip font compilation while still syncing to the worker for export and
+ * repainting the canvas overlay.
+ */
+export function entriesTouchOnlyBackgroundDrawings(
+    entries: ChangeLogEntry[],
+    fontModel?: Font | null
+): boolean {
+    const flatEntries = flattenCommittedSemanticEntries(entries);
+    if (flatEntries.length === 0) return false;
+    let hasBackgroundDrawingAddOrRemove = false;
+    for (const entry of flatEntries) {
+        if (entry.glyphRenames?.length) return false;
+        const path = typeof entry.path === 'string' ? entry.path : '';
+        if (!path) return false;
+        const segments = getPathSegments(path);
+        if (isBackgroundDrawingRootEntry(entry, segments, fontModel)) {
+            hasBackgroundDrawingAddOrRemove = true;
+        }
+    }
+    for (const entry of flatEntries) {
+        const path = typeof entry.path === 'string' ? entry.path : '';
+        const segments = getPathSegments(path);
+        if (
+            segments.length >= 4 &&
+            segments[0] === 'glyphs' &&
+            segments[2] === 'layers'
+        ) {
+            if (
+                fontModel
+                    ?.findGlyph?.(segments[1])
+                    ?.findDrawingById?.(segments[3])?.is_background === true
+            )
+                continue;
+            if (isBackgroundDrawingRootEntry(entry, segments, fontModel))
+                continue;
+            if (segments.length === 5 && segments[4] === 'background_layer_id')
+                continue;
+            return false;
+        }
+        if (
+            segments.length === 3 &&
+            segments[0] === 'glyphs' &&
+            segments[2] === 'layerOrder'
+        ) {
+            if (hasBackgroundDrawingAddOrRemove) continue;
+            return false;
+        }
+        return false;
+    }
+    return true;
 }

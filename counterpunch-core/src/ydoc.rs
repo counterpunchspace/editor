@@ -4987,6 +4987,195 @@ mod stage4b_tests {
     }
 
     #[test]
+    fn pm11b_set_drawing_node_positions_matches_individual_set_ypath_calls() {
+        let make_initial_doc = || {
+            let doc = Doc::with_client_id(42);
+            let nodes: Vec<serde_json::Value> = (0..50)
+                .map(|i| {
+                    serde_json::json!({
+                        "x": i as f64 * 10.0,
+                        "y": i as f64 * 5.0,
+                        "nodetype": if i == 0 { "Line" } else { "Line" }
+                    })
+                })
+                .collect();
+            let drawing = serde_json::json!({
+                "id": "d1",
+                "width": 600,
+                "master": { "type": "DefaultForMaster", "master": "m1" },
+                "shapes": [
+                    {
+                        "id": "p1",
+                        "nodes": nodes,
+                        "closed": true
+                    }
+                ],
+                "anchors": [],
+                "guides": []
+            });
+            {
+                let mut txn = doc.transact_mut();
+                let gmap = txn.get_or_insert_map("glyph");
+                gmap.insert(&mut txn, "name", Any::String("A".into()));
+                gmap.insert(&mut txn, "layers", MapPrelim::<Any>::new());
+                crate::ydoc_path::set_ypath(
+                    &mut txn,
+                    &gmap,
+                    &[serde_json::json!("layers"), serde_json::json!("d1")],
+                    Some(&drawing),
+                    false,
+                )
+                .unwrap();
+            }
+            doc
+        };
+
+        let doc_single = make_initial_doc();
+        let doc_batch = Doc::with_client_id(42);
+        {
+            let update = doc_single
+                .transact()
+                .encode_state_as_update_v1(&yrs::StateVector::default());
+            let mut txn = doc_batch.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&update).unwrap());
+        }
+
+        // Read the 50 generated node IDs from `nodePositionsById`.
+        let node_ids: Vec<String> = {
+            let txn = doc_single.transact();
+            let gmap = txn.get_map("glyph").unwrap();
+            let Value::YMap(layers) = gmap.get(&txn, "layers").unwrap() else {
+                panic!("layers must be YMap");
+            };
+            let Value::YMap(dmap) = layers.get(&txn, "d1").unwrap() else {
+                panic!("d1 must be YMap");
+            };
+            let Value::YMap(pos_map) = dmap.get(&txn, "nodePositionsById").unwrap() else {
+                panic!("nodePositionsById must be YMap");
+            };
+            let mut ids: Vec<String> = pos_map.keys(&txn).map(str::to_string).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(node_ids.len(), 50);
+
+        let updates: Vec<(String, serde_json::Value)> = node_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let packed = format!("{} {}", (i as f64) * 10.0 + 12.5, (i as f64) * 5.0 - 7.25);
+                (id.clone(), serde_json::Value::String(packed))
+            })
+            .collect();
+
+        // 1. Apply 50 updates individually via `set_ypath` (50 separate transactions).
+        for (node_id, val) in &updates {
+            let mut txn = doc_single.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            let late = crate::ydoc_path::set_ypath(
+                &mut txn,
+                &gmap,
+                &[
+                    serde_json::json!("layers"),
+                    serde_json::json!("d1"),
+                    serde_json::json!("nodePositionsById"),
+                    serde_json::json!(node_id),
+                ],
+                Some(val),
+                false,
+            )
+            .unwrap();
+            assert!(late.is_empty());
+        }
+
+        // 2. Apply all 50 updates in a single transaction via `set_drawing_node_positions`.
+        {
+            let mut txn = doc_batch.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            let late = crate::ydoc_path::set_drawing_node_positions(&mut txn, &gmap, "d1", &updates)
+                .unwrap();
+            assert!(late.is_empty());
+        }
+
+        // 3. Compare reconstructed glyph JSON AND raw `nodePositionsById` map state.
+        let (json_single, raw_single) = {
+            let txn = doc_single.transact();
+            let gmap = txn.get_map("glyph").unwrap();
+            let glyph_json = reconstruct_glyph_json(&txn, &gmap).unwrap();
+            let Value::YMap(layers) = gmap.get(&txn, "layers").unwrap() else {
+                panic!();
+            };
+            let Value::YMap(dmap) = layers.get(&txn, "d1").unwrap() else {
+                panic!();
+            };
+            let pos_val = dmap.get(&txn, "nodePositionsById").unwrap();
+            (glyph_json, crate::ydoc_path::yval_to_prelim_json(&txn, pos_val))
+        };
+        let (json_batch, raw_batch) = {
+            let txn = doc_batch.transact();
+            let gmap = txn.get_map("glyph").unwrap();
+            let glyph_json = reconstruct_glyph_json(&txn, &gmap).unwrap();
+            let Value::YMap(layers) = gmap.get(&txn, "layers").unwrap() else {
+                panic!();
+            };
+            let Value::YMap(dmap) = layers.get(&txn, "d1").unwrap() else {
+                panic!();
+            };
+            let pos_val = dmap.get(&txn, "nodePositionsById").unwrap();
+            (glyph_json, crate::ydoc_path::yval_to_prelim_json(&txn, pos_val))
+        };
+        assert_eq!(raw_batch, raw_single);
+        assert_eq!(json_batch, json_single);
+
+        // 4. Edge cases: empty batch succeeds; missing drawing returns MISSING_DRAWING;
+        //    invalid packed value fails atomically without mutating earlier entries.
+        {
+            let mut txn = doc_batch.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            assert!(
+                crate::ydoc_path::set_drawing_node_positions(&mut txn, &gmap, "d1", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+            let missing_err = crate::ydoc_path::set_drawing_node_positions(
+                &mut txn,
+                &gmap,
+                "no-such-drawing",
+                &updates[..1],
+            )
+            .unwrap_err();
+            assert!(
+                missing_err.starts_with("MISSING_DRAWING:"),
+                "unexpected error: {missing_err}"
+            );
+
+            let bad_batch = vec![
+                (node_ids[0].clone(), serde_json::json!("999 999")),
+                (node_ids[1].clone(), serde_json::json!("not-a-coord")),
+            ];
+            let type_err = crate::ydoc_path::set_drawing_node_positions(
+                &mut txn, &gmap, "d1", &bad_batch,
+            )
+            .unwrap_err();
+            assert!(type_err.starts_with("TYPE:"), "unexpected error: {type_err}");
+        }
+
+        // Confirm atomic rollback/no-write on invalid batch: node_ids[0] is still unchanged.
+        let raw_after_err = {
+            let txn = doc_batch.transact();
+            let gmap = txn.get_map("glyph").unwrap();
+            let Value::YMap(layers) = gmap.get(&txn, "layers").unwrap() else {
+                panic!();
+            };
+            let Value::YMap(dmap) = layers.get(&txn, "d1").unwrap() else {
+                panic!();
+            };
+            crate::ydoc_path::yval_to_prelim_json(&txn, dmap.get(&txn, "nodePositionsById").unwrap())
+        };
+        assert_eq!(raw_after_err, raw_single);
+    }
+
+    #[test]
     fn ct9_rebase_migrates_pending_kerning_and_catalog_edits_and_prunes_retired_shards() {
         let core_doc = Doc::with_client_id(1);
         {
@@ -11963,6 +12152,61 @@ pub fn set_ypath(
         }
     }
     Ok(late_maps)
+}
+
+/// Batch-write `nodePositionsById` entries for a single drawing inside one `yrs` transaction.
+///
+/// Semantics match calling `set_ypath` on `["layers", drawing_id, "nodePositionsById", node_id]`
+/// for each `(node_id, value)` pair, resolving `layers -> drawing_id -> nodePositionsById` once.
+pub fn set_drawing_node_positions(
+    txn: &mut yrs::TransactionMut,
+    root: &yrs::MapRef,
+    drawing_id: &str,
+    entries: &[(String, JsonValue)],
+) -> Result<Vec<String>, String> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(YValue::YMap(layers_map)) = root.get(txn, "layers") else {
+        return Err(format!(
+            "MISSING_DRAWING:Cannot write layers.{drawing_id}.{DRAWING_NODE_POSITIONS_KEY}: drawing “{drawing_id}” is missing."
+        ));
+    };
+    let Some(YValue::YMap(drawing_map)) = layers_map.get(txn, drawing_id) else {
+        return Err(format!(
+            "MISSING_DRAWING:Cannot write layers.{drawing_id}.{DRAWING_NODE_POSITIONS_KEY}: drawing “{drawing_id}” is missing."
+        ));
+    };
+
+    // Validate all packed coordinates before mutating so a single transaction stays atomic.
+    let mut packed_entries: Vec<(&str, String)> = Vec::with_capacity(entries.len());
+    for (node_id, value) in entries {
+        let packed = match value {
+            JsonValue::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        crate::drawing_geometry::decode_packed_xy(&packed).map_err(|e| format!("TYPE:{e}"))?;
+        packed_entries.push((node_id.as_str(), packed));
+    }
+
+    let Some(YValue::YMap(pos_map)) = drawing_map.get(txn, DRAWING_NODE_POSITIONS_KEY) else {
+        return Err(
+            "MISSING_DRAWING:Cannot write a node position: the drawing has no node positions map."
+                .to_string(),
+        );
+    };
+
+    for (node_id, packed) in packed_entries {
+        let unchanged = matches!(
+            pos_map.get(txn, node_id),
+            Some(YValue::Any(Any::String(s))) if s.as_ref() == packed.as_str()
+        );
+        if !unchanged {
+            pos_map.insert(txn, node_id, packed);
+        }
+    }
+
+    Ok(Vec::new())
 }
 
 pub fn yval_to_prelim_json<T: yrs::ReadTxn>(txn: &T, v: YValue) -> JsonValue {

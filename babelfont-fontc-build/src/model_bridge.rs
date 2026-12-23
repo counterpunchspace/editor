@@ -6264,6 +6264,23 @@ pub fn yrs_map_set_path(
 }
 
 #[wasm_bindgen]
+pub fn yrs_drawing_set_node_positions(
+    handle: u32,
+    map_id: u32,
+    drawing_id: &str,
+    entries_json: &str,
+) -> Result<String, JsValue> {
+    let entries: Vec<(String, serde_json::Value)> = from_json_js(entries_json)?;
+    with_yrs_map_mut(handle, map_id, |txn, m| {
+        let late = counterpunch_core::ydoc_path::set_drawing_node_positions(
+            txn, m, drawing_id, &entries,
+        )
+        .map_err(err_to_js)?;
+        to_json_js(&late)
+    })
+}
+
+#[wasm_bindgen]
 pub fn ydoc_drawing_to_prelim_json(drawing_json: String) -> Result<String, JsValue> {
     let val: serde_json::Value = serde_json::from_str(&drawing_json).map_err(err_to_js)?;
     drop(drawing_json);

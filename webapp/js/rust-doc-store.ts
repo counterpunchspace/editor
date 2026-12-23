@@ -29,6 +29,12 @@ export type RustDocBackend = typeof webWasm & {
         glyphIdx: number,
         drawingId: string
     ): boolean;
+    yrs_drawing_set_node_positions?(
+        yrsHandle: number,
+        mapRefId: number,
+        drawingId: string,
+        entriesJson: string
+    ): unknown;
     doc_compute_drawing_fingerprint?(
         handle: number,
         glyphName: string,

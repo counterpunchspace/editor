@@ -66,6 +66,7 @@ import {
     drawingSnapshotTouchesCascade,
     entriesTouchMasterLocationOrTopology,
     entriesTouchMasters,
+    entriesTouchOnlyBackgroundDrawings,
     entryChangesGlyphListIdentity,
     flattenCommittedSemanticEntries,
     hasLocalLiveAdvancePreview,
@@ -91,6 +92,7 @@ export {
     changesComponentReferences,
     collectWorkerDrawingTargetsFromChangeLogEntries,
     committedEntriesTouchAxes,
+    entriesTouchOnlyBackgroundDrawings,
     isOverviewOutlineUnaffectedEntry,
     shouldInvalidateLayoutClosureForCommittedEntries,
     syncedEntriesTouchGlyphTopology
@@ -2388,10 +2390,12 @@ export async function refreshGlyphOverviewFromGlyphNames(
         // axis update accompanies glyph-specific changes).
         const glyphOverview = window.glyphOverviewInstance;
         if (typeof glyphOverview?.renderGlyphOutlines === 'function') {
-            await glyphOverview.renderGlyphOutlines(
-                glyphOverview.currentLocation ?? {},
-                { invalidateSharedOutlines: true }
-            );
+            void Promise.resolve(
+                glyphOverview.renderGlyphOutlines(
+                    glyphOverview.currentLocation ?? {},
+                    { invalidateSharedOutlines: true }
+                )
+            ).catch(() => undefined);
         }
     }
 }
@@ -2524,16 +2528,22 @@ export async function handleCommittedChangeRefresh(
         dependencies?.awaitWorkerSync ??
         (() => fontCompilation.awaitWorkerDocumentReadyForCompile());
     const changedGlyphNames = collectChangedGlyphNamesFromEntries(entries);
+    const isBackgroundOnlyCommit = entriesTouchOnlyBackgroundDrawings(
+        entries,
+        window.fontManager?.currentFont?.fontModel
+    );
     let postCommitUiRefreshed = false;
     const refreshPostCommitUi = async () => {
         if (postCommitUiRefreshed) return;
         postCommitUiRefreshed = true;
         if (committedEntriesTouchAxes(entries))
             await window.glyphCanvas?.axesManager?.updateAxesUI?.();
-        await refreshGlyphOverviewFromCommittedEntries(
-            entries,
-            changedGlyphNames
-        );
+        if (!isBackgroundOnlyCommit) {
+            await refreshGlyphOverviewFromCommittedEntries(
+                entries,
+                changedGlyphNames
+            );
+        }
         const filterManager = window.glyphOverviewFilterManager;
         if (typeof filterManager?.handleCommittedChangeEntries === 'function') {
             const queuedEntries = entries;
@@ -2573,9 +2583,9 @@ export async function handleCommittedChangeRefresh(
             ? readStampForOrigin(entries, 'remote')
             : (localCompileContext ??
               resolveLocalCommittedCompileContext(entries));
-        const willTriggerEditingCompile = !(
-            editType && NON_COMPILING_EDIT_TYPES.has(editType)
-        );
+        const willTriggerEditingCompile =
+            !isBackgroundOnlyCommit &&
+            !(editType && NON_COMPILING_EDIT_TYPES.has(editType));
         const acmStatus = window.autoCompileManager?.getStatus?.();
         const willImmediateCompilePaint =
             willTriggerEditingCompile &&
@@ -2615,6 +2625,7 @@ export async function handleCommittedChangeRefresh(
                       ?.findDrawingById?.(selectedDrawingId)
                 : null;
         const requiresBackgroundDrawingRefresh =
+            isBackgroundOnlyCommit ||
             selectedDrawing?.is_background === true ||
             (selectedDrawingId?.startsWith('background-') ?? false);
         const canParallelizeNonExact =
@@ -2623,7 +2634,9 @@ export async function handleCommittedChangeRefresh(
                 !requiresBackgroundDrawingRefresh &&
                 workerSyncAllowsPipeline);
         const earlyCompilePromise: Promise<void> | null =
-            canPipelineCompile && canParallelizeNonExact
+            !isBackgroundOnlyCommit &&
+            canPipelineCompile &&
+            canParallelizeNonExact
                 ? requestCompile(changeSource, editType)
                 : null;
         const localUndoRedoVisualSync =
@@ -2695,8 +2708,11 @@ export async function handleCommittedChangeRefresh(
         >[2];
         if (isRemote) {
             refreshOptions = {
-                skipDeferredCanvasRepaint: appliedIdleViewLock,
-                ...(isOutlineUnaffectedCommit || isUnrelatedGlyphOnlyCommit
+                skipDeferredCanvasRepaint:
+                    appliedIdleViewLock && !requiresBackgroundDrawingRefresh,
+                ...((!requiresBackgroundDrawingRefresh &&
+                    isOutlineUnaffectedCommit) ||
+                isUnrelatedGlyphOnlyCommit
                     ? { skipLayerDataFetch: true }
                     : {}),
                 preferExactDrawingDataRefresh: canPreferExactVisualRefresh,
@@ -2746,10 +2762,11 @@ export async function handleCommittedChangeRefresh(
                         .deferAdvanceRefreshUntilCommittedCanvas,
                 skipLayerDataFetch:
                     !window.glyphCanvas?.outlineEditor?.active ||
-                    localUndoRedoVisualSync!.skipLayerDataFetch ||
-                    isOutlineUnaffectedCommit ||
-                    isUnrelatedGlyphOnlyCommit ||
-                    isDirectLocalOutlineCommit,
+                    (!requiresBackgroundDrawingRefresh &&
+                        (localUndoRedoVisualSync!.skipLayerDataFetch ||
+                            isOutlineUnaffectedCommit ||
+                            isDirectLocalOutlineCommit)) ||
+                    isUnrelatedGlyphOnlyCommit,
                 preferExactDrawingDataRefresh: canPreferExactVisualRefresh,
                 ...(includeLiveAdvanceDeltas ? { liveAdvanceDeltas } : {})
             };
@@ -2799,23 +2816,29 @@ export async function handleCommittedChangeRefresh(
                 awaitCommittedWorkerCacheSettled(awaitWorkerSync);
             workerSettledPromise.catch(() => undefined);
             if (canPipelineCompile) {
-                const compilePromise =
-                    earlyCompilePromise ??
-                    requestCompile(changeSource, editType);
+                const compilePromise = isBackgroundOnlyCommit
+                    ? Promise.resolve()
+                    : (earlyCompilePromise ??
+                      requestCompile(changeSource, editType));
                 const canvasRefreshPromise = canRefreshBeforeWorkerSync
                     ? runCanvasRefresh({
                           beforeWorkerFetch: () => workerSettledPromise
                       })
                     : workerSettledPromise.then(() => runCanvasRefresh());
-                // PM-222: Keep overview/filter work off the compile-to-paint
-                // critical path; `finally` runs `refreshPostCommitUi()` right
-                // after compile, canvas refresh, and worker settlement finish.
-                await Promise.all([
-                    compilePromise,
-                    canvasRefreshPromise,
-                    workerSettledPromise
-                ]);
-                compileCompleted = true;
+                // PM-12 / PM-222: Keep overview/filter work off the
+                // compile-to-paint critical path, and don't stall
+                // committedChangeRefreshQueue on workerSettledPromise when a
+                // local pipelined refresh can run before worker sync.
+                if (origin === 'local' && canRefreshBeforeWorkerSync) {
+                    await Promise.all([compilePromise, canvasRefreshPromise]);
+                } else {
+                    await Promise.all([
+                        compilePromise,
+                        canvasRefreshPromise,
+                        workerSettledPromise
+                    ]);
+                }
+                compileCompleted = !isBackgroundOnlyCommit;
                 return;
             }
             const canvasRefreshPromise = runCanvasRefresh({
@@ -2832,6 +2855,10 @@ export async function handleCommittedChangeRefresh(
             } else {
                 await runCanvasRefresh();
             }
+        }
+        if (isBackgroundOnlyCommit) {
+            if (pendingCanvasRefresh) await pendingCanvasRefresh;
+            return;
         }
         if (
             !(await awaitCommittedEditingCompileReady(

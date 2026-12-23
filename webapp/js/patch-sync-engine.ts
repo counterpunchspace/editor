@@ -58,8 +58,10 @@ import {
     fromYType,
     toYType,
     setYPath,
+    setYDrawingNodePositionsBatch,
     deleteYPath,
     getYPath,
+    DRAWING_NODE_POSITIONS_KEY,
     normalizeValueForYDocWrite,
     INDEXED_MAP_KEYS,
     readLiveIndexedPairIds,
@@ -17966,9 +17968,69 @@ export class PatchSyncEngine {
                     doc,
                     documentId,
                     () => {
-                        for (const operation of geometryOps) {
-                            if (this._applyBufferedOperation(operation))
+                        const glyphRootMap = glyphIdForDoc
+                            ? doc.getMap('glyph')
+                            : null;
+                        for (let opIdx = 0; opIdx < geometryOps.length; ) {
+                            if (glyphRootMap && glyphIdForDoc) {
+                                const first =
+                                    this._extractGlyphNodePositionSetOp(
+                                        geometryOps[opIdx],
+                                        glyphIdForDoc
+                                    );
+                                if (first) {
+                                    let runEnd = opIdx + 1;
+                                    const pairs: Array<[string, unknown]> = [
+                                        [first.nodeId, first.value]
+                                    ];
+                                    while (runEnd < geometryOps.length) {
+                                        const next =
+                                            this._extractGlyphNodePositionSetOp(
+                                                geometryOps[runEnd],
+                                                glyphIdForDoc
+                                            );
+                                        if (
+                                            !next ||
+                                            next.drawingId !== first.drawingId
+                                        )
+                                            break;
+                                        pairs.push([next.nodeId, next.value]);
+                                        runEnd += 1;
+                                    }
+                                    if (pairs.length >= 2) {
+                                        let batched = false;
+                                        try {
+                                            batched =
+                                                setYDrawingNodePositionsBatch(
+                                                    glyphRootMap,
+                                                    first.drawingId,
+                                                    pairs
+                                                );
+                                        } catch {
+                                            batched = false;
+                                        }
+                                        if (batched) {
+                                            opIdx = runEnd;
+                                            continue;
+                                        }
+                                    }
+                                    for (let k = opIdx; k < runEnd; k++) {
+                                        if (
+                                            this._applyBufferedOperation(
+                                                geometryOps[k]
+                                            )
+                                        )
+                                            renewedGlyphOrder = true;
+                                    }
+                                    opIdx = runEnd;
+                                    continue;
+                                }
+                            }
+                            if (
+                                this._applyBufferedOperation(geometryOps[opIdx])
+                            )
                                 renewedGlyphOrder = true;
+                            opIdx += 1;
                         }
                         if (stampRevision && glyphIdForDoc) {
                             const sync = doc.getMap(GLYPH_SYNC_MAP_KEY);
@@ -18521,6 +18583,46 @@ export class PatchSyncEngine {
                 }
             });
         }
+    }
+    private _extractGlyphNodePositionSetOp(
+        operation: TransactionBufferedOperation,
+        expectedGlyphId: string
+    ): { drawingId: string; nodeId: string; value: unknown } | null {
+        if (
+            operation.op !== 'set' ||
+            (operation.applyMode && operation.applyMode !== 'default')
+        )
+            return null;
+        const applyPath = this._toYDocPath(
+            operation.applyPath ?? operation.path
+        );
+        let drawingId: string | null = null;
+        let nodeId: string | null = null;
+        if (
+            applyPath.length === 6 &&
+            applyPath[0] === 'glyphs' &&
+            applyPath[2] === 'layers' &&
+            applyPath[4] === DRAWING_NODE_POSITIONS_KEY
+        ) {
+            if (this._glyphIdByName.get(String(applyPath[1])) !== expectedGlyphId)
+                return null;
+            drawingId = String(applyPath[3]);
+            nodeId = String(applyPath[5]);
+        } else if (
+            applyPath.length === 4 &&
+            applyPath[0] === 'layers' &&
+            applyPath[2] === DRAWING_NODE_POSITIONS_KEY
+        ) {
+            drawingId = String(applyPath[1]);
+            nodeId = String(applyPath[3]);
+        } else {
+            return null;
+        }
+        const value =
+            operation.applyNewValue === undefined
+                ? operation.newValue
+                : operation.applyNewValue;
+        return { drawingId, nodeId, value };
     }
     private _applyBufferedOperation(
         operation: TransactionBufferedOperation
