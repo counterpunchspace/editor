@@ -6501,7 +6501,7 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     snapshot = await checkAll(
                         `after Phase 1 interleaved counterpunch-py edit at step ${step}`,
-                        { convergeTimeout: 120000 }
+                        { expectChange: true, convergeTimeout: 120000 }
                     );
                     pyPeerNeedsFullPull = false;
                     const pyChanged = changedKeys(pyBefore, flatten(snapshot));
