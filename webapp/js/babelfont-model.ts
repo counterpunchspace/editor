@@ -1891,13 +1891,34 @@ function recordAndMarkDirty(
 function applyRustDrawingCascadeDiffResult(
     owner: ModelBase,
     font: Font | null | undefined,
-    res: { mutated: string[]; diffs: RustCascadeLayerDiff[] }
+    res: { mutated: string[]; diffs: RustCascadeLayerDiff[] },
+    transactionLabel?: string,
+    transactionKind?: string
 ): void {
     if (res.mutated.length === 0 || !font) return;
     font._invalidateLayoutCachesForGlyphs(res.mutated);
     if (isModelTrackChangesEnabled(owner)) {
-        try {
+        const recordDiffs = (): void => {
             font._recordRustCascadeDiffs(res.diffs);
+        };
+        try {
+            const bridge = getPatchSyncEngine();
+            if (
+                transactionLabel &&
+                bridge &&
+                !bridge.inTransaction &&
+                typeof bridge.beginTransaction === 'function'
+            ) {
+                withBridgeTransaction(
+                    transactionLabel,
+                    transactionKind ?? 'model-edit',
+                    null,
+                    recordDiffs,
+                    owner
+                );
+            } else {
+                recordDiffs();
+            }
         } catch (err) {
             font._rollbackRustCascadeDiffs(res.diffs);
             font._invalidateLayoutCachesForGlyphs(res.mutated);
@@ -5994,7 +6015,13 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
                 0
             );
             if (res) {
-                applyRustDrawingCascadeDiffResult(this, font, res);
+                applyRustDrawingCascadeDiffResult(
+                    this,
+                    font,
+                    res,
+                    'Move anchor',
+                    'anchor'
+                );
                 return;
             }
         }
@@ -7868,7 +7895,13 @@ export class Drawing extends ArrayElementBase {
                 0
             );
             if (res) {
-                applyRustDrawingCascadeDiffResult(this, this.getFont(), res);
+                applyRustDrawingCascadeDiffResult(
+                    this,
+                    this.getFont(),
+                    res,
+                    'Set width',
+                    'sidebearing'
+                );
                 return;
             }
         }
