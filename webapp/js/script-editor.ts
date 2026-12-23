@@ -93,6 +93,7 @@ export function configurePythonAceEditor(
         'hidden'
     )}`;
 
+    const INITIAL_SCRIPT_TEMPLATE = '# Write your Python script here...\n';
     const GENERAL_SCRIPT_TEMPLATE = '# New Python script\n';
     const GLYPH_FILTER_TEMPLATE = createGlyphFilterTemplate();
 
@@ -366,7 +367,7 @@ export function configurePythonAceEditor(
         // Load saved script from localStorage
         const savedScript =
             localStorage.getItem(SCRIPT_CONTENT_STORAGE_KEY) ||
-            '# Write your Python script here...\n';
+            INITIAL_SCRIPT_TEMPLATE;
         const restoredSavedContent = localStorage.getItem(
             SCRIPT_SAVED_CONTENT_STORAGE_KEY
         );
@@ -409,7 +410,14 @@ export function configurePythonAceEditor(
                 !window.matchMedia('(prefers-color-scheme: dark)').matches);
         configurePythonAceEditor(editor, isLight);
         editor.setValue(savedScript, -1); // -1 moves cursor to start
-        savedContent = restoredSavedContent ?? savedScript;
+        const isDefaultUntitledTemplate =
+            savedScript === INITIAL_SCRIPT_TEMPLATE ||
+            savedScript === GENERAL_SCRIPT_TEMPLATE;
+        savedContent =
+            restoredSavedContent ??
+            (currentFilePath || isDefaultUntitledTemplate
+                ? savedScript
+                : INITIAL_SCRIPT_TEMPLATE);
 
         // Ace lives on the module-local `editor` and is exposed only via
         // window.scriptEditor.editor. Do not assign Ace to window.scriptEditor —
@@ -460,12 +468,7 @@ export function configurePythonAceEditor(
             updateRunButtonState();
         });
 
-        const hasPersistedSavedBaseline = restoredSavedContent !== null;
-        const initialModified = currentFilePath
-            ? savedScript !== savedContent
-            : hasPersistedSavedBaseline
-              ? savedScript !== savedContent
-              : savedScript !== GENERAL_SCRIPT_TEMPLATE;
+        const initialModified = savedScript !== savedContent;
 
         setModified(initialModified);
         updateRunButtonState();
