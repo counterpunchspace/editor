@@ -1626,7 +1626,11 @@ pub fn build_new_glyph_in_layer(
         .stations()
         .iter()
         .map(|s| babelfont::Layer {
-            id: Some(crate::handles::generate_stable_id()),
+            id: Some(if s.id.is_empty() {
+                crate::handles::generate_stable_id()
+            } else {
+                s.id.clone()
+            }),
             width: 500.0,
             master: babelfont::LayerType::DefaultForMaster(s.id.clone()),
             ..Default::default()

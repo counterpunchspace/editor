@@ -428,12 +428,10 @@ class PyodideJSBackend:
         )
 
     def close(self) -> None:
-        close_fn = getattr(self._js_font, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:
-                pass
+        # PyodideJSBackend borrows a live JS Font owned by the browser editor
+        # (e.g. window.currentFontModel). Never close its RustDocStore handle
+        # when a Python wrapper is garbage-collected or exited.
+        return
 
     # ── Station mutations ────────────────────────────────────────────────────
 

@@ -5904,6 +5904,19 @@ pub fn core_remap_pen_points_to_skeleton(
     .map_err(err_to_js)
 }
 
+fn ensure_glyph_json_resting_layer_arrays(val: &mut serde_json::Value) {
+    if let Some(layers) = val.get_mut("layers").and_then(|v| v.as_array_mut()) {
+        for layer in layers {
+            if let Some(obj) = layer.as_object_mut() {
+                obj.entry("shapes".to_string())
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                obj.entry("anchors".to_string())
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            }
+        }
+    }
+}
+
 #[wasm_bindgen]
 pub fn doc_build_new_glyph_json(
     handle: u32,
@@ -5924,7 +5937,9 @@ pub fn doc_build_new_glyph_json(
             })
             .map_err(err_to_js)?
             .map_err(err_to_js)?;
-        serde_json::to_string(&glyph).map_err(err_to_js)
+        let mut val = serde_json::to_value(&glyph).map_err(err_to_js)?;
+        ensure_glyph_json_resting_layer_arrays(&mut val);
+        serde_json::to_string(&val).map_err(err_to_js)
     })
 }
 
@@ -5945,9 +5960,11 @@ pub fn doc_build_duplicated_glyph_json(
             })
             .map_err(err_to_js)?
             .map_err(err_to_js)?;
+        let mut glyph_val = serde_json::to_value(&glyph).map_err(err_to_js)?;
+        ensure_glyph_json_resting_layer_arrays(&mut glyph_val);
         serde_json::to_string(&serde_json::json!({
             "insertIndex": insert_index,
-            "glyph": glyph,
+            "glyph": glyph_val,
         }))
         .map_err(err_to_js)
     })
