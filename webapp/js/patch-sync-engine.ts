@@ -18279,13 +18279,61 @@ export class PatchSyncEngine {
             } else releaseCatalogDefer();
         }
         if (!this._isApplyingRemote) {
-            // The commit reads back what it just wrote.
-            this._withGlyphModelRebuild(
-                'read-back',
-                null,
-                () => this._syncRemoteJsonFromYDoc(changeLogEntries),
-                { silent: true }
-            );
+            // PM-14: Pure local leaf coordinate/anchor/width commits have
+            // already mutated the live RustDoc/babelfontData in place before
+            // recording the ops, so reading the entire drawing back out of
+            // Y.Doc -> JSON -> RustDoc is redundant (and caused 20-35ms
+            // commitSync spikes on large drawings like multi-contour transforms).
+            const isPureLocalLeafReadBack =
+                glyphNameRemaps.length === 0 &&
+                effectiveOperations.length > 0 &&
+                effectiveOperations.every((op) => {
+                    if (op.op !== 'set') return false;
+                    const p = op.path;
+                    if (
+                        p[0] === GLYPH_REVISIONS_KEY ||
+                        p[0] === FONT_DEPS_ENTRY_PATH
+                    )
+                        return true;
+                    if (p[0] !== 'glyphs' || p[2] !== 'layers') return false;
+                    if (p.length === 6 && p[4] === 'nodePositionsById')
+                        return true;
+                    if (
+                        p.length === 7 &&
+                        p[4] === 'anchors' &&
+                        (p[6] === 'x' || p[6] === 'y')
+                    )
+                        return true;
+                    return false;
+                }) &&
+                changeLogEntries.every((entry) => {
+                    if (entry.op !== 'set') return false;
+                    const p = this._getPathSegments(String(entry.path || ''));
+                    if (
+                        p[0] === GLYPH_REVISIONS_KEY ||
+                        p[0] === FONT_DEPS_ENTRY_PATH
+                    )
+                        return true;
+                    if (p[0] !== 'glyphs' || p[2] !== 'layers') return false;
+                    if (p.length === 6 && p[4] === 'nodePositionsById')
+                        return true;
+                    if (
+                        p.length === 7 &&
+                        p[4] === 'anchors' &&
+                        (p[6] === 'x' || p[6] === 'y')
+                    )
+                        return true;
+                    return false;
+                });
+            if (!isPureLocalLeafReadBack) {
+                // The commit reads back what it just wrote.
+                this._withGlyphModelRebuild(
+                    'read-back',
+                    null,
+                    () => this._syncRemoteJsonFromYDoc(changeLogEntries),
+                    { silent: true }
+                );
+            }
         }
         this._flushDestroyedGlyphDocs();
         const isPassiveMetadataCommit =
