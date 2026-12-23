@@ -397,6 +397,35 @@ impl CloudRoomState {
             };
             if let Some(obj) = g.as_object_mut() {
                 obj.insert("id".to_string(), JsonValue::String(gid.clone()));
+                // babelfont::Layer omits `master` during serialization when it is
+                // LayerType::FreeFloating (default); restore it before RESTING_WRITE.
+                if let Some(layers_val) = obj.get_mut("layers") {
+                    let normalize_layer = |layer: &mut JsonValue| {
+                        if let Some(lobj) = layer.as_object_mut() {
+                            if !lobj.contains_key("master")
+                                || matches!(lobj.get("master"), Some(JsonValue::Null))
+                            {
+                                lobj.insert(
+                                    "master".to_string(),
+                                    serde_json::json!({ "type": "FreeFloating" }),
+                                );
+                            }
+                        }
+                    };
+                    match layers_val {
+                        JsonValue::Array(arr) => {
+                            for layer in arr.iter_mut() {
+                                normalize_layer(layer);
+                            }
+                        }
+                        JsonValue::Object(map) => {
+                            for layer in map.values_mut() {
+                                normalize_layer(layer);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             if !name.is_empty() {
                 id_by_name.insert(name.clone(), gid.clone());
