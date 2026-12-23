@@ -1114,10 +1114,24 @@ def main() -> int:
                         progress=_on_progress,
                     )
                     traffic_diff = fault_injector.diff_traffic(traffic_before)
+                    asset_id = (
+                        str(saved["asset_id"])
+                        if isinstance(saved, dict)
+                        else str(saved)
+                    )
+                    shard_count = (
+                        int(saved.get("shard_count", 0))
+                        if isinstance(saved, dict)
+                        else int(
+                            progress_ticks[-1]["total"]
+                            if progress_ticks
+                            else 0
+                        )
+                    )
                     resp = {
                         "ok": True,
-                        "assetId": str(saved["asset_id"]),
-                        "shardCount": int(saved.get("shard_count", 0)),
+                        "assetId": asset_id,
+                        "shardCount": shard_count,
                         "progressTickCount": len(progress_ticks),
                         "traffic": traffic_diff,
                     }
