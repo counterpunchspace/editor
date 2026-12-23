@@ -1903,7 +1903,17 @@ function applyRustDrawingCascadeDiffResult(
         };
         try {
             const bridge = getPatchSyncEngine();
+            const totalOps = res.diffs.reduce(
+                (acc, d) =>
+                    acc +
+                    (d.oldWidth !== null && d.newWidth !== null ? 1 : 0) +
+                    d.compDiffs.length +
+                    d.nodeDiffs.length +
+                    d.anchorDiffs.length,
+                0
+            );
             if (
+                totalOps > 1 &&
                 transactionLabel &&
                 bridge &&
                 !bridge.inTransaction &&
