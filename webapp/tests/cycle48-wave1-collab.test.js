@@ -411,19 +411,10 @@ describe('Cycle 48 Wave 1 — Collab, Sparse & Memory-Leak fixes', () => {
             const origDocFp = backend.doc_compute_drawing_fingerprint;
 
             try {
+                // Topology mismatch short-circuits to true without calling toJSON()
                 backend.doc_compute_drawing_fingerprint = jest.fn(
                     () => 'same-fp'
                 );
-                backend.yrs_map_drawing_fingerprint = jest.fn(() => 'same-fp');
-
-                expect(
-                    engine.livePreviewDrawingDiffers({
-                        glyphName: 'g0',
-                        layerId: 'M1'
-                    })
-                ).toBe(false);
-                expect(toJsonSpy).not.toHaveBeenCalled();
-
                 backend.yrs_map_drawing_fingerprint = jest.fn(() => 'other-fp');
                 expect(
                     engine.livePreviewDrawingDiffers({
@@ -433,6 +424,16 @@ describe('Cycle 48 Wave 1 — Collab, Sparse & Memory-Leak fixes', () => {
                 ).toBe(true);
                 expect(toJsonSpy).not.toHaveBeenCalled();
 
+                // Matching topology still checks canonical content (transforms/coords/width)
+                backend.yrs_map_drawing_fingerprint = jest.fn(() => 'same-fp');
+                expect(
+                    engine.livePreviewDrawingDiffers({
+                        glyphName: 'g0',
+                        layerId: 'M1'
+                    })
+                ).toBe(false);
+                expect(toJsonSpy).toHaveBeenCalledTimes(1);
+
                 // Fallback when yrs_map_drawing_fingerprint is absent
                 delete backend.yrs_map_drawing_fingerprint;
                 expect(
@@ -441,7 +442,7 @@ describe('Cycle 48 Wave 1 — Collab, Sparse & Memory-Leak fixes', () => {
                         layerId: 'M1'
                     })
                 ).toBe(false);
-                expect(toJsonSpy).toHaveBeenCalledTimes(1);
+                expect(toJsonSpy).toHaveBeenCalledTimes(2);
             } finally {
                 toJsonSpy.mockRestore();
                 window.fontManager = prevFontManager;

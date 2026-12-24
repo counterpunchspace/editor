@@ -17014,6 +17014,11 @@ export class PatchSyncEngine {
                 )
                     continue;
                 if (!knownDiffering) {
+                    // Topology-only Rust fingerprint: a mismatch proves the
+                    // drawing differs without calling `toJSON()`, but a match
+                    // only proves equal topology (coordinates, transforms, and
+                    // width can still differ) so fall through to the canonical
+                    // content fingerprint.
                     const directModelFp = computeRustDocDrawingFingerprint(
                         (fontModel as Unsafe).docHandle ??
                             (modelDrawing as Unsafe)._data ??
@@ -17025,9 +17030,11 @@ export class PatchSyncEngine {
                         directModelFp !== null
                             ? computeYDrawingFingerprint(drawingMap)
                             : null;
-                    if (directModelFp !== null && directYFp !== null) {
-                        if (directModelFp === directYFp) continue;
-                    } else {
+                    const topologyDiffers =
+                        directModelFp !== null &&
+                        directYFp !== null &&
+                        directModelFp !== directYFp;
+                    if (!topologyDiffers) {
                         const recordForFp = (
                             typeof modelDrawing.toJSON === 'function'
                                 ? modelDrawing.toJSON()
@@ -17165,7 +17172,9 @@ export class PatchSyncEngine {
             if (!(drawingMap instanceof Y.Map)) return false;
             if (directModelFp !== null) {
                 const directYFp = computeYDrawingFingerprint(drawingMap);
-                if (directYFp !== null) return directModelFp !== directYFp;
+                if (directYFp !== null && directModelFp !== directYFp) {
+                    return true;
+                }
             }
             return (
                 getModelFp() !==

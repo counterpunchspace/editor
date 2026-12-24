@@ -327,17 +327,18 @@ describe('Cycle 48 Wave 1 — App, Overview < 100ms Peak, JSON Purge & OpenType 
     });
 
     describe('PM-18: JSON Purge', () => {
-        test('getGlyphNamesByLengthDesc and _getGlyphNameSet read glyphNames without walking _doc().glyphs', () => {
+        test('getGlyphNamesByLengthDesc and _getGlyphNameSet read getResidentGlyphNames without walking _doc().glyphs', () => {
             jest.resetModules();
             const { Font } = require('../js/babelfont-model');
 
             const fakeFont = Object.create(Font.prototype);
             fakeFont._glyphNamesByLengthDesc = null;
             fakeFont._glyphNameSet = null;
-            Object.defineProperty(fakeFont, 'glyphNames', {
-                get: jest.fn(() => ['A', 'Aacute', 'fi']),
-                configurable: true
-            });
+            fakeFont.getResidentGlyphNames = jest.fn(() => [
+                'A',
+                'Aacute',
+                'fi'
+            ]);
             fakeFont._doc = jest.fn(() => {
                 throw new Error('Should not walk _doc().glyphs');
             });

@@ -2455,7 +2455,7 @@ async function refreshGlyphOverviewFromCommittedEntries(
                 | null
                 | undefined;
             const hydratedGlyphNames = fontJson?.glyphCatalog
-                ? window.currentFontModel?.glyphNames
+                ? window.currentFontModel?.getResidentGlyphNames?.()
                 : undefined;
             const glyphs = listOverviewGlyphRecords(
                 hydratedGlyphNames

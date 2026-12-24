@@ -108,6 +108,17 @@ describe('state-sync variation initialization', () => {
             featuresSection: null,
             syncFeatureButtonEnabledClasses: jest.fn(),
             updateFeatureResetButton: jest.fn(),
+            applyFeatureOverrides: jest.fn((overrides) => {
+                let changed = false;
+                for (const [tag, enabled] of Object.entries(overrides)) {
+                    if (featuresManager.featureSettings[tag] !== enabled) {
+                        featuresManager.featureSettings[tag] = enabled;
+                        changed = true;
+                    }
+                }
+                return changed;
+            }),
+            setLanguageFromUrlParam: jest.fn(() => false),
             call: jest.fn()
         };
 
@@ -116,7 +127,8 @@ describe('state-sync variation initialization', () => {
             featuresManager
         };
         window.stateManager = {
-            editor_opentype_features_in_subset: { dlig: true },
+            editor_opentype_feature_overrides: { dlig: true },
+            editor_opentype_language: '',
             editor_variation_location: {},
             enableUrlSync: jest.fn()
         };
@@ -128,6 +140,9 @@ describe('state-sync variation initialization', () => {
 
         enableSync();
 
+        expect(featuresManager.applyFeatureOverrides).toHaveBeenCalledWith({
+            dlig: true
+        });
         expect(featuresManager.featureSettings.dlig).toBe(true);
         expect(featuresManager.call).toHaveBeenCalledWith('change');
         expect(window.stateManager.enableUrlSync).toHaveBeenCalled();
@@ -140,6 +155,17 @@ describe('state-sync variation initialization', () => {
             featureSettings: { dlig: false },
             syncFeatureButtonEnabledClasses: jest.fn(),
             updateFeatureResetButton: jest.fn(),
+            applyFeatureOverrides: jest.fn((overrides) => {
+                let changed = false;
+                for (const [tag, enabled] of Object.entries(overrides)) {
+                    if (featuresManager.featureSettings[tag] !== enabled) {
+                        featuresManager.featureSettings[tag] = enabled;
+                        changed = true;
+                    }
+                }
+                return changed;
+            }),
+            setLanguageFromUrlParam: jest.fn(() => false),
             call: jest.fn()
         };
 
@@ -149,7 +175,8 @@ describe('state-sync variation initialization', () => {
             outlineEditor: { active: true }
         };
         window.stateManager = {
-            editor_opentype_features_in_subset: { dlig: true },
+            editor_opentype_feature_overrides: { dlig: true },
+            editor_opentype_language: '',
             editor_variation_location: {},
             enableUrlSync: jest.fn()
         };
@@ -161,6 +188,9 @@ describe('state-sync variation initialization', () => {
 
         enableSync();
 
+        expect(featuresManager.applyFeatureOverrides).toHaveBeenCalledWith({
+            dlig: true
+        });
         expect(featuresManager.featureSettings.dlig).toBe(true);
         expect(featuresManager.call).not.toHaveBeenCalled();
         expect(window.stateManager.enableUrlSync).toHaveBeenCalled();

@@ -12939,7 +12939,7 @@ export class Font extends ModelBase {
      * Resident glyph names in font order, read directly from RustDocStore
      * without materializing JS `Glyph` wrapper objects or walking Proxies.
      */
-    get glyphNames(): string[] {
+    public getResidentGlyphNames(): string[] {
         return this._readResidentGlyphNames();
     }
     private _readResidentGlyphNames(): string[] {
@@ -13728,7 +13728,7 @@ export class Font extends ModelBase {
      */
     getGlyphNamesByLengthDesc(): string[] {
         if (!this._glyphNamesByLengthDesc) {
-            const names = this.glyphNames.filter(Boolean);
+            const names = this.getResidentGlyphNames().filter(Boolean);
             names.sort((a, b) => b.length - a.length);
             this._glyphNamesByLengthDesc = names;
         }
@@ -13738,7 +13738,7 @@ export class Font extends ModelBase {
     _getGlyphNameSet(): ReadonlySet<string> {
         if (!this._glyphNameSet) {
             const names = new Set<string>();
-            for (const name of this.glyphNames) {
+            for (const name of this.getResidentGlyphNames()) {
                 if (name) names.add(name);
             }
             this._glyphNameSet = names;

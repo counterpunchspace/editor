@@ -2951,6 +2951,7 @@ export class CloudPlugin extends FilesystemPlugin {
             null;
         let reusedSessionCredentials = false;
         const loadedNames: string[] = [];
+        const newlyHydratedIds = new Set<string>();
         // Glyphs whose hydrate named no log id; one trace after the run.
         const loadedWithoutLogId: string[] = [];
         // Glyphs deleted while the hydrate ran; nothing was made for them.
@@ -3120,6 +3121,7 @@ export class CloudPlugin extends FilesystemPlugin {
                             }
                             if (bytes)
                                 relayBatch.push({ documentId, update: bytes });
+                            newlyHydratedIds.add(glyphId);
                             const name = idToName.get(glyphId);
                             if (name) loadedNames.push(name);
                         }
@@ -3294,7 +3296,8 @@ export class CloudPlugin extends FilesystemPlugin {
             if (
                 isCurrent() &&
                 typeof bridge.glyphHasCatchUpRevision === 'function' &&
-                typeof bridge.hasResidentGlyphDocument === 'function'
+                typeof bridge.hasResidentGlyphDocument === 'function' &&
+                (newlyHydratedIds.size > 0 || this._seenGlyphRevisions.size > 0)
             ) {
                 const candidateIds = [
                     ...new Set([
@@ -3309,8 +3312,10 @@ export class CloudPlugin extends FilesystemPlugin {
                     const documentId = glyphDocumentId(glyphId);
                     if (!bridge.hasResidentGlyphDocument(documentId)) continue;
                     const rev =
-                        resolveHydrateGlyphRevision(glyphId) ??
-                        this._seenGlyphRevisions.get(glyphId);
+                        newlyHydratedIds.size > 0
+                            ? (resolveHydrateGlyphRevision(glyphId) ??
+                              this._seenGlyphRevisions.get(glyphId))
+                            : this._seenGlyphRevisions.get(glyphId);
                     if (!rev) continue;
                     if (
                         bridge.glyphHasCatchUpRevision(documentId, rev) !== true

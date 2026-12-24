@@ -218,7 +218,7 @@ describe('Cycle 44 — L1 glyph-delete peak pass', () => {
                 })
             ).toBe(true);
 
-            // Glyph-add + glyphOrder must still bump
+            // PM-17: Local pure glyph-add + glyphOrder with 0 unloaded component refs skips bump
             expect(
                 shouldBumpSparseTopologyVersionForWorkerUpdate({
                     bridge,
@@ -231,6 +231,54 @@ describe('Cycle 44 — L1 glyph-delete peak pass', () => {
                     glyphRenamesLength: 0,
                     hasTopologyNonGlyphHint: true,
                     origin: 'local',
+                    nonGlyphChangeHints: ['top-level:glyphOrder']
+                })
+            ).toBe(false);
+
+            // Local glyph-add with an unloaded component ref must still bump
+            expect(
+                shouldBumpSparseTopologyVersionForWorkerUpdate({
+                    bridge,
+                    documentId: 'font-core',
+                    changeLogEntries: [
+                        {
+                            path: 'glyphs.bar',
+                            op: 'add',
+                            newValue: {
+                                name: 'bar',
+                                layers: [
+                                    {
+                                        id: 'M1',
+                                        shapes: [
+                                            { Component: { reference: 'missing' } }
+                                        ]
+                                    }
+                                ]
+                            }
+                        },
+                        { path: 'glyphOrder', op: 'set' }
+                    ],
+                    invalidateLayoutClosure: false,
+                    glyphRenamesLength: 0,
+                    hasTopologyNonGlyphHint: true,
+                    origin: 'local',
+                    nonGlyphChangeHints: ['top-level:glyphOrder']
+                })
+            ).toBe(true);
+
+            // Remote glyph-add + glyphOrder must still bump
+            expect(
+                shouldBumpSparseTopologyVersionForWorkerUpdate({
+                    bridge,
+                    documentId: 'font-core',
+                    changeLogEntries: [
+                        { path: 'glyphs.bar', op: 'add' },
+                        { path: 'glyphOrder', op: 'set' }
+                    ],
+                    invalidateLayoutClosure: false,
+                    glyphRenamesLength: 0,
+                    hasTopologyNonGlyphHint: true,
+                    origin: 'remote',
                     nonGlyphChangeHints: ['top-level:glyphOrder']
                 })
             ).toBe(true);
