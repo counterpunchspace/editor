@@ -262,7 +262,11 @@ import {
     getSidebearingTransactionLabel,
     type SidebearingSide
 } from './sidebearing-utils';
-import { translateDrawingContentsX } from './x-translation-utils';
+import {
+    cloneShapesWithXOffset,
+    isWorkingCopyWithOffsetApplied,
+    translateDrawingContentsX
+} from './x-translation-utils';
 
 const console = new Logger('BabelfontModel');
 
@@ -4737,9 +4741,26 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         return this.withDrawingFingerprintChangeEvent(() => {
             const nodeArray = this.getMutableNodeArray();
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
+            const pathParent = this.parent();
+            const drawingForOffset =
+                pathParent instanceof Drawing
+                    ? pathParent
+                    : pathParent instanceof Shape &&
+                        pathParent.parent() instanceof Drawing
+                      ? (pathParent.parent() as Drawing)
+                      : null;
+            const drawingOffset = drawingForOffset
+                ? drawingForOffset.offset
+                : 0;
+            const storedX =
+                drawingOffset !== 0
+                    ? x - drawingOffset === 0
+                        ? 0
+                        : x - drawingOffset
+                    : x;
             const nodeData: Babelfont.Node = {
                 id: generateStableId(),
-                x,
+                x: storedX,
                 y,
                 nodetype
             };
@@ -5458,8 +5479,14 @@ function componentShapeResolver(
         }
         if (!drawing) drawing = componentGlyph.drawings[0];
         if (!drawing) return null;
+        const rawShapes = drawing.toJSON()?.shapes;
+        const drawingOffset = drawing.offset;
+        const shapes =
+            drawingOffset !== 0 && Array.isArray(rawShapes)
+                ? cloneShapesWithXOffset(rawShapes, drawingOffset)
+                : rawShapes;
         return {
-            shapes: drawing.toJSON()?.shapes,
+            shapes,
             resolve: componentShapeResolver(drawing, fontModel, stationId)
         };
     };
@@ -5736,10 +5763,16 @@ export class Component extends SelectableArrayElementBase<
         const raw = this._getLiveProp(
             'transform'
         ) as Babelfont.DecomposedAffine;
-        if (!raw || typeof raw !== 'object' || !this.automaticAlignment) {
+        if (!raw || typeof raw !== 'object') {
             return raw;
         }
         const comp = this;
+        const getOffset = (): number =>
+            getDrawingForSelectableObject(comp)?.offset ?? 0;
+        const initialOffset = getOffset();
+        if (!this.automaticAlignment && initialOffset === 0) {
+            return raw;
+        }
         const guardTranslation = () => {
             if (!comp.automaticAlignment) return;
             const glyphName =
@@ -5749,12 +5782,87 @@ export class Component extends SelectableArrayElementBase<
                 `Cannot manually move automatically aligned component “${comp.reference}”${inGlyph}. Move the matching anchor on the base or mark glyph instead, or set component.automaticAlignment = false first.`
             );
         };
+        if (Array.isArray(raw)) {
+            return new Proxy(raw, {
+                get(target, prop, receiver) {
+                    if (prop === Symbol.iterator) {
+                        return function* () {
+                            const len =
+                                Number(
+                                    Reflect.get(target, 'length', receiver)
+                                ) || 0;
+                            for (let i = 0; i < len; i++) {
+                                yield Reflect.get(
+                                    receiver,
+                                    String(i),
+                                    receiver
+                                );
+                            }
+                        };
+                    }
+                    const value = Reflect.get(target, prop, receiver);
+                    if (prop === '4' && typeof value === 'number') {
+                        const off = getOffset();
+                        if (off !== 0) {
+                            const display = value + off;
+                            return display === 0 ? 0 : display;
+                        }
+                    }
+                    return value;
+                },
+                set(target, prop, value, receiver) {
+                    assertModelMutationAllowed();
+                    if (prop === '4' || prop === '5' || prop === 'length') {
+                        guardTranslation();
+                    }
+                    if (prop === '4' && typeof value === 'number') {
+                        const off = getOffset();
+                        if (off !== 0) {
+                            const stored = value - off;
+                            return Reflect.set(
+                                target,
+                                prop,
+                                stored === 0 ? 0 : stored,
+                                receiver
+                            );
+                        }
+                    }
+                    return Reflect.set(target, prop, value, receiver);
+                }
+            }) as unknown as Babelfont.DecomposedAffine;
+        }
         return new Proxy(raw, {
             get(target, prop, receiver) {
                 if (prop === 'translation') {
                     const tr = Reflect.get(target, prop, receiver);
                     if (Array.isArray(tr)) {
                         return new Proxy(tr, {
+                            get(t, idx, rec) {
+                                if (idx === Symbol.iterator) {
+                                    return function* () {
+                                        const len =
+                                            Number(
+                                                Reflect.get(t, 'length', rec)
+                                            ) || 0;
+                                        for (let i = 0; i < len; i++) {
+                                            yield Reflect.get(
+                                                rec,
+                                                String(i),
+                                                rec
+                                            );
+                                        }
+                                    };
+                                }
+                                const val = Reflect.get(t, idx, rec);
+                                if (idx === '0' && typeof val === 'number') {
+                                    const off = getOffset();
+                                    if (off !== 0) {
+                                        const display = val + off;
+                                        return display === 0 ? 0 : display;
+                                    }
+                                }
+                                return val;
+                            },
                             set(t, idx, val, rec) {
                                 assertModelMutationAllowed();
                                 if (
@@ -5763,6 +5871,18 @@ export class Component extends SelectableArrayElementBase<
                                     idx === 'length'
                                 ) {
                                     guardTranslation();
+                                }
+                                if (idx === '0' && typeof val === 'number') {
+                                    const off = getOffset();
+                                    if (off !== 0) {
+                                        const stored = val - off;
+                                        return Reflect.set(
+                                            t,
+                                            idx,
+                                            stored === 0 ? 0 : stored,
+                                            rec
+                                        );
+                                    }
                                 }
                                 return Reflect.set(t, idx, val, rec);
                             }
@@ -5776,6 +5896,15 @@ export class Component extends SelectableArrayElementBase<
                 assertModelMutationAllowed();
                 if (prop === 'translation') {
                     guardTranslation();
+                    const off = getOffset();
+                    if (off !== 0 && Array.isArray(value)) {
+                        const tx = (value[0] ?? 0) - off;
+                        const storedTuple: [number, number] = [
+                            tx === 0 ? 0 : tx,
+                            value[1] ?? 0
+                        ];
+                        return Reflect.set(target, prop, storedTuple, receiver);
+                    }
                 }
                 return Reflect.set(target, prop, value, receiver);
             }
@@ -5783,11 +5912,31 @@ export class Component extends SelectableArrayElementBase<
     }
     set transform(value: Babelfont.DecomposedAffine) {
         assertModelMutationAllowed();
+        const drawing = getDrawingForSelectableObject(this);
+        const drawingOffset = drawing ? drawing.offset : 0;
+        let storedValue: Babelfont.DecomposedAffine = value;
+        if (drawingOffset !== 0 && value && typeof value === 'object') {
+            if (Array.isArray(value)) {
+                const next = value.slice();
+                if (next.length >= 6 && typeof next[4] === 'number') {
+                    const tx = next[4] - drawingOffset;
+                    next[4] = tx === 0 ? 0 : tx;
+                }
+                storedValue = next as unknown as Babelfont.DecomposedAffine;
+            } else {
+                const tx = (value.translation?.[0] ?? 0) - drawingOffset;
+                const ty = value.translation?.[1] ?? 0;
+                storedValue = {
+                    ...value,
+                    translation: [tx === 0 ? 0 : tx, ty]
+                };
+            }
+        }
         if (this.automaticAlignment) {
             const current = this._getLiveProp('transform') as
                 Babelfont.DecomposedAffine | undefined;
             const curT = current?.translation ?? [0, 0];
-            const nextT = value?.translation ?? [0, 0];
+            const nextT = storedValue?.translation ?? [0, 0];
             if (
                 Math.abs((curT[0] ?? 0) - (nextT[0] ?? 0)) >
                     METRIC_UPDATE_EPSILON ||
@@ -5802,7 +5951,7 @@ export class Component extends SelectableArrayElementBase<
                 );
             }
         }
-        this._setDataProp('transform', value);
+        this._setDataProp('transform', storedValue);
     }
     /** @internal Used by automatic composition to write computed offsets. */
     _setTransformInternal(value: Babelfont.DecomposedAffine): void {
@@ -5960,11 +6109,21 @@ export class Component extends SelectableArrayElementBase<
             }
         }
         if (!pathShapes) {
+            const drawingOffset = drawing.offset;
             pathShapes = this.getTransformedPaths()
                 .filter(
                     (path) => Array.isArray(path.nodes) && path.nodes.length > 0
                 )
-                .map((path) => flattenedPathToStoredShape(path));
+                .map((path) => {
+                    const stored = flattenedPathToStoredShape(path);
+                    if (drawingOffset !== 0) {
+                        for (const node of stored.nodes) {
+                            const next = node.x - drawingOffset;
+                            node.x = next === 0 ? 0 : next;
+                        }
+                    }
+                    return stored;
+                });
         }
         withBridgeTransaction(
             'Decompose component',
@@ -5997,8 +6156,14 @@ export class Component extends SelectableArrayElementBase<
             drawing.getMatchingDrawingOnGlyph(this.reference) ??
             componentGlyph.drawings[0];
         if (!componentDrawing) return [];
+        const rawShapes = componentDrawing.toJSON()?.shapes;
+        const componentOffset = componentDrawing.offset;
+        const resolvedShapes =
+            componentOffset !== 0 && Array.isArray(rawShapes)
+                ? cloneShapesWithXOffset(rawShapes, componentOffset)
+                : rawShapes;
         return flattenShapesToPaths(
-            componentDrawing.toJSON()?.shapes,
+            resolvedShapes,
             normalizeAffineTransform(
                 this.transform || DecomposedAffineTransform.identity()
             ),
@@ -8615,10 +8780,27 @@ export class Drawing extends ArrayElementBase {
             'keyboard-outline',
             null,
             () => {
+                const normalizedTransform = this.normalizeTransform(transform);
+                const drawingOffset = this.offset;
+                const storedTransform: Babelfont.DecomposedAffine =
+                    drawingOffset !== 0
+                        ? {
+                              ...normalizedTransform,
+                              translation: [
+                                  (normalizedTransform.translation?.[0] ?? 0) -
+                                      drawingOffset ===
+                                  0
+                                      ? 0
+                                      : (normalizedTransform.translation?.[0] ??
+                                            0) - drawingOffset,
+                                  normalizedTransform.translation?.[1] ?? 0
+                              ]
+                          }
+                        : normalizedTransform;
                 const componentData: Babelfont.Component = {
                     id: generateStableId(),
                     reference,
-                    transform: this.normalizeTransform(transform)
+                    transform: storedTransform
                 };
                 const shapeData: Babelfont.Shape = componentData;
                 const shape = this.addShape(shapeData);
@@ -9126,7 +9308,18 @@ export class Drawing extends ArrayElementBase {
             throw new Error('Background drawings cannot contain anchors');
         const hadAnchors = Array.isArray(this.data.anchors);
         if (!this.data.anchors) this.data.anchors = [];
-        const anchorData: Babelfont.Anchor = { id: generateStableId(), x, y };
+        const drawingOffset = this.offset;
+        const storedX =
+            drawingOffset !== 0
+                ? x - drawingOffset === 0
+                    ? 0
+                    : x - drawingOffset
+                : x;
+        const anchorData: Babelfont.Anchor = {
+            id: generateStableId(),
+            x: storedX,
+            y
+        };
         if (name) anchorData.name = name;
         assertModelMutationAllowed();
         this.data.anchors.push(anchorData);
@@ -9320,10 +9513,18 @@ export class Drawing extends ArrayElementBase {
     private getDirectPaths(): Babelfont.Path[] {
         const paths: Babelfont.Path[] = [];
         if (!this.shapes) return paths;
+        const drawingOffset = this.offset;
         for (const shape of this.shapes) {
             if (shape.isPath()) {
-                const pathData = shape.asPath().toJSON();
-                paths.push(pathData as Babelfont.Path);
+                const pathData = shape.asPath().toJSON() as Babelfont.Path;
+                paths.push(
+                    drawingOffset !== 0
+                        ? (cloneShapesWithXOffset(
+                              [pathData],
+                              drawingOffset
+                          )[0] as Babelfont.Path)
+                        : pathData
+                );
             }
         }
         return paths;
@@ -9335,11 +9536,19 @@ export class Drawing extends ArrayElementBase {
     getAllPaths(): Babelfont.Path[] {
         const paths: Babelfont.Path[] = [];
         if (!this.shapes) return paths;
+        const drawingOffset = this.offset;
         for (const shape of this.shapes) {
             if (shape.isPath()) {
                 // Add direct path
-                const pathData = shape.asPath().toJSON();
-                paths.push(pathData as Babelfont.Path);
+                const pathData = shape.asPath().toJSON() as Babelfont.Path;
+                paths.push(
+                    drawingOffset !== 0
+                        ? (cloneShapesWithXOffset(
+                              [pathData],
+                              drawingOffset
+                          )[0] as Babelfont.Path)
+                        : pathData
+                );
             } else if (shape.isComponent()) {
                 // Get transformed paths from component recursively
                 const component = shape.asComponent();
@@ -9356,6 +9565,7 @@ export class Drawing extends ArrayElementBase {
      * @param font - Font object for component lookup (optional)
      * @param stationId - Station ID for finding matching component drawings (optional)
      * @param matchingSource - Drawing whose designspace location selects component drawings
+     * @param options - Optional flags (e.g. `coordinatesInRealSpace` for canvas working copies)
      * @returns Bounding box {minX, minY, maxX, maxY, width, height} or null if no geometry
      */
     static calculateBoundingBox(
@@ -9363,7 +9573,8 @@ export class Drawing extends ArrayElementBase {
         includeAnchors: boolean = false,
         font?: Font,
         stationId?: string,
-        matchingSource?: Drawing
+        matchingSource?: Drawing,
+        options?: { coordinatesInRealSpace?: boolean }
     ): GlyphBounds | null {
         let minX = Infinity,
             minY = Infinity,
@@ -9390,7 +9601,11 @@ export class Drawing extends ArrayElementBase {
         if (!Number.isFinite(minX)) {
             return null;
         }
+        const alreadyInRealSpace =
+            options?.coordinatesInRealSpace === true ||
+            isWorkingCopyWithOffsetApplied(drawingData);
         const dx =
+            !alreadyInRealSpace &&
             typeof drawingData?.offset === 'number' &&
             Number.isFinite(drawingData.offset)
                 ? drawingData.offset

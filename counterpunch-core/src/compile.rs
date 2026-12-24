@@ -284,6 +284,9 @@ pub fn compile_materialized_font(
 
     sanitize_dangling_axis_references(&mut font);
 
+    // Bake drawing horizontal offsets into visual coordinates before automatic-composite baking.
+    crate::metrics::bake_drawing_offsets_in_font(&mut font);
+
     // Bake relative `=+/-=` metrics-key offsets on automatic composites and drop background layers.
     // CW-19: Only clone `glyph` when at least one layer is an automatic aligned composite.
     for glyph in font.glyphs.0.iter_mut() {

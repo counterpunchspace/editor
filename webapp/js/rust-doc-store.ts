@@ -208,6 +208,7 @@ export type RustDocBackend = typeof webWasm & {
         offset: number
     ): boolean;
     doc_canonicalize_drawings?(docHandle: number): boolean;
+    doc_build_cloud_owned_and_deps?(handle: number): string;
     harfrust_set_variations_typed?(
         fontId: number,
         tagsPacked: Uint32Array,
@@ -3106,6 +3107,55 @@ export function hydrateCloudGlyphsBatchInRust(
     const rawJson = backend.ydoc_hydrate_cloud_glyphs_batch(handle, packed);
     glyphReadWindows.delete(handle);
     return JSON.parse(rawJson) as HydratedCloudGlyphBatchEntry[];
+}
+
+export interface RustCloudOwnedAndDeps {
+    glyphOrder: string[];
+    glyphCatalog: Record<
+        string,
+        {
+            glyphId: string;
+            name: string;
+            codepoints: number[];
+            productionName?: string;
+            latestGlyphRevision: string;
+            exported?: boolean;
+            deleted?: boolean;
+            generation: number;
+            componentIds?: string[];
+        }
+    >;
+    codepointIndex: Record<string, string[]>;
+    fontDeps: {
+        edges: Record<
+            string,
+            Record<string, 'component' | 'metrics-key' | 'both'>
+        >;
+        sourceRevision: Record<string, string>;
+    };
+}
+
+/**
+ * Build cloud-owned catalog, codepoint index, glyph order, and font-deps in a
+ * single Rust pass over `DOC_STORE[handle]` (mutating `doc.meta` in-place).
+ * Returns `null` when the WASM export is unavailable so callers fall back to JS.
+ */
+export function buildCloudOwnedAndDepsInRust(
+    handle: number
+): RustCloudOwnedAndDeps | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_build_cloud_owned_and_deps !== 'function') {
+        return null;
+    }
+    try {
+        const raw = backend.doc_build_cloud_owned_and_deps(handle);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as RustCloudOwnedAndDeps;
+        clearDocProxyCache(handle);
+        return parsed;
+    } catch {
+        return null;
+    }
 }
 
 /**

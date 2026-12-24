@@ -72,6 +72,7 @@ import {
 import { fromYType } from '../../change-bridge-ydoc';
 import { unpackReplayValue } from '../../change-log';
 import {
+    buildCloudOwnedAndDepsInRust,
     closeRustDoc,
     copyRustDoc,
     createRustDocRootView,
@@ -92,10 +93,15 @@ import {
     listGlyphRecords,
     patchCloudOwnedGlyph,
     patchCloudOwnedGlyphs,
-    stripOwnedFontData
+    stripOwnedFontData,
+    type CloudOwnedFontData
 } from '../cloud-glyph-catalog';
 import { missingRequiredCloudCapabilities } from '../cloud-collab-capabilities';
-import { readFontDepsIndex, resolveHydrationSeeds } from '../cloud-font-deps';
+import {
+    readFontDepsIndex,
+    resolveHydrationSeeds,
+    type FontDepsIndex
+} from '../cloud-font-deps';
 import {
     CLOUD_SPARSE_RESIDENCY_CHANGED_EVENT,
     FONT_CORE_DOCUMENT_ID,
@@ -2208,6 +2214,33 @@ export class CloudPlugin extends FilesystemPlugin {
             fontJson
         });
     }
+    private _buildCloudOwnedAndDepsForSeed(fontJson: Record<string, unknown>): {
+        owned: CloudOwnedFontData;
+        prebuiltDeps: FontDepsIndex | null;
+    } {
+        const rustHandle = getRustDocHandle(fontJson);
+        if (rustHandle !== null) {
+            const rustResult = buildCloudOwnedAndDepsInRust(rustHandle);
+            if (rustResult) {
+                const owned: CloudOwnedFontData = {
+                    glyphCatalog: rustResult.glyphCatalog,
+                    codepointIndex: rustResult.codepointIndex
+                };
+                const prebuiltDeps =
+                    rustResult.fontDeps &&
+                    typeof rustResult.fontDeps === 'object' &&
+                    'edges' in rustResult.fontDeps &&
+                    'sourceRevision' in rustResult.fontDeps
+                        ? rustResult.fontDeps
+                        : null;
+                return { owned, prebuiltDeps };
+            }
+        }
+        return {
+            owned: applyCloudOwnedData(fontJson),
+            prebuiltDeps: null
+        };
+    }
     async prepareToSeed(): Promise<void> {
         this._lastPreparedSeed = null;
         await flushPendingCloudSaveMutations();
@@ -2244,13 +2277,15 @@ export class CloudPlugin extends FilesystemPlugin {
             fontJson = rawFontJson;
         }
         try {
-            const owned = applyCloudOwnedData(fontJson);
+            const { owned, prebuiltDeps } =
+                this._buildCloudOwnedAndDepsForSeed(fontJson);
             const incomplete = incompleteCloudSeedReason(fontJson);
             if (incomplete) throw new Error(incomplete);
             if (!hasLiveCloudSession) {
                 const wroteDeps =
                     window.patchSyncEngine?.syncCompleteFontDepsFromLoadedGlyphs?.(
-                        fontJson
+                        fontJson,
+                        prebuiltDeps
                     );
                 if (wroteDeps === false) {
                     throw new Error(
@@ -2277,7 +2312,8 @@ export class CloudPlugin extends FilesystemPlugin {
                         owned,
                         fontJson,
                         layout: targetLayout,
-                        alreadyDetached: true
+                        alreadyDetached: true,
+                        prebuiltDeps
                     });
                     if (!detached.wroteDeps) {
                         throw new Error(
@@ -2295,6 +2331,10 @@ export class CloudPlugin extends FilesystemPlugin {
                 // New cloud fonts use room layout 2: adopt the layout before
                 // syncing the cloud-owned catalog so catalog entries write once
                 // directly into catalog:N instead of writing + deleting in core.
+                // Note: `seedDocumentSetFromRustDocInRust` creates fresh Yjs
+                // clientIDs that would diverge from `bridge`'s live Yjs state
+                // vectors on room attach, so we encode from `bridge` directly
+                // after fast Rust catalog/deps construction above.
                 bridge?.adoptRoomLayout?.(targetLayout, {
                     seedsWholeAsset: true
                 });

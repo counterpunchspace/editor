@@ -2458,15 +2458,15 @@ pub fn ydoc_hydrate_cloud_glyphs_batch(handle: u32, packed: &[u8]) -> Result<Str
             let bytes = &packed[pos..pos + bytes_len];
             pos += bytes_len;
 
-            match counterpunch_core::ydoc::decode_cloud_glyph_shard_for_hydrate(&glyph_id, bytes) {
+            match counterpunch_core::ydoc::decode_cloud_glyph_shard_typed(
+                &glyph_id,
+                bytes,
+                &station_names,
+            ) {
                 Ok(hydrated) => {
-                    if let Some(mut glyph_json) = hydrated.glyph_json {
+                    if let Some(glyph_slot) = hydrated.glyph_slot {
                         if let Some(doc) = doc_opt.as_deref_mut() {
-                            counterpunch_core::doc_store::canonicalize_glyph_value(
-                                &mut glyph_json,
-                                &station_names,
-                            );
-                            doc.upsert_glyph(glyph_json);
+                            doc.upsert_glyph_slot(glyph_slot);
                             upserted_any = true;
                         }
                     }
@@ -2526,6 +2526,304 @@ pub fn ydoc_seed_document_set_from_rust_doc(handle: u32) -> Result<Vec<u8>, JsVa
         counterpunch_core::ydoc::encode_seed_shards_from_rust_doc(doc, None).map_err(err_to_js)
     })?;
     Ok(pack_hydrated_glyph_shards(shards))
+}
+
+/// Native single-pass builder for cloud-owned font metadata & dependency index:
+/// assigns any missing stable glyph `id`s in `DOC_STORE[handle].glyphs`,
+/// computes `{ glyphOrder, glyphCatalog, codepointIndex, fontDeps }` directly
+/// from `GlyphSlot::Typed` (matching JS `applyCloudOwnedData` +
+/// `syncCompleteFontDepsFromLoadedGlyphs`), updates `doc.meta` in-place, and
+/// returns the compact JSON payload.
+#[wasm_bindgen]
+pub fn doc_build_cloud_owned_and_deps(handle: u32) -> Result<String, JsValue> {
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let doc = store
+            .get_mut(handle)
+            .ok_or_else(|| JsValue::from_str(&format!("DocHandle {handle} not found")))?;
+        doc_build_cloud_owned_and_deps_inner(doc).map_err(|e| JsValue::from_str(&e))
+    })
+}
+
+fn doc_build_cloud_owned_and_deps_inner(
+    doc: &mut counterpunch_core::doc_store::RustDoc,
+) -> Result<String, String> {
+    use serde_json::{Map as JsonMap, Value as JsonValue};
+    use std::collections::{HashMap, HashSet};
+
+    let glyph_count = doc.glyphs.len();
+    let mut glyph_ids: Vec<String> = Vec::with_capacity(glyph_count);
+    let mut glyph_order: Vec<JsonValue> = Vec::with_capacity(glyph_count);
+    let mut id_by_name: HashMap<String, String> = HashMap::with_capacity(glyph_count);
+    let mut body_ids: HashSet<String> = HashSet::with_capacity(glyph_count);
+
+    // 1. Ensure every glyph has a stable immutable `id`, build `glyphOrder` and `id_by_name`.
+    for slot in doc.glyphs.iter_mut() {
+        let gid = match slot {
+            counterpunch_core::doc_store::GlyphSlot::Typed(tg) => {
+                if tg.id.as_deref().is_none_or(str::is_empty) {
+                    tg.id = Some(counterpunch_core::handles::generate_stable_id());
+                }
+                tg.id.clone().unwrap()
+            }
+            counterpunch_core::doc_store::GlyphSlot::Raw(v) => {
+                let existing = v
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                match existing {
+                    Some(id) => id,
+                    None => {
+                        let id = counterpunch_core::handles::generate_stable_id();
+                        if let Some(obj) = std::sync::Arc::make_mut(v).as_object_mut() {
+                            obj.insert("id".to_string(), JsonValue::String(id.clone()));
+                        }
+                        id
+                    }
+                }
+            }
+        };
+        if !body_ids.insert(gid.clone()) {
+            return Err(format!("Duplicate immutable glyph id: {gid}"));
+        }
+        if let Some(name) = slot.name().filter(|s| !s.is_empty()) {
+            id_by_name.insert(name.to_string(), gid.clone());
+            glyph_order.push(JsonValue::String(name.to_string()));
+        }
+        glyph_ids.push(gid);
+    }
+
+    // 2. Build `glyphCatalog`, `codepointIndex`, and `fontDeps` directly from `GlyphSlot`.
+    let mut entries: JsonMap<String, JsonValue> = JsonMap::with_capacity(glyph_count);
+    let mut codepoint_index_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut dep_edges_json: JsonMap<String, JsonValue> = JsonMap::new();
+    let mut dep_source_rev: JsonMap<String, JsonValue> = JsonMap::with_capacity(glyph_count);
+
+    for (slot, gid) in doc.glyphs.iter().zip(glyph_ids.iter()) {
+        let (entry, dep_edges, latest_rev) = match slot {
+            counterpunch_core::doc_store::GlyphSlot::Typed(tg) => {
+                let (comp_ids, edges) =
+                    counterpunch_core::ydoc::collect_typed_glyph_dep_edges(
+                        &tg.glyph,
+                        gid,
+                        &id_by_name,
+                    );
+                for &cp in &tg.glyph.codepoints {
+                    let members = codepoint_index_map.entry(cp.to_string()).or_default();
+                    if !members.iter().any(|m| m == gid) {
+                        members.push(gid.clone());
+                    }
+                }
+                let latest_rev = tg
+                    .extras
+                    .as_ref()
+                    .and_then(|e| e.get("latestGlyphRevision"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("0")
+                    .to_string();
+                let mut entry = counterpunch_core::ydoc::build_typed_glyph_catalog_entry_json(
+                    &tg.glyph,
+                    gid,
+                    comp_ids,
+                );
+                if latest_rev != "0" {
+                    if let Some(eo) = entry.as_object_mut() {
+                        eo.insert(
+                            "latestGlyphRevision".to_string(),
+                            JsonValue::String(latest_rev.clone()),
+                        );
+                    }
+                }
+                (entry, edges, latest_rev)
+            }
+            counterpunch_core::doc_store::GlyphSlot::Raw(v) => {
+                let (comp_ids, edges) =
+                    counterpunch_core::ydoc::collect_glyph_dep_edges(v, gid, &id_by_name);
+                if let Some(cps) = v.get("codepoints").and_then(JsonValue::as_array) {
+                    for cp_v in cps {
+                        if let Some(cp) = cp_v.as_u64() {
+                            let members = codepoint_index_map.entry(cp.to_string()).or_default();
+                            if !members.iter().any(|m| m == gid) {
+                                members.push(gid.clone());
+                            }
+                        }
+                    }
+                }
+                let latest_rev = v
+                    .get("latestGlyphRevision")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("0")
+                    .to_string();
+                let mut entry =
+                    counterpunch_core::ydoc::build_glyph_catalog_entry_json(v, gid, comp_ids);
+                if latest_rev != "0" {
+                    if let Some(eo) = entry.as_object_mut() {
+                        eo.insert(
+                            "latestGlyphRevision".to_string(),
+                            JsonValue::String(latest_rev.clone()),
+                        );
+                    }
+                }
+                (entry, edges, latest_rev)
+            }
+        };
+
+        entries.insert(gid.clone(), entry);
+        if !dep_edges.is_empty() {
+            let mut target_map = JsonMap::with_capacity(dep_edges.len());
+            for (tid, kind) in dep_edges {
+                target_map.insert(tid, JsonValue::String(kind.to_string()));
+            }
+            dep_edges_json.insert(gid.clone(), JsonValue::Object(target_map));
+        }
+        dep_source_rev.insert(gid.clone(), JsonValue::String(latest_rev));
+    }
+
+    let mut codepoint_index: JsonMap<String, JsonValue> =
+        JsonMap::with_capacity(codepoint_index_map.len());
+    for (cp, members) in codepoint_index_map {
+        codepoint_index.insert(
+            cp,
+            JsonValue::Array(members.into_iter().map(JsonValue::String).collect()),
+        );
+    }
+
+    // 3. Reconcile against any previous `glyphCatalog` / `codepointIndex` in `doc.meta`
+    // (exact parity with `applyCloudOwnedData` in `cloud-glyph-catalog.ts`).
+    let prev_catalog = doc
+        .meta
+        .get("glyphCatalog")
+        .and_then(JsonValue::as_object)
+        .cloned();
+    let prev_cp_index = doc
+        .meta
+        .get("codepointIndex")
+        .and_then(JsonValue::as_object)
+        .cloned();
+    if let Some(prev_cat) = prev_catalog {
+        let sparse_rebuild = prev_cat.iter().any(|(gid, e)| {
+            e.get("deleted").and_then(JsonValue::as_bool) != Some(true) && !body_ids.contains(gid)
+        });
+        if sparse_rebuild {
+            if let Some(prev_idx) = prev_cp_index {
+                let mut merged_idx = prev_idx;
+                for (k, v) in codepoint_index {
+                    merged_idx.insert(k, v);
+                }
+                codepoint_index = merged_idx;
+            }
+        }
+        for (gid, prev_entry) in prev_cat {
+            if let Some(rebuilt) = entries.get_mut(&gid) {
+                if let (Some(ro), Some(po)) = (rebuilt.as_object_mut(), prev_entry.as_object()) {
+                    let prev_gen = po
+                        .get("generation")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    ro.insert("generation".to_string(), JsonValue::Number(prev_gen.into()));
+                    let rebuilt_has_comps = ro
+                        .get("componentIds")
+                        .and_then(JsonValue::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if !rebuilt_has_comps {
+                        if let Some(prev_comps) = po
+                            .get("componentIds")
+                            .and_then(JsonValue::as_array)
+                            .filter(|a| !a.is_empty())
+                        {
+                            ro.insert(
+                                "componentIds".to_string(),
+                                JsonValue::Array(prev_comps.clone()),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            let explicit_delete =
+                prev_entry.get("deleted").and_then(JsonValue::as_bool) == Some(true);
+            if sparse_rebuild && !explicit_delete {
+                entries.insert(gid, prev_entry);
+                continue;
+            }
+            if let Some(po) = prev_entry.as_object() {
+                let prev_gen = po
+                    .get("generation")
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(0);
+                let mut tomb = JsonMap::new();
+                tomb.insert("glyphId".to_string(), JsonValue::String(gid.clone()));
+                tomb.insert(
+                    "name".to_string(),
+                    po.get("name")
+                        .cloned()
+                        .unwrap_or_else(|| JsonValue::String(String::new())),
+                );
+                tomb.insert("codepoints".to_string(), JsonValue::Array(Vec::new()));
+                if let Some(pn) = po.get("productionName") {
+                    tomb.insert("productionName".to_string(), pn.clone());
+                }
+                tomb.insert(
+                    "latestGlyphRevision".to_string(),
+                    po.get("latestGlyphRevision")
+                        .cloned()
+                        .unwrap_or_else(|| JsonValue::String("0".to_string())),
+                );
+                tomb.insert(
+                    "exported".to_string(),
+                    po.get("exported")
+                        .cloned()
+                        .unwrap_or(JsonValue::Bool(true)),
+                );
+                tomb.insert("deleted".to_string(), JsonValue::Bool(true));
+                tomb.insert(
+                    "generation".to_string(),
+                    JsonValue::Number((prev_gen + 1).into()),
+                );
+                entries.insert(gid, JsonValue::Object(tomb));
+            }
+        }
+    }
+
+    let glyph_order_val = JsonValue::Array(glyph_order);
+    let glyph_catalog_val = JsonValue::Object(entries);
+    let codepoint_index_val = JsonValue::Object(codepoint_index);
+
+    // 4. Update `doc.meta` in-place (matching `writeOwnedToCoreJson`).
+    {
+        let meta = std::sync::Arc::make_mut(&mut doc.meta);
+        meta.insert("glyphOrder".to_string(), glyph_order_val.clone());
+        meta.insert("glyphCatalog".to_string(), glyph_catalog_val.clone());
+        meta.insert("codepointIndex".to_string(), codepoint_index_val.clone());
+        let remove_fs = if let Some(fs) = meta
+            .get_mut("format_specific")
+            .and_then(JsonValue::as_object_mut)
+        {
+            fs.remove("space.counterpunch.cloud");
+            fs.is_empty()
+        } else {
+            false
+        };
+        if remove_fs {
+            meta.remove("format_specific");
+        }
+    }
+    doc.revision += 1;
+    doc.meta_revision += 1;
+
+    let result = serde_json::json!({
+        "glyphOrder": glyph_order_val,
+        "glyphCatalog": glyph_catalog_val,
+        "codepointIndex": codepoint_index_val,
+        "fontDeps": {
+            "edges": JsonValue::Object(dep_edges_json),
+            "sourceRevision": JsonValue::Object(dep_source_rev),
+        }
+    });
+    serde_json::to_string(&result).map_err(|e| format!("Failed to serialize cloud owned data: {e}"))
 }
 
 #[wasm_bindgen]
@@ -8974,5 +9272,85 @@ mod ct4_yrs_ref_tests {
         harfrust_destroy_font(hf_json);
         harfrust_destroy_font(hf_typed);
         assert!(doc_close(doc_handle));
+    }
+
+    #[test]
+    fn doc_build_cloud_owned_and_deps_assigns_ids_and_builds_index() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [
+                { "id": "m1", "name": { "dflt": "Regular" }, "location": {}, "metrics": {}, "kerning": {} }
+            ],
+            "glyphs": [
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "codepoints": [65],
+                    "exported": true,
+                    "layers": [
+                        {
+                            "id": "l1",
+                            "width": 500.0,
+                            "master": { "type": "DefaultForMaster", "master": "m1" },
+                            "shapes": []
+                        }
+                    ]
+                },
+                {
+                    "name": "Aacute",
+                    "category": "Base",
+                    "codepoints": [193],
+                    "exported": true,
+                    "format_specific": { "metric_left": "=A" },
+                    "layers": [
+                        {
+                            "id": "l2",
+                            "width": 500.0,
+                            "master": { "type": "DefaultForMaster", "master": "m1" },
+                            "shapes": [
+                                {
+                                    "id": "c1",
+                                    "reference": "A",
+                                    "transform": {
+                                        "translation": [0.0, 0.0],
+                                        "scale": [1.0, 1.0],
+                                        "rotation": 0.0,
+                                        "skew": [0.0, 0.0],
+                                        "order": "RestOfTheWorld"
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let mut doc = counterpunch_core::doc_store::RustDoc::from_value(font_json).unwrap();
+        let out_str = doc_build_cloud_owned_and_deps_inner(&mut doc).unwrap();
+        let out: serde_json::Value = serde_json::from_str(&out_str).unwrap();
+
+        assert_eq!(out["glyphOrder"], serde_json::json!(["A", "Aacute"]));
+        let id_a = doc.glyphs[0].id().expect("assigned id for A").to_string();
+        let id_aacute = doc.glyphs[1].id().expect("assigned id for Aacute").to_string();
+        assert_ne!(id_a, id_aacute);
+
+        assert_eq!(out["codepointIndex"]["65"], serde_json::json!([id_a]));
+        assert_eq!(out["codepointIndex"]["193"], serde_json::json!([id_aacute]));
+        assert_eq!(
+            out["glyphCatalog"][&id_aacute]["componentIds"],
+            serde_json::json!([id_a])
+        );
+        assert_eq!(
+            out["fontDeps"]["edges"][&id_aacute][&id_a],
+            serde_json::json!("both")
+        );
+        assert_eq!(
+            out["fontDeps"]["sourceRevision"][&id_a],
+            serde_json::json!("0")
+        );
+        assert!(doc.meta.contains_key("glyphCatalog"));
+        assert!(doc.meta.contains_key("codepointIndex"));
+        assert!(doc.meta.contains_key("glyphOrder"));
     }
 }

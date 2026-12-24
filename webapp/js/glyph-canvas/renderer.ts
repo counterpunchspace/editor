@@ -4487,7 +4487,11 @@ export class GlyphCanvasRenderer {
         if (APP_SETTINGS.OUTLINE_EDITOR.SHOW_BBOX_CENTER_CROSSHAIR) {
             const bounds = Drawing.calculateBoundingBox(
                 currentDrawingData,
-                true
+                true,
+                undefined,
+                undefined,
+                undefined,
+                { coordinatesInRealSpace: true }
             );
             if (bounds) {
                 const centerX = bounds.minX + bounds.width / 2;

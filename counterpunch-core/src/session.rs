@@ -1051,6 +1051,8 @@ impl SessionArena {
             drawing_id,
             true,
             |drawing| {
+                let off = crate::metrics::drawing_offset(drawing);
+                let stored_x = if (x - off) == 0.0 { 0.0 } else { x - off };
                 let path = Self::find_path_mut(drawing, shape_index)?;
                 if node_index > path.nodes.len() {
                     return Err(CoreError::NodeNotFound(node_index.to_string()));
@@ -1060,7 +1062,7 @@ impl SessionArena {
                     node_index,
                     Node {
                         id: Some(node_id.clone()),
-                        x,
+                        x: stored_x,
                         y,
                         nodetype,
                         smooth,
@@ -1228,12 +1230,14 @@ impl SessionArena {
             drawing_id,
             true,
             |drawing| {
+                let off = crate::metrics::drawing_offset(drawing);
                 let anc = drawing
                     .anchors
                     .get_mut(anchor_index)
                     .ok_or_else(|| CoreError::AnchorNotFound(anchor_index.to_string()))?;
                 if let Some(nx) = x {
-                    anc.x = nx;
+                    let stored_x = nx - off;
+                    anc.x = if stored_x == 0.0 { 0.0 } else { stored_x };
                 }
                 if let Some(ny) = y {
                     anc.y = ny;
@@ -1265,10 +1269,12 @@ impl SessionArena {
             drawing_id,
             true,
             |drawing| {
+                let off = crate::metrics::drawing_offset(drawing);
+                let stored_x = if (x - off) == 0.0 { 0.0 } else { x - off };
                 let anc_id = generate_stable_id();
                 drawing.anchors.push(Anchor {
                     id: Some(anc_id.clone()),
-                    x,
+                    x: stored_x,
                     y,
                     name,
                     format_specific: Default::default(),
@@ -1720,9 +1726,11 @@ impl SessionArena {
             drawing_id,
             true,
             |drawing| {
+                let off = crate::metrics::drawing_offset(drawing);
                 let comp = Self::find_component_mut(drawing, shape_index)?;
                 if let Some((tx, ty)) = translation {
-                    comp.transform.translation = (tx, ty);
+                    let stored_tx = if (tx - off) == 0.0 { 0.0 } else { tx - off };
+                    comp.transform.translation = (stored_tx, ty);
                 }
                 if let Some((sx, sy)) = scale {
                     comp.transform.scale = (sx, sy);
@@ -1800,12 +1808,17 @@ impl SessionArena {
             drawing_id,
             true,
             |drawing| {
+                let off = crate::metrics::drawing_offset(drawing);
                 let comp_id = generate_stable_id();
                 let mut comp = Component {
                     id: Some(comp_id.clone()),
                     reference: SmolStr::new(reference),
                     ..Default::default()
                 };
+                if off != 0.0 {
+                    let stored_tx = -off;
+                    comp.transform.translation.0 = if stored_tx == 0.0 { 0.0 } else { stored_tx };
+                }
                 set_component_automatic(&mut comp, automatic);
                 drawing.shapes.push(Shape::Component(comp));
                 Ok(comp_id)
@@ -3033,7 +3046,7 @@ mod cpk1_protocol_tests {
             .insert(GLYPH_METRIC_RIGHT_KEY.to_string(), serde_json::json!("=n"));
         font.glyphs.push(g_m);
 
-        let mut arena = SessionArena::new();
+        let mut arena = crate::SessionArena::new();
         let h = arena.open_font(font, FontOpenOptions::live_editable(true));
 
         // 1. Direct set_drawing_lsb on `n`: must stick at 85 (not revert to l's 60) AND cascade to `m`.
@@ -3476,7 +3489,7 @@ mod tests {
         g_b.layers.push(l_b);
         font.glyphs.push(g_b);
 
-        let mut arena = SessionArena::new();
+        let mut arena = crate::SessionArena::new();
         let h_root = arena.open_font(font, FontOpenOptions::speculative_clone(false));
         // Fork handle + make an earlier edit on B so we verify fork lineage & prior delta survive.
         let h_fork = arena.copy_font(h_root, None).expect("fork handle");
@@ -3537,16 +3550,22 @@ mod tests {
         g.layers.push(bg);
         font.glyphs.push(g);
 
-        let mut arena = SessionArena::new();
+        let mut arena = crate::SessionArena::new();
         let h = arena.open_font(font, FontOpenOptions::speculative_clone(true));
         // Current LSB is 50; target 80 -> dx = +30.
         arena.set_drawing_lsb(h, "A", "m1", 80.0).unwrap();
         let out = arena.materialize_font(h, None).unwrap();
         let out_g = out.glyphs.get("A").unwrap();
         let bg_layer = out_g.layers.iter().find(|l| l.id.as_deref() == Some("m1_bg")).unwrap();
+        let bg_off = crate::metrics::drawing_offset(bg_layer);
+        assert_eq!(bg_off, 30.0, "CW-93: background drawing offset must shift by +30");
         if let babelfont::Shape::Path(p) = &bg_layer.shapes[0] {
-            assert_eq!(p.nodes[0].x, 90.0, "CW-93: background drawing must shift by +30");
-            assert_eq!(p.nodes[1].x, 290.0);
+            assert_eq!(
+                p.nodes[0].x + bg_off,
+                90.0,
+                "CW-93: background drawing visual x must shift by +30"
+            );
+            assert_eq!(p.nodes[1].x + bg_off, 290.0);
         } else {
             panic!("expected path in background drawing");
         }
@@ -3578,7 +3597,7 @@ mod tests {
         g.layers.push(fv);
         font.glyphs.push(g);
 
-        let mut arena = SessionArena::new();
+        let mut arena = crate::SessionArena::new();
         let h = arena.open_font(font, FontOpenOptions::speculative_clone(false));
         let new_rules = vec![serde_json::json!({"min": 600, "max": 1000})];
         arena
@@ -3744,6 +3763,81 @@ mod tests {
             assert!(c.transform.rotation.is_sign_positive());
         }
         assert!(out_l.anchors[0].x.is_sign_positive());
+    }
+
+    #[test]
+    fn session_write_coordinate_parity_with_drawing_offset() {
+        let mut font = babelfont::Font::new();
+        let mut base = babelfont::Glyph::new("B");
+        let mut base_l = babelfont::Layer::new(400.0);
+        base_l.id = Some("M1".to_string());
+        base_l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        base.layers.push(base_l);
+        font.glyphs.push(base);
+
+        let mut g = babelfont::Glyph::new("A");
+        let mut l = babelfont::Layer::new(600.0);
+        l.id = Some("M1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        l.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            id: Some("p1".to_string()),
+            nodes: vec![babelfont::Node {
+                id: Some("n1".to_string()),
+                x: 20.0,
+                y: 0.0,
+                nodetype: babelfont::NodeType::Line,
+                smooth: false,
+                format_specific: Default::default(),
+            }],
+            closed: false,
+            format_specific: Default::default(),
+        }));
+        crate::metrics::set_drawing_offset(&mut l, 30.0);
+        g.layers.push(l);
+        font.glyphs.push(g);
+
+        let mut arena = crate::SessionArena::new();
+        let h = arena.open_font(font, crate::FontOpenOptions::speculative_clone(false));
+
+        arena
+            .insert_node(h, "A", "M1", 0, 1, 100.0, 200.0, babelfont::NodeType::Line, false)
+            .unwrap();
+        arena
+            .add_anchor(h, "A", "M1", 150.0, 500.0, "top".to_string())
+            .unwrap();
+        arena
+            .update_anchor(h, "A", "M1", 0, Some(180.0), None, None)
+            .unwrap();
+        arena.add_component(h, "A", "M1", "B", false).unwrap();
+        let out_after_add = arena.materialize_font(h, None).unwrap();
+        let l_after_add = &out_after_add.glyphs.get("A").unwrap().layers[0];
+        if let babelfont::Shape::Component(ref c) = l_after_add.shapes[1] {
+            assert_eq!(c.transform.translation.0, -30.0);
+        } else {
+            panic!("expected component");
+        }
+
+        arena
+            .set_component_transform(h, "A", "M1", 1, Some((200.0, 10.0)), None, None, None)
+            .unwrap();
+
+        let out = arena.materialize_font(h, None).unwrap();
+        let out_l = &out.glyphs.get("A").unwrap().layers[0];
+        if let babelfont::Shape::Path(ref p) = out_l.shapes[0] {
+            assert_eq!(p.nodes[1].x, 70.0, "insert_node subtracts drawing_offset");
+            assert_eq!(p.nodes[1].y, 200.0);
+        }
+        assert_eq!(
+            out_l.anchors[0].x, 150.0,
+            "add_anchor/update_anchor subtract drawing_offset"
+        );
+        if let babelfont::Shape::Component(ref c) = out_l.shapes[1] {
+            assert_eq!(
+                c.transform.translation.0, 170.0,
+                "set_component_transform subtracts drawing_offset"
+            );
+            assert_eq!(c.transform.translation.1, 10.0);
+        }
     }
 }
 

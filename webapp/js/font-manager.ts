@@ -4573,10 +4573,17 @@ class FontManager {
             ?.findGlyph(glyphName)
             ?.findDrawingById(drawingId);
         if (!modelDrawing) return null;
+        const normalizedOffset =
+            typeof drawingData.offset === 'number' &&
+            Number.isFinite(drawingData.offset) &&
+            drawingData.offset !== 0
+                ? drawingData.offset
+                : 0;
         if (typeof modelDrawing.syncFromEditorDrawingData === 'function') {
             withSuppressedModelRecording(() => {
                 modelDrawing.syncFromEditorDrawingData({
                     width: drawingData.width,
+                    offset: normalizedOffset,
                     ...(drawingData.height !== undefined
                         ? { height: drawingData.height }
                         : {}),
@@ -4626,12 +4633,22 @@ class FontManager {
                     : {}),
                 id: drawingId
             });
+            if (normalizedOffset !== 0) {
+                syncedDrawingData.offset = normalizedOffset;
+            } else {
+                delete syncedDrawingData.offset;
+            }
             modelDrawing.invalidateContentCaches();
             return syncedDrawingData;
         }
         const rawDrawingData = (modelDrawing._getBackingRecord?.() ??
             modelDrawing.toJSON()) as Babelfont.Layer & Record<string, unknown>;
         Object.assign(rawDrawingData, drawingData);
+        if (normalizedOffset !== 0) {
+            rawDrawingData.offset = normalizedOffset;
+        } else {
+            delete rawDrawingData.offset;
+        }
         modelDrawing.invalidateContentCaches();
         return rawDrawingData;
     }
@@ -6010,6 +6027,7 @@ class FontManager {
                 anchors: _anchors,
                 guides: _guides,
                 format_specific: _formatSpecific,
+                offset: _offset,
                 ...persistedFields
             } = omitRestingDrawingRuntimeKeys(value);
             return persistedFields;

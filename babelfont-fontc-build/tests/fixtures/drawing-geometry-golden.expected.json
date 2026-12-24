@@ -2,6 +2,7 @@
     "created": {
         "id": "L1",
         "width": 500,
+        "offset": 0,
         "name": "Regular",
         "master": {
             "type": "DefaultForMaster",
@@ -63,6 +64,7 @@
     "rewritten": {
         "id": "L1",
         "width": 510,
+        "offset": 0,
         "name": "Regular",
         "master": {
             "type": "DefaultForMaster",

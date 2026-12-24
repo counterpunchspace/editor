@@ -4255,12 +4255,13 @@ export class OutlineEditor {
             // `this.drawingData` would alias the editor working copy to live
             // `RustDocStore` reads so a concurrent remote update mid-drag silently
             // overwrites the dragged coordinates before `mouse.up()`.
-            const detachedRawDrawing = cloneJsonValue(
-                rawDrawing
-            ) as Babelfont.Layer;
+            const detachedRawDrawing = applyDrawingOffsetToWorkingCopy(
+                cloneJsonValue(rawDrawing) as Babelfont.Layer
+            );
             currentDrawingData.width = detachedRawDrawing.width;
             currentDrawingData.height = detachedRawDrawing.height;
             currentDrawingData.vertWidth = detachedRawDrawing.vertWidth;
+            currentDrawingData.offset = detachedRawDrawing.offset;
             applyRestingShapeGeometryToEditorDrawing(
                 currentDrawingData,
                 detachedRawDrawing
@@ -7184,7 +7185,14 @@ export class OutlineEditor {
     } | null {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const bbox = currentDrawingData
-            ? Drawing.calculateBoundingBox(currentDrawingData, true)
+            ? Drawing.calculateBoundingBox(
+                  currentDrawingData,
+                  true,
+                  undefined,
+                  undefined,
+                  undefined,
+                  { coordinatesInRealSpace: true }
+              )
             : null;
         if (!bbox) return null;
         const glyphOrigin = this.getActiveGlyphRunOrigin();
@@ -8755,6 +8763,9 @@ export class OutlineEditor {
                           builtRoot
                       )
                     : null;
+                if (builtRootNormalized) {
+                    applyDrawingOffsetToWorkingCopy(builtRootNormalized);
+                }
                 rootDrawingData = builtRootNormalized
                     ? this.cloneDrawingData(builtRootNormalized)
                     : this.drawingData
@@ -8997,6 +9008,7 @@ export class OutlineEditor {
         }
         delete serializedDrawingData._verticalMetrics;
         delete serializedDrawingData._interpolationLocation;
+        delete serializedDrawingData._offsetApplied;
         return serializedDrawingData;
     }
     private stripComponentTransformsFromDrawingData(drawingData: any): any {
@@ -21217,7 +21229,9 @@ export class OutlineEditor {
             currentDrawingData,
             false,
             fontManager.currentFont?.fontModel,
-            currentDrawingData.master?.master
+            currentDrawingData.master?.master,
+            undefined,
+            { coordinatesInRealSpace: true }
         );
         if (side === 'left') return bounds ? bounds.minX : 0;
         return bounds
@@ -21232,7 +21246,9 @@ export class OutlineEditor {
             drawingData,
             false,
             fontManager.currentFont?.fontModel,
-            drawingData.master?.master
+            drawingData.master?.master,
+            undefined,
+            { coordinatesInRealSpace: true }
         );
         const width = Number(drawingData.width) || 0;
         return {
@@ -22734,21 +22750,15 @@ export class OutlineEditor {
                 this.queueKeyboardPreviewMovement(() => {
                     const dx = nudge.dx;
                     const dy = nudge.dy;
-                    if (
+                    const working = this.getCurrentDrawingDataFromStack();
+                    const shouldShiftWholeDrawingOffset =
                         dy === 0 &&
                         dx !== 0 &&
-                        !this.selectedSidebearingHandle
-                    ) {
-                        const working = this.getCurrentDrawingDataFromStack();
-                        if (
-                            working &&
-                            !working.isInterpolated &&
-                            this.isEntireCurrentDrawingSelected(working)
-                        ) {
-                            const nextOffset = (working.offset || 0) + dx;
-                            working.offset = nextOffset === 0 ? 0 : nextOffset;
-                        }
-                    }
+                        !this.selectedSidebearingHandle &&
+                        !!working &&
+                        !working.isInterpolated &&
+                        !this.isAutomaticComposedDrawing() &&
+                        this.isEntireCurrentDrawingSelected(working);
                     let anchorMoved = false;
                     let sidebearingMoved = false;
                     const outlineAffectedGlyphNames = new Set<string>();
@@ -22808,6 +22818,10 @@ export class OutlineEditor {
                         sidebearingMoved ||
                         outlineAffectedGlyphNames.size > 0;
                     if (!moved) return null;
+                    if (shouldShiftWholeDrawingOffset && working) {
+                        const nextOffset = (working.offset || 0) + dx;
+                        working.offset = nextOffset === 0 ? 0 : nextOffset;
+                    }
                     this.armPendingKeyboardPreviewCommit(
                         preMoveDesc,
                         outlineAffectedGlyphNames.size > 0
@@ -24656,7 +24670,14 @@ export class OutlineEditor {
         );
         // Use the Drawing.calculateBoundingBox static method with includeAnchors=true
         // to match the old behavior of including anchors
-        const bbox = Drawing.calculateBoundingBox(currentDrawingData, true);
+        const bbox = Drawing.calculateBoundingBox(
+            currentDrawingData,
+            true,
+            undefined,
+            undefined,
+            undefined,
+            { coordinatesInRealSpace: true }
+        );
         if (bbox) {
             console.log(
                 '[OutlineEditor]',

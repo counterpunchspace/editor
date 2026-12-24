@@ -57,6 +57,7 @@ import {
     notifyGuidePositionCommitted
 } from './glyph-canvas/outline-editor';
 import { transformBoundsWithAffine } from './glyph-path-geometry';
+import { applyDrawingOffsetToWorkingCopy } from './x-translation-utils';
 import { shortcutKeyToStickyEditTool } from './glyph-canvas/edit-tools';
 import {
     isPointerCommandModifier,
@@ -3898,8 +3899,7 @@ class GlyphCanvas {
                 : getRustDocHandle(
                       typeof (
                           fontModel as
-                              | { getRustDocView?: () => unknown }
-                              | undefined
+                              { getRustDocView?: () => unknown } | undefined
                       )?.getRustDocView === 'function'
                           ? (
                                 fontModel as { getRustDocView: () => unknown }
@@ -7223,9 +7223,8 @@ class GlyphCanvas {
             this.outlineEditor.drawingData.isInterpolated
         )
             return;
-        this.outlineEditor.drawingData = DrawingDataNormalizer.normalize(
-            drawing.toJSON(),
-            false
+        this.outlineEditor.drawingData = applyDrawingOffsetToWorkingCopy(
+            DrawingDataNormalizer.normalize(drawing.toJSON(), false)
         );
     }
     private getActivePropertyInputState(): ActivePropertyInputState | null {
@@ -11461,7 +11460,14 @@ class GlyphCanvas {
         const rootDrawingData = this.outlineEditor.drawingData;
         if (!rootDrawingData) return null;
         // Always frame the root glyph (Cmd+0 behavior), even when editing nested components.
-        const bounds = Drawing.calculateBoundingBox(rootDrawingData, true);
+        const bounds = Drawing.calculateBoundingBox(
+            rootDrawingData,
+            true,
+            undefined,
+            undefined,
+            undefined,
+            { coordinatesInRealSpace: true }
+        );
         if (!bounds) return null;
         const rect = this.getCanvasContentFrame();
         const glyphPosition = this.textRunEditor!._getGlyphPosition(

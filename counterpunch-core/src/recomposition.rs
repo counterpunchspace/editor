@@ -1297,12 +1297,13 @@ pub fn preflight_manual_component_conversion(layer: &FontLayer) -> ManualConvers
             if (d.width as f64 - layout.derived_width).abs() > METRIC_EPSILON {
                 return false;
             }
+            let dx = crate::metrics::drawing_offset(d);
             d.shapes
                 .iter()
                 .zip(layout.placements.iter())
                 .all(|(s, p)| match s {
                     Shape::Component(c) => {
-                        (c.transform.translation.0 - p.tx).abs() <= METRIC_EPSILON
+                        ((c.transform.translation.0 + dx) - p.tx).abs() <= METRIC_EPSILON
                             && (c.transform.translation.1 - p.ty).abs() <= METRIC_EPSILON
                     }
                     _ => false,

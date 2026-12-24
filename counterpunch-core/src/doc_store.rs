@@ -71,13 +71,13 @@ pub enum PathSeg {
     Key(String),
 }
 
-const FLAG_EMIT_EMPTY_ANCHORS: u8 = 1 << 0;
-const FLAG_EMIT_EMPTY_GUIDES: u8 = 1 << 1;
-const FLAG_EMIT_SMOOTH_FALSE: u8 = 1 << 2;
-const FLAG_EMIT_EXPORTED_TRUE: u8 = 1 << 3;
-const FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC: u8 = 1 << 4;
-const FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC: u8 = 1 << 5;
-const FLAG_EMIT_EXPLICIT_OFFSET: u8 = 1 << 6;
+pub(crate) const FLAG_EMIT_EMPTY_ANCHORS: u8 = 1 << 0;
+pub(crate) const FLAG_EMIT_EMPTY_GUIDES: u8 = 1 << 1;
+pub(crate) const FLAG_EMIT_SMOOTH_FALSE: u8 = 1 << 2;
+pub(crate) const FLAG_EMIT_EXPORTED_TRUE: u8 = 1 << 3;
+pub(crate) const FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC: u8 = 1 << 4;
+pub(crate) const FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC: u8 = 1 << 5;
+pub(crate) const FLAG_EMIT_EXPLICIT_OFFSET: u8 = 1 << 6;
 
 #[cfg(feature = "ydoc")]
 use crate::ydoc::to_json_string_presized;
@@ -577,6 +577,22 @@ pub enum GlyphSlot {
 }
 
 impl GlyphSlot {
+    /// Construct a `GlyphSlot::Typed` directly from a typed `babelfont::Glyph`
+    /// without round-tripping through `serde_json::Value`.
+    pub fn from_typed(
+        glyph: babelfont::Glyph,
+        id: Option<String>,
+        extras: Option<Map<String, Value>>,
+        json_flags: u8,
+    ) -> Self {
+        Self::Typed(TypedGlyph {
+            glyph: Arc::new(glyph),
+            id,
+            extras: extras.filter(|m| !m.is_empty()).map(Arc::new),
+            json_flags,
+        })
+    }
+
     /// PM-298: O(1) pointer-identity equality for CoW glyph diffing.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -2963,7 +2979,11 @@ impl RustDoc {
 
     /// O(1) insert or in-place replace of a glyph from JSON by `name`.
     pub fn upsert_glyph(&mut self, value: Value) {
-        let slot = GlyphSlot::from_value(value);
+        self.upsert_glyph_slot(GlyphSlot::from_value(value));
+    }
+
+    /// O(1) insert or in-place replace of an already-constructed `GlyphSlot` by `name`.
+    pub fn upsert_glyph_slot(&mut self, slot: GlyphSlot) {
         if let Some(name) = slot.name().map(SmolStr::new) {
             let prev_rev = self.revision;
             self.bump_topology_revision();

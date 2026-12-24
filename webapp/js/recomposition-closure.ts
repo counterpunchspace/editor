@@ -112,7 +112,11 @@ export function deriveEditKindsFromOperations(
         if (p.length >= 5) {
             const f = p[4];
             if (p.length === 5 && f === 'width') k.add('sidebearing');
-            else if (
+            else if (f === 'offset') {
+                k.add('outline');
+                k.add('anchor');
+                k.add('sidebearing');
+            } else if (
                 f === 'anchors' ||
                 f === 'anchorsById' ||
                 f === 'anchorOrder'
@@ -133,6 +137,11 @@ export function deriveEditKindsFromOperations(
             const ov = op.applyOldValue ?? op.oldValue,
                 nv = op.applyNewValue ?? op.newValue;
             if (hasF(ov, 'width') || hasF(nv, 'width')) k.add('sidebearing');
+            if (hasF(ov, 'offset') || hasF(nv, 'offset')) {
+                k.add('outline');
+                k.add('anchor');
+                k.add('sidebearing');
+            }
             if (hasF(ov, 'anchors') || hasF(nv, 'anchors')) k.add('anchor');
             if (hasF(ov, 'shapes') || hasF(nv, 'shapes')) {
                 k.add('outline');

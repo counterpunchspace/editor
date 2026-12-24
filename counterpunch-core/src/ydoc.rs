@@ -1985,6 +1985,128 @@ pub fn build_glyph_catalog_entry_json(
     JsonValue::Object(entry)
 }
 
+/// Collect both `component` and `metrics-key` dependency edges directly from a
+/// typed `babelfont::Glyph`, matching `collect_glyph_dep_edges` with zero JSON DOM.
+pub fn collect_typed_glyph_dep_edges(
+    glyph: &babelfont::Glyph,
+    source_id: &str,
+    id_by_name: &HashMap<String, String>,
+) -> (Vec<String>, Vec<(String, &'static str)>) {
+    let mut comp_ids: Vec<String> = Vec::new();
+    let mut seen_comp: HashSet<String> = HashSet::new();
+    let mut edges: HashMap<String, &'static str> = HashMap::new();
+
+    for layer in &glyph.layers {
+        for shape in &layer.shapes {
+            if let babelfont::Shape::Component(comp) = shape {
+                let ref_name = comp.reference.as_str();
+                if let Some(target_id) = id_by_name.get(ref_name) {
+                    if target_id != source_id && seen_comp.insert(target_id.clone()) {
+                        comp_ids.push(target_id.clone());
+                        edges.insert(target_id.clone(), "component");
+                    }
+                }
+            }
+        }
+    }
+
+    const FS_METRIC_KEYS: &[&str] = &[
+        "metric_left",
+        "metric_right",
+        "metric_width",
+        "com.schriftgestalt.Glyphs.metricLeft",
+        "com.schriftgestalt.Glyphs.metricRight",
+    ];
+    let mut raw_keys: Vec<&str> = Vec::new();
+    for key in FS_METRIC_KEYS {
+        if let Some(s) = glyph.format_specific.get(*key).and_then(JsonValue::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                raw_keys.push(trimmed);
+            }
+        }
+    }
+    for layer in &glyph.layers {
+        for key in FS_METRIC_KEYS {
+            if let Some(s) = layer.format_specific.get(*key).and_then(JsonValue::as_str) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    raw_keys.push(trimmed);
+                }
+            }
+        }
+    }
+    for raw in raw_keys {
+        if let Some(crate::metrics::ParsedMetricsKey::GlyphRef {
+            glyph_name: Some(ref_name),
+            ..
+        }) = crate::metrics::parse_metrics_key_with_glyphs(raw, |name| id_by_name.contains_key(name))
+        {
+            if let Some(target_id) = id_by_name.get(&ref_name) {
+                if target_id != source_id {
+                    edges
+                        .entry(target_id.clone())
+                        .and_modify(|k| {
+                            if *k != "metrics-key" {
+                                *k = "both";
+                            }
+                        })
+                        .or_insert("metrics-key");
+                }
+            }
+        }
+    }
+
+    let mut sorted_edges: Vec<(String, &'static str)> = edges.into_iter().collect();
+    sorted_edges.sort_by(|a, b| a.0.cmp(&b.0));
+    (comp_ids, sorted_edges)
+}
+
+/// Build a canonical Room Layout 2 glyph catalog entry JSON object directly
+/// from a typed `babelfont::Glyph`.
+pub fn build_typed_glyph_catalog_entry_json(
+    glyph: &babelfont::Glyph,
+    glyph_id: &str,
+    comp_ids: Vec<String>,
+) -> JsonValue {
+    let mut entry = JsonMap::new();
+    entry.insert("glyphId".to_string(), JsonValue::String(glyph_id.to_string()));
+    entry.insert(
+        "name".to_string(),
+        JsonValue::String(glyph.name.to_string()),
+    );
+    entry.insert(
+        "codepoints".to_string(),
+        JsonValue::Array(
+            glyph
+                .codepoints
+                .iter()
+                .map(|&cp| JsonValue::Number((cp as u64).into()))
+                .collect(),
+        ),
+    );
+    if let Some(ref pn) = glyph.production_name {
+        entry.insert(
+            "productionName".to_string(),
+            JsonValue::String(pn.to_string()),
+        );
+    }
+    entry.insert(
+        "latestGlyphRevision".to_string(),
+        JsonValue::String("0".to_string()),
+    );
+    entry.insert("exported".to_string(), JsonValue::Bool(glyph.exported));
+    entry.insert("deleted".to_string(), JsonValue::Bool(false));
+    entry.insert("generation".to_string(), JsonValue::Number(0.into()));
+    if !comp_ids.is_empty() {
+        entry.insert(
+            "componentIds".to_string(),
+            JsonValue::Array(comp_ids.into_iter().map(JsonValue::String).collect()),
+        );
+    }
+    JsonValue::Object(entry)
+}
+
 /// Result of decoding a single `glyph:<id>` cloud shard directly into Babelfont
 /// JSON + dormant metadata, without allocating a persistent JS `Y.Doc`.
 pub struct HydratedCloudGlyphShard {
@@ -1993,6 +2115,16 @@ pub struct HydratedCloudGlyphShard {
     pub sync_revision: Option<String>,
     pub is_empty: bool,
     pub glyph_json: Option<JsonValue>,
+}
+
+/// Result of decoding a single `glyph:<id>` cloud shard directly into a typed
+/// `GlyphSlot` + dormant metadata, bypassing intermediate full-glyph JSON DOM.
+pub struct HydratedCloudGlyphShardTyped {
+    pub glyph_id: String,
+    pub stored_name: Option<String>,
+    pub sync_revision: Option<String>,
+    pub is_empty: bool,
+    pub glyph_slot: Option<crate::doc_store::GlyphSlot>,
 }
 
 /// Streaming Room Layout 2 seed encoder: encodes `font-core`, `font-deps`,
@@ -2134,40 +2266,79 @@ pub fn encode_seed_shards_from_rust_doc(
                 catalog_docs.iter().map(|d| d.transact_mut()).collect();
 
             for (slot, gid) in doc.glyphs.iter().zip(glyph_ids.iter()) {
-                let mut gval = slot.to_value();
-                CloudRoomState::normalize_seed_glyph_json(&mut gval, gid);
+                match slot {
+                    crate::doc_store::GlyphSlot::Typed(tg) => {
+                        let (comp_ids, dep_edges) =
+                            collect_typed_glyph_dep_edges(&tg.glyph, gid, &id_by_name);
+                        if !dep_edges.is_empty() {
+                            let src_map: MapRef = edges_map.insert(
+                                &mut deps_txn,
+                                gid.as_str(),
+                                yrs::MapPrelim::<Any>::new(),
+                            );
+                            for (tid, kind) in &dep_edges {
+                                src_map.insert(&mut deps_txn, tid.as_str(), *kind);
+                            }
+                        }
+                        rev_map.insert(&mut deps_txn, gid.as_str(), "0");
 
-                let (comp_ids, dep_edges) = collect_glyph_dep_edges(&gval, gid, &id_by_name);
-                if !dep_edges.is_empty() {
-                    let src_map: MapRef = edges_map.insert(
-                        &mut deps_txn,
-                        gid.as_str(),
-                        yrs::MapPrelim::<Any>::new(),
-                    );
-                    for (tid, kind) in &dep_edges {
-                        src_map.insert(&mut deps_txn, tid.as_str(), *kind);
+                        let entry =
+                            build_typed_glyph_catalog_entry_json(&tg.glyph, gid, comp_ids);
+                        let bucket = bucket_for(gid, catalog_buckets) as usize;
+                        ydoc_write::set_json_map_entry(
+                            &mut catalog_txns[bucket],
+                            &catalog_maps[bucket],
+                            gid,
+                            &entry,
+                        )
+                        .map_err(CoreError::Hydration)?;
+
+                        let gdoc = Doc::new();
+                        {
+                            let gmap = gdoc.get_or_insert_map("glyph");
+                            let mut gtxn = gdoc.transact_mut();
+                            ydoc_write::fill_glyph_ymap_from_typed(&mut gtxn, &gmap, tg, gid)
+                                .map_err(CoreError::Hydration)?;
+                        }
+                        glyph_shards.push((format!("glyph:{gid}"), encode_ydoc_state(&gdoc)));
+                    }
+                    crate::doc_store::GlyphSlot::Raw(_) => {
+                        let mut gval = slot.to_value();
+                        CloudRoomState::normalize_seed_glyph_json(&mut gval, gid);
+
+                        let (comp_ids, dep_edges) = collect_glyph_dep_edges(&gval, gid, &id_by_name);
+                        if !dep_edges.is_empty() {
+                            let src_map: MapRef = edges_map.insert(
+                                &mut deps_txn,
+                                gid.as_str(),
+                                yrs::MapPrelim::<Any>::new(),
+                            );
+                            for (tid, kind) in &dep_edges {
+                                src_map.insert(&mut deps_txn, tid.as_str(), *kind);
+                            }
+                        }
+                        rev_map.insert(&mut deps_txn, gid.as_str(), "0");
+
+                        let entry = build_glyph_catalog_entry_json(&gval, gid, comp_ids);
+                        let bucket = bucket_for(gid, catalog_buckets) as usize;
+                        ydoc_write::set_json_map_entry(
+                            &mut catalog_txns[bucket],
+                            &catalog_maps[bucket],
+                            gid,
+                            &entry,
+                        )
+                        .map_err(CoreError::Hydration)?;
+
+                        let gdoc = Doc::new();
+                        {
+                            let gmap = gdoc.get_or_insert_map("glyph");
+                            let mut gtxn = gdoc.transact_mut();
+                            ydoc_write::fill_glyph_ymap(&mut gtxn, &gmap, &gval)
+                                .map_err(CoreError::Hydration)?;
+                        }
+                        glyph_shards.push((format!("glyph:{gid}"), encode_ydoc_state(&gdoc)));
                     }
                 }
-                rev_map.insert(&mut deps_txn, gid.as_str(), "0");
-
-                let entry = build_glyph_catalog_entry_json(&gval, gid, comp_ids);
-                let bucket = bucket_for(gid, catalog_buckets) as usize;
-                ydoc_write::set_json_map_entry(
-                    &mut catalog_txns[bucket],
-                    &catalog_maps[bucket],
-                    gid,
-                    &entry,
-                )
-                .map_err(CoreError::Hydration)?;
-
-                let gdoc = Doc::new();
-                {
-                    let gmap = gdoc.get_or_insert_map("glyph");
-                    let mut gtxn = gdoc.transact_mut();
-                    ydoc_write::fill_glyph_ymap(&mut gtxn, &gmap, &gval)
-                        .map_err(CoreError::Hydration)?;
-                }
-                glyph_shards.push((format!("glyph:{gid}"), encode_ydoc_state(&gdoc)));
             }
         }
 
@@ -2267,7 +2438,7 @@ pub fn decode_cloud_glyph_shard_for_hydrate(
     }
     // Validate drawing geometry completeness (same invariant as
     // `PatchSyncEngine._assertGeometryCompleteAfterConvergedState`).
-    if let Some(Value::YMap(layers_by_id)) = glyph_map.get(&txn, "layersById") {
+    if let Some(Value::YMap(layers_by_id)) = glyph_map.get(&txn, "layers") {
         for (_lid, lval) in layers_by_id.iter(&txn) {
             if let Value::YMap(layer_map) = lval {
                 ydoc_write::assert_drawing_geometry_complete(&txn, &layer_map)
@@ -2293,6 +2464,880 @@ pub fn decode_cloud_glyph_shard_for_hydrate(
         sync_revision,
         is_empty: false,
         glyph_json: Some(glyph_json),
+    })
+}
+
+fn yany_to_f64(val: &Value) -> Option<f64> {
+    match val {
+        Value::Any(Any::Number(n)) if n.is_finite() => Some(*n),
+        Value::Any(Any::BigInt(n)) => Some(*n as f64),
+        _ => None,
+    }
+}
+
+fn yany_to_string(val: &Value) -> Option<String> {
+    match val {
+        Value::Any(Any::String(s)) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn ymap_to_format_specific<T: ReadTxn>(
+    txn: &T,
+    val: Value,
+    strip_is_interpolated_false: bool,
+) -> Option<babelfont::FormatSpecific> {
+    let json_val = match val {
+        Value::YMap(m) => ymap_to_json(txn, &m),
+        Value::Any(Any::Map(m)) => any_to_json(&Any::Map(m)),
+        _ => return None,
+    };
+    let JsonValue::Object(mut obj) = json_val else {
+        return None;
+    };
+    if strip_is_interpolated_false && obj.get("isInterpolated") == Some(&JsonValue::Bool(false)) {
+        obj.remove("isInterpolated");
+    }
+    let mut fs = babelfont::FormatSpecific::default();
+    for (k, v) in obj {
+        fs.insert(k, v);
+    }
+    Some(fs)
+}
+
+fn parse_layer_type_from_yval<T: ReadTxn>(txn: &T, val: Value) -> Option<babelfont::LayerType> {
+    match val {
+        Value::Any(Any::String(s)) if s.as_ref() == "FreeFloating" => {
+            Some(babelfont::LayerType::FreeFloating)
+        }
+        Value::YMap(m) => {
+            if let Some(t) = m.get(txn, "type").and_then(|v| yany_to_string(&v)) {
+                match t.as_str() {
+                    "FreeFloating" => Some(babelfont::LayerType::FreeFloating),
+                    "DefaultForMaster" => m
+                        .get(txn, "master")
+                        .and_then(|v| yany_to_string(&v))
+                        .map(babelfont::LayerType::DefaultForMaster),
+                    "AssociatedWithMaster" => m
+                        .get(txn, "master")
+                        .and_then(|v| yany_to_string(&v))
+                        .map(babelfont::LayerType::AssociatedWithMaster),
+                    _ => None,
+                }
+            } else if let Some(mid) = m
+                .get(txn, "DefaultForMaster")
+                .and_then(|v| yany_to_string(&v))
+            {
+                Some(babelfont::LayerType::DefaultForMaster(mid))
+            } else if let Some(mid) = m
+                .get(txn, "AssociatedWithMaster")
+                .and_then(|v| yany_to_string(&v))
+            {
+                Some(babelfont::LayerType::AssociatedWithMaster(mid))
+            } else {
+                None
+            }
+        }
+        Value::Any(Any::Map(m)) => {
+            let get_str = |k: &str| match m.get(k) {
+                Some(Any::String(s)) => Some(s.to_string()),
+                _ => None,
+            };
+            if let Some(t) = get_str("type") {
+                match t.as_str() {
+                    "FreeFloating" => Some(babelfont::LayerType::FreeFloating),
+                    "DefaultForMaster" => {
+                        get_str("master").map(babelfont::LayerType::DefaultForMaster)
+                    }
+                    "AssociatedWithMaster" => {
+                        get_str("master").map(babelfont::LayerType::AssociatedWithMaster)
+                    }
+                    _ => None,
+                }
+            } else if let Some(mid) = get_str("DefaultForMaster") {
+                Some(babelfont::LayerType::DefaultForMaster(mid))
+            } else if let Some(mid) = get_str("AssociatedWithMaster") {
+                Some(babelfont::LayerType::AssociatedWithMaster(mid))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_node_type_str(s: &str) -> Option<babelfont::NodeType> {
+    match s {
+        "Move" => Some(babelfont::NodeType::Move),
+        "Line" => Some(babelfont::NodeType::Line),
+        "OffCurve" => Some(babelfont::NodeType::OffCurve),
+        "Curve" => Some(babelfont::NodeType::Curve),
+        "QCurve" => Some(babelfont::NodeType::QCurve),
+        "Quartic" => Some(babelfont::NodeType::Quartic),
+        "Hobby" => Some(babelfont::NodeType::Hobby),
+        "Spiro" => Some(babelfont::NodeType::Spiro),
+        "RaphNewSpiral" => Some(babelfont::NodeType::RaphNewSpiral),
+        _ => None,
+    }
+}
+
+fn parse_packed_xy_fast(raw: &str) -> Option<(f64, f64)> {
+    crate::drawing_geometry::decode_packed_xy(raw).ok()
+}
+
+fn parse_decomposed_affine_from_yval<T: ReadTxn>(
+    txn: &T,
+    val: Value,
+) -> Option<babelfont::DecomposedAffine> {
+    let mut j = yval_to_json(txn, val);
+    let normalize_order = j
+        .get("order")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|s| s != "Glyphs" && s != "RestOfTheWorld");
+    if normalize_order {
+        if let Some(obj) = j.as_object_mut() {
+            obj.insert(
+                "order".to_string(),
+                JsonValue::String("RestOfTheWorld".to_string()),
+            );
+        }
+    }
+    serde_json::from_value(j).ok()
+}
+
+fn parse_shapes_from_ymap_typed<T: ReadTxn>(
+    txn: &T,
+    layer_map: &MapRef,
+) -> Result<Option<(Vec<babelfont::Shape>, bool)>, String> {
+    let Some(topo_val) = layer_map.get(txn, crate::drawing_geometry::DRAWING_GEOMETRY_TOPOLOGY_KEY)
+    else {
+        return Ok(None);
+    };
+    let Some(topo_raw) = yany_to_string(&topo_val) else {
+        return Err("geometryTopology is not a string".to_string());
+    };
+    let topo = crate::drawing_geometry::decode_geometry_topology(&topo_raw)
+        .map_err(|e| format!("Failed to parse geometryTopology: {e}"))?;
+    let positions_map = match layer_map.get(txn, crate::drawing_geometry::DRAWING_NODE_POSITIONS_KEY)
+    {
+        Some(Value::YMap(m)) => Some(m),
+        None => None,
+        Some(_) => return Err("nodePositionsById is not a map".to_string()),
+    };
+    let shape_data_map = match layer_map.get(txn, crate::drawing_geometry::DRAWING_SHAPE_DATA_KEY) {
+        Some(Value::YMap(m)) => Some(m),
+        None => None,
+        Some(_) => return Err("shapeDataById is not a map".to_string()),
+    };
+
+    let mut shapes = Vec::with_capacity(topo.shapes.len());
+    let mut saw_any_node = false;
+    for tshape in topo.shapes {
+        match tshape {
+            crate::drawing_geometry::TopologyShape::Path {
+                id,
+                c,
+                n,
+                t,
+                s,
+                ..
+            } => {
+                if n.len() != t.len() || n.len() != s.len() {
+                    return Err(format!("Path {id} topology arrays have mismatched lengths"));
+                }
+                let mut path_fs = babelfont::FormatSpecific::default();
+                let mut node_fs_map: Option<JsonMap<String, JsonValue>> = None;
+                if let Some(ref sd_map) = shape_data_map {
+                    if let Some(entry_val) = sd_map.get(txn, id.as_str()) {
+                        let entry_json = yval_to_json(txn, entry_val);
+                        let Some(mut obj) = entry_json.as_object().cloned() else {
+                            return Ok(None);
+                        };
+                        if let Some(JsonValue::Object(nfs)) = obj.remove("_nodeFormatSpecific") {
+                            node_fs_map = Some(nfs);
+                        }
+                        if let Some(fs_val) = obj.remove("format_specific") {
+                            if let JsonValue::Object(fso) = fs_val {
+                                for (fk, fv) in fso {
+                                    path_fs.insert(fk, fv);
+                                }
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                        if !obj.is_empty() {
+                            return Ok(None);
+                        }
+                    }
+                }
+                let mut nodes = Vec::with_capacity(n.len());
+                for ((node_id, nt_str), smooth) in
+                    n.into_iter().zip(t.into_iter()).zip(s.into_iter())
+                {
+                    saw_any_node = true;
+                    let Some(nodetype) = parse_node_type_str(&nt_str) else {
+                        return Err(format!("Invalid nodetype {nt_str}"));
+                    };
+                    let pos_raw = positions_map
+                        .as_ref()
+                        .and_then(|pm| pm.get(txn, node_id.as_str()))
+                        .and_then(|v| yany_to_string(&v))
+                        .ok_or_else(|| format!("Missing node position for {node_id}"))?;
+                    let (x, y) = parse_packed_xy_fast(&pos_raw)
+                        .ok_or_else(|| format!("Invalid packed xy for {node_id}"))?;
+                    let mut nfs = babelfont::FormatSpecific::default();
+                    if let Some(ref m) = node_fs_map {
+                        if let Some(JsonValue::Object(nfo)) = m.get(&node_id) {
+                            for (fk, fv) in nfo {
+                                nfs.insert(fk.clone(), fv.clone());
+                            }
+                        }
+                    }
+                    nodes.push(babelfont::Node {
+                        id: Some(node_id),
+                        x,
+                        y,
+                        nodetype,
+                        smooth,
+                        format_specific: nfs,
+                    });
+                }
+                shapes.push(babelfont::Shape::Path(babelfont::Path {
+                    id: Some(id),
+                    nodes,
+                    closed: c,
+                    format_specific: path_fs,
+                }));
+            }
+            crate::drawing_geometry::TopologyShape::Component { id, .. } => {
+                let Some(sd_val) = shape_data_map
+                    .as_ref()
+                    .and_then(|sd| sd.get(txn, id.as_str()))
+                else {
+                    return Err(format!("Missing shapeDataById for component {id}"));
+                };
+                let Value::YMap(cm) = sd_val else {
+                    return Ok(None);
+                };
+                let mut reference: Option<String> = None;
+                let mut transform = babelfont::DecomposedAffine::default();
+                let mut location: indexmap::IndexMap<String, fontdrasil::coords::DesignCoord> =
+                    indexmap::IndexMap::new();
+                let mut comp_fs = babelfont::FormatSpecific::default();
+                for (ck, cv) in cm.iter(txn) {
+                    if matches!(cv, Value::Any(Any::Undefined)) {
+                        continue;
+                    }
+                    match ck {
+                        "reference" => {
+                            reference = yany_to_string(&cv);
+                        }
+                        "transform" => {
+                            let Some(t) = parse_decomposed_affine_from_yval(txn, cv) else {
+                                return Ok(None);
+                            };
+                            transform = t;
+                        }
+                        "location" => {
+                            let j = yval_to_json(txn, cv);
+                            if let Some(m) = j.as_object() {
+                                for (tk, tv) in m {
+                                    let Some(coord) = tv.as_f64() else {
+                                        return Ok(None);
+                                    };
+                                    location.insert(
+                                        tk.clone(),
+                                        fontdrasil::coords::DesignCoord::new(coord),
+                                    );
+                                }
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                        "format_specific" => {
+                            let Some(fs) = ymap_to_format_specific(txn, cv, false) else {
+                                return Ok(None);
+                            };
+                            comp_fs = fs;
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                let Some(ref_name) = reference.filter(|r| !r.is_empty()) else {
+                    return Err(format!("Component {id} missing reference"));
+                };
+                shapes.push(babelfont::Shape::Component(babelfont::Component {
+                    id: Some(id),
+                    reference: smol_str::SmolStr::new(ref_name),
+                    transform,
+                    location,
+                    format_specific: comp_fs,
+                }));
+            }
+        }
+    }
+    Ok(Some((shapes, saw_any_node)))
+}
+
+fn try_decode_glyph_map_typed<T: ReadTxn>(
+    txn: &T,
+    glyph_map: &MapRef,
+    glyph_id: &str,
+    require_offset: bool,
+    station_name_by_id: &HashMap<String, String>,
+) -> Result<Option<crate::doc_store::GlyphSlot>, String> {
+    let mut name: Option<String> = None;
+    let mut category: Option<babelfont::GlyphCategory> = None;
+    let mut id_val: Option<String> = None;
+    let mut exported = true;
+    let mut production_name: Option<smol_str::SmolStr> = None;
+    let mut codepoints: Vec<u32> = Vec::new();
+    let mut direction: Option<babelfont::Direction> = None;
+    let mut component_axes: Vec<babelfont::Axis> = Vec::new();
+    let mut glyph_fs = babelfont::FormatSpecific::default();
+    let mut extras = JsonMap::new();
+    let mut json_flags: u8 = 0;
+
+    for (k, v) in glyph_map.iter(txn) {
+        if matches!(v, Value::Any(Any::Undefined)) {
+            continue;
+        }
+        match k {
+            "layers" | "layerOrder" | crate::drawing_geometry::GLYPH_FORMAT_VERSION_KEY => {}
+            "id" => {
+                id_val = yany_to_string(&v).filter(|s| !s.is_empty());
+            }
+            "name" => {
+                name = yany_to_string(&v);
+            }
+            "category" => {
+                let Some(cat_str) = yany_to_string(&v) else {
+                    return Ok(None);
+                };
+                category = match cat_str.as_str() {
+                    "Base" => Some(babelfont::GlyphCategory::Base),
+                    "Mark" => Some(babelfont::GlyphCategory::Mark),
+                    "Ligature" => Some(babelfont::GlyphCategory::Ligature),
+                    "Unknown" => Some(babelfont::GlyphCategory::Unknown),
+                    _ => serde_json::from_value(JsonValue::String(cat_str)).ok(),
+                };
+                if category.is_none() {
+                    return Ok(None);
+                }
+            }
+            "exported" => {
+                json_flags |= crate::doc_store::FLAG_EMIT_EXPORTED_TRUE;
+                if let Value::Any(Any::Bool(b)) = v {
+                    exported = b;
+                } else {
+                    return Ok(None);
+                }
+            }
+            "production_name" => {
+                if let Some(s) = yany_to_string(&v) {
+                    production_name = Some(smol_str::SmolStr::new(s));
+                } else if !matches!(v, Value::Any(Any::Null)) {
+                    return Ok(None);
+                }
+            }
+            "codepoints" => match v {
+                Value::YMap(cp_map) => {
+                    for (ck, cv) in cp_map.iter(txn) {
+                        let truthy = match cv {
+                            Value::Any(Any::Bool(b)) => b,
+                            _ => true,
+                        };
+                        if truthy {
+                            if let Ok(cp) = ck.parse::<u32>() {
+                                codepoints.push(cp);
+                            }
+                        }
+                    }
+                    codepoints.sort_unstable();
+                }
+                Value::YArray(arr) => {
+                    for item in arr.iter(txn) {
+                        if let Some(n) = yany_to_f64(&item) {
+                            if n >= 0.0 {
+                                codepoints.push(n as u32);
+                            }
+                        }
+                    }
+                }
+                _ => return Ok(None),
+            },
+            "direction" => {
+                if !matches!(v, Value::Any(Any::Null)) {
+                    let j = yval_to_json(txn, v);
+                    let Ok(d) = serde_json::from_value::<babelfont::Direction>(j) else {
+                        return Ok(None);
+                    };
+                    direction = Some(d);
+                }
+            }
+            "component_axes" => {
+                let j = yval_to_json(txn, v);
+                let Ok(axes) = serde_json::from_value::<Vec<babelfont::Axis>>(j) else {
+                    return Ok(None);
+                };
+                component_axes = axes;
+            }
+            "format_specific" => {
+                json_flags |= crate::doc_store::FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC;
+                let Some(fs) = ymap_to_format_specific(txn, v, false) else {
+                    return Ok(None);
+                };
+                glyph_fs = fs;
+            }
+            other => {
+                extras.insert(other.to_string(), yval_to_json(txn, v));
+            }
+        }
+    }
+
+    let Some(name_str) = name.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(cat) = category else {
+        return Ok(None);
+    };
+
+    let mut layers: Vec<babelfont::Layer> = Vec::new();
+    let mut saw_any_node = false;
+    if let Some(Value::YMap(layers_map)) = glyph_map.get(txn, "layers") {
+        let ordered = ydoc_read::get_ordered_map_entries(
+            txn,
+            &layers_map,
+            glyph_map.get(txn, "layerOrder"),
+        );
+        layers.reserve(ordered.len());
+        for (drawing_id, drawing_val) in ordered {
+            let Value::YMap(layer_map) = drawing_val else {
+                return Err(format!("Drawing “{drawing_id}” is not a map in the document."));
+            };
+            let mut layer = babelfont::Layer::new(0.0);
+            let mut saw_offset = false;
+            let mut offset_val: f64 = 0.0;
+            let mut saw_master = false;
+
+            for (lk, lv) in layer_map.iter(txn) {
+                if matches!(lv, Value::Any(Any::Undefined)) {
+                    continue;
+                }
+                match lk {
+                    "anchorsById"
+                    | "anchorOrder"
+                    | "guidesById"
+                    | "guideOrder"
+                    | "shapes"
+                    | "anchors"
+                    | "guides"
+                    | crate::drawing_geometry::DRAWING_GEOMETRY_TOPOLOGY_KEY
+                    | crate::drawing_geometry::DRAWING_NODE_POSITIONS_KEY
+                    | crate::drawing_geometry::DRAWING_SHAPE_DATA_KEY => {}
+                    "id" => {
+                        layer.id = yany_to_string(&lv);
+                    }
+                    "name" => {
+                        if !matches!(lv, Value::Any(Any::Null)) {
+                            let Some(s) = yany_to_string(&lv) else {
+                                return Ok(None);
+                            };
+                            layer.name = Some(s);
+                        }
+                    }
+                    "width" => {
+                        let Some(w) = yany_to_f64(&lv) else {
+                            return Ok(None);
+                        };
+                        layer.width = w as f32;
+                    }
+                    crate::drawing_geometry::DRAWING_OFFSET_KEY => {
+                        let Some(num) = yany_to_f64(&lv) else {
+                            return Err(
+                                "Drawing has a non-finite offset in the document.".to_string()
+                            );
+                        };
+                        saw_offset = true;
+                        offset_val = if num == 0.0 { 0.0 } else { num };
+                        json_flags |= crate::doc_store::FLAG_EMIT_EXPLICIT_OFFSET;
+                    }
+                    "master" => {
+                        let Some(mt) = parse_layer_type_from_yval(txn, lv) else {
+                            return Ok(None);
+                        };
+                        layer.master = mt;
+                        saw_master = true;
+                    }
+                    "active" => {
+                        if let Value::Any(Any::Bool(b)) = lv {
+                            layer.active = b;
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    "is_background" => {
+                        if let Value::Any(Any::Bool(b)) = lv {
+                            layer.is_background = b;
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    "background_layer_id" => {
+                        if !matches!(lv, Value::Any(Any::Null)) {
+                            let Some(s) = yany_to_string(&lv) else {
+                                return Ok(None);
+                            };
+                            layer.background_layer_id = Some(s);
+                        }
+                    }
+                    "vertical_advance" => {
+                        if !matches!(lv, Value::Any(Any::Null)) {
+                            let Some(v) = yany_to_f64(&lv) else {
+                                return Ok(None);
+                            };
+                            layer.vertical_advance = Some(v as f32);
+                        }
+                    }
+                    "vertical_origin" => {
+                        if !matches!(lv, Value::Any(Any::Null)) {
+                            let Some(v) = yany_to_f64(&lv) else {
+                                return Ok(None);
+                            };
+                            layer.vertical_origin = Some(v as f32);
+                        }
+                    }
+                    "layer_index" => {
+                        if !matches!(lv, Value::Any(Any::Null)) {
+                            let Some(v) = yany_to_f64(&lv) else {
+                                return Ok(None);
+                            };
+                            layer.layer_index = Some(v as i32);
+                        }
+                    }
+                    "color" => {
+                        if !matches!(lv, Value::Any(Any::Null)) {
+                            let j = yval_to_json(txn, lv);
+                            let Ok(c) = serde_json::from_value(j) else {
+                                return Ok(None);
+                            };
+                            layer.color = Some(c);
+                        }
+                    }
+                    "location" => {
+                        if !matches!(lv, Value::Any(Any::Null)) {
+                            let j = yval_to_json(txn, lv);
+                            let Some(m) = j.as_object() else {
+                                return Ok(None);
+                            };
+                            let mut loc = fontdrasil::coords::DesignLocation::new();
+                            for (tk, tv) in m {
+                                let Ok(tag) = tk.parse::<fontdrasil::types::Tag>() else {
+                                    return Ok(None);
+                                };
+                                let Some(coord) = tv.as_f64() else {
+                                    return Ok(None);
+                                };
+                                loc.insert(tag, fontdrasil::coords::DesignCoord::new(coord));
+                            }
+                            layer.location = Some(loc);
+                        }
+                    }
+                    "smart_component_location" => {
+                        if !matches!(lv, Value::Any(Any::Null)) {
+                            let j = yval_to_json(txn, lv);
+                            let Some(m) = j.as_object() else {
+                                return Ok(None);
+                            };
+                            for (sk, sv) in m {
+                                let Some(coord) = sv.as_f64() else {
+                                    return Ok(None);
+                                };
+                                layer.smart_component_location.insert(
+                                    sk.clone(),
+                                    fontdrasil::coords::DesignCoord::new(coord),
+                                );
+                            }
+                        }
+                    }
+                    "isInterpolated" => {
+                        // Inline canonicalization: strip `isInterpolated: false`, fallback otherwise.
+                        if !matches!(lv, Value::Any(Any::Bool(false))) {
+                            return Ok(None);
+                        }
+                    }
+                    "format_specific" => {
+                        json_flags |= crate::doc_store::FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                        let Some(fs) = ymap_to_format_specific(txn, lv, true) else {
+                            return Ok(None);
+                        };
+                        layer.format_specific = fs;
+                    }
+                    _ => return Ok(None),
+                }
+            }
+
+            if require_offset && !saw_offset {
+                return Err(format!(
+                    "Drawing “{drawing_id}” is missing offset in formatVersion >= 2 glyph shard."
+                ));
+            }
+            if !saw_master {
+                layer.master = babelfont::LayerType::FreeFloating;
+            }
+            if saw_offset {
+                crate::metrics::set_drawing_offset(&mut layer, offset_val);
+            }
+
+            // Inline canonicalization: strip redundant default-station drawing name.
+            if let babelfont::LayerType::DefaultForMaster(ref mid) = layer.master {
+                if !mid.is_empty() {
+                    let strip_name = layer.name.as_deref().is_some_and(|n| {
+                        n.is_empty()
+                            || station_name_by_id
+                                .get(mid.as_str())
+                                .is_some_and(|sn| sn == n)
+                    });
+                    if strip_name {
+                        layer.name = None;
+                    }
+                }
+            }
+
+            // Shapes (direct from normalized geometry)
+            let Some((shapes, layer_saw_node)) = parse_shapes_from_ymap_typed(txn, &layer_map)?
+            else {
+                return Ok(None);
+            };
+            saw_any_node |= layer_saw_node;
+            layer.shapes = shapes;
+
+            // Anchors (direct from anchorsById + anchorOrder)
+            if let Some(Value::YMap(anchors_map)) = layer_map.get(txn, "anchorsById") {
+                json_flags |= crate::doc_store::FLAG_EMIT_EMPTY_ANCHORS;
+                for (_aid, aval) in ydoc_read::get_ordered_map_entries(
+                    txn,
+                    &anchors_map,
+                    layer_map.get(txn, "anchorOrder"),
+                ) {
+                    let Value::YMap(am) = aval else {
+                        return Ok(None);
+                    };
+                    let mut anc_id: Option<String> = None;
+                    let mut anc_name = String::new();
+                    let mut ax = 0.0;
+                    let mut ay = 0.0;
+                    let mut afs = babelfont::FormatSpecific::default();
+                    for (ak, av) in am.iter(txn) {
+                        if matches!(av, Value::Any(Any::Undefined)) {
+                            continue;
+                        }
+                        match ak {
+                            "id" => anc_id = yany_to_string(&av),
+                            "name" => anc_name = yany_to_string(&av).unwrap_or_default(),
+                            "x" => {
+                                let Some(n) = yany_to_f64(&av) else {
+                                    return Ok(None);
+                                };
+                                ax = n;
+                            }
+                            "y" => {
+                                let Some(n) = yany_to_f64(&av) else {
+                                    return Ok(None);
+                                };
+                                ay = n;
+                            }
+                            "format_specific" => {
+                                let Some(fs) = ymap_to_format_specific(txn, av, false) else {
+                                    return Ok(None);
+                                };
+                                afs = fs;
+                            }
+                            _ => return Ok(None),
+                        }
+                    }
+                    layer.anchors.push(babelfont::Anchor {
+                        id: anc_id,
+                        name: anc_name,
+                        x: ax,
+                        y: ay,
+                        format_specific: afs,
+                    });
+                }
+            }
+
+            // Guides (direct from guidesById + guideOrder; fallback on legacy shape)
+            if let Some(Value::YMap(guides_map)) = layer_map.get(txn, "guidesById") {
+                json_flags |= crate::doc_store::FLAG_EMIT_EMPTY_GUIDES;
+                for (_gid_k, gval) in ydoc_read::get_ordered_map_entries(
+                    txn,
+                    &guides_map,
+                    layer_map.get(txn, "guideOrder"),
+                ) {
+                    let gj = yval_to_json(txn, gval);
+                    if gj.as_object().is_some_and(|go| {
+                        go.contains_key("angle") || go.get("pos").is_some_and(JsonValue::is_array)
+                    }) {
+                        return Ok(None);
+                    }
+                    let Ok(guide) = serde_json::from_value::<babelfont::Guide>(gj) else {
+                        return Ok(None);
+                    };
+                    layer.guides.push(guide);
+                }
+            }
+
+            layers.push(layer);
+        }
+    }
+
+    if !saw_any_node {
+        json_flags |= crate::doc_store::FLAG_EMIT_SMOOTH_FALSE;
+    } else {
+        // Reconstructed geometry always emits `smooth: bool`.
+        json_flags |= crate::doc_store::FLAG_EMIT_SMOOTH_FALSE;
+    }
+
+    let mut glyph = babelfont::Glyph::new(&name_str);
+    glyph.production_name = production_name;
+    glyph.category = cat;
+    glyph.codepoints = codepoints;
+    glyph.layers = layers;
+    glyph.exported = exported;
+    glyph.direction = direction;
+    glyph.component_axes = component_axes;
+    glyph.format_specific = glyph_fs;
+
+    let final_id = Some(id_val.unwrap_or_else(|| glyph_id.to_string()));
+    Ok(Some(crate::doc_store::GlyphSlot::from_typed(
+        glyph,
+        final_id,
+        if extras.is_empty() { None } else { Some(extras) },
+        json_flags,
+    )))
+}
+
+/// Fast-path cloud glyph shard decoder: decodes `yrs::MapRef` directly into a
+/// typed `GlyphSlot` (with inline default-station name strip, `isInterpolated: false`
+/// strip, `formatVersion >= 2` offset validation & geometry completeness check),
+/// falling back to `reconstruct_glyph_json` only for unknown/legacy keys.
+pub fn decode_cloud_glyph_shard_typed(
+    glyph_id: &str,
+    bytes: &[u8],
+    station_name_by_id: &HashMap<String, String>,
+) -> Result<HydratedCloudGlyphShardTyped, String> {
+    let doc = Doc::new();
+    if !bytes.is_empty() {
+        let mut txn = doc.transact_mut();
+        let update = Update::decode_v1(bytes)
+            .map_err(|e| format!("Failed to decode Yjs update for glyph:{glyph_id}: {e}"))?;
+        txn.apply_update(update);
+    }
+    let txn = doc.transact();
+    let sync_revision = txn
+        .get_map("sync")
+        .and_then(|sync_map| match sync_map.get(&txn, "revision") {
+            Some(Value::Any(Any::String(s))) if !s.is_empty() => Some(s.to_string()),
+            _ => None,
+        });
+    let Some(glyph_map) = txn.get_map("glyph") else {
+        return Ok(HydratedCloudGlyphShardTyped {
+            glyph_id: glyph_id.to_string(),
+            stored_name: None,
+            sync_revision,
+            is_empty: true,
+            glyph_slot: None,
+        });
+    };
+    if glyph_map.len(&txn) == 0 {
+        return Ok(HydratedCloudGlyphShardTyped {
+            glyph_id: glyph_id.to_string(),
+            stored_name: None,
+            sync_revision,
+            is_empty: true,
+            glyph_slot: None,
+        });
+    }
+
+    let glyph_format_version =
+        match glyph_map.get(&txn, crate::drawing_geometry::GLYPH_FORMAT_VERSION_KEY) {
+            Some(Value::Any(Any::BigInt(n))) => n,
+            Some(Value::Any(Any::Number(n))) if n.is_finite() => n as i64,
+            _ => 1,
+        };
+    let require_offset =
+        glyph_format_version >= crate::drawing_geometry::GLYPH_FORMAT_VERSION_WITH_OFFSET;
+
+    // Validate drawing geometry completeness & v2 offset presence on every drawing.
+    if let Some(Value::YMap(layers_map)) = glyph_map.get(&txn, "layers") {
+        for (lid, lval) in layers_map.iter(&txn) {
+            if let Value::YMap(layer_map) = lval {
+                ydoc_write::assert_drawing_geometry_complete(&txn, &layer_map)
+                    .map_err(|e| e.to_string())?;
+                match layer_map.get(&txn, crate::drawing_geometry::DRAWING_OFFSET_KEY) {
+                    Some(v) => {
+                        if yany_to_f64(&v).is_none() {
+                            return Err(format!(
+                                "Drawing “{lid}” has a non-finite offset in the document."
+                            ));
+                        }
+                    }
+                    None if require_offset => {
+                        return Err(format!(
+                            "Drawing “{lid}” is missing offset in formatVersion >= 2 glyph shard."
+                        ));
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    if let Some(slot) = try_decode_glyph_map_typed(
+        &txn,
+        &glyph_map,
+        glyph_id,
+        require_offset,
+        station_name_by_id,
+    )? {
+        let stored_name = slot
+            .name()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return Ok(HydratedCloudGlyphShardTyped {
+            glyph_id: glyph_id.to_string(),
+            stored_name,
+            sync_revision,
+            is_empty: false,
+            glyph_slot: Some(slot),
+        });
+    }
+
+    // Fallback to JSON reconstruction for unknown/legacy keys.
+    let mut glyph_json =
+        reconstruct_glyph_json(&txn, &glyph_map).map_err(|e| e.to_string())?;
+    let stored_name = glyph_json
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(obj) = glyph_json.as_object_mut() {
+        if !obj
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            obj.insert("id".to_string(), JsonValue::String(glyph_id.to_string()));
+        }
+    }
+    crate::doc_store::canonicalize_glyph_value(&mut glyph_json, station_name_by_id);
+    let slot = crate::doc_store::GlyphSlot::from_value(glyph_json);
+    Ok(HydratedCloudGlyphShardTyped {
+        glyph_id: glyph_id.to_string(),
+        stored_name,
+        sync_revision,
+        is_empty: false,
+        glyph_slot: Some(slot),
     })
 }
 
@@ -7270,7 +8315,7 @@ pub fn read_keyed_pair_ids<T: ReadTxn>(
     Ok((ids, deleted, repeated))
 }
 
-fn get_ordered_map_entries<T: ReadTxn>(
+pub(crate) fn get_ordered_map_entries<T: ReadTxn>(
     txn: &T,
     map: &yrs::MapRef,
     order_val: Option<Value>,
@@ -9981,6 +11026,425 @@ pub fn fill_glyph_ymap(
     Ok(())
 }
 
+fn node_type_to_str(nt: babelfont::NodeType) -> &'static str {
+    match nt {
+        babelfont::NodeType::Move => "Move",
+        babelfont::NodeType::Line => "Line",
+        babelfont::NodeType::OffCurve => "OffCurve",
+        babelfont::NodeType::Curve => "Curve",
+        babelfont::NodeType::QCurve => "QCurve",
+        babelfont::NodeType::Quartic => "Quartic",
+        babelfont::NodeType::Hobby => "Hobby",
+        babelfont::NodeType::Spiro => "Spiro",
+        babelfont::NodeType::RaphNewSpiral => "RaphNewSpiral",
+    }
+}
+
+fn glyph_category_to_string(cat: &babelfont::GlyphCategory) -> String {
+    match cat {
+        babelfont::GlyphCategory::Base => "Base".to_string(),
+        babelfont::GlyphCategory::Mark => "Mark".to_string(),
+        babelfont::GlyphCategory::Ligature => "Ligature".to_string(),
+        babelfont::GlyphCategory::Unknown => "Unknown".to_string(),
+        other => serde_json::to_value(other)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "Unknown".to_string()),
+    }
+}
+
+/// Populate `glyph_map` directly from a `TypedGlyph` (seed fast path),
+/// emitting `formatVersion = 2` and explicit finite `offset` per drawing
+/// without constructing intermediate full-glyph `serde_json::Value` DOMs.
+pub fn fill_glyph_ymap_from_typed(
+    txn: &mut yrs::TransactionMut,
+    glyph_map: &yrs::MapRef,
+    tg: &crate::doc_store::TypedGlyph,
+    gid: &str,
+) -> Result<(), String> {
+    let g = tg.glyph.as_ref();
+    // If any shape is opaque FormatSpecific, fall back to the JSON path.
+    if g.layers.iter().any(|l| {
+        l.shapes
+            .iter()
+            .any(|s| matches!(s, babelfont::Shape::FormatSpecific(_)))
+    }) {
+        let mut gval = tg.to_value();
+        crate::ydoc::CloudRoomState::normalize_seed_glyph_json(&mut gval, gid);
+        return fill_glyph_ymap(txn, glyph_map, &gval);
+    }
+
+    glyph_map.insert(
+        txn,
+        GLYPH_FORMAT_VERSION_KEY,
+        Any::BigInt(GLYPH_FORMAT_VERSION_WITH_OFFSET),
+    );
+    glyph_map.insert(txn, "id", Any::String(gid.into()));
+    glyph_map.insert(txn, "name", Any::String(g.name.as_str().into()));
+    glyph_map.insert(
+        txn,
+        "category",
+        Any::String(glyph_category_to_string(&g.category).into()),
+    );
+    if let Some(ref pn) = g.production_name {
+        glyph_map.insert(txn, "production_name", Any::String(pn.as_str().into()));
+    }
+    if !g.codepoints.is_empty() {
+        let items: Vec<String> = g.codepoints.iter().map(|cp| cp.to_string()).collect();
+        write_membership_map(txn, glyph_map, "codepoints", &items);
+    }
+    if !g.exported || (tg.json_flags & crate::doc_store::FLAG_EMIT_EXPORTED_TRUE) != 0 {
+        glyph_map.insert(txn, "exported", Any::Bool(g.exported));
+    }
+    if let Some(ref dir) = g.direction {
+        if let Ok(v) = serde_json::to_value(dir) {
+            set_json_map_entry(txn, glyph_map, "direction", &v)?;
+        }
+    }
+    if !g.component_axes.is_empty() {
+        if let Ok(v) = serde_json::to_value(&g.component_axes) {
+            set_json_map_entry(txn, glyph_map, "component_axes", &v)?;
+        }
+    }
+    if !babelfont::FormatSpecific::is_empty(&g.format_specific)
+        || (tg.json_flags & crate::doc_store::FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC) != 0
+    {
+        let fs_map: yrs::MapRef =
+            glyph_map.insert(txn, "format_specific", MapPrelim::<Any>::new());
+        for (fk, fv) in g.format_specific.iter() {
+            set_json_map_entry(txn, &fs_map, fk, fv)?;
+        }
+    }
+    if let Some(ref extras) = tg.extras {
+        for (ek, ev) in extras.iter() {
+            set_json_map_entry(txn, glyph_map, ek, ev)?;
+        }
+    }
+
+    let layers_map: yrs::MapRef = glyph_map.insert(txn, "layers", MapPrelim::<Any>::new());
+    let layer_order: yrs::ArrayRef =
+        glyph_map.insert(txn, "layerOrder", ArrayPrelim::from(Vec::<Any>::new()));
+    let client_id = txn.doc().client_id();
+    let mut seen_layer_ids = HashSet::with_capacity(g.layers.len());
+
+    for layer in &g.layers {
+        let layer_id = layer
+            .id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "RESTING_WRITE:drawing id is not a non-empty string".to_string())?;
+        if !seen_layer_ids.insert(layer_id.to_string()) {
+            return Err(format!("RESTING_WRITE:drawing “{layer_id}” appears twice"));
+        }
+        let width = layer.width as f64;
+        if !width.is_finite() {
+            return Err(format!(
+                "RESTING_WRITE:drawing “{layer_id}” width is not a finite number"
+            ));
+        }
+        let off_raw = crate::metrics::drawing_offset(layer);
+        if !off_raw.is_finite() {
+            return Err("RESTING_WRITE:drawing offset is not a finite number".to_string());
+        }
+        let off = if off_raw == 0.0 { 0.0 } else { off_raw };
+
+        let layer_map: yrs::MapRef = layers_map.insert(txn, layer_id, MapPrelim::<Any>::new());
+        layer_order.push_back(txn, Any::String(layer_id.into()));
+
+        layer_map.insert(txn, "id", Any::String(layer_id.into()));
+        layer_map.insert(txn, "width", Any::Number(width));
+        layer_map.insert(txn, DRAWING_OFFSET_KEY, Any::Number(off));
+        if layer.active {
+            layer_map.insert(txn, "active", Any::Bool(true));
+        }
+        if let Some(va) = layer.vertical_advance {
+            layer_map.insert(txn, "vertical_advance", Any::Number(va as f64));
+        }
+        if let Some(vo) = layer.vertical_origin {
+            layer_map.insert(txn, "vertical_origin", Any::Number(vo as f64));
+        }
+        if let Some(ref lname) = layer.name {
+            layer_map.insert(txn, "name", Any::String(lname.as_str().into()));
+        }
+        if layer.is_background {
+            layer_map.insert(txn, "is_background", Any::Bool(true));
+        }
+        if let Some(ref bg_id) = layer.background_layer_id {
+            layer_map.insert(txn, "background_layer_id", Any::String(bg_id.as_str().into()));
+        }
+        if let Some(li) = layer.layer_index {
+            layer_map.insert(txn, "layer_index", Any::BigInt(li as i64));
+        }
+        if let Some(ref color) = layer.color {
+            if let Ok(v) = serde_json::to_value(color) {
+                set_json_map_entry(txn, &layer_map, "color", &v)?;
+            }
+        }
+        if let Some(ref loc) = layer.location {
+            let loc_map: yrs::MapRef = layer_map.insert(txn, "location", MapPrelim::<Any>::new());
+            for (tag, coord) in loc.iter() {
+                loc_map.insert(txn, tag.to_string(), Any::Number(coord.to_f64()));
+            }
+        }
+        if !layer.smart_component_location.is_empty() {
+            let sloc_map: yrs::MapRef = layer_map.insert(
+                txn,
+                "smart_component_location",
+                MapPrelim::<Any>::new(),
+            );
+            for (sk, coord) in layer.smart_component_location.iter() {
+                sloc_map.insert(txn, sk.as_str(), Any::Number(coord.to_f64()));
+            }
+        }
+
+        // Master / station link
+        let master_map: yrs::MapRef = layer_map.insert(txn, "master", MapPrelim::<Any>::new());
+        match &layer.master {
+            babelfont::LayerType::DefaultForMaster(mid) => {
+                master_map.insert(txn, "type", Any::String("DefaultForMaster".into()));
+                master_map.insert(txn, "master", Any::String(mid.as_str().into()));
+            }
+            babelfont::LayerType::AssociatedWithMaster(mid) => {
+                master_map.insert(txn, "type", Any::String("AssociatedWithMaster".into()));
+                master_map.insert(txn, "master", Any::String(mid.as_str().into()));
+            }
+            babelfont::LayerType::FreeFloating => {
+                master_map.insert(txn, "type", Any::String("FreeFloating".into()));
+            }
+        }
+
+        // Drawing format_specific (omitting internal DRAWING_OFFSET_FS_KEY)
+        let fs_map: yrs::MapRef =
+            layer_map.insert(txn, DRAWING_FORMAT_SPECIFIC_KEY, MapPrelim::<Any>::new());
+        for (fk, fv) in layer.format_specific.iter() {
+            if fk.as_str() == crate::metrics::DRAWING_OFFSET_FS_KEY {
+                continue;
+            }
+            set_json_map_entry(txn, &fs_map, fk, fv)?;
+        }
+
+        // Anchors -> anchorsById + anchorOrder
+        if !layer.anchors.is_empty()
+            || (tg.json_flags & crate::doc_store::FLAG_EMIT_EMPTY_ANCHORS) != 0
+        {
+            let anchors_map: yrs::MapRef =
+                layer_map.insert(txn, "anchorsById", MapPrelim::<Any>::new());
+            let anchor_order: yrs::ArrayRef =
+                layer_map.insert(txn, "anchorOrder", ArrayPrelim::from(Vec::<Any>::new()));
+            for anchor in &layer.anchors {
+                let aid = match anchor.id.as_deref().filter(|s| !s.is_empty()) {
+                    Some(s) => s.to_string(),
+                    None => {
+                        let c = GENERATED_GEOMETRY_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        format!("{layer_id}-a{client_id}-{c}")
+                    }
+                };
+                let am: yrs::MapRef = anchors_map.insert(txn, aid.as_str(), MapPrelim::<Any>::new());
+                am.insert(txn, "id", Any::String(aid.as_str().into()));
+                am.insert(txn, "name", Any::String(anchor.name.as_str().into()));
+                am.insert(txn, "x", Any::Number(anchor.x));
+                am.insert(txn, "y", Any::Number(anchor.y));
+                if !babelfont::FormatSpecific::is_empty(&anchor.format_specific) {
+                    let afs: yrs::MapRef =
+                        am.insert(txn, "format_specific", MapPrelim::<Any>::new());
+                    for (fk, fv) in anchor.format_specific.iter() {
+                        set_json_map_entry(txn, &afs, fk, fv)?;
+                    }
+                }
+                anchor_order.push_back(txn, Any::String(aid.into()));
+            }
+        }
+
+        // Guides -> guidesById + guideOrder
+        if !layer.guides.is_empty()
+            || (tg.json_flags & crate::doc_store::FLAG_EMIT_EMPTY_GUIDES) != 0
+        {
+            let guides_map: yrs::MapRef =
+                layer_map.insert(txn, "guidesById", MapPrelim::<Any>::new());
+            let guide_order: yrs::ArrayRef =
+                layer_map.insert(txn, "guideOrder", ArrayPrelim::from(Vec::<Any>::new()));
+            for guide in &layer.guides {
+                let guide_id = match guide.id.as_deref().filter(|s| !s.is_empty()) {
+                    Some(s) => s.to_string(),
+                    None => {
+                        let c = GENERATED_GEOMETRY_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        format!("{layer_id}-gd{client_id}-{c}")
+                    }
+                };
+                let gm: yrs::MapRef =
+                    guides_map.insert(txn, guide_id.as_str(), MapPrelim::<Any>::new());
+                gm.insert(txn, "id", Any::String(guide_id.as_str().into()));
+                let pos_map: yrs::MapRef = gm.insert(txn, "pos", MapPrelim::<Any>::new());
+                pos_map.insert(txn, "x", Any::Number(guide.pos.x as f64));
+                pos_map.insert(txn, "y", Any::Number(guide.pos.y as f64));
+                pos_map.insert(txn, "angle", Any::Number(guide.pos.angle as f64));
+                if let Some(ref gname) = guide.name {
+                    gm.insert(txn, "name", Any::String(gname.as_str().into()));
+                }
+                if let Some(ref color) = guide.color {
+                    if let Ok(v) = serde_json::to_value(color) {
+                        set_json_map_entry(txn, &gm, "color", &v)?;
+                    }
+                }
+                if !babelfont::FormatSpecific::is_empty(&guide.format_specific) {
+                    let gfs: yrs::MapRef =
+                        gm.insert(txn, "format_specific", MapPrelim::<Any>::new());
+                    for (fk, fv) in guide.format_specific.iter() {
+                        set_json_map_entry(txn, &gfs, fk, fv)?;
+                    }
+                }
+                guide_order.push_back(txn, Any::String(guide_id.into()));
+            }
+        }
+
+        // Shapes -> geometryTopology + nodePositionsById + shapeDataById
+        let mut topo_shapes = Vec::with_capacity(layer.shapes.len());
+        let positions_map: yrs::MapRef =
+            layer_map.insert(txn, DRAWING_NODE_POSITIONS_KEY, MapPrelim::<Any>::new());
+        let shape_data_map: yrs::MapRef =
+            layer_map.insert(txn, DRAWING_SHAPE_DATA_KEY, MapPrelim::<Any>::new());
+
+        for shape in &layer.shapes {
+            match shape {
+                babelfont::Shape::Path(p) => {
+                    let pid = match p.id.as_deref().filter(|s| !s.is_empty()) {
+                        Some(s) => s.to_string(),
+                        None => {
+                            let c = GENERATED_GEOMETRY_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                            format!("{layer_id}-g{client_id}-{c}")
+                        }
+                    };
+                    let mut node_ids = Vec::with_capacity(p.nodes.len());
+                    let mut types = Vec::with_capacity(p.nodes.len());
+                    let mut smooth = Vec::with_capacity(p.nodes.len());
+                    let mut node_fs = JsonMap::new();
+                    for node in &p.nodes {
+                        let nid = match node.id.as_deref().filter(|s| !s.is_empty()) {
+                            Some(s) => s.to_string(),
+                            None => {
+                                let c =
+                                    GENERATED_GEOMETRY_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                                format!("{layer_id}-g{client_id}-{c}")
+                            }
+                        };
+                        let packed =
+                            crate::drawing_geometry::encode_packed_xy(node.x, node.y)?;
+                        positions_map.insert(txn, nid.as_str(), Any::String(packed.into()));
+                        types.push(node_type_to_str(node.nodetype).to_string());
+                        smooth.push(node.smooth);
+                        if !babelfont::FormatSpecific::is_empty(&node.format_specific) {
+                            let mut nfo = JsonMap::new();
+                            for (fk, fv) in node.format_specific.iter() {
+                                nfo.insert(fk.clone(), fv.clone());
+                            }
+                            node_fs.insert(nid.clone(), JsonValue::Object(nfo));
+                        }
+                        node_ids.push(nid);
+                    }
+                    topo_shapes.push(crate::drawing_geometry::TopologyShape::Path {
+                        id: pid.clone(),
+                        k: "P".to_string(),
+                        c: p.closed,
+                        n: node_ids,
+                        t: types,
+                        s: smooth,
+                    });
+                    let has_pfs = !babelfont::FormatSpecific::is_empty(&p.format_specific);
+                    let sm: yrs::MapRef =
+                        shape_data_map.insert(txn, pid.as_str(), MapPrelim::<Any>::new());
+                    if has_pfs {
+                        let pfs: yrs::MapRef =
+                            sm.insert(txn, "format_specific", MapPrelim::<Any>::new());
+                        for (fk, fv) in p.format_specific.iter() {
+                            set_json_map_entry(txn, &pfs, fk, fv)?;
+                        }
+                    }
+                    if !node_fs.is_empty() {
+                        set_json_map_entry(
+                            txn,
+                            &sm,
+                            "_nodeFormatSpecific",
+                            &JsonValue::Object(node_fs),
+                        )?;
+                    }
+                }
+                babelfont::Shape::Component(c) => {
+                    let cid = match c.id.as_deref().filter(|s| !s.is_empty()) {
+                        Some(s) => s.to_string(),
+                        None => {
+                            let cnt =
+                                GENERATED_GEOMETRY_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                            format!("{layer_id}-g{client_id}-{cnt}")
+                        }
+                    };
+                    topo_shapes.push(crate::drawing_geometry::TopologyShape::Component {
+                        id: cid.clone(),
+                        k: "C".to_string(),
+                    });
+                    let sm: yrs::MapRef =
+                        shape_data_map.insert(txn, cid.as_str(), MapPrelim::<Any>::new());
+                    sm.insert(txn, "reference", Any::String(c.reference.as_str().into()));
+                    let tm: yrs::MapRef = sm.insert(txn, "transform", MapPrelim::<Any>::new());
+                    tm.insert(
+                        txn,
+                        "translation",
+                        ArrayPrelim::from(vec![
+                            Any::Number(c.transform.translation.0),
+                            Any::Number(c.transform.translation.1),
+                        ]),
+                    );
+                    tm.insert(
+                        txn,
+                        "scale",
+                        ArrayPrelim::from(vec![
+                            Any::Number(c.transform.scale.0),
+                            Any::Number(c.transform.scale.1),
+                        ]),
+                    );
+                    tm.insert(txn, "rotation", Any::Number(c.transform.rotation));
+                    tm.insert(
+                        txn,
+                        "skew",
+                        ArrayPrelim::from(vec![
+                            Any::Number(c.transform.skew.0),
+                            Any::Number(c.transform.skew.1),
+                        ]),
+                    );
+                    let order_str = match c.transform.order {
+                        babelfont::TransformOrder::Glyphs => "Glyphs",
+                        babelfont::TransformOrder::RestOfTheWorld => "RestOfTheWorld",
+                    };
+                    tm.insert(txn, "order", Any::String(order_str.into()));
+                    if !c.location.is_empty() {
+                        let lm: yrs::MapRef = sm.insert(txn, "location", MapPrelim::<Any>::new());
+                        for (tag, coord) in c.location.iter() {
+                            lm.insert(txn, tag.to_string(), Any::Number(coord.to_f64()));
+                        }
+                    }
+                    if !babelfont::FormatSpecific::is_empty(&c.format_specific) {
+                        let cfs: yrs::MapRef =
+                            sm.insert(txn, "format_specific", MapPrelim::<Any>::new());
+                        for (fk, fv) in c.format_specific.iter() {
+                            set_json_map_entry(txn, &cfs, fk, fv)?;
+                        }
+                    }
+                }
+                babelfont::Shape::FormatSpecific(_) => {}
+            }
+        }
+
+        let topology = crate::drawing_geometry::GeometryTopology {
+            v: crate::drawing_geometry::GEOMETRY_TOPOLOGY_VERSION,
+            g: 1,
+            shapes: topo_shapes,
+        };
+        let encoded = crate::drawing_geometry::encode_geometry_topology(&topology)?;
+        layer_map.insert(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY, encoded);
+    }
+
+    Ok(())
+}
+
 fn write_font_map_common_entry(
     txn: &mut yrs::TransactionMut,
     font_map: &yrs::MapRef,
@@ -10980,6 +12444,18 @@ pub fn merge_drawing_delta_into_ymap(
     drawing_map: &yrs::MapRef,
     delta: &JsonMap<String, JsonValue>,
 ) -> Result<Vec<String>, String> {
+    merge_drawing_delta_into_ymap_with_glyph(txn, None, drawing_map, delta)
+}
+
+/// Canonical `mergeDrawingDeltaIntoYMap` with an explicit parent `glyph_map`
+/// (falls back to `txn.get_map("glyph")` for glyph-shard docs) so writing
+/// `offset` lazily upgrades legacy v1 glyph shards to `formatVersion = 2`.
+pub fn merge_drawing_delta_into_ymap_with_glyph(
+    txn: &mut yrs::TransactionMut,
+    parent_glyph_map: Option<&yrs::MapRef>,
+    drawing_map: &yrs::MapRef,
+    delta: &JsonMap<String, JsonValue>,
+) -> Result<Vec<String>, String> {
     let mut late_maps = Vec::new();
     for runtime_key in RESTING_DRAWING_RUNTIME_KEYS {
         if drawing_map.contains_key(txn, runtime_key) {
@@ -10996,6 +12472,25 @@ pub fn merge_drawing_delta_into_ymap(
     let client_id = txn.doc().client_id();
 
     for (key, value) in delta {
+        if key == DRAWING_OFFSET_KEY {
+            if let Some(gm) = parent_glyph_map {
+                ensure_glyph_offset_format_v2(txn, gm);
+            } else if let Some(gm) = txn.get_map("glyph") {
+                ensure_glyph_offset_format_v2(txn, &gm);
+            }
+            if value.is_null() {
+                drawing_map.insert(txn, DRAWING_OFFSET_KEY, Any::Number(0.0));
+            } else {
+                let Some(num) = value.as_f64().filter(|n| n.is_finite()) else {
+                    return Err(
+                        "RESTING_WRITE:drawing offset is not a finite number".to_string(),
+                    );
+                };
+                let canon = if num == 0.0 { 0.0 } else { num };
+                drawing_map.insert(txn, DRAWING_OFFSET_KEY, Any::Number(canon));
+            }
+            continue;
+        }
         if value.is_null() {
             if RESTING_DRAWING_IDENTITY_KEYS.contains(&key.as_str())
                 || YMAP_INFRASTRUCTURE_KEYS.contains(&key.as_str())
@@ -12576,8 +14071,9 @@ pub fn set_ypath(
                                 ));
                             }
                         }
-                        late_maps.extend(merge_drawing_delta_into_ymap(
+                        late_maps.extend(merge_drawing_delta_into_ymap_with_glyph(
                             txn,
+                            parent_map.as_ref(),
                             &existing_drawing,
                             obj,
                         )?);
@@ -12922,7 +14418,7 @@ pub fn apply_drawing_delta(
     let Some(obj) = data.as_object() else {
         return Err("RESTING_WRITE:drawing delta is not a plain object".to_string());
     };
-    let late = merge_drawing_delta_into_ymap(txn, &dm, obj)?;
+    let late = merge_drawing_delta_into_ymap_with_glyph(txn, Some(&gm), &dm, obj)?;
     Ok((late, false))
 }
 
@@ -12958,6 +14454,30 @@ pub fn build_drawing_diff_delta(
         for (k, v) in d_obj {
             if is_col(k) != pass || skip(k) { continue; }
             let bv = b_obj.and_then(|b| b.get(k));
+            if k == DRAWING_OFFSET_KEY {
+                if b_obj.is_some() {
+                    let v_num = if v.is_null() { Some(0.0) } else { v.as_f64() };
+                    let b_num = bv.and_then(JsonValue::as_f64).unwrap_or(0.0);
+                    if v_num.is_some_and(|n| n == b_num) {
+                        continue;
+                    }
+                }
+                let emit_val = if v.is_null() {
+                    serde_json::json!(0.0)
+                } else {
+                    v.clone()
+                };
+                delta.insert(k.clone(), emit_val);
+                if include_old {
+                    if let Some(b) = bv {
+                        old_vals.insert(k.clone(), b.clone());
+                    } else {
+                        old_vals.insert(k.clone(), serde_json::json!(0.0));
+                    }
+                }
+                changed = true;
+                continue;
+            }
             if bv.is_some_and(|b| json_values_equal(v, b)) { continue; }
             delta.insert(k.clone(), v.clone());
             if include_old {
@@ -12976,6 +14496,17 @@ pub fn build_drawing_diff_delta(
                 if k == "id" || skip(k) || ID_KEYS.contains(&k.as_str()) || d_obj.contains_key(k) {
                     continue;
                 }
+                if k == DRAWING_OFFSET_KEY {
+                    if bv.as_f64() == Some(0.0) {
+                        continue;
+                    }
+                    delta.insert(k.clone(), serde_json::json!(0.0));
+                    if include_old {
+                        old_vals.insert(k.clone(), bv.clone());
+                    }
+                    changed = true;
+                    continue;
+                }
                 if is_col(k) && bv.as_array().is_some_and(|a| a.is_empty()) {
                     continue;
                 }
@@ -12991,6 +14522,183 @@ pub fn build_drawing_diff_delta(
         Some(serde_json::json!({ "delta": delta, "oldValues": old_vals }))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod offset_and_typed_hydrate_tests {
+    use super::*;
+    use crate::doc_store::{GlyphSlot, RustDoc};
+    use crate::ydoc_path::{build_drawing_diff_delta, merge_drawing_delta_into_ymap};
+    use std::collections::HashMap;
+    use yrs::updates::decoder::Decode;
+    use yrs::{Any, Doc, Map, MapPrelim, ReadTxn, Transact};
+
+    #[test]
+    fn offset_to_zero_delta_and_v1_to_v2_upgrade() {
+        // 1. Omitted "offset" and 0.0 are equal -> None
+        let base_zero = serde_json::json!({"id": "l1", "width": 500.0});
+        let draw_zero = serde_json::json!({"id": "l1", "width": 500.0, "offset": 0.0});
+        assert!(build_drawing_diff_delta(&draw_zero, Some(&base_zero), "l1", false, false).is_none());
+
+        // 2. Non-zero offset in base, omitted in drawing -> emits "offset": 0.0 (NOT null)
+        let base_nonzero = serde_json::json!({"id": "l1", "width": 500.0, "offset": 25.0});
+        let draw_omitted = serde_json::json!({"id": "l1", "width": 500.0});
+        let diff =
+            build_drawing_diff_delta(&draw_omitted, Some(&base_nonzero), "l1", false, false)
+                .expect("expected delta");
+        assert_eq!(diff["delta"]["offset"], serde_json::json!(0.0));
+
+        // 3. Merging offset into legacy v1 glyph shard upgrades to formatVersion=2,
+        //    stamps 0.0 on sibling drawings, canonicalizes -0.0 -> 0.0, and never deletes offset on Null.
+        let doc = Doc::new();
+        let glyph_map = doc.get_or_insert_map("glyph");
+        let (l1, l2) = {
+            let mut txn = doc.transact_mut();
+            glyph_map.insert(&mut txn, "name", "A");
+            let layers: yrs::MapRef = glyph_map.insert(&mut txn, "layers", MapPrelim::<Any>::new());
+            let l1: yrs::MapRef = layers.insert(&mut txn, "l1", MapPrelim::<Any>::new());
+            l1.insert(&mut txn, "id", "l1");
+            l1.insert(&mut txn, "width", Any::Number(500.0));
+            let l2: yrs::MapRef = layers.insert(&mut txn, "l2", MapPrelim::<Any>::new());
+            l2.insert(&mut txn, "id", "l2");
+            l2.insert(&mut txn, "width", Any::Number(600.0));
+            (l1, l2)
+        };
+
+        {
+            let mut txn = doc.transact_mut();
+            let delta = serde_json::json!({"offset": 15.0});
+            merge_drawing_delta_into_ymap(&mut txn, &l1, delta.as_object().unwrap()).unwrap();
+        }
+        {
+            let txn = doc.transact();
+            assert_eq!(
+                glyph_map.get(&txn, crate::drawing_geometry::GLYPH_FORMAT_VERSION_KEY),
+                Some(yrs::types::Value::Any(Any::BigInt(2)))
+            );
+            assert_eq!(
+                l1.get(&txn, DRAWING_OFFSET_KEY),
+                Some(yrs::types::Value::Any(Any::Number(15.0)))
+            );
+            assert_eq!(
+                l2.get(&txn, DRAWING_OFFSET_KEY),
+                Some(yrs::types::Value::Any(Any::Number(0.0)))
+            );
+        }
+
+        // Null writes 0.0 (never removes offset); -0.0 canonicalizes to +0.0; non-numeric rejected.
+        {
+            let mut txn = doc.transact_mut();
+            let null_delta = serde_json::json!({"offset": null});
+            merge_drawing_delta_into_ymap(&mut txn, &l1, null_delta.as_object().unwrap()).unwrap();
+            assert_eq!(
+                l1.get(&txn, DRAWING_OFFSET_KEY),
+                Some(yrs::types::Value::Any(Any::Number(0.0)))
+            );
+
+            let neg_zero = serde_json::json!({"offset": -0.0});
+            merge_drawing_delta_into_ymap(&mut txn, &l1, neg_zero.as_object().unwrap()).unwrap();
+            if let Some(yrs::types::Value::Any(Any::Number(n))) = l1.get(&txn, DRAWING_OFFSET_KEY) {
+                assert_eq!(n, 0.0);
+                assert!(n.is_sign_positive());
+            } else {
+                panic!("expected Number(0.0)");
+            }
+
+            let bad = serde_json::json!({"offset": "NaN"});
+            assert!(merge_drawing_delta_into_ymap(&mut txn, &l1, bad.as_object().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn decode_cloud_glyph_shard_typed_parity_and_fail_closed_missing_offset() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [
+                { "id": "m1", "name": { "dflt": "Regular" }, "location": {}, "metrics": {}, "kerning": {} }
+            ],
+            "glyphs": [
+                {
+                    "id": "g-a",
+                    "name": "A",
+                    "category": "Base",
+                    "codepoints": [65],
+                    "exported": true,
+                    "layers": [
+                        {
+                            "id": "l1",
+                            "name": "Regular",
+                            "width": 600.0,
+                            "offset": 18.0,
+                            "master": { "type": "DefaultForMaster", "master": "m1" },
+                            "shapes": [
+                                {
+                                    "id": "p1",
+                                    "closed": true,
+                                    "nodes": [
+                                        { "id": "n1", "x": 10.0, "y": 0.0, "nodetype": "Line", "smooth": false },
+                                        { "id": "n2", "x": 210.0, "y": 700.0, "nodetype": "Line", "smooth": false }
+                                    ]
+                                }
+                            ],
+                            "anchors": [
+                                { "id": "a1", "name": "top", "x": 110.0, "y": 720.0 }
+                            ],
+                            "format_specific": { "isInterpolated": false }
+                        }
+                    ]
+                }
+            ]
+        });
+        let doc = RustDoc::from_value(font_json).unwrap();
+        let shards = crate::ydoc::encode_seed_shards_from_rust_doc(&doc, None).unwrap();
+        let (_, glyph_bytes) = shards
+            .iter()
+            .find(|(id, _)| id == "glyph:g-a")
+            .expect("glyph:g-a shard");
+
+        let mut station_names = HashMap::new();
+        station_names.insert("m1".to_string(), "Regular".to_string());
+
+        let typed =
+            crate::ydoc::decode_cloud_glyph_shard_typed("g-a", glyph_bytes, &station_names)
+                .unwrap();
+        assert_eq!(typed.stored_name.as_deref(), Some("A"));
+        assert!(!typed.is_empty);
+        let slot = typed.glyph_slot.expect("glyph_slot");
+        let GlyphSlot::Typed(tg) = &slot else {
+            panic!("expected GlyphSlot::Typed");
+        };
+        assert_eq!(tg.id.as_deref(), Some("g-a"));
+        assert_eq!(tg.glyph.layers.len(), 1);
+        let layer = &tg.glyph.layers[0];
+        assert_eq!(layer.name, None, "redundant default-station name stripped");
+        assert!(
+            !layer.format_specific.contains_key("isInterpolated"),
+            "isInterpolated: false stripped"
+        );
+        assert_eq!(crate::metrics::drawing_offset(layer), 18.0);
+        assert_eq!(layer.anchors.len(), 1);
+        assert_eq!(layer.anchors[0].name, "top");
+
+        // Fail-closed: deleting "offset" from a v2 shard must return Err.
+        let corrupt_doc = Doc::new();
+        {
+            let mut txn = corrupt_doc.transact_mut();
+            let u = yrs::Update::decode_v1(glyph_bytes).unwrap();
+            txn.apply_update(u);
+            if let Some(gm) = txn.get_map("glyph") {
+                if let Some(yrs::types::Value::YMap(layers)) = gm.get(&txn, "layers") {
+                    if let Some(yrs::types::Value::YMap(lmap)) = layers.get(&txn, "l1") {
+                        lmap.remove(&mut txn, DRAWING_OFFSET_KEY);
+                    }
+                }
+            }
+        }
+        let corrupt_bytes = crate::ydoc::encode_ydoc_state(&corrupt_doc);
+        let err = crate::ydoc::decode_cloud_glyph_shard_typed("g-a", &corrupt_bytes, &station_names);
+        assert!(err.is_err(), "v2 shard missing offset must fail closed");
     }
 }
 

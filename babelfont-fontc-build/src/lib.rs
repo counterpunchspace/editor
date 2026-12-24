@@ -550,7 +550,11 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
             }
         }
         {
-            let mut lfs_entries: Vec<_> = layer.format_specific.iter().collect();
+            let mut lfs_entries: Vec<_> = layer
+                .format_specific
+                .iter()
+                .filter(|(k, _)| k.as_str() != counterpunch_core::metrics::DRAWING_OFFSET_FS_KEY)
+                .collect();
             lfs_entries.sort_by_key(|(k, _)| k.as_str());
             lfs_entries.len().hash(&mut struct_hasher);
             for (k, v) in lfs_entries {
@@ -559,18 +563,21 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
             }
         }
 
+        let off = counterpunch_core::metrics::drawing_offset(layer);
+
         // Anchors fingerprint
         layer.anchors.len().hash(&mut anchors_hasher);
         for anchor in &layer.anchors {
             anchor.name.hash(&mut anchors_hasher);
-            hash_f64_canonical(anchor.x, &mut anchors_hasher);
+            hash_f64_canonical(anchor.x + off, &mut anchors_hasher);
             hash_f64_canonical(anchor.y, &mut anchors_hasher);
         }
 
         // Outline + width fingerprint (including component references, transforms,
-        // and CW-14 automatic-alignment state so toggling automaticAlignment
-        // re-bakes offsets in `mini_font` via fast patch instead of bailing out).
+        // drawing offset, and CW-14 automatic-alignment state so LSB / alignment edits
+        // re-bake offsets in `mini_font` via fast patch instead of bailing out).
         layer_is_automatic_aligned(layer).hash(&mut outline_hasher);
+        hash_f64_canonical(off, &mut outline_hasher);
         hash_f32_canonical(layer.width, &mut outline_hasher);
         layer.shapes.len().hash(&mut outline_hasher);
         for shape in &layer.shapes {
@@ -2765,12 +2772,19 @@ fn replace_layer_in_font_cache_str(
                         glyph_name, layer_id, error
                     )
                 })?;
-                let layer: babelfont::Layer = deserialize_json(layer_json).map_err(|e| {
+                let mut layer: babelfont::Layer = deserialize_json(layer_json).map_err(|e| {
                     format!(
                         "Layer deserialization error for {}::{}: {}",
                         glyph_name, layer_id, e
                     )
                 })?;
+                if let Some(off) = layer_json
+                    .get("offset")
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite())
+                {
+                    counterpunch_core::metrics::set_drawing_offset(&mut layer, off);
+                }
                 glyph.layers.push(layer);
             }
             Ok(true)
@@ -4143,9 +4157,11 @@ fn prepare_non_retained_components_before_retain(
                     _ => None,
                 });
             for layer in glyph.layers.iter_mut() {
-                if layer.is_background
-                    || !counterpunch_core::compile::layer_is_automatic_aligned(layer)
-                {
+                if layer.is_background {
+                    continue;
+                }
+                counterpunch_core::metrics::bake_drawing_offset_on_layer(layer);
+                if !counterpunch_core::compile::layer_is_automatic_aligned(layer) {
                     continue;
                 }
                 let will_decompose_component = !is_retained
@@ -9639,9 +9655,26 @@ fn deserialize_glyph_from_shard_str(
             },
         };
         let glyph_json = ydoc_glyph_to_json(name, &glyph_map, &glyph_txn)?;
-        let mut glyph: babelfont::Glyph = serde_json::from_value(glyph_json.clone())
+        let layer_offsets: Vec<Option<f64>> = glyph_json
+            .get("layers")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|l| {
+                        l.get("offset")
+                            .and_then(serde_json::Value::as_f64)
+                            .filter(|v| v.is_finite())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut glyph: babelfont::Glyph = serde_json::from_value(glyph_json)
             .map_err(|error| format!("glyph {}: {}", name, error))?;
-        preserve_layer_offsets_into_glyph(&mut glyph, &glyph_json);
+        for (layer, maybe_off) in glyph.layers.iter_mut().zip(layer_offsets.into_iter()) {
+            if let Some(off) = maybe_off {
+                counterpunch_core::metrics::set_drawing_offset(layer, off);
+            }
+        }
         Ok(Some(glyph))
     })?;
     Ok(maybe_glyph.flatten())
@@ -12022,6 +12055,7 @@ fn apply_shared_preview_layer_overlay_internal(
             ));
         };
         let mut owned_layer = clone_layer_for_compile(layer, true);
+        counterpunch_core::metrics::bake_drawing_offset_on_layer(&mut owned_layer);
         if layer_is_automatic_aligned(&owned_layer) {
             let glyph_left_key =
                 format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
@@ -42613,5 +42647,112 @@ mod tests {
         reset_ydoc_set();
         crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn lsb_offset_edit_keeps_structure_fp_and_updates_outline_and_anchors_fp() {
+        let mut g1 = babelfont::Glyph::new("A");
+        let mut l1 = babelfont::Layer::new(500.0);
+        l1.id = Some("m1".to_string());
+        l1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        l1.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![babelfont::Node {
+                x: 50.0,
+                y: 0.0,
+                nodetype: babelfont::NodeType::Line,
+                smooth: false,
+                format_specific: Default::default(),
+                id: None,
+            }],
+            closed: true,
+            format_specific: Default::default(),
+            id: None,
+        }));
+        l1.anchors.push(babelfont::Anchor {
+            name: "top".to_string(),
+            x: 250.0,
+            y: 700.0,
+            format_specific: Default::default(),
+            id: None,
+        });
+        g1.layers.push(l1);
+
+        let mut g2 = g1.clone();
+        counterpunch_core::metrics::set_drawing_offset(&mut g2.layers[0], 25.0);
+        g2.layers[0].width = 525.0;
+
+        let sig1 = compute_glyph_patch_signature(&g1);
+        let sig2 = compute_glyph_patch_signature(&g2);
+        assert_eq!(
+            sig1.layer_structure_fp, sig2.layer_structure_fp,
+            "LSB offset edit must NOT bust layer_structure_fp"
+        );
+        assert_ne!(
+            sig1.outline_width_fp, sig2.outline_width_fp,
+            "LSB offset edit must update outline_width_fp"
+        );
+        assert_ne!(
+            sig1.anchors_fp, sig2.anchors_fp,
+            "LSB offset edit must update anchors_fp so GPOS splice triggers"
+        );
+    }
+
+    #[test]
+    fn shared_preview_overlay_bakes_non_automatic_drawing_offset() {
+        let mut g = babelfont::Glyph::new("A");
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("m1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        l.shapes.push(babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![babelfont::Node {
+                x: 40.0,
+                y: 0.0,
+                nodetype: babelfont::NodeType::Line,
+                smooth: false,
+                format_specific: Default::default(),
+                id: None,
+            }],
+            closed: false,
+            format_specific: Default::default(),
+            id: None,
+        }));
+        counterpunch_core::metrics::set_drawing_offset(&mut l, 20.0);
+        g.layers.push(l);
+
+        let mut map = HashMap::new();
+        map.insert("A".to_string(), Arc::new(g));
+        let prev = crate::model_bridge::SHARED_PREVIEW_GLYPHS.swap(Some(Arc::new(
+            crate::model_bridge::SharedPreviewSnapshot {
+                generation: 1,
+                glyphs: map,
+            },
+        )));
+
+        let targets = r#"[{"glyphName":"A","layerId":"m1"}]"#;
+        let _ = apply_shared_preview_layer_overlay_internal(targets, "{}");
+
+        let baked_layer = {
+            let guard = lock_unpoisoned(&PREVIEW_OVERLAY);
+            guard
+                .as_ref()
+                .expect("overlay staged")
+                .layer_overrides
+                .values()
+                .next()
+                .cloned()
+                .expect("override entry")
+        };
+        let PreviewOverlayLayer::Typed(arc_l) = baked_layer else {
+            panic!("expected Typed overlay layer");
+        };
+        assert_eq!(counterpunch_core::metrics::drawing_offset(&arc_l), 0.0);
+        if let babelfont::Shape::Path(ref p) = arc_l.shapes[0] {
+            assert_eq!(p.nodes[0].x, 60.0, "non-automatic offset baked into node x");
+        } else {
+            panic!("expected path");
+        }
+
+        *lock_unpoisoned(&PREVIEW_OVERLAY) = None;
+        crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(prev);
     }
 }

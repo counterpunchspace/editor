@@ -868,10 +868,11 @@ pub fn compute_compile_drawing_bake(
     }
 
     if left_offset.abs() > 1e-6 {
+        let off = drawing_offset(drawing);
         let mut placements = Vec::new();
         for shape in &drawing.shapes {
             if let Shape::Component(comp) = shape {
-                let tx = comp.transform.translation.0 + left_offset;
+                let tx = comp.transform.translation.0 + off + left_offset;
                 let ty = comp.transform.translation.1;
                 placements.push((if tx == 0.0 { 0.0 } else { tx }, if ty == 0.0 { 0.0 } else { ty }));
             }
@@ -925,7 +926,11 @@ fn collect_decomposed_component_paths(
             .and_then(|sid| find_station_drawing(ref_glyph, sid))
             .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background));
         if let Some(rd) = ref_drawing {
-            let affine = parent_affine * comp.transform.as_affine();
+            let dx = drawing_offset(rd);
+            let mut affine = parent_affine * comp.transform.as_affine();
+            if dx.abs() > 1e-9 {
+                affine *= Affine::translate((dx, 0.0));
+            }
             for shape in &rd.shapes {
                 match shape {
                     Shape::Path(path) => {
@@ -966,6 +971,7 @@ pub fn to_compile_drawing_in_layer(
     is_automatic: bool,
 ) -> Layer {
     let mut out = drawing.clone();
+    bake_drawing_offset_on_layer(&mut out);
     let Some(bake) = compute_compile_drawing_bake(font_layer, glyph, drawing, is_automatic) else {
         return out;
     };
@@ -988,6 +994,7 @@ pub fn to_compile_drawing_in_layer(
 /// untouched). Prefer [`to_compile_drawing_in_layer`] whenever a [`FontLayer`] is available.
 pub fn to_compile_drawing(glyph: &Glyph, drawing: &Layer, is_automatic: bool) -> Layer {
     let mut out = drawing.clone();
+    bake_drawing_offset_on_layer(&mut out);
     if !is_automatic {
         return out;
     }
@@ -1901,5 +1908,72 @@ mod cw1_tests {
         assert_eq!(l.anchors[0].x, 280.0);
         assert_eq!(drawing_lsb(&layer, &l), 80.0);
         assert_eq!(drawing_rsb(&layer, &l), 50.0);
+    }
+
+    #[test]
+    fn decompose_component_and_to_compile_drawing_apply_drawing_offset() {
+        let mut font = babelfont::Font::new();
+        let mut base = babelfont::Glyph::new("base");
+        let mut base_l = Layer::new(500.0);
+        base_l.id = Some("m1".to_string());
+        base_l.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        base_l.shapes.push(Shape::Path(babelfont::Path {
+            nodes: vec![
+                babelfont::Node {
+                    x: 10.0,
+                    y: 0.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    format_specific: Default::default(),
+                    id: None,
+                },
+                babelfont::Node {
+                    x: 50.0,
+                    y: 100.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    format_specific: Default::default(),
+                    id: None,
+                },
+            ],
+            closed: true,
+            format_specific: Default::default(),
+            id: None,
+        }));
+        set_drawing_offset(&mut base_l, 20.0);
+        base.layers.push(base_l.clone());
+        font.glyphs.push(base.clone());
+
+        let mut comp_glyph = babelfont::Glyph::new("comp");
+        let mut comp_l = Layer::new(600.0);
+        comp_l.id = Some("m1".to_string());
+        comp_l.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        let mut c = babelfont::Component::default();
+        c.reference = smol_str::SmolStr::new("base");
+        c.transform.translation = (100.0, 0.0);
+        comp_l.shapes.push(Shape::Component(c));
+        comp_glyph.layers.push(comp_l.clone());
+        font.glyphs.push(comp_glyph);
+
+        let font_layer = FontLayer::from_base(std::sync::Arc::new(font));
+        let decomposed = decompose_component_in_layer(&font_layer, &comp_l, 0).unwrap();
+        assert_eq!(decomposed.len(), 1);
+        assert_eq!(decomposed[0].nodes[0].x, 130.0);
+        assert_eq!(decomposed[0].nodes[1].x, 170.0);
+
+        // `to_compile_drawing` and `to_compile_drawing_in_layer` bake drawing_offset
+        // even on non-automatic drawings.
+        let compiled_a = to_compile_drawing(&base, &base_l, false);
+        assert_eq!(drawing_offset(&compiled_a), 0.0);
+        if let Shape::Path(ref p) = compiled_a.shapes[0] {
+            assert_eq!(p.nodes[0].x, 30.0);
+            assert_eq!(p.nodes[1].x, 70.0);
+        }
+        let compiled_b = to_compile_drawing_in_layer(&font_layer, &base, &base_l, false);
+        assert_eq!(drawing_offset(&compiled_b), 0.0);
+        if let Shape::Path(ref p) = compiled_b.shapes[0] {
+            assert_eq!(p.nodes[0].x, 30.0);
+            assert_eq!(p.nodes[1].x, 70.0);
+        }
     }
 }

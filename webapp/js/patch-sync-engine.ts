@@ -3461,6 +3461,7 @@ export class PatchSyncEngine {
         fontJson: Record<string, unknown>;
         layout: RoomLayout;
         alreadyDetached?: boolean;
+        prebuiltDeps?: FontDepsIndex | null;
     }): { shards: EncodedShard[]; wroteDeps: boolean } {
         const allShards = this.encodeDocumentSet({ copyBytes: false });
         const nonGlyphShards: EncodedShard[] = [];
@@ -3505,7 +3506,8 @@ export class PatchSyncEngine {
             }
             clone.syncCloudOwnedProjection(options.owned);
             const wroteDeps = clone.syncCompleteFontDepsFromLoadedGlyphs(
-                options.fontJson
+                options.fontJson,
+                options.prebuiltDeps
             );
             if (!wroteDeps) return { shards: [], wroteDeps: false };
             clone.adoptRoomLayout(options.layout, { seedsWholeAsset: true });
@@ -6834,14 +6836,20 @@ export class PatchSyncEngine {
         );
     }
     syncCompleteFontDepsFromLoadedGlyphs(
-        fontJson: Record<string, unknown>
+        fontJson: Record<string, unknown>,
+        prebuiltDeps?: FontDepsIndex | null
     ): boolean {
         let wrote = false;
         this._writeFontDeps([], () => {
-            wrote = writeCompleteFontDepsIfLoaded(
-                this.depsDoc.getMap('deps'),
-                fontJson
-            );
+            if (prebuiltDeps) {
+                writeFontDepsYMap(this.depsDoc.getMap('deps'), prebuiltDeps);
+                wrote = true;
+            } else {
+                wrote = writeCompleteFontDepsIfLoaded(
+                    this.depsDoc.getMap('deps'),
+                    fontJson
+                );
+            }
         });
         return wrote;
     }
@@ -16930,8 +16938,15 @@ export class PatchSyncEngine {
         modelDrawing: Unsafe,
         data: Unsafe
     ): void {
+        const normalizedOffset =
+            typeof data?.offset === 'number' &&
+            Number.isFinite(data.offset) &&
+            data.offset !== 0
+                ? data.offset
+                : 0;
         modelDrawing.syncFromEditorDrawingData({
             width: data.width,
+            offset: normalizedOffset,
             ...(data.height !== undefined ? { height: data.height } : {}),
             ...(data.vertWidth !== undefined
                 ? { vertWidth: data.vertWidth }
@@ -16943,6 +16958,15 @@ export class PatchSyncEngine {
                 ? { format_specific: data.format_specific }
                 : {})
         });
+        const backing = modelDrawing._getBackingRecord?.() as
+            Record<string, unknown> | undefined;
+        if (backing) {
+            if (normalizedOffset !== 0) {
+                backing.offset = normalizedOffset;
+            } else {
+                delete backing.offset;
+            }
+        }
         modelDrawing.invalidateContentCaches?.();
     }
     applyLivePreviewDrawings(
@@ -18192,7 +18216,7 @@ export class PatchSyncEngine {
                         const glyphRootMap = glyphIdForDoc
                             ? doc.getMap('glyph')
                             : null;
-                        for (let opIdx = 0; opIdx < geometryOps.length; ) {
+                        for (let opIdx = 0; opIdx < geometryOps.length;) {
                             if (glyphRootMap && glyphIdForDoc) {
                                 const first =
                                     this._extractGlyphNodePositionSetOp(
@@ -18612,7 +18636,10 @@ export class PatchSyncEngine {
             let acc = '';
             for (let i = 0; i < applyPath.length; i += 1) {
                 const segStr = String(applyPath[i]);
-                acc = i === 0 ? `${segStr.length}:${segStr}` : `${acc},${segStr.length}:${segStr}`;
+                acc =
+                    i === 0
+                        ? `${segStr.length}:${segStr}`
+                        : `${acc},${segStr.length}:${segStr}`;
                 prefixes.push(acc);
             }
             return prefixes;
@@ -18874,7 +18901,10 @@ export class PatchSyncEngine {
             applyPath[2] === 'layers' &&
             applyPath[4] === DRAWING_NODE_POSITIONS_KEY
         ) {
-            if (this._glyphIdByName.get(String(applyPath[1])) !== expectedGlyphId)
+            if (
+                this._glyphIdByName.get(String(applyPath[1])) !==
+                expectedGlyphId
+            )
                 return null;
             drawingId = String(applyPath[3]);
             nodeId = String(applyPath[5]);
@@ -20421,11 +20451,7 @@ export class PatchSyncEngine {
                         const glyphRootMap = glyphIdForDoc
                             ? doc.getMap('glyph')
                             : null;
-                        for (
-                            let entryIdx = 0;
-                            entryIdx < entries.length;
-
-                        ) {
+                        for (let entryIdx = 0; entryIdx < entries.length;) {
                             if (glyphRootMap && glyphIdForDoc) {
                                 const first =
                                     this._extractHistoryReplayNodePositionSetOp(
@@ -20797,10 +20823,7 @@ export class PatchSyncEngine {
                 target.layerId
             );
             if (!fgDrawing) continue;
-            pushDerivedTarget(
-                target,
-                canDirectSettle ? undefined : fgDrawing
-            );
+            pushDerivedTarget(target, canDirectSettle ? undefined : fgDrawing);
             // Left-sidebearing metrics-key recomposition shifts a foreground
             // drawing’s paired materialized background drawing in lockstep
             // (`translateMaterializedBackgroundDrawingContentsX`), so persist
