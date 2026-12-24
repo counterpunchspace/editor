@@ -1572,6 +1572,7 @@ where
                     return Ok(None);
                 }
             }
+            counterpunch_core::metrics::bake_drawing_offset_on_layer(&mut incoming_layer);
             let glyph_left_key =
                 format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
             bake_automatic_sidebearing_offset_on_layer(&mut incoming_layer, &glyph_left_key);
