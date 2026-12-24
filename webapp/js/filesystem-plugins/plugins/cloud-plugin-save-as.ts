@@ -359,16 +359,25 @@ export const cloudPluginSaveAsMethods = {
                         const attachStartedAt = performance.now();
                         const finalizeStartedAt = attachStartedAt;
                         await Promise.all([
-                            this._attachLiveSession(attachOptions).then(() => {
-                                attachMs = performance.now() - attachStartedAt;
-                            }),
-                            this._finalizePendingAsset(
-                                assetId,
-                                finalizePayload
-                            ).then(() => {
-                                finalizeMs =
-                                    performance.now() - finalizeStartedAt;
-                            })
+                            Promise.resolve()
+                                .then(() =>
+                                    this._attachLiveSession(attachOptions)
+                                )
+                                .then(() => {
+                                    attachMs =
+                                        performance.now() - attachStartedAt;
+                                }),
+                            Promise.resolve()
+                                .then(() =>
+                                    this._finalizePendingAsset(
+                                        assetId,
+                                        finalizePayload
+                                    )
+                                )
+                                .then(() => {
+                                    finalizeMs =
+                                        performance.now() - finalizeStartedAt;
+                                })
                         ]);
                     } else {
                         const attachStartedAt = performance.now();
