@@ -390,9 +390,21 @@ fn get_glyph_json(handle: u32, glyph_name: &str) -> PyResult<Option<String>> {
     let arena = lock_arena();
     let layer = arena.layer(FontHandle(handle)).map_err(map_err)?;
     match layer.get_glyph(glyph_name) {
-        Some(g) => Ok(Some(
-            serde_json::to_string(g).map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
-        )),
+        Some(g) => {
+            let has_offset = g
+                .layers
+                .iter()
+                .any(|l| counterpunch_core::metrics::drawing_offset(l).abs() > 1e-9);
+            let json = if has_offset {
+                let mut baked = g.clone();
+                counterpunch_core::metrics::bake_drawing_offsets_in_glyph(&mut baked);
+                serde_json::to_string(&baked)
+            } else {
+                serde_json::to_string(g)
+            }
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            Ok(Some(json))
+        }
         None => Ok(None),
     }
 }

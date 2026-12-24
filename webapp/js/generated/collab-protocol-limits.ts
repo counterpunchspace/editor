@@ -1,7 +1,7 @@
 /** GENERATED from collab/packages/protocol. Do not edit by hand. */
 
 
-export const COLLAB_PROTOCOL_VERSION = 6;
+export const COLLAB_PROTOCOL_VERSION = 7;
 export const FONT_CORE_SHARD = "font-core";
 export const FONT_DEPS_SHARD = "font-deps";
 export const GLYPH_SHARD_PREFIX = "glyph:";

@@ -816,10 +816,11 @@ pub fn interpolate_glyph_layer(
         glyph.layers.iter().any(|layer| {
             !layer.is_background
                 && !layer.is_feature_variation()
-                && layer
-                    .location
-                    .as_ref()
-                    .is_some_and(|loc| location_has_unknown_axis(font, loc))
+                && (crate::metrics::drawing_offset(layer).abs() > 1e-9
+                    || layer
+                        .location
+                        .as_ref()
+                        .is_some_and(|loc| location_has_unknown_axis(font, loc)))
         })
     });
 
@@ -835,20 +836,25 @@ pub fn interpolate_glyph_layer(
             .map_err(|e| format!("{:?}", e));
     };
 
-    // CW-202: Strip non-compile `format_specific` keys (which can be multi-MB
     // CW-202 / CW-223: Strip non-compile `format_specific` and background layers
-    // when cloning into the transient dirty-axis stub.
+    // when cloning into the transient stub, and bake any drawing offset into shapes/anchors.
     let stripped_layers = glyph
         .layers
         .iter()
         .filter(|l| !l.is_background)
         .map(|l| {
-            crate::compile::clone_layer_with(
+            let mut layer = crate::compile::clone_layer_with(
                 l,
                 Vec::new(),
                 l.shapes.clone(),
                 crate::compile::clone_compile_relevant_format_specific(&l.format_specific),
-            )
+            );
+            let offset = crate::metrics::drawing_offset(l);
+            if offset.abs() > 1e-9 {
+                crate::metrics::set_drawing_offset(&mut layer, offset);
+                crate::metrics::bake_drawing_offset_on_layer(&mut layer);
+            }
+            layer
         })
         .collect();
     let stripped_glyph = crate::compile::clone_glyph_with(

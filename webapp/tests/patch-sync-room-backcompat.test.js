@@ -147,6 +147,41 @@ describe.each(WRITERS)('a room written by %s', (writer) => {
         });
     });
 
+    test('lazily upgrades a legacy glyph to formatVersion 2 on first offset edit', () => {
+        const engine = openRoom(writer, `backcompat-offset-${writer}`);
+
+        engine.beginTransaction('Shift LSB', null, {
+            compileChangeSource: 'test-sync',
+            compileEditType: null
+        });
+        engine.recordChange(
+            ['glyphs', 'A', 'layers', 'm-thin'],
+            'offset',
+            0,
+            25
+        );
+        engine.recordChange(
+            ['glyphs', 'A', 'layers', 'm-thin'],
+            'width',
+            600,
+            625
+        );
+        engine.endTransaction();
+
+        expect(drawing(engine, 'A', 'm-thin')).toMatchObject({
+            offset: 25,
+            width: 625
+        });
+
+        const peer = new PatchSyncEngine(`backcompat-offset-peer-${writer}`);
+        peer.setFontJson(sourceFont());
+        peer.applyDocumentSetState(engine.encodeDocumentSet());
+        expect(drawing(peer, 'A', 'm-thin')).toMatchObject({
+            offset: 25,
+            width: 625
+        });
+    });
+
     test('reads its free drawing without shapes wherever it is read by path', () => {
         const engine = openRoom(writer, `backcompat-free-${writer}`);
 

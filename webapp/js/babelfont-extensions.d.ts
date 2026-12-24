@@ -100,6 +100,12 @@ declare module './babelfont' {
             isInterpolated?: boolean;
 
             /**
+             * Internal horizontal drawing offset stored in Y.Doc / RustDocStore.
+             * Real x = stored x + offset. Never exported to file formats that don't support it.
+             */
+            offset?: number;
+
+            /**
              * Vertical advance height for vertical writing
              */
             height?: number;

@@ -11,6 +11,7 @@ With nothing selected on the canvas, the Editor property panel shows **LSB**, **
 - Type a plain number or a formula into LSB or RSB.
 - The resolved numeric result always appears next to the formula, so you can see both `=n+10` and the actual number applied.
 - Clearing the field removes the formula.
+- In cloud fonts, left sidebearing edits and horizontal whole-drawing moves sync as a compact drawing offset rather than rewriting every node and anchor, so one collaborator’s spacing tweak merges cleanly with another collaborator’s point edits.
 
 ## Formula syntax
 

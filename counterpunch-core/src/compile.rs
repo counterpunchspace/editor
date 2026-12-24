@@ -434,6 +434,7 @@ pub fn bake_automatic_sidebearing_offset_on_layer(
     layer: &mut babelfont::Layer,
     glyph_left_key: &Option<String>,
 ) {
+    crate::metrics::bake_drawing_offset_on_layer(layer);
     if !layer_is_automatic_aligned(layer) {
         return;
     }
@@ -448,7 +449,7 @@ pub fn bake_automatic_sidebearing_offset_on_layer(
     }
 }
 
-/// Local-only compile-read bake of logical automatic `=+/-=` layers.
+/// Local-only compile-read bake of drawing offsets and logical automatic `=+/-=` layers.
 pub fn bake_automatic_sidebearing_offsets_in_font(
     font: &mut babelfont::Font,
     skip_layers: &HashSet<(&str, &str)>,
@@ -457,15 +458,16 @@ pub fn bake_automatic_sidebearing_offsets_in_font(
     for glyph in font.glyphs.iter_mut() {
         let mut glyph_left_key: Option<Option<String>> = None;
         for layer in &mut glyph.layers {
-            if !layer_is_automatic_aligned(layer) {
-                continue;
-            }
             if has_skips {
                 if let Some(layer_id) = layer.id.as_deref() {
                     if skip_layers.contains(&(glyph.name.as_str(), layer_id)) {
                         continue;
                     }
                 }
+            }
+            crate::metrics::bake_drawing_offset_on_layer(layer);
+            if !layer_is_automatic_aligned(layer) {
+                continue;
             }
             let left_key = glyph_left_key.get_or_insert_with(|| {
                 format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY)
@@ -514,6 +516,7 @@ pub fn is_compile_relevant_glyph_or_layer_fs_key(key: &str) -> bool {
         || key == "metric_right"
         || key == "fip001-boolean"
         || key == "com.counterpunch.pen"
+        || key == crate::metrics::DRAWING_OFFSET_FS_KEY
         || (key.starts_with("com.schriftgestalt.Glyphs.")
             && key != "com.schriftgestalt.Glyphs.userData"
             && key != "com.schriftgestalt.Glyphs.layer.userData"

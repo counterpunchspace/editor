@@ -642,6 +642,22 @@ export function buildCascadingRecompositionOperations(
                         originatingLayerId: activeDrawingId ?? undefined
                     });
                 }
+                if (
+                    diff.oldOffset !== undefined &&
+                    diff.oldOffset !== null &&
+                    diff.newOffset !== undefined &&
+                    diff.newOffset !== null
+                ) {
+                    derived.push({
+                        op: 'set',
+                        path: [...basePath, 'offset'],
+                        oldValue: diff.oldOffset,
+                        newValue: diff.newOffset,
+                        workerReplayTargets: replay,
+                        originatingGlyphName: sourceGlyphName ?? undefined,
+                        originatingLayerId: activeDrawingId ?? undefined
+                    });
+                }
                 for (const [shapeIdx, oldT, newT] of diff.compDiffs) {
                     derived.push({
                         op: 'set',
@@ -2451,9 +2467,7 @@ async function refreshGlyphOverviewFromCommittedEntries(
             window.glyphOverviewInstance.markPendingHiddenGlyphSync();
         } else {
             const fontJson = window.fontManager?.currentFont?.babelfontData as
-                | Record<string, unknown>
-                | null
-                | undefined;
+                Record<string, unknown> | null | undefined;
             const hydratedGlyphNames = fontJson?.glyphCatalog
                 ? window.currentFontModel?.getResidentGlyphNames?.()
                 : undefined;

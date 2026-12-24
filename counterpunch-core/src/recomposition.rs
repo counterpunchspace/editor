@@ -15,7 +15,7 @@ use crate::metrics::{
     apply_direct_lsb_at_y_delta, apply_direct_rsb_at_y, drawing_bounds_transformed,
     drawing_horizontal_slice_bounds, drawing_lsb, drawing_rsb, drawing_station_id,
     effective_metrics_key, find_station_drawing, parse_metrics_key, parse_metrics_key_with_glyphs,
-    round_metric, translate_drawing_contents_x, ParsedMetricsKey, SidebearingSide,
+    round_metric, ParsedMetricsKey, SidebearingSide,
     COMPONENT_ALIGNMENT_KEY,
 };
 use babelfont::{Component, Glyph, GlyphCategory, Layer, Shape};
@@ -133,6 +133,7 @@ fn collect_effective_anchors_ordered(
 ) -> Vec<(String, (f64, f64))> {
     let mut order: Vec<String> = Vec::new();
     let mut map: HashMap<String, (f64, f64)> = HashMap::new();
+    let dx = crate::metrics::drawing_offset(drawing);
 
     // Inherit from components first (explicit anchors on the drawing override)
     for shape in &drawing.shapes {
@@ -146,7 +147,11 @@ fn collect_effective_anchors_ordered(
                     .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background));
                 if let Some(rd) = ref_drawing {
                     let sub = collect_effective_anchors_ordered(layer, rd, station_id, visited);
-                    let affine = comp.transform.as_affine();
+                    let affine = if dx.abs() > 1e-9 {
+                        Affine::translate((dx, 0.0)) * comp.transform.as_affine()
+                    } else {
+                        comp.transform.as_affine()
+                    };
                     for (name, (ax, ay)) in sub {
                         if !name.starts_with('_') {
                             let pt = affine * Point::new(ax, ay);
@@ -167,7 +172,7 @@ fn collect_effective_anchors_ordered(
             if !map.contains_key(&anc.name) {
                 order.push(anc.name.clone());
             }
-            map.insert(anc.name.clone(), (anc.x, anc.y));
+            map.insert(anc.name.clone(), (anc.x + dx, anc.y));
         }
     }
 
@@ -822,12 +827,13 @@ fn recompute_single_glyph_automatic_drawings(
                 continue;
             }
             if let Some(layout) = compute_automatic_layout(layer, glyph_ref, drawing) {
+                let dx = crate::metrics::drawing_offset(drawing);
                 let mut needs_update =
                     (drawing.width as f64 - layout.derived_width).abs() > METRIC_EPSILON;
                 if !needs_update {
                     for (s, p) in drawing.shapes.iter().zip(layout.placements.iter()) {
                         if let Shape::Component(c) = s {
-                            if (c.transform.translation.0 - p.tx).abs() > METRIC_EPSILON
+                            if ((c.transform.translation.0 + dx) - p.tx).abs() > METRIC_EPSILON
                                 || (c.transform.translation.1 - p.ty).abs() > METRIC_EPSILON
                             {
                                 needs_update = true;
@@ -851,9 +857,11 @@ fn recompute_single_glyph_automatic_drawings(
     if let Some(glyph_mut) = layer.get_glyph_mut(glyph_name) {
         for (idx, layout) in updates {
             if let Some(drawing) = glyph_mut.layers.get_mut(idx) {
+                let dx = crate::metrics::drawing_offset(drawing);
                 for (s, p) in drawing.shapes.iter_mut().zip(layout.placements.iter()) {
                     if let Shape::Component(c) = s {
-                        c.transform.translation.0 = p.tx;
+                        let stored_tx = p.tx - dx;
+                        c.transform.translation.0 = if stored_tx == 0.0 { 0.0 } else { stored_tx };
                         c.transform.translation.1 = p.ty;
                     }
                 }
@@ -962,7 +970,7 @@ fn recompute_single_glyph_metrics_keys(
             .iter_mut()
             .find(|l| l.id.as_deref() == Some(bg_id.as_str()))
         {
-            translate_drawing_contents_x(bg_drawing, dx);
+            crate::metrics::shift_drawing_offset(bg_drawing, dx);
         }
     }
     if let Some(glyph_mut) = layer.get_glyph_mut(glyph_name) {

@@ -429,10 +429,23 @@ Each `glyph:<glyphId>` document holds that glyph’s editable state: drawings,
 components, anchors, local metrics, and **normalized outlines**:
 
 ```text
+glyph.formatVersion       2 (per-glyph format version; absent on legacy v1 glyphs)
+layer.width               advance width scalar
+layer.offset              horizontal drawing offset scalar (required when formatVersion >= 2)
 layer.geometryTopology    one versioned atomic JSON string (path grammar)
 layer.nodePositionsById   Y.Map<nodeUUID, packedXY>   // one scalar pair, not nested x/y
 layer.shapeDataById       Y.Map<shapeUUID, non-topology shape data>
 ```
+
+Left sidebearing edits, metrics-key cascades, and pure-horizontal whole-drawing
+moves update `layer.offset` (and `layer.width` for LSB, plus the linked
+background drawing’s `offset`) instead of rewriting every node, component, and
+anchor. A node’s or anchor’s real x coordinate is its stored x plus
+`layer.offset`. Legacy rooms without `glyph.formatVersion` read with implicit
+`offset = 0` and upgrade lazily per glyph on the first write; protocol 7 rooms
+refuse older protocol 6 clients while upgrading stored v6 rooms in place without
+reseeding. On `formatVersion >= 2` glyphs, a missing or non-finite `offset`
+fails closed like a missing `width`.
 
 Coordinate drags write one packed position. Insert/delete, connect/split,
 open/close, reverse, set-start, and node-type conversion replace the complete

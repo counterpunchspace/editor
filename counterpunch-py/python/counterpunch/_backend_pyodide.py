@@ -392,6 +392,32 @@ class PyodideJSBackend:
         data = _to_py_json(d.toJSON())
         if data is None:
             raise KeyError(f"Drawing '{drawing_id}' not found on glyph '{glyph_name}'")
+        raw_offset = data.pop("offset", None)
+        if isinstance(raw_offset, (int, float)) and raw_offset != 0:
+            dx = float(raw_offset)
+            for shape in data.get("shapes") or ():
+                if not isinstance(shape, dict):
+                    continue
+                inner = shape.get("Path", shape) if "Path" in shape else shape
+                nodes = inner.get("nodes") if isinstance(inner, dict) else None
+                if isinstance(nodes, list):
+                    for node in nodes:
+                        if isinstance(node, dict) and isinstance(node.get("x"), (int, float)):
+                            nx = float(node["x"]) + dx
+                            node["x"] = 0.0 if nx == 0.0 else nx
+                    continue
+                comp = shape.get("Component", shape) if "Component" in shape else shape
+                if isinstance(comp, dict) and "reference" in comp:
+                    tr = comp.get("transform")
+                    if isinstance(tr, dict):
+                        trans = tr.get("translation")
+                        if isinstance(trans, list) and len(trans) >= 2:
+                            tx = float(trans[0]) + dx
+                            trans[0] = 0.0 if tx == 0.0 else tx
+            for anchor in data.get("anchors") or ():
+                if isinstance(anchor, dict) and isinstance(anchor.get("x"), (int, float)):
+                    ax = float(anchor["x"]) + dx
+                    anchor["x"] = 0.0 if ax == 0.0 else ax
         self._drawing_cache[cache_key] = data
         if len(self._drawing_cache) > self._CACHE_MAX_ENTRIES:
             self._drawing_cache.popitem(last=False)

@@ -10,6 +10,72 @@ pub const GLYPH_METRIC_RIGHT_KEY: &str = "metric_right";
 pub const DRAWING_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.metricLeft";
 pub const DRAWING_METRIC_RIGHT_KEY: &str = "com.schriftgestalt.Glyphs.metricRight";
 pub const COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.alignment";
+/// Internal `format_specific` key storing a drawing's horizontal offset inside `babelfont::Layer`.
+/// In Y.Doc and internal drawing JSON this is stored as top-level `"offset"`.
+/// Never exported to external source formats (`.glyphs`, UFO, Designspace, `.babelfont`).
+pub const DRAWING_OFFSET_FS_KEY: &str = "com.counterpunch.drawingOffset";
+
+#[inline]
+pub fn drawing_offset(drawing: &Layer) -> f64 {
+    drawing
+        .format_specific
+        .get(DRAWING_OFFSET_FS_KEY)
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(|v| if v == 0.0 { 0.0 } else { v })
+        .unwrap_or(0.0)
+}
+
+#[inline]
+pub fn set_drawing_offset(drawing: &mut Layer, offset: f64) -> bool {
+    if !offset.is_finite() {
+        return false;
+    }
+    let canon = if offset == 0.0 { 0.0 } else { offset };
+    if canon == 0.0 {
+        drawing.format_specific.remove(DRAWING_OFFSET_FS_KEY);
+    } else if let Some(num) = serde_json::Number::from_f64(canon) {
+        drawing
+            .format_specific
+            .insert(DRAWING_OFFSET_FS_KEY.to_string(), serde_json::Value::Number(num));
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Shift a drawing's horizontal `offset` by `dx` without modifying shapes, anchors, or `width`.
+#[inline]
+pub fn shift_drawing_offset(drawing: &mut Layer, dx: f64) -> bool {
+    if !dx.is_finite() || dx.abs() <= 1e-6 {
+        return false;
+    }
+    let next = drawing_offset(drawing) + dx;
+    set_drawing_offset(drawing, next)
+}
+
+/// Bake `drawing.offset` into `drawing.shapes` and `drawing.anchors` and reset `offset` to `0.0`.
+pub fn bake_drawing_offset_on_layer(drawing: &mut Layer) {
+    let dx = drawing_offset(drawing);
+    drawing.format_specific.remove(DRAWING_OFFSET_FS_KEY);
+    if dx.is_finite() && dx.abs() > 1e-9 {
+        translate_drawing_contents_x(drawing, dx);
+    }
+}
+
+/// Bake drawing offsets across every layer of a glyph.
+pub fn bake_drawing_offsets_in_glyph(glyph: &mut Glyph) {
+    for layer in &mut glyph.layers {
+        bake_drawing_offset_on_layer(layer);
+    }
+}
+
+/// Bake drawing offsets across every glyph in a font.
+pub fn bake_drawing_offsets_in_font(font: &mut babelfont::Font) {
+    for glyph in font.glyphs.iter_mut() {
+        bake_drawing_offsets_in_glyph(glyph);
+    }
+}
 
 /// Which horizontal sidebearing a metrics key targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -367,9 +433,10 @@ pub fn drawing_bounds_with_anchors(
 ) -> Option<(f64, f64, f64, f64)> {
     let mut acc = drawing_bounds_transformed(layer, drawing, Affine::IDENTITY);
     if include_anchors {
+        let dx = drawing_offset(drawing);
         for a in &drawing.anchors {
             if a.x.is_finite() && a.y.is_finite() {
-                push_point_bounds(&mut acc, Point::new(a.x, a.y));
+                push_point_bounds(&mut acc, Point::new(a.x + dx, a.y));
             }
         }
     }
@@ -507,13 +574,19 @@ fn for_each_drawing_path_segment(
     visited: &mut HashSet<String>,
     on_item: &mut impl FnMut(DrawingGeomItem),
 ) {
+    let dx = drawing_offset(drawing);
+    let effective_transform = if dx.abs() > 1e-9 {
+        transform * Affine::translate((dx, 0.0))
+    } else {
+        transform
+    };
     let inktrap_cfg = crate::inktrap::inktrap_config_from_format_specific(layer.format_specific());
     let inktrapped_paths: Option<Vec<babelfont::Path>> = inktrap_cfg
         .as_ref()
         .map(|cfg| crate::inktrap::effective_drawing_paths(drawing, Some(cfg)));
     if let Some(paths) = &inktrapped_paths {
         for path in paths {
-            emit_path_geom_items(path, transform, on_item);
+            emit_path_geom_items(path, effective_transform, on_item);
         }
     }
     for shape in &drawing.shapes {
@@ -528,7 +601,7 @@ fn for_each_drawing_path_segment(
                     None => std::slice::from_ref(path),
                 };
                 for path in paths_slice {
-                    emit_path_geom_items(path, transform, on_item);
+                    emit_path_geom_items(path, effective_transform, on_item);
                 }
             }
             Shape::Component(comp) => {
@@ -540,7 +613,7 @@ fn for_each_drawing_path_segment(
                         .and_then(|sid| find_station_drawing(ref_glyph, sid))
                         .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background));
                     if let Some(rd) = ref_drawing {
-                        let next_transform = transform * comp.transform.as_affine();
+                        let next_transform = effective_transform * comp.transform.as_affine();
                         for_each_drawing_path_segment(
                             layer,
                             rd,
@@ -682,12 +755,12 @@ pub fn apply_direct_lsb_at_y_delta(
     if !dx.is_finite() || dx.abs() <= 1e-6 {
         return None;
     }
-    // CW-261: Verify the resulting `f32` width is finite BEFORE translating geometry.
+    // CW-261: Verify the resulting `f32` width is finite BEFORE shifting offset.
     let next_width = round_metric(drawing.width as f64 + dx);
     if !next_width.is_finite() {
         return None;
     }
-    translate_drawing_contents_x(drawing, dx);
+    shift_drawing_offset(drawing, dx);
     drawing.width = if next_width == 0.0 { 0.0 } else { next_width };
     Some(dx)
 }
@@ -1758,5 +1831,75 @@ mod cw1_tests {
         if let Shape::Path(ref p) = l.shapes[0] {
             assert_eq!(p.nodes[0].x, 50.0, "CW-261: geometry must not translate on width overflow");
         }
+    }
+
+    #[test]
+    fn drawing_offset_lsb_keeps_nodes_untouched_and_bakes_cleanly() {
+        let mut font = babelfont::Font::new();
+        let mut g = babelfont::Glyph::new("A");
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("m1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        l.shapes.push(Shape::Path(babelfont::Path {
+            nodes: vec![
+                babelfont::Node {
+                    x: 50.0,
+                    y: 0.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    format_specific: Default::default(),
+                    id: None,
+                },
+                babelfont::Node {
+                    x: 450.0,
+                    y: 500.0,
+                    nodetype: babelfont::NodeType::Line,
+                    smooth: false,
+                    format_specific: Default::default(),
+                    id: None,
+                },
+            ],
+            closed: true,
+            format_specific: Default::default(),
+            id: None,
+        }));
+        l.anchors.push(babelfont::Anchor {
+            x: 250.0,
+            y: 500.0,
+            name: "top".to_string(),
+            format_specific: Default::default(),
+            id: None,
+        });
+        g.layers.push(l.clone());
+        font.glyphs.push(g);
+        let layer = FontLayer::from_base(std::sync::Arc::new(font));
+
+        // Setting LSB from 50 -> 80 updates offset (+30) and width (+30) without rewriting nodes or anchors.
+        let dx = apply_direct_lsb_at_y_delta(&layer, &mut l, 80.0, None);
+        assert_eq!(dx, Some(30.0));
+        assert_eq!(drawing_offset(&l), 30.0);
+        assert_eq!(l.width, 530.0);
+        if let Shape::Path(ref p) = l.shapes[0] {
+            assert_eq!(p.nodes[0].x, 50.0, "stored node x stays untouched");
+            assert_eq!(p.nodes[1].x, 450.0, "stored node x stays untouched");
+        }
+        assert_eq!(l.anchors[0].x, 250.0, "stored anchor x stays untouched");
+        assert_eq!(drawing_lsb(&layer, &l), 80.0);
+        assert_eq!(drawing_rsb(&layer, &l), 50.0);
+        assert_eq!(
+            drawing_bounds_with_anchors(&layer, &l, true),
+            Some((80.0, 0.0, 480.0, 500.0))
+        );
+
+        // Baking folds offset into shapes/anchors and resets offset to 0.
+        bake_drawing_offset_on_layer(&mut l);
+        assert_eq!(drawing_offset(&l), 0.0);
+        if let Shape::Path(ref p) = l.shapes[0] {
+            assert_eq!(p.nodes[0].x, 80.0);
+            assert_eq!(p.nodes[1].x, 480.0);
+        }
+        assert_eq!(l.anchors[0].x, 280.0);
+        assert_eq!(drawing_lsb(&layer, &l), 80.0);
+        assert_eq!(drawing_rsb(&layer, &l), 50.0);
     }
 }

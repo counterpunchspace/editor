@@ -2563,6 +2563,12 @@ pub fn sync_glyph_json_into_ymap_tracked(
     );
 
     // Layers map + layerOrder array
+    set_if_changed_any(
+        txn,
+        glyph_map,
+        crate::drawing_geometry::GLYPH_FORMAT_VERSION_KEY,
+        Any::BigInt(crate::drawing_geometry::GLYPH_FORMAT_VERSION_WITH_OFFSET),
+    );
     let layers_map = get_or_insert_child_map(txn, glyph_map, "layers");
     let mut root_changed =
         txn.state_vector() != sv_root_before || *txn.delete_set() != ds_root_before;
@@ -2631,12 +2637,24 @@ pub fn sync_drawing_json_into_ymap(
         "id",
         Any::String(drawing_id.to_string().into()),
     );
+    let offset_val = lobj
+        .get(crate::drawing_geometry::DRAWING_OFFSET_KEY)
+        .and_then(JsonValue::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| if v == 0.0 { 0.0 } else { v })
+        .unwrap_or(0.0);
+    set_if_changed_any(
+        txn,
+        drawing_map,
+        crate::drawing_geometry::DRAWING_OFFSET_KEY,
+        Any::Number(offset_val),
+    );
 
     // Scalar/plain drawing properties
     for (k, v) in lobj {
         if matches!(
             k.as_str(),
-            "id" | "shapes" | "anchors" | "guides" | "format_specific"
+            "id" | "offset" | "shapes" | "anchors" | "guides" | "format_specific"
         ) {
             continue;
         }
@@ -6115,6 +6133,9 @@ use std::collections::HashSet;
 
 pub const GEOMETRY_TOPOLOGY_VERSION: u64 = 1;
 pub const DRAWING_GEOMETRY_TOPOLOGY_KEY: &str = "geometryTopology";
+pub const DRAWING_OFFSET_KEY: &str = "offset";
+pub const GLYPH_FORMAT_VERSION_KEY: &str = "formatVersion";
+pub const GLYPH_FORMAT_VERSION_WITH_OFFSET: i64 = 2;
 pub const DRAWING_NODE_POSITIONS_KEY: &str = "nodePositionsById";
 pub const DRAWING_SHAPE_DATA_KEY: &str = "shapeDataById";
 
@@ -7083,7 +7104,8 @@ pub mod ydoc_read {
 // with a single Rust implementation operating directly on `yrs::MapRef` / `yrs::Doc`.
 
 use crate::drawing_geometry::{
-    DRAWING_GEOMETRY_TOPOLOGY_KEY, DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
+    DRAWING_GEOMETRY_TOPOLOGY_KEY, DRAWING_NODE_POSITIONS_KEY, DRAWING_OFFSET_KEY,
+    DRAWING_SHAPE_DATA_KEY, GLYPH_FORMAT_VERSION_KEY, GLYPH_FORMAT_VERSION_WITH_OFFSET,
 };
 use crate::ydoc_write::{read_drawing_geometry, DRAWING_FORMAT_SPECIFIC_KEY};
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -7445,7 +7467,7 @@ pub fn from_ydrawing_map_streamable<'a, T: ReadTxn>(
     };
     if let Some(fs_map) = fs_ymap {
         let (val, _) =
-            from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::SkipYMap)?;
+            from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::SkipYMap, false)?;
         let mut out = json_obj_to_streamable(val);
         out.insert(
             DRAWING_FORMAT_SPECIFIC_KEY.to_string(),
@@ -7577,7 +7599,7 @@ pub fn from_ydrawing_map_without_fs<T: ReadTxn>(
         _ => None,
     };
     let (val, has_fs) =
-        from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::SkipYMap)?;
+        from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::SkipYMap, false)?;
     Ok((val, fs_ymap, has_fs))
 }
 
@@ -7589,7 +7611,7 @@ pub fn from_ydrawing_map<T: ReadTxn>(
     traces: &mut Vec<SkippedPairTrace>,
 ) -> Result<JsonValue, YDocReadError> {
     let (val, _) =
-        from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::InlineJson)?;
+        from_ydrawing_map_inner(txn, drawing_map, glyph_name, traces, FsMode::InlineJson, false)?;
     Ok(val)
 }
 
@@ -7599,11 +7621,28 @@ fn from_ydrawing_map_inner<T: ReadTxn>(
     glyph_name: Option<&str>,
     traces: &mut Vec<SkippedPairTrace>,
     fs_mode: FsMode,
+    require_offset: bool,
 ) -> Result<(JsonValue, bool), YDocReadError> {
     let mut obj = JsonMap::new();
     let mut has_fs_key = false;
+    let mut saw_valid_offset = false;
     for (k, v) in drawing_map.iter(txn) {
         if matches!(v, Value::Any(Any::Undefined)) {
+            continue;
+        }
+        if k == DRAWING_OFFSET_KEY {
+            let val = from_yval(txn, v, Some(k), traces)?;
+            let Some(num) = val.as_f64().filter(|n| n.is_finite()) else {
+                return Err(YDocReadError::MissingDrawing(
+                    "Drawing has a non-finite offset in the document.".to_string(),
+                ));
+            };
+            saw_valid_offset = true;
+            if num != 0.0 {
+                if let Some(n) = serde_json::Number::from_f64(num) {
+                    obj.insert(k.to_string(), JsonValue::Number(n));
+                }
+            }
             continue;
         }
         if matches!(
@@ -7762,6 +7801,12 @@ fn from_ydrawing_map_inner<T: ReadTxn>(
         false,
     )? {
         obj.insert("guides".to_string(), guides);
+    }
+
+    if require_offset && !saw_valid_offset {
+        return Err(YDocReadError::MissingDrawing(
+            "Drawing is missing its offset in the document.".to_string(),
+        ));
     }
 
     if !obj.contains_key("master") {
@@ -8076,11 +8121,17 @@ fn from_yglyph_map_inner<T: ReadTxn>(
         Some(Value::Any(Any::String(s))) => Some(s.to_string()),
         _ => None,
     };
+    let glyph_format_version = match glyph_map.get(txn, GLYPH_FORMAT_VERSION_KEY) {
+        Some(Value::Any(Any::BigInt(n))) => n,
+        Some(Value::Any(Any::Number(n))) if n.is_finite() => n as i64,
+        _ => 1,
+    };
+    let require_offset = glyph_format_version >= GLYPH_FORMAT_VERSION_WITH_OFFSET;
     for (k, v) in glyph_map.iter(txn) {
         if matches!(v, Value::Any(Any::Undefined)) {
             continue;
         }
-        if k == "layers" || k == "layerOrder" {
+        if k == "layers" || k == "layerOrder" || k == GLYPH_FORMAT_VERSION_KEY {
             continue;
         }
         if k == "codepoints" {
@@ -8113,6 +8164,7 @@ fn from_yglyph_map_inner<T: ReadTxn>(
                 glyph_name.as_deref(),
                 traces,
                 fs_mode,
+                require_offset,
             )?;
             let stored_id = drawing_json
                 .as_object()
@@ -8311,7 +8363,8 @@ pub mod ydoc_write {
 use crate::drawing_geometry::{
     decode_geometry_topology, encode_geometry_topology, next_generation,
     reconstruct_shapes_from_geometry, split_shapes_for_ydoc, GeometryReadError,
-    DRAWING_GEOMETRY_TOPOLOGY_KEY, DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
+    DRAWING_GEOMETRY_TOPOLOGY_KEY, DRAWING_NODE_POSITIONS_KEY, DRAWING_OFFSET_KEY,
+    DRAWING_SHAPE_DATA_KEY, GLYPH_FORMAT_VERSION_KEY, GLYPH_FORMAT_VERSION_WITH_OFFSET,
 };
 use crate::ydoc::yval_to_json;
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -9444,6 +9497,42 @@ pub fn replace_drawing_map_contents(
     Ok(())
 }
 
+/// Ensure `glyph_map` carries `formatVersion = 2` and every existing drawing in
+/// `glyph_map.layers` has an explicit numeric `offset` (stamping `0.0` on any
+/// legacy drawing that lacked one). Idempotent and O(1) once upgraded.
+pub fn ensure_glyph_offset_format_v2(
+    txn: &mut yrs::TransactionMut,
+    glyph_map: &yrs::MapRef,
+) {
+    let current = match glyph_map.get(txn, GLYPH_FORMAT_VERSION_KEY) {
+        Some(yrs::types::Value::Any(Any::BigInt(n))) => n,
+        Some(yrs::types::Value::Any(Any::Number(n))) if n.is_finite() => n as i64,
+        _ => 1,
+    };
+    if current >= GLYPH_FORMAT_VERSION_WITH_OFFSET {
+        return;
+    }
+    glyph_map.insert(
+        txn,
+        GLYPH_FORMAT_VERSION_KEY,
+        Any::BigInt(GLYPH_FORMAT_VERSION_WITH_OFFSET),
+    );
+    if let Some(yrs::types::Value::YMap(layers_map)) = glyph_map.get(txn, "layers") {
+        let layer_maps: Vec<yrs::MapRef> = layers_map
+            .iter(txn)
+            .filter_map(|(_, v)| match v {
+                yrs::types::Value::YMap(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        for layer_map in layer_maps {
+            if layer_map.get(txn, DRAWING_OFFSET_KEY).is_none() {
+                layer_map.insert(txn, DRAWING_OFFSET_KEY, Any::Number(0.0));
+            }
+        }
+    }
+}
+
 pub fn write_drawing(
     txn: &mut yrs::TransactionMut,
     glyph_map: &yrs::MapRef,
@@ -9452,12 +9541,28 @@ pub fn write_drawing(
     layer_json: &JsonValue,
 ) -> Result<(), String> {
     validate_drawing_for_write(layer_id, layer_json)?;
+    ensure_glyph_offset_format_v2(txn, glyph_map);
     let JsonValue::Object(mut object) = with_canonical_component_transforms(layer_json) else {
         return Err(format!(
             "Refusing to write drawing {}: it is not an object",
             layer_id
         ));
     };
+    match object.get(DRAWING_OFFSET_KEY) {
+        None | Some(JsonValue::Null) => {
+            object.insert(DRAWING_OFFSET_KEY.into(), serde_json::json!(0.0));
+        }
+        Some(v) if v.as_f64().is_some_and(f64::is_finite) => {
+            let off = v.as_f64().unwrap();
+            let canon = if off == 0.0 { 0.0 } else { off };
+            if let Some(n) = serde_json::Number::from_f64(canon) {
+                object.insert(DRAWING_OFFSET_KEY.into(), JsonValue::Number(n));
+            }
+        }
+        Some(_) => {
+            return Err("RESTING_WRITE:drawing offset is not a finite number".to_string());
+        }
+    }
     let shapes = match object.remove("shapes") {
         Some(JsonValue::Array(shapes)) => shapes,
         None | Some(JsonValue::Null) => Vec::new(),
@@ -9792,6 +9897,11 @@ pub fn fill_glyph_ymap(
     let Some(obj) = glyph_json.as_object() else {
         return Err("Glyph JSON must be an object".to_string());
     };
+    glyph_map.insert(
+        txn,
+        GLYPH_FORMAT_VERSION_KEY,
+        Any::BigInt(GLYPH_FORMAT_VERSION_WITH_OFFSET),
+    );
     let mut wrote_layers = false;
     for (gk, gv) in obj {
         if gk == "layers" {
@@ -10034,16 +10144,17 @@ pub mod ydoc_path {
 // `deleteYPath` execute in a single Rust WASM call directly on `yrs::Doc`.
 
 use crate::drawing_geometry::{
-    DRAWING_GEOMETRY_TOPOLOGY_KEY, DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
+    DRAWING_GEOMETRY_TOPOLOGY_KEY, DRAWING_NODE_POSITIONS_KEY, DRAWING_OFFSET_KEY,
+    DRAWING_SHAPE_DATA_KEY,
 };
 use crate::handles::generate_stable_id;
 use crate::ydoc::yval_to_json;
 use crate::ydoc_read::{from_yval, read_keyed_pair_ids, SkippedPairTrace, YDocReadError};
 use crate::ydoc_write::{
-    array_edits, diff_json_array, fill_json_array, json_values_equal, read_drawing_geometry,
-    replace_json_map_entry, set_json_map_entry, with_canonical_component_transforms,
-    write_drawing_geometry, write_kern_groups_map, write_membership_map, ArrayEdit,
-    ATOMIC_TUPLE_ARRAY_KEYS, DRAWING_FORMAT_SPECIFIC_KEY,
+    array_edits, diff_json_array, ensure_glyph_offset_format_v2, fill_json_array,
+    json_values_equal, read_drawing_geometry, replace_json_map_entry, set_json_map_entry,
+    with_canonical_component_transforms, write_drawing_geometry, write_kern_groups_map,
+    write_membership_map, ArrayEdit, ATOMIC_TUPLE_ARRAY_KEYS, DRAWING_FORMAT_SPECIFIC_KEY,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
@@ -11393,6 +11504,9 @@ pub fn delete_ypath(
         let rest = &path[rest_start..];
         if rest.len() == 1 {
             let key = rest[0].as_str();
+            if key == DRAWING_OFFSET_KEY {
+                return Err("RESTING_WRITE:drawing offset may not be deleted".to_string());
+            }
             if RESTING_DRAWING_IDENTITY_KEYS.contains(&key.as_str()) {
                 return Err(format!(
                     "RESTING_WRITE:drawing {key} may not be deleted"
@@ -11913,6 +12027,31 @@ pub fn set_ypath(
         let rest = &path[rest_start..];
         if rest.len() == 1 {
             let key = rest[0].as_str();
+            if key == DRAWING_OFFSET_KEY {
+                let Some(num) = value.and_then(JsonValue::as_f64).filter(|n| n.is_finite()) else {
+                    return Err("RESTING_WRITE:drawing offset is not a finite number".to_string());
+                };
+                // Lazily upgrade a legacy glyph shard to formatVersion=2 in the same transaction.
+                let parent_glyph_map = if path.first().is_some_and(|s| s.as_str() == "layers") {
+                    Some(root.clone())
+                } else if path.len() >= 3 && path[0].as_str() == "glyphs" {
+                    match root.get(txn, "glyphs") {
+                        Some(YValue::YMap(gm)) => match gm.get(txn, &path[1].as_str()) {
+                            Some(YValue::YMap(g)) => Some(g),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(gm) = parent_glyph_map {
+                    ensure_glyph_offset_format_v2(txn, &gm);
+                }
+                let canon = if num == 0.0 { 0.0 } else { num };
+                drawing_map.insert(txn, DRAWING_OFFSET_KEY, Any::Number(canon));
+                return Ok(late_maps);
+            }
             if RESTING_DRAWING_IDENTITY_KEYS.contains(&key.as_str()) {
                 let val = value.unwrap_or(&JsonValue::Null);
                 if check_drawing_identity_leaf_write(txn, drawing_map, drawing_id, &key, val)? {

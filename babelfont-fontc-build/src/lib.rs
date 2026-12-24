@@ -2082,6 +2082,7 @@ fn apply_sparse_layer_json_to_cached_layer_str(
             )+
         };
     }
+    let prev_offset = counterpunch_core::metrics::drawing_offset(layer);
     patch_field!(
         width,
         name,
@@ -2098,6 +2099,19 @@ fn apply_sparse_layer_json_to_cached_layer_str(
         smart_component_location,
         format_specific,
     );
+    if let Some(off_val) = fields.get("offset") {
+        let Some(off) = off_val.as_f64().filter(|v| v.is_finite()) else {
+            return Err(format!(
+                "Layer deserialization error for {glyph_name}::{layer_id}: offset must be a finite number"
+            ));
+        };
+        counterpunch_core::metrics::set_drawing_offset(layer, off);
+    } else if fields.contains_key("shapes") {
+        // Incoming full-layer compile JSON (e.g. `toCompileJSON()`) already baked any offset.
+        counterpunch_core::metrics::set_drawing_offset(layer, 0.0);
+    } else if prev_offset != 0.0 {
+        counterpunch_core::metrics::set_drawing_offset(layer, prev_offset);
+    }
 
     Ok(())
 }
@@ -9625,8 +9639,9 @@ fn deserialize_glyph_from_shard_str(
             },
         };
         let glyph_json = ydoc_glyph_to_json(name, &glyph_map, &glyph_txn)?;
-        let glyph: babelfont::Glyph = serde_json::from_value(glyph_json)
+        let mut glyph: babelfont::Glyph = serde_json::from_value(glyph_json.clone())
             .map_err(|error| format!("glyph {}: {}", name, error))?;
+        preserve_layer_offsets_into_glyph(&mut glyph, &glyph_json);
         Ok(Some(glyph))
     })?;
     Ok(maybe_glyph.flatten())
@@ -11560,6 +11575,35 @@ fn native_features_from_json(features_json: &serde_json::Value) -> Option<babelf
 
 /// Deserialize a babelfont JSON value into `babelfont::Font`, reporting the
 /// failing path and glyph name as a `String` (callable on both wasm and native).
+fn preserve_layer_offsets_into_glyph(
+    glyph: &mut babelfont::Glyph,
+    glyph_json: &serde_json::Value,
+) {
+    let Some(layers_arr) = glyph_json.get("layers").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for (layer, layer_val) in glyph.layers.iter_mut().zip(layers_arr.iter()) {
+        if let Some(off) = layer_val
+            .get("offset")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+        {
+            if off != 0.0 {
+                counterpunch_core::metrics::set_drawing_offset(layer, off);
+            }
+        }
+    }
+}
+
+fn preserve_layer_offsets_into_font(font: &mut babelfont::Font, font_json: &serde_json::Value) {
+    let Some(glyphs_arr) = font_json.get("glyphs").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for (glyph, glyph_val) in font.glyphs.iter_mut().zip(glyphs_arr.iter()) {
+        preserve_layer_offsets_into_glyph(glyph, glyph_val);
+    }
+}
+
 fn deserialize_font_from_value_str(
     json_value: &mut serde_json::Value,
 ) -> Result<babelfont::Font, String> {
@@ -11596,9 +11640,10 @@ fn deserialize_font_from_value_str(
             )
         })?;
         font.variation_sequences = vs;
+        preserve_layer_offsets_into_font(&mut font, json_value);
         return Ok(font);
     }
-    serde_path_to_error::deserialize(&*json_value).map_err(|e| {
+    let mut font: babelfont::Font = serde_path_to_error::deserialize(&*json_value).map_err(|e| {
         let path = e.path().to_string();
         format!(
             "Font deserialization error: {} (path: {}{})",
@@ -11608,7 +11653,9 @@ fn deserialize_font_from_value_str(
                 .map(|name| format!(", glyph {}", name))
                 .unwrap_or_default()
         )
-    })
+    })?;
+    preserve_layer_offsets_into_font(&mut font, json_value);
+    Ok(font)
 }
 
 /// Deserialize a babelfont JSON value into `babelfont::Font`, reporting the
@@ -17166,10 +17213,18 @@ fn prepare_font_for_source_save<'a>(
                     .and_then(|m| m.get(COUNTERPUNCH_TABS_FORMAT_KEY))
                     != Some(tabs_val)
             });
-    if !needs_version && !needs_tabs {
+    let needs_offsets = font.glyphs.iter().any(|g| {
+        g.layers
+            .iter()
+            .any(|l| counterpunch_core::metrics::drawing_offset(l).abs() > 1e-9)
+    });
+    if !needs_version && !needs_tabs && !needs_offsets {
         return font;
     }
     let mut owned = font.into_owned();
+    if needs_offsets {
+        counterpunch_core::metrics::bake_drawing_offsets_in_font(&mut owned);
+    }
     if let Some(v) = target_version.filter(|_| needs_version) {
         owned.format_specific.insert(
             GLYPHS_SAVE_FORMAT_VERSION_KEY.to_string(),

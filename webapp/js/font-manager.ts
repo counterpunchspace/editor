@@ -15,6 +15,7 @@ import {
     markTerminalWorkerDocumentError,
     terminalWorkerErrorDocumentId
 } from './font-compilation';
+import { bakeFontDrawingOffsetsForExport } from './x-translation-utils';
 import {
     getRustDocBackend,
     getRustDocHandle,
@@ -437,7 +438,22 @@ export async function serializeFontForSourceSave(
     glyphsVersion: GlyphsFormatVersion | null = null
 ): Promise<string | Uint8Array<ArrayBuffer>> {
     const extension = path.split('.').pop()?.toLowerCase();
-    if (extension === 'babelfont') return babelfontFileContents(source);
+    if (extension === 'babelfont') {
+        const data = babelfontSourceData(source) as {
+            glyphs?: Array<{
+                layers?: Array<{
+                    offset?: number;
+                    shapes?: unknown[];
+                    anchors?: Array<{ x: number; y: number }>;
+                }>;
+            }>;
+        };
+        const baked = bakeFontDrawingOffsetsForExport(data);
+        if (baked !== data) {
+            return JSON.stringify(baked, null, 2);
+        }
+        return babelfontFileContents(source);
+    }
     if (extension === 'glyphs') {
         const glyphsSerializationInput = JSON.stringify(
             withGlyphsSaveVersion(
@@ -6026,6 +6042,17 @@ class FontManager {
             layerId: drawingId,
             operation: 'serializeDrawingForStorage'
         });
+        const rawOffset = drawingData.offset;
+        if (
+            rawOffset !== undefined &&
+            (typeof rawOffset !== 'number' || !Number.isFinite(rawOffset))
+        ) {
+            throw new Error(
+                `Couldn’t store drawing ${glyphName}/${drawingId}: offset must be a finite number.`
+            );
+        }
+        const resolvedOffset =
+            typeof rawOffset === 'number' && rawOffset !== 0 ? rawOffset : 0;
         if (!Array.isArray(drawingData.shapes)) {
             throw new Error(
                 `Couldn’t store drawing ${glyphName}/${drawingId}: it has no shapes list, and a whole drawing must carry its shapes.`
@@ -6087,6 +6114,7 @@ class FontManager {
                     : {}),
                 ...copyPersistedDrawingFields(drawingData as any),
                 width: resolvedWidth,
+                ...(resolvedOffset !== 0 && { offset: resolvedOffset }),
                 ...(drawingData.height !== undefined && {
                     height: drawingData.height
                 }),
