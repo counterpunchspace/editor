@@ -502,6 +502,7 @@ impl CloudRoomState {
                             glyph.name
                         ))
                     })?;
+                    crate::metrics::hoist_drawing_offsets_in_glyph_json(&mut gval);
                     Self::normalize_seed_glyph_json(&mut gval, gid);
 
                     let (comp_ids, dep_edges) = collect_glyph_dep_edges(&gval, gid, &id_by_name);
@@ -1513,9 +1514,10 @@ impl CloudRoomState {
             let Some(glyph) = font.glyphs.get(glyph_name.as_str()) else {
                 continue;
             };
-            let glyph_json = serde_json::to_value(glyph).map_err(|e| {
+            let mut glyph_json = serde_json::to_value(glyph).map_err(|e| {
                 CoreError::Hydration(format!("Failed to serialize glyph '{glyph_name}': {e}"))
             })?;
+            crate::metrics::hoist_drawing_offsets_in_glyph_json(&mut glyph_json);
 
             let (shard_id, is_new) =
                 if let Some(existing) = self.glyph_name_to_shard.get(&glyph_name) {
@@ -10645,9 +10647,23 @@ pub fn write_drawing(
             layer_id
         ));
     };
+    let fs_offset = object
+        .get_mut(DRAWING_FORMAT_SPECIFIC_KEY)
+        .and_then(JsonValue::as_object_mut)
+        .and_then(|fs| fs.remove(crate::metrics::DRAWING_OFFSET_FS_KEY));
     match object.get(DRAWING_OFFSET_KEY) {
         None | Some(JsonValue::Null) => {
-            object.insert(DRAWING_OFFSET_KEY.into(), serde_json::json!(0.0));
+            let hoisted = fs_offset
+                .as_ref()
+                .and_then(JsonValue::as_f64)
+                .filter(|n| n.is_finite())
+                .map(|n| if n == 0.0 { 0.0 } else { n })
+                .unwrap_or(0.0);
+            if let Some(n) = serde_json::Number::from_f64(hoisted) {
+                object.insert(DRAWING_OFFSET_KEY.into(), JsonValue::Number(n));
+            } else {
+                object.insert(DRAWING_OFFSET_KEY.into(), serde_json::json!(0.0));
+            }
         }
         Some(v) if v.as_f64().is_some_and(f64::is_finite) => {
             let off = v.as_f64().unwrap();
