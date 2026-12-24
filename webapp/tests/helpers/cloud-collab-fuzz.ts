@@ -1107,8 +1107,8 @@ export async function readFuzzConvergeState(
                     typeof value === 'number'
                         ? Math.round(value * 1000) / 1000
                         : value;
-                const nodeOf = (node: any) => [
-                    round(node.x),
+                const nodeOf = (node: any, dx = 0) => [
+                    round(Number(node.x) + dx),
                     round(node.y),
                     String(node.nodetype ?? node.type ?? '').charAt(0),
                     node.smooth ? 1 : 0
@@ -1116,16 +1116,19 @@ export async function readFuzzConvergeState(
                 const componentOf = (
                     reference: string,
                     transform: any,
-                    automatic: boolean
+                    automatic: boolean,
+                    dx = 0
                 ) => {
                     const scale = (transform?.scale ?? [1, 1]).map(round);
                     const rotation = round(transform?.rotation ?? 0);
                     const skew = (transform?.skew ?? [0, 0]).map(round);
+                    const rawTranslation = transform?.translation ?? [0, 0];
                     return {
                         reference,
-                        translation: (transform?.translation ?? [0, 0]).map(
-                            round
-                        ),
+                        translation: [
+                            round(Number(rawTranslation[0] ?? 0) + dx),
+                            round(rawTranslation[1] ?? 0)
+                        ],
                         automatic,
                         ...(scale[0] !== 1 || scale[1] !== 1 ? { scale } : {}),
                         ...(rotation !== 0 ? { rotation } : {}),
@@ -1144,29 +1147,32 @@ export async function readFuzzConvergeState(
                     }
                     const path = item.asPath();
                     return {
-                        nodes: (path?.nodes ?? []).map(nodeOf),
+                        nodes: (path?.nodes ?? []).map((n: any) => nodeOf(n)),
                         closed: path?.closed !== false
                     };
                 };
-                // Stored shapes, for layers outside glyph.drawings.
-                const rawShape = (item: any) =>
+                // Stored shapes, for layers outside glyph.drawings (background/free drawings).
+                const rawShape = (item: any, dx = 0) =>
                     typeof item?.reference === 'string'
                         ? componentOf(
                               item.reference,
                               item.transform,
                               item.format_specific?.[
                                   'com.schriftgestalt.Glyphs.alignment'
-                              ] === 1
+                              ] === 1,
+                              dx
                           )
                         : {
-                              nodes: (item?.nodes ?? []).map(nodeOf),
+                              nodes: (item?.nodes ?? []).map((n: any) =>
+                                  nodeOf(n, dx)
+                              ),
                               closed: item?.closed !== false
                           };
-                const anchorsOf = (anchors: any[]) =>
+                const anchorsOf = (anchors: any[], dx = 0) =>
                     (anchors ?? [])
                         .map((anchor: any) => [
                             anchor.name,
-                            round(anchor.x),
+                            round(Number(anchor.x) + dx),
                             round(anchor.y)
                         ])
                         .sort((left: any, right: any) =>
@@ -1292,17 +1298,26 @@ export async function readFuzzConvergeState(
                     glyphs[name] = Object.fromEntries(
                         layers.map((layer) => {
                             const drawing = drawingById.get(layer.id);
+                            const rawDx = drawing
+                                ? 0
+                                : Number.isFinite(Number(layer?.offset))
+                                  ? Number(layer.offset)
+                                  : 0;
                             return [
                                 layer.id,
                                 {
                                     width: round(drawing?.width ?? layer.width),
                                     shapes: drawing
                                         ? (drawing.shapes ?? []).map(shape)
-                                        : (layer.shapes ?? []).map(rawShape),
+                                        : (layer.shapes ?? []).map(
+                                              (item: any) =>
+                                                  rawShape(item, rawDx)
+                                          ),
                                     anchors: anchorsOf(
                                         drawing
                                             ? drawing.anchors
-                                            : layer.anchors
+                                            : layer.anchors,
+                                        rawDx
                                     ),
                                     guides: guidesOf(
                                         drawing ? drawing.guides : layer.guides
