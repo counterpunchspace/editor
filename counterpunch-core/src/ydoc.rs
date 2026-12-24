@@ -3684,6 +3684,11 @@ pub fn sync_drawing_json_into_ymap(
     );
     let offset_val = lobj
         .get(crate::drawing_geometry::DRAWING_OFFSET_KEY)
+        .or_else(|| {
+            lobj.get("format_specific")
+                .and_then(JsonValue::as_object)
+                .and_then(|fs| fs.get(crate::metrics::DRAWING_OFFSET_FS_KEY))
+        })
         .and_then(JsonValue::as_f64)
         .filter(|v| v.is_finite())
         .map(|v| if v == 0.0 { 0.0 } else { v })
@@ -3744,8 +3749,21 @@ pub fn sync_drawing_json_into_ymap(
         set_if_changed_ytype(txn, drawing_map, "master", &free_floating);
     }
 
-    // `format_specific` child Y.Map
-    reconcile_optional_format_specific_ymap(txn, drawing_map, lobj.get("format_specific"));
+    // `format_specific` child Y.Map (strip internal Rust-only drawingOffset key)
+    let cleaned_fs_owned: Option<JsonValue> = lobj
+        .get("format_specific")
+        .and_then(JsonValue::as_object)
+        .filter(|fs| fs.contains_key(crate::metrics::DRAWING_OFFSET_FS_KEY))
+        .map(|fs| {
+            let mut m = fs.clone();
+            m.remove(crate::metrics::DRAWING_OFFSET_FS_KEY);
+            JsonValue::Object(m)
+        });
+    reconcile_optional_format_specific_ymap(
+        txn,
+        drawing_map,
+        cleaned_fs_owned.as_ref().or_else(|| lobj.get("format_specific")),
+    );
 
     // Normalized geometry (`geometryTopology`, `nodePositionsById`, `shapeDataById`)
     let shapes = lobj
