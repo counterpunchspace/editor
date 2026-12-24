@@ -4827,9 +4827,11 @@ impl RustDoc {
                     &mut bounds,
                 );
                 if include_anchors {
+                    let off = crate::metrics::drawing_offset(layer);
                     for a in &layer.anchors {
                         if a.x.is_finite() && a.y.is_finite() {
-                            union_rect(&mut bounds, kurbo::Rect::new(a.x, a.y, a.x, a.y));
+                            let ax = a.x + off;
+                            union_rect(&mut bounds, kurbo::Rect::new(ax, a.y, ax, a.y));
                         }
                     }
                 }
@@ -4851,6 +4853,11 @@ impl RustDoc {
                     &mut bounds,
                 );
                 if include_anchors {
+                    let off = layer
+                        .get("offset")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0);
                     if let Some(anchors) = layer.get("anchors").and_then(Value::as_array) {
                         for a in anchors {
                             if let (Some(x), Some(y)) = (
@@ -4858,7 +4865,8 @@ impl RustDoc {
                                 a.get("y").and_then(Value::as_f64),
                             ) {
                                 if x.is_finite() && y.is_finite() {
-                                    union_rect(&mut bounds, kurbo::Rect::new(x, y, x, y));
+                                    let ax = x + off;
+                                    union_rect(&mut bounds, kurbo::Rect::new(ax, y, ax, y));
                                 }
                             }
                         }
@@ -4880,10 +4888,16 @@ impl RustDoc {
         visited: &mut HashSet<usize>,
         bounds: &mut Option<kurbo::Rect>,
     ) {
+        let off = crate::metrics::drawing_offset(layer);
+        let layer_transform = if off != 0.0 {
+            transform * kurbo::Affine::translate((off, 0.0))
+        } else {
+            transform
+        };
         for shape in &layer.shapes {
             match shape {
                 babelfont::Shape::Path(p) => {
-                    accumulate_typed_path_bounds(p, transform, bounds);
+                    accumulate_typed_path_bounds(p, layer_transform, bounds);
                 }
                 babelfont::Shape::Component(comp) => {
                     let Some(&ref_idx) = self.glyph_index.get(comp.reference.as_str()) else {
@@ -4892,7 +4906,7 @@ impl RustDoc {
                     let comp_affine = comp.transform.as_affine();
                     self.accumulate_glyph_ref_bounds(
                         ref_idx,
-                        transform * comp_affine,
+                        layer_transform * comp_affine,
                         station_id,
                         visited,
                         bounds,
@@ -4945,13 +4959,23 @@ impl RustDoc {
         let Some(shapes) = layer.get("shapes").and_then(Value::as_array) else {
             return;
         };
+        let off = layer
+            .get("offset")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let layer_transform = if off != 0.0 {
+            transform * kurbo::Affine::translate((off, 0.0))
+        } else {
+            transform
+        };
         for shape in shapes {
             if let Some(path_obj) = shape
                 .get("Path")
                 .or_else(|| shape.get("Contour"))
                 .or_else(|| if shape.get("nodes").is_some() { Some(shape) } else { None })
             {
-                accumulate_path_bounds(path_obj, transform, bounds);
+                accumulate_path_bounds(path_obj, layer_transform, bounds);
                 continue;
             }
             let comp_obj = shape
@@ -4967,7 +4991,7 @@ impl RustDoc {
                 let comp_affine = parse_component_affine(comp.get("transform"));
                 self.accumulate_glyph_ref_bounds(
                     ref_idx,
-                    transform * comp_affine,
+                    layer_transform * comp_affine,
                     station_id,
                     visited,
                     bounds,

@@ -3040,6 +3040,7 @@ function getFormatSpecificValue(
                 return Reflect.getOwnPropertyDescriptor(target, prop);
             },
             set(target, prop, val, receiver) {
+                assertModelMutationAllowed();
                 if (prop === INTERNAL_DRAWING_OFFSET_FS_KEY) return true;
                 return Reflect.set(target, prop, val, receiver);
             },
@@ -3048,6 +3049,7 @@ function getFormatSpecificValue(
                 return Reflect.defineProperty(target, prop, descriptor);
             },
             deleteProperty(target, prop) {
+                assertModelMutationAllowed();
                 if (prop === INTERNAL_DRAWING_OFFSET_FS_KEY) return true;
                 return Reflect.deleteProperty(target, prop);
             }

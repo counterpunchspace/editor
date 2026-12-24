@@ -40,6 +40,7 @@ describe('Cycle 41 Wave 1 — < 100ms Peak Commit/Undo/Redo Pass', () => {
                 changedGlyphs: ['newGlyph'],
                 metaChanged: false,
                 invalidateLayoutClosure: false,
+                glyphTopologyOnly: true,
                 skipPublish: true
             });
 
