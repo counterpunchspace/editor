@@ -41,29 +41,26 @@ During a frozen-build clean streak (`0 P0 / 0 P1` already confirmed on `HEAD`):
 
 ---
 
-### Parallel Worktree, Isolated Dev Servers & Automatic Clean-Tree Two-Way Sync
+### Parallel 3-Repo Worktrees, Isolated Dev Servers & All-Three-Clean Merge Gate
 
-So the user can work normally on `main` in `/Users/yanone/Code/Counterpunch/editor` while refinement cycles run continuously in parallel:
+So the user can work normally on `main` across `editor/`, `website/`, and `collab/collab/` (including protocol version bumps) while refinement cycles run continuously in parallel:
 
-- **Dedicated git worktree & branch:** All refinement audits, edits, builds, commits, and fuzzing run inside `/Users/yanone/Code/Counterpunch/editor-refinement` on branch `refinement/continuous` (with its own `webapp/node_modules`, `webapp/wasm-dist/`, `webapp/build/`, and Cargo `target/`, while sharing `sccache` across worktrees).
+- **Perpetual dedicated git worktrees & branches for all three repos:**
+  - `/Users/yanone/Code/Counterpunch/editor-refinement` on `refinement/continuous` (with its own `webapp/node_modules`, `webapp/wasm-dist/`, `webapp/build/`, and Cargo `target/`, sharing `sccache`).
+  - `/Users/yanone/Code/Counterpunch/website-refinement` on `refinement/continuous` (isolated from uncommitted WIP in `website/`).
+  - `/Users/yanone/Code/Counterpunch/collab-refinement` on `refinement/continuous` (isolated from uncommitted WIP in `collab/collab/`).
 - **Completely isolated dev servers & ports (zero collision with `main`’s `8000` / `8788` / `8787`):**
-  - Launch `/Users/yanone/Code/Counterpunch/dev-servers-refinement.mjs` (logs in `.dev-logs-refinement/`):
-    - **Refinement Collab:** `http://localhost:8797` (`--inspector-port 9237 --persist-to .wrangler/state-refinement`)
-    - **Refinement Website:** `https://localhost:8798` (`--inspector-port 9238 --persist-to .wrangler/state-refinement --binding ROOM_WORKER_URL=http://localhost:8797`)
-  - **Refinement Editor (served per-run by `fuzz:replay`):** `https://localhost:9102` and `https://localhost:9103` (inside the CORS-allowed `9100..9109` range), invoked with:
-    `CLOUD_COLLAB_WEBSITE_URL=https://localhost:8798 CLOUD_COLLAB_ROOM_URL=http://localhost:8797 npm run fuzz:replay -- ... --port 9102` (and `--port 9103` for the second parallel slot).
-- **Adaptive 1-wide / 2-wide concurrency stays on auto:** Check `memory_pressure` before each wave — run **2-wide** (`:9102` + `:9103`) whenever free RAM `>= 40%` (with no sustained swap thrashing), and drop to **1-wide** (`:9102`) if `< 40%`. (Do not run 3-wide: 15 simultaneous Chromium tabs saturate CPU and slow per-seed wall time from ~24m to ~40m.)
-- **Automatic clean-tree two-way sync at every cycle boundary:**
-  1. **Start of every cycle (`main` → `refinement/continuous` — always safe):** Run `git merge --no-edit main` inside `editor-refinement` to absorb any new commits on `main` (git only reads `main`’s committed `HEAD`, never uncommitted WIP in `editor/`).
-  2. **Hot-file avoidance:** Read `git -C /Users/yanone/Code/Counterpunch/editor status --short` (read-only) at cycle start; skip **Gate B** refactors/simplifications on files the user currently has uncommitted edits in on `main` so future merges stay conflict-free.
-  3. **End of every 4/4 × 375 green cycle (`refinement/continuous` → `main` — clean-tree & release-freeze guarded):**
-     - **Release-freeze gate (skip pushing to `main` — stay one-way pull only and queue verified commits on `refinement/continuous` if ANY of these hold):**
-       1. `pgrep -f '(push|previewrelease|release)\.sh'` finds an active push or release script.
-       2. `gh run list --branch main --limit 1 --json status,conclusion` reports `status` in `in_progress`/`queued` **or** `conclusion == "failure"` (so even if a failed `push.sh` exited while the user is investigating, `main` stays untouched until CI on `main` is green again).
-       3. Manual lockfile `/Users/yanone/Code/Counterpunch/editor/.git/refinement-freeze` exists.
-     - **Clean-tree check:** Check `git -C /Users/yanone/Code/Counterpunch/editor status --porcelain` (once `webapp/wasm-dist/` is gitignored, the `':!webapp/wasm-dist'` pathspec workaround is no longer needed, though keeping it is harmless).
-     - **If `editor/` is clean and not release-frozen:** Automatically run `git -C /Users/yanone/Code/Counterpunch/editor merge --ff-only refinement/continuous`, and if Rust changed, copy `editor-refinement/webapp/wasm-dist/` to `editor/webapp/wasm-dist/` so `main`’s dev server stays in sync.
-     - **If `editor/` is dirty (uncommitted work) or release-frozen:** Never touch `editor/` (never `git stash` or `git merge` under live edits or an active/failed push/release); defer the fast-forward and note the reason in the cycle summary so the next clean, unfrozen boundary fast-forwards automatically.
+  - Launch `/Users/yanone/Code/Counterpunch/dev-servers-refinement.mjs` (logs in `.dev-logs-refinement/`), pointing perpetually at `website-refinement/` and `collab-refinement/`:
+    - **Refinement Collab (`collab-refinement/`):** `http://localhost:8797` (`--inspector-port 9237 --persist-to .wrangler-refinement-state`)
+    - **Refinement Website (`website-refinement/`):** `https://localhost:8798` (`--inspector-port 9238 --persist-to .wrangler-refinement-state --binding ROOM_WORKER_URL=http://localhost:8797`)
+  - **Refinement Editor (`editor-refinement/`, served per-run by `fuzz:replay`):** `https://localhost:9102` (solo — 1 seed at a time for uncontended `< 100ms` peak latency measurement), invoked with:
+    `CLOUD_COLLAB_EXTERNAL_STACK=1 CLOUD_COLLAB_WEBSITE_URL=https://localhost:8798 CLOUD_COLLAB_ROOM_URL=http://localhost:8797 npm run fuzz:replay -- ... --port 9102`.
+- **Automatic all-three-repos clean-on-`main` sync at every cycle boundary:**
+  1. **All-three-repos clean-on-`main` gate:** Check **all three** main checkouts (`editor/`, `website/`, `collab/collab/`): every repo must be on branch `main` with a completely clean working tree (`git status --porcelain` empty), and no release-freeze condition active (`pgrep -f '(push|previewrelease|release)\.sh'`, `gh run list --branch main --limit 1` in_progress/queued/failure, or `.git/refinement-freeze`).
+  2. **If ANY of the three repos is dirty or not on `main` (or release-frozen):** **Stay detached** — do **not** merge into `main` and do **not** pull mismatched `main` commits into `editor-refinement`/`website-refinement`/`collab-refinement` (so all three refinement worktrees stay on a matching protocol version). Continue cycling cleanly in the isolated worktrees and note the deferred merge in the cycle summary.
+  3. **When ALL THREE repos are clean on `main` and not release-frozen:**
+     - At cycle start: fast-forward/merge `main` into `refinement/continuous` across all three worktrees (`editor-refinement`, `website-refinement`, `collab-refinement`) together so protocol versions stay aligned, restarting `dev-servers-refinement.mjs` if `website-refinement` or `collab-refinement` moved.
+     - At end of every 4/4 × 375 green cycle: fast-forward `editor/` `main` (`git -C /Users/yanone/Code/Counterpunch/editor merge --ff-only refinement/continuous`) and sync `editor-refinement/webapp/wasm-dist/` and `webapp/wasm-dist-node/` into `editor/` so `main`’s dev server stays in sync.
 
 ---
 

@@ -4743,7 +4743,10 @@ export async function diagnoseStaleCompile(page: Page): Promise<string> {
                 ?.findGlyph?.('a')
                 ?.findDrawingById?.('M1')
                 ?.toJSON?.();
-            const aDocNode2 = aDocLayer?.shapes?.[0]?.nodes?.[2] ?? null;
+            const aDocNode0 = aDocLayer?.shapes?.[0]?.nodes?.[0] ?? null;
+            const activeHandle =
+                w.fontCompilation?.getActiveRustDocHandle?.() ?? null;
+            const modelHandle = w.currentFontModel?.docHandle ?? null;
             const beforeSync = await w.fontCompilation
                 ?.sendMessage?.({
                     type: 'getGlyphOutlines',
@@ -4767,7 +4770,21 @@ export async function diagnoseStaleCompile(page: Page): Promise<string> {
                     flattenComponents: true
                 })
                 ?.catch?.(() => null);
-            return `unified=${unified} mirror=${mirrorKind} docCache=${JSON.stringify(docCache)} aDocNode2=${JSON.stringify(aDocNode2)} beforeSync=${beforeSync?.outlinesJson?.slice(0, 180)} afterSyncOnly=${afterSyncOnly?.outlinesJson?.slice(0, 180)} dumpEpochs=${JSON.stringify(dump?.dumpJson ? JSON.parse(dump.dumpJson).epochs : null)}`;
+            await w.fontCompilation
+                ?.syncSharedFont?.({
+                    changedGlyphs: ['a'],
+                    metaChanged: false
+                })
+                ?.catch?.(() => null);
+            const afterPublishAndSync = await w.fontCompilation
+                ?.sendMessage?.({
+                    type: 'getGlyphOutlines',
+                    glyphNames: ['a'],
+                    location: { wght: 400 },
+                    flattenComponents: true
+                })
+                ?.catch?.(() => null);
+            return `unified=${unified} mirror=${mirrorKind} handles=${activeHandle}/${modelHandle} aDocNode0=${JSON.stringify(aDocNode0)} beforeSync=${beforeSync?.outlinesJson?.slice(0, 170)} afterSyncOnly=${afterSyncOnly?.outlinesJson?.slice(0, 170)} afterPublishAndSync=${afterPublishAndSync?.outlinesJson?.slice(0, 170)} dumpEpochs=${JSON.stringify(dump?.dumpJson ? JSON.parse(dump.dumpJson).epochs : null)}`;
         } catch (error) {
             return `workerStateDiag error: ${error instanceof Error ? error.message : String(error)}`;
         }
