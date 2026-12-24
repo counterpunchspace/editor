@@ -6647,13 +6647,23 @@ fn push_glyph_slot_array(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) ->
                 }
                 [PathSeg::Key(k)] if k == "layers" => {
                     if let Some(lo) = value.as_object() {
-                        if !guides_have_legacy_shape(lo)
+                        let offset_opt = lo.get("offset");
+                        let offset_ok = match offset_opt {
+                            None => true,
+                            Some(v) => v.as_f64().is_some_and(f64::is_finite),
+                        };
+                        if offset_ok
+                            && !guides_have_legacy_shape(lo)
                             && !lo.keys().any(|key| !is_known_babelfont_layer_key(key))
                         {
-                            if let Ok(layer) =
+                            if let Ok(mut layer) =
                                 <babelfont::Layer as serde::Deserialize>::deserialize(&value)
                             {
                                 if layer.shapes.iter().all(is_non_opaque_shape) {
+                                    if let Some(off_val) = offset_opt.and_then(Value::as_f64) {
+                                        crate::metrics::set_drawing_offset(&mut layer, off_val);
+                                        t.json_flags |= FLAG_EMIT_EXPLICIT_OFFSET;
+                                    }
                                     update_layer_json_flags(lo, &mut t.json_flags);
                                     let g = Arc::make_mut(&mut t.glyph);
                                     g.layers.push(layer);
@@ -6812,14 +6822,24 @@ fn splice_glyph_slot_array(
                             all_valid = false;
                             break;
                         };
-                        if guides_have_legacy_shape(lo)
+                        let offset_opt = lo.get("offset");
+                        let offset_ok = match offset_opt {
+                            None => true,
+                            Some(v) => v.as_f64().is_some_and(f64::is_finite),
+                        };
+                        if !offset_ok
+                            || guides_have_legacy_shape(lo)
                             || lo.keys().any(|key| !is_known_babelfont_layer_key(key))
                         {
                             all_valid = false;
                             break;
                         }
                         match <babelfont::Layer as serde::Deserialize>::deserialize(item) {
-                            Ok(layer) if layer.shapes.iter().all(is_non_opaque_shape) => {
+                            Ok(mut layer) if layer.shapes.iter().all(is_non_opaque_shape) => {
+                                if let Some(off_val) = offset_opt.and_then(Value::as_f64) {
+                                    crate::metrics::set_drawing_offset(&mut layer, off_val);
+                                    flags_delta |= FLAG_EMIT_EXPLICIT_OFFSET;
+                                }
                                 update_layer_json_flags(lo, &mut flags_delta);
                                 parsed_layers.push(layer);
                             }

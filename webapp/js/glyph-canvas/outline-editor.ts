@@ -9215,6 +9215,16 @@ export class OutlineEditor {
                 serializedDrawingData,
                 rawDrawingData
             );
+        const drawingOffset =
+            typeof drawing?.offset === 'number' &&
+            Number.isFinite(drawing.offset) &&
+            drawing.offset !== 0
+                ? drawing.offset
+                : 0;
+        if (preservedSerializedDrawingData && drawingOffset !== 0) {
+            preservedSerializedDrawingData.offset = drawingOffset;
+            preservedSerializedDrawingData._offsetApplied = true;
+        }
         if (preferExactComponentTransforms)
             preservedSerializedDrawingData.__preferExactComponentTransforms = true;
         const verticalMetrics = this.getVerticalMetricsForDrawing(
