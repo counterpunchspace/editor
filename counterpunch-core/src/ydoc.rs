@@ -3112,9 +3112,10 @@ fn try_decode_glyph_map_typed<T: ReadTxn>(
             if !saw_master {
                 layer.master = babelfont::LayerType::FreeFloating;
             }
-            if saw_offset {
-                crate::metrics::set_drawing_offset(&mut layer, offset_val);
-            }
+            crate::metrics::set_drawing_offset(
+                &mut layer,
+                if saw_offset { offset_val } else { 0.0 },
+            );
 
             // Inline canonicalization: strip redundant default-station drawing name.
             if let babelfont::LayerType::DefaultForMaster(ref mid) = layer.master {
@@ -8442,7 +8443,10 @@ fn from_ymap_to_format_specific_filtered<T: ReadTxn>(
 ) -> babelfont::FormatSpecific {
     let mut fs = babelfont::FormatSpecific::default();
     for (k, v) in m.iter(txn) {
-        if matches!(v, Value::Any(Any::Undefined)) || !keep(k) {
+        if matches!(v, Value::Any(Any::Undefined))
+            || k == crate::metrics::DRAWING_OFFSET_FS_KEY
+            || !keep(k)
+        {
             continue;
         }
         let val = crate::ydoc::yval_to_json(txn, v);
@@ -8457,7 +8461,10 @@ fn any_map_to_format_specific_filtered(
 ) -> babelfont::FormatSpecific {
     let mut fs = babelfont::FormatSpecific::default();
     for (k, v) in map.iter() {
-        if matches!(v, Any::Undefined) || !keep(k.as_str()) {
+        if matches!(v, Any::Undefined)
+            || k == crate::metrics::DRAWING_OFFSET_FS_KEY
+            || !keep(k.as_str())
+        {
             continue;
         }
         fs.insert(k.clone(), any_to_json(v));
@@ -12064,7 +12071,13 @@ pub fn write_drawing_format_specific(
             }
         }
         Some(JsonValue::Object(obj)) => {
-            replace_ymap_contents(txn, &fs_map, obj)?;
+            if obj.contains_key(crate::metrics::DRAWING_OFFSET_FS_KEY) {
+                let mut filtered = obj.clone();
+                filtered.remove(crate::metrics::DRAWING_OFFSET_FS_KEY);
+                replace_ymap_contents(txn, &fs_map, &filtered)?;
+            } else {
+                replace_ymap_contents(txn, &fs_map, obj)?;
+            }
         }
         Some(_) => {
             return Err(
@@ -12102,7 +12115,8 @@ pub fn write_drawing_format_specific_owned(
                 fs_map.remove(txn, &k);
             }
         }
-        Some(JsonValue::Object(obj)) => {
+        Some(JsonValue::Object(mut obj)) => {
+            obj.remove(crate::metrics::DRAWING_OFFSET_FS_KEY);
             let existing_keys: Vec<String> = fs_map.keys(txn).map(str::to_string).collect();
             for key in existing_keys {
                 if !obj.contains_key(&key) && !YMAP_INFRASTRUCTURE_KEYS.contains(&key.as_str()) {
@@ -14957,6 +14971,41 @@ mod offset_and_typed_hydrate_tests {
                 "RESTING_WRITE:drawing offset is not a finite number"
             );
             assert!(layers.get(&txn, "l4").is_none());
+        }
+    }
+
+    #[test]
+    fn wave9_ydoc_format_specific_strips_internal_drawing_offset() {
+        let doc = yrs::Doc::new();
+        let drawing = doc.get_or_insert_map("drawing");
+        {
+            let mut txn = doc.transact_mut();
+            let fs_with_internal = serde_json::json!({
+                "com.counterpunch.drawingOffset": 42.0,
+                "user.key": "keep"
+            });
+            write_drawing_format_specific(&mut txn, &drawing, Some(&fs_with_internal)).unwrap();
+            let Some(yrs::types::Value::YMap(fs_map)) = drawing.get(&txn, DRAWING_FORMAT_SPECIFIC_KEY) else {
+                panic!("expected format_specific map");
+            };
+            assert!(fs_map.get(&txn, crate::metrics::DRAWING_OFFSET_FS_KEY).is_none());
+            assert!(fs_map.get(&txn, "user.key").is_some());
+
+            // Also test write_drawing_format_specific_owned
+            let fs_owned = serde_json::json!({
+                "com.counterpunch.drawingOffset": 99.0,
+                "user.key2": "keep2"
+            });
+            write_drawing_format_specific_owned(&mut txn, &drawing, Some(fs_owned)).unwrap();
+            assert!(fs_map.get(&txn, crate::metrics::DRAWING_OFFSET_FS_KEY).is_none());
+            assert!(fs_map.get(&txn, "user.key2").is_some());
+
+            // Even if a legacy Y.Map already contains com.counterpunch.drawingOffset,
+            // from_ymap_to_format_specific must skip it.
+            fs_map.insert(&mut txn, crate::metrics::DRAWING_OFFSET_FS_KEY, 55.0_f64);
+            let parsed = crate::ydoc_read::from_ymap_to_format_specific(&txn, &fs_map);
+            assert!(!parsed.contains_key(crate::metrics::DRAWING_OFFSET_FS_KEY));
+            assert_eq!(parsed.get("user.key2"), Some(&serde_json::json!("keep2")));
         }
     }
 }

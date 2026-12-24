@@ -13906,7 +13906,11 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
                 }),
                 (None, None) => None,
             };
-            layer_opt.and_then(|layer| serde_json::to_value(layer).ok())
+            layer_opt.and_then(|layer| {
+                let mut v = serde_json::to_value(layer).ok()?;
+                counterpunch_core::metrics::hoist_drawing_offset_in_layer_json(&mut v);
+                Some(v)
+            })
         })
         .collect();
     let (has_ydoc, ydoc_layers) = if !has_ydoc && shared_active_arc.is_some() {
@@ -13982,7 +13986,13 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
     }
     let subset_layers: Vec<Option<serde_json::Value>> = raw_subset_layers
         .into_iter()
-        .map(|maybe_layer| maybe_layer.and_then(|layer| serde_json::to_value(&layer).ok()))
+        .map(|maybe_layer| {
+            maybe_layer.and_then(|layer| {
+                let mut v = serde_json::to_value(&layer).ok()?;
+                counterpunch_core::metrics::hoist_drawing_offset_in_layer_json(&mut v);
+                Some(v)
+            })
+        })
         .collect();
 
     let (last_layout_closure_key, last_debug_key, last_preview_key, _, last_closure_glyphs) =

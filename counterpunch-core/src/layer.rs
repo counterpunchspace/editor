@@ -1119,6 +1119,7 @@ fn serialize_layer_recursive_cached(
     // First serialize the layer to JSON
     let mut layer_json: JsonValue =
         serde_json::to_value(layer).map_err(|e| format!("Failed to serialize layer: {}", e))?;
+    crate::metrics::hoist_drawing_offset_in_layer_json(&mut layer_json);
 
     // Get mutable access to shapes array
     if let Some(shapes) = layer_json.get_mut("shapes") {

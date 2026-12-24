@@ -3020,15 +3020,7 @@ function getFormatSpecificValue(
                 }
             ).format_specific
     );
-    if (
-        live &&
-        typeof live === 'object' &&
-        owner instanceof Drawing &&
-        Object.prototype.hasOwnProperty.call(
-            live,
-            INTERNAL_DRAWING_OFFSET_FS_KEY
-        )
-    ) {
+    if (live && typeof live === 'object' && owner instanceof Drawing) {
         return new Proxy(live, {
             get(target, prop, receiver) {
                 if (prop === INTERNAL_DRAWING_OFFSET_FS_KEY) return undefined;
@@ -3046,6 +3038,18 @@ function getFormatSpecificValue(
             getOwnPropertyDescriptor(target, prop) {
                 if (prop === INTERNAL_DRAWING_OFFSET_FS_KEY) return undefined;
                 return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+            set(target, prop, val, receiver) {
+                if (prop === INTERNAL_DRAWING_OFFSET_FS_KEY) return true;
+                return Reflect.set(target, prop, val, receiver);
+            },
+            defineProperty(target, prop, descriptor) {
+                if (prop === INTERNAL_DRAWING_OFFSET_FS_KEY) return true;
+                return Reflect.defineProperty(target, prop, descriptor);
+            },
+            deleteProperty(target, prop) {
+                if (prop === INTERNAL_DRAWING_OFFSET_FS_KEY) return true;
+                return Reflect.deleteProperty(target, prop);
             }
         });
     }
@@ -3063,6 +3067,18 @@ function setFormatSpecificValue(
     value: Record<string, Unsafe> | undefined
 ): void {
     assertModelMutationAllowed();
+    let sanitizedValue = value;
+    if (
+        value &&
+        typeof value === 'object' &&
+        Object.prototype.hasOwnProperty.call(
+            value,
+            INTERNAL_DRAWING_OFFSET_FS_KEY
+        )
+    ) {
+        sanitizedValue = { ...value };
+        delete sanitizedValue[INTERNAL_DRAWING_OFFSET_FS_KEY];
+    }
     const record = owner._getBackingRecord() as {
         format_specific?: Record<string, Unsafe>;
     };
@@ -3076,9 +3092,9 @@ function setFormatSpecificValue(
     const old = needsOld
         ? snapshotIfRustProxy(record.format_specific)
         : undefined;
-    record.format_specific = value;
+    record.format_specific = sanitizedValue;
     try {
-        recordAndMarkDirty(owner, 'format_specific', old, value);
+        recordAndMarkDirty(owner, 'format_specific', old, sanitizedValue);
     } catch (error) {
         if (needsOld) {
             if (hadKey) record.format_specific = old;

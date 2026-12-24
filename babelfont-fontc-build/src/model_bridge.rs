@@ -2372,6 +2372,7 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
             continue;
         };
         let mut glyph_val = serde_json::to_value(glyph).map_err(err_to_js)?;
+        counterpunch_core::metrics::hoist_drawing_offsets_in_glyph_json(&mut glyph_val);
         sanitize_empty_ref_components(&mut glyph_val);
         let (gid, stamped_val, bytes) =
             encode_hydrated_glyph_entry(pair.glyph_id.clone(), glyph_val, base_cid, idx, true)?;
@@ -6457,6 +6458,7 @@ pub fn doc_build_new_glyph_json(
         )
         .map_err(err_to_js)?;
         let mut val = serde_json::to_value(&glyph).map_err(err_to_js)?;
+        counterpunch_core::metrics::hoist_drawing_offsets_in_glyph_json(&mut val);
         ensure_glyph_json_resting_layer_arrays(&mut val);
         serde_json::to_string(&val).map_err(err_to_js)
     })
@@ -6477,6 +6479,7 @@ pub fn doc_build_duplicated_glyph_json(
             )
             .map_err(err_to_js)?;
         let mut glyph_val = serde_json::to_value(&glyph).map_err(err_to_js)?;
+        counterpunch_core::metrics::hoist_drawing_offsets_in_glyph_json(&mut glyph_val);
         ensure_glyph_json_resting_layer_arrays(&mut glyph_val);
         serde_json::to_string(&serde_json::json!({
             "insertIndex": insert_index,

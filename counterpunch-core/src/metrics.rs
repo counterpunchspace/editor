@@ -77,6 +77,54 @@ pub fn bake_drawing_offsets_in_font(font: &mut babelfont::Font) {
     }
 }
 
+/// Hoist any internal `com.counterpunch.drawingOffset` out of `layer["format_specific"]`
+/// into top-level `layer["offset"]` (omitting `offset` when 0 unless already present)
+/// and remove `format_specific` if it becomes empty.
+pub fn hoist_drawing_offset_in_layer_json(layer_val: &mut serde_json::Value) {
+    let Some(obj) = layer_val.as_object_mut() else {
+        return;
+    };
+    let mut fs_offset: Option<f64> = None;
+    let mut remove_empty_fs = false;
+    if let Some(fs_map) = obj
+        .get_mut("format_specific")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if let Some(raw) = fs_map.remove(DRAWING_OFFSET_FS_KEY) {
+            if let Some(v) = raw.as_f64().filter(|v| v.is_finite()) {
+                fs_offset = Some(if v == 0.0 { 0.0 } else { v });
+            }
+            if fs_map.is_empty() {
+                remove_empty_fs = true;
+            }
+        }
+    }
+    if remove_empty_fs {
+        obj.remove("format_specific");
+    }
+    if !obj.contains_key("offset") {
+        if let Some(off) = fs_offset {
+            if off != 0.0 {
+                if let Some(num) = serde_json::Number::from_f64(off) {
+                    obj.insert("offset".to_string(), serde_json::Value::Number(num));
+                }
+            }
+        }
+    }
+}
+
+/// Hoist internal `com.counterpunch.drawingOffset` on every layer in a serialized glyph JSON object.
+pub fn hoist_drawing_offsets_in_glyph_json(glyph_val: &mut serde_json::Value) {
+    if let Some(layers) = glyph_val
+        .get_mut("layers")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for layer in layers {
+            hoist_drawing_offset_in_layer_json(layer);
+        }
+    }
+}
+
 /// Which horizontal sidebearing a metrics key targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SidebearingSide {
