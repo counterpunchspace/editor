@@ -2981,7 +2981,6 @@ fn try_decode_glyph_map_typed<T: ReadTxn>(
                         };
                         saw_offset = true;
                         offset_val = if num == 0.0 { 0.0 } else { num };
-                        json_flags |= crate::doc_store::FLAG_EMIT_EXPLICIT_OFFSET;
                     }
                     "master" => {
                         let Some(mt) = parse_layer_type_from_yval(txn, lv) else {
@@ -3088,7 +3087,6 @@ fn try_decode_glyph_map_typed<T: ReadTxn>(
                         }
                     }
                     "format_specific" => {
-                        json_flags |= crate::doc_store::FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
                         let Some(fs) = ymap_to_format_specific(txn, lv, true) else {
                             return Ok(None);
                         };
