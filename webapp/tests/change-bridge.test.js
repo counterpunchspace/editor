@@ -5817,44 +5817,42 @@ describe('Model collection mutator change recording', () => {
 
         const log = bridge.getChangeLog();
 
-        expect(log.length).toBeGreaterThanOrEqual(3);
+        expect(log.length).toBeGreaterThanOrEqual(2);
         expect(new Set(log.map((entry) => entry.transactionLabel))).toEqual(
             new Set(['Set LSB'])
         );
         expect(
             log.some((entry) => entry.path === 'glyphs.A:layers.layer-1:shapes')
         ).toBe(false);
-        expect(
-            log.some((entry) =>
-                String(entry.path).includes('nodePositionsById')
-            )
-        ).toBe(true);
         expect(log.map((entry) => entry.path)).toEqual(
             expect.arrayContaining([
-                expect.stringMatching(
-                    /^glyphs\.A:layers\.layer-1:nodePositionsById\./
-                ),
-                'glyphs.A:layers.layer-1:anchors',
+                'glyphs.A:layers.layer-1:offset',
                 'glyphs.A:layers.layer-1:width'
             ])
         );
-        expect(getYDocDrawingNodeValue(bridge, 'A', 'layer-1', 0, 0, 'x')).toBe(
-            60
-        );
+        const storedOffset =
+            bridge.getYValue(['glyphs', 'A', 'layers', 'layer-1', 'offset']) ??
+            0;
         expect(
-            bridge.getYValue([
-                'glyphs',
-                'A',
-                'layers',
-                'layer-1',
-                'anchors',
-                0,
-                'x'
-            ])
+            storedOffset +
+                getYDocDrawingNodeValue(bridge, 'A', 'layer-1', 0, 0, 'x')
+        ).toBe(60);
+        expect(
+            storedOffset +
+                bridge.getYValue([
+                    'glyphs',
+                    'A',
+                    'layers',
+                    'layer-1',
+                    'anchors',
+                    0,
+                    'x'
+                ])
         ).toBe(260);
         expect(
             bridge.getYValue(['glyphs', 'A', 'layers', 'layer-1', 'width'])
         ).toBe(560);
+        expect(drawing.lsb).toBe(50);
     });
 
     test('two sequential LSB updates keep a single reconstructed path', () => {
@@ -5866,20 +5864,24 @@ describe('Model collection mutator change recording', () => {
         expect(shapes()).toHaveLength(2);
         drawing.lsb = 50;
         expect(shapes()).toHaveLength(2);
-        const xAfterFirst = getYDocDrawingNodeValue(
-            bridge,
-            'A',
-            'layer-1',
-            0,
-            0,
-            'x'
-        );
+        const offsetAfterFirst =
+            bridge.getYValue(['glyphs', 'A', 'layers', 'layer-1', 'offset']) ??
+            0;
+        const xAfterFirst =
+            offsetAfterFirst +
+            getYDocDrawingNodeValue(bridge, 'A', 'layer-1', 0, 0, 'x');
         expect(xAfterFirst).toBe(60);
+        expect(drawing.lsb).toBe(50);
         drawing.lsb = 20;
         expect(shapes()).toHaveLength(2);
+        const offsetAfterSecond =
+            bridge.getYValue(['glyphs', 'A', 'layers', 'layer-1', 'offset']) ??
+            0;
         expect(
-            getYDocDrawingNodeValue(bridge, 'A', 'layer-1', 0, 0, 'x')
+            offsetAfterSecond +
+                getYDocDrawingNodeValue(bridge, 'A', 'layer-1', 0, 0, 'x')
         ).toEqual(expect.any(Number));
+        expect(drawing.lsb).toBe(20);
     });
 
     test('undo/redo restores topology and packed coordinates after reverse', () => {
@@ -15184,15 +15186,17 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             window.fontManager = { currentFont: { fontModel: fontModelI } };
             const undone = bridgeI.undo('p', 'M2');
             expect(undone).not.toBeNull();
-            expect(jsonI.glyphs[1].layers[0].shapes[0].nodes[0].x).toBe(80);
-            expect(jsonI.glyphs[1].layers[0].shapes[0].nodes[1].x).toBe(380);
+            const displayX = (layer, nodeIdx = 0) =>
+                (layer.offset ?? 0) + layer.shapes[0].nodes[nodeIdx].x;
+            expect(displayX(jsonI.glyphs[1].layers[0], 0)).toBe(80);
+            expect(displayX(jsonI.glyphs[1].layers[0], 1)).toBe(380);
             expect(jsonI.glyphs[1].layers[0].width).toBe(430);
-            expect(jsonI.glyphs[1].layers[1].shapes[0].nodes[0].x).toBe(80);
-            expect(jsonI.glyphs[2].layers[0].shapes[0].nodes[0].x).toBe(80);
-            expect(jsonO2.glyphs[1].layers[0].shapes[0].nodes[0].x).toBe(80);
+            expect(displayX(jsonI.glyphs[1].layers[1], 0)).toBe(80);
+            expect(displayX(jsonI.glyphs[2].layers[0], 0)).toBe(80);
+            expect(displayX(jsonO2.glyphs[1].layers[0], 0)).toBe(80);
             expect(jsonO2.glyphs[1].layers[0].width).toBe(430);
-            expect(jsonO2.glyphs[1].layers[1].shapes[0].nodes[0].x).toBe(80);
-            expect(jsonO2.glyphs[2].layers[0].shapes[0].nodes[0].x).toBe(80);
+            expect(displayX(jsonO2.glyphs[1].layers[1], 0)).toBe(80);
+            expect(displayX(jsonO2.glyphs[2].layers[0], 0)).toBe(80);
         } finally {
             window.changeBridge = prevBridge;
             window.patchSyncEngine = prevEngine;

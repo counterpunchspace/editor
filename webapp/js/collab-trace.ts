@@ -92,7 +92,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
         : null;
 }
 
-function canonicalShape(shape: unknown): CanonicalShape | null {
+function canonicalShape(
+    shape: unknown,
+    xOffset: number = 0
+): CanonicalShape | null {
     const raw = asRecord(shape);
     if (!raw) {
         return null;
@@ -115,6 +118,9 @@ function canonicalShape(shape: unknown): CanonicalShape | null {
                           typeof decomposedAffineToAffine
                       >[0]
                   );
+        if (xOffset !== 0) {
+            affine[4] += xOffset;
+        }
         return {
             reference: record.reference,
             transform: affine.map(round)
@@ -125,8 +131,9 @@ function canonicalShape(shape: unknown): CanonicalShape | null {
         closed: record.closed !== false,
         nodes: nodes.map((node) => {
             const point = asRecord(node) ?? {};
+            const x = typeof point.x === 'number' ? point.x + xOffset : point.x;
             return [
-                round(point.x),
+                round(x),
                 round(point.y),
                 String(point.nodetype ?? point.type ?? ''),
                 point.smooth === true ? 1 : 0
@@ -148,19 +155,24 @@ export function canonicalDrawing(drawing: unknown): CanonicalDrawing | null {
     if (!record) {
         return null;
     }
+    const xOffset =
+        record._offsetApplied === true
+            ? 0
+            : typeof record.offset === 'number' &&
+                Number.isFinite(record.offset)
+              ? record.offset
+              : 0;
     return {
         width: typeof record.width === 'number' ? round(record.width) : null,
         shapes: (Array.isArray(record.shapes) ? record.shapes : [])
-            .map(canonicalShape)
+            .map((shape) => canonicalShape(shape, xOffset))
             .filter((shape): shape is CanonicalShape => shape !== null),
         anchors: (Array.isArray(record.anchors) ? record.anchors : [])
             .map((anchor): [string, number, number] => {
                 const point = asRecord(anchor) ?? {};
-                return [
-                    String(point.name ?? ''),
-                    round(point.x),
-                    round(point.y)
-                ];
+                const x =
+                    typeof point.x === 'number' ? point.x + xOffset : point.x;
+                return [String(point.name ?? ''), round(x), round(point.y)];
             })
             .sort((left, right) => left[0].localeCompare(right[0]))
     };

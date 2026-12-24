@@ -44,10 +44,10 @@ function makeStation() {
 function makeRectPath(minX, minY, maxX, maxY) {
     return {
         nodes: [
-            { type: 'l', x: minX, y: minY },
-            { type: 'l', x: maxX, y: minY },
-            { type: 'l', x: maxX, y: maxY },
-            { type: 'l', x: minX, y: maxY }
+            { x: minX, y: minY, nodetype: 'Line' },
+            { x: maxX, y: minY, nodetype: 'Line' },
+            { x: maxX, y: maxY, nodetype: 'Line' },
+            { x: minX, y: maxY, nodetype: 'Line' }
         ],
         closed: true
     };
@@ -245,6 +245,8 @@ function makeMirroredSidebearingCascadeFont() {
         glyphs: [
             {
                 name: 'source',
+                category: 'Base',
+                exported: true,
                 layers: [
                     {
                         id: 'source0',
@@ -260,6 +262,8 @@ function makeMirroredSidebearingCascadeFont() {
             },
             {
                 name: 'mirrored',
+                category: 'Base',
+                exported: true,
                 layers: [
                     {
                         id: 'mirrored0',
@@ -275,6 +279,8 @@ function makeMirroredSidebearingCascadeFont() {
             },
             {
                 name: 'downstream',
+                category: 'Base',
+                exported: true,
                 layers: [
                     {
                         id: 'downstream0',

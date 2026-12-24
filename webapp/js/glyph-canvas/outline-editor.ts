@@ -4262,6 +4262,11 @@ export class OutlineEditor {
             currentDrawingData.height = detachedRawDrawing.height;
             currentDrawingData.vertWidth = detachedRawDrawing.vertWidth;
             currentDrawingData.offset = detachedRawDrawing.offset;
+            (
+                currentDrawingData as Babelfont.Layer & {
+                    _offsetApplied?: boolean;
+                }
+            )._offsetApplied = true;
             applyRestingShapeGeometryToEditorDrawing(
                 currentDrawingData,
                 detachedRawDrawing
@@ -21334,6 +21339,11 @@ export class OutlineEditor {
             const nextOffset =
                 (currentDrawingData.offset || 0) + sidebearingDelta;
             currentDrawingData.offset = nextOffset === 0 ? 0 : nextOffset;
+            (
+                currentDrawingData as Babelfont.Layer & {
+                    _offsetApplied?: boolean;
+                }
+            )._offsetApplied = true;
             translateDrawingContentsX(
                 {
                     shapes: currentDrawingData.shapes || [],
@@ -22821,6 +22831,11 @@ export class OutlineEditor {
                     if (shouldShiftWholeDrawingOffset && working) {
                         const nextOffset = (working.offset || 0) + dx;
                         working.offset = nextOffset === 0 ? 0 : nextOffset;
+                        (
+                            working as Babelfont.Layer & {
+                                _offsetApplied?: boolean;
+                            }
+                        )._offsetApplied = true;
                     }
                     this.armPendingKeyboardPreviewCommit(
                         preMoveDesc,

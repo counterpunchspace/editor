@@ -94,7 +94,7 @@ function packBytesResponse(bytes, status = 200) {
     };
 }
 
-const TEST_YDOC_SCHEMA_VERSION = 6;
+const TEST_YDOC_SCHEMA_VERSION = 7;
 const TEST_REQUIRED_CAPABILITIES = {
     durableWal: 1,
     certifiedGeneration: 1,

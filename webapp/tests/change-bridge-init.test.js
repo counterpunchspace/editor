@@ -3387,6 +3387,9 @@ describe('bridge Yjs worker callback', () => {
             const doc = new Y.Doc({ gc: false });
             Y.applyUpdate(doc, shard.bytes);
             doc.transact(() => {
+                // Legacy rooms predating Protocol 7 did not write
+                // formatVersion: 2 or per-drawing offset keys.
+                doc.getMap('glyph').delete('formatVersion');
                 const legacy = new Y.Map();
                 legacy.set('width', 600);
                 legacy.set('id', 'layer-1');

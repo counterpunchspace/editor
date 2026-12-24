@@ -457,19 +457,27 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
             font.recomputeMetricsKeys(new Set(['a']));
             engine.endTransaction();
 
-            // Both b/L1 and its paired background b/BBG1 shifted by +30.
+            // Both b/L1 and its paired background b/BBG1 shifted by +30 in display space.
             const bFgAfterEdit = engine._getFontJsonDrawing('b', 'L1');
             const bBgAfterEdit = engine._getFontJsonDrawing('b', 'BBG1');
-            expect(bFgAfterEdit.shapes[0].nodes[0].x).toBe(30);
-            expect(bBgAfterEdit.shapes[0].nodes[0].x).toBe(40);
+            expect(
+                (bFgAfterEdit.offset ?? 0) + bFgAfterEdit.shapes[0].nodes[0].x
+            ).toBe(30);
+            expect(
+                (bBgAfterEdit.offset ?? 0) + bBgAfterEdit.shapes[0].nodes[0].x
+            ).toBe(40);
 
-            // Undo must resettle BOTH b/L1 and b/BBG1 back to their pre-edit X coordinates in Y.Doc.
+            // Undo must resettle BOTH b/L1 and b/BBG1 back to their pre-edit display X coordinates in Y.Doc.
             const undone = engine.undo();
             expect(undone).not.toBeNull();
             const bFgAfterUndo = engine._getFontJsonDrawing('b', 'L1');
             const bBgAfterUndo = engine._getFontJsonDrawing('b', 'BBG1');
-            expect(bFgAfterUndo.shapes[0].nodes[0].x).toBe(0);
-            expect(bBgAfterUndo.shapes[0].nodes[0].x).toBe(10);
+            expect(
+                (bFgAfterUndo.offset ?? 0) + bFgAfterUndo.shapes[0].nodes[0].x
+            ).toBe(0);
+            expect(
+                (bBgAfterUndo.offset ?? 0) + bBgAfterUndo.shapes[0].nodes[0].x
+            ).toBe(10);
         } finally {
             window.patchSyncEngine = prevEngine;
             window.fontManager = prevFontManager;

@@ -75,6 +75,8 @@ import {
     replaceYMapContents,
     YMAP_INFRASTRUCTURE_KEYS,
     DRAWING_FORMAT_SPECIFIC_KEY,
+    DRAWING_OFFSET_KEY,
+    GLYPH_FORMAT_VERSION_KEY,
     writeDrawingFormatSpecific,
     buildDrawingDiffDelta,
     buildDrawingDiffDeltaWithOldValues,
@@ -16938,6 +16940,19 @@ export class PatchSyncEngine {
         modelDrawing: Unsafe,
         data: Unsafe
     ): void {
+        const backing = modelDrawing._getBackingRecord?.() as
+            Record<string, unknown> | undefined;
+        const hasOffset =
+            data !== null &&
+            data !== undefined &&
+            typeof data === 'object' &&
+            Object.prototype.hasOwnProperty.call(data, 'offset') &&
+            data.offset !== undefined;
+        const hadBackingOffset =
+            backing !== undefined &&
+            Object.prototype.hasOwnProperty.call(backing, 'offset') &&
+            backing.offset !== undefined &&
+            backing.offset !== 0;
         const normalizedOffset =
             typeof data?.offset === 'number' &&
             Number.isFinite(data.offset) &&
@@ -16946,7 +16961,9 @@ export class PatchSyncEngine {
                 : 0;
         modelDrawing.syncFromEditorDrawingData({
             width: data.width,
-            offset: normalizedOffset,
+            ...(hasOffset || hadBackingOffset
+                ? { offset: normalizedOffset }
+                : {}),
             ...(data.height !== undefined ? { height: data.height } : {}),
             ...(data.vertWidth !== undefined
                 ? { vertWidth: data.vertWidth }
@@ -16958,8 +16975,6 @@ export class PatchSyncEngine {
                 ? { format_specific: data.format_specific }
                 : {})
         });
-        const backing = modelDrawing._getBackingRecord?.() as
-            Record<string, unknown> | undefined;
         if (backing) {
             if (normalizedOffset !== 0) {
                 backing.offset = normalizedOffset;
@@ -20671,6 +20686,18 @@ export class PatchSyncEngine {
             (direction === 'undo' && entry.op === 'add') ||
             (direction === 'redo' && entry.op === 'remove') ||
             (entry.op === 'set' && replayValue === undefined);
+        const isDrawingOffsetPath =
+            path.length === 5 &&
+            path[0] === 'glyphs' &&
+            path[2] === 'layers' &&
+            String(path[4]) === DRAWING_OFFSET_KEY;
+        if (
+            isDrawingOffsetPath &&
+            (isDelete || replayValue === null || replayValue === undefined)
+        ) {
+            this._setRoutedYPath(path, 0);
+            return;
+        }
         if (isDelete) {
             this._deleteRoutedYPath(path);
             return;
@@ -21897,11 +21924,28 @@ export class PatchSyncEngine {
                 writeDrawingFormatSpecific(drawingMap, undefined);
                 return;
             }
+            if (key === DRAWING_OFFSET_KEY) {
+                const currentOffset = drawingMap.get(DRAWING_OFFSET_KEY);
+                if (currentOffset !== 0 || Object.is(currentOffset, -0)) {
+                    drawingMap.set(DRAWING_OFFSET_KEY, 0);
+                }
+                return;
+            }
             drawingMap.delete(key);
         });
         for (const runtimeKey of RESTING_DRAWING_RUNTIME_KEYS)
             drawingMap.delete(runtimeKey);
         for (const [key, value] of Object.entries(sanitizedRecord)) {
+            if (key === DRAWING_OFFSET_KEY) {
+                const offsetValue =
+                    typeof value === 'number' && Number.isFinite(value)
+                        ? value === 0
+                            ? 0
+                            : value
+                        : 0;
+                this._replaceYMapEntry(drawingMap, key, offsetValue);
+                continue;
+            }
             if (key === 'shapes' && Array.isArray(value)) {
                 writeDrawingGeometry(
                     drawingMap,
@@ -21949,6 +21993,10 @@ export class PatchSyncEngine {
         for (const key of ['anchors', 'guides'] as const) {
             if (!Object.prototype.hasOwnProperty.call(sanitizedRecord, key))
                 applyIndexedMapArrayToYMap(drawingMap, key, []);
+        }
+        const storedOffset = drawingMap.get(DRAWING_OFFSET_KEY);
+        if (storedOffset === undefined || Object.is(storedOffset, -0)) {
+            drawingMap.set(DRAWING_OFFSET_KEY, 0);
         }
     }
     private _applyGlyphSnapshot(
@@ -22080,6 +22128,7 @@ export class PatchSyncEngine {
             const glyphKeys = new Set(Object.keys(glyphJson));
             glyphKeys.add('layers');
             glyphKeys.add('layerOrder');
+            glyphKeys.add(GLYPH_FORMAT_VERSION_KEY);
             glyphMap.forEach((_value: unknown, key: string) => {
                 if (!glyphKeys.has(key)) glyphMap.delete(key);
             });

@@ -12379,6 +12379,16 @@ pub fn replace_ymap_contents(
                 write_drawing_format_specific(txn, target, None)?;
                 continue;
             }
+            if target_is_drawing && key == DRAWING_OFFSET_KEY {
+                let already_zero = matches!(
+                    target.get(txn, DRAWING_OFFSET_KEY),
+                    Some(YValue::Any(Any::Number(n))) if n == 0.0 && n.is_sign_positive()
+                );
+                if !already_zero {
+                    target.insert(txn, DRAWING_OFFSET_KEY, Any::Number(0.0));
+                }
+                continue;
+            }
             target.remove(txn, &key);
         }
     }
@@ -12386,6 +12396,25 @@ pub fn replace_ymap_contents(
     for (key, value) in next_record {
         if target_is_drawing && key == DRAWING_FORMAT_SPECIFIC_KEY {
             write_drawing_format_specific(txn, target, Some(value))?;
+            continue;
+        }
+        if target_is_drawing && key == DRAWING_OFFSET_KEY {
+            let canon = if value.is_null() {
+                0.0
+            } else {
+                let Some(num) = value.as_f64().filter(|n| n.is_finite()) else {
+                    return Err("RESTING_WRITE:drawing offset is not a finite number".to_string());
+                };
+                if num == 0.0 { 0.0 } else { num }
+            };
+            let already_set = matches!(
+                target.get(txn, DRAWING_OFFSET_KEY),
+                Some(YValue::Any(Any::Number(n)))
+                    if n == canon && (canon != 0.0 || n.is_sign_positive())
+            );
+            if !already_set {
+                target.insert(txn, DRAWING_OFFSET_KEY, Any::Number(canon));
+            }
             continue;
         }
         if (key == "features"
@@ -12434,6 +12463,16 @@ pub fn replace_ymap_contents(
         }
 
         merge_ymap_value_entry(txn, target, key, value)?;
+    }
+
+    if target_is_drawing && !next_record.contains_key(DRAWING_OFFSET_KEY) {
+        let already_zero = matches!(
+            target.get(txn, DRAWING_OFFSET_KEY),
+            Some(YValue::Any(Any::Number(n))) if n == 0.0 && n.is_sign_positive()
+        );
+        if !already_zero {
+            target.insert(txn, DRAWING_OFFSET_KEY, Any::Number(0.0));
+        }
     }
     Ok(())
 }
@@ -14092,11 +14131,37 @@ pub fn set_ypath(
                         }
                         crate::ydoc_write::validate_drawing_identity(&last_str, val)
                             .map_err(|e| format!("RESTING_WRITE:{e}"))?;
-                        let dm: yrs::MapRef = map.insert(txn, last_str.as_str(), MapPrelim::<Any>::new());
                         let mut clean = obj.clone();
                         for rk in RESTING_DRAWING_RUNTIME_KEYS {
                             clean.remove(*rk);
                         }
+                        match clean.get(DRAWING_OFFSET_KEY) {
+                            None | Some(JsonValue::Null) => {
+                                clean.insert(
+                                    DRAWING_OFFSET_KEY.into(),
+                                    serde_json::json!(0.0),
+                                );
+                            }
+                            Some(v) if v.as_f64().is_some_and(f64::is_finite) => {
+                                let off = v.as_f64().unwrap();
+                                let canon = if off == 0.0 { 0.0 } else { off };
+                                if let Some(n) = serde_json::Number::from_f64(canon) {
+                                    clean.insert(DRAWING_OFFSET_KEY.into(), JsonValue::Number(n));
+                                }
+                            }
+                            Some(_) => {
+                                return Err(
+                                    "RESTING_WRITE:drawing offset is not a finite number"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        if let Some(ref glyph_map) = parent_map {
+                            ensure_glyph_offset_format_v2(txn, glyph_map);
+                        } else if let Some(gm) = txn.get_map("glyph") {
+                            ensure_glyph_offset_format_v2(txn, &gm);
+                        }
+                        let dm: yrs::MapRef = map.insert(txn, last_str.as_str(), MapPrelim::<Any>::new());
                         let shapes = clean
                             .remove("shapes")
                             .and_then(|v| v.as_array().cloned())
@@ -14699,6 +14764,155 @@ mod offset_and_typed_hydrate_tests {
         let corrupt_bytes = crate::ydoc::encode_ydoc_state(&corrupt_doc);
         let err = crate::ydoc::decode_cloud_glyph_shard_typed("g-a", &corrupt_bytes, &station_names);
         assert!(err.is_err(), "v2 shard missing offset must fail closed");
+    }
+
+    #[test]
+    fn replace_ymap_contents_and_set_ypath_preserve_drawing_offset_invariants() {
+        use crate::ydoc_path::{replace_ymap_contents, set_ypath};
+
+        // 1. replace_ymap_contents on a drawing map never deletes `offset`,
+        //    resets non-zero `offset` to 0.0 when omitted, stamps 0.0 when absent,
+        //    normalizes Null / -0.0 -> +0.0, and rejects non-finite offset values.
+        let doc = Doc::new();
+        let drawing = doc.get_or_insert_map("drawing");
+        {
+            let mut txn = doc.transact_mut();
+            drawing.insert(&mut txn, "id", "l1");
+            drawing.insert(&mut txn, "width", Any::Number(500.0));
+            drawing.insert(&mut txn, DRAWING_OFFSET_KEY, Any::Number(24.0));
+            drawing.insert(&mut txn, "anchorsById", MapPrelim::<Any>::new());
+
+            // Omitting `offset` resets 24.0 -> 0.0 instead of removing it.
+            let next = serde_json::json!({ "id": "l1", "width": 520.0 });
+            replace_ymap_contents(&mut txn, &drawing, next.as_object().unwrap()).unwrap();
+            assert_eq!(
+                drawing.get(&txn, DRAWING_OFFSET_KEY),
+                Some(yrs::types::Value::Any(Any::Number(0.0)))
+            );
+
+            // Legacy drawing missing `offset` still receives 0.0 when omitted.
+            drawing.remove(&mut txn, DRAWING_OFFSET_KEY);
+            let next2 = serde_json::json!({ "id": "l1", "width": 530.0 });
+            replace_ymap_contents(&mut txn, &drawing, next2.as_object().unwrap()).unwrap();
+            assert_eq!(
+                drawing.get(&txn, DRAWING_OFFSET_KEY),
+                Some(yrs::types::Value::Any(Any::Number(0.0)))
+            );
+
+            // Null and -0.0 normalize to +0.0.
+            let next_non_zero = serde_json::json!({ "id": "l1", "width": 530.0, "offset": 12.5 });
+            replace_ymap_contents(&mut txn, &drawing, next_non_zero.as_object().unwrap()).unwrap();
+            assert_eq!(
+                drawing.get(&txn, DRAWING_OFFSET_KEY),
+                Some(yrs::types::Value::Any(Any::Number(12.5)))
+            );
+
+            let next_null = serde_json::json!({ "id": "l1", "width": 530.0, "offset": null });
+            replace_ymap_contents(&mut txn, &drawing, next_null.as_object().unwrap()).unwrap();
+            assert_eq!(
+                drawing.get(&txn, DRAWING_OFFSET_KEY),
+                Some(yrs::types::Value::Any(Any::Number(0.0)))
+            );
+
+            let next_neg_zero = serde_json::json!({ "id": "l1", "width": 530.0, "offset": -0.0 });
+            replace_ymap_contents(&mut txn, &drawing, next_neg_zero.as_object().unwrap()).unwrap();
+            if let Some(yrs::types::Value::Any(Any::Number(n))) = drawing.get(&txn, DRAWING_OFFSET_KEY) {
+                assert_eq!(n, 0.0);
+                assert!(n.is_sign_positive());
+            } else {
+                panic!("expected Number(0.0)");
+            }
+
+            // Non-finite offset is rejected.
+            let next_bad = serde_json::json!({ "id": "l1", "width": 530.0, "offset": "NaN" });
+            let err = replace_ymap_contents(&mut txn, &drawing, next_bad.as_object().unwrap());
+            assert_eq!(
+                err.unwrap_err(),
+                "RESTING_WRITE:drawing offset is not a finite number"
+            );
+        }
+
+        // 2. set_ypath inserting a brand-new drawing under `layers.<id>` upgrades the parent
+        //    glyph to formatVersion = 2, stamps 0.0 on sibling legacy drawings, normalizes
+        //    omitted/null/-0.0 offset to +0.0, and rejects non-finite offsets.
+        let gdoc = Doc::new();
+        let glyph_map = gdoc.get_or_insert_map("glyph");
+        let existing_layer = {
+            let mut txn = gdoc.transact_mut();
+            glyph_map.insert(&mut txn, "name", "A");
+            let layers: yrs::MapRef = glyph_map.insert(&mut txn, "layers", MapPrelim::<Any>::new());
+            let l1: yrs::MapRef = layers.insert(&mut txn, "l1", MapPrelim::<Any>::new());
+            l1.insert(&mut txn, "id", "l1");
+            l1.insert(&mut txn, "width", Any::Number(500.0));
+            l1
+        };
+
+        {
+            let mut txn = gdoc.transact_mut();
+            let path = vec![serde_json::json!("layers"), serde_json::json!("l2")];
+            let new_drawing = serde_json::json!({
+                "id": "l2",
+                "width": 600.0,
+                "master": { "type": "DefaultForMaster", "master": "m2" },
+                "shapes": []
+            });
+            set_ypath(&mut txn, &glyph_map, &path, Some(&new_drawing), false).unwrap();
+
+            assert_eq!(
+                glyph_map.get(&txn, crate::drawing_geometry::GLYPH_FORMAT_VERSION_KEY),
+                Some(yrs::types::Value::Any(Any::BigInt(2)))
+            );
+            assert_eq!(
+                existing_layer.get(&txn, DRAWING_OFFSET_KEY),
+                Some(yrs::types::Value::Any(Any::Number(0.0)))
+            );
+            let Some(yrs::types::Value::YMap(layers)) = glyph_map.get(&txn, "layers") else {
+                panic!("expected layers map");
+            };
+            let Some(yrs::types::Value::YMap(l2)) = layers.get(&txn, "l2") else {
+                panic!("expected new drawing l2");
+            };
+            assert_eq!(
+                l2.get(&txn, DRAWING_OFFSET_KEY),
+                Some(yrs::types::Value::Any(Any::Number(0.0)))
+            );
+
+            // -0.0 normalizes to +0.0 on new drawing.
+            let path3 = vec![serde_json::json!("layers"), serde_json::json!("l3")];
+            let new_drawing_neg_zero = serde_json::json!({
+                "id": "l3",
+                "width": 600.0,
+                "offset": -0.0,
+                "master": { "type": "DefaultForMaster", "master": "m3" },
+                "shapes": []
+            });
+            set_ypath(&mut txn, &glyph_map, &path3, Some(&new_drawing_neg_zero), false).unwrap();
+            let Some(yrs::types::Value::YMap(l3)) = layers.get(&txn, "l3") else {
+                panic!("expected new drawing l3");
+            };
+            if let Some(yrs::types::Value::Any(Any::Number(n))) = l3.get(&txn, DRAWING_OFFSET_KEY) {
+                assert_eq!(n, 0.0);
+                assert!(n.is_sign_positive());
+            } else {
+                panic!("expected Number(0.0) on l3");
+            }
+
+            // Non-finite offset is rejected without inserting the drawing.
+            let path4 = vec![serde_json::json!("layers"), serde_json::json!("l4")];
+            let bad_drawing = serde_json::json!({
+                "id": "l4",
+                "width": 600.0,
+                "offset": "bad",
+                "master": { "type": "DefaultForMaster", "master": "m4" },
+                "shapes": []
+            });
+            let err = set_ypath(&mut txn, &glyph_map, &path4, Some(&bad_drawing), false);
+            assert_eq!(
+                err.unwrap_err(),
+                "RESTING_WRITE:drawing offset is not a finite number"
+            );
+            assert!(layers.get(&txn, "l4").is_none());
+        }
     }
 }
 

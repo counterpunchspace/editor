@@ -75,8 +75,12 @@ function legacyDocumentSet() {
         }
         const doc = new Y.Doc({ gc: false });
         Y.applyUpdate(doc, document.bytes);
-        const drawings = doc.getMap('glyph').get('layers');
+        const glyphMap = doc.getMap('glyph');
+        const drawings = glyphMap.get('layers');
         doc.transact(() => {
+            // Legacy rooms predating Protocol 7 did not write formatVersion: 2
+            // or per-drawing offset keys.
+            glyphMap.delete('formatVersion');
             const legacy = new Y.Map();
             legacy.set('active', true);
             legacy.set('width', 220);

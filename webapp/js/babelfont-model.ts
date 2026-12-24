@@ -3001,13 +3001,15 @@ function formatReprName(
     return name?.dflt || name?.en || Object.values(name || {})[0] || 'unnamed';
 }
 
+const INTERNAL_DRAWING_OFFSET_FS_KEY = 'com.counterpunch.drawingOffset';
+
 function getFormatSpecificValue(
     owner: ModelBase
 ): Record<string, Unsafe> | undefined {
     const record = owner._getBackingRecord() as {
         format_specific?: Record<string, Unsafe>;
     };
-    return getLiveMutableValue(
+    const live = getLiveMutableValue(
         owner,
         'format_specific',
         record.format_specific,
@@ -3018,6 +3020,36 @@ function getFormatSpecificValue(
                 }
             ).format_specific
     );
+    if (
+        live &&
+        typeof live === 'object' &&
+        owner instanceof Drawing &&
+        Object.prototype.hasOwnProperty.call(
+            live,
+            INTERNAL_DRAWING_OFFSET_FS_KEY
+        )
+    ) {
+        return new Proxy(live, {
+            get(target, prop, receiver) {
+                if (prop === INTERNAL_DRAWING_OFFSET_FS_KEY) return undefined;
+                return Reflect.get(target, prop, receiver);
+            },
+            has(target, prop) {
+                if (prop === INTERNAL_DRAWING_OFFSET_FS_KEY) return false;
+                return Reflect.has(target, prop);
+            },
+            ownKeys(target) {
+                return Reflect.ownKeys(target).filter(
+                    (key) => key !== INTERNAL_DRAWING_OFFSET_FS_KEY
+                );
+            },
+            getOwnPropertyDescriptor(target, prop) {
+                if (prop === INTERNAL_DRAWING_OFFSET_FS_KEY) return undefined;
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            }
+        });
+    }
+    return live;
 }
 
 function snapshotIfRustProxy<T>(value: T): T {
@@ -3077,7 +3109,8 @@ abstract class ModelBase<TData = Unsafe, TParent = Unsafe> {
     protected _setDataProp<K extends keyof TData & string>(
         key: K,
         value: TData[K],
-        needOld: boolean = false
+        needOld: boolean = false,
+        defaultOldValue?: TData[K]
     ): TData[K] {
         assertModelMutationAllowed();
         const data = this._currentData as Record<string, unknown>;
@@ -3086,20 +3119,24 @@ abstract class ModelBase<TData = Unsafe, TParent = Unsafe> {
             needOld ||
             (!isModelRecordingSuppressed(this) &&
                 bridgeHasRecording(getPatchSyncEngine()));
-        const old = needsOld
+        const rawOld = needsOld
             ? snapshotIfRustProxy(data[key] as TData[K])
             : (undefined as TData[K]);
+        const recordedOld =
+            rawOld === undefined && defaultOldValue !== undefined
+                ? defaultOldValue
+                : rawOld;
         data[key] = value;
         try {
-            recordAndMarkDirty(this, key, old, value);
+            recordAndMarkDirty(this, key, recordedOld, value);
         } catch (error) {
             if (needsOld) {
-                if (hadKey) data[key] = old;
+                if (hadKey) data[key] = rawOld;
                 else delete data[key];
             }
             throw error;
         }
-        return old;
+        return recordedOld;
     }
     protected _getLiveProp<K extends keyof TData & string>(key: K): TData[K] {
         return getLiveMutableValue(
@@ -8104,7 +8141,7 @@ export class Drawing extends ArrayElementBase {
         const canon = value === 0 ? 0 : value;
         const oldOffset = this.offset;
         if (oldOffset === canon) return;
-        this._setDataProp('offset', canon);
+        this._setDataProp('offset', canon, false, 0);
         this.invalidateLayoutCache();
     }
     get width(): number {

@@ -287,11 +287,15 @@ describe('arrow-key edit across a glyph model rebuild', () => {
         document.body.innerHTML = '';
     });
 
-    const translationOf = (drawing) =>
-        drawing.shapes[0].transform.translation ?? [
+    const translationOf = (drawing) => {
+        const base = drawing.shapes[0].transform.translation ?? [
             drawing.shapes[0].transform[4],
             drawing.shapes[0].transform[5]
         ];
+        const xOffset =
+            drawing._offsetApplied === true ? 0 : Number(drawing.offset) || 0;
+        return [base[0] + xOffset, base[1]];
+    };
 
     const modelDrawing = () =>
         currentFont.fontModel.findGlyph('q').findDrawingById('M1');

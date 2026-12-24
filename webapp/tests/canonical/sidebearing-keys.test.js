@@ -594,6 +594,8 @@ describe('Sidebearing keys: live recompute during mouse drags', () => {
             glyphs: [
                 {
                     name: 'A',
+                    category: 'Base',
+                    exported: true,
                     layers: [
                         {
                             id: 'A0',
@@ -605,10 +607,10 @@ describe('Sidebearing keys: live recompute during mouse drags', () => {
                             shapes: [
                                 {
                                     nodes: [
-                                        { type: 'l', x: 50, y: 0 },
-                                        { type: 'l', x: 450, y: 0 },
-                                        { type: 'l', x: 450, y: 700 },
-                                        { type: 'l', x: 50, y: 700 }
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 700, nodetype: 'Line' },
+                                        { x: 50, y: 700, nodetype: 'Line' }
                                     ],
                                     closed: true
                                 }
