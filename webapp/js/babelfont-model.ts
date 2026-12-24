@@ -7522,17 +7522,16 @@ export class Drawing extends ArrayElementBase {
         const transform = getAutomaticComponentTransform(component);
         const currentX = transform.translation?.[0] ?? 0;
         const currentY = transform.translation?.[1] ?? 0;
+        const targetStoredX = roundMetricValue(translationX - this.offset);
+        const targetStoredY = roundMetricValue(translationY);
         if (
-            Math.abs(currentX - translationX) <= METRIC_UPDATE_EPSILON &&
-            Math.abs(currentY - translationY) <= METRIC_UPDATE_EPSILON
+            Math.abs(currentX - targetStoredX) <= METRIC_UPDATE_EPSILON &&
+            Math.abs(currentY - targetStoredY) <= METRIC_UPDATE_EPSILON
         )
             return false;
         component._setTransformInternal({
             ...transform,
-            translation: [
-                roundMetricValue(translationX),
-                roundMetricValue(translationY)
-            ]
+            translation: [targetStoredX, targetStoredY]
         });
         return true;
     }
@@ -7683,9 +7682,13 @@ export class Drawing extends ArrayElementBase {
             ) as Unsafe;
             const { affine: originalAffine, usesArrayTransform } =
                 parseAutomaticCompositionAffine(componentData.transform);
+            const targetX =
+                (drawingData as { _offsetApplied?: boolean })._offsetApplied ===
+                true
+                    ? placement.translationX
+                    : roundMetricValue(placement.translationX - this.offset);
             const dxChanged =
-                Math.abs(originalAffine[4] - placement.translationX) >
-                METRIC_UPDATE_EPSILON;
+                Math.abs(originalAffine[4] - targetX) > METRIC_UPDATE_EPSILON;
             const dyChanged =
                 Math.abs(originalAffine[5] - placement.translationY) >
                 METRIC_UPDATE_EPSILON;
@@ -7698,12 +7701,12 @@ export class Drawing extends ArrayElementBase {
                 !Array.isArray(componentData.transform)
             ) {
                 componentData.transform.translation = [
-                    placement.translationX,
+                    targetX,
                     placement.translationY
                 ];
             } else {
                 const appliedTransform = [...originalAffine];
-                appliedTransform[4] = placement.translationX;
+                appliedTransform[4] = targetX;
                 appliedTransform[5] = placement.translationY;
                 componentData.transform = usesArrayTransform
                     ? appliedTransform
