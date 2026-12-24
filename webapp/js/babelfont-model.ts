@@ -7522,16 +7522,17 @@ export class Drawing extends ArrayElementBase {
         const transform = getAutomaticComponentTransform(component);
         const currentX = transform.translation?.[0] ?? 0;
         const currentY = transform.translation?.[1] ?? 0;
-        const targetStoredX = roundMetricValue(translationX - this.offset);
-        const targetStoredY = roundMetricValue(translationY);
+        const targetDisplayX = roundMetricValue(translationX);
+        const targetDisplayY = roundMetricValue(translationY);
         if (
-            Math.abs(currentX - targetStoredX) <= METRIC_UPDATE_EPSILON &&
-            Math.abs(currentY - targetStoredY) <= METRIC_UPDATE_EPSILON
+            Math.abs(currentX - targetDisplayX) <= METRIC_UPDATE_EPSILON &&
+            Math.abs(currentY - targetDisplayY) <= METRIC_UPDATE_EPSILON
         )
             return false;
+        const targetStoredX = roundMetricValue(translationX - this.offset);
         component._setTransformInternal({
             ...transform,
-            translation: [targetStoredX, targetStoredY]
+            translation: [targetStoredX, targetDisplayY]
         });
         return true;
     }
