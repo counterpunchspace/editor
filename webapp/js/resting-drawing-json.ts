@@ -509,6 +509,14 @@ export function describeRestingDrawingViolation(
             return 'drawing width is not a finite number';
         }
     }
+    if ('offset' in drawingData) {
+        if (
+            typeof drawingData.offset !== 'number' ||
+            !Number.isFinite(drawingData.offset)
+        ) {
+            return 'drawing offset is not a finite number';
+        }
+    }
     if (requireIdentity || 'id' in drawingData) {
         if (typeof drawingData.id !== 'string' || !drawingData.id.length) {
             return 'drawing id is not a non-empty string';

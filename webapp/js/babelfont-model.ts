@@ -1907,6 +1907,12 @@ function applyRustDrawingCascadeDiffResult(
                 (acc, d) =>
                     acc +
                     (d.oldWidth !== null && d.newWidth !== null ? 1 : 0) +
+                    (d.oldOffset !== undefined &&
+                    d.oldOffset !== null &&
+                    d.newOffset !== undefined &&
+                    d.newOffset !== null
+                        ? 1
+                        : 0) +
                     d.compDiffs.length +
                     d.nodeDiffs.length +
                     d.anchorDiffs.length,
@@ -3214,7 +3220,16 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
     }
     private _setCoordinate(axis: 'x' | 'y', value: number): void {
         assertModelMutationAllowed();
-        if (this.data[axis] === value) return;
+        const drawingForOffset = getDrawingForSelectableObject(this);
+        const drawingOffset =
+            axis === 'x' && drawingForOffset ? drawingForOffset.offset : 0;
+        const storedValue =
+            axis === 'x' && drawingOffset !== 0
+                ? value - drawingOffset === 0
+                    ? 0
+                    : value - drawingOffset
+                : value;
+        if (this.data[axis] === storedValue) return;
         const path = this.parent();
         if (path instanceof Path) {
             if (canUseDirectRustCascade(this)) {
@@ -3230,21 +3245,21 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                             addr.layerIdx,
                             shapeIdx,
                             this._index,
-                            axis === 'x' ? value : this.x,
-                            axis === 'y' ? value : this.y,
+                            axis === 'x' ? storedValue : this.data.x,
+                            axis === 'y' ? storedValue : this.y,
                             0
                         )
                     )
                 ) {
                     return;
                 }
-                this.data[axis] = value;
+                this.data[axis] = storedValue;
                 recomputeMetricsKeysForSelectableObject(this);
                 return;
             }
             const bridge = getPatchSyncEngine();
             if (!bridgeHasRecording(bridge)) {
-                this.data[axis] = value;
+                this.data[axis] = storedValue;
                 markFontDirty();
                 recomputeMetricsKeysForSelectableObject(this);
                 return;
@@ -3266,8 +3281,8 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                     ? drawing._getRustDocAddress()
                     : null;
             if (addr && shapeIdx !== null && nodeId && shapesIndex >= 0) {
-                const nextX = axis === 'x' ? value : this.x;
-                const nextY = axis === 'y' ? value : this.y;
+                const nextX = axis === 'x' ? storedValue : this.data.x;
+                const nextY = axis === 'y' ? storedValue : this.y;
                 const font =
                     ((
                         drawing?.parent() as Glyph | null
@@ -3288,10 +3303,10 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                         applyRustDrawingCascadeDiffResult(this, font, res);
                         return;
                     }
-                    const oldX = this.x;
+                    const oldX = this.data.x;
                     const oldY = this.y;
                     const oldCoord = axis === 'x' ? oldX : oldY;
-                    this.data[axis] = value;
+                    this.data[axis] = storedValue;
                     try {
                         recordPathChangeAndMarkDirty(
                             [
@@ -3325,12 +3340,12 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                 return;
             }
             if (nodeId && shapesIndex >= 0) {
-                const oldX = this.x;
+                const oldX = this.data.x;
                 const oldY = this.y;
                 const oldCoord = axis === 'x' ? oldX : oldY;
                 const runNodeMove = () => {
                     assertModelMutationAllowed();
-                    this.data[axis] = value;
+                    this.data[axis] = storedValue;
                     try {
                         recordPathChangeAndMarkDirty(
                             [
@@ -3339,7 +3354,7 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                                 nodeId
                             ],
                             `${oldX} ${oldY}`,
-                            `${axis === 'x' ? value : oldX} ${axis === 'y' ? value : oldY}`,
+                            `${axis === 'x' ? storedValue : oldX} ${axis === 'y' ? storedValue : oldY}`,
                             this
                         );
                     } catch (error) {
@@ -3368,7 +3383,7 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
             const oldNodes = path
                 .toJSON()
                 .nodes.map((node) => cloneNodeData(node));
-            this.data[axis] = value;
+            this.data[axis] = storedValue;
             try {
                 recordGranularNodesChange(
                     basePath,
@@ -3381,13 +3396,14 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                 throw error;
             }
         } else {
-            this.data[axis] = value;
+            this.data[axis] = storedValue;
             markFontDirty();
         }
         recomputeMetricsKeysForSelectableObject(this);
     }
     private _getCoordinate(axis: 'x' | 'y'): number {
         const path = this._parentObject;
+        let stored = this.data[axis];
         if (path instanceof Path) {
             const addr = path._getRustDocAddress();
             if (addr) {
@@ -3408,10 +3424,15 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                               addr.shapeIdx,
                               this._index
                           );
-                if (!Number.isNaN(v)) return v;
+                if (!Number.isNaN(v)) stored = v;
             }
         }
-        return this.data[axis];
+        if (axis === 'x') {
+            const drawing = getDrawingForSelectableObject(this);
+            const off = drawing ? drawing.offset : 0;
+            if (off !== 0) return stored + off;
+        }
+        return stored;
     }
     get x(): number {
         return this._getCoordinate('x');
@@ -5977,6 +5998,13 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
     private _setCoord(axis: 'x' | 'y', value: number): void {
         assertModelMutationAllowed();
         const drawing = getDrawingForSelectableObject(this);
+        const drawingOffset = axis === 'x' && drawing ? drawing.offset : 0;
+        const storedValue =
+            axis === 'x' && drawingOffset !== 0
+                ? value - drawingOffset === 0
+                    ? 0
+                    : value - drawingOffset
+                : value;
         if (
             drawing &&
             suppressModelRecordingDepth === 0 &&
@@ -5988,8 +6016,8 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
                     addr.glyphIdx,
                     addr.layerIdx,
                     this._index,
-                    axis === 'x' ? value : this.x,
-                    axis === 'y' ? value : this.y,
+                    axis === 'x' ? storedValue : this.data.x,
+                    axis === 'y' ? storedValue : this.y,
                     0
                 )
             )
@@ -6016,8 +6044,8 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
                 addr.glyphIdx,
                 addr.layerIdx,
                 this._index,
-                axis === 'x' ? value : this.x,
-                axis === 'y' ? value : this.y,
+                axis === 'x' ? storedValue : this.data.x,
+                axis === 'y' ? storedValue : this.y,
                 0
             );
             if (res) {
@@ -6031,12 +6059,14 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
                 return;
             }
         }
-        this._setDataProp(axis, value);
+        this._setDataProp(axis, storedValue);
         drawing?.invalidateLayoutCache();
         recomputeMetricsKeysForSelectableObject(this);
     }
     get x(): number {
-        return this.data.x;
+        const drawing = getDrawingForSelectableObject(this);
+        const off = drawing ? drawing.offset : 0;
+        return off !== 0 ? this.data.x + off : this.data.x;
     }
     set x(value: number) {
         assertModelMutationAllowed();
@@ -6414,6 +6444,7 @@ export class Drawing extends ArrayElementBase {
      */
     toCompileJSON(): Unsafe {
         const data = this.toJSON();
+        const drawingOffset = this.offset;
         const addr = this._getRustDocAddress();
         const bake = addr
             ? runRustGetDrawingCompileBake(
@@ -6422,8 +6453,41 @@ export class Drawing extends ArrayElementBase {
                   addr.layerIdx
               )
             : null;
-        if (!bake) return data;
+        if (!bake && drawingOffset === 0) return data;
         const drawingData = cloneForHistory(data);
+        if (drawingOffset !== 0) {
+            translateDrawingContentsX(
+                {
+                    shapes: (drawingData.shapes || []) as Unsafe[],
+                    anchors: (drawingData.anchors || []) as Unsafe[],
+                    getPathNodes: (shape) => {
+                        const s = 'Path' in shape ? shape.Path : shape;
+                        return Array.isArray(s?.nodes) ? s.nodes : null;
+                    },
+                    getOrCreateComponentTransform: (shape) => {
+                        const s =
+                            'Component' in shape ? shape.Component : shape;
+                        if (!s || !('reference' in s)) return null;
+                        if (!s.transform || Array.isArray(s.transform)) {
+                            s.transform = {
+                                translation: [0, 0],
+                                scale: [1, 1],
+                                rotation: 0,
+                                skew: [0, 0],
+                                order: 'RestOfTheWorld'
+                            };
+                        }
+                        return s.transform;
+                    },
+                    shiftAnchor: (anchor, dx) => {
+                        anchor.x = anchor.x + dx === 0 ? 0 : anchor.x + dx;
+                    }
+                },
+                drawingOffset
+            );
+            delete drawingData.offset;
+        }
+        if (!bake) return drawingData;
         const shapes = (drawingData.shapes || []) as Unsafe[];
         const components = this.components;
         let compIdx = 0;
@@ -6501,6 +6565,7 @@ export class Drawing extends ArrayElementBase {
      */
     syncFromEditorDrawingData(drawingData: {
         width?: number;
+        offset?: number;
         height?: number;
         vertWidth?: number;
         shapes?: Unsafe[];
@@ -6517,6 +6582,8 @@ export class Drawing extends ArrayElementBase {
         });
         if (typeof sanitized.width === 'number')
             this.data.width = sanitized.width;
+        if (typeof sanitized.offset === 'number')
+            this.data.offset = sanitized.offset === 0 ? 0 : sanitized.offset;
         if (sanitized.height !== undefined) this.data.height = sanitized.height;
         if (sanitized.vertWidth !== undefined)
             this.data.vertWidth = sanitized.vertWidth;
@@ -6798,19 +6865,12 @@ export class Drawing extends ArrayElementBase {
         if (side === 'left') {
             const currentLsb = this.getDirectSidebearing('left');
             const currentRsb = this.getDirectSidebearing('right');
-            const offset = value - currentLsb;
-            if (offset === 0) return;
+            const deltaX = value - currentLsb;
+            if (deltaX === 0) return;
             const drawingData = this.data;
-            const hadShapes = Object.prototype.hasOwnProperty.call(
-                drawingData,
-                'shapes'
-            );
-            const hadAnchors = Object.prototype.hasOwnProperty.call(
-                drawingData,
-                'anchors'
-            );
-            const oldShapes = cloneForHistory(drawingData.shapes || []);
-            const oldAnchors = cloneForHistory(drawingData.anchors || []);
+            const oldOffset = this.offset;
+            const nextOffset =
+                oldOffset + deltaX === 0 ? 0 : oldOffset + deltaX;
             const oldWidth = drawingData.width;
             const background =
                 !this.is_background && this.background_drawing_id
@@ -6818,19 +6878,13 @@ export class Drawing extends ArrayElementBase {
                           this.background_drawing_id
                       )
                     : undefined;
-            const bgData = background?.is_background
-                ? background.toJSON()
-                : undefined;
-            const bgOldShapes = bgData
-                ? cloneForHistory(bgData.shapes || [])
-                : undefined;
-            const bgOldAnchors = bgData
-                ? cloneForHistory(bgData.anchors || [])
+            const bgOldOffset = background?.is_background
+                ? background.offset
                 : undefined;
             withSuppressedMetricsKeyRecompute(() => {
                 try {
                     withSuppressedModelRecording(() => {
-                        this._translateContentsX(offset);
+                        drawingData.offset = nextOffset;
                         const bbox = this.getBoundingBox(false);
                         this.width = bbox
                             ? roundMetricValue(
@@ -6838,26 +6892,17 @@ export class Drawing extends ArrayElementBase {
                               )
                             : roundMetricValue(value + currentRsb);
                     });
-                    this.translateMaterializedBackgroundDrawingContentsX(
-                        offset
-                    );
-                    recordDrawingShapesGeometryChange(
-                        this.getPath(),
-                        oldShapes,
-                        cloneForHistory(drawingData.shapes || []),
-                        this
-                    );
                     if (
-                        oldAnchors.length ||
-                        (drawingData.anchors || []).length
+                        background?.is_background &&
+                        bgOldOffset !== undefined
                     ) {
-                        recordAndMarkDirty(
-                            this,
-                            'anchors',
-                            oldAnchors,
-                            cloneForHistory(drawingData.anchors || [])
-                        );
+                        const bgNextOffset =
+                            bgOldOffset + deltaX === 0
+                                ? 0
+                                : bgOldOffset + deltaX;
+                        background.offset = bgNextOffset;
                     }
+                    recordAndMarkDirty(this, 'offset', oldOffset, nextOffset);
                     recordAndMarkDirty(
                         this,
                         'width',
@@ -6865,14 +6910,13 @@ export class Drawing extends ArrayElementBase {
                         drawingData.width
                     );
                 } catch (error) {
-                    if (hadShapes) drawingData.shapes = oldShapes;
-                    else delete drawingData.shapes;
-                    if (hadAnchors) drawingData.anchors = oldAnchors;
-                    else delete drawingData.anchors;
+                    drawingData.offset = oldOffset;
                     drawingData.width = oldWidth;
-                    if (bgData && bgOldShapes && bgOldAnchors) {
-                        bgData.shapes = bgOldShapes;
-                        bgData.anchors = bgOldAnchors;
+                    if (
+                        background?.is_background &&
+                        bgOldOffset !== undefined
+                    ) {
+                        background.data.offset = bgOldOffset;
                     }
                     throw error;
                 }
@@ -6929,32 +6973,9 @@ export class Drawing extends ArrayElementBase {
                 (!background.anchors || background.anchors.length === 0))
         )
             return;
-        const backgroundData = background.toJSON();
-        const oldShapes = cloneForHistory(backgroundData.shapes || []);
-        const oldAnchors = cloneForHistory(backgroundData.anchors || []);
-        withSuppressedModelRecording(() => {
-            background._translateContentsX(deltaX);
-        });
-        try {
-            recordDrawingShapesGeometryChange(
-                background.getPath(),
-                oldShapes,
-                cloneForHistory(backgroundData.shapes || []),
-                background
-            );
-            if (oldAnchors.length || (backgroundData.anchors || []).length) {
-                recordAndMarkDirty(
-                    background,
-                    'anchors',
-                    oldAnchors,
-                    cloneForHistory(backgroundData.anchors || [])
-                );
-            }
-        } catch (error) {
-            backgroundData.shapes = oldShapes;
-            backgroundData.anchors = oldAnchors;
-            throw error;
-        }
+        const oldOffset = background.offset;
+        const nextOffset = oldOffset + deltaX === 0 ? 0 : oldOffset + deltaX;
+        background.offset = nextOffset;
     }
     /**
      * Resolve and apply this drawing's own metrics keys (left/right)
@@ -7855,6 +7876,40 @@ export class Drawing extends ArrayElementBase {
             (value) => typeof value === 'string'
         );
         return typeof firstName === 'string' ? firstName : 'Default';
+    }
+    /** @internal Horizontal drawing offset (stored in Y.Doc/RustDocStore; not exposed in Python API). */
+    get offset(): number {
+        const addr = this._getRustDocAddress();
+        if (addr) {
+            const backend = getRustDocBackend();
+            if (typeof backend.doc_drawing_get_offset === 'function') {
+                const v = backend.doc_drawing_get_offset(
+                    addr.handle,
+                    addr.glyphIdx,
+                    addr.layerIdx
+                );
+                if (!Number.isNaN(v)) return v === 0 ? 0 : v;
+            }
+        }
+        const raw = this.data.offset;
+        return typeof raw === 'number' && Number.isFinite(raw)
+            ? raw === 0
+                ? 0
+                : raw
+            : 0;
+    }
+    set offset(value: number) {
+        assertModelMutationAllowed();
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+            throw new RangeError(
+                `Drawing offset must be a finite number (got ${String(value)})`
+            );
+        }
+        const canon = value === 0 ? 0 : value;
+        const oldOffset = this.offset;
+        if (oldOffset === canon) return;
+        this._setDataProp('offset', canon);
+        this.invalidateLayoutCache();
     }
     get width(): number {
         const addr = this._getRustDocAddress();
@@ -9303,6 +9358,15 @@ export class Drawing extends ArrayElementBase {
         }
         if (!Number.isFinite(minX)) {
             return null;
+        }
+        const dx =
+            typeof drawingData?.offset === 'number' &&
+            Number.isFinite(drawingData.offset)
+                ? drawingData.offset
+                : 0;
+        if (dx !== 0) {
+            minX += dx;
+            maxX += dx;
         }
         return {
             minX,
@@ -12055,6 +12119,19 @@ export class Font extends ModelBase {
                     this
                 );
             }
+            if (
+                diff.oldOffset !== undefined &&
+                diff.oldOffset !== null &&
+                diff.newOffset !== undefined &&
+                diff.newOffset !== null
+            ) {
+                recordPathChangeAndMarkDirty(
+                    [...baseLayerPath, 'offset'],
+                    diff.oldOffset,
+                    diff.newOffset,
+                    this
+                );
+            }
             for (const [shapeIdx, oldT, newT] of diff.compDiffs) {
                 recordPathChangeAndMarkDirty(
                     [...baseLayerPath, 'shapes', shapeIdx, 'transform'],
@@ -12110,6 +12187,9 @@ export class Font extends ModelBase {
                 const dData = (drawing as unknown as { data: Unsafe }).data;
                 if (diff.oldWidth !== null) {
                     dData.width = diff.oldWidth;
+                }
+                if (diff.oldOffset !== undefined && diff.oldOffset !== null) {
+                    dData.offset = diff.oldOffset;
                 }
                 const shapes = dData.shapes;
                 if (Array.isArray(shapes)) {

@@ -27,6 +27,9 @@ export const DRAWING_GEOMETRY_TOPOLOGY_KEY = 'geometryTopology';
 export const DRAWING_NODE_POSITIONS_KEY = 'nodePositionsById';
 export const DRAWING_SHAPE_DATA_KEY = 'shapeDataById';
 export const DRAWING_FORMAT_SPECIFIC_KEY = 'format_specific';
+export const DRAWING_OFFSET_KEY = 'offset';
+export const GLYPH_FORMAT_VERSION_KEY = 'formatVersion';
+export const GLYPH_FORMAT_VERSION_WITH_OFFSET = 2;
 export const INDEXED_MAP_KEYS: Record<string, { byId: string; order: string }> =
     {
         anchors: { byId: 'anchorsById', order: 'anchorOrder' },
@@ -35,6 +38,7 @@ export const INDEXED_MAP_KEYS: Record<string, { byId: string; order: string }> =
     };
 export const YMAP_INFRASTRUCTURE_KEYS = new Set([
     'kind',
+    GLYPH_FORMAT_VERSION_KEY,
     'anchorsById',
     'anchorOrder',
     'guidesById',

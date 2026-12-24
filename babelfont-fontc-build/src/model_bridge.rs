@@ -2085,6 +2085,11 @@ pub fn doc_drawing_get_width(handle: u32, glyph_idx: usize, layer_idx: usize) ->
     with_doc(handle, |d| d.drawing_get_width(glyph_idx, layer_idx)).unwrap_or(f64::NAN)
 }
 
+#[wasm_bindgen]
+pub fn doc_drawing_get_offset(handle: u32, glyph_idx: usize, layer_idx: usize) -> f64 {
+    with_doc(handle, |d| d.drawing_get_offset(glyph_idx, layer_idx)).unwrap_or(f64::NAN)
+}
+
 macro_rules! doc_forward_export {
     (read $fn_name:ident ( $handle:ident : u32 $(, $arg:ident : $ty:ty )* ) -> $ret:ty, $default:expr, |$d:ident| $body:expr) => {
         #[wasm_bindgen]
@@ -2101,6 +2106,7 @@ macro_rules! doc_forward_export {
 }
 
 doc_forward_export!(mut doc_drawing_set_width(handle: u32, glyph_idx: usize, layer_idx: usize, width: f64) -> bool, false, |d| d.drawing_set_width(glyph_idx, layer_idx, width));
+doc_forward_export!(mut doc_drawing_set_offset(handle: u32, glyph_idx: usize, layer_idx: usize, offset: f64) -> bool, false, |d| d.drawing_set_offset(glyph_idx, layer_idx, offset));
 doc_forward_export!(read doc_node_count(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize) -> i32, -1, |d| d.node_count(glyph_idx, layer_idx, shape_idx));
 doc_forward_export!(read doc_node_get_x(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize, node_idx: usize) -> f64, f64::NAN, |d| d.node_get_coord(glyph_idx, layer_idx, shape_idx, node_idx, "x"));
 doc_forward_export!(read doc_node_get_y(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize, node_idx: usize) -> f64, f64::NAN, |d| d.node_get_coord(glyph_idx, layer_idx, shape_idx, node_idx, "y"));
@@ -3024,7 +3030,7 @@ pub fn doc_set_lsb_and_cascade(
         };
         if let Some((bg_id, dx)) = bg_shift {
             if let Some(bg_d) = g.layers.iter_mut().find(|l| l.id.as_deref() == Some(bg_id.as_str())) {
-                counterpunch_core::metrics::translate_drawing_contents_x(bg_d, dx);
+                counterpunch_core::metrics::shift_drawing_offset(bg_d, dx);
             }
         }
         changed
@@ -3230,7 +3236,7 @@ pub fn doc_set_lsb_and_cascade_with_diff(
                     .iter_mut()
                     .find(|l| l.id.as_deref() == Some(bg_id.as_str()))
                 {
-                    counterpunch_core::metrics::translate_drawing_contents_x(bg_d, dx);
+                    counterpunch_core::metrics::shift_drawing_offset(bg_d, dx);
                 }
             }
             changed
@@ -3590,6 +3596,9 @@ fn collect_cascade_layer_diffs(
             before_g.layers.iter().zip(after_g.layers.iter()).enumerate()
         {
             let width_changed = (bl.width - al.width).abs() > 1e-6;
+            let before_offset = counterpunch_core::metrics::drawing_offset(bl);
+            let after_offset = counterpunch_core::metrics::drawing_offset(al);
+            let offset_changed = (before_offset - after_offset).abs() > 1e-6;
             let mut comp_diffs: Vec<serde_json::Value> = Vec::new();
             let mut node_diffs: Vec<serde_json::Value> = Vec::new();
             let mut anchor_diffs: Vec<serde_json::Value> = Vec::new();
@@ -3636,6 +3645,7 @@ fn collect_cascade_layer_diffs(
             }
 
             if width_changed
+                || offset_changed
                 || !comp_diffs.is_empty()
                 || !node_diffs.is_empty()
                 || !anchor_diffs.is_empty()
@@ -3647,6 +3657,8 @@ fn collect_cascade_layer_diffs(
                     "layerId": al.id.as_deref(),
                     "oldWidth": if width_changed { Some(bl.width) } else { None },
                     "newWidth": if width_changed { Some(al.width) } else { None },
+                    "oldOffset": if offset_changed { Some(before_offset) } else { None },
+                    "newOffset": if offset_changed { Some(after_offset) } else { None },
                     "compDiffs": comp_diffs,
                     "nodeDiffs": node_diffs,
                     "anchorDiffs": anchor_diffs,

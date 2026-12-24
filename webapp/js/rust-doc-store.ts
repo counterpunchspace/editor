@@ -196,6 +196,17 @@ export type RustDocBackend = typeof webWasm & {
         yrsHandle: number,
         mapId: number
     ): string;
+    doc_drawing_get_offset?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number
+    ): number;
+    doc_drawing_set_offset?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        offset: number
+    ): boolean;
     doc_canonicalize_drawings?(docHandle: number): boolean;
     harfrust_set_variations_typed?(
         fontId: number,
@@ -928,6 +939,8 @@ export interface RustCascadeLayerDiff {
     layerId?: string;
     oldWidth: number | null;
     newWidth: number | null;
+    oldOffset?: number | null;
+    newOffset?: number | null;
     compDiffs: Array<
         [number, Record<string, unknown>, Record<string, unknown>]
     >;
@@ -2271,6 +2284,21 @@ function writeValueAtPath(
             typeof path[3] === 'number'
         )
             ok = backend.doc_drawing_set_width(handle, path[1], path[3], value);
+        else if (
+            path.length === 5 &&
+            path[0] === 'glyphs' &&
+            path[2] === 'layers' &&
+            path[4] === 'offset' &&
+            typeof path[1] === 'number' &&
+            typeof path[3] === 'number' &&
+            typeof backend.doc_drawing_set_offset === 'function'
+        )
+            ok = backend.doc_drawing_set_offset(
+                handle,
+                path[1],
+                path[3],
+                value
+            );
         else if (
             path.length === 9 &&
             path[0] === 'glyphs' &&

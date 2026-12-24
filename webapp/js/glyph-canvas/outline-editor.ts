@@ -260,7 +260,11 @@ import {
     deriveEditKindsFromDrag,
     resolveDrawingSyncTargetsFromClosure
 } from '../recomposition-closure';
-import { translateDrawingContentsX } from '../x-translation-utils';
+import {
+    applyDrawingOffsetToWorkingCopy,
+    stripDrawingOffsetFromWorkingCopy,
+    translateDrawingContentsX
+} from '../x-translation-utils';
 import { queueCanvasRefreshFromCommittedModel } from '../change-bridge-init';
 import { Bezier } from 'bezier-js';
 import type { Instance as TippyInstance } from 'tippy.js';
@@ -6013,23 +6017,34 @@ export class OutlineEditor {
             if (options?.invalidateShapeCache) {
                 drawingModel.invalidateShapeCache?.();
             }
+            const storageCopy =
+                stripDrawingOffsetFromWorkingCopy(currentDrawingData);
+            const storageOffset =
+                typeof storageCopy.offset === 'number' &&
+                Number.isFinite(storageCopy.offset)
+                    ? storageCopy.offset === 0
+                        ? 0
+                        : storageCopy.offset
+                    : 0;
             drawingModel.syncFromEditorDrawingData({
                 ...(policy.writeMetrics && {
-                    width: currentDrawingData.width,
-                    height: currentDrawingData.height,
-                    vertWidth: currentDrawingData.vertWidth
+                    width: storageCopy.width,
+                    offset: storageOffset,
+                    height: storageCopy.height,
+                    vertWidth: storageCopy.vertWidth
                 }),
                 ...(policy.writeShapes && {
-                    shapes: currentDrawingData.shapes
+                    shapes: storageCopy.shapes,
+                    offset: storageOffset
                 }),
                 ...(shouldSyncAnchors && {
-                    anchors: currentDrawingData.anchors
+                    anchors: storageCopy.anchors
                 }),
                 ...(shouldSyncGuides && {
-                    guides: currentDrawingData.guides
+                    guides: storageCopy.guides
                 }),
                 ...(shouldSyncFormatSpecific && {
-                    format_specific: currentDrawingData.format_specific
+                    format_specific: storageCopy.format_specific
                 })
             });
             options?.onAfterSync?.();
@@ -8703,6 +8718,9 @@ export class OutlineEditor {
             exactNormalized,
             exactDrawingData
         );
+        if (preservedExactNormalized) {
+            applyDrawingOffsetToWorkingCopy(preservedExactNormalized);
+        }
         const interpolatedNormalized = DrawingDataNormalizer.normalize(
             interpolatedResult,
             true
@@ -20858,6 +20876,7 @@ export class OutlineEditor {
             rawDrawingData
         );
         if (!exactNormalized) return;
+        applyDrawingOffsetToWorkingCopy(exactNormalized);
         if (currentDrawingData.id !== currentDrawingModel.id) {
             // A virtual background receives a persisted sibling ID when its
             // first path is added. Its old canvas snapshot belongs to the
@@ -21244,6 +21263,40 @@ export class OutlineEditor {
             );
         }
     }
+    private isEntireCurrentDrawingSelected(
+        drawingData: Babelfont.Layer
+    ): boolean {
+        const shapes = Array.isArray(drawingData.shapes)
+            ? drawingData.shapes
+            : [];
+        const anchors = Array.isArray(drawingData.anchors)
+            ? drawingData.anchors
+            : [];
+        let totalNodes = 0;
+        let totalComponents = 0;
+        for (const shape of shapes) {
+            const pathData = getPathShapeData(shape);
+            if (pathData && Array.isArray(pathData.nodes)) {
+                totalNodes += pathData.nodes.length;
+                continue;
+            }
+            const compData = getComponentShapeData(shape);
+            if (compData && 'reference' in compData) {
+                totalComponents += 1;
+            }
+        }
+        if (totalNodes + totalComponents + anchors.length === 0) return false;
+        if (this.selectedAnchors.length !== anchors.length) return false;
+        if (this.selectedComponents.length !== totalComponents) return false;
+        if (totalNodes > 0) {
+            const selectedNodeKeys = new Set<string>();
+            for (const pt of this.selectedPoints) {
+                selectedNodeKeys.add(`${pt.contourIndex}:${pt.nodeIndex}`);
+            }
+            if (selectedNodeKeys.size < totalNodes) return false;
+        }
+        return true;
+    }
     private applySidebearingDelta(
         side: 'left' | 'right',
         sidebearingDelta: number,
@@ -21259,6 +21312,9 @@ export class OutlineEditor {
         const previousWidth = currentDrawingData.width;
         this._pendingSidebearingBboxCenterAnchorScreen = bboxCenterAnchorScreen;
         if (side === 'left') {
+            const nextOffset =
+                (currentDrawingData.offset || 0) + sidebearingDelta;
+            currentDrawingData.offset = nextOffset === 0 ? 0 : nextOffset;
             translateDrawingContentsX(
                 {
                     shapes: currentDrawingData.shapes || [],
@@ -22675,6 +22731,21 @@ export class OutlineEditor {
                 this.queueKeyboardPreviewMovement(() => {
                     const dx = nudge.dx;
                     const dy = nudge.dy;
+                    if (
+                        dy === 0 &&
+                        dx !== 0 &&
+                        !this.selectedSidebearingHandle
+                    ) {
+                        const working = this.getCurrentDrawingDataFromStack();
+                        if (
+                            working &&
+                            !working.isInterpolated &&
+                            this.isEntireCurrentDrawingSelected(working)
+                        ) {
+                            const nextOffset = (working.offset || 0) + dx;
+                            working.offset = nextOffset === 0 ? 0 : nextOffset;
+                        }
+                    }
                     let anchorMoved = false;
                     let sidebearingMoved = false;
                     const outlineAffectedGlyphNames = new Set<string>();
@@ -24213,19 +24284,21 @@ export class OutlineEditor {
                         ? `[SaveDrawingData] Saving nested edited glyph "${targetGlyphName}" with drawing: ${targetDrawingId}`
                         : `[SaveDrawingData] Saving ROOT glyph "${targetGlyphName}" with stack: ${this.glyphStack}`
                 );
+                const drawingToSave =
+                    stripDrawingOffsetFromWorkingCopy(currentDrawingData);
                 savedDrawing =
                     options !== undefined
                         ? await fontManager!.saveDrawingData(
                               targetGlyphName,
                               targetDrawingId,
-                              currentDrawingData,
+                              drawingToSave,
                               changeSource,
                               options
                           )
                         : await fontManager!.saveDrawingData(
                               targetGlyphName,
                               targetDrawingId,
-                              currentDrawingData,
+                              drawingToSave,
                               changeSource
                           );
             }

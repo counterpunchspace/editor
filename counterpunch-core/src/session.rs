@@ -452,7 +452,8 @@ impl SessionArena {
                 })?,
             };
             let dirty = slot.layer.dirty_report();
-            let font = slot.layer.materialize_font(None);
+            let mut font = slot.layer.materialize_font(None);
+            crate::metrics::bake_drawing_offsets_in_font(&mut font);
             (dest, is_in_place, dirty, font)
         };
 
@@ -590,9 +591,10 @@ impl SessionArena {
         Ok(self.slot(handle)?.layer.materialize_font(subset_glyphs))
     }
 
-    /// Serialize `handle` to Babelfont JSON.
+    /// Serialize `handle` to Babelfont JSON (with internal drawing offsets baked).
     pub fn to_json_string(&self, handle: FontHandle) -> CoreResult<String> {
-        let font = self.materialize_font(handle, None)?;
+        let mut font = self.materialize_font(handle, None)?;
+        crate::metrics::bake_drawing_offsets_in_font(&mut font);
         serde_json::to_string(&font).map_err(|e| CoreError::Serialization(e.to_string()))
     }
 
@@ -1012,12 +1014,14 @@ impl SessionArena {
             drawing_id,
             true,
             |drawing| {
+                let off = crate::metrics::drawing_offset(drawing);
+                let stored_x = if (x - off) == 0.0 { 0.0 } else { x - off };
                 let path = Self::find_path_mut(drawing, shape_index)?;
                 let node = path
                     .nodes
                     .get_mut(node_index)
                     .ok_or_else(|| CoreError::NodeNotFound(node_index.to_string()))?;
-                node.x = x;
+                node.x = stored_x;
                 node.y = y;
                 Ok(())
             },
@@ -1159,14 +1163,14 @@ impl SessionArena {
                 target_lsb,
                 None,
             );
-            // CW-93: Shift the linked background drawing by the same dx before automatics.
+            // CW-93: Shift the linked background drawing's offset by the same dx before automatics.
             if let (Some(bg_id), Some(dx)) = (bg_id, dx) {
                 if let Some(bg) = glyph
                     .layers
                     .iter_mut()
                     .find(|d| d.id.as_deref() == Some(bg_id.as_str()))
                 {
-                    crate::metrics::translate_drawing_contents_x(bg, dx);
+                    crate::metrics::shift_drawing_offset(bg, dx);
                 }
             }
             station_id
