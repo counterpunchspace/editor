@@ -1179,9 +1179,29 @@ impl GlyphSlot {
                         }
                     }
                 }
+                let layer_offsets: Vec<Option<f64>> = norm
+                    .get("layers")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|l| {
+                                l.get("offset")
+                                    .and_then(Value::as_f64)
+                                    .filter(|v| v.is_finite() && *v != 0.0)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 serde_json::from_value::<babelfont::Glyph>(norm)
                     .ok()
-                    .map(Arc::new)
+                    .map(|mut g| {
+                        for (layer, maybe_off) in g.layers.iter_mut().zip(layer_offsets) {
+                            if let Some(off) = maybe_off {
+                                crate::metrics::set_drawing_offset(layer, off);
+                            }
+                        }
+                        Arc::new(g)
+                    })
             }
         }
     }
@@ -3203,7 +3223,18 @@ impl RustDoc {
                 match slot {
                     GlyphSlot::Typed(t) => glyphs.push((*t.glyph).clone()),
                     GlyphSlot::Raw(v) => {
-                        if let Ok(g) = serde_json::from_value::<babelfont::Glyph>((**v).clone()) {
+                        if let Ok(mut g) = serde_json::from_value::<babelfont::Glyph>((**v).clone()) {
+                            if let Some(arr) = v.get("layers").and_then(Value::as_array) {
+                                for (layer, lv) in g.layers.iter_mut().zip(arr.iter()) {
+                                    if let Some(off) = lv
+                                        .get("offset")
+                                        .and_then(Value::as_f64)
+                                        .filter(|n| n.is_finite() && *n != 0.0)
+                                    {
+                                        crate::metrics::set_drawing_offset(layer, off);
+                                    }
+                                }
+                            }
                             glyphs.push(g);
                         } else {
                             all_ok = false;

@@ -2215,7 +2215,16 @@ fn validate_layer_json_for_native_cache(
         }
     }
     match serde_path_to_error::deserialize::<_, babelfont::Layer>(layer_json) {
-        Ok(layer) => Ok(layer),
+        Ok(mut layer) => {
+            if let Some(off) = layer_json
+                .get("offset")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v != 0.0)
+            {
+                counterpunch_core::metrics::set_drawing_offset(&mut layer, off);
+            }
+            Ok(layer)
+        }
         Err(path_error) => {
             let shapes_dump = layer_json
                 .get("shapes")
@@ -2263,7 +2272,10 @@ fn validate_glyph_json_for_native_cache(
         }
     }
     match serde_path_to_error::deserialize::<_, babelfont::Glyph>(glyph_json) {
-        Ok(glyph) => Ok(glyph),
+        Ok(mut glyph) => {
+            preserve_layer_offsets_into_glyph(&mut glyph, glyph_json);
+            Ok(glyph)
+        }
         Err(path_error) => Err(format!(
             "Glyph deserialization error for {}: {}; path {}: {}",
             glyph_name,
@@ -11782,20 +11794,18 @@ pub fn store_font(babelfont_json: &str) -> Result<(), JsValue> {
     // error-path glyph name diagnostics).
     clear_caches_before_store_font();
     let _parse_span = PerfSpan::start("store_font.parse_json");
-    let mut de = serde_json::Deserializer::from_str(babelfont_json);
-    match serde_path_to_error::deserialize::<_, babelfont::Font>(&mut de) {
-        Ok(font) => {
+    if !babelfont_json.contains("\"offset\"") {
+        let mut de = serde_json::Deserializer::from_str(babelfont_json);
+        if let Ok(font) = serde_path_to_error::deserialize::<_, babelfont::Font>(&mut de) {
             drop(_parse_span);
             finish_store_font(font);
-            Ok(())
-        }
-        Err(_) => {
-            let json_value: serde_json::Value = serde_json::from_str(babelfont_json)
-                .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
-            drop(_parse_span);
-            store_font_from_value(json_value)
+            return Ok(());
         }
     }
+    let json_value: serde_json::Value = serde_json::from_str(babelfont_json)
+        .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
+    drop(_parse_span);
+    store_font_from_value(json_value)
 }
 
 /// Seed the Rust Y.Doc from a full Yjs binary state (v1 encoding) without
