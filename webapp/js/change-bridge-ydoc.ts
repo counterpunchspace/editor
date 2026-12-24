@@ -548,6 +548,37 @@ export const fillGlyphYMap = (g: R, m: M): void => {
         'glyph creation'
     );
 };
+export const fillGlyphYMapFromRustDoc = (
+    docHandle: number,
+    glyphIndex: number,
+    glyphRootMap: M
+): { id: string; name: string } | null => {
+    if (!hasDoc(glyphRootMap)) return null;
+    const backend = b();
+    if (typeof backend.yrs_map_fill_glyph_from_doc_store !== 'function')
+        return null;
+    const raw = mTxn(
+        glyphRootMap,
+        (h, r) =>
+            backend.yrs_map_fill_glyph_from_doc_store!(
+                docHandle,
+                glyphIndex,
+                h,
+                r
+            ),
+        'glyph creation'
+    );
+    if (typeof raw !== 'string' || raw.length === 0) return null;
+    const parsed = P(raw) as { id?: unknown; name?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const id = typeof parsed.id === 'string' ? parsed.id : '';
+    if (!id) return null;
+    const name =
+        typeof parsed.name === 'string' && parsed.name.length > 0
+            ? parsed.name
+            : id;
+    return { id, name };
+};
 export const jsonToCoreFontMap = (j: R, m: M): void => {
     withDocMap(m, (h, r) => b().yrs_map_json_to_core_font(h, r, J(j)), true);
 };

@@ -1453,16 +1453,19 @@ class FontManager {
     private _lastDerivedTextSubset: {
         fontModel: unknown;
         topologyVersion: number;
+        modelTopologyVersion: number;
         text: string;
         glyphs: string[];
     } | null = null;
     private deriveCachedSubsetGlyphsFromText(text: string): string[] {
         const fontModel = this.currentFont?.fontModel ?? null;
+        const modelTopologyVersion = fontModel?.topologyVersion ?? -1;
         const cached = this._lastDerivedTextSubset;
         if (
             cached &&
             cached.fontModel === fontModel &&
             cached.topologyVersion === this._sparseTopologyVersion &&
+            cached.modelTopologyVersion === modelTopologyVersion &&
             cached.text === text
         ) {
             return [...cached.glyphs];
@@ -1471,6 +1474,7 @@ class FontManager {
         this._lastDerivedTextSubset = {
             fontModel,
             topologyVersion: this._sparseTopologyVersion,
+            modelTopologyVersion,
             text,
             glyphs: [...glyphs]
         };
@@ -7887,15 +7891,29 @@ class FontManager {
         // the drag (an automatically aligned Ä, say) can hold live model
         // arrays that cannot be copied to another window. postMessage then
         // fails, and linked windows would never see the drag.
+        // PM-25: Deduplicate snapshots by reference so `overlay` and `model`
+        // share one plain clone when referencing the same RustDoc Proxy.
+        const clonedByRef = new Map<object, unknown>();
+        const cloneShared = <T>(value: T): T => {
+            if (value !== null && typeof value === 'object') {
+                if (clonedByRef.has(value)) {
+                    return clonedByRef.get(value) as T;
+                }
+                const cloned = cloneJsonValue(value);
+                clonedByRef.set(value, cloned);
+                return cloned;
+            }
+            return cloneJsonValue(value);
+        };
         sync.queueLivePreview({
             overlay: staged.map((update) => ({
                 glyphName: update.glyphName,
                 layerId: update.layerId,
-                layerData: cloneJsonValue(update.layerData)
+                layerData: cloneShared(update.layerData)
             })),
             model: model.map((record) => ({
                 ...record,
-                layerData: cloneJsonValue(record.layerData)
+                layerData: cloneShared(record.layerData)
             })),
             compile
         });

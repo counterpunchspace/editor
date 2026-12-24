@@ -11460,6 +11460,26 @@ function remapFlatKerningPairKeysIfChanged(
     currentKerning: unknown,
     replaceName: (name: string) => string
 ): Record<string, number> | null {
+    if (!currentKerning || typeof currentKerning !== 'object') return null;
+    // PM-26: Pre-scan keys via `Object.keys` before snapshotting a RustDoc
+    // Proxy so stations with 0 matching pairs skip parsing the whole table.
+    const rawKeys = Object.keys(currentKerning as Record<string, unknown>);
+    if (rawKeys.length === 0) return null;
+    let hasMatchingKey = false;
+    for (const pair of rawKeys) {
+        const separator = pair.indexOf(':');
+        if (separator < 0) {
+            hasMatchingKey = true;
+            break;
+        }
+        const left = pair.slice(0, separator);
+        const right = pair.slice(separator + 1);
+        if (replaceName(left) !== left || replaceName(right) !== right) {
+            hasMatchingKey = true;
+            break;
+        }
+    }
+    if (!hasMatchingKey) return null;
     const plainKerning = snapshotIfRustProxy(currentKerning);
     if (!plainKerning || typeof plainKerning !== 'object') return null;
     const entries = Object.entries(plainKerning as Record<string, unknown>);
@@ -11498,6 +11518,27 @@ function filterKerningMapIfChanged(
     removedLeftKeys: ReadonlySet<string>,
     removedRightKeys: ReadonlySet<string>
 ): Record<string, number> | null {
+    if (!currentKerning || typeof currentKerning !== 'object') return null;
+    // PM-26: Pre-scan keys via `Object.keys` before snapshotting a RustDoc
+    // Proxy so stations with 0 matching pairs skip parsing the whole table.
+    const rawKeys = Object.keys(currentKerning as Record<string, unknown>);
+    if (rawKeys.length === 0) return null;
+    let hasMatchingKey = false;
+    for (const pair of rawKeys) {
+        const separator = pair.indexOf(':');
+        if (separator < 0) {
+            hasMatchingKey = true;
+            break;
+        }
+        if (
+            removedLeftKeys.has(pair.slice(0, separator)) ||
+            removedRightKeys.has(pair.slice(separator + 1))
+        ) {
+            hasMatchingKey = true;
+            break;
+        }
+    }
+    if (!hasMatchingKey) return null;
     const plainKerning = snapshotIfRustProxy(currentKerning);
     if (!plainKerning || typeof plainKerning !== 'object') return null;
     const entries = Object.entries(plainKerning as Record<string, unknown>);
@@ -13338,7 +13379,8 @@ export class Font extends ModelBase {
                 );
                 this._rewriteFeaturesCode(
                     replaceFeatureCode,
-                    replaceFeatureCode
+                    replaceFeatureCode,
+                    Array.from(renames, ([oldName]) => oldName)
                 );
                 const docGlyphs = this._doc().glyphs;
                 const matchedRenames: Array<{
@@ -13404,9 +13446,53 @@ export class Font extends ModelBase {
     }
     private _rewriteFeaturesCode(
         rewriteClassCode: (code: string) => string,
-        rewriteFeatureCode: (code: string) => string
+        rewriteFeatureCode: (code: string) => string,
+        targetGlyphNames?: Iterable<string>
     ): void {
-        const raw = snapshotIfRustProxy(this._doc().features);
+        const rawFeaturesProxy = this._doc().features;
+        if (!rawFeaturesProxy || typeof rawFeaturesProxy !== 'object') return;
+        // PM-26: Short-circuit empty features or RustDoc-backed features whose
+        // raw JSON mentions none of the target glyph names before snapshotting.
+        const rustHandle = getRustDocHandle(rawFeaturesProxy);
+        if (rustHandle !== null) {
+            if (Object.keys(rawFeaturesProxy as object).length === 0) return;
+            if (targetGlyphNames) {
+                const backend = getRustDocBackend();
+                if (typeof backend?.doc_get_path_json === 'function') {
+                    const path = getRustDocPath(rawFeaturesProxy) ?? [
+                        'features'
+                    ];
+                    const rawJson = backend.doc_get_path_json(
+                        rustHandle,
+                        JSON.stringify(path)
+                    );
+                    if (!rawJson || rawJson === 'null' || rawJson === '{}')
+                        return;
+                    let anyMentioned = false;
+                    for (const name of targetGlyphNames) {
+                        if (name && rawJson.includes(name)) {
+                            anyMentioned = true;
+                            break;
+                        }
+                    }
+                    if (!anyMentioned) return;
+                }
+            }
+        } else {
+            const plain = rawFeaturesProxy as {
+                classes?: Record<string, unknown>;
+                features?: unknown[];
+                prefixes?: Record<string, unknown>;
+            };
+            const hasClasses =
+                !!plain.classes && Object.keys(plain.classes).length > 0;
+            const hasFeatures =
+                Array.isArray(plain.features) && plain.features.length > 0;
+            const hasPrefixes =
+                !!plain.prefixes && Object.keys(plain.prefixes).length > 0;
+            if (!hasClasses && !hasFeatures && !hasPrefixes) return;
+        }
+        const raw = snapshotIfRustProxy(rawFeaturesProxy);
         if (!raw) return;
         const visit = (
             f: typeof raw,
@@ -15207,6 +15293,30 @@ export class Font extends ModelBase {
                     removedRight: ReadonlySet<string>
                 ): void => {
                     const rawMap = (station as Unsafe).data?.[prop];
+                    if (!rawMap || typeof rawMap !== 'object') return;
+                    // PM-26: Pre-scan keys via `Object.keys` before snapshotting
+                    // a RustDoc Proxy so stations with 0 matching pairs skip
+                    // parsing the whole kerning table.
+                    const rawKeys = Object.keys(
+                        rawMap as Record<string, unknown>
+                    );
+                    if (rawKeys.length === 0) return;
+                    let hasMatchingKey = false;
+                    for (const pair of rawKeys) {
+                        const separator = pair.indexOf(':');
+                        if (separator < 0) {
+                            hasMatchingKey = true;
+                            break;
+                        }
+                        if (
+                            removedLeft.has(pair.slice(0, separator)) ||
+                            removedRight.has(pair.slice(separator + 1))
+                        ) {
+                            hasMatchingKey = true;
+                            break;
+                        }
+                    }
+                    if (!hasMatchingKey) return;
                     const plainKerning = snapshotIfRustProxy(rawMap);
                     if (!plainKerning || typeof plainKerning !== 'object')
                         return;
@@ -15325,7 +15435,8 @@ export class Font extends ModelBase {
                             commentOutFeatureLinesReferencingDeletedGlyphs(
                                 code,
                                 deletedNames
-                            )
+                            ),
+                        deletedNames
                     );
                 }
                 // PM-250: Snapshot & splice only the deleted glyphs instead of

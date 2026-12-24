@@ -217,6 +217,10 @@ export function shouldInvalidateLayoutClosureForCommittedEntries(
             // formulas. It does not add/remove glyphs from the closed set, so
             // clearing SUBSET_JSON_CACHE would race later editing compiles.
             if (isSidebearingKeyMetadataPath(path)) continue;
+            // CW-22: Pure codepoint edits update cmap only and do not alter
+            // the transitive glyph layout closure.
+            if (path.endsWith('.codepoints') || path.endsWith(':codepoints'))
+                continue;
             // PM-332 / PM-343: Pure glyph-root add/remove without component
             // references cannot expand the transitive closure of any existing
             // subset (features edits hit line 213; Rust checks subset/topology/FEA

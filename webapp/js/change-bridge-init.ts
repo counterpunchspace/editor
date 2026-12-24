@@ -4014,10 +4014,21 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     documentId.startsWith('glyph:')
                 )
                     batch.lastGlyphDocumentId = documentId;
+                const isCacheNeutralShard =
+                    isGlyphRevisionOnly ||
+                    documentId === FONT_DEPS_DOCUMENT_ID ||
+                    (typeof documentId === 'string' &&
+                        catalogBucketOfDocument(documentId) !== null);
                 for (const glyphName of changedGlyphs)
                     batch.changedGlyphs.add(glyphName);
-                for (const hint of nonGlyphChangeHints)
-                    batch.nonGlyphChangeHints.add(hint);
+                // CW-22: Cache-neutral shards (e.g. `catalog:*`, `font-deps`,
+                // revision-only) must not pollute `batch.nonGlyphChangeHints`,
+                // which would otherwise force `metaChanged = true` and bypass
+                // `splice_cmap_into_ttf` on codepoint edits.
+                if (!isCacheNeutralShard) {
+                    for (const hint of nonGlyphChangeHints)
+                        batch.nonGlyphChangeHints.add(hint);
+                }
                 for (const target of drawingTargets) {
                     batch.drawingTargets.set(
                         `${target.glyphName}\0${target.layerId}`,
@@ -4028,11 +4039,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     batch.glyphRenames.push(...glyphRenames);
                 if (invalidateLayoutClosure)
                     batch.invalidateLayoutClosure = true;
-                const isCacheNeutralShard =
-                    isGlyphRevisionOnly ||
-                    documentId === FONT_DEPS_DOCUMENT_ID ||
-                    (typeof documentId === 'string' &&
-                        catalogBucketOfDocument(documentId) !== null);
                 const isGlyphOrderOnlyShard =
                     changedGlyphs.length > 0 &&
                     glyphRenames.length === 0 &&

@@ -2413,6 +2413,10 @@ pub fn ydoc_hydrate_cloud_glyphs_batch(handle: u32, packed: &[u8]) -> Result<Str
     DOC_STORE.with(|cell| -> Result<(), JsValue> {
         let mut store = cell.borrow_mut();
         let mut doc_opt = store.get_mut(handle);
+        let station_names = doc_opt
+            .as_deref()
+            .map(counterpunch_core::doc_store::RustDoc::station_name_by_id)
+            .unwrap_or_default();
 
         for _ in 0..count {
             if pos + 4 > packed.len() {
@@ -2437,8 +2441,12 @@ pub fn ydoc_hydrate_cloud_glyphs_batch(handle: u32, packed: &[u8]) -> Result<Str
 
             match counterpunch_core::ydoc::decode_cloud_glyph_shard_for_hydrate(&glyph_id, bytes) {
                 Ok(hydrated) => {
-                    if let Some(glyph_json) = hydrated.glyph_json {
+                    if let Some(mut glyph_json) = hydrated.glyph_json {
                         if let Some(doc) = doc_opt.as_deref_mut() {
+                            counterpunch_core::doc_store::canonicalize_glyph_value(
+                                &mut glyph_json,
+                                &station_names,
+                            );
                             doc.upsert_glyph(glyph_json);
                             upserted_any = true;
                         }
@@ -2471,18 +2479,33 @@ pub fn ydoc_hydrate_cloud_glyphs_batch(handle: u32, packed: &[u8]) -> Result<Str
     to_json_js(&results)
 }
 
+/// CT-18a: Canonicalize all drawings in `DOC_STORE[doc_handle]` in-place:
+/// strips `isInterpolated: false` (top-level / `format_specific`) and strips
+/// redundant default-station `drawing.name` (empty or matching station name).
+/// Returns `true` if any drawing was modified.
+#[wasm_bindgen]
+pub fn doc_canonicalize_drawings(doc_handle: u32) -> Result<bool, JsValue> {
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let doc = store
+            .get_mut(doc_handle)
+            .ok_or_else(|| JsValue::from_str(&format!("DocHandle {doc_handle} not found")))?;
+        Ok(doc.canonicalize_drawings())
+    })
+}
+
 /// Build a canonical Room Layout 2 seed document set directly from `DOC_STORE[handle]`
-/// via streaming `counterpunch_core::ydoc::encode_seed_shards_from_font_json`,
+/// via streaming `counterpunch_core::ydoc::encode_seed_shards_from_rust_doc`,
 /// returning packed `[count: u32 LE, (idLen: u32 LE, idUtf8, bytesLen: u32 LE, bytes)...]`.
 #[wasm_bindgen]
 pub fn ydoc_seed_document_set_from_rust_doc(handle: u32) -> Result<Vec<u8>, JsValue> {
-    let raw_json = doc_to_json_str(handle).map_err(err_to_js)?;
-    let mut font_val: serde_json::Value = from_json_js(&raw_json)?;
-    drop(raw_json);
-    let shards =
-        counterpunch_core::ydoc::encode_seed_shards_from_font_json(&mut font_val, None)
-            .map_err(err_to_js)?;
-    drop(font_val);
+    let shards = DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let doc = store
+            .get(handle)
+            .ok_or_else(|| JsValue::from_str(&format!("DocHandle {handle} not found")))?;
+        counterpunch_core::ydoc::encode_seed_shards_from_rust_doc(doc, None).map_err(err_to_js)
+    })?;
     Ok(pack_hydrated_glyph_shards(shards))
 }
 
@@ -2623,6 +2646,54 @@ pub fn harfrust_set_variations(font_id: u32, variations_json: &str) -> Result<()
         guard.insert(font_id, updated);
     }
     Ok(())
+}
+
+fn harfrust_set_variations_typed_inner(
+    font_id: u32,
+    tags_packed: &[u32],
+    values: &[f32],
+) -> Result<(), String> {
+    if tags_packed.len() != values.len() {
+        return Err("tags_packed and values must have equal length".to_string());
+    }
+    let existing = {
+        let guard = lock_hf();
+        guard.get(&font_id).map(Arc::clone)
+    };
+    let Some(existing) = existing else {
+        return Err(format!("harfrust font {font_id} not found"));
+    };
+    let mut vars: Vec<([u8; 4], f32)> = Vec::with_capacity(tags_packed.len());
+    for (&tag_u32, &val) in tags_packed.iter().zip(values.iter()) {
+        let bytes = tag_u32.to_be_bytes();
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(format!("Invalid UTF-8 axis tag 0x{tag_u32:08x}"));
+        }
+        vars.push((bytes, val));
+    }
+    vars.sort_by_key(|(b, _)| *b);
+    let var_refs: Vec<(&str, f32)> = vars
+        .iter()
+        .map(|(b, v)| (std::str::from_utf8(b).unwrap(), *v))
+        .collect();
+    let updated = Arc::new(existing.with_variations(&var_refs));
+    let mut guard = lock_hf();
+    if guard.contains_key(&font_id) {
+        guard.insert(font_id, updated);
+    }
+    Ok(())
+}
+
+/// CW-23: Set OpenType variation coordinates on a `harfrust` font using packed
+/// 4-byte big-endian ASCII axis tags and `f32` values (zero JSON or `HashMap`
+/// allocation).
+#[wasm_bindgen]
+pub fn harfrust_set_variations_typed(
+    font_id: u32,
+    tags_packed: &[u32],
+    values: &[f32],
+) -> Result<(), JsValue> {
+    harfrust_set_variations_typed_inner(font_id, tags_packed, values).map_err(err_to_js)
 }
 
 /// Shape `text` using the cached `harfrust` font and return a packed `Int32Array`
@@ -4067,6 +4138,123 @@ pub fn yrs_map_fill_glyph(handle: u32, map_id: u32, glyph_json: String) -> Resul
     with_yrs_map_mut(handle, map_id, |txn, m| {
         counterpunch_core::ydoc_write::fill_glyph_ymap(txn, m, &val).map_err(err_to_js)
     })
+}
+
+fn sanitize_glyph_empty_reference_components(glyph: &mut serde_json::Value) {
+    let Some(layers) = glyph
+        .as_object_mut()
+        .and_then(|o| o.get_mut("layers"))
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for layer in layers {
+        let Some(shapes) = layer
+            .as_object_mut()
+            .and_then(|lo| lo.get_mut("shapes"))
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        shapes.retain(|raw_shape| {
+            let Some(shape) = raw_shape.as_object() else {
+                return true;
+            };
+            if let Some(inner_component) = shape
+                .get("Component")
+                .and_then(serde_json::Value::as_object)
+            {
+                return inner_component
+                    .get("reference")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+            }
+            let is_path = shape
+                .get("nodes")
+                .is_some_and(serde_json::Value::is_array)
+                || shape
+                    .get("Path")
+                    .is_some_and(serde_json::Value::is_object);
+            if !is_path && shape.contains_key("reference") {
+                return shape
+                    .get("reference")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+            }
+            true
+        });
+    }
+}
+
+/// CT-17a: Populate a glyph `YrsMap` directly from `DOC_STORE[doc_handle].glyphs[glyph_index]`
+/// without UTF-8 JSON stringification: strips empty-reference components, ensures a
+/// stable `id` (persisting back to `DOC_STORE` if absent), clears `m`, runs
+/// `ydoc_write::fill_glyph_ymap`, ensures `layers` YMap exists, and returns
+/// `{"id": ..., "name": ...}`.
+#[wasm_bindgen]
+pub fn yrs_map_fill_glyph_from_doc_store(
+    doc_handle: u32,
+    glyph_index: u32,
+    yrs_handle: u32,
+    map_id: u32,
+) -> Result<String, JsValue> {
+    let (mut val, glyph_id, glyph_name) = DOC_STORE.with(|cell| -> Result<_, JsValue> {
+        let mut store = cell.borrow_mut();
+        let doc = store
+            .get_mut(doc_handle)
+            .ok_or_else(|| JsValue::from_str(&format!("DocHandle {doc_handle} not found")))?;
+        let idx = glyph_index as usize;
+        let slot = doc
+            .glyphs
+            .get_mut(idx)
+            .ok_or_else(|| JsValue::from_str(&format!("Glyph index {idx} out of bounds")))?;
+        let gid = match slot.id().filter(|s| !s.is_empty()) {
+            Some(existing) => existing.to_string(),
+            None => {
+                let new_id = counterpunch_core::handles::generate_stable_id();
+                slot.set_id(new_id.clone());
+                doc.revision += 1;
+                new_id
+            }
+        };
+        let mut val = slot.to_value();
+        if let Some(obj) = val.as_object_mut() {
+            if !obj
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                obj.insert("id".to_string(), serde_json::Value::String(gid.clone()));
+            }
+        }
+        let name = val
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| gid.clone());
+        Ok((val, gid, name))
+    })?;
+
+    sanitize_glyph_empty_reference_components(&mut val);
+
+    with_yrs_map_mut(yrs_handle, map_id, |txn, m| {
+        use yrs::{Any, Map, MapPrelim};
+        let existing_keys: Vec<String> = m.keys(txn).map(str::to_string).collect();
+        for k in existing_keys {
+            m.remove(txn, k.as_str());
+        }
+        counterpunch_core::ydoc_write::fill_glyph_ymap(txn, m, &val).map_err(err_to_js)?;
+        if m.get(txn, "layers").is_none() {
+            m.insert(txn, "layers", MapPrelim::<Any>::new());
+        }
+        Ok(())
+    })?;
+
+    to_json_js(&serde_json::json!({
+        "id": glyph_id,
+        "name": glyph_name,
+    }))
 }
 
 /// Populate a font-core `YrsMap` from Babelfont Font JSON (`jsonToCoreFontMap`).
@@ -8343,5 +8531,423 @@ mod ct4_yrs_ref_tests {
         assert!(doc_close(doc_updated));
         assert!(yrs_doc_destroy(yrs_fast));
         assert!(yrs_doc_destroy(yrs_ref));
+    }
+
+    #[test]
+    fn ydoc_seed_document_set_from_rust_doc_matches_json_seed_parity() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "axes": [
+                { "tag": "wght", "name": { "dflt": "Weight" }, "min": 400, "default": 400, "max": 700 }
+            ],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": { "dflt": "Regular" },
+                    "location": { "wght": 400 },
+                    "metrics": {},
+                    "guides": [],
+                    "kerning": { "A:V": -50 }
+                }
+            ],
+            "features": { "classes": {}, "prefixes": {}, "features": [], "include_paths": [] },
+            "glyphs": [
+                {
+                    "id": "gid-a",
+                    "name": "A",
+                    "category": "Base",
+                    "codepoints": [65],
+                    "exported": true,
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 600,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": [
+                                {
+                                    "id": "p1",
+                                    "closed": true,
+                                    "nodes": [
+                                        { "id": "n1", "x": 0.0, "y": 0.0, "nodetype": "Line", "smooth": false },
+                                        { "id": "n2", "x": 300.0, "y": 700.0, "nodetype": "Line", "smooth": false },
+                                        { "id": "n3", "x": 600.0, "y": 0.0, "nodetype": "Line", "smooth": false }
+                                    ]
+                                }
+                            ],
+                            "anchors": [],
+                            "guides": []
+                        }
+                    ]
+                },
+                {
+                    "id": "gid-v",
+                    "name": "V",
+                    "category": "Base",
+                    "codepoints": [86],
+                    "exported": true,
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 600,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": [
+                                {
+                                    "id": "c1",
+                                    "reference": "A",
+                                    "transform": {
+                                        "translation": [0.0, 0.0],
+                                        "scale": [1.0, 1.0],
+                                        "rotation": 0.0,
+                                        "skew": [0.0, 0.0],
+                                        "order": "RestOfTheWorld"
+                                    }
+                                }
+                            ],
+                            "anchors": [],
+                            "guides": []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let handle = doc_open_json(font_json.to_string()).unwrap();
+        let packed = ydoc_seed_document_set_from_rust_doc(handle).unwrap();
+
+        // Unpack `[count: u32 LE, (idLen, idUtf8, bytesLen, bytes)...]`.
+        let count = u32::from_le_bytes(packed[0..4].try_into().unwrap()) as usize;
+        let mut pos = 4usize;
+        let mut streamed_shards: Vec<(String, Vec<u8>)> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id_len = u32::from_le_bytes(packed[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let id = std::str::from_utf8(&packed[pos..pos + id_len])
+                .unwrap()
+                .to_string();
+            pos += id_len;
+            let blen = u32::from_le_bytes(packed[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let bytes = packed[pos..pos + blen].to_vec();
+            pos += blen;
+            streamed_shards.push((id, bytes));
+        }
+        assert_eq!(pos, packed.len());
+
+        // Compare against reference `encode_seed_shards_from_font_json`.
+        let raw_json = doc_to_json_str(handle).unwrap();
+        let mut ref_val: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        let ref_shards =
+            counterpunch_core::ydoc::encode_seed_shards_from_font_json(&mut ref_val, None).unwrap();
+
+        let streamed_ids: Vec<&str> = streamed_shards.iter().map(|(k, _)| k.as_str()).collect();
+        let ref_ids: Vec<&str> = ref_shards.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(streamed_ids, ref_ids);
+
+        // Hydrate both shard sets through `CloudRoomState::from_document_set` and assert identical fonts.
+        let streamed_refs: Vec<(&str, &[u8])> = streamed_shards
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        let ref_refs: Vec<(&str, &[u8])> = ref_shards
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        let (_s1, font1) =
+            counterpunch_core::ydoc::CloudRoomState::from_document_set(&streamed_refs).unwrap();
+        let (_s2, font2) =
+            counterpunch_core::ydoc::CloudRoomState::from_document_set(&ref_refs).unwrap();
+        assert_eq!(
+            serde_json::to_value(&font1).unwrap(),
+            serde_json::to_value(&font2).unwrap()
+        );
+
+        assert!(doc_close(handle));
+    }
+
+    #[test]
+    fn yrs_map_fill_glyph_from_doc_store_matches_yrs_map_fill_glyph_and_sanitizes() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{ "id": "M1", "name": { "dflt": "Regular" } }],
+            "glyphs": [
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "codepoints": [65],
+                    "exported": true,
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 600,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": [
+                                {
+                                    "id": "c-empty",
+                                    "reference": "   ",
+                                    "transform": {
+                                        "translation": [0.0, 0.0],
+                                        "scale": [1.0, 1.0],
+                                        "rotation": 0.0,
+                                        "skew": [0.0, 0.0],
+                                        "order": "RestOfTheWorld"
+                                    }
+                                },
+                                {
+                                    "id": "c-valid",
+                                    "reference": "B",
+                                    "transform": {
+                                        "translation": [10.0, 0.0],
+                                        "scale": [1.0, 1.0],
+                                        "rotation": 0.0,
+                                        "skew": [0.0, 0.0],
+                                        "order": "RestOfTheWorld"
+                                    }
+                                }
+                            ],
+                            "anchors": [],
+                            "guides": []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let doc_handle = doc_open_json(font_json.to_string()).unwrap();
+
+        let make_glyph_map = || -> (u32, u32) {
+            let h = yrs_doc_create(None, false);
+            let map_id = with_yrs_entry_mut(h, |entry| {
+                let gmap = entry.doc.get_or_insert_map("glyph");
+                {
+                    let mut txn = entry.doc.transact_mut();
+                    gmap.insert(&mut txn, "staleKey", "mustBeCleared");
+                }
+                Ok(entry.intern_map(gmap))
+            })
+            .unwrap();
+            (h, map_id)
+        };
+
+        let (yrs_fast, map_fast) = make_glyph_map();
+        let (yrs_ref, map_ref) = make_glyph_map();
+
+        let meta_raw =
+            yrs_map_fill_glyph_from_doc_store(doc_handle, 0, yrs_fast, map_fast).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+        let assigned_id = meta["id"].as_str().unwrap();
+        assert!(!assigned_id.is_empty());
+        assert_eq!(meta["name"].as_str(), Some("A"));
+
+        // Verify generated `id` was persisted back to DOC_STORE.
+        let persisted_id = DOC_STORE.with(|cell| {
+            cell.borrow()
+                .get(doc_handle)
+                .unwrap()
+                .glyphs[0]
+                .id()
+                .map(str::to_string)
+        });
+        assert_eq!(persisted_id.as_deref(), Some(assigned_id));
+
+        // Fill reference map via `yrs_map_fill_glyph` using sanitized glyph JSON with same id.
+        let mut ref_glyph = font_json["glyphs"][0].clone();
+        ref_glyph["id"] = serde_json::Value::String(assigned_id.to_string());
+        sanitize_glyph_empty_reference_components(&mut ref_glyph);
+        with_yrs_map_mut(yrs_ref, map_ref, |txn, m| {
+            m.remove(txn, "staleKey");
+            Ok(())
+        })
+        .unwrap();
+        yrs_map_fill_glyph(yrs_ref, map_ref, ref_glyph.to_string()).unwrap();
+
+        // Read both back and assert exact equality (and staleKey removed, empty-ref component dropped).
+        let read_back = |h: u32, mid: u32| -> serde_json::Value {
+            let (d, m) = clone_yrs_map(h, mid).unwrap();
+            let txn = d.transact();
+            assert!(m.get(&txn, "staleKey").is_none());
+            assert!(m.get(&txn, "layers").is_some());
+            let mut traces = Vec::new();
+            counterpunch_core::ydoc_read::from_yglyph_map(&txn, &m, &mut traces).unwrap()
+        };
+        let fast_val = read_back(yrs_fast, map_fast);
+        let ref_val = read_back(yrs_ref, map_ref);
+        assert_eq!(fast_val, ref_val);
+        assert_eq!(fast_val["layers"][0]["shapes"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fast_val["layers"][0]["shapes"][0]["reference"].as_str(),
+            Some("B")
+        );
+
+        assert!(doc_close(doc_handle));
+        assert!(yrs_doc_destroy(yrs_fast));
+        assert!(yrs_doc_destroy(yrs_ref));
+    }
+
+    #[test]
+    fn doc_canonicalize_drawings_and_cloud_hydrate_canonicalize() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [
+                { "id": "M1", "name": { "dflt": "Regular" } }
+            ],
+            "glyphOrder": ["A", "B"],
+            "glyphs": [
+                {
+                    "id": "gid-a",
+                    "name": "A",
+                    "category": "Base",
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "name": "Regular",
+                            "width": 600,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": [],
+                            "format_specific": { "isInterpolated": false }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let handle = doc_open_json(font_json.to_string()).unwrap();
+        assert!(doc_canonicalize_drawings(handle).unwrap());
+        assert!(!doc_canonicalize_drawings(handle).unwrap());
+
+        let a_after = DOC_STORE.with(|cell| cell.borrow().get(handle).unwrap().glyphs[0].to_value());
+        assert!(a_after["layers"][0].get("name").is_none());
+        assert!(a_after["layers"][0]["format_specific"]
+            .get("isInterpolated")
+            .is_none());
+
+        // Also verify `ydoc_hydrate_cloud_glyphs_batch` canonicalizes hydrated glyphs automatically.
+        let gdoc = yrs::Doc::new();
+        {
+            let gmap = gdoc.get_or_insert_map("glyph");
+            let mut txn = gdoc.transact_mut();
+            let b_json = serde_json::json!({
+                "id": "gid-b",
+                "name": "B",
+                "category": "Base",
+                "layers": [
+                    {
+                        "id": "M1",
+                        "name": "Regular",
+                        "width": 550,
+                        "master": { "type": "DefaultForMaster", "master": "M1" },
+                        "shapes": [],
+                        "format_specific": { "isInterpolated": false }
+                    }
+                ]
+            });
+            counterpunch_core::ydoc_write::fill_glyph_ymap(&mut txn, &gmap, &b_json).unwrap();
+        }
+        let update_bytes = {
+            use yrs::ReadTxn;
+            gdoc.transact()
+                .encode_state_as_update_v1(&yrs::StateVector::default())
+        };
+        let packed = pack_hydrated_glyph_shards(vec![("gid-b".to_string(), update_bytes)]);
+        let res_str = ydoc_hydrate_cloud_glyphs_batch(handle, &packed).unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res[0]["ok"], serde_json::json!(true));
+
+        let b_after = DOC_STORE.with(|cell| {
+            let store = cell.borrow();
+            let doc = store.get(handle).unwrap();
+            let idx = *doc.glyph_index.get("B").unwrap();
+            doc.glyphs[idx].to_value()
+        });
+        assert!(b_after["layers"][0].get("name").is_none());
+        assert!(b_after["layers"][0]
+            .get("format_specific")
+            .and_then(|fs| fs.get("isInterpolated"))
+            .is_none());
+        // Already canonicalized on hydrate -> `doc_canonicalize_drawings` is a no-op.
+        assert!(!doc_canonicalize_drawings(handle).unwrap());
+
+        assert!(doc_close(handle));
+    }
+
+    #[test]
+    fn harfrust_set_variations_typed_matches_json_api() {
+        let vf_json = serde_json::json!({
+            "upm": 1000,
+            "axes": [
+                { "tag": "wght", "name": { "dflt": "Weight" }, "min": 400, "default": 400, "max": 700 }
+            ],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": { "dflt": "Regular" },
+                    "location": { "wght": 400 },
+                    "metrics": { "Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500 },
+                    "guides": [],
+                    "kerning": {}
+                },
+                {
+                    "id": "M2",
+                    "name": { "dflt": "Bold" },
+                    "location": { "wght": 700 },
+                    "metrics": { "Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500 },
+                    "guides": [],
+                    "kerning": {}
+                }
+            ],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        { "id": "M1", "width": 500, "master": { "type": "DefaultForMaster", "master": "M1" }, "shapes": [] },
+                        { "id": "M2", "width": 500, "master": { "type": "DefaultForMaster", "master": "M2" }, "shapes": [] }
+                    ]
+                },
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "codepoints": [65],
+                    "exported": true,
+                    "layers": [
+                        { "id": "M1", "width": 500, "master": { "type": "DefaultForMaster", "master": "M1" }, "shapes": [] },
+                        { "id": "M2", "width": 700, "master": { "type": "DefaultForMaster", "master": "M2" }, "shapes": [] }
+                    ]
+                }
+            ]
+        });
+
+        let doc_handle = doc_open_json(vf_json.to_string()).unwrap();
+        let ttf_bytes = doc_compile(doc_handle, r#"{"skip_features":true}"#).unwrap();
+        let hf_json = harfrust_create_font(ttf_bytes.clone()).unwrap();
+        let hf_typed = harfrust_create_font(ttf_bytes).unwrap();
+
+        let wght_tag = u32::from_be_bytes(*b"wght");
+
+        // Mismatched lengths, invalid UTF-8 tag, and unknown font ID rejected.
+        assert!(harfrust_set_variations_typed_inner(hf_typed, &[wght_tag], &[]).is_err());
+        assert!(harfrust_set_variations_typed_inner(hf_typed, &[0xFFFF_FFFF], &[400.0]).is_err());
+        assert!(harfrust_set_variations_typed_inner(999_999, &[wght_tag], &[400.0]).is_err());
+
+        // Set wght=700 via both APIs and compare shaped advances.
+        harfrust_set_variations(hf_json, r#"{"wght":700}"#).unwrap();
+        harfrust_set_variations_typed(hf_typed, &[wght_tag], &[700.0]).unwrap();
+        let shaped_json = harfrust_shape(hf_json, "A", "", "ltr", "", "").unwrap();
+        let shaped_typed = harfrust_shape(hf_typed, "A", "", "ltr", "", "").unwrap();
+        assert_eq!(shaped_typed, shaped_json);
+        assert_eq!(shaped_typed[2], 700); // x_advance at Bold
+
+        // Set wght=550 (midpoint) via both APIs.
+        harfrust_set_variations(hf_json, r#"{"wght":550}"#).unwrap();
+        harfrust_set_variations_typed(hf_typed, &[wght_tag], &[550.0]).unwrap();
+        let shaped_mid_json = harfrust_shape(hf_json, "A", "", "ltr", "", "").unwrap();
+        let shaped_mid_typed = harfrust_shape(hf_typed, "A", "", "ltr", "", "").unwrap();
+        assert_eq!(shaped_mid_typed, shaped_mid_json);
+        assert_eq!(shaped_mid_typed[2], 600); // interpolated x_advance
+
+        harfrust_destroy_font(hf_json);
+        harfrust_destroy_font(hf_typed);
+        assert!(doc_close(doc_handle));
     }
 }

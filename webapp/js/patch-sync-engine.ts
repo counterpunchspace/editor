@@ -54,6 +54,7 @@ import { rebasePythonExecutionBaseline } from './python-execution-baseline';
 import {
     jsonToCoreFontMap,
     fillGlyphYMap,
+    fillGlyphYMapFromRustDoc,
     fromYDrawing,
     fromYType,
     toYType,
@@ -223,7 +224,8 @@ import {
     CLOUD_PLUGIN_OWNED_KEY,
     CORE_CODEPOINT_INDEX_KEY,
     CORE_GLYPH_CATALOG_KEY,
-    type CloudOwnedFontData
+    type CloudOwnedFontData,
+    type GlyphCatalogEntry
 } from './filesystem-plugins/cloud-glyph-catalog';
 import {
     buildFontDepsForGlyphWithIndex,
@@ -7827,10 +7829,13 @@ export class PatchSyncEngine {
      * tombstone, written later, says it is gone. Drop a tombstoned glyph
      * glyphOrder no longer lists; one an undo restored is back in the order.
      */
-    private _dropTombstonedGlyphsMissingFromOrder(): boolean {
+    private _dropTombstonedGlyphsMissingFromOrder(
+        preParsedCatalog?: Record<string, GlyphCatalogEntry> | null
+    ): boolean {
         const fontRecord = this._docView() as Record<string, unknown> | null;
         if (!fontRecord || !Array.isArray(fontRecord.glyphs)) return false;
-        const catalog = catalogFromCoreJson(fontRecord)?.glyphCatalog;
+        const catalog =
+            preParsedCatalog ?? catalogFromCoreJson(fontRecord)?.glyphCatalog;
         if (!catalog) return false;
         const glyphs = fontRecord.glyphs as Unsafe[];
         const droppedNames: string[] = [];
@@ -7854,11 +7859,14 @@ export class PatchSyncEngine {
         }
         return false;
     }
-    private _dropDeletedGlyphNamesFromIndex(): void {
+    private _dropDeletedGlyphNamesFromIndex(
+        preParsedCatalog?: Record<string, GlyphCatalogEntry> | null
+    ): void {
         if (!this._docView()) return;
-        const catalog = catalogFromCoreJson(
-            this._docView() as Record<string, unknown>
-        )?.glyphCatalog;
+        const catalog =
+            preParsedCatalog ??
+            catalogFromCoreJson(this._docView() as Record<string, unknown>)
+                ?.glyphCatalog;
         if (!catalog) return;
         for (const [glyphName, glyphId] of [...this._glyphIdByName]) {
             if (isCatalogTombstone(catalog, glyphId)) {
@@ -7900,14 +7908,17 @@ export class PatchSyncEngine {
      * A caught-up shard can be resident before its Y.Map has a name, so the
      * index falls back to the glyph id. The catalog already knows the name.
      */
-    private _aliasResidentGlyphNamesFromCatalog(): string[] {
+    private _aliasResidentGlyphNamesFromCatalog(
+        preParsedCatalog?: Record<string, GlyphCatalogEntry> | null
+    ): string[] {
         const aliased: string[] = [];
         if (!this._docView()) return aliased;
-        const owned = catalogFromCoreJson(
-            this._docView() as Record<string, unknown>
-        );
-        if (!owned) return aliased;
-        const queue = Object.values(owned.glyphCatalog);
+        const catalog =
+            preParsedCatalog ??
+            catalogFromCoreJson(this._docView() as Record<string, unknown>)
+                ?.glyphCatalog;
+        if (!catalog) return aliased;
+        const queue = Object.values(catalog);
         for (let i = 0; i < queue.length; i += 1) {
             const entry = queue[i];
             if (!entry?.glyphId || !entry.name || entry.deleted === true)
@@ -7926,7 +7937,7 @@ export class PatchSyncEngine {
             if (indexedName && indexedName !== entry.glyphId) continue;
             const previousId = this._glyphIdByName.get(entry.name);
             if (previousId && previousId !== entry.glyphId) {
-                const prevCatalogEntry = owned.glyphCatalog[previousId];
+                const prevCatalogEntry = catalog[previousId];
                 const prevDocName = this._liveGlyphDoc(previousId)
                     ?.getMap('glyph')
                     .get('name');
@@ -9134,27 +9145,76 @@ export class PatchSyncEngine {
             this._roomLayoutCache = undefined;
             if (isRustBackedInit) {
                 const backend = getRustDocBackend();
+                const hasDirectRustGlyphFill =
+                    typeof backend.yrs_map_fill_glyph_from_doc_store ===
+                    'function';
                 const glyphsProxy = Array.isArray(fontJson.glyphs)
                     ? (fontJson.glyphs as Array<Record<string, Unsafe>>)
                     : null;
                 for (let i = 0; i < rustGlyphCount; i += 1) {
-                    const rawGlyph = backend.doc_get_path_json(
-                        initDocHandle,
-                        `["glyphs",${i}]`
-                    );
-                    if (!rawGlyph) continue;
-                    const glyph = JSON.parse(rawGlyph) as Record<
-                        string,
-                        Unsafe
-                    >;
-                    sanitizeGlyphEmptyReferenceComponents(glyph);
-                    const hadId = typeof glyph.id === 'string' && glyph.id;
-                    const glyphId = ensureImmutableGlyphId(glyph);
-                    if (!hadId && glyphsProxy?.[i]) {
-                        glyphsProxy[i].id = glyphId;
+                    let filledDirect = false;
+                    if (hasDirectRustGlyphFill) {
+                        const doc = new Y.Doc({ gc: true });
+                        let filled: { id: string; name: string } | null = null;
+                        doc.transact(() => {
+                            const glyphMap = doc.getMap('glyph');
+                            filled = fillGlyphYMapFromRustDoc(
+                                initDocHandle,
+                                i,
+                                glyphMap
+                            );
+                            if (
+                                filled &&
+                                glyphMap.get('layers') === undefined
+                            ) {
+                                createGlyphDrawingsMap(glyphMap);
+                            }
+                        }, USER_EDIT_ORIGIN);
+                        if (filled) {
+                            const { id: glyphId, name } = filled as {
+                                id: string;
+                                name: string;
+                            };
+                            const docId = glyphDocumentId(glyphId);
+                            this._assertDocumentIdWritable(docId);
+                            const existingShard =
+                                this._glyphShards.get(glyphId);
+                            if (existingShard?.kind === 'live') {
+                                existingShard.doc.destroy();
+                            }
+                            this._setLiveGlyphShard(glyphId, doc);
+                            this._allocateResidencyToken(docId);
+                            this._bindDocUpdates(doc, docId);
+                            this._noteDocumentLoaded(docId);
+                            this._stateLoadedDocumentIds.add(docId);
+                            this._glyphIdByName.set(name, glyphId);
+                            this._glyphNameById.set(glyphId, name);
+                            this._retiredGlyphIdByName.delete(name);
+                            this._pendingDestroyedGlyphIds.delete(glyphId);
+                            filledDirect = true;
+                        } else {
+                            doc.destroy();
+                        }
                     }
-                    const name = String(glyph.name || glyphId);
-                    this._ensureGlyphDoc(glyphId, name, glyph);
+                    if (!filledDirect) {
+                        const rawGlyph = backend.doc_get_path_json(
+                            initDocHandle,
+                            `["glyphs",${i}]`
+                        );
+                        if (!rawGlyph) continue;
+                        const glyph = JSON.parse(rawGlyph) as Record<
+                            string,
+                            Unsafe
+                        >;
+                        sanitizeGlyphEmptyReferenceComponents(glyph);
+                        const hadId = typeof glyph.id === 'string' && glyph.id;
+                        const glyphId = ensureImmutableGlyphId(glyph);
+                        if (!hadId && glyphsProxy?.[i]) {
+                            glyphsProxy[i].id = glyphId;
+                        }
+                        const name = String(glyph.name || glyphId);
+                        this._ensureGlyphDoc(glyphId, name, glyph);
+                    }
                     if (
                         this._liveGlyphLruOrder.size >
                         PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
@@ -15410,23 +15470,23 @@ export class PatchSyncEngine {
         }
         let catalogMutatedGlyphs = false;
         if (key === CORE_GLYPH_CATALOG_KEY) {
-            if (this._dropTombstonedGlyphsMissingFromOrder())
+            const liveCatalog = catalogFromCoreJson({
+                [CORE_GLYPH_CATALOG_KEY]: value
+            })?.glyphCatalog;
+            if (this._dropTombstonedGlyphsMissingFromOrder(liveCatalog))
                 catalogMutatedGlyphs = true;
-            this._dropDeletedGlyphNamesFromIndex();
-            const aliasedNames = this._aliasResidentGlyphNamesFromCatalog();
+            this._dropDeletedGlyphNamesFromIndex(liveCatalog);
+            const aliasedNames =
+                this._aliasResidentGlyphNamesFromCatalog(liveCatalog);
             if (aliasedNames.length > 0) catalogMutatedGlyphs = true;
             if (options?.skipGlyphMaterialization !== true) {
                 const namesToMaterialize = new Set<string>(aliasedNames);
-                const liveCatalog =
-                    catalogFromCoreJson(fontRecord)?.glyphCatalog;
-                if (liveCatalog && Array.isArray(fontRecord.glyphs)) {
-                    const modeledIds = new Set<string>();
-                    for (const g of fontRecord.glyphs as Array<
-                        Record<string, unknown>
-                    >) {
-                        if (typeof g?.id === 'string' && g.id)
-                            modeledIds.add(g.id);
-                    }
+                const glyphs = Array.isArray(fontRecord.glyphs)
+                    ? (fontRecord.glyphs as Unsafe[])
+                    : null;
+                if (liveCatalog && glyphs) {
+                    this._ensureFontJsonGlyphIndex(glyphs);
+                    const modeledIds = this._docGlyphIndexById!;
                     for (const [name, id] of this._glyphIdByName) {
                         if (
                             !modeledIds.has(id) &&
@@ -15446,17 +15506,18 @@ export class PatchSyncEngine {
                 for (const materializeName of namesToMaterialize) {
                     const materializeId =
                         this._glyphIdByName.get(materializeName);
-                    const existingGlyph = Array.isArray(fontRecord.glyphs)
-                        ? (
-                              fontRecord.glyphs as Array<
-                                  Record<string, unknown>
-                              >
-                          ).find((g) => g?.name === materializeName)
-                        : undefined;
-                    if (
-                        materializeId &&
-                        (!existingGlyph || existingGlyph.id !== materializeId)
-                    ) {
+                    if (!materializeId) continue;
+                    const existingIdx = glyphs
+                        ? this._findFontJsonGlyphIndexByName(
+                              glyphs,
+                              materializeName
+                          )
+                        : -1;
+                    const existingGlyph =
+                        existingIdx >= 0
+                            ? (glyphs![existingIdx] as Record<string, unknown>)
+                            : undefined;
+                    if (!existingGlyph || existingGlyph.id !== materializeId) {
                         this._patchGlyphFromYDoc(materializeName);
                         catalogMutatedGlyphs = true;
                     }
@@ -21966,6 +22027,15 @@ export class PatchSyncEngine {
     private _canonicalizeFullStateRawFontJson(): void {
         const fontJson = this._docView() as Unsafe;
         if (!isPlainRecord(fontJson)) return;
+        const rustDocHandle = getRustDocHandle(fontJson);
+        const isRustDoc = rustDocHandle !== null;
+        if (isRustDoc) {
+            const backend = getRustDocBackend();
+            if (typeof backend.doc_canonicalize_drawings === 'function') {
+                backend.doc_canonicalize_drawings(rustDocHandle);
+                return;
+            }
+        }
         const stationNameById = new Map<string, string>();
         const stations = Array.isArray(fontJson.masters)
             ? (fontJson.masters as Unsafe[])
@@ -21990,7 +22060,6 @@ export class PatchSyncEngine {
             if (stationId && stationName)
                 stationNameById.set(stationId, stationName);
         }
-        const isRustDoc = getRustDocHandle(fontJson) !== null;
         const glyphs = Array.isArray(fontJson.glyphs)
             ? (fontJson.glyphs as Unsafe[])
             : [];

@@ -849,6 +849,90 @@ impl GlyphSlot {
         }
     }
 
+    pub fn set_id(&mut self, id: String) {
+        match self {
+            Self::Typed(t) => {
+                t.id = Some(id);
+            }
+            Self::Raw(v) => {
+                if let Some(obj) = Arc::make_mut(v).as_object_mut() {
+                    obj.insert("id".to_string(), Value::String(id));
+                }
+            }
+        }
+    }
+
+    /// CT-18a: Strip `isInterpolated: false` (top-level or in `format_specific`)
+    /// and strip redundant default-station `drawing.name` (empty string or matching
+    /// the station's name), matching `_canonicalizeFullStateRawFontJson`.
+    /// Copy-on-write: avoids cloning the underlying `Arc` when nothing changes.
+    pub fn canonicalize_drawings(&mut self, station_name_by_id: &HashMap<String, String>) -> bool {
+        match self {
+            Self::Typed(t) => {
+                let needs_change = t.glyph.layers.iter().any(|layer| {
+                    if layer.format_specific.get("isInterpolated") == Some(&Value::Bool(false)) {
+                        return true;
+                    }
+                    if let babelfont::LayerType::DefaultForMaster(master_id) = &layer.master {
+                        if !master_id.is_empty() {
+                            if let Some(name) = layer.name.as_deref() {
+                                if name.is_empty()
+                                    || station_name_by_id
+                                        .get(master_id.as_str())
+                                        .is_some_and(|sn| sn == name)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                });
+                if !needs_change {
+                    return false;
+                }
+                let g_mut = Arc::make_mut(&mut t.glyph);
+                let mut modified = false;
+                for layer in &mut g_mut.layers {
+                    if layer.format_specific.get("isInterpolated") == Some(&Value::Bool(false)) {
+                        layer.format_specific.remove("isInterpolated");
+                        modified = true;
+                    }
+                    if let babelfont::LayerType::DefaultForMaster(master_id) = &layer.master {
+                        if !master_id.is_empty() {
+                            if let Some(name) = layer.name.as_deref() {
+                                if name.is_empty()
+                                    || station_name_by_id
+                                        .get(master_id.as_str())
+                                        .is_some_and(|sn| sn == name)
+                                {
+                                    layer.name = None;
+                                    modified = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                modified
+            }
+            Self::Raw(v) => {
+                let needs_change = v
+                    .get("layers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|layers| {
+                        layers
+                            .iter()
+                            .filter_map(Value::as_object)
+                            .any(|lo| layer_json_needs_canonicalize(lo, station_name_by_id))
+                    });
+                if !needs_change {
+                    return false;
+                }
+                canonicalize_glyph_value(Arc::make_mut(v), station_name_by_id)
+            }
+        }
+    }
+
     pub fn to_value(&self) -> Value {
         match self {
             Self::Typed(t) => t.to_value(),
@@ -1044,6 +1128,98 @@ fn is_known_babelfont_layer_key(key: &str) -> bool {
             | "smart_component_location"
             | "format_specific"
     )
+}
+
+fn layer_json_needs_canonicalize(
+    lo: &Map<String, Value>,
+    station_name_by_id: &HashMap<String, String>,
+) -> bool {
+    if lo.get("isInterpolated") == Some(&Value::Bool(false)) {
+        return true;
+    }
+    if lo
+        .get("format_specific")
+        .and_then(Value::as_object)
+        .and_then(|fs| fs.get("isInterpolated"))
+        == Some(&Value::Bool(false))
+    {
+        return true;
+    }
+    if let Some(master_obj) = lo.get("master").and_then(Value::as_object) {
+        if master_obj.get("type").and_then(Value::as_str) == Some("DefaultForMaster") {
+            if let Some(master_id) = master_obj
+                .get("master")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(name) = lo.get("name").and_then(Value::as_str) {
+                    if name.is_empty()
+                        || station_name_by_id
+                            .get(master_id)
+                            .is_some_and(|sn| sn == name)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// CT-18a: Canonicalize all drawings on a raw glyph JSON `Value` in-place:
+/// strip `isInterpolated: false` (top-level and in `format_specific`) and strip
+/// redundant default-station `drawing.name` (empty or matching station name).
+pub fn canonicalize_glyph_value(
+    glyph: &mut Value,
+    station_name_by_id: &HashMap<String, String>,
+) -> bool {
+    let Some(layers) = glyph
+        .as_object_mut()
+        .and_then(|o| o.get_mut("layers"))
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut modified = false;
+    for layer in layers {
+        let Some(lo) = layer.as_object_mut() else {
+            continue;
+        };
+        if lo.get("isInterpolated") == Some(&Value::Bool(false)) {
+            lo.remove("isInterpolated");
+            modified = true;
+        }
+        if let Some(fs) = lo.get_mut("format_specific").and_then(Value::as_object_mut) {
+            if fs.get("isInterpolated") == Some(&Value::Bool(false)) {
+                fs.remove("isInterpolated");
+                modified = true;
+            }
+        }
+        let default_master_id = lo
+            .get("master")
+            .and_then(Value::as_object)
+            .filter(|m| m.get("type").and_then(Value::as_str) == Some("DefaultForMaster"))
+            .and_then(|m| m.get("master").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(master_id) = default_master_id {
+            let strip_name = lo
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| {
+                    name.is_empty()
+                        || station_name_by_id
+                            .get(master_id.as_str())
+                            .is_some_and(|sn| sn == name)
+                });
+            if strip_name {
+                lo.remove("name");
+                modified = true;
+            }
+        }
+    }
+    modified
 }
 
 fn clone_layer_stripping_non_compile_fs(layer: &babelfont::Layer) -> babelfont::Layer {
@@ -2759,6 +2935,52 @@ impl RustDoc {
         });
         self.rebuild_glyph_index();
         self.revision += 1;
+    }
+
+    /// Build a `station_id -> station_name` map from `self.meta["masters"]`
+    /// matching `_canonicalizeFullStateRawFontJson`.
+    pub fn station_name_by_id(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let Some(stations) = self.meta.get("masters").and_then(Value::as_array) else {
+            return out;
+        };
+        for station in stations {
+            let Some(obj) = station.as_object() else {
+                continue;
+            };
+            let Some(station_id) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let station_name = match obj.get("name") {
+                Some(Value::String(s)) => s.as_str(),
+                Some(Value::Object(m)) => m.get("dflt").and_then(Value::as_str).unwrap_or(""),
+                _ => "",
+            };
+            if !station_name.is_empty() {
+                out.insert(station_id.to_string(), station_name.to_string());
+            }
+        }
+        out
+    }
+
+    /// CT-18a: Canonicalize all drawings in `self.glyphs` in-place, returning
+    /// `true` if any drawing was modified.
+    pub fn canonicalize_drawings(&mut self) -> bool {
+        let station_names = self.station_name_by_id();
+        let mut modified = false;
+        for slot in &mut self.glyphs {
+            if slot.canonicalize_drawings(&station_names) {
+                modified = true;
+            }
+        }
+        if modified {
+            self.revision += 1;
+        }
+        modified
     }
 
     pub fn to_value(&self) -> Value {
@@ -9858,5 +10080,103 @@ mod tests {
         assert!(store.is_handle_writable(live));
         assert!(store.get_mut(live).is_some());
         assert!(store.close_doc(work));
+    }
+
+    #[test]
+    fn canonicalize_drawings_strips_false_interpolated_and_redundant_station_names() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [
+                { "id": "M1", "name": { "dflt": "Regular" } },
+                { "id": "M2", "name": "Bold" }
+            ],
+            "glyphs": [
+                {
+                    "id": "g-typed",
+                    "name": "A",
+                    "category": "Base",
+                    "layers": [
+                        {
+                            "id": "L1",
+                            "name": "Regular",
+                            "width": 600,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": [],
+                            "format_specific": { "isInterpolated": false, "keepMe": 1 }
+                        },
+                        {
+                            "id": "L2",
+                            "name": "",
+                            "width": 650,
+                            "master": { "type": "DefaultForMaster", "master": "M2" },
+                            "shapes": []
+                        },
+                        {
+                            "id": "L3",
+                            "name": "CustomName",
+                            "width": 620,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": [],
+                            "format_specific": { "isInterpolated": true }
+                        },
+                        {
+                            "id": "L4",
+                            "name": "Regular",
+                            "width": 610,
+                            "master": { "type": "AssociatedWithMaster", "master": "M1" },
+                            "shapes": []
+                        }
+                    ]
+                },
+                {
+                    "id": "g-raw",
+                    "name": "B",
+                    "layers": [
+                        {
+                            "id": "RB1",
+                            "name": "Bold",
+                            "width": 500,
+                            "isInterpolated": false,
+                            "master": { "type": "DefaultForMaster", "master": "M2" },
+                            "shapes": []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let mut doc = RustDoc::from_value(font_json).unwrap();
+        assert!(matches!(doc.glyphs[0], GlyphSlot::Typed(_)));
+        assert!(matches!(doc.glyphs[1], GlyphSlot::Raw(_)));
+
+        let rev_before = doc.revision;
+        assert!(doc.canonicalize_drawings());
+        assert_eq!(doc.revision, rev_before + 1);
+
+        // Idempotent: second call reports false and does not bump revision.
+        assert!(!doc.canonicalize_drawings());
+        assert_eq!(doc.revision, rev_before + 1);
+
+        let a_val = doc.glyphs[0].to_value();
+        let a_layers = a_val["layers"].as_array().unwrap();
+        // L1: matching station name ("Regular") stripped, isInterpolated: false stripped, keepMe kept.
+        assert!(a_layers[0].get("name").is_none());
+        assert!(a_layers[0]["format_specific"].get("isInterpolated").is_none());
+        assert_eq!(a_layers[0]["format_specific"]["keepMe"], serde_json::json!(1));
+        // L2: empty default-station name stripped.
+        assert!(a_layers[1].get("name").is_none());
+        // L3: custom name preserved, isInterpolated: true preserved.
+        assert_eq!(a_layers[2]["name"], serde_json::json!("CustomName"));
+        assert_eq!(
+            a_layers[2]["format_specific"]["isInterpolated"],
+            serde_json::json!(true)
+        );
+        // L4: non-default-station drawing name preserved even if it matches station name.
+        assert_eq!(a_layers[3]["name"], serde_json::json!("Regular"));
+
+        let b_val = doc.glyphs[1].to_value();
+        let b_layers = b_val["layers"].as_array().unwrap();
+        assert!(b_layers[0].get("isInterpolated").is_none());
+        assert!(b_layers[0].get("name").is_none());
     }
 }

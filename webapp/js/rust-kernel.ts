@@ -286,7 +286,59 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
                 },
                 setVariations(variations: Record<string, number>) {
                     if (destroyed) return;
-                    const nextJson = JSON.stringify(variations || {});
+                    const normalized = variations || {};
+                    const typedFn = (
+                        wasmBindings as {
+                            harfrust_set_variations_typed?: (
+                                fontId: number,
+                                tagsPacked: Uint32Array,
+                                values: Float32Array
+                            ) => void;
+                        }
+                    ).harfrust_set_variations_typed;
+                    if (typeof typedFn === 'function') {
+                        const entries = Object.entries(normalized);
+                        let validCount = 0;
+                        for (let i = 0; i < entries.length; i += 1) {
+                            const [tag, value] = entries[i];
+                            if (
+                                tag.length === 4 &&
+                                typeof value === 'number' &&
+                                Number.isFinite(value)
+                            ) {
+                                validCount += 1;
+                            }
+                        }
+                        const tagsPacked = new Uint32Array(validCount);
+                        const values = new Float32Array(validCount);
+                        let key = '';
+                        let idx = 0;
+                        for (let i = 0; i < entries.length; i += 1) {
+                            const [tag, value] = entries[i];
+                            if (
+                                tag.length !== 4 ||
+                                typeof value !== 'number' ||
+                                !Number.isFinite(value)
+                            ) {
+                                continue;
+                            }
+                            tagsPacked[idx] =
+                                ((tag.charCodeAt(0) & 0xff) << 24) |
+                                ((tag.charCodeAt(1) & 0xff) << 16) |
+                                ((tag.charCodeAt(2) & 0xff) << 8) |
+                                (tag.charCodeAt(3) & 0xff);
+                            values[idx] = value;
+                            key += `${idx ? ',' : ''}${tag}=${value}`;
+                            idx += 1;
+                        }
+                        if (key === lastVariationsJson) return;
+                        lastVariationsJson = key;
+                        variationEpoch += 1;
+                        pathCache.clear();
+                        typedFn(id, tagsPacked, values);
+                        return;
+                    }
+                    const nextJson = JSON.stringify(normalized);
                     if (nextJson === lastVariationsJson) return;
                     lastVariationsJson = nextJson;
                     variationEpoch += 1;

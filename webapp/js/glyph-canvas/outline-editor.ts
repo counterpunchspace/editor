@@ -4225,32 +4225,47 @@ export class OutlineEditor {
             ))
                 affectedGlyphNames.add(affectedGlyphName);
         };
+        const rawDrawingDocHandle = getRustDocHandle(rawDrawing);
+        const rawDrawingRevBeforeRecompose =
+            rawDrawingDocHandle !== null
+                ? getRustDocRevision(rawDrawingDocHandle)
+                : null;
         runRecomposePass();
         if (
             options?.rebuildAutomaticComposites &&
             extendAutomaticCompositionDragScope(affectedGlyphNames)
         )
             runRecomposePass(affectedGlyphNames);
-        // PM-9: Materialize a detached snapshot of `rawDrawing` before copying
-        // fields onto `currentDrawingData`. `drawingModel.toJSON()` returns a
-        // live `RustDoc` path Proxy; assigning its arrays/objects directly onto
-        // `this.drawingData` would alias the editor working copy to live
-        // `RustDocStore` reads so a concurrent remote update mid-drag silently
-        // overwrites the dragged coordinates before `mouse.up()`.
-        const detachedRawDrawing = cloneJsonValue(
-            rawDrawing
-        ) as Babelfont.Layer;
-        currentDrawingData.width = detachedRawDrawing.width;
-        currentDrawingData.height = detachedRawDrawing.height;
-        currentDrawingData.vertWidth = detachedRawDrawing.vertWidth;
-        applyRestingShapeGeometryToEditorDrawing(
-            currentDrawingData,
-            detachedRawDrawing
-        );
-        if (detachedRawDrawing.anchors !== undefined)
-            currentDrawingData.anchors = detachedRawDrawing.anchors;
-        if (detachedRawDrawing.guides !== undefined)
-            currentDrawingData.guides = detachedRawDrawing.guides;
+        // PM-24: When `rawDrawing` is RustDoc-backed and `runRecomposePass()`
+        // did not mutate the RustDoc, `currentDrawingData` already holds the
+        // synced resting state, so skip re-cloning `rawDrawing`.
+        const rawDrawingUnchangedByRecompose =
+            rawDrawingDocHandle !== null &&
+            rawDrawingRevBeforeRecompose !== null &&
+            getRustDocRevision(rawDrawingDocHandle) ===
+                rawDrawingRevBeforeRecompose;
+        if (!rawDrawingUnchangedByRecompose) {
+            // PM-9: Materialize a detached snapshot of `rawDrawing` before copying
+            // fields onto `currentDrawingData`. `drawingModel.toJSON()` returns a
+            // live `RustDoc` path Proxy; assigning its arrays/objects directly onto
+            // `this.drawingData` would alias the editor working copy to live
+            // `RustDocStore` reads so a concurrent remote update mid-drag silently
+            // overwrites the dragged coordinates before `mouse.up()`.
+            const detachedRawDrawing = cloneJsonValue(
+                rawDrawing
+            ) as Babelfont.Layer;
+            currentDrawingData.width = detachedRawDrawing.width;
+            currentDrawingData.height = detachedRawDrawing.height;
+            currentDrawingData.vertWidth = detachedRawDrawing.vertWidth;
+            applyRestingShapeGeometryToEditorDrawing(
+                currentDrawingData,
+                detachedRawDrawing
+            );
+            if (detachedRawDrawing.anchors !== undefined)
+                currentDrawingData.anchors = detachedRawDrawing.anchors;
+            if (detachedRawDrawing.guides !== undefined)
+                currentDrawingData.guides = detachedRawDrawing.guides;
+        }
         const nextSidebearings =
             this.getDirectSidebearingsForDrawingData(currentDrawingData);
         const editedSide = this.inferEditedSideFromSidebearingDelta(
@@ -5962,12 +5977,20 @@ export class OutlineEditor {
         ) {
             currentDrawingData.width = storedJson.width;
         }
-        if (policy.reconcileFromStored.anchors && storedJson) {
+        if (
+            reconciledStoredJson === null &&
+            policy.reconcileFromStored.anchors &&
+            storedJson
+        ) {
             currentDrawingData.anchors = Array.isArray(storedJson.anchors)
                 ? cloneJsonValue(storedJson.anchors)
                 : [];
         }
-        if (policy.reconcileFromStored.guides && storedJson) {
+        if (
+            reconciledStoredJson === null &&
+            policy.reconcileFromStored.guides &&
+            storedJson
+        ) {
             currentDrawingData.guides = Array.isArray(storedJson.guides)
                 ? cloneJsonValue(storedJson.guides)
                 : [];
@@ -24103,13 +24126,11 @@ export class OutlineEditor {
                 activeStoredDrawing
             );
         if (
+            reconciledJson === null &&
             policy.reconcileFromStored.guides &&
-            (reconciledJson !== null ||
-                typeof activeStoredDrawing.toJSON === 'function')
+            typeof activeStoredDrawing.toJSON === 'function'
         ) {
-            const storedJson =
-                reconciledJson ??
-                (activeStoredDrawing.toJSON() as Babelfont.Layer);
+            const storedJson = activeStoredDrawing.toJSON() as Babelfont.Layer;
             currentDrawingData.guides = Array.isArray(storedJson?.guides)
                 ? cloneJsonValue(storedJson.guides)
                 : [];

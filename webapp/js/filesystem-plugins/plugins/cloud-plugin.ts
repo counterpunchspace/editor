@@ -75,8 +75,7 @@ import {
     closeRustDoc,
     copyRustDoc,
     createRustDocRootView,
-    getRustDocHandle,
-    snapshotRustDocProxy
+    getRustDocHandle
 } from '../../rust-doc-store';
 import { setCollabIntegritySnapshotProvider } from '../../cloud-collab-integrity-debug';
 import { Logger } from '../../logger';
@@ -2246,22 +2245,12 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         try {
             const owned = applyCloudOwnedData(fontJson);
-            // Take a single plain-JS snapshot when fontJson is a RustDocProxy so
-            // incompleteCloudSeedReason, buildFontDepsIndex, and roomLayoutCounts
-            // don't cross the JS<->WASM proxy boundary ~100k times.
-            const plainFontJson: Record<string, unknown> =
-                getRustDocHandle(fontJson) !== null
-                    ? (snapshotRustDocProxy(fontJson) as Record<
-                          string,
-                          unknown
-                      >)
-                    : fontJson;
-            const incomplete = incompleteCloudSeedReason(plainFontJson);
+            const incomplete = incompleteCloudSeedReason(fontJson);
             if (incomplete) throw new Error(incomplete);
             if (!hasLiveCloudSession) {
                 const wroteDeps =
                     window.patchSyncEngine?.syncCompleteFontDepsFromLoadedGlyphs?.(
-                        plainFontJson
+                        fontJson
                     );
                 if (wroteDeps === false) {
                     throw new Error(
@@ -2275,9 +2264,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     gate.reason || 'Cloud seed blocked: glyph quota exceeded.'
                 );
             }
-            const targetLayout = chooseRoomLayout(
-                roomLayoutCounts(plainFontJson)
-            );
+            const targetLayout = chooseRoomLayout(roomLayoutCounts(fontJson));
             const bridge = window.patchSyncEngine;
             let shards: EncodedShard[];
             if (hasLiveCloudSession) {
@@ -2288,7 +2275,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 if (typeof bridge?.prepareDetachedSeedShards === 'function') {
                     const detached = bridge.prepareDetachedSeedShards({
                         owned,
-                        fontJson: plainFontJson,
+                        fontJson,
                         layout: targetLayout
                     });
                     if (!detached.wroteDeps) {
@@ -2316,7 +2303,7 @@ export class CloudPlugin extends FilesystemPlugin {
             // Every part must fit what the cloud can store and compact.
             const problems = findRoomsThatDoNotFit(shards, {
                 glyphName: (documentId) =>
-                    glyphNameForCloudDocument(plainFontJson, documentId)
+                    glyphNameForCloudDocument(fontJson, documentId)
             });
             if (problems.length)
                 throw new Error(roomFitRefusalMessage(problems));
@@ -2327,7 +2314,6 @@ export class CloudPlugin extends FilesystemPlugin {
                     changeVersion:
                         window.fontManager?.currentFont?.changeVersion,
                     coreStateVector: encodeCoreDocStateVector(bridge),
-                    plainFontJson,
                     ...(hasLiveCloudSession
                         ? { deferredNormalization: true }
                         : {})
@@ -3311,11 +3297,10 @@ export class CloudPlugin extends FilesystemPlugin {
                 for (const glyphId of candidateIds) {
                     const documentId = glyphDocumentId(glyphId);
                     if (!bridge.hasResidentGlyphDocument(documentId)) continue;
-                    const rev =
-                        newlyHydratedIds.size > 0
-                            ? (resolveHydrateGlyphRevision(glyphId) ??
-                              this._seenGlyphRevisions.get(glyphId))
-                            : this._seenGlyphRevisions.get(glyphId);
+                    const rev = newlyHydratedIds.has(glyphId)
+                        ? (resolveHydrateGlyphRevision(glyphId) ??
+                          this._seenGlyphRevisions.get(glyphId))
+                        : this._seenGlyphRevisions.get(glyphId);
                     if (!rev) continue;
                     if (
                         bridge.glyphHasCatchUpRevision(documentId, rev) !== true

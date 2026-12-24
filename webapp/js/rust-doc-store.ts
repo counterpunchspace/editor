@@ -190,6 +190,18 @@ export type RustDocBackend = typeof webWasm & {
         sourceName: string,
         newName: string
     ): string;
+    yrs_map_fill_glyph_from_doc_store?(
+        docHandle: number,
+        glyphIndex: number,
+        yrsHandle: number,
+        mapId: number
+    ): string;
+    doc_canonicalize_drawings?(docHandle: number): boolean;
+    harfrust_set_variations_typed?(
+        fontId: number,
+        tagsPacked: Uint32Array,
+        values: Float32Array
+    ): void;
 };
 
 const RUST_DOC_BACKEND_GLOBAL = Symbol.for('counterpunch.rustDocBackend');
