@@ -2276,7 +2276,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     const detached = bridge.prepareDetachedSeedShards({
                         owned,
                         fontJson,
-                        layout: targetLayout
+                        layout: targetLayout,
+                        alreadyDetached: true
                     });
                     if (!detached.wroteDeps) {
                         throw new Error(

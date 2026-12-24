@@ -3108,7 +3108,72 @@ pub fn sync_shared_font_on_worker(
         let should_invalidate_closure =
             invalidate_layout_closure.unwrap_or(true) || shared_guard.is_none();
         let should_clear_outlines = clear_outlines.unwrap_or(true) || shared_guard.is_none();
-        clear_subset_and_header_caches();
+        // CW-9 / CW-26: Compute `kerning_only_candidate` before clearing caches so
+        // pure kerning-only metadata edits can update `SUBSET_HEADER_CACHE` in
+        // place instead of wiping it (which would otherwise cause a subsequent
+        // glyph edit before the next compile to see `topology_preserved = false`
+        // and invalidate `LAST_COMPILED_TTF_CACHE` / `LAYOUT_CLOSURE_CACHE`).
+        let kerning_only_candidate = meta_changed
+            && changed_glyphs.is_empty()
+            && !should_invalidate_closure
+            && !should_clear_outlines
+            && clear_ligature_outlines_only.unwrap_or(false);
+        if kerning_only_candidate {
+            if let Some(shared) = shared_guard.as_deref() {
+                *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+                SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+                let current_feat_ep = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
+                let mut h_guard = lock_unpoisoned(&SUBSET_HEADER_CACHE);
+                let updated_in_place = if let Some(entry) = h_guard.as_mut() {
+                    let masters_match = entry.features_epoch == current_feat_ep
+                        && entry.pruned_masters.len() == shared.header.masters.len()
+                        && entry
+                            .pruned_masters
+                            .iter()
+                            .zip(shared.header.masters.iter())
+                            .all(|(a, b)| a.id == b.id);
+                    if masters_match {
+                        let retained: HashSet<SmolStr> =
+                            entry.retained_glyph_names.iter().cloned().collect();
+                        let first_kern_groups: Vec<(SmolStr, Vec<SmolStr>)> =
+                            prune_kern_groups(&shared.header.first_kern_groups, &retained);
+                        let second_kern_groups: Vec<(SmolStr, Vec<SmolStr>)> =
+                            prune_kern_groups(&shared.header.second_kern_groups, &retained);
+                        let first_group_names: HashSet<&str> = first_kern_groups
+                            .iter()
+                            .map(|(k, _)| k.as_str())
+                            .collect();
+                        let second_group_names: HashSet<&str> = second_kern_groups
+                            .iter()
+                            .map(|(k, _)| k.as_str())
+                            .collect();
+                        let default_master_id = default_master_id_for_font(&shared.header);
+                        entry.pruned_masters = clone_pruned_masters_with_retained(
+                            &shared.header.masters,
+                            default_master_id,
+                            &retained,
+                            |name| first_group_names.contains(name),
+                            |name| second_group_names.contains(name),
+                        );
+                        entry.first_kern_groups = first_kern_groups;
+                        entry.second_kern_groups = second_kern_groups;
+                        entry.header_revision = shared.header_revision;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !updated_in_place {
+                    *h_guard = None;
+                }
+            } else {
+                clear_subset_and_header_caches();
+            }
+        } else {
+            clear_subset_and_header_caches();
+        }
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
         if should_invalidate_closure {
             invalidate_feature_and_closure_caches();
@@ -3161,11 +3226,6 @@ pub fn sync_shared_font_on_worker(
         // changes and no multi-component ligatures in the cached subset), keep
         // `LAST_COMPILED_TTF_CACHE` warm with `kerning_changed = true` so the
         // committed compile can splice `GPOS` in < 100ms instead of full `fontc`.
-        let kerning_only_candidate = meta_changed
-            && changed_glyphs.is_empty()
-            && !should_invalidate_closure
-            && !should_clear_outlines
-            && clear_ligature_outlines_only.unwrap_or(false);
         if kerning_only_candidate {
             if let Some(shared) = shared_guard.as_deref() {
                 reconcile_kerning_only_compiled_ttf_delta(shared, prev_epoch, next_epoch);
@@ -6875,10 +6935,31 @@ fn collect_fast_patch_mini_font_from_glyphs<'a>(
                     glyph,
                     var_suffix_bases,
                     effective_allow_single_var,
+                    options.drop_incompatible_paths,
                 ) {
                     return None;
                 }
-                push_component_refs(glyph, needed, &mut stack);
+                if !(options.drop_incompatible_paths && glyph_has_incompatible_components(glyph)) {
+                    push_component_refs(glyph, needed, &mut stack);
+                } else {
+                    // CW-25: Base interpolating components will be stripped by
+                    // `drop_incompatible_paths_and_components_inner`; skip pulling
+                    // incompatible base component refs so dropped components cannot
+                    // drag an ineligible target into `mini_font`. Still collect
+                    // non-base (e.g. feature-variation) component refs if any.
+                    for layer in &glyph.layers {
+                        if layer.is_background || layer_should_interpolate(layer) {
+                            continue;
+                        }
+                        for shape in &layer.shapes {
+                            if let babelfont::Shape::Component(comp) = shape {
+                                if !needed.contains(&comp.reference) {
+                                    stack.push(comp.reference.clone());
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Some(())
         };
@@ -6944,10 +7025,11 @@ fn glyph_eligible_for_fast_patch(
     glyph: &babelfont::Glyph,
     var_suffix_bases: Option<&HashMap<&str, usize>>,
     allow_single_var_ruleset: bool,
+    drop_incompatible_paths: bool,
 ) -> bool {
     if !glyph.exported
         || glyph_has_subtraction_or_smart_composite(glyph)
-        || glyph_has_incompatible_components(glyph)
+        || (!drop_incompatible_paths && glyph_has_incompatible_components(glyph))
     {
         return false;
     }
@@ -7218,17 +7300,24 @@ fn try_fast_patch_compiled_ttf_from_subset_cache_with_gid_map(
         if !overlay_glyph_names.contains(glyph.name.as_str()) {
             continue;
         }
-        if !glyph_eligible_for_fast_patch(glyph, var_suffix_bases.as_ref(), false) {
+        if !glyph_eligible_for_fast_patch(
+            glyph,
+            var_suffix_bases.as_ref(),
+            false,
+            options.drop_incompatible_paths,
+        ) {
             return FastPatchFromSubsetCacheOutcome::Ineligible;
         }
-        for layer in &glyph.layers {
-            if layer.is_background {
-                continue;
-            }
-            for shape in &layer.shapes {
-                if let babelfont::Shape::Component(comp) = shape {
-                    if !mini_names.contains(comp.reference.as_str()) {
-                        return FastPatchFromSubsetCacheOutcome::Ineligible;
+        if !(options.drop_incompatible_paths && glyph_has_incompatible_components(glyph)) {
+            for layer in &glyph.layers {
+                if layer.is_background {
+                    continue;
+                }
+                for shape in &layer.shapes {
+                    if let babelfont::Shape::Component(comp) = shape {
+                        if !mini_names.contains(comp.reference.as_str()) {
+                            return FastPatchFromSubsetCacheOutcome::Ineligible;
+                        }
                     }
                 }
             }
@@ -24936,13 +25025,25 @@ mod tests {
             compile_filtered_with_feature_debug_context(filtered, &opts, "test").expect("compiles");
         let base_order = fast_ttf_patch::extract_ttf_glyph_order(&base_ttf).unwrap();
 
-        // 2. Fast TTF patch on `o` (which expands to reverse dependent `q`) must
-        //    return `None` (clean fallback to full compile) instead of panicking in `fontir`.
+        // 2. CW-25: With `drop_incompatible_paths = true`, `compile_and_splice_mini_font`
+        //    runs `drop_incompatible_paths_and_components_inner`, so fast TTF patch on `o`
+        //    (expanding to reverse dependent `q`) succeeds cleanly without panicking in `fontir`.
         let dirty = vec![SmolStr::from("o")];
         let patched = try_fast_patch_compiled_ttf(&font, &dirty, &opts, &base_ttf, &base_order);
         assert!(
-            patched.is_none(),
-            "fast_ttf_patch must fall back cleanly when a reverse composite dependent has incompatible component sets"
+            patched.is_some(),
+            "CW-25: fast_ttf_patch with drop_incompatible_paths=true must succeed cleanly on incompatible component sets"
+        );
+
+        // 3. With `drop_incompatible_paths = false`, fast TTF patch must still fall back
+        //    cleanly (`None`) instead of panicking in `fontir`.
+        let mut strict_opts = opts.clone();
+        strict_opts.drop_incompatible_paths = false;
+        let strict_patched =
+            try_fast_patch_compiled_ttf(&font, &dirty, &strict_opts, &base_ttf, &base_order);
+        assert!(
+            strict_patched.is_none(),
+            "fast_ttf_patch must fall back cleanly when drop_incompatible_paths=false and a reverse composite dependent has incompatible component sets"
         );
     }
 
@@ -38269,7 +38370,7 @@ mod tests {
         let mut bases = HashMap::new();
         bases.insert("uni0024", 1);
         assert!(
-            !glyph_eligible_for_fast_patch(&g, Some(&bases), false),
+            !glyph_eligible_for_fast_patch(&g, Some(&bases), false, false),
             "CW-217: glyph whose production_name matches a .VAR. base must bail out of fast_ttf_patch"
         );
     }
@@ -42081,6 +42182,379 @@ mod tests {
             "CW-24: deleting M2's only kerning pair (no out-of-subset pairs) must make M2 sparse (-10 at wght=800)"
         );
 
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw25_committed_fast_patch_handles_incompatible_component_when_drop_incompatible_paths() {
+        reset_ydoc_set();
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            serde_json::json!({
+                "nodes": [
+                    {"x": x0, "y": y0, "nodetype": "Line"},
+                    {"x": x1, "y": y0, "nodetype": "Line"},
+                    {"x": x1, "y": y1, "nodetype": "Line"},
+                    {"x": x0, "y": y1, "nodetype": "Line"}
+                ],
+                "closed": true
+            })
+        };
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "axes": [
+                {
+                    "name": {"dflt": "Weight"},
+                    "tag": "wght",
+                    "min": 400.0,
+                    "default": 400.0,
+                    "max": 800.0
+                }
+            ],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Regular"},
+                    "location": {"wght": 400.0},
+                    "kerning": {},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                },
+                {
+                    "id": "M2",
+                    "name": {"dflt": "Bold"},
+                    "location": {"wght": 800.0},
+                    "kerning": {},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                }
+            ],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        {"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []},
+                        {"id": "M2", "width": 600.0, "master": {"type": "DefaultForMaster", "master": "M2"}, "shapes": []}
+                    ]
+                },
+                {
+                    "name": "a",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [97],
+                    "layers": [
+                        {"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": [rect(40.0, 0.0, 460.0, 500.0)]},
+                        {"id": "M2", "width": 600.0, "master": {"type": "DefaultForMaster", "master": "M2"}, "shapes": [rect(40.0, 0.0, 560.0, 500.0)]}
+                    ]
+                },
+                {
+                    "name": "q",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [113],
+                    "layers": [
+                        {"id": "M1", "width": 520.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": [rect(30.0, 0.0, 490.0, 520.0)]},
+                        {"id": "M2", "width": 620.0, "master": {"type": "DefaultForMaster", "master": "M2"}, "shapes": [rect(30.0, 0.0, 590.0, 520.0)]}
+                    ]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("cw25-rev", r#"["a","q"]"#).unwrap();
+        let closure: Vec<String> = vec!["a".to_string(), "q".to_string()];
+        let mut opts = CompilationOptions::default();
+        opts.drop_incompatible_paths = true;
+        let _base_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+
+        // Add a component referencing "a" ONLY to q's M2 layer (incompatible with q/M1),
+        // and tweak q/M2 width so we verify the spliced glyph updates cleanly.
+        let new_m2_shapes = serde_json::json!([
+            rect(30.0, 0.0, 590.0, 520.0),
+            {
+                "reference": "a",
+                "transform": {
+                    "translation": [10.0, 0.0],
+                    "scale": [1.0, 1.0],
+                    "rotation": 0.0,
+                    "skew": [0.0, 0.0],
+                    "order": "Glyphs"
+                }
+            }
+        ]);
+        assert!(
+            crate::model_bridge::doc_set_path_json(
+                h,
+                r#"["glyphs",2,"layers",1,"shapes"]"#,
+                new_m2_shapes.to_string(),
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::model_bridge::doc_set_path_json(
+                h,
+                r#"["glyphs",2,"layers",1,"width"]"#,
+                "640.0".to_string(),
+            )
+            .unwrap()
+        );
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["q"]"#, false).unwrap();
+        sync_shared_font_on_worker(r#"["q"]"#, false, Some(false), None, None).unwrap();
+
+        // Verify eligibility gating directly.
+        {
+            let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+            let q = shared_guard.as_deref().unwrap().get_glyph("q").unwrap();
+            assert!(glyph_has_incompatible_components(q));
+            assert!(
+                glyph_eligible_for_fast_patch(q, None, true, true),
+                "CW-25: incompatible component glyph must be eligible when drop_incompatible_paths=true"
+            );
+            assert!(
+                !glyph_eligible_for_fast_patch(q, None, true, false),
+                "CW-25: incompatible component glyph must remain ineligible when drop_incompatible_paths=false"
+            );
+        }
+
+        // Verify committed fast patch hits!
+        let subset_key = {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            guard.as_ref().expect("LAST_COMPILED_TTF_CACHE warm").subset_key.clone()
+        };
+        let patched_ttf = try_committed_fast_ttf_patch(
+            &subset_key,
+            FILTER_EPOCH.load(Ordering::Relaxed),
+            FONT_CACHE_EPOCH.load(Ordering::Relaxed),
+            &opts,
+            &closure,
+        )
+        .unwrap()
+        .expect("CW-25: single-station incompatible component add with drop_incompatible_paths=true must hit try_committed_fast_ttf_patch");
+
+        // Compare 100% identically on outlines + advances at default, midpoint, and max wght
+        // against a fresh full `fontc` compile of the exact same state.
+        invalidate_last_compiled_ttf();
+        let full_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+
+        let patched_ref = skrifa::FontRef::new(&patched_ttf).unwrap();
+        let full_ref = skrifa::FontRef::new(&full_ttf).unwrap();
+        let hmtx_tag = skrifa::raw::types::Tag::new(b"hmtx");
+        assert_eq!(
+            patched_ref.table_data(hmtx_tag).map(|d| d.as_bytes().to_vec()),
+            full_ref.table_data(hmtx_tag).map(|d| d.as_bytes().to_vec()),
+            "CW-25: table hmtx must match full fontc bit-for-bit"
+        );
+        use skrifa::MetadataProvider;
+        let patched_outlines = patched_ref.outline_glyphs();
+        let full_outlines = full_ref.outline_glyphs();
+        let axes = patched_ref.axes();
+        for wght in [400.0_f32, 600.0_f32, 800.0_f32] {
+            let loc = axes.location([("wght", wght)]);
+            let p_metrics = patched_ref.glyph_metrics(skrifa::instance::Size::unscaled(), &loc);
+            let f_metrics = full_ref.glyph_metrics(skrifa::instance::Size::unscaled(), &loc);
+            for gid_u16 in 0..3u16 {
+                let gid = skrifa::GlyphId::from(gid_u16);
+                assert_eq!(
+                    p_metrics.advance_width(gid),
+                    f_metrics.advance_width(gid),
+                    "CW-25: advance_width mismatch for gid {gid_u16} at wght={wght}"
+                );
+                let mut p_pen = SvgPathPen(String::new());
+                let mut f_pen = SvgPathPen(String::new());
+                patched_outlines
+                    .get(gid)
+                    .unwrap()
+                    .draw(
+                        skrifa::outline::DrawSettings::unhinted(
+                            skrifa::instance::Size::unscaled(),
+                            &loc,
+                        ),
+                        &mut p_pen,
+                    )
+                    .unwrap();
+                full_outlines
+                    .get(gid)
+                    .unwrap()
+                    .draw(
+                        skrifa::outline::DrawSettings::unhinted(
+                            skrifa::instance::Size::unscaled(),
+                            &loc,
+                        ),
+                        &mut f_pen,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    p_pen.0,
+                    f_pen.0,
+                    "CW-25: outline mismatch for gid {gid_u16} at wght={wght}"
+                );
+            }
+        }
+
+        crate::model_bridge::doc_close(h);
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw26_kerning_only_sync_preserves_subset_header_cache_for_subsequent_glyph_edit() {
+        reset_ydoc_set();
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+
+        let font = build_cw24_test_font(&[("a", "o", -10)], &[("a", "o", -30), ("z", "z", -20)]);
+        let font_json = serde_json::to_string(&font).unwrap();
+        let h = crate::model_bridge::doc_open_json(font_json).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("cw26-rev", r#"["a","o"]"#).unwrap();
+        let closure: Vec<String> = vec!["a".to_string(), "o".to_string()];
+        let opts = CompilationOptions::default();
+        let _base_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(lock_unpoisoned(&SUBSET_HEADER_CACHE).is_some());
+        assert!(lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some());
+
+        // 1. Kerning-only edit: change M1 a:o from -10 to -45 and remove M2's in-subset a:o
+        //    (keeping M2's out-of-subset z:z = -20 so CW-24 sentinel must be preserved).
+        let mut updated_font = font.clone();
+        updated_font.masters[0].kerning.clear();
+        updated_font.masters[0]
+            .kerning
+            .insert((SmolStr::from("a"), SmolStr::from("o")), -45);
+        updated_font.masters[1].kerning.clear();
+        updated_font.masters[1]
+            .kerning
+            .insert((SmolStr::from("z"), SmolStr::from("z")), -20);
+        let updated_val = serde_json::to_value(&updated_font).unwrap();
+        assert!(
+            crate::model_bridge::doc_set_path_json(
+                h,
+                r#"["masters",0,"kerning"]"#,
+                updated_val["masters"][0]["kerning"].to_string(),
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::model_bridge::doc_set_path_json(
+                h,
+                r#"["masters",1,"kerning"]"#,
+                updated_val["masters"][1]["kerning"].to_string(),
+            )
+            .unwrap()
+        );
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true)).unwrap();
+
+        // SUBSET_HEADER_CACHE must stay warm with updated header_revision + pruned_masters!
+        let new_header_rev = crate::model_bridge::SHARED_ACTIVE_FONT
+            .load()
+            .as_deref()
+            .unwrap()
+            .header_revision;
+        {
+            let h_guard = lock_unpoisoned(&SUBSET_HEADER_CACHE);
+            let entry = h_guard
+                .as_ref()
+                .expect("CW-26: kerning-only sync must keep SUBSET_HEADER_CACHE warm");
+            assert_eq!(entry.header_revision, new_header_rev);
+            assert_eq!(
+                entry.pruned_masters[0]
+                    .kerning
+                    .get(&(SmolStr::from("a"), SmolStr::from("o"))),
+                Some(&-45)
+            );
+            assert!(
+                entry.pruned_masters[1]
+                    .kerning_rtl
+                    .contains_key(&non_sparse_kerning_sentinel_key()),
+                "CW-26: in-place SUBSET_HEADER_CACHE update must preserve CW-24 non-sparse sentinel"
+            );
+        }
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some(),
+            "CW-26: kerning-only sync must keep LAST_COMPILED_TTF_CACHE warm"
+        );
+
+        // 2. Immediately follow with an in-subset glyph edit ("a" width 500 -> 530 on M1)
+        //    BEFORE any compile runs.
+        assert!(
+            crate::model_bridge::doc_set_path_json(
+                h,
+                r#"["glyphs",1,"layers",0,"width"]"#,
+                "530.0".to_string(),
+            )
+            .unwrap()
+        );
+        crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), Some(false), Some(false))
+            .unwrap();
+
+        assert!(
+            lock_unpoisoned(&SUBSET_HEADER_CACHE).is_some(),
+            "CW-26: subsequent in-subset glyph edit must keep SUBSET_HEADER_CACHE warm"
+        );
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some(),
+            "CW-26: subsequent in-subset glyph edit after kerning edit must keep LAST_COMPILED_TTF_CACHE warm"
+        );
+
+        // 3. Committed compile must hit try_committed_fast_ttf_patch (splicing BOTH outline + GPOS)!
+        let subset_key = {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            guard.as_ref().unwrap().subset_key.clone()
+        };
+        let patched_ttf = try_committed_fast_ttf_patch(
+            &subset_key,
+            FILTER_EPOCH.load(Ordering::Relaxed),
+            FONT_CACHE_EPOCH.load(Ordering::Relaxed),
+            &opts,
+            &closure,
+        )
+        .unwrap()
+        .expect("CW-26: kerning edit + glyph edit must hit try_committed_fast_ttf_patch");
+
+        // Compare shaped kerning + advances at wght=400 and wght=800 against full fontc.
+        let full_font = {
+            let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+            let shared = shared_guard.as_deref().unwrap();
+            let mut f = (*shared.header).clone();
+            f.glyphs = babelfont::GlyphList(shared.glyphs.iter().map(|g| (**g).clone()).collect());
+            f
+        };
+        let mut retained_font = full_font.clone();
+        apply_retain_glyphs_preserving_kerning_masters(
+            &RetainGlyphs::new(closure.clone()),
+            &mut retained_font,
+        )
+        .unwrap();
+        let full_ttf =
+            compile_with_feature_debug_context(retained_font, &opts, "cw26_full").unwrap();
+
+        assert_eq!(
+            cw24_shape_pair_x_advance(&patched_ttf, "ao", 400.0),
+            cw24_shape_pair_x_advance(&full_ttf, "ao", 400.0),
+            "CW-26: patched TTF must match full fontc at wght=400 (530 - 45 = 485)"
+        );
+        assert_eq!(cw24_shape_pair_x_advance(&patched_ttf, "ao", 400.0), 485);
+        assert_eq!(
+            cw24_shape_pair_x_advance(&patched_ttf, "ao", 800.0),
+            cw24_shape_pair_x_advance(&full_ttf, "ao", 800.0),
+            "CW-26: patched TTF must match full fontc at wght=800 (600 + 0 = 600, non-sparse M2)"
+        );
+        assert_eq!(cw24_shape_pair_x_advance(&patched_ttf, "ao", 800.0), 600);
+
+        crate::model_bridge::doc_close(h);
         reset_ydoc_set();
         crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);

@@ -1801,6 +1801,118 @@ function safeJsonStringify(value: unknown): string | undefined {
     }
 }
 
+const CLONE_JSON_FALLBACK = Symbol('cloneJsonFallback');
+
+function cloneJsonNormalizedInner(value: object, stack: object[]): unknown {
+    if (stack.includes(value)) return CLONE_JSON_FALLBACK;
+    if (typeof (value as { toJSON?: unknown }).toJSON === 'function')
+        return CLONE_JSON_FALLBACK;
+    if (Array.isArray(value)) {
+        if (Object.getPrototypeOf(value) !== Array.prototype)
+            return CLONE_JSON_FALLBACK;
+        stack.push(value);
+        const out = new Array(value.length);
+        for (let i = 0; i < value.length; i++) {
+            const item = value[i];
+            if (
+                item === undefined ||
+                typeof item === 'function' ||
+                typeof item === 'symbol'
+            ) {
+                out[i] = null;
+            } else if (typeof item === 'number') {
+                out[i] = Number.isFinite(item) ? (item === 0 ? 0 : item) : null;
+            } else if (
+                item === null ||
+                typeof item === 'boolean' ||
+                typeof item === 'string'
+            ) {
+                out[i] = item;
+            } else if (typeof item === 'bigint') {
+                stack.pop();
+                return CLONE_JSON_FALLBACK;
+            } else {
+                const cloned = cloneJsonNormalizedInner(item as object, stack);
+                if (cloned === CLONE_JSON_FALLBACK) {
+                    stack.pop();
+                    return CLONE_JSON_FALLBACK;
+                }
+                out[i] = cloned;
+            }
+        }
+        stack.pop();
+        return out;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null)
+        return CLONE_JSON_FALLBACK;
+    stack.push(value);
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const prop = (value as Record<string, unknown>)[key];
+        if (
+            prop === undefined ||
+            typeof prop === 'function' ||
+            typeof prop === 'symbol'
+        ) {
+            continue;
+        }
+        if (typeof prop === 'number') {
+            out[key] = Number.isFinite(prop) ? (prop === 0 ? 0 : prop) : null;
+        } else if (
+            prop === null ||
+            typeof prop === 'boolean' ||
+            typeof prop === 'string'
+        ) {
+            out[key] = prop;
+        } else if (typeof prop === 'bigint') {
+            stack.pop();
+            return CLONE_JSON_FALLBACK;
+        } else {
+            const cloned = cloneJsonNormalizedInner(prop as object, stack);
+            if (cloned === CLONE_JSON_FALLBACK) {
+                stack.pop();
+                return CLONE_JSON_FALLBACK;
+            }
+            out[key] = cloned;
+        }
+    }
+    stack.pop();
+    return out;
+}
+
+/**
+ * Fast JSON-normalizing deep clone for plain JS values written into the
+ * hot glyph read window (PM-29). Matches `JSON.parse(JSON.stringify(value))`
+ * without JSON serialize/parse overhead for plain objects, arrays, and
+ * primitives, falling back only for custom `toJSON`, non-plain prototypes,
+ * `BigInt`, or circular references.
+ */
+export function cloneJsonNormalizedValue(
+    value: unknown,
+    preSerializedJson?: string
+): unknown {
+    if (
+        value === null ||
+        typeof value === 'boolean' ||
+        typeof value === 'string'
+    )
+        return value;
+    if (typeof value === 'number')
+        return Number.isFinite(value) ? (value === 0 ? 0 : value) : null;
+    if (typeof value === 'object') {
+        const cloned = cloneJsonNormalizedInner(value, []);
+        if (cloned !== CLONE_JSON_FALLBACK) return cloned;
+    }
+    return JSON.parse(
+        preSerializedJson !== undefined
+            ? preSerializedJson
+            : JSON.stringify(value)
+    );
+}
+
 function patchReadWindowAfterGlyphWrite(
     backend: RustDocBackend,
     handle: number,
@@ -1866,10 +1978,9 @@ function patchReadWindowAfterGlyphWrite(
                             try {
                                 (parent as Record<string | number, unknown>)[
                                     lastKey
-                                ] = JSON.parse(
-                                    preSerializedJson !== undefined
-                                        ? preSerializedJson
-                                        : JSON.stringify(value)
+                                ] = cloneJsonNormalizedValue(
+                                    value,
+                                    preSerializedJson
                                 );
                             } catch {
                                 win.glyphs.delete(gIdx);

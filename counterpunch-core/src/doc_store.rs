@@ -2912,6 +2912,13 @@ impl RustDoc {
         }
     }
 
+    /// CT-20: Clear `cached_shared` before batch glyph mutations or in-place
+    /// `Arc::make_mut` rewrites so `upsert_glyph` stays O(1) per glyph and CoW
+    /// mutations never clone against a stale `cached_shared` reference.
+    pub fn clear_cached_shared(&mut self) {
+        self.cached_shared = None;
+    }
+
     /// Reorder `self.glyphs` (zero-clone `Arc` moves) to match `meta["glyphOrder"]`,
     /// preserving relative order for any glyphs not listed in `glyphOrder`.
     pub fn align_glyphs_to_glyph_order(&mut self) {
@@ -2935,6 +2942,7 @@ impl RustDoc {
         });
         self.rebuild_glyph_index();
         self.revision += 1;
+        self.cached_shared = None;
     }
 
     /// Build a `station_id -> station_name` map from `self.meta["masters"]`
@@ -2971,6 +2979,11 @@ impl RustDoc {
     /// `true` if any drawing was modified.
     pub fn canonicalize_drawings(&mut self) -> bool {
         let station_names = self.station_name_by_id();
+        // CT-20: Drop `cached_shared` before mutating `GlyphSlot::Typed` so
+        // `Arc::make_mut(&mut t.glyph)` mutates in place instead of cloning
+        // every glyph against a stale `cached_shared` ref, and never retains a
+        // stale `cached_shared`.
+        self.cached_shared = None;
         let mut modified = false;
         for slot in &mut self.glyphs {
             if slot.canonicalize_drawings(&station_names) {
@@ -10178,5 +10191,94 @@ mod tests {
         let b_layers = b_val["layers"].as_array().unwrap();
         assert!(b_layers[0].get("isInterpolated").is_none());
         assert!(b_layers[0].get("name").is_none());
+    }
+
+    #[test]
+    fn ct20_clear_cached_shared_align_and_canonicalize_drawings_in_place() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "glyphOrder": ["B", "A"],
+            "masters": [
+                { "id": "M1", "name": { "dflt": "Regular" }, "location": {}, "metrics": {} }
+            ],
+            "glyphs": [
+                {
+                    "id": "g-a",
+                    "name": "A",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        {
+                            "id": "L1",
+                            "name": "Regular",
+                            "width": 500,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": [],
+                            "format_specific": { "isInterpolated": false }
+                        }
+                    ]
+                },
+                {
+                    "id": "g-b",
+                    "name": "B",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        {
+                            "id": "L2",
+                            "width": 600,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let mut doc = RustDoc::from_value(font_json).unwrap();
+        // Warm cached_shared, then verify clear_cached_shared drops it.
+        let shared1 = doc.to_shared_active_font_arc().unwrap();
+        assert!(doc.cached_shared.is_some());
+        drop(shared1);
+        doc.clear_cached_shared();
+        assert!(doc.cached_shared.is_none());
+
+        // Warm cached_shared, then verify canonicalize_drawings drops it before
+        // Arc::make_mut so the Typed glyph mutates in place (same Arc ptr) and
+        // does not leave a stale cached_shared.
+        let _ = doc.to_shared_active_font_arc().unwrap();
+        assert!(doc.cached_shared.is_some());
+        let ptr_before = doc.glyphs[0]
+            .as_typed_arc()
+            .map(Arc::as_ptr)
+            .expect("typed glyph A");
+        assert!(doc.canonicalize_drawings());
+        assert!(
+            doc.cached_shared.is_none(),
+            "CT-20: canonicalize_drawings must clear cached_shared"
+        );
+        let ptr_after = doc.glyphs[0]
+            .as_typed_arc()
+            .map(Arc::as_ptr)
+            .expect("typed glyph A");
+        assert_eq!(
+            ptr_before, ptr_after,
+            "CT-20: canonicalize_drawings must mutate Typed glyph in place when only cached_shared held a ref"
+        );
+
+        // Warm cached_shared, then verify align_glyphs_to_glyph_order clears it
+        // and rebuilds with the new glyph order.
+        let _ = doc.to_shared_active_font_arc().unwrap();
+        assert!(doc.cached_shared.is_some());
+        doc.align_glyphs_to_glyph_order();
+        assert!(
+            doc.cached_shared.is_none(),
+            "CT-20: align_glyphs_to_glyph_order must clear cached_shared"
+        );
+        assert_eq!(doc.glyphs[0].name(), Some("B"));
+        assert_eq!(doc.glyphs[1].name(), Some("A"));
+        let shared2 = doc.to_shared_active_font_arc().unwrap();
+        assert_eq!(shared2.glyphs[0].name.as_str(), "B");
+        assert_eq!(shared2.glyphs[1].name.as_str(), "A");
     }
 }

@@ -2341,6 +2341,14 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
         .map(|f| f.glyphs.iter().map(|g| (g.name.as_str(), g)).collect());
 
     let base_cid = (client_id_base.max(1.0) as u64) & 0x7fff_ffff;
+    // CT-20: Clear `cached_shared` once before batch upserts so `doc.upsert_glyph`
+    // stays O(1) per glyph instead of cloning `SharedUnifiedFont` + scanning
+    // `glyph_universe` O(N) times per glyph.
+    if pairs.len() > 1 {
+        with_doc_mut(handle, |doc| {
+            doc.clear_cached_shared();
+        });
+    }
     // CW-270: Upsert each hydrated glyph into DOC_STORE per-iteration and drop its
     // `serde_json::Value` immediately instead of batch-buffering all DOM values.
     let mut encoded_shards: Vec<(String, Vec<u8>)> = Vec::with_capacity(pairs.len());
@@ -2413,6 +2421,11 @@ pub fn ydoc_hydrate_cloud_glyphs_batch(handle: u32, packed: &[u8]) -> Result<Str
     DOC_STORE.with(|cell| -> Result<(), JsValue> {
         let mut store = cell.borrow_mut();
         let mut doc_opt = store.get_mut(handle);
+        if count > 1 {
+            if let Some(doc) = doc_opt.as_deref_mut() {
+                doc.clear_cached_shared();
+            }
+        }
         let station_names = doc_opt
             .as_deref()
             .map(counterpunch_core::doc_store::RustDoc::station_name_by_id)

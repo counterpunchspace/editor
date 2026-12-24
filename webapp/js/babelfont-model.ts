@@ -2383,8 +2383,11 @@ function appendMapArrayValue<Key, Value>(
 function getModelFormatSpecific(
     modelObj: ModelBase
 ): Record<string, Unsafe> | undefined {
-    return (modelObj.toJSON() as { format_specific?: Record<string, Unsafe> })
-        .format_specific;
+    return (
+        modelObj._getBackingRecord() as {
+            format_specific?: Record<string, Unsafe>;
+        }
+    ).format_specific;
 }
 
 function setFormatSpecificKey(
@@ -2393,7 +2396,7 @@ function setFormatSpecificKey(
     value: string | Record<string, Unsafe> | undefined
 ): void {
     assertModelMutationAllowed();
-    const data = modelObj.toJSON() as {
+    const data = modelObj._getBackingRecord() as {
         format_specific?: Record<string, Unsafe>;
     };
     if (value === undefined) {
@@ -2991,7 +2994,7 @@ function formatReprName(
 function getFormatSpecificValue(
     owner: ModelBase
 ): Record<string, Unsafe> | undefined {
-    const record = owner.toJSON() as {
+    const record = owner._getBackingRecord() as {
         format_specific?: Record<string, Unsafe>;
     };
     return getLiveMutableValue(
@@ -2999,8 +3002,11 @@ function getFormatSpecificValue(
         'format_specific',
         record.format_specific,
         () =>
-            (owner.toJSON() as { format_specific?: Record<string, Unsafe> })
-                .format_specific
+            (
+                owner._getBackingRecord() as {
+                    format_specific?: Record<string, Unsafe>;
+                }
+            ).format_specific
     );
 }
 
@@ -3015,20 +3021,27 @@ function setFormatSpecificValue(
     value: Record<string, Unsafe> | undefined
 ): void {
     assertModelMutationAllowed();
-    const record = owner.toJSON() as {
+    const record = owner._getBackingRecord() as {
         format_specific?: Record<string, Unsafe>;
     };
     const hadKey = Object.prototype.hasOwnProperty.call(
         record,
         'format_specific'
     );
-    const old = snapshotIfRustProxy(record.format_specific);
+    const needsOld =
+        !isModelRecordingSuppressed(owner) &&
+        bridgeHasRecording(getPatchSyncEngine());
+    const old = needsOld
+        ? snapshotIfRustProxy(record.format_specific)
+        : undefined;
     record.format_specific = value;
     try {
         recordAndMarkDirty(owner, 'format_specific', old, value);
     } catch (error) {
-        if (hadKey) record.format_specific = old;
-        else delete record.format_specific;
+        if (needsOld) {
+            if (hadKey) record.format_specific = old;
+            else delete record.format_specific;
+        }
         throw error;
     }
 }
@@ -3042,20 +3055,38 @@ abstract class ModelBase<TData = Unsafe, TParent = Unsafe> {
         this._parentObject = parentObject;
     }
     protected abstract get _currentData(): TData;
+    /**
+     * Direct backing record (`this._currentData`) without any serialization
+     * normalization or shallow copy (e.g. `Drawing.toJSON()` synthesizing
+     * `shapes: []` on empty drawings). Internal mutation helpers must write
+     * here so mutations persist to the live RustDoc proxy.
+     */
+    _getBackingRecord(): Record<string, unknown> {
+        return this._currentData as Record<string, unknown>;
+    }
     protected _setDataProp<K extends keyof TData & string>(
         key: K,
-        value: TData[K]
+        value: TData[K],
+        needOld: boolean = false
     ): TData[K] {
         assertModelMutationAllowed();
         const data = this._currentData as Record<string, unknown>;
         const hadKey = Object.prototype.hasOwnProperty.call(data, key);
-        const old = snapshotIfRustProxy(data[key] as TData[K]);
+        const needsOld =
+            needOld ||
+            (!isModelRecordingSuppressed(this) &&
+                bridgeHasRecording(getPatchSyncEngine()));
+        const old = needsOld
+            ? snapshotIfRustProxy(data[key] as TData[K])
+            : (undefined as TData[K]);
         data[key] = value;
         try {
             recordAndMarkDirty(this, key, old, value);
         } catch (error) {
-            if (hadKey) data[key] = old;
-            else delete data[key];
+            if (needsOld) {
+                if (hadKey) data[key] = old;
+                else delete data[key];
+            }
             throw error;
         }
         return old;
@@ -12890,7 +12921,11 @@ export class Font extends ModelBase {
     ): void {
         const prop =
             side === 'first' ? 'first_kern_groups' : 'second_kern_groups';
-        const old = this._setDataProp(prop, value);
+        const old = this._setDataProp(
+            prop,
+            value,
+            suppressModelRecordingDepth === 0
+        );
         if (suppressModelRecordingDepth === 0) {
             const changed = collectChangedKerningGroupMembers(old, value);
             if (changed.size > 0) {
@@ -13451,9 +13486,12 @@ export class Font extends ModelBase {
     ): void {
         const rawFeaturesProxy = this._doc().features;
         if (!rawFeaturesProxy || typeof rawFeaturesProxy !== 'object') return;
-        // PM-26: Short-circuit empty features or RustDoc-backed features whose
-        // raw JSON mentions none of the target glyph names before snapshotting.
+        // PM-26 / PM-30: Short-circuit empty features or RustDoc-backed features
+        // whose raw JSON mentions none of the target glyph names before
+        // snapshotting, and reuse the fetched raw JSON so `features` is never
+        // fetched twice across WASM.
         const rustHandle = getRustDocHandle(rawFeaturesProxy);
+        let prefetchedRawJson: string | null = null;
         if (rustHandle !== null) {
             if (Object.keys(rawFeaturesProxy as object).length === 0) return;
             if (targetGlyphNames) {
@@ -13476,6 +13514,7 @@ export class Font extends ModelBase {
                         }
                     }
                     if (!anyMentioned) return;
+                    prefetchedRawJson = rawJson;
                 }
             }
         } else {
@@ -13492,7 +13531,10 @@ export class Font extends ModelBase {
                 !!plain.prefixes && Object.keys(plain.prefixes).length > 0;
             if (!hasClasses && !hasFeatures && !hasPrefixes) return;
         }
-        const raw = snapshotIfRustProxy(rawFeaturesProxy);
+        const raw =
+            prefetchedRawJson !== null
+                ? (JSON.parse(prefetchedRawJson) as typeof rawFeaturesProxy)
+                : snapshotIfRustProxy(rawFeaturesProxy);
         if (!raw) return;
         const visit = (
             f: typeof raw,

@@ -3460,6 +3460,7 @@ export class PatchSyncEngine {
         owned: CloudOwnedFontData;
         fontJson: Record<string, unknown>;
         layout: RoomLayout;
+        alreadyDetached?: boolean;
     }): { shards: EncodedShard[]; wroteDeps: boolean } {
         const allShards = this.encodeDocumentSet({ copyBytes: false });
         const nonGlyphShards: EncodedShard[] = [];
@@ -3480,12 +3481,28 @@ export class PatchSyncEngine {
             clone._roomLayoutCache = undefined;
             const existingOptHandle = getRustDocHandle(options.fontJson);
             if (existingOptHandle !== null) {
-                clone._docHandle = copyRustDoc(existingOptHandle);
-                clone._ownsDocHandle = true;
-                clone._docRootView = createRustDocRootView<
-                    Record<string, Unsafe>
-                >(clone._docHandle);
-            } else clone._attachDoc(cloneJsonValue(options.fontJson));
+                clone._releaseOwnedDocHandle();
+                if (options.alreadyDetached) {
+                    clone._docHandle = existingOptHandle;
+                    clone._ownsDocHandle = false;
+                    clone._docRootView = options.fontJson as Record<
+                        string,
+                        Unsafe
+                    >;
+                } else {
+                    clone._docHandle = copyRustDoc(existingOptHandle);
+                    clone._ownsDocHandle = true;
+                    clone._docRootView = createRustDocRootView<
+                        Record<string, Unsafe>
+                    >(clone._docHandle);
+                }
+            } else {
+                clone._attachDoc(
+                    options.alreadyDetached
+                        ? options.fontJson
+                        : cloneJsonValue(options.fontJson)
+                );
+            }
             clone.syncCloudOwnedProjection(options.owned);
             const wroteDeps = clone.syncCompleteFontDepsFromLoadedGlyphs(
                 options.fontJson
@@ -7291,12 +7308,17 @@ export class PatchSyncEngine {
             ) {
                 this._withGlyphEvictionSuspended(
                     () => {
-                        this._applyEncodedShards(
-                            [...nonGlyphShards, ...otherGlyphShards],
-                            { cacheFreshGlyphBytes: true }
-                        );
-                        this._rebuildGlyphNameIndexFromDocs(true);
-                        this._rehydrateEntireFontJsonFromYDoc();
+                        if (
+                            nonGlyphShards.length > 0 ||
+                            otherGlyphShards.length > 0
+                        ) {
+                            this._applyEncodedShards(
+                                [...nonGlyphShards, ...otherGlyphShards],
+                                { cacheFreshGlyphBytes: true }
+                            );
+                            this._rebuildGlyphNameIndexFromDocs(true);
+                            this._rehydrateEntireFontJsonFromYDoc();
+                        }
                         const liveCatalogRaw = this._readTopLevelJsonFromY(
                             CORE_GLYPH_CATALOG_KEY
                         );
@@ -7351,31 +7373,55 @@ export class PatchSyncEngine {
                             const previousGlyphIdByName = new Map(
                                 this._glyphIdByName
                             );
+                            const batchShardByGlyphId = new Map<
+                                string,
+                                EncodedShard
+                            >();
+                            for (const { shard, glyphId } of liveBatchShards) {
+                                batchShardByGlyphId.set(glyphId, shard);
+                            }
+                            const fallbackShards: EncodedShard[] = [];
+                            const fallbackShardDocIds = new Set<string>();
+                            const pushFallbackShard = (
+                                shard: EncodedShard
+                            ): void => {
+                                if (fallbackShardDocIds.has(shard.documentId))
+                                    return;
+                                fallbackShardDocIds.add(shard.documentId);
+                                fallbackShards.push(shard);
+                            };
+                            let hadExternalHolderCollision = false;
                             const claimGlyphName = (
                                 glyphId: string,
                                 name: string
                             ): void => {
                                 const holder = this._glyphIdByName.get(name);
                                 if (holder && holder !== glyphId) {
-                                    if (catalog?.[glyphId]?.name !== name)
+                                    const keepHolder =
+                                        catalog?.[glyphId]?.name !== name ||
+                                        (catalog?.[holder]?.name === name &&
+                                            previousGlyphIdByName.get(name) ===
+                                                holder);
+                                    if (keepHolder) {
+                                        const winnerShard =
+                                            batchShardByGlyphId.get(holder);
+                                        if (winnerShard) {
+                                            pushFallbackShard(winnerShard);
+                                        } else {
+                                            hadExternalHolderCollision = true;
+                                        }
                                         return;
-                                    if (
-                                        catalog?.[holder]?.name === name &&
-                                        previousGlyphIdByName.get(name) ===
-                                            holder
-                                    )
-                                        return;
+                                    }
                                     this._forgetGlyphNameForId(holder);
                                 }
                                 this._glyphIdByName.set(name, glyphId);
                                 this._glyphNameById.set(glyphId, name);
                             };
-                            const fallbackShards: EncodedShard[] = [];
                             for (let i = 0; i < batchResults.length; i++) {
                                 const entry = batchResults[i]!;
                                 const { shard, glyphId } = liveBatchShards[i]!;
                                 if (!entry.ok) {
-                                    fallbackShards.push(shard);
+                                    pushFallbackShard(shard);
                                     continue;
                                 }
                                 this._glyphShards.set(glyphId, {
@@ -7403,10 +7449,15 @@ export class PatchSyncEngine {
                                     claimGlyphName(glyphId, entry.storedName);
                                 }
                             }
-                            if (fallbackShards.length > 0) {
-                                this._applyEncodedShards(fallbackShards, {
-                                    cacheFreshGlyphBytes: true
-                                });
+                            if (
+                                fallbackShards.length > 0 ||
+                                hadExternalHolderCollision
+                            ) {
+                                if (fallbackShards.length > 0) {
+                                    this._applyEncodedShards(fallbackShards, {
+                                        cacheFreshGlyphBytes: true
+                                    });
+                                }
                                 this._rebuildGlyphNameIndexFromDocs(true);
                                 this._rehydrateEntireFontJsonFromYDoc();
                             } else {
@@ -13350,7 +13401,8 @@ export class PatchSyncEngine {
                         scope,
                         combinedReplayTargets,
                         prepared.resettleDerivedDrawings,
-                        prepared.replayEntries
+                        prepared.replayEntries,
+                        syncedTargets
                     );
                 if (drawingSyncTargets) {
                     // CT-30: Skip re-syncing targets already synced from Y.Doc
@@ -13438,12 +13490,16 @@ export class PatchSyncEngine {
         scope: UndoScope,
         workerReplayTargets: WorkerReplayTarget[],
         resettleDerivedDrawings = false,
-        originEntries?: ChangeLogEntry[]
+        originEntries?: ChangeLogEntry[],
+        alreadySyncedTargets?: ReadonlySet<string>
     ): WorkerReplayTarget[] | null {
         if (scope !== 'layer' || !workerReplayTargets.length) return null;
         if (
-            !workerReplayTargets.every((replayTarget) =>
-                this._canPatchDrawingFromYDoc(replayTarget)
+            !workerReplayTargets.every(
+                (replayTarget) =>
+                    alreadySyncedTargets?.has(
+                        `${replayTarget.glyphName}\0${replayTarget.layerId}`
+                    ) || this._canPatchDrawingFromYDoc(replayTarget)
             )
         )
             return null;
@@ -14665,9 +14721,18 @@ export class PatchSyncEngine {
                 'Remote Yjs updates require scoped change metadata.'
             );
         }
+        const fingerprintDrawingTargets = syncedTargets?.size
+            ? Array.from(drawingTargets.values()).filter(
+                  (target) =>
+                      glyphNames.has(target.glyphName) ||
+                      !syncedTargets.has(
+                          `${target.glyphName}\0${target.layerId}`
+                      )
+              )
+            : Array.from(drawingTargets.values());
         const fingerprintTargets = this._collectRemoteFingerprintTargets(
             glyphNames,
-            Array.from(drawingTargets.values())
+            fingerprintDrawingTargets
         );
         const previousFingerprintSnapshot =
             fingerprintTargets !== undefined
@@ -19539,15 +19604,59 @@ export class PatchSyncEngine {
             syncedTargets,
             recordDependent(target, false)
         );
-        const fgDrawing = this._getFontJsonDrawing(
-            target.glyphName,
-            target.layerId
-        );
-        const bgId =
-            typeof fgDrawing?.background_layer_id === 'string'
-                ? fgDrawing.background_layer_id
-                : null;
-        if (bgId && this._getFontJsonDrawing(target.glyphName, bgId)) {
+        const canDirectSettle =
+            getRustDocHandle(this._docView()) !== null &&
+            typeof getRustDocBackend().rust_doc_drawing_merge_to_yrs ===
+                'function';
+        let bgId: string | null = null;
+        let hasBgDrawing = false;
+        const fontModel = canDirectSettle ? this._getResettleFontModel() : null;
+        if (canDirectSettle && fontModel) {
+            const glyph = fontModel.findGlyph?.(target.glyphName) as
+                | {
+                      findDrawingById?: (id: string) => {
+                          background_drawing_id?: unknown;
+                          background_layer_id?: unknown;
+                      } | null;
+                  }
+                | null
+                | undefined;
+            if (!glyph) {
+                hasBgDrawing = false;
+            } else if (typeof glyph.findDrawingById === 'function') {
+                const fgModel = glyph.findDrawingById(target.layerId);
+                const rawBgId =
+                    fgModel?.background_drawing_id ??
+                    fgModel?.background_layer_id;
+                bgId = typeof rawBgId === 'string' ? rawBgId : null;
+                hasBgDrawing = Boolean(bgId && glyph.findDrawingById(bgId));
+            } else {
+                const fgDrawing = this._getFontJsonDrawing(
+                    target.glyphName,
+                    target.layerId
+                );
+                bgId =
+                    typeof fgDrawing?.background_layer_id === 'string'
+                        ? fgDrawing.background_layer_id
+                        : null;
+                hasBgDrawing = Boolean(
+                    bgId && this._getFontJsonDrawing(target.glyphName, bgId)
+                );
+            }
+        } else {
+            const fgDrawing = this._getFontJsonDrawing(
+                target.glyphName,
+                target.layerId
+            );
+            bgId =
+                typeof fgDrawing?.background_layer_id === 'string'
+                    ? fgDrawing.background_layer_id
+                    : null;
+            hasBgDrawing = Boolean(
+                bgId && this._getFontJsonDrawing(target.glyphName, bgId)
+            );
+        }
+        if (bgId && hasBgDrawing) {
             const bgTarget = { glyphName: target.glyphName, layerId: bgId };
             this._persistSettledReplayTarget(
                 bgTarget,
@@ -20628,14 +20737,19 @@ export class PatchSyncEngine {
         const seenDerived = new Set<string>();
         const pushDerivedTarget = (
             target: WorkerReplayTarget,
-            drawingJson: Record<string, unknown>
+            drawingJson: Record<string, unknown> | undefined
         ): void => {
             const key = `${target.glyphName}\0${target.layerId}`;
             if (seenDerived.has(key)) return;
             seenDerived.add(key);
             derivedTargets.push(target);
-            derivedDrawingByKey.set(key, drawingJson);
+            if (drawingJson !== undefined)
+                derivedDrawingByKey.set(key, drawingJson);
         };
+        const canDirectSettle =
+            getRustDocHandle(this._docView()) !== null &&
+            typeof getRustDocBackend().rust_doc_drawing_merge_to_yrs ===
+                'function';
         for (const target of closure.recomposeTargets) {
             if (
                 originatingGlyphName &&
@@ -20647,12 +20761,46 @@ export class PatchSyncEngine {
                 !closure.mutatedGlyphNames.has(target.glyphName)
             )
                 continue;
+            if (canDirectSettle) {
+                const glyph = fontModel.findGlyph?.(target.glyphName) as
+                    | {
+                          findDrawingById?: (id: string) => {
+                              background_drawing_id?: unknown;
+                              background_layer_id?: unknown;
+                          } | null;
+                      }
+                    | null
+                    | undefined;
+                if (!glyph) continue;
+                if (typeof glyph.findDrawingById === 'function') {
+                    const fgModel = glyph.findDrawingById(target.layerId);
+                    if (!fgModel) continue;
+                    pushDerivedTarget(target, undefined);
+                    const rawBgId =
+                        fgModel.background_drawing_id ??
+                        fgModel.background_layer_id;
+                    const bgId = typeof rawBgId === 'string' ? rawBgId : null;
+                    if (bgId && glyph.findDrawingById(bgId)) {
+                        pushDerivedTarget(
+                            {
+                                glyphName: target.glyphName,
+                                layerId: bgId
+                            },
+                            undefined
+                        );
+                    }
+                    continue;
+                }
+            }
             const fgDrawing = this._getFontJsonDrawing(
                 target.glyphName,
                 target.layerId
             );
             if (!fgDrawing) continue;
-            pushDerivedTarget(target, fgDrawing);
+            pushDerivedTarget(
+                target,
+                canDirectSettle ? undefined : fgDrawing
+            );
             // Left-sidebearing metrics-key recomposition shifts a foreground
             // drawing’s paired materialized background drawing in lockstep
             // (`translateMaterializedBackgroundDrawingContentsX`), so persist
@@ -20670,7 +20818,7 @@ export class PatchSyncEngine {
                         glyphName: target.glyphName,
                         layerId: bgId
                     },
-                    bgDrawing
+                    canDirectSettle ? undefined : bgDrawing
                 );
             }
         }

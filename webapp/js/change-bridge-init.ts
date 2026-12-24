@@ -2600,6 +2600,7 @@ export async function handleCommittedChangeRefresh(
     // The overview and filters follow the change even when the canvas
     // refresh or the compile fails; a tile otherwise keeps the old outline.
     let compileCompleted = false;
+    let deferPostCommitUi = false;
     try {
         const isRemote = origin === 'remote';
         const { editType, changeSource } = isRemote
@@ -2638,6 +2639,10 @@ export async function handleCommittedChangeRefresh(
             typeof window.fontCompilation?.isSharedMemoryUnifiedMode ===
                 'function' &&
             window.fontCompilation.isSharedMemoryUnifiedMode() === true;
+        deferPostCommitUi =
+            origin === 'local' &&
+            canPipelineCompile &&
+            !committedEntriesTouchAxes(entries);
         const selectedDrawingId =
             window.glyphCanvas?.outlineEditor?.selectedDrawingId;
         const selectedGlyphName = getActiveEditedGlyphName();
@@ -2906,7 +2911,11 @@ export async function handleCommittedChangeRefresh(
     } finally {
         if (appliedIdleViewLock && !compileCompleted)
             window.glyphCanvas?.clearIdleViewLock?.();
-        await refreshPostCommitUi();
+        if (deferPostCommitUi) {
+            void refreshPostCommitUi().catch(logRefreshFailure);
+        } else {
+            await refreshPostCommitUi();
+        }
     }
 }
 

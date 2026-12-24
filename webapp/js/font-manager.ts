@@ -220,6 +220,17 @@ type InternalFontOpenSessionState =
       });
 
 let fontOpenSessionState: InternalFontOpenSessionState = { kind: 'idle' };
+let pendingOverviewRenderWaiter: {
+    openSessionId: string;
+    cancel: () => void;
+} | null = null;
+
+function cancelPendingOverviewRenderWait(): void {
+    const pending = pendingOverviewRenderWaiter;
+    if (!pending) return;
+    pendingOverviewRenderWaiter = null;
+    pending.cancel();
+}
 
 /** Read-only snapshot of the active `fontLoaded` startup session (for tests). */
 export function getFontOpenSessionState(): Readonly<FontOpenSessionState> {
@@ -251,6 +262,7 @@ function clearActiveOpenSessionResources(
 }
 
 export function cancelActiveOpenSession(): void {
+    cancelPendingOverviewRenderWait();
     if (fontOpenSessionState.kind === 'idle') return;
     const prior = fontOpenSessionState;
     fontOpenSessionState = { kind: 'idle' };
@@ -4569,7 +4581,8 @@ class FontManager {
                         : {})
                 });
             });
-            const syncedDrawingData = modelDrawing.toJSON() as Babelfont.Layer &
+            const syncedDrawingData = (modelDrawing._getBackingRecord?.() ??
+                modelDrawing.toJSON()) as Babelfont.Layer &
                 Record<string, unknown>;
             Object.assign(syncedDrawingData, {
                 ...(drawingData.name !== undefined
@@ -4600,8 +4613,8 @@ class FontManager {
             modelDrawing.invalidateContentCaches();
             return syncedDrawingData;
         }
-        const rawDrawingData = modelDrawing.toJSON() as Babelfont.Layer &
-            Record<string, unknown>;
+        const rawDrawingData = (modelDrawing._getBackingRecord?.() ??
+            modelDrawing.toJSON()) as Babelfont.Layer & Record<string, unknown>;
         Object.assign(rawDrawingData, drawingData);
         modelDrawing.invalidateContentCaches();
         return rawDrawingData;
@@ -8142,23 +8155,46 @@ function isActiveOpenSession(openSessionId: string): boolean {
     return getActiveOpenSession(openSessionId) !== null;
 }
 
-function waitForInitialOverviewRender(openSessionId: string): Promise<void> {
+export function waitForInitialOverviewRender(
+    openSessionId: string
+): Promise<void> {
+    cancelPendingOverviewRenderWait();
     if (
         !(window as Window & { glyphOverviewInstance?: unknown })
             .glyphOverviewInstance
     )
         return Promise.resolve();
     return new Promise<void>((resolve) => {
-        const onOverviewRendered = (event: Event) => {
-            const detail = (event as CustomEvent<{ openSessionId?: string }>)
-                .detail;
-            if (detail?.openSessionId !== openSessionId) return;
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
             window.removeEventListener(
                 'overviewInitialRenderComplete',
                 onOverviewRendered
             );
+            if (pendingOverviewRenderWaiter?.cancel === finish) {
+                pendingOverviewRenderWaiter = null;
+            }
             resolve();
         };
+        const onOverviewRendered = (event: Event) => {
+            const detail = (event as CustomEvent<{ openSessionId?: string }>)
+                .detail;
+            const supersededByNewSession =
+                fontOpenSessionState.kind !== 'idle' &&
+                fontOpenSessionState.openSessionId !== openSessionId;
+            if (
+                detail?.openSessionId === openSessionId ||
+                supersededByNewSession ||
+                (detail?.openSessionId !== undefined &&
+                    detail.openSessionId !== openSessionId &&
+                    !isActiveOpenSession(openSessionId))
+            ) {
+                finish();
+            }
+        };
+        pendingOverviewRenderWaiter = { openSessionId, cancel: finish };
         window.addEventListener(
             'overviewInitialRenderComplete',
             onOverviewRendered

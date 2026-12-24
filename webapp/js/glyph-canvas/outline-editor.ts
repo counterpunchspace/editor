@@ -5982,18 +5982,21 @@ export class OutlineEditor {
             policy.reconcileFromStored.anchors &&
             storedJson
         ) {
-            currentDrawingData.anchors = Array.isArray(storedJson.anchors)
-                ? cloneJsonValue(storedJson.anchors)
-                : [];
+            currentDrawingData.anchors =
+                Array.isArray(storedJson.anchors) &&
+                storedJson.anchors.length > 0
+                    ? cloneJsonValue(storedJson.anchors)
+                    : [];
         }
         if (
             reconciledStoredJson === null &&
             policy.reconcileFromStored.guides &&
             storedJson
         ) {
-            currentDrawingData.guides = Array.isArray(storedJson.guides)
-                ? cloneJsonValue(storedJson.guides)
-                : [];
+            currentDrawingData.guides =
+                Array.isArray(storedJson.guides) && storedJson.guides.length > 0
+                    ? cloneJsonValue(storedJson.guides)
+                    : [];
         }
         const shouldSyncAnchors =
             policy.writeAnchors &&
@@ -24131,9 +24134,11 @@ export class OutlineEditor {
             typeof activeStoredDrawing.toJSON === 'function'
         ) {
             const storedJson = activeStoredDrawing.toJSON() as Babelfont.Layer;
-            currentDrawingData.guides = Array.isArray(storedJson?.guides)
-                ? cloneJsonValue(storedJson.guides)
-                : [];
+            currentDrawingData.guides =
+                Array.isArray(storedJson?.guides) &&
+                storedJson.guides.length > 0
+                    ? cloneJsonValue(storedJson.guides)
+                    : [];
         }
     }
     async saveDrawingData(
