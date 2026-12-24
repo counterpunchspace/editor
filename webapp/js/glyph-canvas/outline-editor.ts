@@ -4261,7 +4261,11 @@ export class OutlineEditor {
             currentDrawingData.width = detachedRawDrawing.width;
             currentDrawingData.height = detachedRawDrawing.height;
             currentDrawingData.vertWidth = detachedRawDrawing.vertWidth;
-            currentDrawingData.offset = detachedRawDrawing.offset;
+            if (detachedRawDrawing.offset === undefined) {
+                delete currentDrawingData.offset;
+            } else {
+                currentDrawingData.offset = detachedRawDrawing.offset;
+            }
             (
                 currentDrawingData as Babelfont.Layer & {
                     _offsetApplied?: boolean;
@@ -8858,6 +8862,13 @@ export class OutlineEditor {
                   isInterpolated: false
               }
             : exactNormalized;
+        if (
+            mergedExactNormalized &&
+            preservedExactNormalized &&
+            preservedExactNormalized.offset === undefined
+        ) {
+            delete mergedExactNormalized.offset;
+        }
         if (
             mergedExactNormalized?.shapes &&
             (interpolatedNormalized?.shapes?.length ||
@@ -20917,6 +20928,9 @@ export class OutlineEditor {
             );
         }
         Object.assign(currentDrawingData, exactNormalized);
+        if (exactNormalized.offset === undefined) {
+            delete currentDrawingData.offset;
+        }
         restoreRetainedVerticalMetrics();
     }
     private getPathModelForContour(contourIndex: number): Path | null {
