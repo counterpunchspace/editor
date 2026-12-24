@@ -1790,10 +1790,16 @@ export async function catchUpCloudDocument(options: {
                 // is durable, so the expected write is in it, whichever
                 // concurrent writer's stamp the document kept. Waiting for
                 // that stamp would hold back every later catch-up.
+                // Guard tailHighWater === 0 when an expected revision is still
+                // unsatisfied so an in-flight collaborator HTTP glyph write is
+                // not prematurely marked converged at logId 0 (CT-15).
                 if (
                     resident &&
                     !options.forceBody &&
-                    Number.isInteger(tailHighWater)
+                    Number.isInteger(tailHighWater) &&
+                    (tailHighWater > 0 ||
+                        !expectedRevision ||
+                        revisionSatisfied(expectedRevision))
                 ) {
                     if (tailHighWater > afterLogId)
                         advanceLogCursor(tailHighWater, false);

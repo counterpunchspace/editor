@@ -3289,6 +3289,44 @@ export class CloudPlugin extends FilesystemPlugin {
                     this._lastOverviewHydrationChangedResidency = true;
                 }
             }
+            // Catch up any newly hydrated or resident glyph whose revision on
+            // font-core advanced while POST /pack was in flight (CT-15).
+            if (
+                isCurrent() &&
+                typeof bridge.glyphHasCatchUpRevision === 'function' &&
+                typeof bridge.hasResidentGlyphDocument === 'function'
+            ) {
+                const candidateIds = [
+                    ...new Set([
+                        ...result.workingIds,
+                        ...result.hiddenIds,
+                        ...seedIds
+                    ])
+                ];
+                const staleHydratedIds: string[] = [];
+                const staleTokenMap = new Map<string, string>();
+                for (const glyphId of candidateIds) {
+                    const documentId = glyphDocumentId(glyphId);
+                    if (!bridge.hasResidentGlyphDocument(documentId)) continue;
+                    const rev =
+                        resolveHydrateGlyphRevision(glyphId) ??
+                        this._seenGlyphRevisions.get(glyphId);
+                    if (!rev) continue;
+                    if (
+                        bridge.glyphHasCatchUpRevision(documentId, rev) !== true
+                    ) {
+                        staleHydratedIds.push(glyphId);
+                        staleTokenMap.set(glyphId, rev);
+                    }
+                }
+                if (staleHydratedIds.length > 0) {
+                    this._enqueueGlyphCatchUp(
+                        staleHydratedIds,
+                        { includeUnloaded: false },
+                        staleTokenMap
+                    );
+                }
+            }
             if (isCurrent()) {
                 const nextPreviewOnly =
                     isSparseSession && result.previewOnly === true;
