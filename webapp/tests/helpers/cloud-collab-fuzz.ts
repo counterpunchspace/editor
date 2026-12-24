@@ -4729,6 +4729,49 @@ export async function diagnoseStaleCompile(page: Page): Promise<string> {
         },
         { names: FUZZ_GLYPHS, location: FUZZ_COMPARE_LOCATION }
     );
+    const workerStateDiag = await page.evaluate(async () => {
+        const w = window as any;
+        try {
+            const unified =
+                w.fontCompilation?.isSharedMemoryUnifiedMode?.() ?? null;
+            const mirrorKind = w.fontManager?.workerMirrorState?.kind ?? null;
+            const docCache = w.fontCompilation?._workerDocCacheState ?? null;
+            const dump = await w.fontCompilation
+                ?.sendMessage?.({ type: 'dumpWorkerCacheState' })
+                ?.catch?.(() => null);
+            const aDocLayer = w.currentFontModel
+                ?.findGlyph?.('a')
+                ?.findDrawingById?.('M1')
+                ?.toJSON?.();
+            const aDocNode2 = aDocLayer?.shapes?.[0]?.nodes?.[2] ?? null;
+            const beforeSync = await w.fontCompilation
+                ?.sendMessage?.({
+                    type: 'getGlyphOutlines',
+                    glyphNames: ['a'],
+                    location: { wght: 400 },
+                    flattenComponents: true
+                })
+                ?.catch?.(() => null);
+            await w.fontCompilation
+                ?.sendMessage?.({
+                    type: 'syncSharedFont',
+                    changedGlyphs: ['a'],
+                    metaChanged: false
+                })
+                ?.catch?.(() => null);
+            const afterSyncOnly = await w.fontCompilation
+                ?.sendMessage?.({
+                    type: 'getGlyphOutlines',
+                    glyphNames: ['a'],
+                    location: { wght: 400 },
+                    flattenComponents: true
+                })
+                ?.catch?.(() => null);
+            return `unified=${unified} mirror=${mirrorKind} docCache=${JSON.stringify(docCache)} aDocNode2=${JSON.stringify(aDocNode2)} beforeSync=${beforeSync?.outlinesJson?.slice(0, 180)} afterSyncOnly=${afterSyncOnly?.outlinesJson?.slice(0, 180)} dumpEpochs=${JSON.stringify(dump?.dumpJson ? JSON.parse(dump.dumpJson).epochs : null)}`;
+        } catch (error) {
+            return `workerStateDiag error: ${error instanceof Error ? error.message : String(error)}`;
+        }
+    });
     // A recompile that fails is part of the answer, not a reason to stop.
     const recompileError = await page.evaluate(async () => {
         try {
@@ -4756,7 +4799,7 @@ export async function diagnoseStaleCompile(page: Page): Promise<string> {
     const layers = failing.length
         ? `\n${(await describeGlyphLayers(page, failing)).join('\n')}`
         : '';
-    return `editing worker differs from fresh worker for: ${workerDiff.join(', ') || 'none'}; recompile ${healed ? 'fixes' : 'does not fix'} the font${recompileError ? ` (recompile failed: ${recompileError.slice(0, 300)})` : ''}${layers}`;
+    return `editing worker differs from fresh worker for: ${workerDiff.join(', ') || 'none'}; recompile ${healed ? 'fixes' : 'does not fix'} the font${recompileError ? ` (recompile failed: ${recompileError.slice(0, 300)})` : ''}; ${workerStateDiag}${layers}`;
 }
 
 /**
