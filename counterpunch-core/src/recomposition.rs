@@ -331,7 +331,7 @@ pub fn compute_automatic_layout(
             component_override_anchor(comp),
         );
 
-        let mut sticky_first_base_x = orig_coeffs[4];
+        let mut sticky_first_base_x = orig_coeffs[4] + crate::metrics::drawing_offset(drawing);
         if prev_unattached_base.is_none()
             && left_offset.abs() > METRIC_EPSILON
             && (sticky_first_base_x - left_offset).abs() <= METRIC_EPSILON
