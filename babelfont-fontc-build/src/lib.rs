@@ -4228,9 +4228,11 @@ fn build_subset_font_from_closure_subset_with_key(
             strip_dangling_components,
             true,
         )?;
-        RetainGlyphs::new(closure_subset.to_vec())
-            .apply(&mut subset_font)
-            .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
+        apply_retain_glyphs_preserving_kerning_masters(
+            &RetainGlyphs::new(closure_subset.to_vec()),
+            &mut subset_font,
+        )
+        .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
         subset_font.features = (*pruned_features).clone();
         let decomposed: HashSet<SmolStr> = pre_retain_closure
             .into_iter()
@@ -4391,6 +4393,7 @@ fn assemble_subset_font_from_header(
     };
     font.masters = clone_pruned_masters_with_retained(
         &cached.masters,
+        default_master_id_for_font(cached),
         &retained,
         |name| font.first_kern_groups.contains_key(name),
         |name| font.second_kern_groups.contains_key(name),
@@ -4831,9 +4834,11 @@ fn subset_font_using_source_features(
     // `font.features` is empty here, so RetainGlyphs' internal SubsetLayout is a
     // fast no-op while component decomposition and glyph/kerning/master pruning
     // run identically.
-    RetainGlyphs::new(closure_subset.to_vec())
-        .apply(font)
-        .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
+    apply_retain_glyphs_preserving_kerning_masters(
+        &RetainGlyphs::new(closure_subset.to_vec()),
+        font,
+    )
+    .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
     font.features = pruned_features;
     drop_fea_parse_stub_glyphs(font);
     Ok(())
@@ -4851,9 +4856,11 @@ fn subset_font_using_cached_fea(
     // nesting CANONICAL_JSON_CACHE -> Y_DOC locks).
     let universe_names = collect_fea_parse_universe_names_from_caches(font);
     inject_stub_glyphs_for_fea_parse(font, &universe_names);
-    RetainGlyphs::new(closure_subset.to_vec())
-        .apply(font)
-        .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
+    apply_retain_glyphs_preserving_kerning_masters(
+        &RetainGlyphs::new(closure_subset.to_vec()),
+        font,
+    )
+    .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
     drop_fea_parse_stub_glyphs(font);
     Ok(())
 }
@@ -5329,9 +5336,11 @@ fn apply_filter_pipeline_inner(
             .filter(|g| g.exported)
             .map(|g| g.name.to_string())
             .collect();
-        RetainGlyphs::new(exported_names)
-            .apply(&mut filtered)
-            .map_err(|e| JsValue::from_str(&format!("RetainGlyphs failed: {:?}", e)))?;
+        apply_retain_glyphs_preserving_kerning_masters(
+            &RetainGlyphs::new(exported_names),
+            &mut filtered,
+        )
+        .map_err(|e| JsValue::from_str(&format!("RetainGlyphs failed: {:?}", e)))?;
     }
 
     apply_glyphs_metadata_filters(&mut filtered, options.skip_features)?;
@@ -8169,8 +8178,7 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
         // whose components are decomposed keep their baked offset and local strokes.
         prepare_unfiltered_font_for_compile(&mut font)?;
         let subsetter = babelfont::filters::RetainGlyphs::new(subset_glyphs);
-        subsetter
-            .apply(&mut font)
+        apply_retain_glyphs_preserving_kerning_masters(&subsetter, &mut font)
             .map_err(err_ctx("Subsetting failed"))?;
         drop_fea_parse_stub_glyphs(&mut font);
         drop(_retain_span);
@@ -10709,9 +10717,109 @@ where
         .collect()
 }
 
+/// CW-24: Sentinel kerning key inserted into `master.kerning_rtl` on non-default
+/// masters when subsetting prunes at least one kerning pair from that master.
+///
+/// `babelfont-rs`'s `KerningLocationsWork` includes a non-default master in
+/// `kerning_locations` iff `!font.merged_kerning_for_master(master).is_empty()`.
+/// Without this sentinel, pruning all out-of-subset pairs from a non-default
+/// master (or later deleting its last in-subset pair via a live kerning overlay)
+/// makes `fontbe` treat it as a sparse kerning master, leaking the default
+/// master's kerning values into it instead of interpolating to `0`.
+///
+/// Placing an `@`-prefixed sentinel in `kerning_rtl` has two key properties:
+/// 1. `babelfont::filters::RetainGlyphs` retains `@`-prefixed `kerning_rtl` keys,
+///    so the sentinel also survives the internal `RetainGlyphs` pass inside
+///    `BabelfontIrSource::compile` (`compile_babelfont` and rare avar2/VARC
+///    fallbacks).
+/// 2. `KerningInstanceWork::exec` resolves `@__cw24_non_sparse__` via
+///    `kern_participant` -> `None` (no such group exists), so zero spurious
+///    pairs are emitted into `GPOS`.
+const NON_SPARSE_KERNING_SENTINEL: (&str, &str) = ("@__cw24_non_sparse__", "@__cw24_non_sparse__");
+
+fn non_sparse_kerning_sentinel_key() -> (SmolStr, SmolStr) {
+    (
+        SmolStr::new_static(NON_SPARSE_KERNING_SENTINEL.0),
+        SmolStr::new_static(NON_SPARSE_KERNING_SENTINEL.1),
+    )
+}
+
+fn default_master_id_for_font(font: &babelfont::Font) -> Option<&str> {
+    font.default_master()
+        .map(|m| m.id.as_str())
+        .or_else(|| font.masters.first().map(|m| m.id.as_str()))
+}
+
+fn default_master_id_for_masters<'a>(
+    font: &babelfont::Font,
+    masters: &'a [babelfont::Master],
+) -> Option<&'a str> {
+    if masters.len() == 1 {
+        return Some(masters[0].id.as_str());
+    }
+    font.default_location()
+        .ok()
+        .and_then(|default_location| {
+            masters
+                .iter()
+                .find(|m| m.location == default_location)
+                .map(|m| m.id.as_str())
+        })
+        .or_else(|| masters.first().map(|m| m.id.as_str()))
+}
+
+fn collect_non_sparse_non_default_kerning_masters(
+    font: &babelfont::Font,
+) -> HashMap<String, (usize, bool)> {
+    let default_master_id = default_master_id_for_font(font);
+    let sentinel_key = non_sparse_kerning_sentinel_key();
+    let mut non_sparse = HashMap::new();
+    for master in &font.masters {
+        if default_master_id == Some(master.id.as_str()) {
+            continue;
+        }
+        let total_pairs = master.kerning.len() + master.kerning_rtl.len();
+        if total_pairs > 0 {
+            let had_sentinel = master.kerning_rtl.contains_key(&sentinel_key);
+            non_sparse.insert(master.id.clone(), (total_pairs, had_sentinel));
+        }
+    }
+    non_sparse
+}
+
+fn restore_non_sparse_kerning_sentinels(
+    font: &mut babelfont::Font,
+    non_sparse_state: &HashMap<String, (usize, bool)>,
+) {
+    if non_sparse_state.is_empty() {
+        return;
+    }
+    let sentinel_key = non_sparse_kerning_sentinel_key();
+    for master in &mut font.masters {
+        let Some(&(before_total, had_sentinel)) = non_sparse_state.get(&master.id) else {
+            continue;
+        };
+        let after_total = master.kerning.len() + master.kerning_rtl.len();
+        if had_sentinel || after_total < before_total {
+            master.kerning_rtl.entry(sentinel_key.clone()).or_insert(0);
+        }
+    }
+}
+
+fn apply_retain_glyphs_preserving_kerning_masters(
+    retain: &RetainGlyphs,
+    font: &mut babelfont::Font,
+) -> Result<(), babelfont::BabelfontError> {
+    let non_sparse_state = collect_non_sparse_non_default_kerning_masters(font);
+    retain.apply(font)?;
+    restore_non_sparse_kerning_sentinels(font, &non_sparse_state);
+    Ok(())
+}
+
 fn prune_master_kerning_for_subset(
     src_master: &babelfont::Master,
     target_master: &mut babelfont::Master,
+    is_default_master: bool,
     retained: &HashSet<SmolStr>,
     has_first_group: impl Fn(&str) -> bool,
     has_second_group: impl Fn(&str) -> bool,
@@ -10734,10 +10842,19 @@ fn prune_master_kerning_for_subset(
         .iter()
         .filter_map(filter_entry(true))
         .collect();
+    if !is_default_master {
+        let sentinel_key = non_sparse_kerning_sentinel_key();
+        let src_total = src_master.kerning.len() + src_master.kerning_rtl.len();
+        let dst_total = target_master.kerning.len() + target_master.kerning_rtl.len();
+        if src_master.kerning_rtl.contains_key(&sentinel_key) || dst_total < src_total {
+            target_master.kerning_rtl.entry(sentinel_key).or_insert(0);
+        }
+    }
 }
 
 fn clone_pruned_masters_with_retained(
     masters: &[babelfont::Master],
+    default_master_id: Option<&str>,
     retained: &HashSet<SmolStr>,
     has_first_group: impl Fn(&str) -> bool,
     has_second_group: impl Fn(&str) -> bool,
@@ -10750,6 +10867,7 @@ fn clone_pruned_masters_with_retained(
             prune_master_kerning_for_subset(
                 master,
                 &mut copy,
+                default_master_id == Some(master.id.as_str()),
                 retained,
                 &has_first_group,
                 &has_second_group,
@@ -10766,8 +10884,10 @@ fn clone_pruned_masters_for_subset(
     subset_font: &babelfont::Font,
 ) -> Vec<babelfont::Master> {
     let retained: HashSet<SmolStr> = subset_font.glyphs.iter().map(|g| g.name.clone()).collect();
+    let default_master_id = default_master_id_for_masters(subset_font, masters);
     clone_pruned_masters_with_retained(
         masters,
+        default_master_id,
         &retained,
         |name| subset_font.first_kern_groups.contains_key(name),
         |name| subset_font.second_kern_groups.contains_key(name),
@@ -11002,12 +11122,14 @@ fn refresh_kerning_related_caches_from_json(
                         prune_kern_groups(&src_font.second_kern_groups, &retained);
                 }
                 if refresh_master_kerning || refresh_kern_groups {
+                    let default_master_id = default_master_id_for_font(&src_font);
                     for (master, src_master) in
                         target.masters.iter_mut().zip(src_font.masters.iter())
                     {
                         prune_master_kerning_for_subset(
                             src_master,
                             master,
+                            default_master_id == Some(src_master.id.as_str()),
                             &retained,
                             |name| target.first_kern_groups.contains_key(name),
                             |name| target.second_kern_groups.contains_key(name),
@@ -14497,9 +14619,11 @@ fn build_subset_font_with_overlay_before_retain(
             strip_dangling_components,
             false,
         )?;
-        RetainGlyphs::new(closure_subset.to_vec())
-            .apply(&mut font)
-            .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
+        apply_retain_glyphs_preserving_kerning_masters(
+            &RetainGlyphs::new(closure_subset.to_vec()),
+            &mut font,
+        )
+        .map_err(|error| JsValue::from_str(&format!("Subsetting failed: {:?}", error)))?;
         font.features = (*pruned_features).clone();
         Ok(font)
     } else {
@@ -41621,6 +41745,342 @@ mod tests {
         );
 
         assert!(crate::model_bridge::doc_close(h));
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    fn build_cw24_test_font(
+        m1_kerning: &[(&str, &str, i16)],
+        m2_kerning: &[(&str, &str, i16)],
+    ) -> babelfont::Font {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            serde_json::json!({
+                "nodes": [
+                    {"x": x0, "y": y0, "nodetype": "Line"},
+                    {"x": x1, "y": y0, "nodetype": "Line"},
+                    {"x": x1, "y": y1, "nodetype": "Line"},
+                    {"x": x0, "y": y1, "nodetype": "Line"}
+                ],
+                "closed": true
+            })
+        };
+        let make_glyph = |name: &str, cp: Option<u32>| {
+            let mut obj = serde_json::json!({
+                "name": name,
+                "category": "Base",
+                "exported": true,
+                "layers": [
+                    {
+                        "id": "M1",
+                        "width": 500.0,
+                        "master": {"type": "DefaultForMaster", "master": "M1"},
+                        "shapes": [rect(40.0, 0.0, 460.0, 500.0)]
+                    },
+                    {
+                        "id": "M2",
+                        "width": 600.0,
+                        "master": {"type": "DefaultForMaster", "master": "M2"},
+                        "shapes": [rect(40.0, 0.0, 560.0, 500.0)]
+                    }
+                ]
+            });
+            if let Some(code) = cp {
+                obj["codepoints"] = serde_json::json!([code]);
+            }
+            obj
+        };
+
+        let mut font_json = serde_json::to_value(babelfont::Font::new()).unwrap();
+        font_json["upm"] = serde_json::json!(1000);
+        font_json["axes"] = serde_json::json!([
+            {
+                "name": {"dflt": "Weight"},
+                "tag": "wght",
+                "min": 400.0,
+                "default": 400.0,
+                "max": 800.0
+            }
+        ]);
+        font_json["masters"] = serde_json::json!([
+            {
+                "id": "M1",
+                "name": {"dflt": "Regular"},
+                "location": {"wght": 400.0},
+                "kerning": {},
+                "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+            },
+            {
+                "id": "M2",
+                "name": {"dflt": "Bold"},
+                "location": {"wght": 800.0},
+                "kerning": {},
+                "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+            }
+        ]);
+        font_json["glyphs"] = serde_json::json!([
+            {
+                "name": ".notdef",
+                "category": "Base",
+                "exported": true,
+                "layers": [
+                    {"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []},
+                    {"id": "M2", "width": 600.0, "master": {"type": "DefaultForMaster", "master": "M2"}, "shapes": []}
+                ]
+            },
+            make_glyph("a", Some('a' as u32)),
+            make_glyph("o", Some('o' as u32)),
+            make_glyph("z", Some('z' as u32))
+        ]);
+
+        let mut font: babelfont::Font = serde_json::from_value(font_json).unwrap();
+        for &(l, r, v) in m1_kerning {
+            font.masters[0]
+                .kerning
+                .insert((SmolStr::from(l), SmolStr::from(r)), v);
+        }
+        for &(l, r, v) in m2_kerning {
+            font.masters[1]
+                .kerning
+                .insert((SmolStr::from(l), SmolStr::from(r)), v);
+        }
+        font
+    }
+
+    fn cw24_shape_pair_x_advance(ttf_bytes: &[u8], text: &str, wght: f64) -> i32 {
+        let hf = crate::model_bridge::harfrust_create_font(ttf_bytes.to_vec()).unwrap();
+        crate::model_bridge::harfrust_set_variations(hf, &format!(r#"{{"wght":{wght}}}"#))
+            .unwrap();
+        let shaped = crate::model_bridge::harfrust_shape(hf, text, "", "ltr", "", "").unwrap();
+        crate::model_bridge::harfrust_destroy_font(hf);
+        assert_eq!(
+            shaped.len(),
+            12,
+            "expected 2 shaped glyphs for {text:?}, got {shaped:?}"
+        );
+        shaped[2]
+    }
+
+    #[test]
+    fn cw24_subset_compile_preserves_non_sparse_kerning_master_when_its_pairs_are_out_of_subset() {
+        reset_ydoc_set();
+        let prev_unified = crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE
+            .swap(false, Ordering::Relaxed);
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+
+        let opts = CompilationOptions::default();
+        let closure = vec![".notdef".to_string(), "a".to_string(), "o".to_string()];
+
+        // 1. Full font: M1 has a:o = -10, M2 has z:z = -20 (non-sparse kerning master).
+        let full_font = build_cw24_test_font(&[("a", "o", -10)], &[("z", "z", -20)]);
+        let full_ttf =
+            compile_with_feature_debug_context(full_font.clone(), &opts, "cw24_full").unwrap();
+
+        assert_eq!(
+            cw24_shape_pair_x_advance(&full_ttf, "ao", 400.0),
+            490,
+            "full compile at wght=400 must apply M1 kerning (-10)"
+        );
+        assert_eq!(
+            cw24_shape_pair_x_advance(&full_ttf, "ao", 800.0),
+            600,
+            "full compile at wght=800 must interpolate a:o kerning to 0 because M2 is non-sparse"
+        );
+
+        // 2. Direct RetainGlyphs subset compile of ["a", "o"].
+        let mut retained_font = full_font.clone();
+        apply_retain_glyphs_preserving_kerning_masters(
+            &RetainGlyphs::new(closure.clone()),
+            &mut retained_font,
+        )
+        .unwrap();
+        let subset_ttf =
+            compile_with_feature_debug_context(retained_font, &opts, "cw24_retain_subset").unwrap();
+        assert_eq!(
+            cw24_shape_pair_x_advance(&subset_ttf, "ao", 400.0),
+            490,
+            "CW-24: subset compile at wght=400 must apply M1 kerning (-10)"
+        );
+        assert_eq!(
+            cw24_shape_pair_x_advance(&subset_ttf, "ao", 800.0),
+            600,
+            "CW-24: subset compile at wght=800 must keep M2 non-sparse (0 kerning, matching full compile)"
+        );
+        // No spurious kerning pairs emitted from the ("", "") sentinel.
+        for pair in ["oa", "aa", "oo"] {
+            assert_eq!(
+                cw24_shape_pair_x_advance(&subset_ttf, pair, 400.0),
+                500,
+                "CW-24: no spurious kerning for {pair:?} at wght=400"
+            );
+            assert_eq!(
+                cw24_shape_pair_x_advance(&subset_ttf, pair, 800.0),
+                600,
+                "CW-24: no spurious kerning for {pair:?} at wght=800"
+            );
+        }
+
+        // Also verify cached subset compile path (`subset_source_font_with_header` + `RetainGlyphs`).
+        install_native_font_cache(full_font.clone());
+        let (cached_filtered, _) = get_or_populate_filtered_base_font(
+            "cw24-ao",
+            FILTER_EPOCH.load(Ordering::Relaxed),
+            FONT_CACHE_EPOCH.load(Ordering::Relaxed),
+            &opts,
+            &closure,
+        )
+        .unwrap();
+        let cached_subset_ttf = compile_filtered_with_feature_debug_context(
+            (*cached_filtered).clone(),
+            &opts,
+            "cw24_cached_subset",
+        )
+        .unwrap();
+        assert_eq!(
+            cw24_shape_pair_x_advance(&cached_subset_ttf, "ao", 800.0),
+            600,
+            "CW-24: cached subset compile at wght=800 must keep M2 non-sparse"
+        );
+
+        // 3. GPOS fast-patch after deleting `a:o` from `M2` while `M2` still has out-of-subset `z:z = -20`.
+        reset_ydoc_set();
+        let font_with_m2_ao =
+            build_cw24_test_font(&[("a", "o", -10)], &[("a", "o", -25), ("z", "z", -20)]);
+        install_native_font_cache(font_with_m2_ao);
+        let (base_filtered, _) = get_or_populate_filtered_base_font(
+            "cw24-ao-gpos",
+            FILTER_EPOCH.load(Ordering::Relaxed),
+            FONT_CACHE_EPOCH.load(Ordering::Relaxed),
+            &opts,
+            &closure,
+        )
+        .unwrap();
+        let base_ttf = compile_filtered_with_feature_debug_context(
+            (*base_filtered).clone(),
+            &opts,
+            "cw24_gpos_base",
+        )
+        .unwrap();
+        assert_eq!(
+            cw24_shape_pair_x_advance(&base_ttf, "ao", 800.0),
+            575,
+            "base subset compile before deleting M2 a:o must have -25 kerning at wght=800"
+        );
+        let base_order: Vec<SmolStr> = font_reader::get_glyph_order(&base_ttf)
+            .unwrap()
+            .into_iter()
+            .map(SmolStr::from)
+            .collect();
+        let delete_m2_ao = [PreviewKerningOverlayEntry {
+            master_id: "M2".to_string(),
+            first_key: "a".to_string(),
+            second_key: "o".to_string(),
+            value: None,
+            is_rtl: false,
+        }];
+        let patched_ttf = try_fast_patch_kerning_gpos(
+            &base_filtered,
+            &delete_m2_ao,
+            &opts,
+            &base_ttf,
+            &base_order,
+        )
+        .expect("CW-24: try_fast_patch_kerning_gpos must succeed");
+        assert_eq!(
+            cw24_shape_pair_x_advance(&patched_ttf, "ao", 400.0),
+            490,
+            "CW-24: GPOS fast-patch at wght=400 must keep M1 kerning (-10)"
+        );
+        assert_eq!(
+            cw24_shape_pair_x_advance(&patched_ttf, "ao", 800.0),
+            600,
+            "CW-24: GPOS fast-patch deleting M2 a:o must keep M2 non-sparse (0 kerning) because M2 still has out-of-subset z:z"
+        );
+
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cw24_subset_compile_preserves_truly_sparse_kerning_master() {
+        reset_ydoc_set();
+        let prev_unified = crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE
+            .swap(false, Ordering::Relaxed);
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+
+        let opts = CompilationOptions::default();
+        let closure = vec![".notdef".to_string(), "a".to_string(), "o".to_string()];
+
+        // M2.kerning is truly empty in the full font -> sparse kerning master.
+        let full_font = build_cw24_test_font(&[("a", "o", -10)], &[]);
+        let full_ttf =
+            compile_with_feature_debug_context(full_font.clone(), &opts, "cw24_sparse_full")
+                .unwrap();
+        let mut retained_font = full_font.clone();
+        apply_retain_glyphs_preserving_kerning_masters(
+            &RetainGlyphs::new(closure.clone()),
+            &mut retained_font,
+        )
+        .unwrap();
+        let subset_ttf =
+            compile_with_feature_debug_context(retained_font, &opts, "cw24_sparse_subset").unwrap();
+
+        assert_eq!(
+            cw24_shape_pair_x_advance(&full_ttf, "ao", 800.0),
+            590,
+            "full compile with truly sparse M2 must carry M1's -10 kerning to wght=800"
+        );
+        assert_eq!(
+            cw24_shape_pair_x_advance(&subset_ttf, "ao", 800.0),
+            590,
+            "CW-24: subset compile with truly sparse M2 must preserve sparse-master semantics (-10 at wght=800)"
+        );
+
+        // Also verify GPOS fast-patch when M2 ONLY has in-subset `a:o = -25` (no out-of-subset pairs):
+        // deleting `a:o` makes M2 genuinely sparse (-10 at wght=800).
+        let font_only_in_subset = build_cw24_test_font(&[("a", "o", -10)], &[("a", "o", -25)]);
+        install_native_font_cache(font_only_in_subset);
+        let (base_filtered, _) = get_or_populate_filtered_base_font(
+            "cw24-sparse-gpos",
+            FILTER_EPOCH.load(Ordering::Relaxed),
+            FONT_CACHE_EPOCH.load(Ordering::Relaxed),
+            &opts,
+            &closure,
+        )
+        .unwrap();
+        let base_ttf = compile_filtered_with_feature_debug_context(
+            (*base_filtered).clone(),
+            &opts,
+            "cw24_sparse_gpos_base",
+        )
+        .unwrap();
+        let base_order: Vec<SmolStr> = font_reader::get_glyph_order(&base_ttf)
+            .unwrap()
+            .into_iter()
+            .map(SmolStr::from)
+            .collect();
+        let delete_m2_ao = [PreviewKerningOverlayEntry {
+            master_id: "M2".to_string(),
+            first_key: "a".to_string(),
+            second_key: "o".to_string(),
+            value: None,
+            is_rtl: false,
+        }];
+        let patched_ttf = try_fast_patch_kerning_gpos(
+            &base_filtered,
+            &delete_m2_ao,
+            &opts,
+            &base_ttf,
+            &base_order,
+        )
+        .expect("try_fast_patch_kerning_gpos must succeed");
+        assert_eq!(
+            cw24_shape_pair_x_advance(&patched_ttf, "ao", 800.0),
+            590,
+            "CW-24: deleting M2's only kerning pair (no out-of-subset pairs) must make M2 sparse (-10 at wght=800)"
+        );
+
         reset_ydoc_set();
         crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
