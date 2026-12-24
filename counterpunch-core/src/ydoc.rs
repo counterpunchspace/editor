@@ -3473,6 +3473,10 @@ pub fn reconstruct_glyph_json<T: ReadTxn>(txn: &T, glyph_map: &MapRef) -> CoreRe
         return Err(CoreError::Hydration("glyph root is not a map".into()));
     };
 
+    // Strip cloud-shard metadata key (`formatVersion`) so reconstructed glyph JSON
+    // never leaks Y.Doc schema versioning into Babelfont exports.
+    obj.remove(crate::drawing_geometry::GLYPH_FORMAT_VERSION_KEY);
+
     // Codepoints may be stored as a membership map `{ "65": true }` or an array `[65]`
     if let Some(cp_val) = obj.get("codepoints").cloned() {
         let cps: Vec<JsonValue> = match cp_val {
@@ -3566,6 +3570,23 @@ pub fn reconstruct_layer_json(val: JsonValue) -> CoreResult<JsonValue> {
         )
         .map_err(|e| CoreError::Hydration(e.message().to_string()))?;
         obj.insert("shapes".to_string(), JsonValue::Array(shapes));
+    }
+
+    // Strip zero `offset` and empty `format_specific` so fallback JSON matches
+    // `try_decode_glyph_map_typed` and `babelfont::Layer` serde parity.
+    if obj
+        .get(crate::drawing_geometry::DRAWING_OFFSET_KEY)
+        .and_then(JsonValue::as_f64)
+        == Some(0.0)
+    {
+        obj.remove(crate::drawing_geometry::DRAWING_OFFSET_KEY);
+    }
+    if obj
+        .get("format_specific")
+        .and_then(JsonValue::as_object)
+        .is_some_and(|fs| fs.is_empty())
+    {
+        obj.remove("format_specific");
     }
 
     Ok(JsonValue::Object(obj))
