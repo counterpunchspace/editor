@@ -703,6 +703,7 @@ type ForwardWorkerYjsUpdateOptions = {
     glyphRenames?: Array<{ oldName: string; newName: string }>;
     documentId?: string;
     skipRestingCheck?: boolean;
+    glyphTopologyOnly?: boolean;
 };
 
 type SerializableGlyphRecord = {
@@ -6418,7 +6419,8 @@ class FontManager {
         drawingTargets: WorkerReplayTarget[] = [],
         glyphRenames: Array<{ oldName: string; newName: string }> = [],
         documentId?: string,
-        skipRestingCheck: boolean = false
+        skipRestingCheck: boolean = false,
+        glyphTopologyOnly: boolean = false
     ): Promise<boolean> {
         const isSupersededSession = this.createSessionFence();
         const canRunSynchronously =
@@ -6538,6 +6540,7 @@ class FontManager {
                     nonGlyphChangeHints.every(
                         (h) =>
                             h === 'top-level:glyphOrder' ||
+                            h === 'top-level:glyphCatalog' ||
                             h === 'cache-neutral'
                     );
                 // PM-346: Decouple `invalidateLayoutClosure` from `metaChanged`
@@ -6601,6 +6604,9 @@ class FontManager {
                     clearOutlines: !preserveSimpleOutlines,
                     ...(clearLigatureOutlinesOnly
                         ? { clearLigatureOutlinesOnly: true }
+                        : undefined),
+                    ...(glyphTopologyOnly
+                        ? { glyphTopologyOnly: true }
                         : undefined),
                     mergeIntoExisting: this.isLocalSparseFont?.() === true
                 });
@@ -7088,7 +7094,8 @@ class FontManager {
             normalizedDrawingTargets,
             options?.glyphRenames || [],
             options?.documentId,
-            options?.skipRestingCheck === true
+            options?.skipRestingCheck === true,
+            options?.glyphTopologyOnly === true
         );
         if (!sent) return false;
         const transmittedDrawingCount =

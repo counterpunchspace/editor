@@ -439,6 +439,7 @@ export interface CloudAdapterShardIoHost {
     _assetId: string;
     _websiteBaseUrl: string;
     _saveGrant: unknown;
+    _saveGrantGlyphCount?: number;
     _noteTransferActivity(activity: 'sending' | 'receiving'): void;
     _noteHydratedLogId?(documentId: string, logId: number | null): void;
     _ensureSaveGrant(glyphCount: number, signal?: AbortSignal): Promise<void>;
@@ -485,7 +486,15 @@ export const cloudAdapterShardIoMethods = {
         glyphCount: number,
         signal?: AbortSignal
     ): Promise<void> {
-        if (this._saveGrant || !this._assetId || !this._websiteBaseUrl) return;
+        if (
+            (this._saveGrant &&
+                (this._saveGrantGlyphCount === undefined ||
+                    this._saveGrantGlyphCount >= glyphCount)) ||
+            !this._assetId ||
+            !this._websiteBaseUrl
+        ) {
+            return;
+        }
         throwIfAborted(signal);
         try {
             const response = await fetch(
@@ -503,7 +512,10 @@ export const cloudAdapterShardIoMethods = {
             );
             if (!response.ok) return;
             const data = (await response.json()) as { grant?: unknown } | null;
-            if (data?.grant) this._saveGrant = data.grant;
+            if (data?.grant) {
+                this._saveGrant = data.grant;
+                this._saveGrantGlyphCount = glyphCount;
+            }
         } catch (error) {
             if (signal?.aborted) throw error;
             /* The room still accepts a per-pack authorize grant. */

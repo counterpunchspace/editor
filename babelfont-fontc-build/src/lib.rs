@@ -483,6 +483,27 @@ fn glyph_distinct_feature_variation_ruleset_count(glyph: &babelfont::Glyph) -> u
     distinct_rulesets.len()
 }
 
+fn is_non_structural_layer_fs_key(key: &str) -> bool {
+    matches!(
+        key,
+        counterpunch_core::metrics::DRAWING_OFFSET_FS_KEY
+            | "com.schriftgestalt.Glyphs.disableAutomaticAlignment"
+            | "disableAutomaticAlignment"
+            | "com.schriftgestalt.Glyphs.disableAlignment"
+            | "disableAlignment"
+            | GLYPHS_LAYER_METRIC_LEFT_KEY
+            | "com.schriftgestalt.Glyphs.metricRight"
+            | "com.schriftgestalt.Glyphs.metricWidth"
+    )
+}
+
+fn is_non_structural_glyph_fs_key(key: &str) -> bool {
+    matches!(
+        key,
+        GLYPHS_GLYPH_METRIC_LEFT_KEY | "metric_right" | "metric_width"
+    )
+}
+
 fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSignature {
     let mut struct_hasher = std::collections::hash_map::DefaultHasher::new();
     let mut anchors_hasher = std::collections::hash_map::DefaultHasher::new();
@@ -497,7 +518,9 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
         .iter()
         .filter(|l| !l.is_background)
         .collect();
-    resting_layers.len().hash(&mut struct_hasher);
+
+    let mut structural_layer_count: usize = 0;
+    let mut non_var_free_drawing_count: usize = 0;
 
     for layer in &resting_layers {
         if layer.is_smart_composite() || layer.shapes.iter().any(shape_has_fip001_boolean) {
@@ -512,52 +535,92 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
             has_compile_filter_attrs = true;
         }
 
-        // Layer structural identity (master, free-drawing location, smart location, metrics keys, component list)
-        layer.id.hash(&mut struct_hasher);
-        match &layer.master {
-            babelfont::LayerType::DefaultForMaster(id) => {
-                0u8.hash(&mut struct_hasher);
-                id.hash(&mut struct_hasher);
+        let mut structural_lfs_entries: Vec<_> = layer
+            .format_specific
+            .iter()
+            .filter(|(k, _)| !is_non_structural_layer_fs_key(k.as_str()))
+            .collect();
+        structural_lfs_entries.sort_by_key(|(k, _)| k.as_str());
+
+        // Non-variation free drawings (intermediate / brace layers) do not change
+        // GIDs, GSUB, or compile filters; hash their count + location into
+        // `outline_hasher` so adding/removing/moving a brace layer stays on
+        // `compile_and_splice_mini_font` instead of bailing to full `fontc`.
+        let is_non_var_free_drawing = !matches!(layer.master, babelfont::LayerType::DefaultForMaster(_))
+            && !layer.is_feature_variation()
+            && layer.smart_component_location.is_empty()
+            && structural_lfs_entries.is_empty();
+
+        if is_non_var_free_drawing {
+            non_var_free_drawing_count += 1;
+            layer.id.hash(&mut outline_hasher);
+            match &layer.master {
+                babelfont::LayerType::AssociatedWithMaster(id) => {
+                    1u8.hash(&mut outline_hasher);
+                    id.hash(&mut outline_hasher);
+                }
+                babelfont::LayerType::FreeFloating => {
+                    2u8.hash(&mut outline_hasher);
+                }
+                babelfont::LayerType::DefaultForMaster(id) => {
+                    0u8.hash(&mut outline_hasher);
+                    id.hash(&mut outline_hasher);
+                }
             }
-            babelfont::LayerType::AssociatedWithMaster(id) => {
-                1u8.hash(&mut struct_hasher);
-                id.hash(&mut struct_hasher);
-            }
-            babelfont::LayerType::FreeFloating => {
-                2u8.hash(&mut struct_hasher);
-            }
-        }
-        if let Some(loc) = &layer.location {
-            1u8.hash(&mut struct_hasher);
-            let mut entries: Vec<_> = loc.iter().collect();
-            entries.sort_by_key(|(tag, _)| *tag);
-            entries.len().hash(&mut struct_hasher);
-            for (tag, coord) in entries {
-                tag.hash(&mut struct_hasher);
-                hash_f64_canonical(coord.to_f64(), &mut struct_hasher);
+            if let Some(loc) = &layer.location {
+                1u8.hash(&mut outline_hasher);
+                let mut entries: Vec<_> = loc.iter().collect();
+                entries.sort_by_key(|(tag, _)| *tag);
+                entries.len().hash(&mut outline_hasher);
+                for (tag, coord) in entries {
+                    tag.hash(&mut outline_hasher);
+                    hash_f64_canonical(coord.to_f64(), &mut outline_hasher);
+                }
+            } else {
+                0u8.hash(&mut outline_hasher);
             }
         } else {
-            0u8.hash(&mut struct_hasher);
-        }
-        {
-            let sloc = &layer.smart_component_location;
-            sloc.len().hash(&mut struct_hasher);
-            let mut entries: Vec<_> = sloc.iter().collect();
-            entries.sort_by_key(|(k, _)| k.as_str());
-            for (k, v) in entries {
-                k.hash(&mut struct_hasher);
-                hash_f64_canonical(v.to_f64(), &mut struct_hasher);
+            structural_layer_count += 1;
+            // Layer structural identity (DefaultForMaster station binding, feature-variation
+            // axisRules, smart component location, structural format_specific entries).
+            layer.id.hash(&mut struct_hasher);
+            match &layer.master {
+                babelfont::LayerType::DefaultForMaster(id) => {
+                    0u8.hash(&mut struct_hasher);
+                    id.hash(&mut struct_hasher);
+                }
+                babelfont::LayerType::AssociatedWithMaster(id) => {
+                    1u8.hash(&mut struct_hasher);
+                    id.hash(&mut struct_hasher);
+                }
+                babelfont::LayerType::FreeFloating => {
+                    2u8.hash(&mut struct_hasher);
+                }
             }
-        }
-        {
-            let mut lfs_entries: Vec<_> = layer
-                .format_specific
-                .iter()
-                .filter(|(k, _)| k.as_str() != counterpunch_core::metrics::DRAWING_OFFSET_FS_KEY)
-                .collect();
-            lfs_entries.sort_by_key(|(k, _)| k.as_str());
-            lfs_entries.len().hash(&mut struct_hasher);
-            for (k, v) in lfs_entries {
+            if let Some(loc) = &layer.location {
+                1u8.hash(&mut struct_hasher);
+                let mut entries: Vec<_> = loc.iter().collect();
+                entries.sort_by_key(|(tag, _)| *tag);
+                entries.len().hash(&mut struct_hasher);
+                for (tag, coord) in entries {
+                    tag.hash(&mut struct_hasher);
+                    hash_f64_canonical(coord.to_f64(), &mut struct_hasher);
+                }
+            } else {
+                0u8.hash(&mut struct_hasher);
+            }
+            {
+                let sloc = &layer.smart_component_location;
+                sloc.len().hash(&mut struct_hasher);
+                let mut entries: Vec<_> = sloc.iter().collect();
+                entries.sort_by_key(|(k, _)| k.as_str());
+                for (k, v) in entries {
+                    k.hash(&mut struct_hasher);
+                    hash_f64_canonical(v.to_f64(), &mut struct_hasher);
+                }
+            }
+            structural_lfs_entries.len().hash(&mut struct_hasher);
+            for (k, v) in structural_lfs_entries {
                 k.hash(&mut struct_hasher);
                 serde_json::to_string(v).ok().hash(&mut struct_hasher);
             }
@@ -574,9 +637,12 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
         }
 
         // Outline + width fingerprint (including component references, transforms,
-        // drawing offset, and CW-14 automatic-alignment state so LSB / alignment edits
-        // re-bake offsets in `mini_font` via fast patch instead of bailing out).
+        // drawing offset, layer metricLeft, and CW-14 automatic-alignment state so
+        // LSB / alignment edits re-bake offsets in `mini_font` via fast patch instead
+        // of bailing out).
         layer_is_automatic_aligned(layer).hash(&mut outline_hasher);
+        format_specific_string(&layer.format_specific, GLYPHS_LAYER_METRIC_LEFT_KEY)
+            .hash(&mut outline_hasher);
         hash_f64_canonical(off, &mut outline_hasher);
         hash_f32_canonical(layer.width, &mut outline_hasher);
         layer.shapes.len().hash(&mut outline_hasher);
@@ -616,8 +682,19 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
         }
     }
 
+    structural_layer_count.hash(&mut struct_hasher);
+    non_var_free_drawing_count.hash(&mut outline_hasher);
+
+    let metric_left =
+        format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY);
+    metric_left.hash(&mut outline_hasher);
+
     {
-        let mut gfs_entries: Vec<_> = glyph.format_specific.iter().collect();
+        let mut gfs_entries: Vec<_> = glyph
+            .format_specific
+            .iter()
+            .filter(|(k, _)| !is_non_structural_glyph_fs_key(k.as_str()))
+            .collect();
         gfs_entries.sort_by_key(|(k, _)| k.as_str());
         gfs_entries.len().hash(&mut struct_hasher);
         for (k, v) in gfs_entries {
@@ -631,7 +708,7 @@ fn compute_glyph_patch_signature(glyph: &babelfont::Glyph) -> CachedGlyphPatchSi
         category: glyph.category.clone(),
         production_name: glyph.production_name.clone(),
         codepoints: glyph.codepoints.clone(),
-        metric_left: format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY),
+        metric_left,
         component_refs: collect_component_refs(glyph),
         has_component_axes: !glyph.component_axes.is_empty(),
         has_smart_component_axes: glyph
@@ -3277,8 +3354,7 @@ fn can_preserve_caches_for_off_subset_glyph_topology(
 
     // 5. GSUB_CLOSURE_GRAPH_CACHE / active FEA
     {
-        let graph_guard = lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE);
-        if let Some(graph) = graph_guard.as_ref() {
+        if let Some(graph) = get_or_build_gsub_closure_graph_from_shared(shared) {
             if changed_glyphs
                 .iter()
                 .any(|name| graph.may_affect_fea(name.as_str()))
@@ -3750,7 +3826,11 @@ pub fn sync_shared_font_on_worker(
     //    target is compiled into the subset.
     let mut closure_invalidated = false;
     if !newly_present_names.is_empty() {
-        let graph_opt = lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).clone();
+        let graph_opt = if invalidate_layout_closure == Some(false) {
+            get_or_build_gsub_closure_graph_from_shared(shared)
+        } else {
+            lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).clone()
+        };
         if let Some(graph) = graph_opt {
             let missing_from_graph = newly_present_names.iter().any(|name| {
                 // CW-300: When caller asserts layout closure wasn't invalidated
@@ -3961,8 +4041,7 @@ pub fn sync_shared_font_on_worker(
                     .map(String::as_str)
                     .filter(|name| shared.get_glyph(name).is_none())
                     .collect();
-                let graph_guard = lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE);
-                if let Some(graph) = graph_guard.as_ref() {
+                if let Some(graph) = get_or_build_gsub_closure_graph_from_shared(shared) {
                     deleted_names.iter().any(|n| graph.may_affect_fea(n))
                 } else {
                     !shared.header.features.features.is_empty()
@@ -7105,8 +7184,7 @@ fn collect_fast_patch_mini_font_from_glyphs<'a>(
     if !can_compile_already_filtered(header, options) {
         return None;
     }
-    let effective_allow_single_var = allow_single_var_ruleset
-        && !header.features.prefixes.contains_key("Feature Variation");
+    let effective_allow_single_var = allow_single_var_ruleset;
 
     // Bug 1B / CM-5: Single-pass reverse component adjacency map + O(V+E) BFS
     // to expand dirty glyphs to any reverse composite dependents in `subset_font`
@@ -7247,6 +7325,12 @@ fn collect_fast_patch_mini_font_from_glyphs<'a>(
     // CW-272: Copy compile-relevant font format_specific (including `com.counterpunch.inktraps`)
     // so `compile_and_splice_mini_font` applies Automatic Inktraps identically to full compile.
     mini_font.format_specific = clone_font_format_specific_for_compile(&header.format_specific);
+    if let Some(fv_prefix) = header.features.prefixes.get("Feature Variation") {
+        mini_font
+            .features
+            .prefixes
+            .insert("Feature Variation".into(), fv_prefix.clone());
+    }
     mini_font.masters = header
         .masters
         .iter()
@@ -8254,6 +8338,42 @@ fn get_or_build_gsub_closure_graph(
     }
 }
 
+/// Lazily build and cache `GSUB_CLOSURE_GRAPH_CACHE` directly from
+/// `&SharedUnifiedFont` (avoiding conservative cache invalidation when the
+/// graph is cold on off-subset glyph topology mutations).
+fn get_or_build_gsub_closure_graph_from_shared(
+    shared: &counterpunch_core::doc_store::SharedUnifiedFont,
+) -> Option<Arc<gsub_closure::GsubClosureGraph>> {
+    let existing = lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).clone();
+    if let Some(graph) = existing {
+        return Some(graph);
+    }
+    let mut seen: HashSet<String> =
+        HashSet::with_capacity(shared.glyph_universe.len().max(shared.glyphs.len()));
+    let mut universe_names: Vec<String> = Vec::with_capacity(seen.capacity());
+    for name in shared.glyph_universe.iter() {
+        let s = name.to_string();
+        if seen.insert(s.clone()) {
+            universe_names.push(s);
+        }
+    }
+    for g in &shared.glyphs {
+        let s = g.name.to_string();
+        if seen.insert(s.clone()) {
+            universe_names.push(s);
+        }
+    }
+    if let Ok(graph) =
+        gsub_closure::GsubClosureGraph::build_with_universe(&shared.header, &universe_names)
+    {
+        let arc = Arc::new(graph);
+        *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = Some(Arc::clone(&arc));
+        Some(arc)
+    } else {
+        None
+    }
+}
+
 /// Zero-clone GSUB layout-closure + transitive component-dependency expansion
 /// directly over `&SharedUnifiedFont` (CW-6: avoids `materialize_full()` deep
 /// cloning every glyph in unified 1-copy mode).
@@ -8264,37 +8384,7 @@ fn close_and_expand_glyph_names_from_shared(
     fallback_to_seeds_on_err: bool,
 ) -> Result<Vec<String>, JsValue> {
     let _close_layout_span = PerfSpan::start("layout_closure_cached.compute.close_layout");
-    let graph_opt = {
-        let existing = lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).clone();
-        if let Some(graph) = existing {
-            Some(graph)
-        } else {
-            let mut seen: HashSet<String> =
-                HashSet::with_capacity(shared.glyph_universe.len().max(shared.glyphs.len()));
-            let mut universe_names: Vec<String> = Vec::with_capacity(seen.capacity());
-            for name in shared.glyph_universe.iter() {
-                let s = name.to_string();
-                if seen.insert(s.clone()) {
-                    universe_names.push(s);
-                }
-            }
-            for g in &shared.glyphs {
-                let s = g.name.to_string();
-                if seen.insert(s.clone()) {
-                    universe_names.push(s);
-                }
-            }
-            if let Ok(graph) =
-                gsub_closure::GsubClosureGraph::build_with_universe(&shared.header, &universe_names)
-            {
-                let arc = Arc::new(graph);
-                *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = Some(Arc::clone(&arc));
-                Some(arc)
-            } else {
-                None
-            }
-        }
-    };
+    let graph_opt = get_or_build_gsub_closure_graph_from_shared(shared);
 
     let closure_set = if let Some(graph) = graph_opt {
         graph.close(&glyph_set)
@@ -10398,11 +10488,6 @@ fn reconcile_in_subset_compiled_ttf_delta(
                 let mut any_codepoints_changed = false;
                 let mut any_anchors_changed = false;
                 let mut all_ok = true;
-                let has_feature_variation_prefix = shared
-                    .header
-                    .features
-                    .prefixes
-                    .contains_key("Feature Variation");
 
                 for name in changed_glyphs {
                     let Some(old_sig) = state.glyph_signatures.get(name.as_str()) else {
@@ -10417,10 +10502,23 @@ fn reconcile_in_subset_compiled_ttf_delta(
                         break;
                     };
                     let new_sig = compute_glyph_patch_signature(new_glyph);
+                    let metric_left_introduces_external_dep = old_sig.metric_left
+                        != new_sig.metric_left
+                        && new_sig.metric_left.as_deref().is_some_and(|raw| {
+                            let subset_names: HashSet<&str> =
+                                entry.name_to_gid.keys().map(SmolStr::as_str).collect();
+                            extract_metric_dep_glyph_name(raw, &subset_names).is_some_and(|dep| {
+                                !entry.name_to_gid.contains_key(dep.as_str())
+                                    && shared
+                                        .get_glyph(dep.as_str())
+                                        .and_then(|g| g.production_name.as_deref())
+                                        .is_none_or(|pn| !entry.name_to_gid.contains_key(pn))
+                            })
+                        });
                     if old_sig.exported != new_sig.exported
                         || old_sig.category != new_sig.category
                         || old_sig.production_name != new_sig.production_name
-                        || old_sig.metric_left != new_sig.metric_left
+                        || metric_left_introduces_external_dep
                         || old_sig.has_component_axes
                         || new_sig.has_component_axes
                         || old_sig.has_smart_component_axes
@@ -10429,8 +10527,7 @@ fn reconcile_in_subset_compiled_ttf_delta(
                         || new_sig.has_fip001_or_smart
                         || old_sig.has_multi_var_rulesets
                         || new_sig.has_multi_var_rulesets
-                        || (has_feature_variation_prefix
-                            && (old_sig.has_feature_variation || new_sig.has_feature_variation))
+                        || old_sig.has_feature_variation != new_sig.has_feature_variation
                         || old_sig.has_compile_filter_attrs
                         || new_sig.has_compile_filter_attrs
                         || old_sig.layer_structure_fp != new_sig.layer_structure_fp
@@ -43081,5 +43178,373 @@ mod tests {
         );
 
         let _ = crate::model_bridge::doc_close(h);
+    }
+
+    #[test]
+    fn cycle53_off_subset_topology_with_cold_gsub_graph_preserves_ttf_cache() {
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        reset_ydoc_set();
+
+        let make_glyph_json = |name: &str, cp: Option<u32>, width: f64| {
+            let mut obj = serde_json::json!({
+                "name": name,
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "M1",
+                    "width": width,
+                    "master": { "type": "DefaultForMaster", "master": "M1" },
+                    "shapes": [{
+                        "nodes": [
+                            { "x": 50.0, "y": 0.0, "nodetype": "Line", "smooth": false },
+                            { "x": 450.0, "y": 0.0, "nodetype": "Line", "smooth": false },
+                            { "x": 450.0, "y": 700.0, "nodetype": "Line", "smooth": false },
+                            { "x": 50.0, "y": 700.0, "nodetype": "Line", "smooth": false }
+                        ],
+                        "closed": true
+                    }]
+                }]
+            });
+            if let Some(c) = cp {
+                obj["codepoints"] = serde_json::json!([c]);
+            }
+            obj
+        };
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{ "id": "M1", "name": {"dflt": "Regular"}, "location": {} }],
+            "features": {
+                "features": [
+                    ["liga", { "code": "sub f i by f_i;\n", "automatic": false }]
+                ]
+            },
+            "glyphs": [
+                make_glyph_json(".notdef", None, 500.0),
+                make_glyph_json("A", Some(65), 500.0),
+                make_glyph_json("f", Some(102), 300.0),
+                make_glyph_json("i", Some(105), 250.0),
+                make_glyph_json("f_i", None, 500.0),
+                make_glyph_json("off_old", None, 400.0),
+                make_glyph_json("off_del", None, 400.0)
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("c53-cold-gsub", r#"["A"]"#).unwrap();
+        let opts = CompilationOptions::default();
+        let ttf1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        let ttf1_ptr = Arc::as_ptr(&ttf1);
+        assert!(lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some());
+
+        // (a) Off-subset glyph-rename with cold GSUB_CLOSURE_GRAPH_CACHE
+        *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
+        let resp_rename = sync_shared_font_on_worker(
+            r#"["off_old","off_new"]"#,
+            true,
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(true),
+        )
+        .unwrap();
+        let resp_rename_val: serde_json::Value = serde_json::from_str(&resp_rename).unwrap();
+        assert_eq!(resp_rename_val["layoutClosureCleared"], serde_json::json!(false));
+        assert!(
+            lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).is_some(),
+            "Cycle 53: off-subset rename must lazily populate GSUB_CLOSURE_GRAPH_CACHE"
+        );
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some(),
+            "Cycle 53: off-subset rename with cold GSUB graph must preserve LAST_COMPILED_TTF_CACHE"
+        );
+        let ttf2 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert_eq!(Arc::as_ptr(&ttf2), ttf1_ptr);
+
+        // (b) Off-subset glyph-add with cold GSUB_CLOSURE_GRAPH_CACHE
+        let added_glyph = make_glyph_json("off_added", None, 420.0);
+        crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs","off_added"]"#,
+            added_glyph.to_string(),
+        )
+        .unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
+        let resp_add = sync_shared_font_on_worker(
+            r#"["off_added"]"#,
+            false,
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(true),
+        )
+        .unwrap();
+        let resp_add_val: serde_json::Value = serde_json::from_str(&resp_add).unwrap();
+        assert_eq!(resp_add_val["layoutClosureCleared"], serde_json::json!(false));
+        assert!(
+            lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).is_some(),
+            "Cycle 53: off-subset glyph-add must lazily populate GSUB_CLOSURE_GRAPH_CACHE"
+        );
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some(),
+            "Cycle 53: off-subset glyph-add with cold GSUB graph must preserve LAST_COMPILED_TTF_CACHE"
+        );
+        let ttf3 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert_eq!(Arc::as_ptr(&ttf3), ttf1_ptr);
+
+        // (c) Off-subset glyph-delete with cold GSUB_CLOSURE_GRAPH_CACHE
+        crate::model_bridge::doc_delete_path(h, r#"["glyphs","off_del"]"#).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
+        let resp_del = sync_shared_font_on_worker(
+            r#"["off_del"]"#,
+            false,
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(true),
+        )
+        .unwrap();
+        let resp_del_val: serde_json::Value = serde_json::from_str(&resp_del).unwrap();
+        assert_eq!(resp_del_val["layoutClosureCleared"], serde_json::json!(false));
+        assert!(
+            lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).is_some(),
+            "Cycle 53: off-subset glyph-delete must lazily populate GSUB_CLOSURE_GRAPH_CACHE"
+        );
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some(),
+            "Cycle 53: off-subset glyph-delete with cold GSUB graph must preserve LAST_COMPILED_TTF_CACHE"
+        );
+        let ttf4 = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert_eq!(Arc::as_ptr(&ttf4), ttf1_ptr);
+
+        let _ = crate::model_bridge::doc_close(h);
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cycle53_committed_fast_ttf_patch_hits_on_alignment_free_drawing_metric_left_and_feature_variation() {
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        reset_ydoc_set();
+
+        let var_key = babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY;
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            serde_json::json!({
+                "nodes": [
+                    {"x": x0, "y": y0, "nodetype": "Line", "smooth": false},
+                    {"x": x1, "y": y0, "nodetype": "Line", "smooth": false},
+                    {"x": x1, "y": y1, "nodetype": "Line", "smooth": false},
+                    {"x": x0, "y": y1, "nodetype": "Line", "smooth": false}
+                ],
+                "closed": true
+            })
+        };
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "axes": [
+                {
+                    "name": {"dflt": "Weight"},
+                    "tag": "wght",
+                    "min": 400.0,
+                    "default": 400.0,
+                    "max": 900.0
+                }
+            ],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Regular"},
+                    "location": {"wght": 400.0},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                },
+                {
+                    "id": "M2",
+                    "name": {"dflt": "Bold"},
+                    "location": {"wght": 900.0},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                }
+            ],
+            "features": {
+                "prefixes": {
+                    "Feature Variation": { "code": "# existing prefix\n", "automatic": false }
+                }
+            },
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        {"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []},
+                        {"id": "M2", "width": 600.0, "master": {"type": "DefaultForMaster", "master": "M2"}, "shapes": []}
+                    ]
+                },
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [65],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [rect(40.0, 0.0, 460.0, 700.0)]
+                        },
+                        {
+                            "id": "M2",
+                            "width": 600.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "shapes": [rect(40.0, 0.0, 560.0, 700.0)]
+                        }
+                    ]
+                },
+                {
+                    "name": "dollar",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [36],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [rect(40.0, 0.0, 460.0, 700.0)]
+                        },
+                        {
+                            "id": "M2",
+                            "width": 600.0,
+                            "master": {"type": "DefaultForMaster", "master": "M2"},
+                            "shapes": [rect(40.0, 0.0, 560.0, 700.0)]
+                        },
+                        {
+                            "id": "M1_var",
+                            "width": 500.0,
+                            "master": {"type": "AssociatedWithMaster", "master": "M1"},
+                            "format_specific": {
+                                var_key: [{"min": 700.0, "max": 900.0}]
+                            },
+                            "shapes": [rect(60.0, 50.0, 440.0, 650.0)]
+                        },
+                        {
+                            "id": "M2_var",
+                            "width": 600.0,
+                            "master": {"type": "AssociatedWithMaster", "master": "M2"},
+                            "format_specific": {
+                                var_key: [{"min": 700.0, "max": 900.0}]
+                            },
+                            "shapes": [rect(60.0, 50.0, 540.0, 650.0)]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("c53-fast-patch", r#"["A","dollar"]"#).unwrap();
+        let opts = CompilationOptions::default();
+        let _ttf0 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(!LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+
+        // 1. Toggle `disableAutomaticAlignment` on A's layer + adjust width -> must hit fast patch!
+        let mut a_glyph: serde_json::Value = serde_json::from_str(
+            &crate::model_bridge::doc_get_path_json(h, r#"["glyphs","A"]"#).unwrap(),
+        )
+        .unwrap();
+        a_glyph["layers"][0]["format_specific"] = serde_json::json!({
+            "com.schriftgestalt.Glyphs.disableAutomaticAlignment": true,
+            "com.schriftgestalt.Glyphs.metricLeft": "=+15"
+        });
+        a_glyph["layers"][0]["width"] = serde_json::json!(515.0);
+        crate::model_bridge::doc_set_path_json(h, r#"["glyphs","A"]"#, a_glyph.to_string())
+            .unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker(r#"["A"]"#, false, Some(false), None, None, None).unwrap();
+        let _ttf1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "Cycle 53: disableAutomaticAlignment + layer metricLeft toggle must hit committed fast_ttf_patch"
+        );
+
+        // 2. Add non-variation free drawing (brace layer at wght=650) to A -> must hit fast patch!
+        a_glyph["layers"].as_array_mut().unwrap().push(serde_json::json!({
+            "id": "brace_650",
+            "width": 550.0,
+            "master": {"type": "AssociatedWithMaster", "master": "M1"},
+            "location": {"wght": 650.0},
+            "shapes": [rect(45.0, 0.0, 505.0, 700.0)]
+        }));
+        crate::model_bridge::doc_set_path_json(h, r#"["glyphs","A"]"#, a_glyph.to_string())
+            .unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker(r#"["A"]"#, false, Some(false), None, None, None).unwrap();
+        let _ttf2 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "Cycle 53: adding a non-variation free drawing (brace layer) must hit committed fast_ttf_patch"
+        );
+
+        // 3. Remove the non-variation free drawing from A -> must hit fast patch!
+        a_glyph["layers"].as_array_mut().unwrap().pop();
+        crate::model_bridge::doc_set_path_json(h, r#"["glyphs","A"]"#, a_glyph.to_string())
+            .unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker(r#"["A"]"#, false, Some(false), None, None, None).unwrap();
+        let _ttf3 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "Cycle 53: removing a non-variation free drawing (brace layer) must hit committed fast_ttf_patch"
+        );
+
+        // 4. Edit glyph-level `metric_left` to relative offset `=+20` -> must hit fast patch!
+        a_glyph["format_specific"] = serde_json::json!({ "metric_left": "=+20" });
+        crate::model_bridge::doc_set_path_json(h, r#"["glyphs","A"]"#, a_glyph.to_string())
+            .unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker(r#"["A"]"#, false, Some(false), None, None, None).unwrap();
+        let _ttf4 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "Cycle 53: relative glyph metric_left edit must hit committed fast_ttf_patch"
+        );
+
+        // 5. Outline edit on single-ruleset feature-variation glyph `dollar` (even with "Feature Variation" prefix) -> must hit fast patch!
+        let mut dollar_glyph: serde_json::Value = serde_json::from_str(
+            &crate::model_bridge::doc_get_path_json(h, r#"["glyphs","dollar"]"#).unwrap(),
+        )
+        .unwrap();
+        dollar_glyph["layers"][0]["shapes"] = serde_json::json!([rect(55.0, 0.0, 470.0, 700.0)]);
+        crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs","dollar"]"#,
+            dollar_glyph.to_string(),
+        )
+        .unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None, None).unwrap();
+        let _ttf5 = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "Cycle 53: outline edit on single-ruleset feature-variation glyph must hit committed fast_ttf_patch"
+        );
+
+        let _ = crate::model_bridge::doc_close(h);
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
     }
 }

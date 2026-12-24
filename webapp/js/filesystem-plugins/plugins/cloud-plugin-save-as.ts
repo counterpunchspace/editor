@@ -147,13 +147,22 @@ export const cloudPluginSaveAsMethods = {
                 let seedReceipts: CloudSeededShardAttestation[] = [];
                 try {
                     throwIfAborted(session.signal);
-                    ({ token, roomUrl } = await this._fetchRoomToken(assetId));
-                    throwIfAborted(session.signal);
-                    seed = await recaptureCloudSaveSeedIfBridgeChanged(seed);
                     seeder = new CloudAdapter({
                         assetId,
                         websiteBaseUrl: this._websiteBaseUrl
                     });
+                    const [roomCredentials] = await Promise.all([
+                        this._fetchRoomToken(assetId),
+                        typeof seeder._ensureSaveGrant === 'function'
+                            ? seeder._ensureSaveGrant(
+                                  seed.glyphCount,
+                                  session.signal
+                              )
+                            : Promise.resolve()
+                    ]);
+                    ({ token, roomUrl } = roomCredentials);
+                    throwIfAborted(session.signal);
+                    seed = await recaptureCloudSaveSeedIfBridgeChanged(seed);
                     const bytesTotal = seed.shards.reduce(
                         (sum, shard) => sum + shard.bytes.byteLength,
                         0

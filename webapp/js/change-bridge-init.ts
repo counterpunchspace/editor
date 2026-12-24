@@ -3841,7 +3841,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             !batch.invalidateLayoutClosure &&
             batchHints.length > 0 &&
             batchHints.every(
-                (h) => h === 'top-level:glyphOrder' || h === 'cache-neutral'
+                (h) =>
+                    h === 'top-level:glyphOrder' ||
+                    h === 'top-level:glyphCatalog' ||
+                    h === 'cache-neutral'
             );
         const effectiveDocumentId =
             batch.metaChanged && !isGlyphOrderOnlyBatch
@@ -3913,6 +3916,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 return;
             }
             if (options?.renameBatch === 'last') {
+                let skipSparseTopologyBump = false;
                 if (isSharedMemoryUnified) {
                     const glyphRenames = changeLogEntries.flatMap(
                         (entry) => entry.glyphRenames ?? []
@@ -3939,6 +3943,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                                 h === 'top-level:glyphCatalog' ||
                                 h === 'cache-neutral'
                         );
+                    skipSparseTopologyBump =
+                        options?.origin === 'local' && glyphTopologyOnly;
                     latestWorkerForward = emitWorkerYjsUpdate({
                         update,
                         changedGlyphs,
@@ -3971,7 +3977,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                             false
                         );
                 }
-                if (bridge.hasSparseWorkingSet?.() === true)
+                if (
+                    !skipSparseTopologyBump &&
+                    bridge.hasSparseWorkingSet?.() === true
+                )
                     window.fontManager?.bumpSparseTopologyVersion?.();
                 return;
             }

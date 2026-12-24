@@ -1263,7 +1263,10 @@ export class FontCompilation {
                 message.invalidateLayoutClosure !== true &&
                 nonGlyphChangeHints.length > 0 &&
                 nonGlyphChangeHints.every(
-                    (h) => h === 'top-level:glyphOrder' || h === 'cache-neutral'
+                    (h) =>
+                        h === 'top-level:glyphOrder' ||
+                        h === 'top-level:glyphCatalog' ||
+                        h === 'cache-neutral'
                 );
             const isPureGlyphOnlyBatch =
                 changedGlyphs.length > 0 &&
@@ -1282,7 +1285,10 @@ export class FontCompilation {
             const glyphTopologyOnly =
                 touchedGlyphs.length > 0 &&
                 nonGlyphChangeHints.every(
-                    (h) => h === 'top-level:glyphOrder' || h === 'cache-neutral'
+                    (h) =>
+                        h === 'top-level:glyphOrder' ||
+                        h === 'top-level:glyphCatalog' ||
+                        h === 'cache-neutral'
                 ) &&
                 (glyphRenames.length > 0 ||
                     isGlyphOrderOnlyBatch ||

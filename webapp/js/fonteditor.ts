@@ -205,8 +205,13 @@ function hideStartupOverlay(): void {
         );
     };
 
+    const extendedWindow = window as ExtendedWindow;
+    if (!extendedWindow.WarpSpeedAnimation) {
+        hideLoadingOverlayWhenAllowed();
+        return;
+    }
+
     setTimeout(() => {
-        const extendedWindow = window as ExtendedWindow;
         if (extendedWindow.WarpSpeedAnimation) {
             let callbackFired = false;
 
@@ -334,6 +339,64 @@ export function ensurePyodideReady(): Promise<unknown> {
     return pyodideReadyPromise;
 }
 
+const DEFERRED_EXAMPLE_FONTS_FALLBACK_MS = 5_000;
+const DEFERRED_PYODIDE_WITH_FILE_FALLBACK_MS = 10_000;
+const DEFERRED_PYODIDE_NO_FILE_FALLBACK_MS = 1_500;
+
+function getStartupFileParam(): string | null {
+    try {
+        const file = new URLSearchParams(window.location.search).get('file');
+        return file ? file.trim() : null;
+    } catch {
+        return null;
+    }
+}
+
+function isNonMemoryStartupFileUrl(fileParam: string | null): boolean {
+    return Boolean(
+        fileParam && !fileParam.toLowerCase().startsWith('memory://')
+    );
+}
+
+async function runLoadExampleFonts(): Promise<void> {
+    const exampleFontsSpanId = timelineSpanStart('python.loadExampleFonts');
+    try {
+        if (window.loadExampleFonts) {
+            await window.loadExampleFonts();
+        }
+    } catch (error) {
+        console.error('[FontEditor]', 'Failed to load example fonts:', error);
+    } finally {
+        timelineSpanEnd(exampleFontsSpanId);
+    }
+}
+
+function scheduleAfterInitialFontReady(
+    callback: () => void,
+    fallbackMs: number
+): void {
+    let triggered = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    const trigger = () => {
+        if (triggered) {
+            return;
+        }
+        triggered = true;
+        if (fallbackTimer !== null) {
+            clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+        }
+        window.removeEventListener('fontReady', onFontReady);
+        // Yield one turn so fontReady listeners and first paint complete first.
+        setTimeout(callback, 0);
+    };
+    const onFontReady = () => {
+        trigger();
+    };
+    window.addEventListener('fontReady', onFontReady, { once: true });
+    fallbackTimer = setTimeout(trigger, fallbackMs);
+}
+
 /**
  * Pure-JS app startup: runs immediately on DOMContentLoaded without loading Pyodide.
  */
@@ -343,24 +406,38 @@ async function initAppStartup(): Promise<boolean> {
             return false;
         }
 
-        const exampleFontsSpanId = timelineSpanStart('python.loadExampleFonts');
-        if (window.loadExampleFonts) {
-            try {
-                await window.loadExampleFonts();
-            } catch (error) {
-                console.error(
-                    '[FontEditor]',
-                    'Failed to load example fonts:',
-                    error
-                );
-            }
+        const startupFileParam = getStartupFileParam();
+        const deferExampleFonts = isNonMemoryStartupFileUrl(startupFileParam);
+
+        if (deferExampleFonts) {
+            scheduleAfterInitialFontReady(() => {
+                void runLoadExampleFonts();
+            }, DEFERRED_EXAMPLE_FONTS_FALLBACK_MS);
+        } else {
+            await runLoadExampleFonts();
         }
-        timelineSpanEnd(exampleFontsSpanId);
 
         const lastActiveView = getFocusViewId() || 'view-editor';
         if (window.focusView) {
             window.focusView(lastActiveView);
         }
+
+        // Defer eager Pyodide boot until after the initial font is ready (or an
+        // idle fallback) so wheel unpacking never competes with hydration/compile.
+        scheduleAfterInitialFontReady(
+            () => {
+                void ensurePyodideReady().catch((error) => {
+                    console.error(
+                        '[FontEditor]',
+                        'Pyodide startup initialization failed:',
+                        error
+                    );
+                });
+            },
+            startupFileParam
+                ? DEFERRED_PYODIDE_WITH_FILE_FALLBACK_MS
+                : DEFERRED_PYODIDE_NO_FILE_FALLBACK_MS
+        );
 
         hideStartupOverlay();
         markFontEditorReady();
@@ -377,16 +454,6 @@ async function initAppStartup(): Promise<boolean> {
                 );
             }
         }
-
-        // Eagerly initialize Pyodide so all Python features, console, skills,
-        // and plugins are ready immediately at startup.
-        void ensurePyodideReady().catch((error) => {
-            console.error(
-                '[FontEditor]',
-                'Pyodide startup initialization failed:',
-                error
-            );
-        });
 
         return true;
     } catch (error) {

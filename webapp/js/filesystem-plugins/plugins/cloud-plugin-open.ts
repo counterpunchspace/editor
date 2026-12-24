@@ -30,6 +30,11 @@ import {
     glyphDocumentId
 } from '../cloud-document-set';
 import {
+    FONT_FEATURES_DOCUMENT_ID,
+    catalogDocumentId,
+    kerningDocumentId
+} from '../cloud-room-layout';
+import {
     loadDocumentSetWithProgress,
     shardIoOptionsFromSession
 } from '../cancellable-shard-transfer';
@@ -44,6 +49,16 @@ import {
 const OPEN_RETRY_BASE_MS = 1000;
 const OPEN_RETRY_MAX_MS = 15000;
 const OPEN_RETRY_DEADLINE_MS = 10 * 60 * 1000;
+const PREFETCHED_LAYOUT_DOCUMENT_IDS = [
+    FONT_FEATURES_DOCUMENT_ID,
+    catalogDocumentId(0),
+    kerningDocumentId(0)
+] as const;
+const INITIAL_STRUCTURAL_DOCUMENT_IDS = [
+    FONT_CORE_DOCUMENT_ID,
+    FONT_DEPS_DOCUMENT_ID,
+    ...PREFETCHED_LAYOUT_DOCUMENT_IDS
+] as const;
 
 function isCloudNetworkFailure(error: unknown): boolean {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -539,23 +554,38 @@ export const cloudPluginOpenMethods = {
             }
             return loaded;
         };
+        const hasOwnCoreDepsOverride = Object.prototype.hasOwnProperty.call(
+            this,
+            '_hydrateCoreDepsConsistent'
+        );
+        const initialDocumentIds: string[] = hasOwnCoreDepsOverride
+            ? [FONT_CORE_DOCUMENT_ID, FONT_DEPS_DOCUMENT_ID]
+            : [...INITIAL_STRUCTURAL_DOCUMENT_IDS];
+        const initialRequestedIds = new Set<string>(initialDocumentIds);
         try {
             await loadDocumentSetWithProgress({
-                total: 2,
+                total: initialDocumentIds.length,
                 work: async (session) => {
                     const io = shardIoOptionsFromSession(session, {
-                        progressTotal: 2
+                        progressTotal: initialDocumentIds.length
                     });
-                    const coreAndDeps = noteHydratedLogIds(
-                        await this._hydrateCoreDepsConsistent(
-                            hydrator,
-                            token,
-                            roomUrl,
-                            assetId,
-                            io
-                        )
+                    const initialShards = noteHydratedLogIds(
+                        hasOwnCoreDepsOverride
+                            ? await this._hydrateCoreDepsConsistent(
+                                  hydrator,
+                                  token,
+                                  roomUrl,
+                                  assetId,
+                                  io
+                              )
+                            : await hydrator.hydrateDocumentSet(
+                                  token,
+                                  roomUrl,
+                                  initialDocumentIds,
+                                  io
+                              )
                     );
-                    const coreBytes = coreAndDeps.get(FONT_CORE_DOCUMENT_ID);
+                    const coreBytes = initialShards.get(FONT_CORE_DOCUMENT_ID);
                     if (!coreBytes?.byteLength) {
                         return;
                     }
@@ -573,7 +603,7 @@ export const cloudPluginOpenMethods = {
                     let transferredNonGlyphDocs = false;
                     let transferredDepsDoc = false;
                     try {
-                        const depsBytes = coreAndDeps.get(
+                        const depsBytes = initialShards.get(
                             FONT_DEPS_DOCUMENT_ID
                         );
                         const coreEntries: Array<
@@ -590,23 +620,45 @@ export const cloudPluginOpenMethods = {
                         // in their own rooms; the font is not whole without them.
                         const layoutDocumentIds =
                             documentSet.layoutDocumentIds();
-                        let layoutBytes = new Map<string, Uint8Array>();
+                        const layoutBytes = new Map<string, Uint8Array>();
+                        const unfetchedLayoutIds: string[] = [];
+                        for (const documentId of layoutDocumentIds) {
+                            const prefetched = initialShards.get(documentId);
+                            if (prefetched?.byteLength) {
+                                layoutBytes.set(documentId, prefetched);
+                            } else if (!initialRequestedIds.has(documentId)) {
+                                unfetchedLayoutIds.push(documentId);
+                            }
+                        }
+                        const structuralTotal =
+                            initialDocumentIds.length +
+                            unfetchedLayoutIds.length;
                         if (layoutDocumentIds.length) {
-                            session.update({
-                                total: 2 + layoutDocumentIds.length,
-                                message: 'Loading font…'
-                            });
-                            layoutBytes = noteHydratedLogIds(
-                                await hydrator.hydrateDocumentSet(
-                                    token,
-                                    roomUrl,
-                                    layoutDocumentIds,
-                                    shardIoOptionsFromSession(session, {
-                                        progressOffset: session.completed,
-                                        progressTotal: session.total
-                                    })
-                                )
-                            );
+                            if (unfetchedLayoutIds.length) {
+                                session.update({
+                                    total: structuralTotal,
+                                    message: 'Loading font…'
+                                });
+                                const extraLayoutBytes = noteHydratedLogIds(
+                                    await hydrator.hydrateDocumentSet(
+                                        token,
+                                        roomUrl,
+                                        unfetchedLayoutIds,
+                                        shardIoOptionsFromSession(session, {
+                                            progressOffset: session.completed,
+                                            progressTotal: session.total
+                                        })
+                                    )
+                                );
+                                for (const [
+                                    documentId,
+                                    bytes
+                                ] of extraLayoutBytes) {
+                                    if (bytes?.byteLength) {
+                                        layoutBytes.set(documentId, bytes);
+                                    }
+                                }
+                            }
                             const missingLayoutIds = layoutDocumentIds.filter(
                                 (documentId) =>
                                     !layoutBytes.get(documentId)?.byteLength
@@ -677,10 +729,7 @@ export const cloudPluginOpenMethods = {
                             usedSparseHydration = false;
                         } else if (!useSparse) {
                             session.update({
-                                total:
-                                    2 +
-                                    layoutDocumentIds.length +
-                                    catalogIds.length,
+                                total: structuralTotal + catalogIds.length,
                                 message: 'Loading font…'
                             });
                             const documentIds = catalogIds.map(glyphDocumentId);
@@ -704,10 +753,7 @@ export const cloudPluginOpenMethods = {
                                     text: urlText || 'Hamburgevons'
                                 });
                             session.update({
-                                total:
-                                    2 +
-                                    layoutDocumentIds.length +
-                                    seedIds.length,
+                                total: structuralTotal + seedIds.length,
                                 message: 'Loading font…'
                             });
                             if (seedIds.length) {
