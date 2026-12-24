@@ -4826,6 +4826,10 @@ class FontManager {
         );
         if (normalizedLocation) normalizedDrawing.location = normalizedLocation;
         else delete normalizedDrawing.location;
+        if (drawingData._offsetApplied === true) {
+            delete normalizedDrawing.offset;
+        }
+        delete normalizedDrawing._offsetApplied;
         return normalizedDrawing;
     }
     /**
@@ -7132,13 +7136,27 @@ class FontManager {
             layerId: drawingId,
             operation: 'prepareCompileFacingDrawingUpdate'
         });
+        const rawWithFlag = rawDrawingData as Babelfont.Layer & {
+            _offsetApplied?: unknown;
+        };
+        const needsStripOffset = rawWithFlag?._offsetApplied === true;
+        const needsWidthCopy = rawDrawingData?.width !== resolvedWidth;
+        let layerData: Babelfont.Layer = rawDrawingData;
+        if (needsStripOffset || needsWidthCopy) {
+            const copy = {
+                ...rawDrawingData,
+                width: resolvedWidth
+            } as Babelfont.Layer & { _offsetApplied?: unknown };
+            if (needsStripOffset) {
+                delete copy.offset;
+            }
+            delete copy._offsetApplied;
+            layerData = copy;
+        }
         return {
             glyphName,
             layerId: drawingId,
-            layerData:
-                rawDrawingData?.width === resolvedWidth
-                    ? rawDrawingData
-                    : { ...rawDrawingData, width: resolvedWidth }
+            layerData
         };
     }
     private indexExplicitDrawingData(

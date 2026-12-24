@@ -1969,7 +1969,15 @@ fn apply_sparse_layer_json_to_cached_layer_str(
         smart_component_location,
         format_specific,
     );
-    if let Some(off_val) = fields.get("offset") {
+    if fields
+        .get("_offsetApplied")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        // Working-copy payload already has `offset` applied to shapes/anchors;
+        // zero `layer.offset` so FontIR never double-bakes it.
+        counterpunch_core::metrics::set_drawing_offset(layer, 0.0);
+    } else if let Some(off_val) = fields.get("offset") {
         let Some(off) = off_val.as_f64().filter(|v| v.is_finite()) else {
             return Err(format!(
                 "Layer deserialization error for {glyph_name}::{layer_id}: offset must be a finite number"
@@ -2078,7 +2086,13 @@ fn validate_layer_json_for_native_cache(
     }
     match serde_path_to_error::deserialize::<_, babelfont::Layer>(layer_json) {
         Ok(mut layer) => {
-            if let Some(off) = layer_json
+            if layer_json
+                .get("_offsetApplied")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                counterpunch_core::metrics::set_drawing_offset(&mut layer, 0.0);
+            } else if let Some(off) = layer_json
                 .get("offset")
                 .and_then(|v| v.as_f64())
                 .filter(|v| v.is_finite() && *v != 0.0)
@@ -2653,7 +2667,13 @@ fn replace_layer_in_font_cache_str(
                         glyph_name, layer_id, e
                     )
                 })?;
-                if let Some(off) = layer_json
+                if layer_json
+                    .get("_offsetApplied")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    counterpunch_core::metrics::set_drawing_offset(&mut layer, 0.0);
+                } else if let Some(off) = layer_json
                     .get("offset")
                     .and_then(serde_json::Value::as_f64)
                     .filter(|v| v.is_finite())
