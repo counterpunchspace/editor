@@ -2439,6 +2439,7 @@ impl RustDoc {
             revision: self.revision,
             header_revision: self.header_revision,
             meta_revision: self.meta_revision,
+            publish_seq: 0,
         })
     }
 

@@ -71,6 +71,15 @@ pub static SHARED_MEMORY_UNIFIED_MODE: AtomicBool = AtomicBool::new(false);
 pub static SHARED_ACTIVE_FONT: LazyLock<ArcSwapOption<SharedUnifiedFont>> =
     LazyLock::new(ArcSwapOption::empty);
 
+static SHARED_ACTIVE_FONT_PUBLISH_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Allocate a strictly monotonic sequence number for a new `SHARED_ACTIVE_FONT`
+/// snapshot so compile caches and fast-TTF patch can verify exact snapshot identity.
+pub fn next_shared_active_font_publish_seq() -> u64 {
+    SHARED_ACTIVE_FONT_PUBLISH_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+}
+
 /// CW-22: Atomic snapshot bundling shared transient preview glyphs with their
 /// monotonic generation so main-thread publishes and worker clears never race
 /// across two separate atomics.
@@ -335,6 +344,7 @@ fn patch_shared_active_font_arcs_and_deletions(
             next.meta_revision = mr;
         }
         next.revision = min_revision.max(next.revision + 1);
+        next.publish_seq = next_shared_active_font_publish_seq();
         final_rev = Some(next.revision);
         Some(Arc::new(next))
     });
@@ -445,8 +455,9 @@ pub fn doc_publish_shared_active_font(
             return Ok(0.0);
         };
         if !merge_into_existing {
-            let shared = doc.to_shared_active_font_arc().map_err(err_to_js)?;
+            let mut shared = doc.to_shared_active_font_arc().map_err(err_to_js)?;
             let rev = shared.revision as f64;
+            Arc::make_mut(&mut shared).publish_seq = next_shared_active_font_publish_seq();
             SHARED_ACTIVE_FONT.store(Some(shared));
             return Ok(rev);
         }
@@ -514,6 +525,7 @@ pub fn doc_publish_shared_active_font(
                 next.glyph_index = Arc::new(merged_index);
             }
         let rev = next.revision as f64;
+        next.publish_seq = next_shared_active_font_publish_seq();
         SHARED_ACTIVE_FONT.store(Some(Arc::new(next)));
         Ok(rev)
     })

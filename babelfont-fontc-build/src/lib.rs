@@ -120,8 +120,9 @@ static LOCAL_SPARSE_BACKED_FONT: std::sync::atomic::AtomicBool =
 
 /// Subset babelfont::Font — sole native subset cache (SUBSET_JSON_CACHE retired
 /// in steady-state production to eliminate serde_json::Value churn and dlmalloc
-/// heap growth). Keyed by (subset_key, epoch).
-static SUBSET_FONT_CACHE: Mutex<Option<(String, u64, Arc<babelfont::Font>)>> = Mutex::new(None);
+/// heap growth). Keyed by `(subset_key, epoch, publish_seq, font)`.
+static SUBSET_FONT_CACHE: Mutex<Option<(String, u64, u64, Arc<babelfont::Font>)>> =
+    Mutex::new(None);
 static SUBSET_FONT_CACHE_BUILT_AT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SUBSET_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -773,9 +774,9 @@ fn compute_non_kerning_header_fp(
 fn build_committed_ttf_patch_state_for_subset(
     subset_key: &str,
     glyph_order: &[SmolStr],
+    compiled_shared: Option<&counterpunch_core::doc_store::SharedUnifiedFont>,
 ) -> Option<CommittedTtfPatchState> {
-    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
-    let shared = shared_guard.as_deref()?;
+    let shared = compiled_shared?;
     let non_kerning_header_fp = compute_non_kerning_header_fp(shared);
 
     // Prefer `SUBSET_HEADER_CACHE`'s source glyph names (handles production names
@@ -984,6 +985,8 @@ struct FilteredFontCacheEntry {
     /// CW-69: Whether `RewriteSmartAxes` actually ran on a font with smart composites.
     /// Such an entry cannot serve `produce_varc_table = false` requests.
     varc_rewritten: bool,
+    /// `SharedUnifiedFont::publish_seq` this filtered font was built or patched from.
+    publish_seq: u64,
     /// The filtered font (filters applied, ready for compile_filtered).
     /// Stored in an Arc so callers can clone the handle in O(1).
     font: Arc<babelfont::Font>,
@@ -1314,8 +1317,32 @@ fn with_fresh_subset_font_cache<R>(
         return None;
     }
     let guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
-    let (key, cache_epoch, font) = guard.as_ref()?;
+    let (key, cache_epoch, _publish_seq, font) = guard.as_ref()?;
     if key == expected_subset_key && *cache_epoch == current_epoch {
+        Some(f(font))
+    } else {
+        None
+    }
+}
+
+/// Borrow `SUBSET_FONT_CACHE` only when it is strictly fresh AND was built/patched
+/// from the exact `expected_publish_seq` snapshot of `SHARED_ACTIVE_FONT`.
+fn with_fresh_subset_font_cache_for_publish_seq<R>(
+    expected_subset_key: &str,
+    expected_publish_seq: u64,
+    f: impl FnOnce(&babelfont::Font) -> R,
+) -> Option<R> {
+    let current_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
+    let built_epoch = SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
+    if current_epoch == 0 || built_epoch != current_epoch {
+        return None;
+    }
+    let guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
+    let (key, cache_epoch, publish_seq, font) = guard.as_ref()?;
+    if key == expected_subset_key
+        && *cache_epoch == current_epoch
+        && *publish_seq == expected_publish_seq
+    {
         Some(f(font))
     } else {
         None
@@ -1763,6 +1790,7 @@ fn try_commit_filtered_font_cache_patch<T, E, F>(
     dirty_names: &[&str],
     expected_cache_epoch: Option<u64>,
     next_cache_epoch: Option<u64>,
+    next_publish_seq: Option<u64>,
     build_patches: F,
 ) -> Result<bool, E>
 where
@@ -1821,6 +1849,13 @@ where
             if let Some(next_epoch) = next_cache_epoch {
                 entry.cache_epoch = next_epoch;
             }
+            if let Some(next_seq) = next_publish_seq {
+                if entry.publish_seq != 0 && next_seq == entry.publish_seq + 1 {
+                    entry.publish_seq = next_seq;
+                } else if entry.publish_seq != next_seq {
+                    entry.publish_seq = 0;
+                }
+            }
             return Ok(true);
         }
     }
@@ -1860,7 +1895,7 @@ fn patch_filtered_font_cache_for_visual_commit_for_subset(
     // In-subset unexported/decomposed glyphs remain in `subset_glyph_set` and
     // still bail cleanly via `base_arc.glyphs.get(...) == None`.
     let dirty_names: Vec<&str> = layer_target_glyphs.iter().copied().collect();
-    try_commit_filtered_font_cache_patch(subset_key, &dirty_names, None, None, |base_arc| {
+    try_commit_filtered_font_cache_patch(subset_key, &dirty_names, None, None, None, |base_arc| {
         if let Some(validated_layers) = validated_layer_snapshots {
             let Some(layer_updates) = collect_in_subset_layer_updates(
                 validated_layers,
@@ -1967,12 +2002,13 @@ fn get_committed_font_fingerprint() -> Result<String, JsValue> {
 
 fn store_subset_font_cache_arc(
     subset_key: &str,
+    publish_seq: u64,
     subset_font: Arc<babelfont::Font>,
 ) -> Result<u64, JsValue> {
     let subset_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
 
     let mut subset_font_cache = lock_unpoisoned(&SUBSET_FONT_CACHE);
-    *subset_font_cache = Some((subset_key.to_string(), subset_epoch, subset_font));
+    *subset_font_cache = Some((subset_key.to_string(), subset_epoch, publish_seq, subset_font));
     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
 
     Ok(subset_epoch)
@@ -1983,7 +2019,12 @@ fn store_subset_font_cache(
     subset_key: &str,
     subset_font: &babelfont::Font,
 ) -> Result<u64, JsValue> {
-    store_subset_font_cache_arc(subset_key, Arc::new(subset_font.clone()))
+    let publish_seq = crate::model_bridge::SHARED_ACTIVE_FONT
+        .load()
+        .as_deref()
+        .map(|s| s.publish_seq)
+        .unwrap_or(0);
+    store_subset_font_cache_arc(subset_key, publish_seq, Arc::new(subset_font.clone()))
 }
 
 /// Err unless a drawing carries its identity: a non-empty `id` equal to the
@@ -3066,6 +3107,7 @@ fn try_patch_filtered_font_cache_from_shared(
         &dirty_names,
         Some(prev_epoch),
         Some(next_epoch),
+        Some(shared.publish_seq),
         |base_arc| {
             let mut layer_updates: Vec<(LayerTarget, &babelfont::Layer)> = Vec::new();
             let mut seen_glyphs: HashSet<&str> = HashSet::new();
@@ -3286,7 +3328,7 @@ fn can_preserve_caches_for_off_subset_glyph_topology(
     // 3. SUBSET_FONT_CACHE
     let subset_warm = {
         let subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
-        if let Some((ref subset_key, _, ref subset_font)) = *subset_guard {
+        if let Some((ref subset_key, _, _, ref subset_font)) = *subset_guard {
             if subset_key.is_empty() || subset_key.split('\u{1F}').any(|k| touched.contains(k)) {
                 return false;
             }
@@ -3412,7 +3454,12 @@ pub fn sync_shared_font_on_worker(
                     FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
                     rotate_debug_font_caches_for_document_epoch(next_epoch);
                     clear_preview_overlay_internal();
-                    reconcile_off_subset_compiled_caches(prev_epoch, next_epoch, &changed_glyphs);
+                    reconcile_off_subset_compiled_caches(
+                        prev_epoch,
+                        next_epoch,
+                        &changed_glyphs,
+                        Some(shared.publish_seq),
+                    );
                     return Ok(format!(
                         r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{},"layoutClosureCleared":false}}"#,
                         changed_glyphs.len()
@@ -3577,7 +3624,12 @@ pub fn sync_shared_font_on_worker(
     ) = {
         let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
         match subset_guard.as_mut() {
-            Some((ref subset_key, ref mut cached_epoch, ref mut subset_font)) => {
+            Some((
+                ref subset_key,
+                ref mut cached_epoch,
+                ref mut cached_publish_seq,
+                ref mut subset_font,
+            )) => {
                 let mut must_clear = false;
                 let mut glyph_meta_changed = false;
                 let mut patches: Vec<&babelfont::Glyph> = Vec::new();
@@ -3756,6 +3808,11 @@ pub fn sync_shared_font_on_worker(
                     let next_subset_epoch =
                         SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
                     *cached_epoch = next_subset_epoch;
+                    if *cached_publish_seq != 0 && shared.publish_seq == *cached_publish_seq + 1 {
+                        *cached_publish_seq = shared.publish_seq;
+                    } else if *cached_publish_seq != shared.publish_seq {
+                        *cached_publish_seq = 0;
+                    }
                     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(next_subset_epoch, Ordering::Relaxed);
                     (
                         true,
@@ -4028,7 +4085,12 @@ pub fn sync_shared_font_on_worker(
 
     let mut layout_closure_cleared = closure_invalidated;
     if subset_untouched {
-        reconcile_off_subset_compiled_caches(prev_epoch, next_epoch, &changed_glyphs);
+        reconcile_off_subset_compiled_caches(
+            prev_epoch,
+            next_epoch,
+            &changed_glyphs,
+            Some(shared.publish_seq),
+        );
         if deleted_glyph {
             // CW-303: When caller asserts layout closure wasn't invalidated
             // (`invalidate_layout_closure == Some(false)`), only invalidate
@@ -4174,22 +4236,16 @@ fn get_or_rebuild_font_cache_owned() -> Result<babelfont::Font, JsValue> {
     get_or_rebuild_font_cache().map(Arc::unwrap_or_clone)
 }
 
-/// CW-257: Materialize a compile-facing `babelfont::Font` directly from `SHARED_ACTIVE_FONT`
-/// (when `FONT_CACHE` is `None`), stripping background layers, guides, and non-compile
-/// `format_specific` keys without cloning editor-only metadata.
-fn materialize_for_compile_from_shared() -> Option<babelfont::Font> {
-    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
-    let shared = shared_guard.as_deref()?;
-    if lock_unpoisoned(&FONT_CACHE).is_some() {
-        return None;
-    }
+fn materialize_for_compile_from_shared_ref(
+    shared: &counterpunch_core::doc_store::SharedUnifiedFont,
+) -> babelfont::Font {
     let header = shared.header.as_ref();
     let glyphs_vec: Vec<babelfont::Glyph> = shared
         .glyphs
         .iter()
         .map(|g| clone_glyph_for_compile(g.as_ref(), true))
         .collect();
-    Some(babelfont::Font {
+    babelfont::Font {
         upm: header.upm,
         version: header.version,
         axes: header.axes.clone(),
@@ -4207,22 +4263,46 @@ fn materialize_for_compile_from_shared() -> Option<babelfont::Font> {
         second_kern_groups: header.second_kern_groups.clone(),
         format_specific: clone_font_format_specific_for_compile(&header.format_specific),
         source: header.source.clone(),
-    })
+    }
 }
 
-/// Return the cached subset `Arc<babelfont::Font>` when matching `expected_subset_key`.
-fn get_or_rebuild_subset_font_cache_arc(
+/// CW-257: Materialize a compile-facing `babelfont::Font` directly from `SHARED_ACTIVE_FONT`
+/// (when `FONT_CACHE` is `None`), stripping background layers, guides, and non-compile
+/// `format_specific` keys without cloning editor-only metadata.
+fn materialize_for_compile_from_shared() -> Option<babelfont::Font> {
+    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+    let shared = shared_guard.as_deref()?;
+    if lock_unpoisoned(&FONT_CACHE).is_some() {
+        return None;
+    }
+    Some(materialize_for_compile_from_shared_ref(shared))
+}
+
+/// Return the cached subset `(publish_seq, Arc<babelfont::Font>)` when matching `expected_subset_key`.
+fn get_or_rebuild_subset_font_cache_arc_with_seq(
     expected_subset_key: &str,
-) -> Result<Option<Arc<babelfont::Font>>, JsValue> {
+) -> Result<Option<(u64, Arc<babelfont::Font>)>, JsValue> {
     let current_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
     let built_epoch = SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
     if current_epoch == 0 || built_epoch != current_epoch {
         return Ok(None);
     }
     let guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
-    Ok(guard.as_ref().and_then(|(key, cache_epoch, font)| {
-        (key == expected_subset_key && *cache_epoch == current_epoch).then(|| Arc::clone(font))
-    }))
+    Ok(guard
+        .as_ref()
+        .and_then(|(key, cache_epoch, publish_seq, font)| {
+            (key == expected_subset_key && *cache_epoch == current_epoch)
+                .then(|| (*publish_seq, Arc::clone(font)))
+        }))
+}
+
+/// Return the cached subset `Arc<babelfont::Font>` when matching `expected_subset_key`.
+#[cfg(test)]
+fn get_or_rebuild_subset_font_cache_arc(
+    expected_subset_key: &str,
+) -> Result<Option<Arc<babelfont::Font>>, JsValue> {
+    Ok(get_or_rebuild_subset_font_cache_arc_with_seq(expected_subset_key)?
+        .map(|(_, font)| font))
 }
 
 #[cfg(test)]
@@ -4236,15 +4316,11 @@ fn get_or_rebuild_subset_font_cache(
 /// `SHARED_ACTIVE_FONT` + `SUBSET_HEADER_CACHE` without full-font scans, stub glyphs,
 /// `RetainGlyphs::apply`, or FEA re-parsing.
 fn try_assemble_subset_from_header_cache(
+    shared: &counterpunch_core::doc_store::SharedUnifiedFont,
     prepared_subset_key: &str,
     features_epoch: u64,
     keep_all_paths: bool,
 ) -> Option<babelfont::Font> {
-    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
-    let shared = shared_guard.as_deref()?;
-    if lock_unpoisoned(&FONT_CACHE).is_some() {
-        return None;
-    }
     let h_guard = lock_unpoisoned(&SUBSET_HEADER_CACHE);
     let entry = warm_subset_header_entry(&h_guard, features_epoch, shared.header_revision)
         .filter(|e| e.subset_key == prepared_subset_key)?;
@@ -4556,30 +4632,47 @@ fn prepare_non_retained_components_before_retain(
     Ok(())
 }
 
-fn build_subset_font_from_closure_subset_with_key(
+fn build_subset_font_from_closure_subset_with_key_and_shared(
     prepared_subset_key: Option<&str>,
     closure_subset: &[String],
     strip_dangling_components: bool,
-) -> Result<babelfont::Font, JsValue> {
+) -> Result<
+    (
+        babelfont::Font,
+        Option<Arc<counterpunch_core::doc_store::SharedUnifiedFont>>,
+    ),
+    JsValue,
+> {
+    // Load `SHARED_ACTIVE_FONT` ONCE for the entire subset build so header cache
+    // lookup, subset extraction, and `store_subset_header_cache` all observe the
+    // exact same immutable snapshot (eliminates Sibling D double-load).
+    let compiled_shared = if lock_unpoisoned(&FONT_CACHE).is_none() {
+        crate::model_bridge::SHARED_ACTIVE_FONT.load_full()
+    } else {
+        None
+    };
+    let shared_ref = compiled_shared.as_deref();
+
     if closure_subset.is_empty() {
         // CW-263: Prefer compile-only materialization from `SHARED_ACTIVE_FONT`
         // (skipping background layers, guides, and non-compile `format_specific`).
-        return match materialize_for_compile_from_shared() {
-            Some(f) => Ok(f),
-            None => get_or_rebuild_font_cache_owned(),
+        return match shared_ref {
+            Some(shared) => Ok((
+                materialize_for_compile_from_shared_ref(shared),
+                compiled_shared,
+            )),
+            None => Ok((get_or_rebuild_font_cache_owned()?, None)),
         };
     }
     let features_epoch = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
-    if let Some(key) = prepared_subset_key {
-        if let Some(fast_font) = try_assemble_subset_from_header_cache(key, features_epoch, true) {
-            return Ok(fast_font);
+    if let (Some(key), Some(shared)) = (prepared_subset_key, shared_ref) {
+        if let Some(fast_font) =
+            try_assemble_subset_from_header_cache(shared, key, features_epoch, true)
+        {
+            return Ok((fast_font, compiled_shared));
         }
     }
-    let header_revision = crate::model_bridge::SHARED_ACTIVE_FONT
-        .load()
-        .as_deref()
-        .map(|s| s.header_revision)
-        .unwrap_or(0);
+    let header_revision = shared_ref.map(|s| s.header_revision).unwrap_or(0);
     // CW-146 / CW-153: On `SUBSET_HEADER_CACHE` miss (e.g. after `meta_changed && !invalidate_layout_closure`),
     // reuse cached pruned FEA from `SUBSET_PRUNED_FEATURES_CACHE` ONLY when `(key, features_epoch, closure_subset)`
     // all match so glyph delete / `exported` toggle / component-ref changes never serve stale FEA.
@@ -4596,7 +4689,7 @@ fn build_subset_font_from_closure_subset_with_key(
         cached_pruned_features
     {
         let (mut subset_font, _source_header) =
-            subset_source_font_with_header(closure_subset, false)?;
+            subset_source_font_with_header(closure_subset, false, shared_ref)?;
         let pre_retain_closure: Vec<SmolStr> =
             collect_component_closure(&subset_font.glyphs, closure_subset, true)
                 .into_iter()
@@ -4621,7 +4714,7 @@ fn build_subset_font_from_closure_subset_with_key(
         (subset_font, decomposed)
     } else {
         let (mut subset_font, source_header) =
-            subset_source_font_with_header(closure_subset, true)?;
+            subset_source_font_with_header(closure_subset, true, shared_ref)?;
         let pre_retain_closure: Vec<SmolStr> =
             collect_component_closure(&subset_font.glyphs, closure_subset, true)
                 .into_iter()
@@ -4650,7 +4743,20 @@ fn build_subset_font_from_closure_subset_with_key(
             decomposed_component_deps,
         );
     }
-    Ok(subset_font)
+    Ok((subset_font, compiled_shared))
+}
+
+fn build_subset_font_from_closure_subset_with_key(
+    prepared_subset_key: Option<&str>,
+    closure_subset: &[String],
+    strip_dangling_components: bool,
+) -> Result<babelfont::Font, JsValue> {
+    build_subset_font_from_closure_subset_with_key_and_shared(
+        prepared_subset_key,
+        closure_subset,
+        strip_dangling_components,
+    )
+    .map(|(font, _)| font)
 }
 
 #[cfg(test)]
@@ -4711,22 +4817,18 @@ fn build_subset_glyph_list<'a>(
 fn subset_source_font_with_header(
     closure_subset: &[String],
     include_name_stubs: bool,
+    shared_snapshot: Option<&counterpunch_core::doc_store::SharedUnifiedFont>,
 ) -> Result<(babelfont::Font, Arc<babelfont::Font>), JsValue> {
-    if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
-        if lock_unpoisoned(&FONT_CACHE).is_none() {
-            let needed = shared.collect_component_closure(closure_subset, true);
-            let glyphs = build_subset_glyph_list(
-                shared.glyphs.iter().map(Arc::as_ref),
-                &needed,
-                include_name_stubs,
-            );
-            let font = assemble_subset_font_from_header(
-                shared.header.as_ref(),
-                glyphs,
-                closure_subset,
-            );
-            return Ok((font, Arc::clone(&shared.header)));
-        }
+    if let Some(shared) = shared_snapshot {
+        let needed = shared.collect_component_closure(closure_subset, true);
+        let glyphs = build_subset_glyph_list(
+            shared.glyphs.iter().map(Arc::as_ref),
+            &needed,
+            include_name_stubs,
+        );
+        let font =
+            assemble_subset_font_from_header(shared.header.as_ref(), glyphs, closure_subset);
+        return Ok((font, Arc::clone(&shared.header)));
     }
     let cached = get_or_rebuild_font_cache()?;
     let needed = collect_component_closure(&cached.glyphs, closure_subset, true);
@@ -4737,7 +4839,13 @@ fn subset_source_font_with_header(
 
 #[cfg(test)]
 fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsValue> {
-    let (mut font, header) = subset_source_font_with_header(closure_subset, true)?;
+    let shared_snapshot = if lock_unpoisoned(&FONT_CACHE).is_none() {
+        crate::model_bridge::SHARED_ACTIVE_FONT.load_full()
+    } else {
+        None
+    };
+    let (mut font, header) =
+        subset_source_font_with_header(closure_subset, true, shared_snapshot.as_deref())?;
     font.features = header.features.clone();
     Ok(font)
 }
@@ -6759,7 +6867,7 @@ fn try_build_filtered_preview_from_cache(
         {
             return Ok(None);
         }
-        let (owned, _) = take_or_build_filtered_base_font_owned(
+        let (owned, _, _) = take_or_build_filtered_base_font_owned(
             prepared_subset_key,
             current_filter_epoch,
             current_base_epoch,
@@ -6925,6 +7033,7 @@ fn store_last_compiled_ttf_with_overlay_arc(
     options: &CompilationOptions,
     ttf_bytes: Arc<Vec<u8>>,
     overlay: CompiledTtfOverlayKind,
+    compiled_shared: Option<&counterpunch_core::doc_store::SharedUnifiedFont>,
 ) {
     if options.skip_outlines {
         return;
@@ -6935,22 +7044,19 @@ fn store_last_compiled_ttf_with_overlay_arc(
     let name_to_gid = build_glyph_name_to_gid_map(&glyph_order);
     let ttf_hash = fnv1a_32_bytes(ttf_bytes.as_slice());
     let committed_patch_state = if matches!(overlay, CompiledTtfOverlayKind::Clean) {
-        build_committed_ttf_patch_state_for_subset(subset_key, &glyph_order)
+        build_committed_ttf_patch_state_for_subset(subset_key, &glyph_order, compiled_shared)
     } else {
         None
     };
     let varc_rewritten = options.produce_varc_table
         && (ttf_has_varc_table(ttf_bytes.as_slice())
-            || crate::model_bridge::SHARED_ACTIVE_FONT
-                .load()
-                .as_deref()
-                .is_some_and(|shared| {
-                    shared_subset_has_smart_composites(
-                        shared,
-                        &glyph_order,
-                        committed_patch_state.as_ref(),
-                    )
-                }));
+            || compiled_shared.is_some_and(|shared| {
+                shared_subset_has_smart_composites(
+                    shared,
+                    &glyph_order,
+                    committed_patch_state.as_ref(),
+                )
+            }));
     let mut guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
     *guard = None;
     *guard = Some(CompiledTtfCacheEntry {
@@ -6977,12 +7083,14 @@ fn store_last_compiled_ttf_with_overlay(
 ) {
     // CW-121(a): Drop old cached TTF bytes BEFORE allocating `ttf_bytes.to_vec()`.
     *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = None;
+    let shared = crate::model_bridge::SHARED_ACTIVE_FONT.load_full();
     store_last_compiled_ttf_with_overlay_arc(
         subset_key,
         base_font_cache_epoch,
         options,
         Arc::new(ttf_bytes.to_vec()),
         overlay,
+        shared.as_deref(),
     );
 }
 
@@ -7066,6 +7174,7 @@ fn store_preview_compiled_ttf_if_needed_arc(
             options,
             ttf_bytes,
             overlay,
+            None,
         );
     }
 }
@@ -9990,8 +10099,9 @@ fn deserialize_glyph_from_shard(
 
 fn install_font_and_feature_caches(font: babelfont::Font) {
     if crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
-        let unified = Arc::new(counterpunch_core::doc_store::SharedUnifiedFont::from_font(font));
-        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(unified));
+        let mut unified = counterpunch_core::doc_store::SharedUnifiedFont::from_font(font);
+        unified.publish_seq = crate::model_bridge::next_shared_active_font_publish_seq();
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(unified)));
         crate::model_bridge::SHARED_WORKER_FONT.store(None);
         *lock_unpoisoned(&FONT_CACHE) = None;
     } else {
@@ -10328,12 +10438,26 @@ fn reconcile_off_subset_compiled_caches(
     prev_epoch: u64,
     next_epoch: u64,
     touched_names: &[String],
+    shared_publish_seq: Option<u64>,
 ) {
+    if let Some(seq) = shared_publish_seq {
+        let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
+        if let Some((_, _, ref mut cached_publish_seq, _)) = *subset_guard {
+            if *cached_publish_seq != 0 && seq == *cached_publish_seq + 1 {
+                *cached_publish_seq = seq;
+            }
+        }
+    }
     let preserved_filtered_subset_key: Option<String> = {
         let mut filtered_guard = lock_unpoisoned(&FILTERED_FONT_CACHE);
         if let Some(ref mut entry) = *filtered_guard {
             if entry.cache_epoch == prev_epoch {
                 entry.cache_epoch = next_epoch;
+                if let Some(seq) = shared_publish_seq {
+                    if entry.publish_seq != 0 && seq == entry.publish_seq + 1 {
+                        entry.publish_seq = seq;
+                    }
+                }
                 Some(entry.subset_key.clone())
             } else {
                 *filtered_guard = None;
@@ -10763,7 +10887,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     ) = {
         let subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
         match subset_guard.as_ref() {
-            Some((_, _, subset_font)) => {
+            Some((_, _, _, subset_font)) => {
                 let present: HashSet<String> = decoded_shards
                     .iter()
                     .filter_map(|(_, maybe_glyph)| maybe_glyph.as_ref())
@@ -10883,7 +11007,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
             *subset_guard = None;
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
             (true, false)
-        } else if let Some((_, ref mut cached_epoch, ref mut subset_font)) = *subset_guard {
+        } else if let Some((_, ref mut cached_epoch, _, ref mut subset_font)) = *subset_guard {
             let mut patched_subset = false;
             if !subset_patches.is_empty() {
                 let subset_font_mut = Arc::make_mut(subset_font);
@@ -10938,7 +11062,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
 
     if subset_untouched {
-        reconcile_off_subset_compiled_caches(prev_epoch, next_epoch, &touched_names);
+        reconcile_off_subset_compiled_caches(prev_epoch, next_epoch, &touched_names, None);
     } else {
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
         if added_new_glyph || !names_to_remove.is_empty() {
@@ -11366,7 +11490,7 @@ fn refresh_masters_related_caches_from_json(
     if let Some(masters) = parsed_masters {
         {
             let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
-            if let Some((_, ref mut cached_epoch, ref mut subset_font)) = *subset_guard {
+            if let Some((_, ref mut cached_epoch, _, ref mut subset_font)) = *subset_guard {
                 let same_station_topology = subset_font.masters.len() == masters.len()
                     && subset_font
                         .masters
@@ -11584,7 +11708,7 @@ fn refresh_kerning_related_caches_from_json(
             };
             {
                 let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
-                if let Some((_, ref mut sub_epoch, ref mut sub_font)) = *subset_guard {
+                if let Some((_, ref mut sub_epoch, _, ref mut sub_font)) = *subset_guard {
                     if apply_to_font(Arc::make_mut(sub_font)) {
                         let next_subset_epoch =
                             SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
@@ -12975,7 +13099,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                 let native_subset = lock_unpoisoned(&SUBSET_FONT_CACHE);
                                 match native_subset.as_ref() {
                                     None => (false, true),
-                                    Some((subset_key, _, subset_font)) => {
+                                    Some((subset_key, _, _, subset_font)) => {
                                         let lacks_station = subset_lacks_any_station(
                                             subset_font,
                                             validated_layer_snapshots.iter().filter_map(
@@ -13238,6 +13362,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                             if let Some((
                                 ref cached_key,
                                 ref mut cached_epoch,
+                                _,
                                 ref mut subset_font,
                             )) = *lock_unpoisoned(&SUBSET_FONT_CACHE)
                             {
@@ -13376,7 +13501,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 "filterEpoch": FILTER_EPOCH.load(Ordering::Relaxed),
                 "subsetCacheEpoch": lock_unpoisoned(&SUBSET_FONT_CACHE)
                     .as_ref()
-                    .map(|(_, epoch, _)| *epoch),
+                    .map(|(_, epoch, _, _)| *epoch),
                 "layoutClosureCleared": lock_unpoisoned(&LAST_LAYOUT_CLOSURE_CACHE_KEY).is_none(),
                 "cacheNeutral": is_purely_cache_neutral
             }
@@ -14217,7 +14342,7 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
     // and drop the lock before running fallible `serde_json::to_value`.
     let (mut has_subset_cache, mut subset_metadata, mut raw_subset_layers) = {
         let subset_lock = lock_unpoisoned(&SUBSET_FONT_CACHE);
-        let subset_metadata = subset_lock.as_ref().map(|(subset_key, subset_epoch, _)| {
+        let subset_metadata = subset_lock.as_ref().map(|(subset_key, subset_epoch, _, _)| {
             serde_json::json!({
                 "subsetKey": subset_key,
                 "subsetEpoch": subset_epoch,
@@ -14228,7 +14353,7 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
             .map(|target| {
                 subset_lock
                     .as_ref()
-                    .and_then(|(_, _, font)| {
+                    .and_then(|(_, _, _, font)| {
                         find_layer_in_font(font, &target.glyph_name, &target.layer_id)
                     })
                     .cloned()
@@ -14431,7 +14556,7 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
     ) = {
         let subset_lock = lock_unpoisoned(&SUBSET_FONT_CACHE);
         match subset_lock.as_ref() {
-            Some((key, epoch, font)) => {
+            Some((key, epoch, _, font)) => {
                 let names = native_font_glyph_names(font);
                 let summary = serde_json::json!({
                     "key": key,
@@ -14593,7 +14718,7 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
         let cache = lock_unpoisoned(&SUBSET_FONT_CACHE);
         cache
             .as_ref()
-            .map(|(key, _, font)| cache_memory::str_bytes(key) + cache_memory::font_bytes(font))
+            .map(|(key, _, _, font)| cache_memory::str_bytes(key) + cache_memory::font_bytes(font))
             .unwrap_or(0)
     };
     let filtered_native_bytes = {
@@ -14958,24 +15083,27 @@ enum OverlayCompileOutcome {
     Filtered(babelfont::Font, Vec<SmolStr>),
 }
 
-/// CW-40: Return `Arc<babelfont::Font>` to avoid immediate deep clone on cache miss.
-fn get_or_build_subset_font(
+/// CW-40: Return `(publish_seq, Arc<babelfont::Font>)` to avoid immediate deep clone on cache miss.
+fn get_or_build_subset_font_with_seq(
     prepared_subset_key: &str,
     closure_subset: &[String],
     strip_dangling_components: bool,
-) -> Result<Arc<babelfont::Font>, JsValue> {
-    match get_or_rebuild_subset_font_cache_arc(prepared_subset_key)? {
+) -> Result<(u64, Arc<babelfont::Font>), JsValue> {
+    match get_or_rebuild_subset_font_cache_arc_with_seq(prepared_subset_key)? {
         Some(cached) => Ok(cached),
         None => {
             // CW-35: Drop the old SUBSET_FONT_CACHE entry BEFORE building its
             // replacement so old + new subset fonts never overlap in linear memory.
             *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-            let built = Arc::new(build_subset_font_from_closure_subset_with_key(
-                Some(prepared_subset_key),
-                closure_subset,
-                strip_dangling_components,
-            )?);
+            let (built_font, compiled_shared) =
+                build_subset_font_from_closure_subset_with_key_and_shared(
+                    Some(prepared_subset_key),
+                    closure_subset,
+                    strip_dangling_components,
+                )?;
+            let publish_seq = compiled_shared.as_ref().map(|s| s.publish_seq).unwrap_or(0);
+            let built = Arc::new(built_font);
             // CW-273: Do not cache a subset font whose retained glyphs were already
             // pre-inktrapped (e.g. non-retained boolean decomposition), so later raw
             // overlay layers never mix with pre-inktrapped untouched layers.
@@ -14984,11 +15112,21 @@ fn get_or_build_subset_font(
                     .contains_key(counterpunch_core::inktrap::INKTRAP_APPLIED_MARKER)
             });
             if !has_pre_inktrapped_glyph {
-                store_subset_font_cache_arc(prepared_subset_key, Arc::clone(&built))?;
+                store_subset_font_cache_arc(prepared_subset_key, publish_seq, Arc::clone(&built))?;
             }
-            Ok(built)
+            Ok((publish_seq, built))
         }
     }
+}
+
+/// CW-40: Return `Arc<babelfont::Font>` to avoid immediate deep clone on cache miss.
+fn get_or_build_subset_font(
+    prepared_subset_key: &str,
+    closure_subset: &[String],
+    strip_dangling_components: bool,
+) -> Result<Arc<babelfont::Font>, JsValue> {
+    get_or_build_subset_font_with_seq(prepared_subset_key, closure_subset, strip_dangling_components)
+        .map(|(_, font)| font)
 }
 
 /// CW-280: True when an overlay touches a glyph that already carries `INKTRAP_APPLIED_MARKER`
@@ -15094,9 +15232,15 @@ fn build_subset_font_with_overlay_before_retain(
             .map(|(_, _, _, f)| Arc::clone(f))
     });
 
+    let shared_snapshot = if lock_unpoisoned(&FONT_CACHE).is_none() {
+        crate::model_bridge::SHARED_ACTIVE_FONT.load_full()
+    } else {
+        None
+    };
+
     if let Some(pruned_features) = cached_pruned_features {
         let (pre_retain_font, _source_header) =
-            subset_source_font_with_header(&source_seeds, false)?;
+            subset_source_font_with_header(&source_seeds, false, shared_snapshot.as_deref())?;
         let mut font = prepare_compile_facing_font(pre_retain_font, overlay_layers)?;
         prepare_non_retained_components_before_retain(
             &mut font,
@@ -15113,7 +15257,7 @@ fn build_subset_font_with_overlay_before_retain(
         Ok(font)
     } else {
         let (pre_retain_font, source_header) =
-            subset_source_font_with_header(&source_seeds, true)?;
+            subset_source_font_with_header(&source_seeds, true, shared_snapshot.as_deref())?;
         let mut font = prepare_compile_facing_font(pre_retain_font, overlay_layers)?;
         subset_font_using_source_features(
             &mut font,
@@ -15338,7 +15482,7 @@ fn try_fast_patch_or_build_filtered_overlay(
             if compilation_options.skip_features {
                 return Ok(Some(patched_outlines));
             }
-            let (base_filtered, _) = take_or_build_filtered_base_font_owned(
+            let (base_filtered, _, _) = take_or_build_filtered_base_font_owned(
                 prepared_subset_key,
                 current_filter_epoch,
                 current_base_epoch,
@@ -15547,7 +15691,7 @@ fn load_filtered_base_font_with_kerning_overlay(
     closure_subset: &[String],
     kerning_overlay_entries: &[PreviewKerningOverlayEntry],
 ) -> Result<babelfont::Font, JsValue> {
-    let (mut kerning_font, _) = take_or_build_filtered_base_font_owned(
+    let (mut kerning_font, _, _) = take_or_build_filtered_base_font_owned(
         prepared_subset_key,
         current_filter_epoch,
         current_base_epoch,
@@ -15677,11 +15821,19 @@ fn compile_preview_cached_font_from_last_layout_closure_arc(
                     // and run only metadata/Glyphs filters + in-place GPOS prep.
                     let features_epoch = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
                     if !subset_font_has_fip001_boolean(&prepared_subset_key) {
-                        if let Some(mut fast_font) = try_assemble_subset_from_header_cache(
-                            &prepared_subset_key,
-                            features_epoch,
-                            false,
-                        ) {
+                        let shared_snap = if lock_unpoisoned(&FONT_CACHE).is_none() {
+                            crate::model_bridge::SHARED_ACTIVE_FONT.load_full()
+                        } else {
+                            None
+                        };
+                        if let Some(mut fast_font) = shared_snap.as_deref().and_then(|shared| {
+                            try_assemble_subset_from_header_cache(
+                                shared,
+                                &prepared_subset_key,
+                                features_epoch,
+                                false,
+                            )
+                        }) {
                             if !counterpunch_core::compile::font_has_smart_composites(&fast_font)
                                 && fast_font.glyphs.iter().all(|g| g.exported)
                             {
@@ -15716,7 +15868,7 @@ fn compile_preview_cached_font_from_last_layout_closure_arc(
                             }
                         }
                     }
-                    let (owned, _) = take_or_build_filtered_base_font_owned(
+                    let (owned, _, _) = take_or_build_filtered_base_font_owned(
                         &prepared_subset_key,
                         current_filter_epoch,
                         current_base_epoch,
@@ -15801,7 +15953,7 @@ fn compile_preview_cached_font_from_last_layout_closure_arc(
             ) {
                 return Ok(base_ttf);
             }
-            let (filtered, _) = take_or_build_filtered_base_font_owned(
+            let (filtered, _, _) = take_or_build_filtered_base_font_owned(
                 &prepared_subset_key,
                 current_filter_epoch,
                 current_base_epoch,
@@ -15948,7 +16100,7 @@ fn get_or_populate_filtered_base_font(
     // CW-35: Drop the old FILTERED_FONT_CACHE entry BEFORE building its
     // replacement so old + new filtered fonts never overlap in linear memory.
     *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
-    let base_subset = get_or_build_subset_font(
+    let (publish_seq, base_subset) = get_or_build_subset_font_with_seq(
         prepared_subset_key,
         closure_subset,
         compilation_options.drop_incompatible_paths,
@@ -15967,6 +16119,7 @@ fn get_or_populate_filtered_base_font(
         skip_features: compilation_options.skip_features,
         produce_varc_table: compilation_options.produce_varc_table,
         varc_rewritten,
+        publish_seq,
         font: Arc::clone(&arc),
     });
     Ok((arc, false))
@@ -15977,13 +16130,23 @@ fn get_or_populate_filtered_base_font(
 /// duplicate `Arc` copy) so `fontc::generate_font` runs with at most 2 subset
 /// `babelfont::Font` copies (`SUBSET_FONT_CACHE` + owned compile input) instead
 /// of 3 (`SUBSET_FONT_CACHE` + `FILTERED_FONT_CACHE` + deep-cloned input).
+/// Also returns the exact `Arc<SharedUnifiedFont>` snapshot the font was built
+/// from (or `None` if a concurrent publish moved `SHARED_ACTIVE_FONT` past the
+/// cached entry's `publish_seq`), eliminating TOCTOU races in `LAST_COMPILED_TTF_CACHE`.
 fn take_or_build_filtered_base_font_owned(
     prepared_subset_key: &str,
     current_filter_epoch: u64,
     current_base_epoch: u64,
     compilation_options: &CompilationOptions,
     closure_subset: &[String],
-) -> Result<(babelfont::Font, bool), JsValue> {
+) -> Result<
+    (
+        babelfont::Font,
+        bool,
+        Option<Arc<counterpunch_core::doc_store::SharedUnifiedFont>>,
+    ),
+    JsValue,
+> {
     if !crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
         let (arc, was_hit) = get_or_populate_filtered_base_font(
             prepared_subset_key,
@@ -15992,7 +16155,13 @@ fn take_or_build_filtered_base_font_owned(
             compilation_options,
             closure_subset,
         )?;
-        return Ok((Arc::unwrap_or_clone(arc), was_hit));
+        let entry_seq = lock_unpoisoned(&FILTERED_FONT_CACHE)
+            .as_ref()
+            .map(|e| e.publish_seq);
+        let compiled_shared = crate::model_bridge::SHARED_ACTIVE_FONT
+            .load_full()
+            .filter(|s| entry_seq == Some(s.publish_seq));
+        return Ok((Arc::unwrap_or_clone(arc), was_hit, compiled_shared));
     }
     {
         let mut guard = lock_unpoisoned(&FILTERED_FONT_CACHE);
@@ -16004,7 +16173,11 @@ fn take_or_build_filtered_base_font_owned(
         });
         if hit {
             let entry = guard.take().unwrap();
-            return Ok((Arc::unwrap_or_clone(entry.font), true));
+            drop(guard);
+            let compiled_shared = crate::model_bridge::SHARED_ACTIVE_FONT
+                .load_full()
+                .filter(|s| s.publish_seq == entry.publish_seq);
+            return Ok((Arc::unwrap_or_clone(entry.font), true, compiled_shared));
         }
         // Drop stale FILTERED_FONT_CACHE entry before building the new one.
         *guard = None;
@@ -16013,53 +16186,56 @@ fn take_or_build_filtered_base_font_owned(
     // `Arc::unwrap_or_clone` is zero-copy; on miss, drop stale `SUBSET_FONT_CACHE`
     // and build directly without storing a duplicate `Arc` (while `SUBSET_FEATURES_CACHE`
     // caches only the tiny pruned `babelfont::Features`).
-    let taken_subset: Option<Arc<babelfont::Font>> = {
+    let taken_subset: Option<(u64, Arc<babelfont::Font>)> = {
         let current_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
         let built_epoch = SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
         let mut guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
         let hit = built_epoch == current_epoch
             && guard
                 .as_ref()
-                .is_some_and(|(key, ep, _)| key == prepared_subset_key && *ep == current_epoch);
+                .is_some_and(|(key, ep, _, _)| key == prepared_subset_key && *ep == current_epoch);
         if hit {
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-            guard.take().map(|(_, _, font)| font)
+            guard.take().map(|(_, _, publish_seq, font)| (publish_seq, font))
         } else {
             *guard = None;
             SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
             None
         }
     };
-    let subset_owned = match taken_subset {
-        Some(arc) => {
+    let (subset_owned, compiled_shared) = match taken_subset {
+        Some((entry_publish_seq, arc)) => {
             let owned = Arc::unwrap_or_clone(arc);
-            // CW-135 / CW-144: Ensure SUBSET_HEADER_CACHE is populated on `.take()` hit too.
-            let features_epoch = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
-            let header_revision = crate::model_bridge::SHARED_ACTIVE_FONT
-                .load()
-                .as_deref()
-                .map(|s| s.header_revision)
-                .unwrap_or(0);
-            let already_cached = lock_unpoisoned(&SUBSET_HEADER_CACHE).as_ref().is_some_and(
-                |e| {
-                    e.subset_key == prepared_subset_key
-                        && e.features_epoch == features_epoch
-                        && e.header_revision == header_revision
-                },
-            );
-            if !already_cached {
-                store_subset_header_cache(
-                    prepared_subset_key,
-                    features_epoch,
-                    header_revision,
-                    closure_subset,
-                    &owned,
-                    HashSet::new(),
+            // Only pair with `SHARED_ACTIVE_FONT` and populate `SUBSET_HEADER_CACHE`
+            // when `publish_seq` matches the taken subset font (eliminates Sibling C).
+            let compiled_shared = crate::model_bridge::SHARED_ACTIVE_FONT
+                .load_full()
+                .filter(|s| s.publish_seq == entry_publish_seq);
+            if let Some(ref shared) = compiled_shared {
+                // CW-135 / CW-144: Ensure SUBSET_HEADER_CACHE is populated on `.take()` hit too.
+                let features_epoch = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
+                let header_revision = shared.header_revision;
+                let already_cached = lock_unpoisoned(&SUBSET_HEADER_CACHE).as_ref().is_some_and(
+                    |e| {
+                        e.subset_key == prepared_subset_key
+                            && e.features_epoch == features_epoch
+                            && e.header_revision == header_revision
+                    },
                 );
+                if !already_cached {
+                    store_subset_header_cache(
+                        prepared_subset_key,
+                        features_epoch,
+                        header_revision,
+                        closure_subset,
+                        &owned,
+                        HashSet::new(),
+                    );
+                }
             }
-            owned
+            (owned, compiled_shared)
         }
-        None => build_subset_font_from_closure_subset_with_key(
+        None => build_subset_font_from_closure_subset_with_key_and_shared(
             Some(prepared_subset_key),
             closure_subset,
             compilation_options.drop_incompatible_paths,
@@ -16068,7 +16244,7 @@ fn take_or_build_filtered_base_font_owned(
     let base_compile = prepare_compile_facing_font(subset_owned, &[])?;
     let mut filtered = apply_filter_pipeline_owned(base_compile, compilation_options, false)?;
     sanitize_dangling_axis_references(&mut filtered);
-    Ok((filtered, false))
+    Ok((filtered, false, compiled_shared))
 }
 
 fn font_has_exported_anchors(font: &babelfont::Font) -> bool {
@@ -16551,10 +16727,10 @@ fn try_committed_fast_ttf_patch(
     }
     let options_fp = options_compile_fingerprint(compilation_options);
 
-    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
-    let Some(shared) = shared_guard.as_deref() else {
+    let Some(shared_arc) = crate::model_bridge::SHARED_ACTIVE_FONT.load_full() else {
         return Ok(None);
     };
+    let shared = shared_arc.as_ref();
 
     // CW-05: Snapshot cached TTF metadata and drop `LAST_COMPILED_TTF_CACHE`
     // immediately before touching any other cache or compiling.
@@ -16621,16 +16797,20 @@ fn try_committed_fast_ttf_patch(
             return Ok(None);
         }
         let var_suffix_bases = collect_var_suffix_base_names(&base_glyph_order);
-        let mini_pair = match with_fresh_subset_font_cache(prepared_subset_key, |subset_font| {
-            collect_fast_patch_mini_font_from_source(
-                subset_font,
-                &dirty_vec,
-                compilation_options,
-                var_suffix_bases.as_ref(),
-                &[],
-                true,
-            )
-        }) {
+        let mini_pair = match with_fresh_subset_font_cache_for_publish_seq(
+            prepared_subset_key,
+            shared.publish_seq,
+            |subset_font| {
+                collect_fast_patch_mini_font_from_source(
+                    subset_font,
+                    &dirty_vec,
+                    compilation_options,
+                    var_suffix_bases.as_ref(),
+                    &[],
+                    true,
+                )
+            },
+        ) {
             Some(Some(pair)) => Some(pair),
             Some(None) => None,
             None => {
@@ -16732,13 +16912,16 @@ fn try_committed_fast_ttf_patch(
     let need_gpos_splice = !compilation_options.skip_features
         && ((delta.kerning_changed && !compilation_options.skip_kerning) || delta.anchors_changed);
     if need_gpos_splice {
-        let (owned, _) = take_or_build_filtered_base_font_owned(
+        let (owned, _, gpos_shared) = take_or_build_filtered_base_font_owned(
             prepared_subset_key,
             current_filter_epoch,
             current_cache_epoch,
             compilation_options,
             closure_subset,
         )?;
+        if gpos_shared.as_ref().map(|s| s.publish_seq) != Some(shared.publish_seq) {
+            return Ok(None);
+        }
         let keep_anchors = delta.anchors_changed || font_has_exported_anchors(&owned);
         let prepared = prepare_gpos_font_owned(owned, keep_anchors, &[], compilation_options);
         let Some((gpos_font, gpos_opts)) = prepared else {
@@ -16803,16 +16986,23 @@ fn try_committed_fast_ttf_patch(
     // `store_last_compiled_ttf_with_overlay_arc` (avoids re-parsing
     // `extract_ttf_glyph_order`, rebuilding `name_to_gid`, and re-hashing
     // every glyph in the subset).
-    let mut updated_sigs: Vec<(SmolStr, CachedGlyphPatchSignature)> =
+    // Merge ONLY the spliced aspects into each existing `state.glyph_signatures[name]`
+    // entry so unspliced concurrent edits (e.g. an outline edit on a glyph that was
+    // only in `dirty_meta_glyphs`, Sibling A) are never silently marked clean.
+    let mut updated_sigs: Vec<(SmolStr, CachedGlyphPatchSignature, bool)> =
         Vec::with_capacity(delta.dirty_outline_glyphs.len() + delta.dirty_meta_glyphs.len());
-    for name in delta.dirty_outline_glyphs.iter().chain(
-        delta
-            .dirty_meta_glyphs
-            .iter()
-            .filter(|n| !delta.dirty_outline_glyphs.contains(*n)),
-    ) {
+    for name in delta.dirty_outline_glyphs.iter() {
         if let Some(g) = shared.get_glyph(name.as_str()) {
-            updated_sigs.push((name.clone(), compute_glyph_patch_signature(g)));
+            updated_sigs.push((name.clone(), compute_glyph_patch_signature(g), true));
+        }
+    }
+    for name in delta
+        .dirty_meta_glyphs
+        .iter()
+        .filter(|n| !delta.dirty_outline_glyphs.contains(*n))
+    {
+        if let Some(g) = shared.get_glyph(name.as_str()) {
+            updated_sigs.push((name.clone(), compute_glyph_patch_signature(g), false));
         }
     }
     let new_ttf_hash = if !Arc::ptr_eq(&result_arc, &base_ttf) {
@@ -16842,8 +17032,37 @@ fn try_committed_fast_ttf_patch(
                 }
                 entry.base_font_cache_epoch = current_cache_epoch;
                 if let Some(ref mut state) = entry.committed_patch_state {
-                    for (name, sig) in updated_sigs {
-                        state.glyph_signatures.insert(name, sig);
+                    for (name, fresh, is_outline_dirty) in updated_sigs {
+                        if let Some(existing) = state.glyph_signatures.get_mut(&name) {
+                            if is_outline_dirty {
+                                existing.exported = fresh.exported;
+                                existing.category = fresh.category;
+                                existing.production_name = fresh.production_name;
+                                existing.metric_left = fresh.metric_left;
+                                existing.component_refs = fresh.component_refs;
+                                existing.has_component_axes = fresh.has_component_axes;
+                                existing.has_smart_component_axes = fresh.has_smart_component_axes;
+                                existing.has_fip001_or_smart = fresh.has_fip001_or_smart;
+                                existing.has_feature_variation = fresh.has_feature_variation;
+                                existing.has_multi_var_rulesets = fresh.has_multi_var_rulesets;
+                                existing.has_compile_filter_attrs = fresh.has_compile_filter_attrs;
+                                existing.layer_structure_fp = fresh.layer_structure_fp;
+                                existing.outline_width_fp = fresh.outline_width_fp;
+                                if need_gpos_splice {
+                                    existing.anchors_fp = fresh.anchors_fp;
+                                }
+                                if delta.codepoints_changed {
+                                    existing.codepoints = fresh.codepoints;
+                                }
+                            } else {
+                                if need_gpos_splice {
+                                    existing.anchors_fp = fresh.anchors_fp;
+                                }
+                                if delta.codepoints_changed {
+                                    existing.codepoints = fresh.codepoints;
+                                }
+                            }
+                        }
                     }
                     state.pending_delta = None;
                 }
@@ -16862,6 +17081,7 @@ fn try_committed_fast_ttf_patch(
             compilation_options,
             Arc::clone(&result_arc),
             CompiledTtfOverlayKind::Clean,
+            None,
         );
     }
     #[cfg(test)]
@@ -16969,6 +17189,8 @@ fn compile_cached_font_from_last_layout_closure_arc(
     }
 
     let mut overlay_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
+    let mut compiled_shared_for_cache: Option<Arc<counterpunch_core::doc_store::SharedUnifiedFont>> =
+        None;
     let mut overlay_mutates_anchors = false;
     let mut overlay_touches_feature_variation = false;
     let _filter_cache_span =
@@ -17003,13 +17225,14 @@ fn compile_cached_font_from_last_layout_closure_arc(
         // Check FILTERED_FONT_CACHE BEFORE fetching/cloning SUBSET_FONT_CACHE
         // so steady-state visual commits never waste a full subset Font clone.
         // CW-113: In unified mode, take/build owned without holding a 3rd copy in FILTERED_FONT_CACHE.
-        let (filtered_owned, was_hit) = take_or_build_filtered_base_font_owned(
+        let (filtered_owned, was_hit, compiled_shared) = take_or_build_filtered_base_font_owned(
             &prepared_subset_key,
             current_filter_epoch,
             current_cache_epoch,
             &compilation_options,
             &closure_subset,
         )?;
+        compiled_shared_for_cache = compiled_shared;
         perf_mark(&format!(
             "{}:compile_cached_font_from_last_layout_closure.filter_cache.{}{}",
             PERF_PREFIX,
@@ -17042,6 +17265,7 @@ fn compile_cached_font_from_last_layout_closure_arc(
             &compilation_options,
             Arc::clone(&compiled_arc),
             CompiledTtfOverlayKind::Clean,
+            compiled_shared_for_cache.as_deref(),
         );
     } else if overlay_is_compile_filter && !overlay_touches_feature_variation {
         let overlay_hash = hash_overlay_layers_iter(overlay_layers.iter().map(|(t, v)| (t, v)));
@@ -17061,6 +17285,7 @@ fn compile_cached_font_from_last_layout_closure_arc(
                 dirty_glyphs,
                 anchor_dirty_glyphs,
             },
+            None,
         );
     } else if !overlay_mutates_anchors && !overlay_touches_feature_variation {
         if let Some(dirty_glyphs) = overlay_dirty_glyphs_for_cache {
@@ -17170,7 +17395,7 @@ pub fn compile_debug_cached_font_from_last_layout_closure(
     let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
     let current_base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
     // CW-121(b): Match CW-113 in debug compile to avoid a 3rd simultaneous subset Font copy.
-    let (filtered_owned, _) = take_or_build_filtered_base_font_owned(
+    let (filtered_owned, _, _) = take_or_build_filtered_base_font_owned(
         &prepared_subset_key,
         current_filter_epoch,
         current_base_epoch,
@@ -17345,8 +17570,14 @@ fn compile_cached_font_inner(
     };
     let (mut font_clone, subset_source_header) = match subset_glyphs.as_deref() {
         Some(subset) if !subset.is_empty() => {
+            let shared_snapshot = if lock_unpoisoned(&FONT_CACHE).is_none() {
+                crate::model_bridge::SHARED_ACTIVE_FONT.load_full()
+            } else {
+                None
+            };
             if overlay_layers.is_empty() {
-                let (f, h) = subset_source_font_with_header(subset, true)?;
+                let (f, h) =
+                    subset_source_font_with_header(subset, true, shared_snapshot.as_deref())?;
                 (f, Some(h))
             } else {
                 let mut source_subset: Vec<String> = subset.to_vec();
@@ -17364,7 +17595,8 @@ fn compile_cached_font_inner(
                         }
                     }
                 }
-                let (f, h) = subset_source_font_with_header(&source_subset, true)?;
+                let (f, h) =
+                    subset_source_font_with_header(&source_subset, true, shared_snapshot.as_deref())?;
                 (f, Some(h))
             }
         }
@@ -20679,6 +20911,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(subset_font.clone()),
         });
         let closure_key = layout_closure_cache_key("unchanged-source", "A");
@@ -20759,7 +20992,7 @@ mod tests {
             610.0
         );
         assert_eq!(
-            SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().2.glyphs[0].layers[0].width,
+            SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().3.glyphs[0].layers[0].width,
             610.0
         );
 
@@ -20883,7 +21116,7 @@ mod tests {
             let subset_font = &subset_font_cache
                 .as_ref()
                 .expect("SUBSET_FONT_CACHE must remain")
-                .2;
+                .3;
             assert_eq!(test_cached_layer_width(subset_font, "A"), 610.0);
             assert_eq!(
                 test_cached_layer_width(subset_font, "B"),
@@ -21082,7 +21315,7 @@ mod tests {
         }
         {
             let subset = SUBSET_FONT_CACHE.lock().unwrap();
-            let subset_font = &subset.as_ref().unwrap().2;
+            let subset_font = &subset.as_ref().unwrap().3;
             let group = subset_font
                 .second_kern_groups
                 .get("A")
@@ -21391,7 +21624,7 @@ mod tests {
         assert!(error.contains("Missing position"), "{error}");
         {
             let subset = SUBSET_FONT_CACHE.lock().unwrap();
-            let cached_shapes = &subset.as_ref().unwrap().2.glyphs[0].layers[0].shapes;
+            let cached_shapes = &subset.as_ref().unwrap().3.glyphs[0].layers[0].shapes;
             assert_eq!(cached_shapes.len(), original_shape_count);
         }
 
@@ -21493,7 +21726,7 @@ mod tests {
             .expect("first packed-position write must apply");
         {
             let subset = SUBSET_FONT_CACHE.lock().unwrap();
-            let shapes = &subset.as_ref().unwrap().2.glyphs[0].layers[0].shapes;
+            let shapes = &subset.as_ref().unwrap().3.glyphs[0].layers[0].shapes;
             assert_eq!(shapes.len(), 1);
             let babelfont::Shape::Path(path) = &shapes[0] else {
                 panic!("expected path shape");
@@ -21505,7 +21738,7 @@ mod tests {
             .expect("second packed-position write must apply");
         {
             let subset = SUBSET_FONT_CACHE.lock().unwrap();
-            let shapes = &subset.as_ref().unwrap().2.glyphs[0].layers[0].shapes;
+            let shapes = &subset.as_ref().unwrap().3.glyphs[0].layers[0].shapes;
             assert_eq!(shapes.len(), 1);
             let babelfont::Shape::Path(path) = &shapes[0] else {
                 panic!("expected path shape");
@@ -21773,7 +22006,7 @@ mod tests {
             json!([8, 119])
         );
         let subset_cache_json =
-            serde_json::to_value(&SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().2).unwrap();
+            serde_json::to_value(&SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().3).unwrap();
         assert_eq!(
             subset_cache_json["glyphs"][0]["layers"][0]["shapes"][1]["transform"]["translation"],
             json!([8.0, 119.0])
@@ -22185,6 +22418,7 @@ mod tests {
             skip_features: options.skip_features,
             produce_varc_table: options.produce_varc_table,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(filtered),
         });
         let p_json = font_with_unexported_glyph_in_features()["glyphs"][1].clone();
@@ -22226,6 +22460,7 @@ mod tests {
             skip_features: options.skip_features,
             produce_varc_table: options.produce_varc_table,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(filtered),
         });
 
@@ -22469,6 +22704,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(subset_font.clone()),
         });
 
@@ -22632,7 +22868,7 @@ mod tests {
             1
         );
         let subset_cache_json =
-            serde_json::to_value(&SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().2).unwrap();
+            serde_json::to_value(&SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().3).unwrap();
         assert_eq!(
             subset_cache_json["glyphs"][0]["layers"][0]["shapes"]
                 .as_array()
@@ -22738,6 +22974,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(subset_font.clone()),
         });
 
@@ -22796,7 +23033,7 @@ mod tests {
             630.0
         );
         assert_eq!(
-            SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().2.glyphs[0].layers[0].width,
+            SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().3.glyphs[0].layers[0].width,
             600.0
         );
 
@@ -22826,6 +23063,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(subset_font.clone()),
         });
 
@@ -22883,7 +23121,7 @@ mod tests {
             .layers
             .is_empty());
         assert_eq!(
-            SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().2.glyphs[0].layers[0].width,
+            SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().3.glyphs[0].layers[0].width,
             600.0
         );
 
@@ -22907,7 +23145,7 @@ mod tests {
         assert!(FILTERED_FONT_CACHE.lock().unwrap().is_some());
         assert_eq!(FONT_CACHE.lock().unwrap().as_ref().unwrap().glyphs.len(), 1);
         assert_eq!(
-            SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().2.glyphs[0]
+            SUBSET_FONT_CACHE.lock().unwrap().as_ref().unwrap().3.glyphs[0]
                 .name
                 .as_str(),
             "A"
@@ -22948,7 +23186,7 @@ mod tests {
 
         let subset_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
         let subset_font: babelfont::Font = serde_json::from_value(subset_json).unwrap();
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 1, Arc::new(subset_font)));
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 1, 0, Arc::new(subset_font)));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(1, Ordering::Relaxed);
 
         let doc = Doc::new();
@@ -22988,7 +23226,7 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .2
+                .3
                 .masters[0]
                 .name
                 .get_default()
@@ -23060,7 +23298,7 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .2
+                .3
                 .format_specific
                 .get("com.schriftgestalt.Glyphs.kerningRTL"),
             Some(&expected_rtl_kerning)
@@ -23184,7 +23422,7 @@ mod tests {
         alef_layer.id = Some("regular".to_string());
         alef.layers.push(alef_layer);
         subset_font.glyphs.push(alef);
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("alef".to_string(), 7, Arc::new(subset_font)));
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("alef".to_string(), 7, 0, Arc::new(subset_font)));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(7, Ordering::Relaxed);
 
         let doc = Doc::new();
@@ -23247,7 +23485,7 @@ mod tests {
         store_font_from_value(canonical_json.clone()).unwrap();
 
         let subset_font: babelfont::Font = serde_json::from_value(canonical_json.clone()).unwrap();
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 7, Arc::new(subset_font)));
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 7, 0, Arc::new(subset_font)));
 
         let document_epoch_before = Y_DOC_EPOCH.load(Ordering::Relaxed);
         let font_cache_epoch_before = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
@@ -23279,7 +23517,7 @@ mod tests {
         let canonical_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
         let native_font: babelfont::Font = serde_json::from_value(canonical_json.clone()).unwrap();
         store_font_from_value(canonical_json).unwrap();
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 7, Arc::new(native_font)));
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("A".to_string(), 7, 0, Arc::new(native_font)));
 
         let document_epoch_before = Y_DOC_EPOCH.load(Ordering::Relaxed);
         let font_cache_epoch_before = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
@@ -24893,6 +25131,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: cached_font,
         });
         // Ensure SUBSET_FONT_CACHE is None (exact L1 state in #337).
@@ -25612,7 +25851,7 @@ mod tests {
         let base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
         let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
         *SUBSET_FONT_CACHE.lock().unwrap() =
-            Some(("A\u{1f}V".to_string(), 1, Arc::new(subset_font.clone())));
+            Some(("A\u{1f}V".to_string(), 1, 0, Arc::new(subset_font.clone())));
         *FILTERED_FONT_CACHE.lock().unwrap() = Some(FilteredFontCacheEntry {
             subset_key: "A\u{1f}V".to_string(),
             filter_epoch,
@@ -25621,6 +25860,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(subset_font),
         });
 
@@ -25799,6 +26039,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(baked_subset),
         });
 
@@ -26057,6 +26298,7 @@ mod tests {
             skip_features: opts.skip_features,
             produce_varc_table: opts.produce_varc_table,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(font),
         });
 
@@ -27166,7 +27408,7 @@ mod tests {
             "SUBSET_FONT_CACHE_BUILT_AT_EPOCH must advance on in-place shard patch"
         );
         let subset_guard = SUBSET_FONT_CACHE.lock().unwrap();
-        let (_, cached_epoch, cached_font) = subset_guard
+        let (_, cached_epoch, _, cached_font) = subset_guard
             .as_ref()
             .expect("SUBSET_FONT_CACHE must remain populated");
         assert_eq!(*cached_epoch, epoch_after);
@@ -27247,6 +27489,7 @@ mod tests {
             skip_features: true,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(babelfont::Font::new()),
         };
 
@@ -27783,6 +28026,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: true,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(font.clone()),
         });
 
@@ -27984,7 +28228,7 @@ mod tests {
         subset_font.glyphs.push(g);
         let epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         *SUBSET_FONT_CACHE.lock().unwrap() =
-            Some(("m16-subset".to_string(), epoch, Arc::new(subset_font)));
+            Some(("m16-subset".to_string(), epoch, 0, Arc::new(subset_font)));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(epoch, Ordering::Relaxed);
 
         let ineligible = try_fast_patch_compiled_ttf_from_subset_cache(
@@ -28029,7 +28273,7 @@ mod tests {
 
         let subset_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         *SUBSET_FONT_CACHE.lock().unwrap() =
-            Some(("m16-vis".to_string(), subset_epoch, Arc::new(font.clone())));
+            Some(("m16-vis".to_string(), subset_epoch, 0, Arc::new(font.clone())));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
 
         let arc = Arc::new(font);
@@ -28042,6 +28286,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: arc,
         });
 
@@ -29404,6 +29649,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: true,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(filtered_subset),
         });
         *SUBSET_FONT_CACHE.lock().unwrap() = None;
@@ -29728,6 +29974,7 @@ mod tests {
             skip_features: opts.skip_features,
             produce_varc_table: opts.produce_varc_table,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(filtered),
         });
 
@@ -29846,6 +30093,7 @@ mod tests {
             skip_features: opts.skip_features,
             produce_varc_table: opts.produce_varc_table,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(filtered),
         });
         let base_ttf =
@@ -30653,7 +30901,7 @@ mod tests {
         subset
             .masters
             .push(babelfont::Master::new("Regular", "m1", Default::default()));
-        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("a".to_string(), 1, Arc::new(subset)));
+        *SUBSET_FONT_CACHE.lock().unwrap() = Some(("a".to_string(), 1, 0, Arc::new(subset)));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(1, Ordering::Relaxed);
 
         let doc = yrs::Doc::new();
@@ -30668,7 +30916,7 @@ mod tests {
         refresh_masters_related_caches_from_ydoc(&txn)
             .expect("refresh_masters_related_caches_from_ydoc");
         let subset_guard = SUBSET_FONT_CACHE.lock().unwrap();
-        let (_, _, subset_font) = subset_guard
+        let (_, _, _, subset_font) = subset_guard
             .as_ref()
             .expect("SUBSET_FONT_CACHE should remain populated");
         assert!(
@@ -31184,6 +31432,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(filtered_font),
         });
 
@@ -31316,7 +31565,7 @@ mod tests {
         l.id = Some("L1".to_string());
         g.layers.push(l);
         subset_font.glyphs.push(g);
-        *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some(("A".to_string(), 1, Arc::new(subset_font)));
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some(("A".to_string(), 1, 0, Arc::new(subset_font)));
 
         let layer_dump_json =
             dump_layer_state_json(r#"[{"glyphName":"A","layerId":"L1"}]"#).unwrap();
@@ -31917,6 +32166,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: true,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(filtered_font),
         });
 
@@ -32631,7 +32881,7 @@ mod tests {
             .expect("same-topology master refresh");
         {
             let subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
-            let (_, _, cached_subset) = subset_guard
+            let (_, _, _, cached_subset) = subset_guard
                 .as_ref()
                 .expect("SUBSET_FONT_CACHE must stay warm on same-topology master edit");
             assert_eq!(cached_subset.masters.len(), 1);
@@ -35981,7 +36231,7 @@ mod tests {
         let subset_epoch = SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) =
-            Some((subset_key.clone(), subset_epoch, Arc::new(font.clone())));
+            Some((subset_key.clone(), subset_epoch, 0, Arc::new(font.clone())));
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
             subset_key: subset_key.clone(),
             filter_epoch: initial_filter_epoch,
@@ -35990,6 +36240,7 @@ mod tests {
             skip_features: opts.skip_features,
             produce_varc_table: opts.produce_varc_table,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(filtered_base),
         });
         *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = Some(CompiledTtfCacheEntry {
@@ -36163,7 +36414,7 @@ mod tests {
         let initial_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         FONT_CACHE_BUILT_AT_EPOCH.store(initial_epoch, Ordering::Relaxed);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) =
-            Some(("A".to_string(), 1, Arc::new(subset_font.clone())));
+            Some(("A".to_string(), 1, 0, Arc::new(subset_font.clone())));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(1, Ordering::Relaxed);
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
             subset_key: "A".to_string(),
@@ -36173,6 +36424,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(subset_font),
         });
         *lock_unpoisoned(&LAST_COMPILED_TTF_CACHE) = Some(CompiledTtfCacheEntry {
@@ -36285,7 +36537,7 @@ mod tests {
         let initial_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         FONT_CACHE_BUILT_AT_EPOCH.store(initial_epoch, Ordering::Relaxed);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) =
-            Some(("A".to_string(), 1, Arc::new(subset_font.clone())));
+            Some(("A".to_string(), 1, 0, Arc::new(subset_font.clone())));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(1, Ordering::Relaxed);
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
             subset_key: "A".to_string(),
@@ -36295,6 +36547,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(subset_font),
         });
 
@@ -36719,7 +36972,7 @@ mod tests {
         let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some((
             subset_key.clone(),
-            subset_epoch,
+            subset_epoch, 0,
             Arc::new(font_for_cache.clone()),
         ));
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
@@ -36730,6 +36983,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(font_for_cache.clone()),
         });
 
@@ -36750,6 +37004,7 @@ mod tests {
             revision: 2,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None);
@@ -36955,7 +37210,7 @@ mod tests {
         let base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
         let filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) =
-            Some((subset_key.clone(), subset_epoch, Arc::new(font.clone())));
+            Some((subset_key.clone(), subset_epoch, 0, Arc::new(font.clone())));
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = Some(FilteredFontCacheEntry {
             subset_key,
             filter_epoch,
@@ -36964,6 +37219,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: false,
             varc_rewritten: false,
+            publish_seq: 0,
             font: Arc::new(font.clone()),
         });
 
@@ -36983,6 +37239,7 @@ mod tests {
             revision: 2,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None);
@@ -37091,7 +37348,7 @@ mod tests {
 
         let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) =
-            Some(("cw68-subset".to_string(), subset_epoch, Arc::new(font.clone())));
+            Some(("cw68-subset".to_string(), subset_epoch, 0, Arc::new(font.clone())));
 
         // Now `A` arrives in `SHARED_ACTIVE_FONT` and is reported in `changed_glyphs`.
         let mut g_a = babelfont::Glyph::new("A");
@@ -37113,6 +37370,7 @@ mod tests {
             revision: 2,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None);
@@ -37133,6 +37391,7 @@ mod tests {
             skip_features: false,
             produce_varc_table: true,
             varc_rewritten: true,
+            publish_seq: 0,
             font: Arc::new(babelfont::Font::new()),
         };
         let mut req_varc_off = CompilationOptions::default();
@@ -37169,7 +37428,7 @@ mod tests {
             let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
             *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some((
                 subset_key.to_string(),
-                subset_epoch,
+                subset_epoch, 0,
                 Arc::new(font.clone()),
             ));
 
@@ -37193,6 +37452,7 @@ mod tests {
                 revision: 2,
             header_revision: 1,
             meta_revision: 1,
+                publish_seq: 0,
             };
             crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
             let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None);
@@ -37288,7 +37548,7 @@ mod tests {
 
         let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) =
-            Some(("B".to_string(), subset_epoch, Arc::new(font.clone())));
+            Some(("B".to_string(), subset_epoch, 0, Arc::new(font.clone())));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
 
         // Now `A` is added to `SHARED_ACTIVE_FONT` and reported in `changed_glyphs`.
@@ -37311,6 +37571,7 @@ mod tests {
             revision: 2,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None);
@@ -37370,7 +37631,7 @@ mod tests {
         let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some((
             "f\u{1F}i".to_string(),
-            subset_epoch,
+            subset_epoch, 0,
             Arc::new(font.clone()),
         ));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
@@ -37393,6 +37654,7 @@ mod tests {
             revision: 2,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None, None, None);
@@ -37454,6 +37716,7 @@ mod tests {
             revision: 1,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         };
         // FONT_CACHE is intentionally None; path_free_cached_font must succeed directly
         // from SHARED_ACTIVE_FONT with background layers and non-subtraction paths stripped.
@@ -37497,7 +37760,7 @@ mod tests {
         *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
         let subset_epoch = SUBSET_CACHE_EPOCH.load(Ordering::Relaxed);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) =
-            Some(("f".to_string(), subset_epoch, Arc::new(font.clone())));
+            Some(("f".to_string(), subset_epoch, 0, Arc::new(font.clone())));
         SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(subset_epoch, Ordering::Relaxed);
 
         let mut header = font;
@@ -37513,6 +37776,7 @@ mod tests {
             revision: 2,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None, None, None);
@@ -37697,7 +37961,7 @@ mod tests {
         store_last_compiled_ttf(subset_key, epoch, &edit_opts, &base_ttf);
         *lock_unpoisoned(&SUBSET_FONT_CACHE) = Some((
             subset_key.to_string(),
-            epoch,
+            epoch, 0,
             Arc::new(subset_font.clone()),
         ));
 
@@ -37926,6 +38190,7 @@ mod tests {
                 revision: 1,
             header_revision: 1,
             meta_revision: 1,
+                publish_seq: 0,
             },
         )));
 
@@ -37937,7 +38202,11 @@ mod tests {
         assert!(lock_unpoisoned(&SUBSET_FONT_CACHE).is_none());
 
         // Fast O(|subset|) assembly from SUBSET_HEADER_CACHE succeeds with identical glyph set.
+        let shared_now = crate::model_bridge::SHARED_ACTIVE_FONT
+            .load_full()
+            .expect("shared active font");
         let fast = try_assemble_subset_from_header_cache(
+            &shared_now,
             "A",
             SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed),
             true,
@@ -38021,9 +38290,11 @@ mod tests {
         // CW-144: bumping header_revision invalidates try_assemble_subset_from_header_cache.
         let mut bumped = shared.clone();
         bumped.header_revision = 11;
-        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(bumped)));
+        let bumped_arc = Arc::new(bumped);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::clone(&bumped_arc)));
         assert!(
             try_assemble_subset_from_header_cache(
+                &bumped_arc,
                 subset_key,
                 SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed),
                 true,
@@ -38040,9 +38311,11 @@ mod tests {
         font_m2.glyphs.get_mut("A").unwrap().layers.push(l_m2);
         let mut shared_m2 = counterpunch_core::layer::SharedUnifiedFont::from_font(font_m2);
         shared_m2.header_revision = 10;
-        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared_m2)));
+        let shared_m2_arc = Arc::new(shared_m2);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::clone(&shared_m2_arc)));
         assert!(
             try_assemble_subset_from_header_cache(
+                &shared_m2_arc,
                 subset_key,
                 SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed),
                 true,
@@ -39441,6 +39714,7 @@ mod tests {
             revision: 1,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         });
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(shared));
 
@@ -39596,6 +39870,7 @@ mod tests {
             revision: 1,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         });
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(shared));
 
@@ -39731,6 +40006,7 @@ mod tests {
             revision: 1,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         });
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(shared));
         let path_only_overlay = vec![(
@@ -43541,6 +43817,319 @@ mod tests {
             LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
             "Cycle 53: outline edit on single-ruleset feature-variation glyph must hit committed fast_ttf_patch"
         );
+
+        let _ = crate::model_bridge::doc_close(h);
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cycle53_wave2_seed_53002_single_snapshot_store_prevents_stale_signature_poisoning() {
+        reset_ydoc_set();
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            serde_json::json!({
+                "nodes": [
+                    {"x": x0, "y": y0, "nodetype": "Line", "smooth": false},
+                    {"x": x1, "y": y0, "nodetype": "Line", "smooth": false},
+                    {"x": x1, "y": y1, "nodetype": "Line", "smooth": false},
+                    {"x": x0, "y": y1, "nodetype": "Line", "smooth": false}
+                ],
+                "closed": true
+            })
+        };
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Regular"},
+                    "location": {},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                }
+            ],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        {"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}
+                    ]
+                },
+                {
+                    "name": "adieresis",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [228],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "shapes": [rect(40.0, 0.0, 460.0, 700.0)]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("c53w2-53002", r#"["adieresis"]"#).unwrap();
+        let opts = CompilationOptions::default();
+
+        // Snapshot S1 and compile S1's TTF.
+        let s1 = crate::model_bridge::SHARED_ACTIVE_FONT
+            .load_full()
+            .expect("S1 snapshot");
+        let ttf_s1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        let s1_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+        let subset_key = {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            guard.as_ref().expect("cached TTF").subset_key.clone()
+        };
+
+        // Simulate concurrent main-thread publish S2 (changing adieresis width + metricLeft)
+        // BEFORE `store_last_compiled_ttf_with_overlay_arc` stores the TTF compiled from S1.
+        let mut adieresis_val: serde_json::Value = serde_json::from_str(
+            &crate::model_bridge::doc_get_path_json(h, r#"["glyphs","adieresis"]"#).unwrap(),
+        )
+        .unwrap();
+        adieresis_val["layers"][0]["width"] = serde_json::json!(640.0);
+        adieresis_val["layers"][0]["format_specific"] = serde_json::json!({
+            "com.schriftgestalt.Glyphs.metricLeft": "=+30"
+        });
+        crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs","adieresis"]"#,
+            adieresis_val.to_string(),
+        )
+        .unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        let s2 = crate::model_bridge::SHARED_ACTIVE_FONT
+            .load_full()
+            .expect("S2 snapshot");
+        assert!(s2.publish_seq > s1.publish_seq);
+
+        // Store S1's compiled TTF passing `Some(&s1)` — must record S1's signature, NOT S2's!
+        store_last_compiled_ttf_with_overlay_arc(
+            &subset_key,
+            s1_epoch,
+            &opts,
+            Arc::clone(&ttf_s1),
+            CompiledTtfOverlayKind::Clean,
+            Some(s1.as_ref()),
+        );
+
+        // Now worker processes S2's sync message: `adieresis` MUST be marked dirty in
+        // `pending_delta.dirty_outline_glyphs` (comparing S1 sig vs S2 glyph).
+        sync_shared_font_on_worker(r#"["adieresis"]"#, false, Some(false), None, None, None)
+            .unwrap();
+        {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            let entry = guard.as_ref().expect("LAST_COMPILED_TTF_CACHE preserved");
+            let delta = entry
+                .committed_patch_state
+                .as_ref()
+                .and_then(|s| s.pending_delta.as_ref())
+                .expect("pending_delta must be populated");
+            assert!(
+                delta.dirty_outline_glyphs.contains("adieresis"),
+                "Cycle 53 Wave 2 (seed 53002): adieresis must be marked dirty for outline splice"
+            );
+        }
+
+        // Next compile must fast-patch splice `adieresis` to S2's width (640).
+        let ttf_s2 = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "Cycle 53 Wave 2: adieresis edit must hit committed fast_ttf_patch"
+        );
+        let read_adv = |ttf: &[u8], glyph_name: &str| -> u16 {
+            use read_fonts::{FontRef, TableProvider};
+            let order = fast_ttf_patch::extract_ttf_glyph_order(ttf).unwrap();
+            let gid = order.iter().position(|n| n.as_str() == glyph_name).unwrap() as u16;
+            let font = FontRef::new(ttf).unwrap();
+            font.hmtx()
+                .unwrap()
+                .advance(read_fonts::types::GlyphId::from(gid))
+                .unwrap()
+        };
+        assert_eq!(read_adv(ttf_s1.as_slice(), "adieresis"), 500);
+        assert_eq!(
+            read_adv(ttf_s2.as_slice(), "adieresis"),
+            640,
+            "Cycle 53 Wave 2: fast-patch must splice adieresis advance width to S2 (640)"
+        );
+
+        let _ = crate::model_bridge::doc_close(h);
+        reset_ydoc_set();
+        crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+    }
+
+    #[test]
+    fn cycle53_wave2_sibling_a_meta_only_fast_patch_preserves_unspliced_outline_sig() {
+        reset_ydoc_set();
+        let prev_unified =
+            crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+        let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            serde_json::json!({
+                "nodes": [
+                    {"x": x0, "y": y0, "nodetype": "Line", "smooth": false},
+                    {"x": x1, "y": y0, "nodetype": "Line", "smooth": false},
+                    {"x": x1, "y": y1, "nodetype": "Line", "smooth": false},
+                    {"x": x0, "y": y1, "nodetype": "Line", "smooth": false}
+                ],
+                "closed": true
+            })
+        };
+
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": {"dflt": "Regular"},
+                    "location": {},
+                    "metrics": {"Ascender": 800, "Descender": -200, "CapHeight": 700, "XHeight": 500}
+                }
+            ],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [
+                        {"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}
+                    ]
+                },
+                {
+                    "name": "X",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [88],
+                    "layers": [
+                        {
+                            "id": "M1",
+                            "width": 500.0,
+                            "master": {"type": "DefaultForMaster", "master": "M1"},
+                            "anchors": [
+                                {"x": 250.0, "y": 700.0, "name": "top"}
+                            ],
+                            "shapes": [rect(40.0, 0.0, 460.0, 700.0)]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
+
+        let _closed = prime_layout_closure_cache("c53w2-sibling-a", r#"["X"]"#).unwrap();
+        let opts = CompilationOptions::default();
+        let _ttf0 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+
+        let old_outline_fp = {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            guard
+                .as_ref()
+                .and_then(|e| e.committed_patch_state.as_ref())
+                .and_then(|s| s.glyph_signatures.get("X"))
+                .expect("X signature")
+                .outline_width_fp
+        };
+
+        // 1. Anchor-only edit on `X` -> sync marks `X` in `dirty_meta_glyphs` ONLY (NOT `dirty_outline_glyphs`).
+        let mut x_val: serde_json::Value = serde_json::from_str(
+            &crate::model_bridge::doc_get_path_json(h, r#"["glyphs","X"]"#).unwrap(),
+        )
+        .unwrap();
+        x_val["layers"][0]["anchors"][0]["x"] = serde_json::json!(280.0);
+        crate::model_bridge::doc_set_path_json(h, r#"["glyphs","X"]"#, x_val.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker(r#"["X"]"#, false, Some(false), None, None, None).unwrap();
+        {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            let delta = guard
+                .as_ref()
+                .and_then(|e| e.committed_patch_state.as_ref())
+                .and_then(|s| s.pending_delta.as_ref())
+                .expect("pending_delta after anchor edit");
+            assert!(delta.dirty_meta_glyphs.contains("X"));
+            assert!(delta.anchors_changed);
+            assert!(!delta.dirty_outline_glyphs.contains("X"));
+        }
+
+        // 2. Concurrent outline + width edit on `X` published to `SHARED_ACTIVE_FONT`
+        // BEFORE `try_committed_fast_ttf_patch` runs (not yet synced!).
+        x_val["layers"][0]["width"] = serde_json::json!(620.0);
+        x_val["layers"][0]["shapes"] = serde_json::json!([rect(50.0, 0.0, 570.0, 700.0)]);
+        crate::model_bridge::doc_set_path_json(h, r#"["glyphs","X"]"#, x_val.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+
+        // 3. Fast-patch runs for the anchor edit (GPOS splice only; Step 1 does NOT run).
+        // `try_committed_fast_ttf_patch` MUST preserve `old_outline_fp` in `glyph_signatures["X"]`!
+        let _ttf1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        assert!(
+            LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
+            "Cycle 53 Wave 2 (Sibling A): anchor-only edit must hit committed fast_ttf_patch"
+        );
+        let preserved_outline_fp = {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            guard
+                .as_ref()
+                .and_then(|e| e.committed_patch_state.as_ref())
+                .and_then(|s| s.glyph_signatures.get("X"))
+                .expect("X signature after anchor fast-patch")
+                .outline_width_fp
+        };
+        assert_eq!(
+            preserved_outline_fp, old_outline_fp,
+            "Cycle 53 Wave 2 (Sibling A): meta-only fast-patch must preserve old outline_width_fp"
+        );
+
+        // 4. Subsequent sync for the concurrent outline edit MUST still mark `X` dirty
+        // in `pending_delta.dirty_outline_glyphs`, and fast-patch must splice X's new width (620)!
+        sync_shared_font_on_worker(r#"["X"]"#, false, Some(false), None, None, None).unwrap();
+        {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            let delta = guard
+                .as_ref()
+                .and_then(|e| e.committed_patch_state.as_ref())
+                .and_then(|s| s.pending_delta.as_ref())
+                .expect("pending_delta after concurrent outline sync");
+            assert!(
+                delta.dirty_outline_glyphs.contains("X"),
+                "Cycle 53 Wave 2 (Sibling A): X must still be marked dirty for outline splice"
+            );
+        }
+        let ttf2 = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert!(LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed));
+        {
+            use read_fonts::{FontRef, TableProvider};
+            let order = fast_ttf_patch::extract_ttf_glyph_order(ttf2.as_slice()).unwrap();
+            let gid = order.iter().position(|n| n.as_str() == "X").unwrap() as u16;
+            let font = FontRef::new(ttf2.as_slice()).unwrap();
+            let adv = font
+                .hmtx()
+                .unwrap()
+                .advance(read_fonts::types::GlyphId::from(gid))
+                .unwrap();
+            assert_eq!(adv, 620, "Cycle 53 Wave 2 (Sibling A): X advance width must be spliced to 620");
+        }
 
         let _ = crate::model_bridge::doc_close(h);
         reset_ydoc_set();

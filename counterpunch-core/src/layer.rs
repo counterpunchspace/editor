@@ -41,6 +41,10 @@ pub struct SharedUnifiedFont {
     /// CW-290: Monotonic metadata revision counter (propagated from `RustDoc::meta_revision`,
     /// including `glyphOrder` / `glyphCatalog` changes) so delta publish detects meta drift.
     pub meta_revision: u64,
+    /// Monotonic sequence stamped by `model_bridge` on every store/rcu into
+    /// `SHARED_ACTIVE_FONT` so compile caches and fast-TTF patch never mix
+    /// snapshots across concurrent publishes.
+    pub publish_seq: u64,
 }
 
 /// Collect `roots` and all transitively referenced component glyphs using `get_glyph`.
@@ -102,6 +106,7 @@ impl SharedUnifiedFont {
             revision: 1,
             header_revision: 1,
             meta_revision: 1,
+            publish_seq: 0,
         }
     }
 
@@ -688,6 +693,7 @@ impl FontLayer {
             revision,
             header_revision: revision,
             meta_revision: revision,
+            publish_seq: 0,
         }
     }
 
