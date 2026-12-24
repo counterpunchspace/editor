@@ -163,7 +163,8 @@ import {
     canonicalDrawing,
     describeDrawingDifference,
     drawingFingerprint,
-    recordCollabTrace
+    recordCollabTrace,
+    type CanonicalDrawing
 } from '../collab-trace';
 import { pushCollabIntegrityEvent } from '../cloud-collab-integrity-debug';
 import { beginLoadingCursor, endLoadingCursor } from '../loading-cursor';
@@ -648,6 +649,8 @@ export type PreviewEditGuard = {
     /** The model drawing object the edit started on. */
     modelDrawing: object | null;
     modelBaseline: string;
+    modelExpected?: string | null;
+    modelExpectedCanonical?: CanonicalDrawing | null;
     editorBaseline: string;
     editorExpected: string | null;
 };
@@ -5212,9 +5215,10 @@ export class OutlineEditor {
                                     drawingFingerprint(currentModelDrawing),
                                 diffFromExpected: describeDrawingDifference(
                                     canonicalDrawing(currentModelDrawing),
-                                    canonicalDrawing(
-                                        this.getCurrentDrawingDataFromStack()
-                                    )
+                                    guard.modelExpectedCanonical ??
+                                        canonicalDrawing(
+                                            this.getCurrentDrawingDataFromStack()
+                                        )
                                 )
                             }
                         );
@@ -5477,6 +5481,8 @@ export class OutlineEditor {
             drawingId,
             modelDrawing,
             modelBaseline: drawingFingerprint(modelDrawing),
+            modelExpected: null,
+            modelExpectedCanonical: null,
             editorBaseline: drawingFingerprint(editorDrawing),
             editorExpected: null
         };
@@ -5489,6 +5495,9 @@ export class OutlineEditor {
         this._drawingDataFetchGeneration++;
         const guard = this._keyboardPreviewCommitState.guard;
         if (!guard || !this.isPreviewEditTargetCurrent(guard)) return;
+        const modelDrawing = this.previewEditModelDrawing();
+        guard.modelExpected = drawingFingerprint(modelDrawing);
+        guard.modelExpectedCanonical = canonicalDrawing(modelDrawing);
         guard.editorExpected = drawingFingerprint(
             this.getCurrentDrawingDataFromStack()
         );
@@ -5508,20 +5517,23 @@ export class OutlineEditor {
      * and writing the editor's drawing would undo that change.
      */
     private previewEditConflicts(guard: {
-        modelDrawing: object | null;
+        modelDrawing?: object | null;
         modelBaseline: string;
+        modelExpected?: string | null;
         editorExpected: string | null;
     }): boolean {
         const current = this.previewEditModelDrawing();
-        if (current === guard.modelDrawing) return false;
         if (!current) return true;
-        // A rebuilt model drawing still at the edit's starting point, or
-        // already carrying the editor's own preview, is not a conflict: the
+        // A model drawing still at the edit's starting point, or already
+        // carrying the editor's own preview (in either the logical model
+        // domain or the editor working-copy domain), is not a conflict: the
         // live preview writes the move into whichever model drawing is
-        // current. Only a drawing that is neither changed under the edit.
+        // current. Only a drawing that matches none of them changed under
+        // the edit.
         const fingerprint = drawingFingerprint(current);
         return (
             fingerprint !== guard.modelBaseline &&
+            fingerprint !== guard.modelExpected &&
             fingerprint !== guard.editorExpected
         );
     }
@@ -5574,6 +5586,7 @@ export class OutlineEditor {
             glyphName: string;
             drawingId: string;
             modelBaseline: string;
+            modelExpected?: string | null;
             editorExpected: string | null;
         },
         cause:
@@ -5590,6 +5603,7 @@ export class OutlineEditor {
             cause,
             reason,
             modelBaseline: guard.modelBaseline,
+            modelExpected: guard.modelExpected ?? null,
             editorExpected: guard.editorExpected,
             ...extra
         };
@@ -5955,6 +5969,41 @@ export class OutlineEditor {
             )
         });
     }
+    /**
+     * Returns true when `currentDrawingData` carries compile-baked component
+     * transforms (`toCompileJSON()` via `__preferExactComponentTransforms`)
+     * and the current edit is not intentionally modifying shapes, so resting
+     * storage must keep the unbaked `storedDrawing.toJSON().shapes` rather
+     * than leaking the compile-baked transform into `RustDoc` / `Y.Doc`.
+     */
+    private shouldPreserveUnbakedRestingShapes(
+        currentDrawingData: any,
+        storedDrawing: any,
+        policy: WorkingDrawingWritePolicy
+    ): boolean {
+        if (currentDrawingData?.__preferExactComponentTransforms !== true)
+            return false;
+        if (policy.writeShapes === false) return true;
+        const isStillAutoAligned =
+            typeof storedDrawing?.isAutomaticAlignedDrawing === 'function'
+                ? storedDrawing.isAutomaticAlignedDrawing()
+                : false;
+        if (!isStillAutoAligned) return false;
+        const hasSelectedGeometry =
+            (this.selectedPoints?.length ?? 0) > 0 ||
+            (this.selectedComponents?.length ?? 0) > 0;
+        const isGeometryDrag =
+            policy.effectiveDragType === 'point' ||
+            policy.effectiveDragType === 'component' ||
+            policy.effectiveDragType === 'slide-point' ||
+            (policy.effectiveDragType === 'transform' && hasSelectedGeometry) ||
+            Boolean(this.isDraggingPoint) ||
+            Boolean(this.isDraggingComponent);
+        if (isGeometryDrag) return false;
+        if (policy.effectiveDragType === null && hasSelectedGeometry)
+            return false;
+        return true;
+    }
     private syncWorkingDrawingDataToModel(
         currentDrawingData: Babelfont.Layer,
         drawingModel: any,
@@ -6026,6 +6075,11 @@ export class OutlineEditor {
             policy.writeFormatSpecific &&
             !!currentDrawingData.format_specific &&
             Object.keys(currentDrawingData.format_specific).length > 0;
+        const preserveUnbakedShapes = this.shouldPreserveUnbakedRestingShapes(
+            currentDrawingData,
+            drawingModel,
+            policy
+        );
         withSuppressedModelRecording(() => {
             if (options?.invalidateShapeCache) {
                 drawingModel.invalidateShapeCache?.();
@@ -6046,10 +6100,11 @@ export class OutlineEditor {
                     height: storageCopy.height,
                     vertWidth: storageCopy.vertWidth
                 }),
-                ...(policy.writeShapes && {
-                    shapes: storageCopy.shapes,
-                    offset: storageOffset
-                }),
+                ...(policy.writeShapes &&
+                    !preserveUnbakedShapes && {
+                        shapes: storageCopy.shapes,
+                        offset: storageOffset
+                    }),
                 ...(shouldSyncAnchors && {
                     anchors: storageCopy.anchors
                 }),
@@ -24344,6 +24399,22 @@ export class OutlineEditor {
                 );
                 const drawingToSave =
                     stripDrawingOffsetFromWorkingCopy(currentDrawingData);
+                const savePolicy =
+                    this.resolveCurrentWorkingDrawingWritePolicy();
+                if (
+                    this.shouldPreserveUnbakedRestingShapes(
+                        currentDrawingData,
+                        activeStoredDrawing,
+                        savePolicy
+                    ) &&
+                    typeof activeStoredDrawing?.toJSON === 'function'
+                ) {
+                    const storedJson =
+                        activeStoredDrawing.toJSON() as Babelfont.Layer;
+                    drawingToSave.shapes = Array.isArray(storedJson?.shapes)
+                        ? cloneJsonValue(storedJson.shapes)
+                        : [];
+                }
                 savedDrawing =
                     options !== undefined
                         ? await fontManager!.saveDrawingData(
