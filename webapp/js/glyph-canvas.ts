@@ -13258,9 +13258,11 @@ function setupFontLoadingListener() {
                     );
                     // PM-39: Steady-state full compiles with unchanged axes can
                     // swap HarfBuzz bytes synchronously without awaiting
-                    // setFont() or re-parsing the TTF `post` table when the
-                    // compiled TTF is unchanged or the subset & glyph order did
-                    // not change.
+                    // setFont(). Only skip re-parsing the TTF `post` table when
+                    // the compiled TTF bytes are identical (cache hit) or a
+                    // glyph-local fast-TTF patch kept the same subset (which
+                    // never alters `post` / GID order); full compiles with new
+                    // bytes can change GIDs via `exported` toggles or GSUB closure.
                     if (
                         gc.initialFontLoaded &&
                         skipAxesUIUpdate &&
@@ -13273,9 +13275,7 @@ function setupFontLoadingListener() {
                                 gc.textRunEditor.editingFontNameToGid.size >
                                     0 &&
                                 (sameCompiledBytes ||
-                                    (subsetKeyUnchanged &&
-                                        (glyphLocalCompile ||
-                                            topologyVersionUnchanged)))
+                                    (subsetKeyUnchanged && glyphLocalCompile))
                         });
                     } else {
                         await window.glyphCanvas.setFont(
