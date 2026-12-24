@@ -1434,6 +1434,25 @@ impl CloudRoomState {
             }
         }
 
+        let glyph_layer_offsets: Vec<Vec<Option<f64>>> = ordered_glyphs
+            .iter()
+            .map(|g| {
+                g.get("layers")
+                    .and_then(JsonValue::as_array)
+                    .map(|layers| {
+                        layers
+                            .iter()
+                            .map(|l| {
+                                l.get(crate::drawing_geometry::DRAWING_OFFSET_KEY)
+                                    .and_then(JsonValue::as_f64)
+                                    .filter(|v| v.is_finite() && *v != 0.0)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+
         font_obj.insert("glyphs".to_string(), JsonValue::Array(ordered_glyphs));
         font_obj
             .entry("date".to_string())
@@ -1445,8 +1464,16 @@ impl CloudRoomState {
             .entry("names".to_string())
             .or_insert_with(|| serde_json::json!({}));
 
-        serde_json::from_value(JsonValue::Object(font_obj))
-            .map_err(|e| CoreError::Hydration(format!("Failed to deserialize hydrated font: {e}")))
+        let mut font: Font = serde_json::from_value(JsonValue::Object(font_obj))
+            .map_err(|e| CoreError::Hydration(format!("Failed to deserialize hydrated font: {e}")))?;
+        for (glyph, layer_offsets) in font.glyphs.iter_mut().zip(glyph_layer_offsets) {
+            for (layer, maybe_off) in glyph.layers.iter_mut().zip(layer_offsets) {
+                if let Some(off) = maybe_off {
+                    crate::metrics::set_drawing_offset(layer, off);
+                }
+            }
+        }
+        Ok(font)
     }
 
     /// Stage pending local edits into `self.docs` and record pre-mutation base
