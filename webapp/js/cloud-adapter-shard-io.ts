@@ -256,7 +256,15 @@ async function runShardBatches<T, State, BatchResult>(
     host: CloudAdapterShardIoHost,
     batches: T[][],
     byteLengthOf: (batch: T[]) => number,
-    options: CloudShardIoOptions | undefined,
+    options:
+        | (CloudShardIoOptions & {
+              onBatchReady?: (
+                  result: BatchResult,
+                  batch: T[],
+                  index: number
+              ) => void;
+          })
+        | undefined,
     initPackState: (batch: T[]) => State,
     runPack: (
         batch: T[],
@@ -279,13 +287,21 @@ async function runShardBatches<T, State, BatchResult>(
                 }
                 return runPack(batch, state, isSlotRetry ? 1 : 4);
             },
-            { signal: options?.signal }
+            {
+                signal: options?.signal,
+                ...(options?.onBatchReady
+                    ? { onBatchReady: options.onBatchReady }
+                    : {})
+            }
         );
     }
     const results: BatchResult[] = [];
-    for (const batch of batches) {
+    for (let index = 0; index < batches.length; index += 1) {
+        const batch = batches[index];
         throwIfAborted(options?.signal);
-        results.push(await runPerShard(batch));
+        const batchResult = await runPerShard(batch);
+        options?.onBatchReady?.(batchResult, batch, index);
+        results.push(batchResult);
     }
     return results;
 }
@@ -447,7 +463,10 @@ export interface CloudAdapterShardIoHost {
         batches: T[][],
         byteLengthOf: (batch: T[]) => number,
         run: (batch: T[], isSlotRetry?: boolean) => Promise<R>,
-        options?: { signal?: AbortSignal }
+        options?: {
+            signal?: AbortSignal;
+            onBatchReady?: (result: R, batch: T[], index: number) => void;
+        }
     ): Promise<R[]>;
     _seedPack(...args: ShardIoSeedArgs): Promise<SeedRowResult[]>;
     _seedOneShard(
@@ -525,7 +544,10 @@ export const cloudAdapterShardIoMethods = {
         batches: T[][],
         byteLengthOf: (batch: T[]) => number,
         run: (batch: T[], isSlotRetry?: boolean) => Promise<R>,
-        options?: { signal?: AbortSignal }
+        options?: {
+            signal?: AbortSignal;
+            onBatchReady?: (result: R, batch: T[], index: number) => void;
+        }
     ): Promise<R[]> {
         let slots = CLIENT_PACK_CONCURRENCY;
         let inFlight = 0;
@@ -611,6 +633,7 @@ export const cloudAdapterShardIoMethods = {
                         .then(() => run(batch, fromRetry))
                         .then((value) => {
                             results[index] = value;
+                            options?.onBatchReady?.(value, batch, index);
                         })
                         .catch((error) => {
                             const message =
@@ -1079,7 +1102,13 @@ export const cloudAdapterShardIoMethods = {
         token: string,
         roomUrl: string,
         documentIds: string[],
-        options?: CloudShardIoOptions
+        options?: CloudShardIoOptions & {
+            onBatchReady?: (
+                batchResult: Map<string, Uint8Array>,
+                batchIds: string[],
+                index: number
+            ) => void;
+        }
     ): Promise<Map<string, Uint8Array>> {
         const maxItems = Math.min(
             options?.maxRequests ?? HYDRATE_BATCH_MAX_REQUESTS,

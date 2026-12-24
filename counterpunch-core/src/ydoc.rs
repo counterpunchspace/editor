@@ -502,7 +502,6 @@ impl CloudRoomState {
                             glyph.name
                         ))
                     })?;
-                    crate::metrics::hoist_drawing_offsets_in_glyph_json(&mut gval);
                     Self::normalize_seed_glyph_json(&mut gval, gid);
 
                     let (comp_ids, dep_edges) = collect_glyph_dep_edges(&gval, gid, &id_by_name);
@@ -1435,25 +1434,6 @@ impl CloudRoomState {
             }
         }
 
-        let glyph_layer_offsets: Vec<Vec<Option<f64>>> = ordered_glyphs
-            .iter()
-            .map(|g| {
-                g.get("layers")
-                    .and_then(JsonValue::as_array)
-                    .map(|layers| {
-                        layers
-                            .iter()
-                            .map(|l| {
-                                l.get(crate::drawing_geometry::DRAWING_OFFSET_KEY)
-                                    .and_then(JsonValue::as_f64)
-                                    .filter(|v| v.is_finite() && *v != 0.0)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
-
         font_obj.insert("glyphs".to_string(), JsonValue::Array(ordered_glyphs));
         font_obj
             .entry("date".to_string())
@@ -1465,15 +1445,8 @@ impl CloudRoomState {
             .entry("names".to_string())
             .or_insert_with(|| serde_json::json!({}));
 
-        let mut font: Font = serde_json::from_value(JsonValue::Object(font_obj))
+        let font: Font = serde_json::from_value(JsonValue::Object(font_obj))
             .map_err(|e| CoreError::Hydration(format!("Failed to deserialize hydrated font: {e}")))?;
-        for (glyph, layer_offsets) in font.glyphs.iter_mut().zip(glyph_layer_offsets) {
-            for (layer, maybe_off) in glyph.layers.iter_mut().zip(layer_offsets) {
-                if let Some(off) = maybe_off {
-                    crate::metrics::set_drawing_offset(layer, off);
-                }
-            }
-        }
         Ok(font)
     }
 
@@ -1514,10 +1487,9 @@ impl CloudRoomState {
             let Some(glyph) = font.glyphs.get(glyph_name.as_str()) else {
                 continue;
             };
-            let mut glyph_json = serde_json::to_value(glyph).map_err(|e| {
+            let glyph_json = serde_json::to_value(glyph).map_err(|e| {
                 CoreError::Hydration(format!("Failed to serialize glyph '{glyph_name}': {e}"))
             })?;
-            crate::metrics::hoist_drawing_offsets_in_glyph_json(&mut glyph_json);
 
             let (shard_id, is_new) =
                 if let Some(existing) = self.glyph_name_to_shard.get(&glyph_name) {
@@ -2640,6 +2612,19 @@ fn parse_shapes_from_ymap_typed<T: ReadTxn>(
 ) -> Result<Option<(Vec<babelfont::Shape>, bool)>, String> {
     let Some(topo_val) = layer_map.get(txn, crate::drawing_geometry::DRAWING_GEOMETRY_TOPOLOGY_KEY)
     else {
+        // Legacy pre-normalized empty drawings (e.g. v0.4.4 `space`) omitted both
+        // `geometryTopology` and `shapes`; decode them cleanly as `shapes: []` while
+        // still falling back on drawings with legacy `shapes` or partial geometry maps.
+        if layer_map.get(txn, "shapes").is_none()
+            && layer_map
+                .get(txn, crate::drawing_geometry::DRAWING_NODE_POSITIONS_KEY)
+                .is_none()
+            && layer_map
+                .get(txn, crate::drawing_geometry::DRAWING_SHAPE_DATA_KEY)
+                .is_none()
+        {
+            return Ok(Some((Vec::new(), false)));
+        }
         return Ok(None);
     };
     let Some(topo_raw) = yany_to_string(&topo_val) else {
@@ -2950,6 +2935,7 @@ fn try_decode_glyph_map_typed<T: ReadTxn>(
                 return Err(format!("Drawing “{drawing_id}” is not a map in the document."));
             };
             let mut layer = babelfont::Layer::new(0.0);
+            let mut saw_width = false;
             let mut saw_offset = false;
             let mut offset_val: f64 = 0.0;
             let mut saw_master = false;
@@ -2984,6 +2970,7 @@ fn try_decode_glyph_map_typed<T: ReadTxn>(
                         let Some(w) = yany_to_f64(&lv) else {
                             return Ok(None);
                         };
+                        saw_width = true;
                         layer.width = w as f32;
                     }
                     crate::drawing_geometry::DRAWING_OFFSET_KEY => {
@@ -3111,6 +3098,9 @@ fn try_decode_glyph_map_typed<T: ReadTxn>(
                 }
             }
 
+            if !saw_width {
+                return Ok(None);
+            }
             if require_offset && !saw_offset {
                 return Err(format!(
                     "Drawing “{drawing_id}” is missing offset in formatVersion >= 2 glyph shard."
@@ -3722,11 +3712,6 @@ pub fn sync_drawing_json_into_ymap(
     );
     let offset_val = lobj
         .get(crate::drawing_geometry::DRAWING_OFFSET_KEY)
-        .or_else(|| {
-            lobj.get("format_specific")
-                .and_then(JsonValue::as_object)
-                .and_then(|fs| fs.get(crate::metrics::DRAWING_OFFSET_FS_KEY))
-        })
         .and_then(JsonValue::as_f64)
         .filter(|v| v.is_finite())
         .map(|v| if v == 0.0 { 0.0 } else { v })
@@ -3787,14 +3772,14 @@ pub fn sync_drawing_json_into_ymap(
         set_if_changed_ytype(txn, drawing_map, "master", &free_floating);
     }
 
-    // `format_specific` child Y.Map (strip internal Rust-only drawingOffset key)
+    // `format_specific` child Y.Map (defensively strip legacy drawingOffset key if present)
     let cleaned_fs_owned: Option<JsonValue> = lobj
         .get("format_specific")
         .and_then(JsonValue::as_object)
-        .filter(|fs| fs.contains_key(crate::metrics::DRAWING_OFFSET_FS_KEY))
+        .filter(|fs| fs.contains_key(crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY))
         .map(|fs| {
             let mut m = fs.clone();
-            m.remove(crate::metrics::DRAWING_OFFSET_FS_KEY);
+            m.remove(crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY);
             JsonValue::Object(m)
         });
     reconcile_optional_format_specific_ymap(
@@ -8454,7 +8439,7 @@ fn from_ymap_to_format_specific_filtered<T: ReadTxn>(
     let mut fs = babelfont::FormatSpecific::default();
     for (k, v) in m.iter(txn) {
         if matches!(v, Value::Any(Any::Undefined))
-            || k == crate::metrics::DRAWING_OFFSET_FS_KEY
+            || k == crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY
             || !keep(k)
         {
             continue;
@@ -8472,7 +8457,7 @@ fn any_map_to_format_specific_filtered(
     let mut fs = babelfont::FormatSpecific::default();
     for (k, v) in map.iter() {
         if matches!(v, Any::Undefined)
-            || k == crate::metrics::DRAWING_OFFSET_FS_KEY
+            || k == crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY
             || !keep(k.as_str())
         {
             continue;
@@ -10655,23 +10640,15 @@ pub fn write_drawing(
             layer_id
         ));
     };
-    let fs_offset = object
+    if let Some(fs) = object
         .get_mut(DRAWING_FORMAT_SPECIFIC_KEY)
         .and_then(JsonValue::as_object_mut)
-        .and_then(|fs| fs.remove(crate::metrics::DRAWING_OFFSET_FS_KEY));
+    {
+        fs.remove(crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY);
+    }
     match object.get(DRAWING_OFFSET_KEY) {
         None | Some(JsonValue::Null) => {
-            let hoisted = fs_offset
-                .as_ref()
-                .and_then(JsonValue::as_f64)
-                .filter(|n| n.is_finite())
-                .map(|n| if n == 0.0 { 0.0 } else { n })
-                .unwrap_or(0.0);
-            if let Some(n) = serde_json::Number::from_f64(hoisted) {
-                object.insert(DRAWING_OFFSET_KEY.into(), JsonValue::Number(n));
-            } else {
-                object.insert(DRAWING_OFFSET_KEY.into(), serde_json::json!(0.0));
-            }
+            object.insert(DRAWING_OFFSET_KEY.into(), serde_json::json!(0.0));
         }
         Some(v) if v.as_f64().is_some_and(f64::is_finite) => {
             let off = v.as_f64().unwrap();
@@ -11289,11 +11266,11 @@ pub fn fill_glyph_ymap_from_typed(
             }
         }
 
-        // Drawing format_specific (omitting internal DRAWING_OFFSET_FS_KEY)
+        // Drawing format_specific
         let fs_map: yrs::MapRef =
             layer_map.insert(txn, DRAWING_FORMAT_SPECIFIC_KEY, MapPrelim::<Any>::new());
         for (fk, fv) in layer.format_specific.iter() {
-            if fk.as_str() == crate::metrics::DRAWING_OFFSET_FS_KEY {
+            if fk.as_str() == crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY {
                 continue;
             }
             set_json_map_entry(txn, &fs_map, fk, fv)?;
@@ -12095,9 +12072,9 @@ pub fn write_drawing_format_specific(
             }
         }
         Some(JsonValue::Object(obj)) => {
-            if obj.contains_key(crate::metrics::DRAWING_OFFSET_FS_KEY) {
+            if obj.contains_key(crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY) {
                 let mut filtered = obj.clone();
-                filtered.remove(crate::metrics::DRAWING_OFFSET_FS_KEY);
+                filtered.remove(crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY);
                 replace_ymap_contents(txn, &fs_map, &filtered)?;
             } else {
                 replace_ymap_contents(txn, &fs_map, obj)?;
@@ -12140,7 +12117,7 @@ pub fn write_drawing_format_specific_owned(
             }
         }
         Some(JsonValue::Object(mut obj)) => {
-            obj.remove(crate::metrics::DRAWING_OFFSET_FS_KEY);
+            obj.remove(crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY);
             let existing_keys: Vec<String> = fs_map.keys(txn).map(str::to_string).collect();
             for key in existing_keys {
                 if !obj.contains_key(&key) && !YMAP_INFRASTRUCTURE_KEYS.contains(&key.as_str()) {
@@ -15012,7 +14989,7 @@ mod offset_and_typed_hydrate_tests {
             let Some(yrs::types::Value::YMap(fs_map)) = drawing.get(&txn, DRAWING_FORMAT_SPECIFIC_KEY) else {
                 panic!("expected format_specific map");
             };
-            assert!(fs_map.get(&txn, crate::metrics::DRAWING_OFFSET_FS_KEY).is_none());
+            assert!(fs_map.get(&txn, crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY).is_none());
             assert!(fs_map.get(&txn, "user.key").is_some());
 
             // Also test write_drawing_format_specific_owned
@@ -15021,14 +14998,14 @@ mod offset_and_typed_hydrate_tests {
                 "user.key2": "keep2"
             });
             write_drawing_format_specific_owned(&mut txn, &drawing, Some(fs_owned)).unwrap();
-            assert!(fs_map.get(&txn, crate::metrics::DRAWING_OFFSET_FS_KEY).is_none());
+            assert!(fs_map.get(&txn, crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY).is_none());
             assert!(fs_map.get(&txn, "user.key2").is_some());
 
             // Even if a legacy Y.Map already contains com.counterpunch.drawingOffset,
             // from_ymap_to_format_specific must skip it.
-            fs_map.insert(&mut txn, crate::metrics::DRAWING_OFFSET_FS_KEY, 55.0_f64);
+            fs_map.insert(&mut txn, crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY, 55.0_f64);
             let parsed = crate::ydoc_read::from_ymap_to_format_specific(&txn, &fs_map);
-            assert!(!parsed.contains_key(crate::metrics::DRAWING_OFFSET_FS_KEY));
+            assert!(!parsed.contains_key(crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY));
             assert_eq!(parsed.get("user.key2"), Some(&serde_json::json!("keep2")));
         }
     }

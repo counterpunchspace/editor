@@ -519,7 +519,6 @@ pub fn is_compile_relevant_glyph_or_layer_fs_key(key: &str) -> bool {
         || key == "metric_right"
         || key == "fip001-boolean"
         || key == "com.counterpunch.pen"
-        || key == crate::metrics::DRAWING_OFFSET_FS_KEY
         || (key.starts_with("com.schriftgestalt.Glyphs.")
             && key != "com.schriftgestalt.Glyphs.userData"
             && key != "com.schriftgestalt.Glyphs.layer.userData"
@@ -551,6 +550,7 @@ pub fn clone_layer_with(
 ) -> babelfont::Layer {
     babelfont::Layer {
         width: layer.width,
+        offset: layer.offset,
         name: layer.name.clone(),
         id: layer.id.clone(),
         master: layer.master.clone(),

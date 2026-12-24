@@ -3702,6 +3702,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         glyphRenames: Array<{ oldName: string; newName: string }>;
         invalidateLayoutClosure: boolean;
         metaChanged: boolean;
+        hasTopologyEntry: boolean;
         hasNonTopologyGlyphEntry: boolean;
         allLocal: boolean;
         microtaskScheduled: boolean;
@@ -3836,7 +3837,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         }
         const batchHints = Array.from(batch.nonGlyphChangeHints);
         const isGlyphOrderOnlyBatch =
-            batch.changedGlyphs.size > 0 &&
+            (batch.changedGlyphs.size > 0 || batch.hasTopologyEntry) &&
             batch.glyphRenames.length === 0 &&
             !batch.invalidateLayoutClosure &&
             batchHints.length > 0 &&
@@ -3894,6 +3895,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 glyphRenames: [],
                 invalidateLayoutClosure: false,
                 metaChanged: false,
+                hasTopologyEntry: false,
                 hasNonTopologyGlyphEntry: false,
                 allLocal: true,
                 microtaskScheduled: false,
@@ -4111,11 +4113,16 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 if (!isCacheNeutralShard) {
                     for (const hint of nonGlyphChangeHints)
                         batch.nonGlyphChangeHints.add(hint);
-                    if (
-                        changeLogEntries.length > 0 &&
-                        !changeLogEntries.every(isPureGlyphCatalogTopologyEntry)
-                    ) {
-                        batch.hasNonTopologyGlyphEntry = true;
+                    if (changeLogEntries.length > 0) {
+                        if (
+                            changeLogEntries.every(
+                                isPureGlyphCatalogTopologyEntry
+                            )
+                        ) {
+                            batch.hasTopologyEntry = true;
+                        } else {
+                            batch.hasNonTopologyGlyphEntry = true;
+                        }
                     }
                 }
                 for (const target of drawingTargets) {
@@ -4128,14 +4135,18 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     batch.glyphRenames.push(...glyphRenames);
                 if (invalidateLayoutClosure)
                     batch.invalidateLayoutClosure = true;
+                const isPureTopologyShard =
+                    changeLogEntries.length > 0 &&
+                    changeLogEntries.every(isPureGlyphCatalogTopologyEntry);
                 const isGlyphOrderOnlyShard =
-                    changedGlyphs.length > 0 &&
+                    (changedGlyphs.length > 0 || isPureTopologyShard) &&
                     glyphRenames.length === 0 &&
                     !invalidateLayoutClosure &&
                     nonGlyphChangeHints.length > 0 &&
                     nonGlyphChangeHints.every(
                         (h) =>
                             h === 'top-level:glyphOrder' ||
+                            h === 'top-level:glyphCatalog' ||
                             h === 'cache-neutral'
                     );
                 const isPureGlyphOnlyShard =
@@ -4189,7 +4200,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                       )
                     : changedGlyphs;
             const singleShardGlyphTopologyOnly =
-                singleShardChangedGlyphs.length > 0 &&
+                glyphRenames.length === 0 &&
                 !invalidateLayoutClosure &&
                 nonGlyphChangeHints.length > 0 &&
                 nonGlyphChangeHints.every(

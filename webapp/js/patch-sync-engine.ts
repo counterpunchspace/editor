@@ -2985,6 +2985,17 @@ export class PatchSyncEngine {
                   : undefined;
         return typeof generation === 'number' ? generation : undefined;
     }
+    /** True when no catalog entries exist in whichever store this asset uses. */
+    private _isCatalogEmpty(): boolean {
+        if (!this.roomLayout) {
+            const yCatalog = this.fontMap.get(CORE_GLYPH_CATALOG_KEY);
+            return !(yCatalog instanceof Y.Map) || yCatalog.size === 0;
+        }
+        for (const map of this._catalogBucketMaps()) {
+            if (map.size > 0) return false;
+        }
+        return true;
+    }
     /** Every catalog entry, as JSON, from whichever store this asset uses. */
     private _readCatalogJson(): Record<string, unknown> | undefined {
         if (!this.roomLayout) {
@@ -6551,34 +6562,54 @@ export class PatchSyncEngine {
             const yIndex = layoutActive
                 ? undefined
                 : this.fontMap.get(CORE_CODEPOINT_INDEX_KEY);
-            const previousCatalog = (this._readCatalogJson() ??
-                {}) as CloudOwnedFontData['glyphCatalog'];
+            if (this._isCatalogEmpty()) {
+                // Fast path when seeding a fresh empty catalog (e.g. initial
+                // Layout 2 Save As): skip `_readCatalogJson()` and per-entry
+                // deep equality checks.
+                for (const [glyphId, entry] of Object.entries(
+                    owned.glyphCatalog
+                )) {
+                    operations.push({
+                        op: 'set',
+                        path: [CORE_GLYPH_CATALOG_KEY, glyphId],
+                        oldValue: undefined,
+                        newValue: entry,
+                        ...catalogOp
+                    });
+                }
+            } else {
+                const previousCatalog = (this._readCatalogJson() ??
+                    {}) as CloudOwnedFontData['glyphCatalog'];
+                for (const [glyphId, entry] of Object.entries(
+                    owned.glyphCatalog
+                )) {
+                    if (!catalogChanged(previousCatalog[glyphId], entry))
+                        continue;
+                    operations.push({
+                        op: 'set',
+                        path: [CORE_GLYPH_CATALOG_KEY, glyphId],
+                        oldValue: previousCatalog[glyphId],
+                        newValue: entry,
+                        ...catalogOp
+                    });
+                }
+                for (const glyphId of Object.keys(previousCatalog)) {
+                    if (owned.glyphCatalog[glyphId]) continue;
+                    operations.push({
+                        op: 'remove',
+                        path: [CORE_GLYPH_CATALOG_KEY, glyphId],
+                        oldValue: previousCatalog[glyphId],
+                        newValue: undefined,
+                        ...catalogOp
+                    });
+                }
+            }
             const previousIndex =
                 yIndex instanceof Y.Map
                     ? (fromYType(
                           yIndex
                       ) as CloudOwnedFontData['codepointIndex'])
                     : {};
-            for (const [glyphId, entry] of Object.entries(owned.glyphCatalog)) {
-                if (!catalogChanged(previousCatalog[glyphId], entry)) continue;
-                operations.push({
-                    op: 'set',
-                    path: [CORE_GLYPH_CATALOG_KEY, glyphId],
-                    oldValue: previousCatalog[glyphId],
-                    newValue: entry,
-                    ...catalogOp
-                });
-            }
-            for (const glyphId of Object.keys(previousCatalog)) {
-                if (owned.glyphCatalog[glyphId]) continue;
-                operations.push({
-                    op: 'remove',
-                    path: [CORE_GLYPH_CATALOG_KEY, glyphId],
-                    oldValue: previousCatalog[glyphId],
-                    newValue: undefined,
-                    ...catalogOp
-                });
-            }
             for (const [codepoint, glyphIds] of Object.entries(
                 layoutActive ? {} : owned.codepointIndex
             )) {
@@ -6969,11 +7000,17 @@ export class PatchSyncEngine {
      * catalog, features and kerning adoptRoomLayout moved out of core, earlier
      * edits) is not uploaded. State vectors stay the same.
      */
-    encodeDocumentSetForSeed(): EncodedShard[] {
+    encodeDocumentSetForSeed(options?: {
+        copyBytes?: boolean;
+    }): EncodedShard[] {
         // `yDoc`, `depsDoc`, layout docs, and all live/dormant glyph shards
-        // already run with `gc: true`. Return fresh buffer copies so callers
-        // never alias `_encodedDocCache` or `_dormantGlyphStates`.
-        return this.encodeDocumentSet({ copyBytes: true });
+        // already run with `gc: true`. Default to fresh buffer copies so
+        // callers never alias `_encodedDocCache` or `_dormantGlyphStates`;
+        // read-only seed callers can pass `{ copyBytes: false }` to avoid a
+        // redundant copy.
+        return this.encodeDocumentSet({
+            copyBytes: options?.copyBytes !== false
+        });
     }
     getEstimatedLiveEncodedBytes(): number {
         let total = 0;
@@ -7382,7 +7419,7 @@ export class PatchSyncEngine {
 
             let usedRustBatch = false;
             if (
-                freshGlyphShards.length >= 32 &&
+                freshGlyphShards.length >= 8 &&
                 this._docHandle !== null &&
                 this._docHandle > 0
             ) {
@@ -9532,7 +9569,7 @@ export class PatchSyncEngine {
             this._lastEncodedShardBytes.set(documentId, bytes.byteLength);
             encodedShards.push({
                 documentId,
-                bytes: bytes.slice()
+                bytes
             });
             hydratedNames.push(glyphName);
         }
@@ -19546,11 +19583,17 @@ export class PatchSyncEngine {
                   syncedTargets
               )
             : this._reflowDependentsAfterReplay(item, syncedTargets);
-        const kerningRecomposed =
-            this._recomposeAutomaticLigaturesAfterKerningReplay(
-                item,
-                syncedTargets
-            );
+        const touchesKerning = item.entries.some(
+            (entry) =>
+                isStationKerningPath(entry.path) ||
+                isKerningGroupPath(entry.path)
+        );
+        const kerningRecomposed = touchesKerning
+            ? this._recomposeAutomaticLigaturesAfterKerningReplay(
+                  item,
+                  syncedTargets
+              )
+            : [];
         for (const t of [
             ...originMetricsRecomputed,
             ...settled,
@@ -19558,11 +19601,14 @@ export class PatchSyncEngine {
         ]) {
             if (t?.glyphName) patchedGlyphs.delete(t.glyphName);
         }
-        const metricsRecomputed = this._recomputeMetricsKeysAfterReplay(
-            item,
-            syncedTargets,
-            patchedGlyphs
-        );
+        const metricsRecomputed =
+            collectSidebearingKeyMetadataGlyphNames(item.entries).size > 0
+                ? this._recomputeMetricsKeysAfterReplay(
+                      item,
+                      syncedTargets,
+                      patchedGlyphs
+                  )
+                : [];
         return recomposed.length ||
             originMetricsRecomputed.length ||
             kerningRecomposed.length ||
@@ -20848,6 +20894,43 @@ export class PatchSyncEngine {
             this._syncPatchedDrawingTargetsOnce(originTargets, syncedTargets);
         const editKinds = deriveEditKindsFromChangeLogEntries(originEntries);
         if (editKinds.size === 0 || !originTargets.length) return originTargets;
+        const srcGlyphNames = new Set(
+            originTargets.map((t) => t.glyphName).filter(Boolean)
+        );
+        if (
+            srcGlyphNames.size > 0 &&
+            typeof (fontModel as Unsafe).collectComponentDependentGlyphs ===
+                'function' &&
+            typeof (fontModel as Unsafe).collectMetricsKeyDependentGlyphs ===
+                'function'
+        ) {
+            const compDeps: Set<string> =
+                (fontModel as Unsafe).collectComponentDependentGlyphs(
+                    srcGlyphNames
+                ) ?? new Set<string>();
+            const metricsDeps: Set<string> =
+                (fontModel as Unsafe).collectMetricsKeyDependentGlyphs(
+                    srcGlyphNames
+                ) ?? new Set<string>();
+            let hasDependent = false;
+            for (const dep of compDeps) {
+                if (srcGlyphNames.size > 1 || !srcGlyphNames.has(dep)) {
+                    hasDependent = true;
+                    break;
+                }
+            }
+            if (!hasDependent) {
+                for (const dep of metricsDeps) {
+                    if (srcGlyphNames.size > 1 || !srcGlyphNames.has(dep)) {
+                        hasDependent = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasDependent) {
+                return originTargets;
+            }
+        }
         const sourceTarget = originTargets[0];
         const closure = computeDrawingRecompositionClosure({
             sourceTargets: originTargets,

@@ -13,11 +13,7 @@ import { fetchCloudDocumentStateWithLogId } from '../../cloud-adapter-bootstrap'
 import { beginLoadingCursor, endLoadingCursor } from '../../loading-cursor';
 import { readUrlState } from '../../url-state';
 import { ensureRustKernelReady } from '../../rust-kernel';
-import {
-    getRustDocBackend,
-    getRustDocHandle,
-    isRustDocReady
-} from '../../rust-doc-store';
+import { isRustDocReady } from '../../rust-doc-store';
 import type * as Y from '../../rust-yrs';
 import { CloudAdapter } from '../../cloud-adapter';
 import type { FontModelReadyDetail } from '../../change-bridge-init';
@@ -502,6 +498,13 @@ export const cloudPluginOpenMethods = {
             }
         };
 
+        // Start loading the Rust WASM kernel before auth, room-token, and
+        // structural /pack fetches so WASM download+compile overlaps with
+        // network round-trips and `new CloudDocumentSet()` never stalls.
+        const rustKernelReady = isRustDocReady()
+            ? null
+            : ensureRustKernelReady().catch(() => undefined);
+
         const user = await this._ensureCloudUser({
             allowSignInPrompt: true
         });
@@ -515,13 +518,6 @@ export const cloudPluginOpenMethods = {
         void this._ensureCloudSizePolicy().then(() => {
             void window.fontManager?.updateFontDisplay?.();
         });
-
-        // Start loading the Rust WASM kernel in parallel with room-token and
-        // font-core/font-deps HTTP fetches so `new CloudDocumentSet()` never
-        // races WASM initialization and triggers a 1s cold-start retry.
-        const rustKernelReady = isRustDocReady()
-            ? null
-            : ensureRustKernelReady().catch(() => undefined);
 
         let { token, roomUrl } = await this._fetchRoomToken(assetId);
         if (isSuperseded()) {
@@ -710,6 +706,23 @@ export const cloudPluginOpenMethods = {
                             usedSparseHydration ||
                             shouldAutoSparseHydrate(catalogIds.length);
                         usedSparseHydration = useSparse;
+                        // Start hashing the structural shards (core, deps, layout)
+                        // concurrently with glyph /pack fetches so checkpointSha256
+                        // is already ready when glyphs land.
+                        const structuralSha256Promise = Promise.all(
+                            [...coreEntries, ...layoutBytes].map(
+                                async ([documentId, bytes]) =>
+                                    [
+                                        documentId,
+                                        bytes?.byteLength
+                                            ? await sha256Hex(bytes)
+                                            : undefined
+                                    ] as const
+                            )
+                        );
+                        // Prevent unhandled rejection if glyph fetching throws before
+                        // `await structuralSha256Promise` is reached (await still rejects).
+                        structuralSha256Promise.catch(() => {});
                         let glyphBytes = new Map<string, Uint8Array>();
                         const fetchGlyphs = async (documentIds: string[]) =>
                             noteHydratedLogIds(
@@ -782,13 +795,16 @@ export const cloudPluginOpenMethods = {
                                 }
                             }
                         }
-                        hydratedFontJson =
-                            options?.deferGlyphHydration || !useSparse
-                                ? coreJson
-                                : {
-                                      ...coreJson,
-                                      glyphs: documentSet.assembleGlyphRecords()
-                                  };
+                        // Both full open and sparse open pass `coreJson` into
+                        // `fontLoaded`: `bridge.applyDocumentSetState` decodes
+                        // the fetched glyph shards once directly into RustDoc
+                        // via `ydoc_hydrate_cloud_glyphs_batch`, avoiding a
+                        // redundant JS JSON serialization + re-parse pass.
+                        hydratedFontJson = coreJson;
+                        const structuralSha256ById = new Map<
+                            string,
+                            string | undefined
+                        >(await structuralSha256Promise);
                         const toShards = (
                             entries: Iterable<readonly [string, Uint8Array]>,
                             requireNonEmpty = false,
@@ -802,9 +818,18 @@ export const cloudPluginOpenMethods = {
                                 .map(([documentId, bytes]) => {
                                     const predecodedDoc =
                                         docForId?.(documentId);
-                                    return predecodedDoc
-                                        ? { documentId, bytes, predecodedDoc }
-                                        : { documentId, bytes };
+                                    const checkpointSha256 =
+                                        structuralSha256ById.get(documentId);
+                                    return {
+                                        documentId,
+                                        bytes,
+                                        ...(predecodedDoc
+                                            ? { predecodedDoc }
+                                            : {}),
+                                        ...(checkpointSha256
+                                            ? { checkpointSha256 }
+                                            : {})
+                                    };
                                 });
                         transferredDepsDoc = Boolean(depsBytes?.byteLength);
                         hydratedShards = [
@@ -846,13 +871,12 @@ export const cloudPluginOpenMethods = {
                     // fall back to an unbounded full-room WebSocket bootstrap.
                     const openedShards = (hydratedShards ||
                         []) as PredecodedEncodedShard[];
-                    // The sha256 of each room that stays connected (core, deps, the
-                    // layout rooms; not the many glyphs): when it is the room's
-                    // checkpoint as stored, its socket tells the room so and is not sent
-                    // the checkpoint again.
+                    // Fill in any remaining non-glyph shard hashes (already
+                    // computed concurrently with glyph /pack fetches above).
                     await Promise.all(
                         openedShards.map(async (shard) => {
                             if (
+                                !shard.checkpointSha256 &&
                                 shard.bytes?.byteLength &&
                                 !shard.documentId.startsWith('glyph:')
                             ) {
@@ -1014,51 +1038,14 @@ export const cloudPluginOpenMethods = {
                                                 'cloud bridge bootstrap missing live bridge'
                                             );
                                         }
-                                        if (
-                                            !options?.deferGlyphHydration &&
-                                            !usedSparseHydration
-                                        ) {
+                                        if (!options?.deferGlyphHydration) {
                                             const hydratedLiveJson =
                                                 window.fontManager?.currentFont
                                                     ?.babelfontData;
                                             if (hydratedLiveJson) {
-                                                const rustHandle =
-                                                    getRustDocHandle(
-                                                        hydratedLiveJson
-                                                    );
-                                                const rustBackend =
-                                                    rustHandle !== null &&
-                                                    isRustDocReady()
-                                                        ? (getRustDocBackend() as {
-                                                              doc_validate_cloud_export?: (
-                                                                  handle: number
-                                                              ) => void;
-                                                          })
-                                                        : null;
-                                                if (
-                                                    rustHandle !== null &&
-                                                    typeof rustBackend?.doc_validate_cloud_export ===
-                                                        'function'
-                                                ) {
-                                                    try {
-                                                        rustBackend.doc_validate_cloud_export(
-                                                            rustHandle
-                                                        );
-                                                    } catch (error) {
-                                                        const message =
-                                                            error instanceof
-                                                            Error
-                                                                ? error.message
-                                                                : String(error);
-                                                        throw new TypeError(
-                                                            message
-                                                        );
-                                                    }
-                                                } else {
-                                                    validateCloudExportForFontOpen(
-                                                        hydratedLiveJson
-                                                    );
-                                                }
+                                                validateCloudExportForFontOpen(
+                                                    hydratedLiveJson
+                                                );
                                             }
                                         }
                                         if (

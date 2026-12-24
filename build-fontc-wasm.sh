@@ -61,7 +61,7 @@ cd "$WASM_DIR"
 # Prefer sibling checkouts of babelfont-rs, norad and glyphslib-rs (work in
 # progress) over the pins. CI has no siblings, so it keeps the pins.
 WORKSPACE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-LOCAL_BABELFONT="$WORKSPACE_DIR/babelfont-rs/babelfont"
+LOCAL_BABELFONT="${LOCAL_BABELFONT:-$WORKSPACE_DIR/babelfont-rs/babelfont}"
 LOCAL_NORAD="$WORKSPACE_DIR/norad"
 LOCAL_GLYPHSLIB="$WORKSPACE_DIR/glyphslib-rs"
 LOCAL_PATCHES=""

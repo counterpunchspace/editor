@@ -418,7 +418,6 @@ pub fn build_reinterpolated_layer_with_stub(
 
     let mut layer_json = serde_json::to_value(interpolated)
         .map_err(|error| format!("Layer serialization failed: {}", error))?;
-    crate::metrics::hoist_drawing_offset_in_layer_json(&mut layer_json);
     if let Some(object) = layer_json.as_object_mut() {
         object
             .entry("master")

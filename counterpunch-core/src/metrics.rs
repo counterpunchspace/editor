@@ -10,20 +10,18 @@ pub const GLYPH_METRIC_RIGHT_KEY: &str = "metric_right";
 pub const DRAWING_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.metricLeft";
 pub const DRAWING_METRIC_RIGHT_KEY: &str = "com.schriftgestalt.Glyphs.metricRight";
 pub const COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.alignment";
-/// Internal `format_specific` key storing a drawing's horizontal offset inside `babelfont::Layer`.
-/// In Y.Doc and internal drawing JSON this is stored as top-level `"offset"`.
-/// Never exported to external source formats (`.glyphs`, UFO, Designspace, `.babelfont`).
-pub const DRAWING_OFFSET_FS_KEY: &str = "com.counterpunch.drawingOffset";
+/// Legacy `format_specific` key that pre-54A code used before `babelfont::Layer.offset`
+/// became a first-class field. Kept only for defensive stripping when reading/writing
+/// legacy cloud rooms in `ydoc.rs`.
+pub const LEGACY_DRAWING_OFFSET_FS_KEY: &str = "com.counterpunch.drawingOffset";
 
 #[inline]
 pub fn drawing_offset(drawing: &Layer) -> f64 {
-    drawing
-        .format_specific
-        .get(DRAWING_OFFSET_FS_KEY)
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite())
-        .map(|v| if v == 0.0 { 0.0 } else { v })
-        .unwrap_or(0.0)
+    if drawing.offset.is_finite() && drawing.offset != 0.0 {
+        drawing.offset
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -32,15 +30,7 @@ pub fn set_drawing_offset(drawing: &mut Layer, offset: f64) -> bool {
         return false;
     }
     let canon = if offset == 0.0 { 0.0 } else { offset };
-    if canon == 0.0 {
-        drawing.format_specific.remove(DRAWING_OFFSET_FS_KEY);
-    } else if let Some(num) = serde_json::Number::from_f64(canon) {
-        drawing
-            .format_specific
-            .insert(DRAWING_OFFSET_FS_KEY.to_string(), serde_json::Value::Number(num));
-    } else {
-        return false;
-    }
+    drawing.offset = canon;
     true
 }
 
@@ -56,11 +46,7 @@ pub fn shift_drawing_offset(drawing: &mut Layer, dx: f64) -> bool {
 
 /// Bake `drawing.offset` into `drawing.shapes` and `drawing.anchors` and reset `offset` to `0.0`.
 pub fn bake_drawing_offset_on_layer(drawing: &mut Layer) {
-    let dx = drawing_offset(drawing);
-    drawing.format_specific.remove(DRAWING_OFFSET_FS_KEY);
-    if dx.is_finite() && dx.abs() > 1e-9 {
-        translate_drawing_contents_x(drawing, dx);
-    }
+    drawing.bake_offset();
 }
 
 /// Bake drawing offsets across every layer of a glyph.
@@ -74,54 +60,6 @@ pub fn bake_drawing_offsets_in_glyph(glyph: &mut Glyph) {
 pub fn bake_drawing_offsets_in_font(font: &mut babelfont::Font) {
     for glyph in font.glyphs.iter_mut() {
         bake_drawing_offsets_in_glyph(glyph);
-    }
-}
-
-/// Hoist any internal `com.counterpunch.drawingOffset` out of `layer["format_specific"]`
-/// into top-level `layer["offset"]` (omitting `offset` when 0 unless already present)
-/// and remove `format_specific` if it becomes empty.
-pub fn hoist_drawing_offset_in_layer_json(layer_val: &mut serde_json::Value) {
-    let Some(obj) = layer_val.as_object_mut() else {
-        return;
-    };
-    let mut fs_offset: Option<f64> = None;
-    let mut remove_empty_fs = false;
-    if let Some(fs_map) = obj
-        .get_mut("format_specific")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        if let Some(raw) = fs_map.remove(DRAWING_OFFSET_FS_KEY) {
-            if let Some(v) = raw.as_f64().filter(|v| v.is_finite()) {
-                fs_offset = Some(if v == 0.0 { 0.0 } else { v });
-            }
-            if fs_map.is_empty() {
-                remove_empty_fs = true;
-            }
-        }
-    }
-    if remove_empty_fs {
-        obj.remove("format_specific");
-    }
-    if !obj.contains_key("offset") {
-        if let Some(off) = fs_offset {
-            if off != 0.0 {
-                if let Some(num) = serde_json::Number::from_f64(off) {
-                    obj.insert("offset".to_string(), serde_json::Value::Number(num));
-                }
-            }
-        }
-    }
-}
-
-/// Hoist internal `com.counterpunch.drawingOffset` on every layer in a serialized glyph JSON object.
-pub fn hoist_drawing_offsets_in_glyph_json(glyph_val: &mut serde_json::Value) {
-    if let Some(layers) = glyph_val
-        .get_mut("layers")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for layer in layers {
-            hoist_drawing_offset_in_layer_json(layer);
-        }
     }
 }
 

@@ -707,11 +707,17 @@ test.describe('Cloud collab seed/load cancel and two-tab', () => {
             expect(fullReopen.mode).toBe('full');
             expect(fullReopen.hasSparse).toBe(false);
             expect(fullReopen.canSaveAs).toBe(true);
-            // Lock in cold-start WASM parallelization (no duplicate font-core fetch)
+            // Lock in cold-start WASM parallelization (no duplicate font-core fetch),
+            // combined 5-shard Layout 2 structural /pack (no 2+3 waterfall),
             // and zero per-glyph /live DO wakeups on initial cloud open.
+            const structuralPackRequests = fullPackRequests.filter(
+                (r) => r.firstId === 'font-core'
+            );
+            expect(structuralPackRequests).toHaveLength(1);
+            expect(structuralPackRequests[0].shards).toBe(5);
             expect(
-                fullPackRequests.filter((r) => r.firstId === 'font-core')
-            ).toHaveLength(1);
+                fullPackRequests.filter((r) => r.firstId === 'font-features')
+            ).toEqual([]);
             expect(fullGlyphLiveRequests).toEqual([]);
             const fullOpenProgressStats = await fullTab.evaluate(() => {
                 const samples = ((window as any).__loadProgressSamples ||

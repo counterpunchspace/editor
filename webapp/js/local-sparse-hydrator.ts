@@ -318,6 +318,17 @@ export function computeLocalWorkingSetNames(
     return [...result];
 }
 
+function hasLinkedPeerWindows(): boolean {
+    const sync = window.windowSync;
+    if (!sync || typeof sync.broadcastDocumentCatchUpBatch !== 'function') {
+        return false;
+    }
+    if (typeof sync.hasLinkedPeers === 'function') {
+        return sync.hasLinkedPeers();
+    }
+    return true;
+}
+
 export function broadcastBridgeSparseResidency(
     bridge: {
         listLiveGlyphDocumentIds?: () => string[];
@@ -326,8 +337,15 @@ export function broadcastBridgeSparseResidency(
     },
     previewOnly: boolean
 ): void {
+    const sync = window.windowSync;
+    if (!sync || typeof sync.broadcastSparseResidency !== 'function') {
+        return;
+    }
+    if (typeof sync.hasLinkedPeers === 'function' && !sync.hasLinkedPeers()) {
+        return;
+    }
     const liveIds = bridge.listLiveGlyphDocumentIds?.() ?? [];
-    window.windowSync?.broadcastSparseResidency?.({
+    sync.broadcastSparseResidency({
         sparse: bridge.hasSparseWorkingSet?.() === true,
         workingGlyphIds: bridge.listSparseWorkingGlyphIds?.() ?? [],
         residentGlyphIds: liveIds.map((documentId) =>
@@ -424,11 +442,13 @@ export class LocalSparseHydrator {
         if (!encodedShards?.length) {
             return [];
         }
-        const catchUpBatch = encodedShards.map(({ documentId, bytes }) => ({
-            documentId,
-            update: bytes.slice()
-        }));
-        window.windowSync?.broadcastDocumentCatchUpBatch?.(catchUpBatch);
+        if (hasLinkedPeerWindows()) {
+            const catchUpBatch = encodedShards.map(({ documentId, bytes }) => ({
+                documentId,
+                update: bytes
+            }));
+            window.windowSync?.broadcastDocumentCatchUpBatch?.(catchUpBatch);
+        }
         broadcastBridgeSparseResidency(bridge, false);
         return pairs.map((p) => p.glyphName);
     }
@@ -476,7 +496,8 @@ export class LocalSparseHydrator {
             }
             if (missing.length) {
                 const completed = await this.hydrateMissingNames(missing, {
-                    skipSparseBroadcast: true
+                    skipSparseBroadcast: true,
+                    singleBatch: true
                 });
                 if (!completed) {
                     return;
@@ -501,24 +522,23 @@ export class LocalSparseHydrator {
 
     private async hydrateMissingNames(
         missing: string[],
-        options?: { skipSparseBroadcast?: boolean }
+        options?: { skipSparseBroadcast?: boolean; singleBatch?: boolean }
     ): Promise<boolean> {
         const bridge = window.patchSyncEngine;
         if (!bridge || this.disposed) {
             return false;
         }
-        for (
-            let offset = 0;
-            offset < missing.length;
-            offset += HYDRATE_BATCH_SIZE
-        ) {
+        const canUseSharedWorker =
+            typeof bridge.hydrateLocalGlyphsFromSharedWorker === 'function';
+        const batchSize =
+            canUseSharedWorker && options?.singleBatch
+                ? Math.max(1, missing.length)
+                : HYDRATE_BATCH_SIZE;
+        for (let offset = 0; offset < missing.length; offset += batchSize) {
             if (this.disposed || window.patchSyncEngine !== bridge) {
                 return false;
             }
-            const batchNames = missing.slice(
-                offset,
-                offset + HYDRATE_BATCH_SIZE
-            );
+            const batchNames = missing.slice(offset, offset + batchSize);
             const pairs: Array<{ glyphId: string; glyphName: string }> = [];
             for (const name of batchNames) {
                 const glyphId = this.bootstrap.glyphIdByName.get(name);
@@ -526,10 +546,9 @@ export class LocalSparseHydrator {
                     pairs.push({ glyphId, glyphName: name });
                 }
             }
-            let encodedShards =
-                typeof bridge.hydrateLocalGlyphsFromSharedWorker === 'function'
-                    ? bridge.hydrateLocalGlyphsFromSharedWorker(pairs)
-                    : null;
+            let encodedShards = canUseSharedWorker
+                ? bridge.hydrateLocalGlyphsFromSharedWorker!(pairs)
+                : null;
             if (encodedShards === null) {
                 const rawGlyphs =
                     await fontCompilation.requestGlyphsJsonBatch(batchNames);
@@ -566,12 +585,6 @@ export class LocalSparseHydrator {
                 if (this.disposed || window.patchSyncEngine !== bridge) {
                     return false;
                 }
-                const catchUpBatch = encodedShards.map(
-                    ({ documentId, bytes }) => ({
-                        documentId,
-                        update: bytes.slice()
-                    })
-                );
                 if (!fontCompilation.isSharedMemoryUnifiedMode?.()) {
                     await fontCompilation.replaceWorkerDocuments(
                         encodedShards,
@@ -580,9 +593,17 @@ export class LocalSparseHydrator {
                         }
                     );
                 }
-                window.windowSync?.broadcastDocumentCatchUpBatch?.(
-                    catchUpBatch
-                );
+                if (hasLinkedPeerWindows()) {
+                    const catchUpBatch = encodedShards.map(
+                        ({ documentId, bytes }) => ({
+                            documentId,
+                            update: bytes
+                        })
+                    );
+                    window.windowSync?.broadcastDocumentCatchUpBatch?.(
+                        catchUpBatch
+                    );
+                }
                 if (!options?.skipSparseBroadcast) {
                     broadcastBridgeSparseResidency(bridge, false);
                 }

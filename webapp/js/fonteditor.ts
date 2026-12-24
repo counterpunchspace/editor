@@ -16,6 +16,7 @@ import {
     timelineSpanEnd,
     timelineSpanStart
 } from './perf-timeline';
+import { ensureRustKernelReady } from './rust-kernel';
 
 type WheelsManifest = {
     wheels: string[];
@@ -407,6 +408,9 @@ async function initAppStartup(): Promise<boolean> {
         }
 
         const startupFileParam = getStartupFileParam();
+        if (startupFileParam?.toLowerCase().startsWith('cloud://')) {
+            void ensureRustKernelReady().catch(() => undefined);
+        }
         const deferExampleFonts = isNonMemoryStartupFileUrl(startupFileParam);
 
         if (deferExampleFonts) {

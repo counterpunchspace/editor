@@ -330,77 +330,102 @@ export const cloudPluginSaveAsMethods = {
                             'save-as-seed'
                         );
                     }
-                    const attachStartedAt = performance.now();
                     // Set active asset before attaching so status, read-only, offline
                     // limit, and catch-up callbacks during attach/finalize match it.
                     // The catch block below calls _disconnectCurrent() on failure.
                     this._activeAssetId = assetId;
-                    await this._attachLiveSession({
+                    const attachOptions = {
                         assetId,
                         token: attachCredentials.token,
                         roomUrl: attachCredentials.roomUrl,
                         bridge: seed.bridge,
-                        bootstrapMode: 'skip',
+                        bootstrapMode: 'skip' as const,
                         ...(seededCheckpointLogId !== null
                             ? { checkpointLogId: seededCheckpointLogId }
                             : {}),
                         connectedTimeoutMs: estimateCloudTransferTimeoutMs(
                             seed.byteLength
                         )
-                    });
-                    attachMs = performance.now() - attachStartedAt;
-                    if (mutatedShards.length > 0 && this._liveSession) {
-                        for (const shard of mutatedShards) {
-                            const prevBytes = previousShardBytesById.get(
-                                shard.documentId
-                            );
-                            const delta = prevBytes
-                                ? computeSaveAsShardDelta(
-                                      prevBytes,
-                                      shard.bytes
-                                  )
-                                : null;
-                            if (!delta) {
-                                continue;
-                            }
-                            const envelope = createSaveAsDeltaEnvelope(
+                    };
+                    const finalizePayload = {
+                        shards: seed.shards,
+                        receipts: seedReceipts,
+                        glyphCount: seed.glyphCount
+                    };
+                    if (mutatedShards.length === 0) {
+                        // Overlap WebSocket live-session attach with D1
+                        // finalize when no post-seed deltas need to be relayed
+                        // first, saving a full WS + D1 round-trip.
+                        const attachStartedAt = performance.now();
+                        const finalizeStartedAt = attachStartedAt;
+                        await Promise.all([
+                            this._attachLiveSession(attachOptions).then(() => {
+                                attachMs = performance.now() - attachStartedAt;
+                            }),
+                            this._finalizePendingAsset(
                                 assetId,
-                                shard.documentId
-                            );
-                            if (
-                                typeof this._liveSession
-                                    .relayForwardedUpdate === 'function'
-                            ) {
-                                const relayed =
-                                    await this._liveSession.relayForwardedUpdate(
+                                finalizePayload
+                            ).then(() => {
+                                finalizeMs =
+                                    performance.now() - finalizeStartedAt;
+                            })
+                        ]);
+                    } else {
+                        const attachStartedAt = performance.now();
+                        await this._attachLiveSession(attachOptions);
+                        attachMs = performance.now() - attachStartedAt;
+                        if (this._liveSession) {
+                            for (const shard of mutatedShards) {
+                                const prevBytes = previousShardBytesById.get(
+                                    shard.documentId
+                                );
+                                const delta = prevBytes
+                                    ? computeSaveAsShardDelta(
+                                          prevBytes,
+                                          shard.bytes
+                                      )
+                                    : null;
+                                if (!delta) {
+                                    continue;
+                                }
+                                const envelope = createSaveAsDeltaEnvelope(
+                                    assetId,
+                                    shard.documentId
+                                );
+                                if (
+                                    typeof this._liveSession
+                                        .relayForwardedUpdate === 'function'
+                                ) {
+                                    const relayed =
+                                        await this._liveSession.relayForwardedUpdate(
+                                            delta,
+                                            envelope,
+                                            shard.documentId
+                                        );
+                                    if (!relayed) {
+                                        throw new Error(
+                                            `Failed to relay Save As delta for ${shard.documentId}`
+                                        );
+                                    }
+                                } else if (
+                                    typeof this._liveSession
+                                        .sendForwardedUpdate === 'function'
+                                ) {
+                                    this._liveSession.sendForwardedUpdate(
                                         delta,
                                         envelope,
                                         shard.documentId
                                     );
-                                if (!relayed) {
-                                    throw new Error(
-                                        `Failed to relay Save As delta for ${shard.documentId}`
-                                    );
                                 }
-                            } else if (
-                                typeof this._liveSession.sendForwardedUpdate ===
-                                'function'
-                            ) {
-                                this._liveSession.sendForwardedUpdate(
-                                    delta,
-                                    envelope,
-                                    shard.documentId
-                                );
                             }
                         }
+                        const finalizeStartedAt = performance.now();
+                        await this._finalizePendingAsset(
+                            assetId,
+                            finalizePayload
+                        );
+                        finalizeMs = performance.now() - finalizeStartedAt;
                     }
-                    const finalizeStartedAt = performance.now();
-                    await this._finalizePendingAsset(assetId, {
-                        shards: seed.shards,
-                        receipts: seedReceipts,
-                        glyphCount: seed.glyphCount
-                    });
-                    finalizeMs = performance.now() - finalizeStartedAt;
                 } catch (error) {
                     this._disconnectCurrent();
                     await this._abortPendingAsset(assetId).catch(

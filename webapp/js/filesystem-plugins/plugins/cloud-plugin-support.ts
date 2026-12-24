@@ -36,6 +36,11 @@ import {
     type ShardSizeGate,
     type ShardSizeReport
 } from '../cloud-shard-limits';
+import {
+    getRustDocBackend,
+    getRustDocHandle,
+    isRustDocReady
+} from '../../rust-doc-store';
 
 export { decodeBase64UrlJson, extractRoleFromRoomToken, type CloudAssetRole };
 
@@ -733,6 +738,27 @@ export function validateCloudExportForFontOpen(
     fontJson: Record<string, unknown>,
     _operation: 'open' | 'save' = 'open'
 ) {
+    const rustHandle = getRustDocHandle(fontJson);
+    const rustBackend =
+        rustHandle !== null && isRustDocReady()
+            ? (getRustDocBackend() as {
+                  doc_validate_cloud_export?: (handle: number) => void;
+              })
+            : null;
+    if (
+        rustHandle !== null &&
+        typeof rustBackend?.doc_validate_cloud_export === 'function'
+    ) {
+        try {
+            rustBackend.doc_validate_cloud_export(rustHandle);
+            return;
+        } catch (error) {
+            const message =
+                error instanceof Error ? error.message : String(error);
+            throw new TypeError(message);
+        }
+    }
+
     forEachCloudExportShape(fontJson, (shapeRecord) => {
         if (
             'Path' in shapeRecord &&
@@ -977,7 +1003,7 @@ export async function captureCloudSaveSeedState(
     const shards = canReusePreEncoded
         ? preEncoded.shards
         : typeof bridge.encodeDocumentSetForSeed === 'function'
-          ? (bridge.encodeDocumentSetForSeed() ?? [])
+          ? (bridge.encodeDocumentSetForSeed({ copyBytes: false }) ?? [])
           : cloneEncodedShards(bridge.encodeDocumentSet?.() ?? []);
     if (!shards.length) {
         throw new Error('No live document set to seed to cloud');
@@ -1059,7 +1085,7 @@ export async function recaptureCloudSaveSeedAfterDisconnect(
     }
     const latestShards =
         typeof bridge.encodeDocumentSetForSeed === 'function'
-            ? (bridge.encodeDocumentSetForSeed() ?? [])
+            ? (bridge.encodeDocumentSetForSeed({ copyBytes: false }) ?? [])
             : cloneEncodedShards(bridge.encodeDocumentSet?.() ?? []);
     if (!latestShards.length) {
         return { seed: capture, changedShards: [] };

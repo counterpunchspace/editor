@@ -4,10 +4,25 @@ import './critical-error-handler';
 import { isSafariUserAgent } from './state-manager'; // Initialize state manager early
 import { Logger } from './logger';
 import { timelineMark } from './perf-timeline';
+import { ensureRustKernelReady } from './rust-kernel';
 
 const console = new Logger('Bootstrap');
 
 timelineMark('app.bootstrap.moduleLoaded');
+
+// Overlap the 21 MB WASM download + compile with DOM parse, auth check, and
+// the initial 5-shard structural /pack when opening a cloud URL directly.
+try {
+    const startupFile = new URLSearchParams(window.location.search).get('file');
+    if (
+        startupFile &&
+        startupFile.trim().toLowerCase().startsWith('cloud://')
+    ) {
+        void ensureRustKernelReady().catch(() => undefined);
+    }
+} catch {
+    // Non-fatal: cloud-plugin-open also starts WASM initialization.
+}
 
 function summarizeStartupEvent(
     eventName: string,

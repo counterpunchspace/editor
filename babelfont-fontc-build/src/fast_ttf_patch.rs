@@ -34,6 +34,7 @@ const TAG_FVAR: Tag = Tag::new(b"fvar");
 const TAG_GPOS: Tag = Tag::new(b"GPOS");
 const TAG_GDEF: Tag = Tag::new(b"GDEF");
 const TAG_CMAP: Tag = Tag::new(b"cmap");
+const TAG_POST: Tag = Tag::new(b"post");
 
 // Composite glyph flags (OpenType glyf specification)
 const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
@@ -92,12 +93,61 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
     mini_ttf: &[u8],
     dirty_glyph_names: &[SmolStr],
 ) -> Option<Vec<u8>> {
-    if dirty_glyph_names.is_empty() {
+    splice_and_append_glyphs_into_ttf_inner(
+        base_ttf,
+        base_glyph_order,
+        cached_base_name_to_gid,
+        mini_ttf,
+        dirty_glyph_names,
+        &[],
+    )
+    .map(|(bytes, _)| bytes)
+}
+
+/// Splice `dirty_glyph_names` from `mini_ttf` into `base_ttf` AND append
+/// `appended_glyph_names` at GIDs `N..N+k-1` (keeping existing GIDs `0..N-1` —
+/// and therefore `GSUB`, `GPOS`, `GDEF` — 100% invariant).
+///
+/// Updates `glyf`, `loca`, `gvar`, `hmtx`, `hhea`, `HVAR`, `maxp`, `head`, and
+/// `post` (v2.0). Returns `None` (fail-closed) if any table structure does not
+/// cleanly support appending so callers fall back to full `fontc`.
+pub fn splice_and_append_glyphs_into_ttf(
+    base_ttf: &[u8],
+    base_glyph_order: &[SmolStr],
+    cached_base_name_to_gid: Option<&HashMap<SmolStr, u16>>,
+    mini_ttf: &[u8],
+    dirty_glyph_names: &[SmolStr],
+    appended_glyph_names: &[SmolStr],
+) -> Option<(Vec<u8>, Vec<SmolStr>)> {
+    splice_and_append_glyphs_into_ttf_inner(
+        base_ttf,
+        base_glyph_order,
+        cached_base_name_to_gid,
+        mini_ttf,
+        dirty_glyph_names,
+        appended_glyph_names,
+    )
+}
+
+fn splice_and_append_glyphs_into_ttf_inner(
+    base_ttf: &[u8],
+    base_glyph_order: &[SmolStr],
+    cached_base_name_to_gid: Option<&HashMap<SmolStr, u16>>,
+    mini_ttf: &[u8],
+    dirty_glyph_names: &[SmolStr],
+    appended_glyph_names: &[SmolStr],
+) -> Option<(Vec<u8>, Vec<SmolStr>)> {
+    if dirty_glyph_names.is_empty() && appended_glyph_names.is_empty() {
         return None;
     }
 
     let base_font = FontRef::new(base_ttf).ok()?;
     let mini_font = FontRef::new(mini_ttf).ok()?;
+
+    let base_num_glyphs = base_font.maxp().ok()?.num_glyphs() as usize;
+    if base_num_glyphs != base_glyph_order.len() {
+        return None;
+    }
 
     let owned_base_name_to_gid: Option<HashMap<&str, u16>> = if cached_base_name_to_gid.is_some() {
         None
@@ -120,12 +170,11 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
         }
     };
 
-    // Single-pass extraction from the already-parsed `mini_font` (no second
-    // `FontRef::new(mini_ttf)` parse and no intermediate `Vec<SmolStr>`).
+    // Single-pass extraction from the already-parsed `mini_font`.
     let mini_num_glyphs = mini_font.maxp().ok()?.num_glyphs() as usize;
     let mini_post = mini_font.post().ok()?;
     let mut mini_name_to_gid: HashMap<&str, u16> = HashMap::with_capacity(mini_num_glyphs);
-    // Map every mini GID -> base GID (needed for remapping composite component references).
+    // Map every mini GID -> base/appended GID (needed for remapping composite component refs).
     let mut mini_to_base_gid: HashMap<u16, u16> = HashMap::with_capacity(mini_num_glyphs);
     for mini_gid in 0..mini_num_glyphs {
         let name = mini_post.glyph_name(read_fonts::types::GlyphId16::new(mini_gid as u16))?;
@@ -135,17 +184,46 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
         }
     }
 
-    // Map dirty base GID -> mini GID.
-    let mut dirty_base_to_mini: HashMap<u16, u16> = HashMap::with_capacity(dirty_glyph_names.len());
-    for name in dirty_glyph_names {
-        let base_gid = lookup_base_gid(name.as_str())?;
+    // Build extended glyph order if appending new GIDs at N..N+k-1.
+    let mut extended_glyph_order: Vec<SmolStr> = if appended_glyph_names.is_empty() {
+        Vec::new()
+    } else {
+        let mut v = Vec::with_capacity(base_num_glyphs + appended_glyph_names.len());
+        v.extend_from_slice(base_glyph_order);
+        v
+    };
+    let mut appended_name_to_gid: HashMap<&str, u16> =
+        HashMap::with_capacity(appended_glyph_names.len());
+    let mut dirty_base_to_mini: HashMap<u16, u16> =
+        HashMap::with_capacity(dirty_glyph_names.len() + appended_glyph_names.len());
+
+    for name in appended_glyph_names {
+        if lookup_base_gid(name.as_str()).is_some()
+            || appended_name_to_gid.contains_key(name.as_str())
+        {
+            continue;
+        }
         let &mini_gid = mini_name_to_gid.get(name.as_str())?;
-        dirty_base_to_mini.insert(base_gid, mini_gid);
+        let new_gid = u16::try_from(extended_glyph_order.len()).ok()?;
+        extended_glyph_order.push(name.clone());
+        appended_name_to_gid.insert(name.as_str(), new_gid);
+        mini_to_base_gid.insert(mini_gid, new_gid);
+        dirty_base_to_mini.insert(new_gid, mini_gid);
     }
 
-    let num_glyphs = base_font.maxp().ok()?.num_glyphs() as usize;
-    if num_glyphs != base_glyph_order.len() {
-        return None;
+    let new_num_glyphs = if extended_glyph_order.is_empty() {
+        base_num_glyphs
+    } else {
+        extended_glyph_order.len()
+    };
+    let did_append = new_num_glyphs > base_num_glyphs;
+
+    // Map dirty base GID -> mini GID.
+    for name in dirty_glyph_names {
+        let base_gid = lookup_base_gid(name.as_str())
+            .or_else(|| appended_name_to_gid.get(name.as_str()).copied())?;
+        let &mini_gid = mini_name_to_gid.get(name.as_str())?;
+        dirty_base_to_mini.insert(base_gid, mini_gid);
     }
 
     // 1. Read hmtx tables (HVAR advance-width deltas are spliced in step 4b below).
@@ -158,7 +236,8 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
     let (new_glyf, new_loca) = splice_glyf_and_loca(
         &base_font,
         &mini_font,
-        num_glyphs,
+        base_num_glyphs,
+        new_num_glyphs,
         &dirty_base_to_mini,
         &mini_to_base_gid,
     )?;
@@ -171,7 +250,7 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
         base_num_h_metrics,
         mini_hmtx_raw,
         mini_num_h_metrics,
-        num_glyphs,
+        new_num_glyphs,
         &dirty_base_to_mini,
     )?;
 
@@ -182,9 +261,6 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
     }
 
     // 4. Rebuild gvar if present in base_font.
-    //    When both fonts are variable (`fvar` present) and `mini_font` omits `gvar`
-    //    (e.g. dirty glyph is `space` or has identical outlines across all stations),
-    //    treat dirty glyphs' mini variation data as empty (`&[]`) instead of bailing out.
     let new_gvar = match (
         base_font.table_data(TAG_GVAR),
         mini_font.table_data(TAG_GVAR),
@@ -192,28 +268,22 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
         (Some(base_gvar), Some(mini_gvar)) => Some(splice_gvar(
             base_gvar.as_bytes(),
             Some(mini_gvar.as_bytes()),
-            num_glyphs,
+            base_num_glyphs,
+            new_num_glyphs,
             &dirty_base_to_mini,
         )?),
         (Some(base_gvar), None) if base_is_variable => Some(splice_gvar(
             base_gvar.as_bytes(),
             None,
-            num_glyphs,
+            base_num_glyphs,
+            new_num_glyphs,
             &dirty_base_to_mini,
         )?),
         (None, None) => None,
-        // Mismatch in variable vs static status (e.g. mini_font gained gvar where
-        // base_font had none) — fall back cleanly.
         _ => return None,
     };
 
-    // 4b. Rebuild HVAR if present in base_font so advance-width deltas stay
-    //     100% exact at every master and interpolated location (including wght:400).
-    //     When every dirty glyph's advance-width deltas are unchanged, splice_hvar
-    //     returns Some(None) so copy_missing_tables copies base_font's HVAR verbatim.
-    //     When both fonts are variable (`fvar` present) and `mini_font` omits `HVAR`
-    //     (e.g. dirty glyph's advance width is constant across all masters), treat
-    //     dirty glyphs' mini deltas as empty (all zero) instead of bailing out.
+    // 4b. Rebuild HVAR if present in base_font.
     let new_hvar = match (
         base_font.table_data(TAG_HVAR),
         mini_font.table_data(TAG_HVAR),
@@ -221,15 +291,39 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
         (Some(_), Some(_)) => splice_hvar(
             &base_font,
             Some(&mini_font),
-            num_glyphs,
+            base_num_glyphs,
+            new_num_glyphs,
             &dirty_base_to_mini,
         )?,
-        (Some(_), None) if base_is_variable => {
-            splice_hvar(&base_font, None, num_glyphs, &dirty_base_to_mini)?
-        }
+        (Some(_), None) if base_is_variable => splice_hvar(
+            &base_font,
+            None,
+            base_num_glyphs,
+            new_num_glyphs,
+            &dirty_base_to_mini,
+        )?,
         (None, None) => None,
-        // Mismatch (e.g. mini_font gained HVAR where base_font had none) — fall back cleanly.
         _ => return None,
+    };
+
+    // 4c. Rebuild post (v2.0) when new GIDs were appended.
+    let new_post = if did_append {
+        let base_post_raw = base_font.table_data(TAG_POST)?.as_bytes();
+        if base_post_raw.len() < 34 || read_u32_be(base_post_raw, 0)? != 0x0002_0000 {
+            return None;
+        }
+        let post_table = write_fonts::tables::post::Post::new_v2(
+            extended_glyph_order.iter().map(SmolStr::as_str),
+        );
+        let mut post_bytes = write_fonts::dump_table(&post_table).ok()?;
+        if post_bytes.len() < 34 {
+            return None;
+        }
+        // Preserve base post header fields (italicAngle..maxMemType1) verbatim.
+        post_bytes[4..32].copy_from_slice(&base_post_raw[4..32]);
+        Some(post_bytes)
+    } else {
+        None
     };
 
     // 5. Patch head (indexToLocFormat = 1, checkSumAdjustment = 0 for FontBuilder,
@@ -240,9 +334,6 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
         return None;
     }
     new_head[8..12].copy_from_slice(&0u32.to_be_bytes());
-    // Zero `created` (20..28) and `modified` (28..36) before FontBuilder computes
-    // head checksum + checkSumAdjustment so spliced TTFs stay deterministic without
-    // a redundant second full-TTF checksum pass.
     new_head[20..36].fill(0);
     new_head[50..52].copy_from_slice(&1u16.to_be_bytes());
     for (offset, is_max) in [(36usize, false), (38, false), (40, true), (42, true)] {
@@ -255,6 +346,7 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
     let new_maxp = merge_maxp(
         base_font.table_data(TAG_MAXP)?.as_bytes(),
         mini_font.table_data(TAG_MAXP)?.as_bytes(),
+        u16::try_from(new_num_glyphs).ok()?,
     )?;
 
     // 6. Assemble output TTF, copying all other tables verbatim.
@@ -271,8 +363,11 @@ pub fn splice_glyphs_into_ttf_with_gid_map(
     if let Some(hvar_bytes) = new_hvar {
         builder.add_raw(TAG_HVAR, hvar_bytes);
     }
+    if let Some(post_bytes) = new_post {
+        builder.add_raw(TAG_POST, post_bytes);
+    }
     builder.copy_missing_tables(base_font);
-    Some(builder.build())
+    Some((builder.build(), extended_glyph_order))
 }
 
 fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -415,20 +510,21 @@ fn remap_composite_glyf_record<'a>(
 fn splice_glyf_and_loca(
     base_font: &FontRef<'_>,
     mini_font: &FontRef<'_>,
-    num_glyphs: usize,
+    base_num_glyphs: usize,
+    new_num_glyphs: usize,
     dirty_base_to_mini: &HashMap<u16, u16>,
     mini_to_base_gid: &HashMap<u16, u16>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let base_glyf = base_font.table_data(TAG_GLYF)?.as_bytes();
     let mini_glyf = mini_font.table_data(TAG_GLYF)?.as_bytes();
-    let base_offsets = parse_loca_offsets(base_font, num_glyphs)?;
+    let base_offsets = parse_loca_offsets(base_font, base_num_glyphs)?;
     let mini_num_glyphs = mini_font.maxp().ok()?.num_glyphs() as usize;
     let mini_offsets = parse_loca_offsets(mini_font, mini_num_glyphs)?;
 
     let mut new_glyf = Vec::with_capacity(base_glyf.len() + 1024);
-    let mut new_loca = Vec::with_capacity((num_glyphs + 1) * 4);
+    let mut new_loca = Vec::with_capacity((new_num_glyphs + 1) * 4);
 
-    for gid in 0..num_glyphs {
+    for gid in 0..new_num_glyphs {
         let loca_off = u32::try_from(new_glyf.len()).ok()?;
         new_loca.extend_from_slice(&loca_off.to_be_bytes());
         if let Some(&mini_gid) = dirty_base_to_mini.get(&(gid as u16)) {
@@ -609,11 +705,12 @@ fn rewrite_gvar_glyph_data(
 fn splice_gvar(
     base_gvar_bytes: &[u8],
     mini_gvar_bytes: Option<&[u8]>,
-    num_glyphs: usize,
+    base_num_glyphs: usize,
+    new_num_glyphs: usize,
     dirty_base_to_mini: &HashMap<u16, u16>,
 ) -> Option<Vec<u8>> {
     let base = parse_gvar(base_gvar_bytes)?;
-    if base.glyph_offsets.len() != num_glyphs + 1 {
+    if base.glyph_offsets.len() != base_num_glyphs + 1 {
         return None;
     }
     let mini = match mini_gvar_bytes {
@@ -652,9 +749,9 @@ fn splice_gvar(
     };
 
     let mut new_data_array = Vec::with_capacity(base.data_array.len() + 1024);
-    let mut new_offsets: Vec<u32> = Vec::with_capacity(num_glyphs + 1);
+    let mut new_offsets: Vec<u32> = Vec::with_capacity(new_num_glyphs + 1);
 
-    for gid in 0..num_glyphs {
+    for gid in 0..new_num_glyphs {
         new_offsets.push(u32::try_from(new_data_array.len()).ok()?);
         if let Some(&mini_gid) = dirty_base_to_mini.get(&(gid as u16)) {
             if let Some(ref mini) = mini {
@@ -688,14 +785,14 @@ fn splice_gvar(
     new_offsets.push(u32::try_from(new_data_array.len()).ok()?);
 
     // Emit long-offset gvar (flags = 1):
-    // header (20) + offsets ((num_glyphs + 1) * 4) + sharedTuples + dataArray
-    let offsets_bytes_len = (num_glyphs + 1).checked_mul(4)?;
+    // header (20) + offsets ((new_num_glyphs + 1) * 4) + sharedTuples + dataArray
+    let offsets_bytes_len = (new_num_glyphs + 1).checked_mul(4)?;
     let shared_tuples_offset = 20usize.checked_add(offsets_bytes_len)?;
     let data_array_offset = shared_tuples_offset.checked_add(base.shared_tuples_raw.len())?;
     let axis_count_u16 = u16::try_from(base.axis_count).ok()?;
     let shared_tuple_count_u16 = u16::try_from(base.shared_tuple_count).ok()?;
     let shared_tuples_offset_u32 = u32::try_from(shared_tuples_offset).ok()?;
-    let num_glyphs_u16 = u16::try_from(num_glyphs).ok()?;
+    let num_glyphs_u16 = u16::try_from(new_num_glyphs).ok()?;
     let data_array_offset_u32 = u32::try_from(data_array_offset).ok()?;
 
     let mut out = Vec::with_capacity(data_array_offset.checked_add(new_data_array.len())?);
@@ -715,8 +812,12 @@ fn splice_gvar(
     Some(out)
 }
 
-fn merge_maxp(base_maxp: &[u8], mini_maxp: &[u8]) -> Option<Vec<u8>> {
+fn merge_maxp(base_maxp: &[u8], mini_maxp: &[u8], new_num_glyphs: u16) -> Option<Vec<u8>> {
     let mut out = base_maxp.to_vec();
+    if out.len() < 6 {
+        return None;
+    }
+    out[4..6].copy_from_slice(&new_num_glyphs.to_be_bytes());
     if out.len() >= 32 && mini_maxp.len() >= 32 {
         // Version 1.0 TrueType maxp: update maxPoints (6), maxContours (8),
         // maxCompositePoints (10), maxCompositeContours (12),
@@ -799,7 +900,8 @@ fn hvar_deltas_equal(a: &[(VariationRegion, i32)], b: &[(VariationRegion, i32)])
 fn splice_hvar(
     base_font: &FontRef<'_>,
     mini_font: Option<&FontRef<'_>>,
-    num_glyphs: usize,
+    base_num_glyphs: usize,
+    new_num_glyphs: usize,
     dirty_base_to_mini: &HashMap<u16, u16>,
 ) -> Option<Option<Vec<u8>>> {
     let base_hvar = base_font.hvar().ok()?;
@@ -829,23 +931,24 @@ fn splice_hvar(
         None => None,
     };
 
-    // Fast path (CW-59): if every dirty glyph's advance-width variation deltas in
-    // `mini_font` match `base_font` identically (e.g. contour/node drag without
-    // changing advance widths), skip rebuilding the entire ItemVariationStore
-    // and let `copy_missing_tables(base_font)` copy `HVAR` verbatim.
+    // Fast path (CW-59): if no GIDs were appended AND every dirty glyph's
+    // advance-width variation deltas match `base_font`, skip rebuilding HVAR.
     let mut dirty_deltas: HashMap<u16, Vec<(VariationRegion, i32)>> =
         HashMap::with_capacity(dirty_base_to_mini.len());
-    let mut any_delta_changed = false;
+    let mut any_delta_changed = new_num_glyphs > base_num_glyphs;
     for (&base_gid, &mini_gid) in dirty_base_to_mini {
-        let base_d = extract_hvar_advance_deltas(&base_hvar, &base_ivs, &base_regions, base_gid)?;
         let mini_d = match &mini_hvar_ctx {
             Some((mini_hvar, mini_ivs, mini_regions)) => {
                 extract_hvar_advance_deltas(mini_hvar, mini_ivs, mini_regions, mini_gid)?
             }
             None => Vec::new(),
         };
-        if !hvar_deltas_equal(&base_d, &mini_d) {
-            any_delta_changed = true;
+        if (base_gid as usize) < base_num_glyphs {
+            let base_d =
+                extract_hvar_advance_deltas(&base_hvar, &base_ivs, &base_regions, base_gid)?;
+            if !hvar_deltas_equal(&base_d, &mini_d) {
+                any_delta_changed = true;
+            }
         }
         dirty_deltas.insert(base_gid, mini_d);
     }
@@ -854,8 +957,8 @@ fn splice_hvar(
     }
 
     let mut builder = VariationStoreBuilder::new(axis_count);
-    let mut var_idxes = Vec::with_capacity(num_glyphs);
-    for gid in 0..num_glyphs {
+    let mut var_idxes = Vec::with_capacity(new_num_glyphs);
+    for gid in 0..new_num_glyphs {
         let gid16 = gid as u16;
         let deltas = if let Some(mini_d) = dirty_deltas.remove(&gid16) {
             mini_d
@@ -1062,7 +1165,7 @@ mod tests {
 
         let mut dirty = HashMap::new();
         dirty.insert(0u16, 0u16);
-        let spliced = splice_gvar(&base_gvar, Some(&mini_gvar), num_glyphs, &dirty)
+        let spliced = splice_gvar(&base_gvar, Some(&mini_gvar), num_glyphs, num_glyphs, &dirty)
             .expect("splice_gvar should succeed");
         let parsed = parse_gvar(&spliced).expect("spliced gvar should parse");
         let rec = &parsed.data_array[parsed.glyph_offsets[0]..parsed.glyph_offsets[1]];
