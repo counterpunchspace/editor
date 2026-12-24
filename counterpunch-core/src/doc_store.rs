@@ -870,13 +870,7 @@ impl GlyphSlot {
                     if let Some(fs) = fs_opt {
                         let prev_offset = crate::metrics::drawing_offset(layer);
                         layer.format_specific = fs;
-                        if prev_offset != 0.0
-                            && !layer
-                                .format_specific
-                                .contains_key(crate::metrics::DRAWING_OFFSET_FS_KEY)
-                        {
-                            crate::metrics::set_drawing_offset(layer, prev_offset);
-                        }
+                        crate::metrics::set_drawing_offset(layer, prev_offset);
                     }
                 }
             }
@@ -2085,6 +2079,8 @@ impl RustDoc {
                                 {
                                     crate::metrics::set_drawing_offset(&mut layer, off);
                                     t.json_flags |= FLAG_EMIT_EXPLICIT_OFFSET;
+                                } else {
+                                    crate::metrics::set_drawing_offset(&mut layer, 0.0);
                                 }
                                 if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
                                     g_mut.layers[layer_idx] = layer;
@@ -3462,13 +3458,16 @@ impl RustDoc {
                             if l == "layers" && f == "format_specific" =>
                         {
                             return t.glyph.layers.get(*li).is_some_and(|ly| {
-                                !babelfont::FormatSpecific::is_empty(&ly.format_specific)
+                                layer_public_fs_len(&ly.format_specific) > 0
                                     || (t.json_flags & FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC) != 0
                             });
                         }
                         [PathSeg::Key(l), PathSeg::Index(li), PathSeg::Key(f), PathSeg::Key(fk)]
                             if l == "layers" && f == "format_specific" =>
                         {
+                            if fk.as_str() == crate::metrics::DRAWING_OFFSET_FS_KEY {
+                                return false;
+                            }
                             return t
                                 .glyph
                                 .layers
@@ -3514,12 +3513,15 @@ impl RustDoc {
                             if l == "layers" && f == "format_specific" =>
                         {
                             let ly = t.glyph.layers.get(*li)?;
-                            if !babelfont::FormatSpecific::is_empty(&ly.format_specific)
+                            if layer_public_fs_len(&ly.format_specific) > 0
                                 || (t.json_flags & FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC) != 0
                             {
                                 return Some(
                                     ly.format_specific
                                         .iter()
+                                        .filter(|(k, _)| {
+                                            k.as_str() != crate::metrics::DRAWING_OFFSET_FS_KEY
+                                        })
                                         .map(|(k, _)| k.clone())
                                         .collect(),
                                 );
@@ -5054,14 +5056,17 @@ fn get_typed_glyph_path_json_string(
                     }
                 }
                 "format_specific" => {
-                    if babelfont::FormatSpecific::is_empty(&layer.format_specific) {
+                    if layer_public_fs_len(&layer.format_specific) == 0 {
                         if (t.json_flags & FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC) != 0 {
                             Some(Ok(Some("{}".to_string())))
                         } else {
                             Some(Ok(None))
                         }
                     } else {
-                        Some(to_json_string_presized(&layer.format_specific).map(Some))
+                        Some(
+                            to_json_string_presized(&FilteredLayerFsSer(&layer.format_specific))
+                                .map(Some),
+                        )
                     }
                 }
                 _ => None,
@@ -5304,13 +5309,13 @@ fn get_typed_layer_path(layer: &babelfont::Layer, flags: u8, sub: &[PathSeg]) ->
             step_owned(v, &rest[1..])
         }
         "format_specific" => {
-            if babelfont::FormatSpecific::is_empty(&layer.format_specific) {
+            if layer_public_fs_len(&layer.format_specific) == 0 {
                 if rest.is_empty() && (flags & FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC) != 0 {
                     return Some(Value::Object(Map::new()));
                 }
                 return None;
             }
-            let v = serde_json::to_value(&layer.format_specific).ok()?;
+            let v = serde_json::to_value(&FilteredLayerFsSer(&layer.format_specific)).ok()?;
             step_owned(v, rest)
         }
         _ => {
@@ -6078,13 +6083,7 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                                 t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
                                 let layer = &mut Arc::make_mut(&mut t.glyph).layers[*l];
                                 layer.format_specific = fs;
-                                if prev_offset != 0.0
-                                    && !layer
-                                        .format_specific
-                                        .contains_key(crate::metrics::DRAWING_OFFSET_FS_KEY)
-                                {
-                                    crate::metrics::set_drawing_offset(layer, prev_offset);
-                                }
+                                crate::metrics::set_drawing_offset(layer, prev_offset);
                                 return true;
                             }
                         }
@@ -6128,6 +6127,9 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                 [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f), PathSeg::Key(fk)]
                     if k == "layers" && f == "format_specific" =>
                 {
+                    if fk.as_str() == crate::metrics::DRAWING_OFFSET_FS_KEY {
+                        return false;
+                    }
                     if *l < t.glyph.layers.len() {
                         Arc::make_mut(&mut t.glyph).layers[*l]
                             .format_specific
@@ -6492,7 +6494,8 @@ fn delete_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg]) -> bool {
                 [PathSeg::Key(layers), PathSeg::Index(l), PathSeg::Key(fs), PathSeg::Key(k)]
                     if layers == "layers" && fs == "format_specific" =>
                 {
-                    if *l >= t.glyph.layers.len()
+                    if k.as_str() == crate::metrics::DRAWING_OFFSET_FS_KEY
+                        || *l >= t.glyph.layers.len()
                         || !t.glyph.layers[*l].format_specific.contains_key(k.as_str())
                     {
                         return false;
