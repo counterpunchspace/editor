@@ -1231,6 +1231,32 @@ export class FontCompilation {
             ) {
                 return Promise.resolve();
             }
+            const touchedGlyphSet = new Set<string>(changedGlyphs);
+            for (const rename of glyphRenames) {
+                if (
+                    rename &&
+                    typeof rename === 'object' &&
+                    typeof (rename as { oldName?: unknown }).oldName ===
+                        'string' &&
+                    (rename as { oldName: string }).oldName.length > 0
+                ) {
+                    touchedGlyphSet.add(
+                        (rename as { oldName: string }).oldName
+                    );
+                }
+                if (
+                    rename &&
+                    typeof rename === 'object' &&
+                    typeof (rename as { newName?: unknown }).newName ===
+                        'string' &&
+                    (rename as { newName: string }).newName.length > 0
+                ) {
+                    touchedGlyphSet.add(
+                        (rename as { newName: string }).newName
+                    );
+                }
+            }
+            const touchedGlyphs = [...touchedGlyphSet];
             const isGlyphOrderOnlyBatch =
                 changedGlyphs.length > 0 &&
                 glyphRenames.length === 0 &&
@@ -1253,11 +1279,24 @@ export class FontCompilation {
                     glyphRenames.length > 0 ||
                     !documentId ||
                     !documentId.startsWith('glyph:'));
+            const glyphTopologyOnly =
+                touchedGlyphs.length > 0 &&
+                nonGlyphChangeHints.every(
+                    (h) => h === 'top-level:glyphOrder' || h === 'cache-neutral'
+                ) &&
+                (glyphRenames.length > 0 ||
+                    isGlyphOrderOnlyBatch ||
+                    (metaChanged && !isPureGlyphOnlyBatch));
             return this.syncSharedFont({
-                changedGlyphs,
+                changedGlyphs: glyphTopologyOnly
+                    ? touchedGlyphs
+                    : changedGlyphs,
                 metaChanged,
                 invalidateLayoutClosure:
                     message.invalidateLayoutClosure === true,
+                ...(glyphTopologyOnly
+                    ? { glyphTopologyOnly: true }
+                    : undefined),
                 skipPublish: message.skipPublish === true
             }).then(() => {});
         }
@@ -1647,6 +1686,7 @@ export class FontCompilation {
         invalidateLayoutClosure?: boolean;
         clearOutlines?: boolean;
         clearLigatureOutlinesOnly?: boolean;
+        glyphTopologyOnly?: boolean;
         mergeIntoExisting?: boolean;
         skipSyncTracking?: boolean;
         skipPublish?: boolean;
@@ -1661,7 +1701,9 @@ export class FontCompilation {
             publishRustDocToSharedActiveFont(
                 handle,
                 mergeIntoExisting,
-                options?.metaChanged ? undefined : options?.changedGlyphs
+                options?.metaChanged && !options?.glyphTopologyOnly
+                    ? undefined
+                    : options?.changedGlyphs
             );
         }
         const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
@@ -1691,6 +1733,11 @@ export class FontCompilation {
                             ? {
                                   clearLigatureOutlinesOnly:
                                       options.clearLigatureOutlinesOnly
+                              }
+                            : undefined),
+                        ...(options?.glyphTopologyOnly !== undefined
+                            ? {
+                                  glyphTopologyOnly: options.glyphTopologyOnly
                               }
                             : undefined)
                     },

@@ -2055,7 +2055,8 @@ const handleSyncSharedFontMessage = typedWorkerHandler(
         metaChanged,
         invalidateLayoutClosure,
         clearOutlines,
-        clearLigatureOutlinesOnly
+        clearLigatureOutlinesOnly,
+        glyphTopologyOnly
     }) => {
         if (!isWasmInitialized()) {
             return { success: false, error: 'WASM not initialized' };
@@ -2067,19 +2068,22 @@ const handleSyncSharedFontMessage = typedWorkerHandler(
                 metaChanged: boolean,
                 invalidateLayoutClosure?: boolean,
                 clearOutlines?: boolean,
-                clearLigatureOutlinesOnly?: boolean
+                clearLigatureOutlinesOnly?: boolean,
+                glyphTopologyOnly?: boolean
             ) => string
         )(
             JSON.stringify(glyphsArr),
             Boolean(metaChanged),
             invalidateLayoutClosure !== false,
             clearOutlines !== false,
-            Boolean(clearLigatureOutlinesOnly)
+            Boolean(clearLigatureOutlinesOnly),
+            Boolean(glyphTopologyOnly)
         );
         const parsed = JSON.parse(raw);
         if (
             invalidateLayoutClosure !== false &&
-            (metaChanged || glyphsArr.length === 0)
+            (metaChanged || glyphsArr.length === 0) &&
+            parsed.layoutClosureCleared !== false
         ) {
             resetWorkerClosureSentinels('bump');
         } else {

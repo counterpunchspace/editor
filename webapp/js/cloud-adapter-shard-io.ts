@@ -1262,7 +1262,7 @@ export const cloudAdapterShardIoMethods = {
                             ? 0
                             : frame.payload.byteLength;
                         if (byteLength > 0)
-                            result.set(frame.shardId, frame.payload.slice());
+                            result.set(frame.shardId, frame.payload);
                         else missingShards?.add(frame.shardId);
                         await recordPackShardProgress(
                             frame.shardId,

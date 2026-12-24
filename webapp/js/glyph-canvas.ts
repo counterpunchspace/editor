@@ -1690,6 +1690,7 @@ class GlyphCanvas {
         [string, unknown, unknown, unknown, boolean]
     > | null = null;
     _lastCompiledSubsetKey: string | null = null;
+    _lastCompiledTopologyVersion: number | null = null;
     private _lastPropertyPanelSignature: string | null = null;
     _suppressCursorMovedPropertyPanelUpdate = false;
     private handleQaCorpusReady = (): void => {
@@ -4346,6 +4347,7 @@ class GlyphCanvas {
         this.initialFontLoaded = false;
         this._lastCompiledAxesSignature = null;
         this._lastCompiledSubsetKey = null;
+        this._lastCompiledTopologyVersion = null;
         this._lastPropertyPanelSignature = null;
         this.glyphSelectionSequence++;
         this.textChangeLastSubsetKey = '';
@@ -13230,13 +13232,35 @@ function setupFontLoadingListener() {
                         currentSubsetKey !== null &&
                         gc._lastCompiledSubsetKey === currentSubsetKey;
                     gc._lastCompiledSubsetKey = currentSubsetKey;
+                    const currentTopologyVersion =
+                        typeof fontManager.currentFont?.fontModel
+                            ?.topologyVersion === 'number'
+                            ? fontManager.currentFont.fontModel.topologyVersion
+                            : null;
+                    const topologyVersionUnchanged =
+                        currentTopologyVersion !== null &&
+                        gc._lastCompiledTopologyVersion ===
+                            currentTopologyVersion;
+                    gc._lastCompiledTopologyVersion = currentTopologyVersion;
+                    const sameCompiledBytes = (() => {
+                        const prev = gc.fontBytes;
+                        if (!prev) return false;
+                        if (prev === fontBytesArray) return true;
+                        if (prev.byteLength !== fontBytesArray.byteLength)
+                            return false;
+                        for (let i = 0; i < prev.byteLength; i++) {
+                            if (prev[i] !== fontBytesArray[i]) return false;
+                        }
+                        return true;
+                    })();
                     const setFontSpanId = timelineSpanStart(
                         'canvas.editingFontCompiled.setFont'
                     );
                     // PM-39: Steady-state full compiles with unchanged axes can
                     // swap HarfBuzz bytes synchronously without awaiting
                     // setFont() or re-parsing the TTF `post` table when the
-                    // subset is unchanged.
+                    // compiled TTF is unchanged or the subset & glyph order did
+                    // not change.
                     if (
                         gc.initialFontLoaded &&
                         skipAxesUIUpdate &&
@@ -13246,9 +13270,12 @@ function setupFontLoadingListener() {
                         gc.textChangeLastSubsetKey = '';
                         swapCompiledFontBytes(fontBytesArray, {
                             skipRebuildNameToGid:
-                                glyphLocalCompile &&
-                                subsetKeyUnchanged &&
-                                gc.textRunEditor.editingFontNameToGid.size > 0
+                                gc.textRunEditor.editingFontNameToGid.size >
+                                    0 &&
+                                (sameCompiledBytes ||
+                                    (subsetKeyUnchanged &&
+                                        (glyphLocalCompile ||
+                                            topologyVersionUnchanged)))
                         });
                     } else {
                         await window.glyphCanvas.setFont(

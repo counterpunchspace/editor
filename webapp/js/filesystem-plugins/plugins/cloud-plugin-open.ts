@@ -13,7 +13,12 @@ import { fetchCloudDocumentStateWithLogId } from '../../cloud-adapter-bootstrap'
 import { beginLoadingCursor, endLoadingCursor } from '../../loading-cursor';
 import { readUrlState } from '../../url-state';
 import { ensureRustKernelReady } from '../../rust-kernel';
-import { isRustDocReady } from '../../rust-doc-store';
+import {
+    getRustDocBackend,
+    getRustDocHandle,
+    isRustDocReady
+} from '../../rust-doc-store';
+import type * as Y from '../../rust-yrs';
 import { CloudAdapter } from '../../cloud-adapter';
 import type { FontModelReadyDetail } from '../../change-bridge-init';
 import {
@@ -87,9 +92,31 @@ export type OpenAssetState =
           cancel: () => void;
       };
 
+type PredecodedEncodedShard = EncodedShard & {
+    predecodedDoc?: Y.Doc;
+};
+
+function destroyPredecodedShardDocs(
+    shards: Iterable<PredecodedEncodedShard> | null | undefined
+): void {
+    if (!shards) {
+        return;
+    }
+    for (const shard of shards) {
+        if (shard.predecodedDoc) {
+            try {
+                shard.predecodedDoc.destroy();
+            } catch {
+                // Best-effort cleanup
+            }
+            shard.predecodedDoc = undefined;
+        }
+    }
+}
+
 type CloudBootstrapWindow = Window & {
     __cloudOpenError?: string;
-    __pendingCloudBridgeBootstrapDocuments?: EncodedShard[];
+    __pendingCloudBridgeBootstrapDocuments?: PredecodedEncodedShard[];
     __skipCloudBridgeRebindMerge?: boolean;
     __pendingSparseSession?: boolean;
     __pendingSparseWorkingGlyphIds?: string[];
@@ -490,7 +517,7 @@ export const cloudPluginOpenMethods = {
             assetId,
             websiteBaseUrl: this._websiteBaseUrl
         });
-        let hydratedShards: EncodedShard[] | null = null;
+        let hydratedShards: PredecodedEncodedShard[] | null = null;
         let hydratedFontJson: Record<string, unknown> | null = null;
         let openedFromShards = false;
         let sparseWorkingGlyphIds: string[] = [];
@@ -543,6 +570,8 @@ export const cloudPluginOpenMethods = {
                             documentSet.applyRemoteUpdate(documentId, bytes);
                         }
                     };
+                    let transferredNonGlyphDocs = false;
+                    let transferredDepsDoc = false;
                     try {
                         const depsBytes = coreAndDeps.get(
                             FONT_DEPS_DOCUMENT_ID
@@ -716,34 +745,61 @@ export const cloudPluginOpenMethods = {
                                   };
                         const toShards = (
                             entries: Iterable<readonly [string, Uint8Array]>,
-                            requireNonEmpty = false
-                        ): EncodedShard[] =>
+                            requireNonEmpty = false,
+                            docForId?: (id: string) => Y.Doc | undefined
+                        ): PredecodedEncodedShard[] =>
                             [...entries]
                                 .filter(
                                     ([, bytes]) =>
                                         !requireNonEmpty || bytes?.byteLength
                                 )
-                                .map(([documentId, bytes]) => ({
-                                    documentId,
-                                    bytes
-                                }));
+                                .map(([documentId, bytes]) => {
+                                    const predecodedDoc =
+                                        docForId?.(documentId);
+                                    return predecodedDoc
+                                        ? { documentId, bytes, predecodedDoc }
+                                        : { documentId, bytes };
+                                });
+                        transferredDepsDoc = Boolean(depsBytes?.byteLength);
                         hydratedShards = [
-                            ...toShards(coreEntries),
-                            ...toShards(layoutBytes, true),
+                            ...toShards(coreEntries, false, (id) =>
+                                id === FONT_CORE_DOCUMENT_ID
+                                    ? documentSet.coreDoc
+                                    : id === FONT_DEPS_DOCUMENT_ID &&
+                                        transferredDepsDoc
+                                      ? documentSet.depsDoc
+                                      : undefined
+                            ),
+                            ...toShards(layoutBytes, true, (id) =>
+                                documentSet.layoutDocs.get(id)
+                            ),
                             ...toShards(glyphBytes)
                         ];
+                        transferredNonGlyphDocs = true;
                     } finally {
-                        documentSet.destroy();
+                        if (transferredNonGlyphDocs) {
+                            if (!transferredDepsDoc) {
+                                documentSet.depsDoc.destroy();
+                            }
+                            for (const doc of documentSet.glyphDocs.values()) {
+                                doc.destroy();
+                            }
+                            documentSet.glyphDocs.clear();
+                            documentSet.layoutDocs.clear();
+                        } else {
+                            documentSet.destroy();
+                        }
                         hydrator.disconnect();
                     }
                     if (isSuperseded()) {
+                        destroyPredecodedShardDocs(hydratedShards);
                         return;
                     }
 
                     // Fail closed: HTTP hydrate either produced shards or threw. Never
                     // fall back to an unbounded full-room WebSocket bootstrap.
                     const openedShards = (hydratedShards ||
-                        []) as EncodedShard[];
+                        []) as PredecodedEncodedShard[];
                     // The sha256 of each room that stays connected (core, deps, the
                     // layout rooms; not the many glyphs): when it is the room's
                     // checkpoint as stored, its socket tells the room so and is not sent
@@ -761,6 +817,7 @@ export const cloudPluginOpenMethods = {
                         })
                     );
                     if (isSuperseded()) {
+                        destroyPredecodedShardDocs(openedShards);
                         return;
                     }
                     if (openedShards.length > 0 && hydratedFontJson) {
@@ -769,7 +826,12 @@ export const cloudPluginOpenMethods = {
                             completed: session.total,
                             total: session.total
                         });
-                        validateCloudExportForFontOpen(hydratedFontJson);
+                        try {
+                            validateCloudExportForFontOpen(hydratedFontJson);
+                        } catch (error) {
+                            destroyPredecodedShardDocs(openedShards);
+                            throw error;
+                        }
 
                         this._disconnectCurrent({ preserveOpeningState: true });
                         syncGenerationRef();
@@ -790,6 +852,7 @@ export const cloudPluginOpenMethods = {
                                 sparseWorkingGlyphIds;
                         }
                         const clearPendingBootstrapGlobals = (): void => {
+                            destroyPredecodedShardDocs(openedShards);
                             if (
                                 bootstrapWin.__pendingCloudBridgeBootstrapDocuments &&
                                 bootstrapWin.__pendingCloudBridgeBootstrapDocuments !==
@@ -913,9 +976,43 @@ export const cloudPluginOpenMethods = {
                                                 window.fontManager?.currentFont
                                                     ?.babelfontData;
                                             if (hydratedLiveJson) {
-                                                validateCloudExportForFontOpen(
-                                                    hydratedLiveJson
-                                                );
+                                                const rustHandle =
+                                                    getRustDocHandle(
+                                                        hydratedLiveJson
+                                                    );
+                                                const rustBackend =
+                                                    rustHandle !== null &&
+                                                    isRustDocReady()
+                                                        ? (getRustDocBackend() as {
+                                                              doc_validate_cloud_export?: (
+                                                                  handle: number
+                                                              ) => void;
+                                                          })
+                                                        : null;
+                                                if (
+                                                    rustHandle !== null &&
+                                                    typeof rustBackend?.doc_validate_cloud_export ===
+                                                        'function'
+                                                ) {
+                                                    try {
+                                                        rustBackend.doc_validate_cloud_export(
+                                                            rustHandle
+                                                        );
+                                                    } catch (error) {
+                                                        const message =
+                                                            error instanceof
+                                                            Error
+                                                                ? error.message
+                                                                : String(error);
+                                                        throw new TypeError(
+                                                            message
+                                                        );
+                                                    }
+                                                } else {
+                                                    validateCloudExportForFontOpen(
+                                                        hydratedLiveJson
+                                                    );
+                                                }
                                             }
                                         }
                                         if (

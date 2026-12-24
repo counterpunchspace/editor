@@ -1323,10 +1323,10 @@ export type HistoryReplaySessionState =
 
 export class PatchSyncEngine {
     /** Font-core Yjs document (non-glyph fields + glyphOrder). */
-    readonly yDoc: Y.Doc;
-    readonly depsDoc: Y.Doc;
+    yDoc: Y.Doc;
+    depsDoc: Y.Doc;
     /** Root font map inside the core Y.Doc */
-    readonly fontMap: Y.Map<unknown>;
+    fontMap: Y.Map<unknown>;
     /**
      * Unified glyph shard residency map: each resident glyph shard is either
      * `live` (decoded Y.Doc) or `dormant` (compact encoded Uint8Array), never
@@ -1925,11 +1925,28 @@ export class PatchSyncEngine {
         };
         this._bindDocUpdates(this.yDoc, FONT_CORE_DOCUMENT_ID);
         this._bindDocUpdates(this.depsDoc, FONT_DEPS_DOCUMENT_ID);
+        this._bindCoreLayoutWatcher(this.yDoc);
+        this._unbindBurstFinalize = this._editBursts.onFinalize((burst) => {
+            this._liveBurstDrawings.delete(burst.key);
+            this._cloudHold.flushBurst(burst.key);
+            return this.waitForPendingCloudCommits();
+        });
+        if (typeof window !== 'undefined' && window.addEventListener) {
+            // A tab that closes must not take a held burst with it.
+            this._pageHideHandler = () => {
+                void this._editBursts.finalizeAll();
+                this._cloudHold.flushAll();
+            };
+            window.addEventListener('pagehide', this._pageHideHandler);
+        }
+    }
+    private _isLocalEditOrigin: (origin: unknown) => boolean = () => false;
+    private _bindCoreLayoutWatcher(coreDoc: Y.Doc): void {
         // CT-138 / PM-300: Hoist both YrsMap wrappers once and fast-guard on
         // their live scalar contents so steady-state font-core updates do not
         // allocate fresh YrsMap wrappers or JSON.stringify unchanged layout metadata.
-        const layoutMap = this.yDoc.getMap(LAYOUT_MAP_KEY);
-        const movedFromMap = this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY);
+        const layoutMap = coreDoc.getMap(LAYOUT_MAP_KEY);
+        const movedFromMap = coreDoc.getMap(LAYOUT_MOVED_FROM_KEY);
         let lastLayoutSize = -1;
         let lastLayoutVersion: unknown;
         let lastCatalogBuckets: unknown;
@@ -1938,7 +1955,7 @@ export class PatchSyncEngine {
         let lastKerningBase: unknown;
         let lastMovedFromSize = -1;
         let lastMovedFromKey = '';
-        this.yDoc.on('update', () => {
+        coreDoc.on('update', () => {
             const nextLayoutSize = layoutMap.size;
             const nextMovedFromSize = movedFromMap.size;
             if (
@@ -2011,21 +2028,67 @@ export class PatchSyncEngine {
                     listener(after);
             }
         });
-        this._unbindBurstFinalize = this._editBursts.onFinalize((burst) => {
-            this._liveBurstDrawings.delete(burst.key);
-            this._cloudHold.flushBurst(burst.key);
-            return this.waitForPendingCloudCommits();
-        });
-        if (typeof window !== 'undefined' && window.addEventListener) {
-            // A tab that closes must not take a held burst with it.
-            this._pageHideHandler = () => {
-                void this._editBursts.finalizeAll();
-                this._cloudHold.flushAll();
-            };
-            window.addEventListener('pagehide', this._pageHideHandler);
-        }
     }
-    private _isLocalEditOrigin: (origin: unknown) => boolean = () => false;
+    private _tryAdoptPredecodedShardDoc(
+        shard: EncodedShard & { predecodedDoc?: Y.Doc }
+    ): Y.Doc | null {
+        const predecoded = shard.predecodedDoc;
+        if (!predecoded) return null;
+        shard.predecodedDoc = undefined;
+        if (
+            shard.documentId === FONT_CORE_DOCUMENT_ID &&
+            !this._stateLoadedDocumentIds.has(FONT_CORE_DOCUMENT_ID) &&
+            this.fontMap.size === 0
+        ) {
+            this._docUpdateUnsubById.get(FONT_CORE_DOCUMENT_ID)?.();
+            this._docUpdateUnsubById.delete(FONT_CORE_DOCUMENT_ID);
+            this._deleteEncodedDocCache(this.yDoc);
+            this.yDoc.destroy();
+            this.yDoc = predecoded;
+            this.fontMap = predecoded.getMap('font');
+            this._roomLayoutCache = undefined;
+            this._bindDocUpdates(this.yDoc, FONT_CORE_DOCUMENT_ID);
+            this._bindCoreLayoutWatcher(this.yDoc);
+            const after = this.roomLayout;
+            const key = JSON.stringify(after);
+            if (key !== this._notifiedRoomLayoutKey) {
+                this._notifiedRoomLayoutKey = key;
+                for (const listener of [...this._roomLayoutListeners])
+                    listener(after);
+            }
+            return this.yDoc;
+        }
+        if (
+            shard.documentId === FONT_DEPS_DOCUMENT_ID &&
+            !this._stateLoadedDocumentIds.has(FONT_DEPS_DOCUMENT_ID) &&
+            this.depsDoc.getMap('deps').size === 0
+        ) {
+            this._docUpdateUnsubById.get(FONT_DEPS_DOCUMENT_ID)?.();
+            this._docUpdateUnsubById.delete(FONT_DEPS_DOCUMENT_ID);
+            this._deleteEncodedDocCache(this.depsDoc);
+            this.depsDoc.destroy();
+            this.depsDoc = predecoded;
+            this.depsDoc.on('update', () => {
+                this._depsVersion += 1;
+            });
+            this._bindDocUpdates(this.depsDoc, FONT_DEPS_DOCUMENT_ID);
+            this._depsVersion += 1;
+            return this.depsDoc;
+        }
+        if (
+            isLayoutDocumentId(shard.documentId) &&
+            !this._layoutDocs.has(shard.documentId)
+        ) {
+            this._assertDocumentIdWritable(shard.documentId);
+            this._layoutDocs.set(shard.documentId, predecoded);
+            this._allocateResidencyToken(shard.documentId);
+            this._bindDocUpdates(predecoded, shard.documentId);
+            this._noteDocumentLoaded(shard.documentId);
+            return predecoded;
+        }
+        predecoded.destroy();
+        return null;
+    }
     private _deleteEncodedDocCache(doc: Y.Doc): void {
         const existing = this._encodedDocCache.get(doc);
         if (existing) {
@@ -7254,14 +7317,21 @@ export class PatchSyncEngine {
                 ? shard.documentId.slice('glyph:'.length)
                 : '';
             const wasAbsent = isGlyph && !this._glyphShards.has(glyphId);
-            const doc = this._docForShard(shard);
-            applyUpdateWithIntegrity(
-                doc,
-                shard.bytes,
-                shard.documentId,
-                SYSTEM_REMOTE_ORIGIN,
-                this._brokenScope
-            );
+            const adopted = !isGlyph
+                ? this._tryAdoptPredecodedShardDoc(
+                      shard as EncodedShard & { predecodedDoc?: Y.Doc }
+                  )
+                : null;
+            const doc = adopted ?? this._docForShard(shard);
+            if (!adopted) {
+                applyUpdateWithIntegrity(
+                    doc,
+                    shard.bytes,
+                    shard.documentId,
+                    SYSTEM_REMOTE_ORIGIN,
+                    this._brokenScope
+                );
+            }
             if (cacheFresh && wasAbsent && shard.bytes.byteLength > 0) {
                 this._setEncodedDocCache(doc, shard.bytes);
             }
@@ -7474,7 +7544,13 @@ export class PatchSyncEngine {
                                 this._invalidateFontJsonGlyphIndex();
                                 this._noteGlyphModelRebuilt(null);
                             }
-                            this._canonicalizeFullStateRawFontJson();
+                            if (
+                                otherGlyphShards.length > 0 ||
+                                fallbackShards.length > 0 ||
+                                hadExternalHolderCollision
+                            ) {
+                                this._canonicalizeFullStateRawFontJson();
+                            }
                             if (
                                 otherGlyphShards.length > 0 ||
                                 fallbackShards.length > 0

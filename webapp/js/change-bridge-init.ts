@@ -2553,7 +2553,7 @@ export async function handleCommittedChangeRefresh(
         ((changeSource, editType) =>
             requestCommittedEditingFontCompile(changeSource, editType, {
                 triggerNow: !deferIntermediateUndoBurstCompile,
-                skipDeferredFull: origin === 'remote' || isUndoRedoPacket,
+                skipDeferredFull: true,
                 waitForCompletion: origin === 'remote'
             }));
     const localCompileContext =
@@ -2671,10 +2671,7 @@ export async function handleCommittedChangeRefresh(
             selectedDrawing?.is_background === true ||
             (selectedDrawingId?.startsWith('background-') ?? false);
         const canParallelizeNonExact =
-            isUndoRedoPacket ||
-            (!isRemote &&
-                !requiresBackgroundDrawingRefresh &&
-                workerSyncAllowsPipeline);
+            isUndoRedoPacket || (!isRemote && workerSyncAllowsPipeline);
         const earlyCompilePromise: Promise<void> | null =
             !isBackgroundOnlyCommit &&
             canPipelineCompile &&
@@ -2743,7 +2740,7 @@ export async function handleCommittedChangeRefresh(
             !requiresBackgroundDrawingRefresh &&
             !committedEntriesTouchAxes(entries) &&
             !entriesTouchMasterLocationOrTopology(entries) &&
-            ((!isRemote && isUndoRedoPacket) ||
+            (!isRemote ||
                 selectedDrawing?.isAutomaticAlignedDrawing?.() !== true);
         let refreshOptions: Parameters<
             typeof refreshCanvasFromCommittedModelSync
@@ -2804,11 +2801,11 @@ export async function handleCommittedChangeRefresh(
                         .deferAdvanceRefreshUntilCommittedCanvas,
                 skipLayerDataFetch:
                     !window.glyphCanvas?.outlineEditor?.active ||
+                    isOutlineUnaffectedCommit ||
+                    isUnrelatedGlyphOnlyCommit ||
                     (!requiresBackgroundDrawingRefresh &&
                         (localUndoRedoVisualSync!.skipLayerDataFetch ||
-                            isOutlineUnaffectedCommit ||
-                            isDirectLocalOutlineCommit)) ||
-                    isUnrelatedGlyphOnlyCommit,
+                            isDirectLocalOutlineCommit)),
                 preferExactDrawingDataRefresh: canPreferExactVisualRefresh,
                 ...(includeLiveAdvanceDeltas ? { liveAdvanceDeltas } : {})
             };
@@ -3705,6 +3702,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         glyphRenames: Array<{ oldName: string; newName: string }>;
         invalidateLayoutClosure: boolean;
         metaChanged: boolean;
+        hasNonTopologyGlyphEntry: boolean;
         allLocal: boolean;
         microtaskScheduled: boolean;
         completionPromise: Promise<void>;
@@ -3715,6 +3713,27 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         PendingUnifiedWorkerBatch
     >();
     activePendingUnifiedWorkerBatches = pendingUnifiedWorkerBatches;
+    const isPureGlyphCatalogTopologyEntry = (
+        entry: ChangeLogEntry
+    ): boolean => {
+        const path = typeof entry.path === 'string' ? entry.path : '';
+        if (!path) return false;
+        if (
+            path === 'glyphOrder' ||
+            path.startsWith('glyphOrder.') ||
+            path === FONT_DEPS_ENTRY_PATH ||
+            path.startsWith('glyphCatalog.') ||
+            isGlyphRevisionPath(path)
+        ) {
+            return true;
+        }
+        const segments = getPathSegments(path);
+        return (
+            segments.length === 2 &&
+            segments[0] === 'glyphs' &&
+            (entry.op === 'add' || entry.op === 'remove')
+        );
+    };
     const emitWorkerYjsUpdate = (params: {
         update: Uint8Array;
         changedGlyphs: string[];
@@ -3724,6 +3743,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         invalidateLayoutClosure: boolean;
         documentId?: string;
         skipRestingCheck: boolean;
+        glyphTopologyOnly?: boolean;
     }): Promise<void> => {
         const workerUpdateOptions = {
             invalidateLayoutClosure: params.invalidateLayoutClosure,
@@ -3737,6 +3757,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             documentId: params.documentId,
             ...(params.skipRestingCheck
                 ? { skipRestingCheck: true }
+                : undefined),
+            ...(params.glyphTopologyOnly
+                ? { glyphTopologyOnly: true }
                 : undefined)
         };
         const forwarded =
@@ -3824,6 +3847,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             batch.metaChanged && !isGlyphOrderOnlyBatch
                 ? undefined
                 : (batch.lastGlyphDocumentId ?? batch.lastDocumentId);
+        const glyphTopologyOnly =
+            isGlyphOrderOnlyBatch && !batch.hasNonTopologyGlyphEntry;
         const tracked = emitWorkerYjsUpdate({
             update: batch.lastUpdate,
             changedGlyphs: Array.from(batch.changedGlyphs),
@@ -3832,7 +3857,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             glyphRenames: batch.glyphRenames,
             invalidateLayoutClosure: batch.invalidateLayoutClosure,
             documentId: effectiveDocumentId,
-            skipRestingCheck: batch.allLocal
+            skipRestingCheck: batch.allLocal,
+            ...(glyphTopologyOnly ? { glyphTopologyOnly: true } : undefined)
         });
         batch.resolveCompletion(tracked);
         return tracked;
@@ -3865,6 +3891,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 glyphRenames: [],
                 invalidateLayoutClosure: false,
                 metaChanged: false,
+                hasNonTopologyGlyphEntry: false,
                 allLocal: true,
                 microtaskScheduled: false,
                 completionPromise,
@@ -3887,12 +3914,31 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             }
             if (options?.renameBatch === 'last') {
                 if (isSharedMemoryUnified) {
-                    const changedGlyphs = deriveGlyphNamesFromPaths(
-                        changeLogEntries.map((e) => e.path).filter(Boolean)
-                    );
                     const glyphRenames = changeLogEntries.flatMap(
-                        (entry) => entry.glyphRenames
+                        (entry) => entry.glyphRenames ?? []
                     );
+                    const changedGlyphSet = new Set(
+                        deriveGlyphNamesFromPaths(
+                            changeLogEntries.map((e) => e.path).filter(Boolean)
+                        )
+                    );
+                    for (const rename of glyphRenames) {
+                        if (rename?.oldName)
+                            changedGlyphSet.add(rename.oldName);
+                        if (rename?.newName)
+                            changedGlyphSet.add(rename.newName);
+                    }
+                    const changedGlyphs = Array.from(changedGlyphSet);
+                    const renameNonGlyphHints =
+                        collectNonGlyphChangeHints(changeLogEntries);
+                    const glyphTopologyOnly =
+                        glyphRenames.length > 0 &&
+                        renameNonGlyphHints.every(
+                            (h) =>
+                                h === 'top-level:glyphOrder' ||
+                                h === 'top-level:glyphCatalog' ||
+                                h === 'cache-neutral'
+                        );
                     latestWorkerForward = emitWorkerYjsUpdate({
                         update,
                         changedGlyphs,
@@ -3901,7 +3947,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                         glyphRenames,
                         invalidateLayoutClosure: true,
                         documentId: undefined,
-                        skipRestingCheck: options?.origin === 'local'
+                        skipRestingCheck: options?.origin === 'local',
+                        ...(glyphTopologyOnly
+                            ? { glyphTopologyOnly: true }
+                            : undefined)
                     });
                 } else {
                     const reseeded =
@@ -3922,7 +3971,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                             false
                         );
                 }
-                window.fontManager?.bumpSparseTopologyVersion?.();
+                if (bridge.hasSparseWorkingSet?.() === true)
+                    window.fontManager?.bumpSparseTopologyVersion?.();
                 return;
             }
             // PM-263 / PM-294 / PM-312: In shared-memory unified mode,
@@ -4004,6 +4054,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 ) ||
                 changeLogEntries.some((e) => e.path === FONT_DEPS_ENTRY_PATH);
             if (
+                bridge.hasSparseWorkingSet?.() === true &&
                 shouldBumpSparseTopologyVersionForWorkerUpdate({
                     bridge,
                     documentId,
@@ -4051,6 +4102,12 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 if (!isCacheNeutralShard) {
                     for (const hint of nonGlyphChangeHints)
                         batch.nonGlyphChangeHints.add(hint);
+                    if (
+                        changeLogEntries.length > 0 &&
+                        !changeLogEntries.every(isPureGlyphCatalogTopologyEntry)
+                    ) {
+                        batch.hasNonTopologyGlyphEntry = true;
+                    }
                 }
                 for (const target of drawingTargets) {
                     batch.drawingTargets.set(
@@ -4109,15 +4166,43 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 }
                 return;
             }
+            const singleShardChangedGlyphs =
+                glyphRenames.length > 0
+                    ? Array.from(
+                          new Set([
+                              ...changedGlyphs,
+                              ...glyphRenames.flatMap((r) =>
+                                  r
+                                      ? [r.oldName, r.newName].filter(Boolean)
+                                      : []
+                              )
+                          ])
+                      )
+                    : changedGlyphs;
+            const singleShardGlyphTopologyOnly =
+                singleShardChangedGlyphs.length > 0 &&
+                !invalidateLayoutClosure &&
+                nonGlyphChangeHints.length > 0 &&
+                nonGlyphChangeHints.every(
+                    (h) =>
+                        h === 'top-level:glyphOrder' ||
+                        h === 'top-level:glyphCatalog' ||
+                        h === 'cache-neutral'
+                ) &&
+                changeLogEntries.length > 0 &&
+                changeLogEntries.every(isPureGlyphCatalogTopologyEntry);
             latestWorkerForward = emitWorkerYjsUpdate({
                 update,
-                changedGlyphs,
+                changedGlyphs: singleShardChangedGlyphs,
                 nonGlyphChangeHints,
                 drawingTargets,
                 glyphRenames,
                 invalidateLayoutClosure,
                 documentId,
-                skipRestingCheck: options?.origin === 'local'
+                skipRestingCheck: options?.origin === 'local',
+                ...(singleShardGlyphTopologyOnly
+                    ? { glyphTopologyOnly: true }
+                    : undefined)
             });
         }
     );

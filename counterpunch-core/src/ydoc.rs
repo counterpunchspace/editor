@@ -2649,13 +2649,23 @@ fn parse_shapes_from_ymap_typed<T: ReadTxn>(
         .map_err(|e| format!("Failed to parse geometryTopology: {e}"))?;
     let positions_map = match layer_map.get(txn, crate::drawing_geometry::DRAWING_NODE_POSITIONS_KEY)
     {
-        Some(Value::YMap(m)) => Some(m),
-        None => None,
+        Some(Value::YMap(m)) => m,
+        None => {
+            return Err(format!(
+                "{} must be a Y.Map.",
+                crate::drawing_geometry::DRAWING_NODE_POSITIONS_KEY
+            ));
+        }
         Some(_) => return Err("nodePositionsById is not a map".to_string()),
     };
     let shape_data_map = match layer_map.get(txn, crate::drawing_geometry::DRAWING_SHAPE_DATA_KEY) {
-        Some(Value::YMap(m)) => Some(m),
-        None => None,
+        Some(Value::YMap(m)) => m,
+        None => {
+            return Err(format!(
+                "{} must be a Y.Map.",
+                crate::drawing_geometry::DRAWING_SHAPE_DATA_KEY
+            ));
+        }
         Some(_) => return Err("shapeDataById is not a map".to_string()),
     };
 
@@ -2676,28 +2686,27 @@ fn parse_shapes_from_ymap_typed<T: ReadTxn>(
                 }
                 let mut path_fs = babelfont::FormatSpecific::default();
                 let mut node_fs_map: Option<JsonMap<String, JsonValue>> = None;
-                if let Some(ref sd_map) = shape_data_map {
-                    if let Some(entry_val) = sd_map.get(txn, id.as_str()) {
-                        let entry_json = yval_to_json(txn, entry_val);
-                        let Some(mut obj) = entry_json.as_object().cloned() else {
-                            return Ok(None);
-                        };
-                        if let Some(JsonValue::Object(nfs)) = obj.remove("_nodeFormatSpecific") {
-                            node_fs_map = Some(nfs);
+                let Some(entry_val) = shape_data_map.get(txn, id.as_str()) else {
+                    return Err(format!("Missing data for path {id}."));
+                };
+                let entry_json = yval_to_json(txn, entry_val);
+                let Some(mut obj) = entry_json.as_object().cloned() else {
+                    return Ok(None);
+                };
+                if let Some(JsonValue::Object(nfs)) = obj.remove("_nodeFormatSpecific") {
+                    node_fs_map = Some(nfs);
+                }
+                if let Some(fs_val) = obj.remove("format_specific") {
+                    if let JsonValue::Object(fso) = fs_val {
+                        for (fk, fv) in fso {
+                            path_fs.insert(fk, fv);
                         }
-                        if let Some(fs_val) = obj.remove("format_specific") {
-                            if let JsonValue::Object(fso) = fs_val {
-                                for (fk, fv) in fso {
-                                    path_fs.insert(fk, fv);
-                                }
-                            } else {
-                                return Ok(None);
-                            }
-                        }
-                        if !obj.is_empty() {
-                            return Ok(None);
-                        }
+                    } else {
+                        return Ok(None);
                     }
+                }
+                if !obj.is_empty() {
+                    return Ok(None);
                 }
                 let mut nodes = Vec::with_capacity(n.len());
                 for ((node_id, nt_str), smooth) in
@@ -2708,8 +2717,7 @@ fn parse_shapes_from_ymap_typed<T: ReadTxn>(
                         return Err(format!("Invalid nodetype {nt_str}"));
                     };
                     let pos_raw = positions_map
-                        .as_ref()
-                        .and_then(|pm| pm.get(txn, node_id.as_str()))
+                        .get(txn, node_id.as_str())
                         .and_then(|v| yany_to_string(&v))
                         .ok_or_else(|| format!("Missing node position for {node_id}"))?;
                     let (x, y) = parse_packed_xy_fast(&pos_raw)
@@ -2739,10 +2747,7 @@ fn parse_shapes_from_ymap_typed<T: ReadTxn>(
                 }));
             }
             crate::drawing_geometry::TopologyShape::Component { id, .. } => {
-                let Some(sd_val) = shape_data_map
-                    .as_ref()
-                    .and_then(|sd| sd.get(txn, id.as_str()))
-                else {
+                let Some(sd_val) = shape_data_map.get(txn, id.as_str()) else {
                     return Err(format!("Missing shapeDataById for component {id}"));
                 };
                 let Value::YMap(cm) = sd_val else {
@@ -2983,9 +2988,9 @@ fn try_decode_glyph_map_typed<T: ReadTxn>(
                     }
                     crate::drawing_geometry::DRAWING_OFFSET_KEY => {
                         let Some(num) = yany_to_f64(&lv) else {
-                            return Err(
-                                "Drawing has a non-finite offset in the document.".to_string()
-                            );
+                            return Err(format!(
+                                "Drawing “{drawing_id}” has a non-finite offset in the document."
+                            ));
                         };
                         saw_offset = true;
                         offset_val = if num == 0.0 { 0.0 } else { num };
@@ -3298,7 +3303,30 @@ pub fn decode_cloud_glyph_shard_typed(
     let require_offset =
         glyph_format_version >= crate::drawing_geometry::GLYPH_FORMAT_VERSION_WITH_OFFSET;
 
-    // Validate drawing geometry completeness & v2 offset presence on every drawing.
+    // Single-pass fused typed decode + geometry completeness + v2 offset validation.
+    if let Some(slot) = try_decode_glyph_map_typed(
+        &txn,
+        &glyph_map,
+        glyph_id,
+        require_offset,
+        station_name_by_id,
+    )? {
+        let stored_name = slot
+            .name()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return Ok(HydratedCloudGlyphShardTyped {
+            glyph_id: glyph_id.to_string(),
+            stored_name,
+            sync_revision,
+            is_empty: false,
+            glyph_slot: Some(slot),
+        });
+    }
+
+    // Fallback path: validate drawing geometry completeness & v2 offset presence
+    // on every drawing before JSON reconstruction (since `try_decode_glyph_map_typed`
+    // may have bailed early on an unknown/legacy key).
     if let Some(Value::YMap(layers_map)) = glyph_map.get(&txn, "layers") {
         for (lid, lval) in layers_map.iter(&txn) {
             if let Value::YMap(layer_map) = lval {
@@ -3321,26 +3349,6 @@ pub fn decode_cloud_glyph_shard_typed(
                 }
             }
         }
-    }
-
-    if let Some(slot) = try_decode_glyph_map_typed(
-        &txn,
-        &glyph_map,
-        glyph_id,
-        require_offset,
-        station_name_by_id,
-    )? {
-        let stored_name = slot
-            .name()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        return Ok(HydratedCloudGlyphShardTyped {
-            glyph_id: glyph_id.to_string(),
-            stored_name,
-            sync_revision,
-            is_empty: false,
-            glyph_slot: Some(slot),
-        });
     }
 
     // Fallback to JSON reconstruction for unknown/legacy keys.

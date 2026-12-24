@@ -3122,6 +3122,179 @@ fn evict_non_pinned_layout_closures_for_glyphs(changed_glyphs: &[String], evict_
 /// on off-subset edits (and keeps `SUBSET_FONT_CACHE` warm for in-subset edits
 /// while invalidating `LAST_COMPILED_TTF_CACHE` so the post-commit compile runs
 /// full `fontc`, preserving 100% Overlay-to-Full-Compile Point-Identity).
+/// Check whether a pure glyph-catalog topology mutation (`glyph-rename`,
+/// `glyph-delete`, `glyph-add`) touching `changed_glyphs` is strictly outside
+/// all warm subset, header, compiled-TTF, filtered-font, kerning, and FEA
+/// caches so every derived cache can be preserved across the mutation.
+fn can_preserve_caches_for_off_subset_glyph_topology(
+    shared: &counterpunch_core::doc_store::SharedUnifiedFont,
+    changed_glyphs: &[String],
+) -> bool {
+    if changed_glyphs.is_empty() {
+        return false;
+    }
+    let touched: HashSet<&str> = changed_glyphs.iter().map(String::as_str).collect();
+
+    // 1. LAST_COMPILED_TTF_CACHE
+    let ttf_warm = {
+        let ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+        if let Some(entry) = ttf_guard.as_ref() {
+            if changed_glyphs
+                .iter()
+                .any(|name| entry.name_to_gid.contains_key(name.as_str()))
+            {
+                return false;
+            }
+            true
+        } else {
+            false
+        }
+    };
+
+    // 2. SUBSET_HEADER_CACHE
+    let header_warm = {
+        let h_guard = lock_unpoisoned(&SUBSET_HEADER_CACHE);
+        let current_feat_ep = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
+        if let Some(entry) =
+            warm_subset_header_entry(&h_guard, current_feat_ep, shared.header_revision)
+        {
+            if entry.subset_key.is_empty()
+                || entry
+                    .subset_key
+                    .split('\u{1F}')
+                    .any(|k| touched.contains(k))
+            {
+                return false;
+            }
+            if entry
+                .retained_glyph_names
+                .iter()
+                .any(|n| touched.contains(n.as_str()))
+            {
+                return false;
+            }
+            if entry.glyph_topology.iter().any(|(gname, (_, refs))| {
+                touched.contains(gname.as_str())
+                    || refs.iter().any(|r| touched.contains(r.as_str()))
+            }) {
+                return false;
+            }
+            if changed_glyphs
+                .iter()
+                .any(|name| entry.decomposed_component_deps.contains(name.as_str()))
+            {
+                return false;
+            }
+            if entry
+                .first_kern_groups
+                .iter()
+                .chain(entry.second_kern_groups.iter())
+                .any(|(_, members)| members.iter().any(|m| touched.contains(m.as_str())))
+            {
+                return false;
+            }
+            if entry.pruned_masters.iter().any(|m| {
+                m.kerning
+                    .keys()
+                    .any(|(l, r)| touched.contains(l.as_str()) || touched.contains(r.as_str()))
+            }) {
+                return false;
+            }
+            true
+        } else {
+            false
+        }
+    };
+
+    // 3. SUBSET_FONT_CACHE
+    let subset_warm = {
+        let subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
+        if let Some((ref subset_key, _, ref subset_font)) = *subset_guard {
+            if subset_key.is_empty() || subset_key.split('\u{1F}').any(|k| touched.contains(k)) {
+                return false;
+            }
+            if changed_glyphs
+                .iter()
+                .any(|name| subset_font.glyphs.get(name.as_str()).is_some())
+            {
+                return false;
+            }
+            // Check direct & transitive component closure of subset_font.glyphs
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut stack: Vec<&str> = subset_font
+                .glyphs
+                .iter()
+                .map(|g| g.name.as_str())
+                .collect();
+            while let Some(curr) = stack.pop() {
+                if !visited.insert(curr) {
+                    continue;
+                }
+                if let Some(sg) = subset_font
+                    .glyphs
+                    .get(curr)
+                    .or_else(|| shared.get_glyph(curr))
+                {
+                    for l in &sg.layers {
+                        if l.is_background {
+                            continue;
+                        }
+                        for s in &l.shapes {
+                            if let babelfont::Shape::Component(c) = s {
+                                if touched.contains(c.reference.as_str()) {
+                                    return false;
+                                }
+                                if !visited.contains(c.reference.as_str()) {
+                                    stack.push(c.reference.as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        }
+    };
+
+    if !ttf_warm && !header_warm && !subset_warm {
+        return false;
+    }
+
+    // 4. FILTERED_FONT_CACHE
+    {
+        let filtered_guard = lock_unpoisoned(&FILTERED_FONT_CACHE);
+        if let Some(entry) = filtered_guard.as_ref() {
+            if changed_glyphs
+                .iter()
+                .any(|name| entry.font.glyphs.get(name.as_str()).is_some())
+            {
+                return false;
+            }
+        }
+    }
+
+    // 5. GSUB_CLOSURE_GRAPH_CACHE / active FEA
+    {
+        let graph_guard = lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE);
+        if let Some(graph) = graph_guard.as_ref() {
+            if changed_glyphs
+                .iter()
+                .any(|name| graph.may_affect_fea(name.as_str()))
+            {
+                return false;
+            }
+        } else if !shared.header.features.features.is_empty()
+            || !shared.header.features.prefixes.is_empty()
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
 #[wasm_bindgen]
 pub fn sync_shared_font_on_worker(
     changed_glyphs_json: &str,
@@ -3129,6 +3302,7 @@ pub fn sync_shared_font_on_worker(
     invalidate_layout_closure: Option<bool>,
     clear_outlines: Option<bool>,
     clear_ligature_outlines_only: Option<bool>,
+    glyph_topology_only: Option<bool>,
 ) -> Result<String, JsValue> {
     let changed_glyphs: Vec<String> = if changed_glyphs_json.is_empty()
         || changed_glyphs_json == "[]"
@@ -3146,6 +3320,30 @@ pub fn sync_shared_font_on_worker(
 
     let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
     if meta_changed || changed_glyphs.is_empty() || shared_guard.is_none() {
+        // Off-subset pure glyph catalog mutation (`glyph-rename`, `glyph-delete`,
+        // `glyph-add`): if none of the touched glyphs intersects any warm subset,
+        // header, compiled-TTF, kerning, or FEA cache, preserve all derived caches
+        // and advance the TTF epoch so `compileEditingCached` is a 0 ms cache hit.
+        if glyph_topology_only.unwrap_or(false) && !changed_glyphs.is_empty() {
+            if let Some(shared) = shared_guard.as_deref() {
+                if can_preserve_caches_for_off_subset_glyph_topology(shared, &changed_glyphs) {
+                    glyph_outlines::clear_outline_cache_for_glyphs(
+                        changed_glyphs.iter().map(String::as_str),
+                    );
+                    evict_non_pinned_layout_closures_for_glyphs(&changed_glyphs, true);
+                    let prev_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+                    let next_epoch = prev_epoch + 1;
+                    FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
+                    rotate_debug_font_caches_for_document_epoch(next_epoch);
+                    clear_preview_overlay_internal();
+                    reconcile_off_subset_compiled_caches(prev_epoch, next_epoch, &changed_glyphs);
+                    return Ok(format!(
+                        r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{},"layoutClosureCleared":false}}"#,
+                        changed_glyphs.len()
+                    ));
+                }
+            }
+        }
         let should_invalidate_closure =
             invalidate_layout_closure.unwrap_or(true) || shared_guard.is_none();
         let should_clear_outlines = clear_outlines.unwrap_or(true) || shared_guard.is_none();
@@ -10166,13 +10364,12 @@ fn reconcile_in_subset_compiled_ttf_delta(
     prev_epoch: u64,
     next_epoch: u64,
     changed_glyphs: &[String],
-    deleted_glyph: bool,
+    _deleted_glyph: bool,
     closure_invalidated: bool,
     subset_cleared: bool,
     topology_preserved: bool,
 ) {
-    if deleted_glyph
-        || closure_invalidated
+    if closure_invalidated
         || subset_cleared
         || !topology_preserved
         || counterpunch_core::inktrap::inktrap_config_from_format_specific(
@@ -35727,7 +35924,7 @@ mod tests {
             counterpunch_core::doc_store::SharedUnifiedFont::from_font(edited_font.clone()),
         )));
 
-        let result_json = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None)
+        let result_json = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None)
             .expect("CW-32: sync_shared_font_on_worker should succeed");
         let parsed: serde_json::Value = serde_json::from_str(&result_json).unwrap();
         let next_epoch = parsed["epoch"].as_u64().unwrap();
@@ -35772,7 +35969,7 @@ mod tests {
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
             counterpunch_core::doc_store::SharedUnifiedFont::from_font(topo_font),
         )));
-        sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None)
+        sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None)
             .expect("CW-32: topology-changing sync should succeed");
         assert!(
             lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
@@ -35906,7 +36103,7 @@ mod tests {
 
         // 1. Off-subset edit on B: keeps active subset + compiled TTF + pinned closure + unrelated off-subset C,
         //    but evicts the stale off-subset closure containing B.
-        let edit_json = sync_shared_font_on_worker(r#"["B"]"#, false, None, None, None)
+        let edit_json = sync_shared_font_on_worker(r#"["B"]"#, false, None, None, None, None)
             .expect("CW-39: off-subset edit sync should succeed");
         let edit_parsed: serde_json::Value = serde_json::from_str(&edit_json).unwrap();
         assert_eq!(edit_parsed["layoutClosureCleared"], serde_json::json!(false));
@@ -35934,7 +36131,7 @@ mod tests {
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
             counterpunch_core::doc_store::SharedUnifiedFont::from_font(deleted_font),
         )));
-        let del_json = sync_shared_font_on_worker(r#"["C"]"#, false, None, None, None)
+        let del_json = sync_shared_font_on_worker(r#"["C"]"#, false, None, None, None, None)
             .expect("CW-39: off-subset delete sync should succeed");
         let del_parsed: serde_json::Value = serde_json::from_str(&del_json).unwrap();
         assert_eq!(del_parsed["layoutClosureCleared"], serde_json::json!(true));
@@ -36016,7 +36213,7 @@ mod tests {
 
         // 1. Mixed edit batch ["A", "C"] where A is in-subset (patched in place) and C is off-subset:
         //    must keep subset + filtered cache + pinned::A + off::B, while evicting off::C.
-        let mixed_edit_json = sync_shared_font_on_worker(r#"["A","C"]"#, false, None, None, None)
+        let mixed_edit_json = sync_shared_font_on_worker(r#"["A","C"]"#, false, None, None, None, None)
             .expect("CW-41: mixed edit sync should succeed");
         let mixed_edit_parsed: serde_json::Value = serde_json::from_str(&mixed_edit_json).unwrap();
         assert_eq!(
@@ -36043,7 +36240,7 @@ mod tests {
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(
             counterpunch_core::doc_store::SharedUnifiedFont::from_font(deleted_font),
         )));
-        let mixed_del_json = sync_shared_font_on_worker(r#"["A","C"]"#, false, None, None, None)
+        let mixed_del_json = sync_shared_font_on_worker(r#"["A","C"]"#, false, None, None, None, None)
             .expect("CW-41: mixed delete sync should succeed");
         let mixed_del_parsed: serde_json::Value = serde_json::from_str(&mixed_del_json).unwrap();
         assert_eq!(
@@ -36458,7 +36655,7 @@ mod tests {
             meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
         assert!(
             lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
@@ -36691,7 +36888,7 @@ mod tests {
             meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
         assert!(
             lock_unpoisoned(&FILTERED_FONT_CACHE).is_none(),
@@ -36821,7 +37018,7 @@ mod tests {
             meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
         assert!(
             lock_unpoisoned(&SUBSET_FONT_CACHE).is_none(),
@@ -36901,7 +37098,7 @@ mod tests {
             meta_revision: 1,
             };
             crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-            let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
+            let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None);
             crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
             assert!(
                 lock_unpoisoned(&SUBSET_FONT_CACHE).is_none(),
@@ -37019,7 +37216,7 @@ mod tests {
             meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None);
+        let _ = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
 
         assert!(
@@ -37101,7 +37298,7 @@ mod tests {
             meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None, None);
+        let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
 
         assert!(
@@ -37221,7 +37418,7 @@ mod tests {
             meta_revision: 1,
         };
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
-        let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None, None);
+        let _ = sync_shared_font_on_worker(r#"["f_i"]"#, false, None, None, None, None);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
 
         assert!(
@@ -37679,7 +37876,7 @@ mod tests {
         );
 
         // 1. Off-subset edit (`B`) must preserve LAST_COMPILED_TTF_CACHE and NOT clear layout closure.
-        let resp_off = sync_shared_font_on_worker(r#"["B"]"#, false, None, None, None).expect("sync B");
+        let resp_off = sync_shared_font_on_worker(r#"["B"]"#, false, None, None, None, None).expect("sync B");
         assert!(resp_off.contains(r#""layoutClosureCleared":false"#), "{resp_off}");
         assert!(
             lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some(),
@@ -37687,7 +37884,7 @@ mod tests {
         );
 
         // 2. In-subset outline edit (`A`, unchanged topology) must NOT clear layout closure.
-        let resp_in = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None).expect("sync A");
+        let resp_in = sync_shared_font_on_worker(r#"["A"]"#, false, None, None, None, None).expect("sync A");
         assert!(
             resp_in.contains(r#""layoutClosureCleared":false"#),
             "CW-135: in-subset outline edit must not clear layout closure: {resp_in}"
@@ -37762,7 +37959,7 @@ mod tests {
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(shared)));
         lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).insert("k".to_string(), vec!["A".to_string()]);
         let feat_ep_before = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
-        let resp = sync_shared_font_on_worker("[]", true, Some(false), Some(false), None)
+        let resp = sync_shared_font_on_worker("[]", true, Some(false), Some(false), None, None)
             .expect("sync meta preserve");
         assert!(resp.contains(r#""layoutClosureCleared":false"#), "{resp}");
         assert!(lock_unpoisoned(&LAYOUT_CLOSURE_CACHE).contains_key("k"));
@@ -38002,7 +38199,7 @@ mod tests {
         .expect("warm outlines");
 
         // Kerning-only meta sync: clear_outlines=false, clear_ligature_outlines_only=true.
-        let resp = sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true))
+        let resp = sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true), None)
             .expect("sync ligature-only");
         assert!(resp.contains(r#""layoutClosureCleared":false"#), "{resp}");
 
@@ -38305,7 +38502,7 @@ mod tests {
         }
 
         // Editing `_part` must invalidate SUBSET_HEADER_CACHE instead of treating it as off-subset.
-        let report_json = sync_shared_font_on_worker(r#"["_part"]"#, false, None, None, None)
+        let report_json = sync_shared_font_on_worker(r#"["_part"]"#, false, None, None, None, None)
             .expect("sync_shared_font_on_worker");
         let report: serde_json::Value = serde_json::from_str(&report_json).unwrap();
         assert_eq!(report["layoutClosureCleared"], serde_json::json!(true));
@@ -38676,7 +38873,7 @@ mod tests {
         next_shared.glyphs[0] = Arc::new(updated);
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(next_shared)));
 
-        let res = sync_shared_font_on_worker(r#"["a"]"#, false, None, None, None).expect("sync ok");
+        let res = sync_shared_font_on_worker(r#"["a"]"#, false, None, None, None, None).expect("sync ok");
         let pruned_after_is_none = lock_unpoisoned(&SUBSET_PRUNED_FEATURES_CACHE).is_none();
         let epoch_after = SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed);
         crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
@@ -39529,7 +39726,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
 
         // Prime layout closure for ["a"] (pulls in "b" via `sub a by b;`) and compile cleanly.
         let _closed = prime_layout_closure_cache("cw300-rev", r#"["a"]"#).unwrap();
@@ -39551,7 +39748,7 @@ mod tests {
         );
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["z_off"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["z_off"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["z_off"]"#, false, Some(false), None, None, None).unwrap();
 
         assert!(
             lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).is_some(),
@@ -39593,7 +39790,7 @@ mod tests {
             .unwrap()
         );
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None, None).unwrap();
         {
             let ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
             let entry = ttf_guard
@@ -39716,7 +39913,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
 
         let _closed = prime_layout_closure_cache("cw303-rev", r#"["a"]"#).unwrap();
         let opts = CompilationOptions::default();
@@ -39731,7 +39928,7 @@ mod tests {
         );
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["z_unused"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["z_unused"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["z_unused"]"#, false, Some(false), None, None, None).unwrap();
 
         assert!(
             lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).is_some(),
@@ -39756,7 +39953,7 @@ mod tests {
         );
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["fea_off"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["fea_off"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["fea_off"]"#, false, Some(false), None, None, None).unwrap();
 
         assert!(
             lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).is_none(),
@@ -39868,7 +40065,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
 
         // Prime subset with ["a", "b", "comp"] and compile so SUBSET_HEADER_CACHE is warm.
         let _closed = prime_layout_closure_cache("cw304-rev", r#"["a","b","comp"]"#).unwrap();
@@ -39889,7 +40086,7 @@ mod tests {
         );
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["comp"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["comp"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["comp"]"#, false, Some(false), None, None, None).unwrap();
 
         assert_eq!(
             SUBSET_FEATURES_EPOCH.load(Ordering::Relaxed),
@@ -39929,7 +40126,7 @@ mod tests {
         );
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["comp"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["comp"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["comp"]"#, false, Some(false), None, None, None).unwrap();
 
         assert!(
             lock_unpoisoned(&SUBSET_HEADER_CACHE).is_none(),
@@ -40069,7 +40266,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
 
         let _closed = prime_layout_closure_cache("cw9-outline-1", r#"["a","b"]"#).unwrap();
         let opts = CompilationOptions::default();
@@ -40103,7 +40300,7 @@ mod tests {
         .unwrap());
 
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None, None).unwrap();
 
         let patched_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
         assert!(
@@ -40233,7 +40430,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
 
         let _closed = prime_layout_closure_cache("cw9-cmap-1", r#"["a","b"]"#).unwrap();
         let opts = CompilationOptions::default();
@@ -40247,7 +40444,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None, None).unwrap();
 
         {
             let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
@@ -40372,7 +40569,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
 
         let _closed = prime_layout_closure_cache("cw9-fb-1", r#"["a","b","acutecomb"]"#).unwrap();
         let opts = CompilationOptions::default();
@@ -40386,7 +40583,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, "[]", true).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true)).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true), None).unwrap();
         let kern_patched = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
         assert!(
             LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
@@ -40416,7 +40613,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None, None).unwrap();
         {
             let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
             let delta = guard
@@ -40457,7 +40654,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None, None).unwrap();
         assert!(
             lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
             "CW-9: adding a free drawing must invalidate LAST_COMPILED_TTF_CACHE"
@@ -40475,7 +40672,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, "[]", true).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), Some(false), None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), Some(false), None, None).unwrap();
         assert!(
             lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
             "CW-9: FEA edit must invalidate LAST_COMPILED_TTF_CACHE"
@@ -40492,7 +40689,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, "[]", true).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(false), Some(true), None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(false), Some(true), None, None).unwrap();
         assert!(
             lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
             "CW-9: axis edit must invalidate LAST_COMPILED_TTF_CACHE"
@@ -40653,7 +40850,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
 
         let _closed = prime_layout_closure_cache("cw13-comp-1", r#"["a","b","comp"]"#).unwrap();
         let opts = CompilationOptions::default();
@@ -40693,7 +40890,7 @@ mod tests {
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["comp"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["comp"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["comp"]"#, false, Some(false), None, None, None).unwrap();
 
         let patched_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
         assert!(
@@ -40893,7 +41090,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
 
         let _closed = prime_layout_closure_cache("cw13-anchor-1", r#"["a","acutecomb"]"#).unwrap();
         let opts = CompilationOptions::default();
@@ -40914,7 +41111,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None, None).unwrap();
 
         let patched1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
         assert!(
@@ -40932,7 +41129,7 @@ mod tests {
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["acutecomb"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["acutecomb"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["acutecomb"]"#, false, Some(false), None, None, None).unwrap();
 
         let patched2 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
         assert!(
@@ -41091,7 +41288,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
         let _closed = prime_layout_closure_cache("cw14-varc-1", r#"["a","b"]"#).unwrap();
 
         let opts_varc_on = CompilationOptions {
@@ -41121,7 +41318,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, "[]", true).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true)).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true), None).unwrap();
 
         let kern_patched = compile_cached_font_from_last_layout_closure_arc(opts_varc_off.clone()).unwrap();
         assert!(
@@ -41137,7 +41334,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None, None).unwrap();
 
         let outline_patched = compile_cached_font_from_last_layout_closure_arc(opts_varc_on.clone()).unwrap();
         assert!(
@@ -41216,7 +41413,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, "[]", true).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true)).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true), None).unwrap();
         let _recompiled_with_kern = compile_cached_font_from_last_layout_closure_arc(opts_varc_off).unwrap();
         assert!(
             !LAST_COMMITTED_COMPILE_USED_FAST_PATCH.load(Ordering::Relaxed),
@@ -41311,7 +41508,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
         let _closed = prime_layout_closure_cache("cw14-remote-1", r#"["a","b"]"#).unwrap();
 
         let full_opts = CompilationOptions {
@@ -41340,7 +41537,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None, None).unwrap();
 
         let remote_patched = compile_cached_font_from_last_layout_closure_arc(remote_opts).unwrap();
         assert!(
@@ -41372,7 +41569,7 @@ mod tests {
         )
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None, None).unwrap();
 
         let local_patched = compile_cached_font_from_last_layout_closure_arc(full_opts.clone()).unwrap();
         assert!(
@@ -41527,7 +41724,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
         let _closed =
             prime_layout_closure_cache("cw14-autoalign-1", r#"["q","acutecomb","qacute"]"#)
                 .unwrap();
@@ -41562,7 +41759,7 @@ mod tests {
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["qacute"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["qacute"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["qacute"]"#, false, Some(false), None, None, None).unwrap();
 
         let patched_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
         assert!(
@@ -41717,7 +41914,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
         let _closed = prime_layout_closure_cache("cw16-var-1", r#"["dollar"]"#).unwrap();
 
         let opts = CompilationOptions::default();
@@ -41763,7 +41960,7 @@ mod tests {
 
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["dollar"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None, None).unwrap();
 
         let patched_ttf = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
         assert!(
@@ -41858,7 +42055,7 @@ mod tests {
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["dollar"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None, None).unwrap();
 
         let _axis_rules_ttf =
             compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
@@ -41928,7 +42125,7 @@ mod tests {
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["dollar"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None, None).unwrap();
 
         let _two_ruleset_ttf =
             compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
@@ -41946,7 +42143,7 @@ mod tests {
         .unwrap());
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["dollar"]"#, false)
             .unwrap();
-        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["dollar"]"#, false, Some(false), None, None, None).unwrap();
 
         let _two_ruleset_edit_ttf =
             compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
@@ -42377,7 +42574,7 @@ mod tests {
 
         let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
 
         let _closed = prime_layout_closure_cache("cw25-rev", r#"["a","q"]"#).unwrap();
         let closure: Vec<String> = vec!["a".to_string(), "q".to_string()];
@@ -42417,7 +42614,7 @@ mod tests {
             .unwrap()
         );
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["q"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["q"]"#, false, Some(false), None, None).unwrap();
+        sync_shared_font_on_worker(r#"["q"]"#, false, Some(false), None, None, None).unwrap();
 
         // Verify eligibility gating directly.
         {
@@ -42526,7 +42723,7 @@ mod tests {
         let font_json = serde_json::to_string(&font).unwrap();
         let h = crate::model_bridge::doc_open_json(font_json).unwrap();
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(true), None, None).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
 
         let _closed = prime_layout_closure_cache("cw26-rev", r#"["a","o"]"#).unwrap();
         let closure: Vec<String> = vec!["a".to_string(), "o".to_string()];
@@ -42564,7 +42761,7 @@ mod tests {
             .unwrap()
         );
         crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
-        sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true)).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true), None).unwrap();
 
         // SUBSET_HEADER_CACHE must stay warm with updated header_revision + pruned_masters!
         let new_header_rev = crate::model_bridge::SHARED_ACTIVE_FONT
@@ -42607,7 +42804,7 @@ mod tests {
             .unwrap()
         );
         crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["a"]"#, false).unwrap();
-        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), Some(false), Some(false))
+        sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), Some(false), Some(false), None)
             .unwrap();
 
         assert!(
@@ -42775,5 +42972,114 @@ mod tests {
 
         *lock_unpoisoned(&PREVIEW_OVERLAY) = None;
         crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(prev);
+    }
+
+    #[test]
+    fn off_subset_glyph_topology_only_preserves_subset_and_ttf_caches() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{ "id": "M1", "name": "Regular", "location": {} }],
+            "glyphs": [
+                {
+                    "name": ".notdef",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{ "id": "M1", "width": 500.0, "master": { "type": "DefaultForMaster", "master": "M1" }, "shapes": [] }]
+                },
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [65],
+                    "layers": [{
+                        "id": "M1",
+                        "width": 500.0,
+                        "master": { "type": "DefaultForMaster", "master": "M1" },
+                        "shapes": [{
+                            "nodes": [
+                                { "x": 50.0, "y": 0.0, "nodetype": "Line", "smooth": false },
+                                { "x": 450.0, "y": 0.0, "nodetype": "Line", "smooth": false },
+                                { "x": 450.0, "y": 700.0, "nodetype": "Line", "smooth": false },
+                                { "x": 50.0, "y": 700.0, "nodetype": "Line", "smooth": false }
+                            ],
+                            "closed": true
+                        }]
+                    }]
+                },
+                {
+                    "name": "off_old",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{ "id": "M1", "width": 400.0, "master": { "type": "DefaultForMaster", "master": "M1" }, "shapes": [] }]
+                }
+            ]
+        });
+
+        let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+        crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+        sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
+
+        // Prime layout closure for ["A"] and compile so SUBSET_HEADER_CACHE and LAST_COMPILED_TTF_CACHE are warm.
+        let _closed = prime_layout_closure_cache("topo-rev", r#"["A"]"#).unwrap();
+        let opts = CompilationOptions::default();
+        let ttf1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+        let ttf1_ptr = Arc::as_ptr(&ttf1);
+        assert!(lock_unpoisoned(&SUBSET_HEADER_CACHE).is_some());
+        assert!(lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some());
+        let epoch_before = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+
+        // Off-subset glyph-rename ["off_old", "off_new"] with meta_changed=true, glyph_topology_only=Some(true)
+        let resp_str = sync_shared_font_on_worker(
+            r#"["off_old","off_new"]"#,
+            true,
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(true),
+        )
+        .unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["layoutClosureCleared"], serde_json::json!(false));
+        assert_eq!(
+            FONT_CACHE_EPOCH.load(Ordering::Relaxed),
+            epoch_before + 1
+        );
+        assert!(
+            lock_unpoisoned(&SUBSET_HEADER_CACHE).is_some(),
+            "SUBSET_HEADER_CACHE must stay warm on off-subset glyph rename"
+        );
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_some(),
+            "LAST_COMPILED_TTF_CACHE must stay warm on off-subset glyph rename"
+        );
+        let ttf2 = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+        assert_eq!(
+            Arc::as_ptr(&ttf2),
+            ttf1_ptr,
+            "off-subset glyph rename must yield a 0ms compiled-TTF cache hit"
+        );
+
+        // In-subset glyph-rename ["A", "A_renamed"] must invalidate both caches!
+        let resp2_str = sync_shared_font_on_worker(
+            r#"["A","A_renamed"]"#,
+            true,
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(true),
+        )
+        .unwrap();
+        let resp2: serde_json::Value = serde_json::from_str(&resp2_str).unwrap();
+        assert_eq!(resp2["layoutClosureCleared"], serde_json::json!(true));
+        assert!(
+            lock_unpoisoned(&SUBSET_HEADER_CACHE).is_none(),
+            "SUBSET_HEADER_CACHE must clear on in-subset glyph rename"
+        );
+        assert!(
+            lock_unpoisoned(&LAST_COMPILED_TTF_CACHE).is_none(),
+            "LAST_COMPILED_TTF_CACHE must clear on in-subset glyph rename"
+        );
+
+        let _ = crate::model_bridge::doc_close(h);
     }
 }

@@ -33,7 +33,8 @@ import {
     buildGlyphRevisionTokenMap,
     collectStaleResidentGlyphIds,
     createMicrotaskRevisionLookup,
-    isTerminalDocumentError
+    isTerminalDocumentError,
+    loadedDocumentLogCursor
 } from '../../cloud-adapter-support';
 import { Logger } from '../../logger';
 
@@ -674,6 +675,21 @@ export const cloudPluginCatchUpMethods = {
                 ) {
                     settleTarget(this, bridge, target);
                     return skip(target, 'has revision');
+                }
+                const loadedLogCursor = loadedDocumentLogCursor(
+                    bridge,
+                    target.documentId
+                );
+                if (
+                    !target.forceBody &&
+                    loadedLogCursor > 0 &&
+                    target.expectedRevision &&
+                    target.expectedRevision === String(loadedLogCursor) &&
+                    bridge.hasResidentGlyphDocument?.(target.documentId) ===
+                        true
+                ) {
+                    settleTarget(this, bridge, target);
+                    return skip(target, 'has pack log cursor');
                 }
                 return true;
             });

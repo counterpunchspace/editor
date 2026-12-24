@@ -2763,13 +2763,10 @@ async function applyFuzzEditUnguarded(
                     compiledWaiter?.(rev);
                 }
             };
-            if (
-                step.awaitPaint &&
-                step.kind !== 'undo' &&
-                step.kind !== 'redo'
-            ) {
+            if (step.awaitPaint) {
                 window.addEventListener('editingFontCompiled', onPaintCompiled);
             }
+            let undoRedoApplied = step.kind !== 'undo' && step.kind !== 'redo';
             let actionStart: number | undefined;
             let syncDurationMs: number | undefined;
             const origSyncDrawings = bridge?.syncDrawingsFromJson;
@@ -2857,7 +2854,9 @@ async function applyFuzzEditUnguarded(
                             const t0 = performance.now();
                             if (actionStart === undefined) actionStart = t0;
                             try {
-                                return origMethod.apply(this, args);
+                                const result = origMethod.apply(this, args);
+                                if (result) undoRedoApplied = true;
+                                return result;
                             } finally {
                                 syncDurationMs = performance.now() - t0;
                             }
@@ -3101,7 +3100,7 @@ async function applyFuzzEditUnguarded(
                     }
                 }
                 if (step.awaitPaint) {
-                    if (step.kind !== 'undo' && step.kind !== 'redo') {
+                    if (undoRedoApplied) {
                         await w.getCommittedChangeRefreshPromise?.();
                         const targetRev = Number(
                             w.fontManager?.currentFont?.compileRequestVersion ??

@@ -2499,6 +2499,126 @@ pub fn ydoc_hydrate_cloud_glyphs_batch(handle: u32, packed: &[u8]) -> Result<Str
     to_json_js(&results)
 }
 
+fn doc_validate_cloud_export_inner(doc_handle: u32) -> Result<(), String> {
+    fn validate_raw_shape(shape: &serde_json::Value) -> Result<(), &'static str> {
+        let Some(obj) = shape.as_object() else {
+            return Ok(());
+        };
+        if obj.get("Path").is_some_and(serde_json::Value::is_object) {
+            return Err("Wrapped Path shapes are not allowed in cloud-exported font data.");
+        }
+        if obj.get("Component").is_some_and(serde_json::Value::is_object) {
+            return Err("Wrapped Component shapes are not allowed in cloud-exported font data.");
+        }
+        if obj.get("nodes").is_some_and(serde_json::Value::is_array) {
+            if !obj.contains_key("closed") || obj.get("closed").is_some_and(serde_json::Value::is_null) {
+                return Err("Cloud-exported path shapes must carry an explicit closed flag.");
+            }
+            return Ok(());
+        }
+        if obj.get("reference").is_some_and(serde_json::Value::is_string) {
+            let valid_pair = |v: Option<&serde_json::Value>, forbid_zero: bool| -> bool {
+                let Some(arr) = v.and_then(serde_json::Value::as_array) else {
+                    return false;
+                };
+                if arr.len() != 2 {
+                    return false;
+                }
+                let (Some(a), Some(b)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+                    return false;
+                };
+                !a.is_nan() && !b.is_nan() && (!forbid_zero || (a != 0.0 && b != 0.0))
+            };
+            let canonical = obj
+                .get("transform")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|t| {
+                    t.len() == 5
+                        && matches!(
+                            t.get("order").and_then(serde_json::Value::as_str),
+                            Some("Glyphs" | "RestOfTheWorld")
+                        )
+                        && t.get("rotation")
+                            .and_then(serde_json::Value::as_f64)
+                            .is_some_and(|r| !r.is_nan())
+                        && valid_pair(t.get("translation"), false)
+                        && valid_pair(t.get("scale"), true)
+                        && valid_pair(t.get("skew"), false)
+                });
+            if !canonical {
+                return Err(
+                    "Cloud-exported component shapes must carry canonical transform objects.",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let doc = store
+            .get(doc_handle)
+            .ok_or_else(|| format!("DocHandle {doc_handle} not found"))?;
+        for slot in &doc.glyphs {
+            match slot {
+                counterpunch_core::doc_store::GlyphSlot::Typed(tg) => {
+                    for layer in &tg.glyph.layers {
+                        for shape in &layer.shapes {
+                            match shape {
+                                babelfont::Shape::Path(_) => {}
+                                babelfont::Shape::Component(c) => {
+                                    let t = &c.transform;
+                                    let ok = !t.rotation.is_nan()
+                                        && !t.translation.0.is_nan()
+                                        && !t.translation.1.is_nan()
+                                        && !t.skew.0.is_nan()
+                                        && !t.skew.1.is_nan()
+                                        && !t.scale.0.is_nan()
+                                        && !t.scale.1.is_nan()
+                                        && t.scale.0 != 0.0
+                                        && t.scale.1 != 0.0;
+                                    if !ok {
+                                        return Err(
+                                            "Cloud-exported component shapes must carry canonical transform objects.".to_string(),
+                                        );
+                                    }
+                                }
+                                babelfont::Shape::FormatSpecific(val) => {
+                                    if let Ok(json_val) = serde_json::to_value(val) {
+                                        validate_raw_shape(&json_val).map_err(str::to_string)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                counterpunch_core::doc_store::GlyphSlot::Raw(val) => {
+                    if let Some(layers) = val.get("layers").and_then(serde_json::Value::as_array) {
+                        for drawing in layers {
+                            if let Some(shapes) =
+                                drawing.get("shapes").and_then(serde_json::Value::as_array)
+                            {
+                                for shape in shapes {
+                                    validate_raw_shape(shape).map_err(str::to_string)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Validate every glyph shape in `DOC_STORE[doc_handle]` for cloud open parity
+/// (`validateCloudExportForFontOpen`) directly in Rust (< 1 ms, zero JS Proxy
+/// crossings or per-glyph JSON serialization).
+#[wasm_bindgen]
+pub fn doc_validate_cloud_export(doc_handle: u32) -> Result<(), JsValue> {
+    doc_validate_cloud_export_inner(doc_handle).map_err(|e| JsValue::from_str(&e))
+}
+
 /// CT-18a: Canonicalize all drawings in `DOC_STORE[doc_handle]` in-place:
 /// strips `isInterpolated: false` (top-level / `format_specific`) and strips
 /// redundant default-station `drawing.name` (empty or matching station name).
@@ -4522,7 +4642,12 @@ pub fn yrs_map_fill_glyph_from_doc_store(
     yrs_handle: u32,
     map_id: u32,
 ) -> Result<String, JsValue> {
-    let (mut val, glyph_id, glyph_name) = DOC_STORE.with(|cell| -> Result<_, JsValue> {
+    enum GlyphFillPayload {
+        Typed(counterpunch_core::doc_store::TypedGlyph),
+        Raw(serde_json::Value),
+    }
+
+    let (payload, glyph_id, glyph_name) = DOC_STORE.with(|cell| -> Result<_, JsValue> {
         let mut store = cell.borrow_mut();
         let doc = store
             .get_mut(doc_handle)
@@ -4541,6 +4666,22 @@ pub fn yrs_map_fill_glyph_from_doc_store(
                 new_id
             }
         };
+        if let counterpunch_core::doc_store::GlyphSlot::Typed(tg) = slot {
+            let has_empty_ref_component = tg.glyph.layers.iter().any(|l| {
+                l.shapes.iter().any(|s| match s {
+                    babelfont::Shape::Component(c) => c.reference.trim().is_empty(),
+                    _ => false,
+                })
+            });
+            if !has_empty_ref_component {
+                let name = if !tg.glyph.name.is_empty() {
+                    tg.glyph.name.to_string()
+                } else {
+                    gid.clone()
+                };
+                return Ok((GlyphFillPayload::Typed(tg.clone()), gid, name));
+            }
+        }
         let mut val = slot.to_value();
         if let Some(obj) = val.as_object_mut() {
             if !obj
@@ -4557,23 +4698,44 @@ pub fn yrs_map_fill_glyph_from_doc_store(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| gid.clone());
-        Ok((val, gid, name))
+        Ok((GlyphFillPayload::Raw(val), gid, name))
     })?;
 
-    sanitize_glyph_empty_reference_components(&mut val);
-
-    with_yrs_map_mut(yrs_handle, map_id, |txn, m| {
-        use yrs::{Any, Map, MapPrelim};
-        let existing_keys: Vec<String> = m.keys(txn).map(str::to_string).collect();
-        for k in existing_keys {
-            m.remove(txn, k.as_str());
+    match payload {
+        GlyphFillPayload::Typed(tg) => {
+            with_yrs_map_mut(yrs_handle, map_id, |txn, m| {
+                use yrs::{Any, Map, MapPrelim};
+                let existing_keys: Vec<String> = m.keys(txn).map(str::to_string).collect();
+                for k in existing_keys {
+                    m.remove(txn, k.as_str());
+                }
+                counterpunch_core::ydoc_write::fill_glyph_ymap_from_typed(
+                    txn, m, &tg, &glyph_id,
+                )
+                .map_err(err_to_js)?;
+                if m.get(txn, "layers").is_none() {
+                    m.insert(txn, "layers", MapPrelim::<Any>::new());
+                }
+                Ok(())
+            })?;
         }
-        counterpunch_core::ydoc_write::fill_glyph_ymap(txn, m, &val).map_err(err_to_js)?;
-        if m.get(txn, "layers").is_none() {
-            m.insert(txn, "layers", MapPrelim::<Any>::new());
+        GlyphFillPayload::Raw(mut val) => {
+            sanitize_glyph_empty_reference_components(&mut val);
+            with_yrs_map_mut(yrs_handle, map_id, |txn, m| {
+                use yrs::{Any, Map, MapPrelim};
+                let existing_keys: Vec<String> = m.keys(txn).map(str::to_string).collect();
+                for k in existing_keys {
+                    m.remove(txn, k.as_str());
+                }
+                counterpunch_core::ydoc_write::fill_glyph_ymap(txn, m, &val)
+                    .map_err(err_to_js)?;
+                if m.get(txn, "layers").is_none() {
+                    m.insert(txn, "layers", MapPrelim::<Any>::new());
+                }
+                Ok(())
+            })?;
         }
-        Ok(())
-    })?;
+    }
 
     to_json_js(&serde_json::json!({
         "id": glyph_id,
@@ -9355,5 +9517,126 @@ mod ct4_yrs_ref_tests {
         assert!(doc.meta.contains_key("glyphCatalog"));
         assert!(doc.meta.contains_key("codepointIndex"));
         assert!(doc.meta.contains_key("glyphOrder"));
+    }
+
+    #[test]
+    fn doc_validate_cloud_export_accepts_valid_and_rejects_invalid_shapes() {
+        let valid_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{ "id": "m1", "name": "Regular", "location": {} }],
+            "glyphs": [{
+                "name": "A",
+                "category": "Base",
+                "exported": true,
+                "layers": [{
+                    "id": "l1",
+                    "width": 500.0,
+                    "master": { "type": "DefaultForMaster", "master": "m1" },
+                    "shapes": [{
+                        "id": "c1",
+                        "reference": "B",
+                        "transform": {
+                            "translation": [0.0, 0.0],
+                            "scale": [1.0, 1.0],
+                            "rotation": 0.0,
+                            "skew": [0.0, 0.0],
+                            "order": "RestOfTheWorld"
+                        }
+                    }]
+                }]
+            }]
+        });
+        let handle = doc_open_json(valid_json.to_string()).unwrap();
+        assert!(doc_validate_cloud_export_inner(handle).is_ok());
+        let _ = doc_close(handle);
+
+        // Raw slot with wrapped Path must be rejected.
+        let bad_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [],
+            "glyphs": [{
+                "name": "Bad",
+                "layers": [{
+                    "id": "l1",
+                    "shapes": [{ "Path": { "nodes": [], "closed": true } }]
+                }]
+            }]
+        });
+        let bad_handle = doc_open_json(bad_json.to_string()).unwrap();
+        assert!(doc_validate_cloud_export_inner(bad_handle).is_err());
+        let _ = doc_close(bad_handle);
+    }
+
+    #[test]
+    fn yrs_map_fill_glyph_from_doc_store_typed_fast_path_emits_v2_and_offset() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{ "id": "m1", "name": "Regular", "location": {} }],
+            "glyphs": [{
+                "id": "gid-a",
+                "name": "A",
+                "category": "Base",
+                "codepoints": [65],
+                "exported": true,
+                "layers": [{
+                    "id": "l1",
+                    "width": 600.0,
+                    "offset": 15.0,
+                    "master": { "type": "DefaultForMaster", "master": "m1" },
+                    "shapes": [{
+                        "id": "p1",
+                        "closed": true,
+                        "nodes": [
+                            { "id": "n1", "x": 0.0, "y": 0.0, "nodetype": "Line", "smooth": false },
+                            { "id": "n2", "x": 500.0, "y": 0.0, "nodetype": "Line", "smooth": false },
+                            { "id": "n3", "x": 250.0, "y": 700.0, "nodetype": "Line", "smooth": false }
+                        ]
+                    }]
+                }]
+            }]
+        });
+        let doc_handle = doc_open_json(font_json.to_string()).unwrap();
+        DOC_STORE.with(|cell| {
+            let store = cell.borrow();
+            let doc = store.get(doc_handle).unwrap();
+            assert!(matches!(
+                doc.glyphs[0],
+                counterpunch_core::doc_store::GlyphSlot::Typed(_)
+            ));
+        });
+        let yrs_handle = yrs_doc_create(Some(1.0), false);
+        let map_id = yrs_doc_get_map_ref(yrs_handle, "glyph").unwrap();
+        let res_str =
+            yrs_map_fill_glyph_from_doc_store(doc_handle, 0, yrs_handle, map_id).unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["id"], "gid-a");
+        assert_eq!(res["name"], "A");
+
+        // Verify formatVersion == 2 and finite offset == 15.0 were written.
+        with_yrs_doc(yrs_handle, |doc| {
+            use yrs::{Any, Map, ReadTxn, Transact, Value};
+            let txn = doc.transact();
+            let gmap = txn.get_map("glyph").unwrap();
+            assert_eq!(
+                gmap.get(&txn, counterpunch_core::drawing_geometry::GLYPH_FORMAT_VERSION_KEY),
+                Some(Value::Any(Any::BigInt(2)))
+            );
+            assert_eq!(gmap.get(&txn, "id"), Some(Value::Any(Any::String("gid-a".into()))));
+            let Some(Value::YMap(layers)) = gmap.get(&txn, "layers") else {
+                panic!("expected layers map");
+            };
+            let Some(Value::YMap(l1)) = layers.get(&txn, "l1") else {
+                panic!("expected l1 map");
+            };
+            assert_eq!(
+                l1.get(&txn, counterpunch_core::drawing_geometry::DRAWING_OFFSET_KEY),
+                Some(Value::Any(Any::Number(15.0)))
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        yrs_doc_destroy(yrs_handle);
+        let _ = doc_close(doc_handle);
     }
 }
