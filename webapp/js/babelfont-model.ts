@@ -5838,6 +5838,24 @@ export class Component extends SelectableArrayElementBase<
         }
         return new Proxy(raw, {
             get(target, prop, receiver) {
+                if (prop === 'toJSON') {
+                    const off = getOffset();
+                    if (off !== 0) {
+                        return () => {
+                            const tr = (
+                                target as {
+                                    translation?: [number, number];
+                                }
+                            ).translation;
+                            const tx = (tr?.[0] ?? 0) + off;
+                            const ty = tr?.[1] ?? 0;
+                            return {
+                                ...target,
+                                translation: [tx === 0 ? 0 : tx, ty]
+                            };
+                        };
+                    }
+                }
                 if (prop === 'translation') {
                     const tr = Reflect.get(target, prop, receiver);
                     if (Array.isArray(tr)) {
@@ -5890,6 +5908,29 @@ export class Component extends SelectableArrayElementBase<
                                     }
                                 }
                                 return Reflect.set(t, idx, val, rec);
+                            }
+                        });
+                    }
+                    const off = getOffset();
+                    if (off !== 0) {
+                        return new Proxy<[number, number]>([off, 0], {
+                            set(t, idx, val, rec) {
+                                assertModelMutationAllowed();
+                                if (
+                                    idx === '0' ||
+                                    idx === '1' ||
+                                    idx === 'length'
+                                ) {
+                                    guardTranslation();
+                                }
+                                const res = Reflect.set(t, idx, val, rec);
+                                const curOff = getOffset();
+                                const storedX = (t[0] ?? 0) - curOff;
+                                Reflect.set(target, 'translation', [
+                                    storedX === 0 ? 0 : storedX,
+                                    t[1] ?? 0
+                                ]);
+                                return res;
                             }
                         });
                     }
