@@ -3994,6 +3994,24 @@ export async function collectBinaryFacts(
                     }
                     return refGlyph.drawings?.[0] ?? null;
                 };
+                const shiftPathNodesX = (
+                    pathsList: any[],
+                    dx: number
+                ): any[] => {
+                    if (!dx || !Number.isFinite(dx)) return pathsList;
+                    return pathsList.map((p: any) =>
+                        p && Array.isArray(p.nodes)
+                            ? {
+                                  ...p,
+                                  nodes: p.nodes.map((node: any) =>
+                                      node && typeof node.x === 'number'
+                                          ? { ...node, x: node.x + dx }
+                                          : node
+                                  )
+                              }
+                            : p
+                    );
+                };
                 const getCompPathsForModel = (
                     comp: any,
                     markNegativeDet: boolean
@@ -4004,8 +4022,16 @@ export async function collectBinaryFacts(
                         drawing,
                         String(comp?.reference ?? '')
                     );
+                    const refOffset =
+                        typeof refDrawing?.offset === 'number' &&
+                        Number.isFinite(refDrawing.offset)
+                            ? refDrawing.offset
+                            : 0;
                     const refDirectPaths: any[] = refDrawing
-                        ? plain(refDrawing.paths ?? [])
+                        ? shiftPathNodesX(
+                              plain(refDrawing.paths ?? []),
+                              refOffset
+                          )
                         : [];
                     if (
                         refDrawing &&
@@ -4042,7 +4068,15 @@ export async function collectBinaryFacts(
                         // FH-81f: Also defer component affine transforms on
                         // stroked/Pen component paths until after Node stroke
                         // expansion (matching Rust ExpandStrokes -> Decompose).
-                        const directPaths: any[] = plain(drawing.paths ?? []);
+                        const drawingOffset =
+                            typeof drawing?.offset === 'number' &&
+                            Number.isFinite(drawing.offset)
+                                ? drawing.offset
+                                : 0;
+                        const directPaths: any[] = shiftPathNodesX(
+                            plain(drawing.paths ?? []),
+                            drawingOffset
+                        );
                         const combined: any[] = [...directPaths];
                         for (const comp of components) {
                             combined.push(
@@ -4139,7 +4173,15 @@ export async function collectBinaryFacts(
                                 }
                             }
                         };
-                        const directPaths: any[] = plain(drawing.paths ?? []);
+                        const drawingOffset =
+                            typeof drawing?.offset === 'number' &&
+                            Number.isFinite(drawing.offset)
+                                ? drawing.offset
+                                : 0;
+                        const directPaths: any[] = shiftPathNodesX(
+                            plain(drawing.paths ?? []),
+                            drawingOffset
+                        );
                         const rebuilt: any[] = [...directPaths];
                         const ownDelta = ownAutoLeftDelta(drawing);
                         for (const comp of components) {
@@ -4451,13 +4493,28 @@ export async function collectBinaryFacts(
                         if (freeHasComp) {
                             hasComponents = true;
                         }
+                        const freeOffset =
+                            typeof layer.offset === 'number' &&
+                            Number.isFinite(layer.offset)
+                                ? layer.offset
+                                : 0;
                         free.push({
                             location: full(layer.location),
                             width: Number(layer.width ?? 0),
                             paths: freeHasComp
                                 ? null
                                 : shapes.map((shape) => ({
-                                      nodes: plain(shape.nodes ?? []),
+                                      nodes: plain(shape.nodes ?? []).map(
+                                          (node: any) =>
+                                              freeOffset !== 0 &&
+                                              node &&
+                                              typeof node.x === 'number'
+                                                  ? {
+                                                        ...node,
+                                                        x: node.x + freeOffset
+                                                    }
+                                                  : node
+                                      ),
                                       closed: shape.closed
                                   })),
                             ...(glyphShardHash && !freeHasComp
@@ -4468,7 +4525,7 @@ export async function collectBinaryFacts(
                             anchors: (layer.anchors ?? []).map(
                                 (anchor: any) => ({
                                     name: String(anchor.name),
-                                    x: Number(anchor.x),
+                                    x: Number(anchor.x) + freeOffset,
                                     y: Number(anchor.y)
                                 })
                             )

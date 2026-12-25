@@ -441,7 +441,7 @@ pub fn merge_reinterpolated_layer(existing: &JsonValue, regenerated: JsonValue) 
             merged.insert(list_key.to_string(), JsonValue::Array(Vec::new()));
         }
     }
-    for opt_key in ["vertical_advance", "vertical_origin"] {
+    for opt_key in ["vertical_advance", "vertical_origin", "offset"] {
         if !regenerated.contains_key(opt_key) {
             merged.remove(opt_key);
         }

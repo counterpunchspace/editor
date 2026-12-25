@@ -9555,6 +9555,7 @@ export class OutlineEditor {
     }
     private copyDrawingDataForStoredDrawing(drawingData: any): {
         width: number;
+        offset?: number;
         height?: number;
         vertWidth?: number;
         shapes?: any[];
@@ -9568,8 +9569,10 @@ export class OutlineEditor {
                 '[OutlineEditor] Stored drawing data has invalid width; refusing to materialize malformed drawing data.'
             );
         }
+        const offset = Number(drawingData?.offset);
         return {
             width,
+            ...(Number.isFinite(offset) && offset !== 0 ? { offset } : {}),
             ...(drawingData?.height !== undefined
                 ? { height: Number(drawingData.height) }
                 : {}),
