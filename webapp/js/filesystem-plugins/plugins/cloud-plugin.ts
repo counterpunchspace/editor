@@ -2778,6 +2778,10 @@ export class CloudPlugin extends FilesystemPlugin {
         let residencyChanged = false;
         const hydrate = (async (): Promise<string[]> => {
             const loaded: string[] = [];
+            // Protect UI-hydrated working glyphs (and their reverse dependents)
+            // from being evicted by a trailing `purpose: 'compile'` batch that
+            // queued into the same drain loop before the UI caller resolves.
+            const protectedUiIds = new Set<string>();
             try {
                 while (queued.length) {
                     const purpose = queued[0].purpose || 'ui';
@@ -2799,8 +2803,20 @@ export class CloudPlugin extends FilesystemPlugin {
                     const batchLoaded = await this._hydrateOverviewGlyphs({
                         text,
                         glyphNames,
-                        purpose
+                        purpose,
+                        protectedCompileIds:
+                            purpose === 'compile' && protectedUiIds.size > 0
+                                ? protectedUiIds
+                                : undefined
                     });
+                    if (purpose === 'ui') {
+                        const workingAfterUi =
+                            window.patchSyncEngine?.listSparseWorkingGlyphIds?.() ??
+                            [];
+                        for (const id of workingAfterUi) {
+                            if (id) protectedUiIds.add(id);
+                        }
+                    }
                     if (
                         this._lastOverviewHydrationChangedResidency === true ||
                         (this._lastOverviewHydrationChangedResidency === null &&
@@ -2840,6 +2856,7 @@ export class CloudPlugin extends FilesystemPlugin {
         text?: string;
         glyphNames?: string[];
         purpose?: 'ui' | 'compile';
+        protectedCompileIds?: ReadonlySet<string>;
     }): Promise<string[]> {
         this._lastOverviewHydrationChangedResidency = false;
         const assetId = this.activeAssetId;
@@ -2994,17 +3011,27 @@ export class CloudPlugin extends FilesystemPlugin {
             for (const id of preservedCompileEditorIds(workingSource)) {
                 pushPreserved(id);
             }
-            const remainingBudget = Math.max(
-                0,
-                SPARSE_RESIDENT_GLYPH_BUDGET -
-                    (required.size + preserved.length)
-            );
-            let addedWithinBudget = 0;
-            for (const id of workingSource) {
-                if (addedWithinBudget >= remainingBudget) break;
-                const before = preserved.length;
-                pushPreserved(id);
-                if (preserved.length > before) addedWithinBudget++;
+            // Only preserve UI-hydrated working glyphs (and their reverse
+            // dependents) when this compile pass ran queued behind a `ui` pass
+            // in the same `ensureSparseHydration` drain loop; standalone
+            // `purpose: 'compile'` passes must still be able to evict unrelated
+            // clean glyphs (e.g. FH-113 kerning-blocker residency checks).
+            if (
+                input.protectedCompileIds &&
+                input.protectedCompileIds.size > 0
+            ) {
+                const remainingBudget = Math.max(
+                    0,
+                    SPARSE_RESIDENT_GLYPH_BUDGET -
+                        (required.size + preserved.length)
+                );
+                let addedWithinBudget = 0;
+                for (const id of input.protectedCompileIds) {
+                    if (addedWithinBudget >= remainingBudget) break;
+                    const before = preserved.length;
+                    pushPreserved(id);
+                    if (preserved.length > before) addedWithinBudget++;
+                }
             }
             return preserved;
         };

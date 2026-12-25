@@ -7550,6 +7550,7 @@ export class PatchSyncEngine {
                         }
                         let batchResults:
                             HydratedCloudGlyphBatchEntry[] | null = null;
+                        let prehydratedHadMissingShards = false;
                         if (liveBatchShards.length === 0) {
                             batchResults = [];
                         } else if (prehydrated) {
@@ -7580,6 +7581,7 @@ export class PatchSyncEngine {
                                 batchResults =
                                     merged as HydratedCloudGlyphBatchEntry[];
                             } else {
+                                prehydratedHadMissingShards = true;
                                 const missingResults =
                                     hydrateCloudGlyphsBatchInRust(
                                         this._docHandle!,
@@ -7716,7 +7718,9 @@ export class PatchSyncEngine {
                                     this._syncTopLevelFontKeyFromYDoc(
                                         'glyphOrder'
                                     );
-                                    skipFontModelRebuild = true;
+                                    if (!prehydratedHadMissingShards) {
+                                        skipFontModelRebuild = true;
+                                    }
                                 }
                                 this._invalidateFontJsonGlyphIndex();
                                 this._noteGlyphModelRebuilt(null);

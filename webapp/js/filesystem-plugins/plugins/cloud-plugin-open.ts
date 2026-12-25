@@ -1105,6 +1105,10 @@ export const cloudPluginOpenMethods = {
                                         ingestGlyphBatch(batchResult);
                                     }
                                 );
+                                const uningestedDelta = new Map<
+                                    string,
+                                    Uint8Array
+                                >();
                                 for (const [
                                     documentId,
                                     bytes
@@ -1112,10 +1116,13 @@ export const cloudPluginOpenMethods = {
                                     if (
                                         bytes?.byteLength &&
                                         catalogDocIdSet.has(documentId) &&
-                                        !glyphBytes.has(documentId)
+                                        !ingestedDocIds.has(documentId)
                                     ) {
-                                        glyphBytes.set(documentId, bytes);
+                                        uningestedDelta.set(documentId, bytes);
                                     }
+                                }
+                                if (uningestedDelta.size > 0) {
+                                    ingestGlyphBatch(uningestedDelta);
                                 }
                             }
                             phaseTimings.glyphPackWallMs =

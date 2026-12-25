@@ -3312,6 +3312,8 @@ class FontManager {
         const bridge = window.patchSyncEngine;
         const reloadGeneration = this._externalReloadState.generation;
         const prevReloadState = this._externalReloadState;
+        const enteredFromProcessing =
+            prevReloadState.kind === 'processing-changes';
         this._externalReloadState = {
             kind: 'reloading-whole-source',
             generation: reloadGeneration,
@@ -3433,7 +3435,7 @@ class FontManager {
             ) {
                 const currentReload = this._externalReloadState;
                 this._externalReloadState =
-                    currentReload.pendingPaths.size > 0
+                    enteredFromProcessing || currentReload.pendingPaths.size > 0
                         ? {
                               kind: 'processing-changes',
                               generation: reloadGeneration,
