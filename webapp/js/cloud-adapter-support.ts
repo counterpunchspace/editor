@@ -2381,6 +2381,14 @@ type CloudVisibleRebaselineTargets = {
     fontInfoRefreshed: boolean;
 };
 
+function isUserFontSourceCompileError(error: unknown): boolean {
+    const message =
+        error instanceof Error ? error.message : String(error ?? '');
+    return /FeatureParsing|Errors encountered during feature parsing|Subsetting failed|RetainGlyphs failed/i.test(
+        message
+    );
+}
+
 export async function runCloudVisibleReconnectRebaseline(): Promise<CloudVisibleRebaselineTargets> {
     const refreshed: CloudVisibleRebaselineTargets = {
         editingFontRecompiled: false,
@@ -2396,8 +2404,19 @@ export async function runCloudVisibleReconnectRebaseline(): Promise<CloudVisible
         refreshed.canvasRefreshed = true;
     }
     if (typeof window.fontManager?.recompileEditingFont === 'function') {
-        await window.fontManager.recompileEditingFont();
-        refreshed.editingFontRecompiled = true;
+        try {
+            await window.fontManager.recompileEditingFont();
+            refreshed.editingFontRecompiled = true;
+        } catch (error) {
+            // A user-authored font-source compile error (e.g. invalid OpenType
+            // FEA syntax already latched & displayed by FontManager) is not a
+            // cloud transport/sync failure: keep refreshing Overview & FontInfo
+            // and let the reconnect barrier settle cleanly instead of wedging
+            // the session in `syncing` / `needs-visible-rebaseline` backoff.
+            if (!isUserFontSourceCompileError(error)) {
+                throw error;
+            }
+        }
     }
     const textRunEditor = window.glyphCanvas?.textRunEditor as
         | {

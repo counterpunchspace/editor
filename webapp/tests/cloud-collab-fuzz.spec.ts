@@ -1802,6 +1802,30 @@ test.describe('cloud collaboration fuzz', () => {
                                             ?.pendingSyncCount ?? null,
                                     status: plugin?.connectionStatus,
                                     docs: names.map((name: string) => {
+                                        if (
+                                            name === 'features' ||
+                                            name === 'featureset'
+                                        ) {
+                                            const fDoc =
+                                                bridge?._layoutDocs?.get?.(
+                                                    'features'
+                                                );
+                                            const fRoot =
+                                                fDoc?.getMap?.('font');
+                                            const fBytes =
+                                                bridge?.encodeDocumentState?.(
+                                                    'features'
+                                                )?.byteLength ?? null;
+                                            const transportStates =
+                                                plugin?._liveSession
+                                                    ?._transportStates;
+                                            const fState =
+                                                transportStates?.get?.(
+                                                    'features'
+                                                );
+                                            const fAdapter = fState?.adapter;
+                                            return `${name} layoutDoc=${Boolean(fDoc)} bytes=${fBytes} hasKey=${Boolean(fRoot?.has?.('features'))} rootKeys=${JSON.stringify(fRoot ? Array.from(fRoot.keys()) : [])} adapter=${fAdapter?.status ?? fState?.kind ?? 'none'} logId=${fAdapter?._appliedLogId ?? null} cpLogId=${fAdapter?._checkpointLogId ?? null} cpSha=${(bridge?.documentCheckpointSha256?.('features') ?? '').slice(0, 12)}`;
+                                        }
                                         const id =
                                             bridge?.glyphDocumentIdForName?.(
                                                 name
