@@ -7699,6 +7699,11 @@ export class PatchSyncEngine {
                                 this._rebuildGlyphNameIndexFromDocs(true);
                                 this._rehydrateEntireFontJsonFromYDoc();
                             } else {
+                                if (prehydrated) {
+                                    this._syncTopLevelFontKeyFromYDoc(
+                                        'glyphOrder'
+                                    );
+                                }
                                 this._invalidateFontJsonGlyphIndex();
                                 this._noteGlyphModelRebuilt(null);
                             }

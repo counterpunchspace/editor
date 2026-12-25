@@ -148,8 +148,27 @@ export class CloudDocumentSet {
         });
     }
     assembleFontJson(): Record<string, unknown> {
-        const core = yDocToJson(this.coreDoc.getMap('font'));
-        core.glyphs = this.assembleGlyphRecords();
+        const fontMap = this.coreDoc.getMap('font');
+        const core = yDocToJson(fontMap);
+        const yGlyphOrder = fontMap.get('glyphOrder');
+        if (yGlyphOrder instanceof Y.Array && yGlyphOrder.length > 0) {
+            core.glyphOrder = yGlyphOrder.toArray().map(String);
+        }
+        const glyphs = this.assembleGlyphRecords();
+        if (Array.isArray(core.glyphOrder) && glyphs.length > 1) {
+            const rank = new Map<string, number>();
+            (core.glyphOrder as string[]).forEach((name, index) => {
+                if (!rank.has(name)) rank.set(name, index);
+            });
+            glyphs.sort((a, b) => {
+                const aName = typeof a.name === 'string' ? a.name : '';
+                const bName = typeof b.name === 'string' ? b.name : '';
+                const aRank = rank.get(aName) ?? Number.MAX_SAFE_INTEGER;
+                const bRank = rank.get(bName) ?? Number.MAX_SAFE_INTEGER;
+                return aRank - bRank;
+            });
+        }
+        core.glyphs = glyphs;
         return mergeLayoutDocumentsIntoFontJson(core, this.layoutDocs);
     }
     applyRemoteUpdate(id: string, u: Uint8Array): void {
