@@ -263,9 +263,15 @@ import {
 } from '../recomposition-closure';
 import {
     applyDrawingOffsetToWorkingCopy,
-    stripDrawingOffsetFromWorkingCopy,
     translateDrawingContentsX
 } from '../x-translation-utils';
+import {
+    asLogicalDrawingForFingerprint,
+    shiftWorkingDrawingOffset,
+    stripOffsetAppliedForCompile,
+    toCanvasWorkingDrawing,
+    toLogicalDrawingPatch
+} from './working-drawing-codec';
 import { queueCanvasRefreshFromCommittedModel } from '../change-bridge-init';
 import { Bezier } from 'bezier-js';
 import type { Instance as TippyInstance } from 'tippy.js';
@@ -4258,7 +4264,7 @@ export class OutlineEditor {
             // `this.drawingData` would alias the editor working copy to live
             // `RustDocStore` reads so a concurrent remote update mid-drag silently
             // overwrites the dragged coordinates before `mouse.up()`.
-            const detachedRawDrawing = applyDrawingOffsetToWorkingCopy(
+            const detachedRawDrawing = toCanvasWorkingDrawing(
                 cloneJsonValue(rawDrawing) as Babelfont.Layer
             );
             currentDrawingData.width = detachedRawDrawing.width;
@@ -4269,11 +4275,9 @@ export class OutlineEditor {
             } else {
                 currentDrawingData.offset = detachedRawDrawing.offset;
             }
-            (
-                currentDrawingData as Babelfont.Layer & {
-                    _offsetApplied?: boolean;
-                }
-            )._offsetApplied = true;
+            toCanvasWorkingDrawing(currentDrawingData, {
+                alreadyApplied: true
+            });
             applyRestingShapeGeometryToEditorDrawing(
                 currentDrawingData,
                 detachedRawDrawing
@@ -5530,7 +5534,9 @@ export class OutlineEditor {
         // live preview writes the move into whichever model drawing is
         // current. Only a drawing that matches none of them changed under
         // the edit.
-        const fingerprint = drawingFingerprint(current);
+        const fingerprint = drawingFingerprint(
+            asLogicalDrawingForFingerprint(current)
+        );
         return (
             fingerprint !== guard.modelBaseline &&
             fingerprint !== guard.modelExpected &&
@@ -6084,8 +6090,7 @@ export class OutlineEditor {
             if (options?.invalidateShapeCache) {
                 drawingModel.invalidateShapeCache?.();
             }
-            const storageCopy =
-                stripDrawingOffsetFromWorkingCopy(currentDrawingData);
+            const storageCopy = toLogicalDrawingPatch(currentDrawingData);
             const storageOffset =
                 typeof storageCopy.offset === 'number' &&
                 Number.isFinite(storageCopy.offset)
@@ -9077,9 +9082,10 @@ export class OutlineEditor {
                 })
             );
         }
-        delete serializedDrawingData._verticalMetrics;
-        delete serializedDrawingData._interpolationLocation;
-        delete serializedDrawingData._offsetApplied;
+        stripOffsetAppliedForCompile(serializedDrawingData, {
+            mutateInPlace: true,
+            stripVisualMetadata: true
+        });
         return serializedDrawingData;
     }
     private stripComponentTransformsFromDrawingData(drawingData: any): any {
@@ -9277,8 +9283,10 @@ export class OutlineEditor {
                 ? drawing.offset
                 : 0;
         if (preservedSerializedDrawingData && drawingOffset !== 0) {
-            preservedSerializedDrawingData.offset = drawingOffset;
-            preservedSerializedDrawingData._offsetApplied = true;
+            toCanvasWorkingDrawing(preservedSerializedDrawingData, {
+                alreadyApplied: true,
+                offset: drawingOffset
+            });
         }
         if (preferExactComponentTransforms)
             preservedSerializedDrawingData.__preferExactComponentTransforms = true;
@@ -21415,14 +21423,7 @@ export class OutlineEditor {
         const previousWidth = currentDrawingData.width;
         this._pendingSidebearingBboxCenterAnchorScreen = bboxCenterAnchorScreen;
         if (side === 'left') {
-            const nextOffset =
-                (currentDrawingData.offset || 0) + sidebearingDelta;
-            currentDrawingData.offset = nextOffset === 0 ? 0 : nextOffset;
-            (
-                currentDrawingData as Babelfont.Layer & {
-                    _offsetApplied?: boolean;
-                }
-            )._offsetApplied = true;
+            shiftWorkingDrawingOffset(currentDrawingData, sidebearingDelta);
             translateDrawingContentsX(
                 {
                     shapes: currentDrawingData.shapes || [],
@@ -22908,13 +22909,7 @@ export class OutlineEditor {
                         outlineAffectedGlyphNames.size > 0;
                     if (!moved) return null;
                     if (shouldShiftWholeDrawingOffset && working) {
-                        const nextOffset = (working.offset || 0) + dx;
-                        working.offset = nextOffset === 0 ? 0 : nextOffset;
-                        (
-                            working as Babelfont.Layer & {
-                                _offsetApplied?: boolean;
-                            }
-                        )._offsetApplied = true;
+                        shiftWorkingDrawingOffset(working, dx);
                     }
                     this.armPendingKeyboardPreviewCommit(
                         preMoveDesc,
@@ -24397,24 +24392,30 @@ export class OutlineEditor {
                         ? `[SaveDrawingData] Saving nested edited glyph "${targetGlyphName}" with drawing: ${targetDrawingId}`
                         : `[SaveDrawingData] Saving ROOT glyph "${targetGlyphName}" with stack: ${this.glyphStack}`
                 );
-                const drawingToSave =
-                    stripDrawingOffsetFromWorkingCopy(currentDrawingData);
                 const savePolicy =
                     this.resolveCurrentWorkingDrawingWritePolicy();
-                if (
+                const preserveRestingShapes =
                     this.shouldPreserveUnbakedRestingShapes(
                         currentDrawingData,
                         activeStoredDrawing,
                         savePolicy
-                    ) &&
-                    typeof activeStoredDrawing?.toJSON === 'function'
-                ) {
-                    const storedJson =
-                        activeStoredDrawing.toJSON() as Babelfont.Layer;
-                    drawingToSave.shapes = Array.isArray(storedJson?.shapes)
-                        ? cloneJsonValue(storedJson.shapes)
-                        : [];
-                }
+                    ) && typeof activeStoredDrawing?.toJSON === 'function'
+                        ? (() => {
+                              const storedJson =
+                                  activeStoredDrawing.toJSON() as Babelfont.Layer;
+                              return Array.isArray(storedJson?.shapes)
+                                  ? (cloneJsonValue(
+                                        storedJson.shapes
+                                    ) as Babelfont.Shape[])
+                                  : [];
+                          })()
+                        : undefined;
+                const drawingToSave = toLogicalDrawingPatch(
+                    currentDrawingData,
+                    preserveRestingShapes !== undefined
+                        ? { preserveRestingShapes }
+                        : undefined
+                );
                 savedDrawing =
                     options !== undefined
                         ? await fontManager!.saveDrawingData(

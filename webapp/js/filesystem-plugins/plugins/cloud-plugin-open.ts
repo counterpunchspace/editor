@@ -724,16 +724,30 @@ export const cloudPluginOpenMethods = {
                         // `await structuralSha256Promise` is reached (await still rejects).
                         structuralSha256Promise.catch(() => {});
                         let glyphBytes = new Map<string, Uint8Array>();
-                        const fetchGlyphs = async (documentIds: string[]) =>
+                        const preassembledGlyphShards: PredecodedEncodedShard[] =
+                            [];
+                        const fetchGlyphs = async (
+                            documentIds: string[],
+                            onBatchReady?: (
+                                batchResult: Map<string, Uint8Array>,
+                                batchIds: string[],
+                                index: number
+                            ) => void
+                        ) =>
                             noteHydratedLogIds(
                                 await hydrator.hydrateDocumentSet(
                                     token,
                                     roomUrl,
                                     documentIds,
-                                    shardIoOptionsFromSession(session, {
-                                        progressOffset: session.completed,
-                                        progressTotal: session.total
-                                    })
+                                    {
+                                        ...shardIoOptionsFromSession(session, {
+                                            progressOffset: session.completed,
+                                            progressTotal: session.total
+                                        }),
+                                        ...(onBatchReady
+                                            ? { onBatchReady }
+                                            : {})
+                                    }
                                 )
                             );
                         if (options?.deferGlyphHydration) {
@@ -746,7 +760,25 @@ export const cloudPluginOpenMethods = {
                                 message: 'Loading font…'
                             });
                             const documentIds = catalogIds.map(glyphDocumentId);
-                            glyphBytes = await fetchGlyphs(documentIds);
+                            // Overlap per-lane log-id recording and shard-entry
+                            // assembly with remaining in-flight `/pack` lanes.
+                            glyphBytes = await fetchGlyphs(
+                                documentIds,
+                                (batchResult) => {
+                                    noteHydratedLogIds(batchResult);
+                                    for (const [
+                                        documentId,
+                                        bytes
+                                    ] of batchResult) {
+                                        if (bytes?.byteLength) {
+                                            preassembledGlyphShards.push({
+                                                documentId,
+                                                bytes
+                                            });
+                                        }
+                                    }
+                                }
+                            );
                             const missingPublished = documentIds.filter(
                                 (documentId) =>
                                     !glyphBytes.get(documentId)?.byteLength
@@ -844,7 +876,11 @@ export const cloudPluginOpenMethods = {
                             ...toShards(layoutBytes, true, (id) =>
                                 documentSet.layoutDocs.get(id)
                             ),
-                            ...toShards(glyphBytes)
+                            ...(preassembledGlyphShards.length ===
+                                glyphBytes.size &&
+                            preassembledGlyphShards.length > 0
+                                ? preassembledGlyphShards
+                                : toShards(glyphBytes))
                         ];
                         transferredNonGlyphDocs = true;
                     } finally {

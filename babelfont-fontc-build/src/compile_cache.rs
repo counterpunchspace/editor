@@ -225,7 +225,9 @@ pub(crate) struct CommittedTtfDirtyDelta {
     pub codepoints_changed: bool,
     /// True if any in-subset glyph's `anchors` changed (`GPOS` splice needed).
     pub anchors_changed: bool,
-    /// In-subset source glyph names whose `codepoints` or `anchors` changed.
+    /// True if any in-subset glyph's non-`Mark`/`Unknown` `category` changed (`GDEF` splice needed).
+    pub gdef_changed: bool,
+    /// In-subset source glyph names whose `codepoints`, `anchors`, or `category` changed.
     pub dirty_meta_glyphs: HashSet<SmolStr>,
     /// True if an ineligible change occurred (forces full `fontc` fallback).
     pub ineligible: bool,
@@ -321,6 +323,7 @@ impl WorkerCompileCache {
     }
 
     /// Read `features_epoch` and release the lock immediately (safe inside argument lists).
+    #[cfg(test)]
     #[inline]
     pub fn current_features_epoch() -> u64 {
         Self::lock().features_epoch

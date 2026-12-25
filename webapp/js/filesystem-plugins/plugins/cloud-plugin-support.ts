@@ -478,9 +478,32 @@ export async function prepareAndCreatePendingCloudAsset(
     name: string,
     beforeCreate?: (seed: CloudSaveSeedCapture) => Promise<void> | void
 ): Promise<{ asset: CloudAsset; seed: CloudSaveSeedCapture }> {
-    const user = await host._ensureCloudUser({ allowSignInPrompt: true });
+    const needsLocalSparseHydrate = Boolean(
+        typeof window !== 'undefined' &&
+        (window.fontManager?.usesLocalSparseHydration?.() ??
+            window.fontManager?.isLocalSparseFont?.())
+    );
+    // Overlap local sparse glyph hydration with cloud auth verification so
+    // auth network RTT doesn't serialize ahead of local WASM hydration.
+    // Defer hydration errors until auth succeeds so unauthenticated callers
+    // still fail closed with 'Authentication required'.
+    const localHydratePromise = needsLocalSparseHydrate
+        ? Promise.resolve()
+              .then(() => window.fontManager?.hydrateAllLocalGlyphs?.())
+              .then(
+                  () => ({ ok: true as const }),
+                  (error) => ({ ok: false as const, error })
+              )
+        : null;
+    const [user, localHydrateResult] = await Promise.all([
+        host._ensureCloudUser({ allowSignInPrompt: true }),
+        localHydratePromise
+    ]);
     if (!user) {
         throw new Error('Authentication required');
+    }
+    if (localHydrateResult && !localHydrateResult.ok) {
+        throw localHydrateResult.error;
     }
     await host.prepareToSeed();
     const preEncoded = host._consumePreparedSeed?.() ?? null;

@@ -6565,17 +6565,48 @@ export class PatchSyncEngine {
             if (this._isCatalogEmpty()) {
                 // Fast path when seeding a fresh empty catalog (e.g. initial
                 // Layout 2 Save As): skip `_readCatalogJson()` and per-entry
-                // deep equality checks.
-                for (const [glyphId, entry] of Object.entries(
-                    owned.glyphCatalog
-                )) {
-                    operations.push({
-                        op: 'set',
-                        path: [CORE_GLYPH_CATALOG_KEY, glyphId],
-                        oldValue: undefined,
-                        newValue: entry,
-                        ...catalogOp
-                    });
+                // deep equality checks. In Layout 2 outside an open
+                // transaction, bulk-populate each `catalog:<bucket>` Y.Doc
+                // directly in a single Y.Doc transaction instead of building
+                // N individual `TransactionBufferedOperation` diff objects.
+                if (layoutActive && this._tx.kind !== 'open') {
+                    const layout = this.roomLayout!;
+                    const byCatalogBucket = new Map<
+                        string,
+                        Array<[string, unknown]>
+                    >();
+                    for (const [glyphId, entry] of Object.entries(
+                        owned.glyphCatalog
+                    )) {
+                        const documentId = catalogRoomFor(layout, glyphId);
+                        let bucket = byCatalogBucket.get(documentId);
+                        if (!bucket) {
+                            bucket = [];
+                            byCatalogBucket.set(documentId, bucket);
+                        }
+                        bucket.push([glyphId, entry]);
+                    }
+                    for (const [documentId, entries] of byCatalogBucket) {
+                        const doc = this._ensureLayoutDoc(documentId);
+                        doc.transact(() => {
+                            const map = doc.getMap(CATALOG_ROOT_KEY);
+                            for (const [glyphId, entry] of entries) {
+                                map.set(glyphId, toYType(entry));
+                            }
+                        }, FONT_EDIT_ORIGIN);
+                    }
+                } else {
+                    for (const [glyphId, entry] of Object.entries(
+                        owned.glyphCatalog
+                    )) {
+                        operations.push({
+                            op: 'set',
+                            path: [CORE_GLYPH_CATALOG_KEY, glyphId],
+                            oldValue: undefined,
+                            newValue: entry,
+                            ...catalogOp
+                        });
+                    }
                 }
             } else {
                 const previousCatalog = (this._readCatalogJson() ??

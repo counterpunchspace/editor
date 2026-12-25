@@ -54,6 +54,7 @@ import {
 } from './compile-filter-host';
 import { callSourceWasmOp } from './source-wasm-ops';
 import type { Babelfont } from './babelfont';
+import { stripOffsetAppliedForCompile } from './glyph-canvas/working-drawing-codec';
 import { designspaceToUserspace } from './locations';
 import type { DesignspaceLocation, UserspaceLocation } from './locations';
 import {
@@ -4826,10 +4827,10 @@ class FontManager {
         );
         if (normalizedLocation) normalizedDrawing.location = normalizedLocation;
         else delete normalizedDrawing.location;
-        if (drawingData._offsetApplied === true) {
-            delete normalizedDrawing.offset;
-        }
-        delete normalizedDrawing._offsetApplied;
+        stripOffsetAppliedForCompile(
+            normalizedDrawing as Babelfont.Layer & { _offsetApplied?: unknown },
+            { mutateInPlace: true }
+        );
         return normalizedDrawing;
     }
     /**
@@ -7136,23 +7137,10 @@ class FontManager {
             layerId: drawingId,
             operation: 'prepareCompileFacingDrawingUpdate'
         });
-        const rawWithFlag = rawDrawingData as Babelfont.Layer & {
-            _offsetApplied?: unknown;
-        };
-        const needsStripOffset = rawWithFlag?._offsetApplied === true;
-        const needsWidthCopy = rawDrawingData?.width !== resolvedWidth;
-        let layerData: Babelfont.Layer = rawDrawingData;
-        if (needsStripOffset || needsWidthCopy) {
-            const copy = {
-                ...rawDrawingData,
-                width: resolvedWidth
-            } as Babelfont.Layer & { _offsetApplied?: unknown };
-            if (needsStripOffset) {
-                delete copy.offset;
-            }
-            delete copy._offsetApplied;
-            layerData = copy;
-        }
+        const layerData: Babelfont.Layer = stripOffsetAppliedForCompile(
+            rawDrawingData as Babelfont.Layer & { _offsetApplied?: unknown },
+            { resolvedWidth }
+        );
         return {
             glyphName,
             layerId: drawingId,
@@ -8511,11 +8499,9 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             fontOpenSessionState.modelLoaded = true;
             void finalizeStartupReadiness(openSessionId);
         }
-        // Update display
-        await fontManager!.onOpened();
-        if (!isActiveOpenSession(openSessionId)) return;
-        emitOpenLifecycle(openSessionId, 'onOpenedComplete');
-        // Trigger initial editing compile and capture the first result.
+        // Trigger initial editing compile immediately (overlapped with
+        // `onOpened()` UI chrome refresh) since all compile prerequisites are
+        // already ready after `loadFont` / `adoptResidentFont`.
         emitOpenLifecycle(openSessionId, 'editingCompileStart');
         window.addEventListener(
             'editingFontCompiled',
@@ -8534,6 +8520,10 @@ window.addEventListener('fontLoaded', async (event: Event) => {
                 error
             );
         });
+        // Update display concurrently while the worker compiles the editing font
+        await fontManager!.onOpened();
+        if (!isActiveOpenSession(openSessionId)) return;
+        emitOpenLifecycle(openSessionId, 'onOpenedComplete');
         const activeSessionForTimer = getActiveOpenSession(openSessionId);
         if (activeSessionForTimer) {
             activeSessionForTimer.timeoutId = window.setTimeout(() => {

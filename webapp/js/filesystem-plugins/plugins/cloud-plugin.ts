@@ -2243,16 +2243,32 @@ export class CloudPlugin extends FilesystemPlugin {
     }
     async prepareToSeed(): Promise<void> {
         this._lastPreparedSeed = null;
-        await flushPendingCloudSaveMutations();
-        if (
+        const needsLocalSparseHydrate = Boolean(
             window.fontManager?.usesLocalSparseHydration?.() ??
             window.fontManager?.isLocalSparseFont?.()
-        ) {
-            await window.fontManager.hydrateAllLocalGlyphs?.();
-        }
+        );
+        // Overlap local mutation flush + sparse glyph hydration with cloud
+        // eligibility & size-policy preflight so network RTT doesn't serialize
+        // behind local WASM hydration.
+        const localPrepPromise = flushPendingCloudSaveMutations().then(
+            async () => {
+                if (needsLocalSparseHydrate) {
+                    await window.fontManager?.hydrateAllLocalGlyphs?.();
+                }
+            }
+        );
+        const policyPreflightPromise = this._ensureCloudSizePolicy().catch(
+            () => null
+        );
+        await Promise.all([localPrepPromise, policyPreflightPromise]);
         const rawFontJson = this._currentFontJson();
         if (!rawFontJson) return;
-        const blocker = await this.getSaveAsBlocker();
+        const blockerPromise = this.getSaveAsBlocker();
+        const gatePromise = this.canAddGlyphs(0);
+        // Prevent unhandled rejection if an earlier check throws before
+        // `await gatePromise` is reached (await still propagates rejections).
+        gatePromise.catch(() => {});
+        const blocker = await blockerPromise;
         if (blocker) throw new Error(blocker.title);
         const hasLiveCloudSession = Boolean(
             this._liveSession || this._attachingSession
@@ -2293,7 +2309,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     );
                 }
             }
-            const gate = await this.canAddGlyphs(0);
+            const gate = await gatePromise;
             if (!gate.allowed) {
                 throw new Error(
                     gate.reason || 'Cloud seed blocked: glyph quota exceeded.'
@@ -2324,7 +2340,9 @@ export class CloudPlugin extends FilesystemPlugin {
                 } else {
                     shards =
                         typeof bridge?.encodeDocumentSetForSeed === 'function'
-                            ? (bridge.encodeDocumentSetForSeed() ?? [])
+                            ? (bridge.encodeDocumentSetForSeed({
+                                  copyBytes: false
+                              }) ?? [])
                             : (bridge?.encodeDocumentSet?.() ?? []);
                 }
             } else {
@@ -2339,7 +2357,9 @@ export class CloudPlugin extends FilesystemPlugin {
                     seedsWholeAsset: true
                 });
                 bridge?.syncCloudOwnedProjection?.(owned);
-                shards = bridge?.encodeDocumentSetForSeed?.() ?? [];
+                shards =
+                    bridge?.encodeDocumentSetForSeed?.({ copyBytes: false }) ??
+                    [];
             }
             // Every part must fit what the cloud can store and compact.
             const problems = findRoomsThatDoNotFit(shards, {
@@ -3392,6 +3412,8 @@ export class CloudPlugin extends FilesystemPlugin {
         }
     }
     // ── Eligibility ──────────────────────────────────────────────
+    private _eligibilityInFlight: Promise<CloudEligibility | null> | null =
+        null;
     /**
      * Fetch (and cache) cloud eligibility for the current user.
      * Returns null if the user is not authenticated or an error occurs.
@@ -3399,23 +3421,37 @@ export class CloudPlugin extends FilesystemPlugin {
     async checkEligibility(
         options: { fresh?: boolean } = {}
     ): Promise<CloudEligibility | null> {
-        if (options.fresh) this._eligibility = null;
+        if (options.fresh) {
+            this._eligibility = null;
+            this._eligibilityInFlight = null;
+        }
         if (this._eligibility) return this._eligibility;
-        const user = await this._ensureCloudUser({
-            allowSignInPrompt: true
-        });
-        if (!user) return null;
+        if (this._eligibilityInFlight) return await this._eligibilityInFlight;
+        const inflight = (async (): Promise<CloudEligibility | null> => {
+            const user = await this._ensureCloudUser({
+                allowSignInPrompt: true
+            });
+            if (!user) return null;
+            try {
+                const resp = await fetchCloudWebsite(
+                    this._websiteBaseUrl,
+                    '/api/cloud/eligibility'
+                );
+                if (!resp.ok) return null;
+                const data = (await resp.json()) as CloudEligibility;
+                this._eligibility = data;
+                return data;
+            } catch {
+                return null;
+            }
+        })();
+        this._eligibilityInFlight = inflight;
         try {
-            const resp = await fetchCloudWebsite(
-                this._websiteBaseUrl,
-                '/api/cloud/eligibility'
-            );
-            if (!resp.ok) return null;
-            const data = (await resp.json()) as CloudEligibility;
-            this._eligibility = data;
-            return data;
-        } catch {
-            return null;
+            return await inflight;
+        } finally {
+            if (this._eligibilityInFlight === inflight) {
+                this._eligibilityInFlight = null;
+            }
         }
     }
     private _buildMinimalCatalogFontJson(
