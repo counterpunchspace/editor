@@ -1283,13 +1283,18 @@ class GlyphCanvas {
             this.outlineEditor.getDrawingLinkGlyphName() ||
             this.getCurrentGlyphName();
         if (detail?.glyphName && detail.glyphName !== currentGlyphName) return;
-        if (this.outlineEditor.draggingSomething) {
+        if (
+            this.outlineEditor.draggingSomething ||
+            this.outlineEditor.isDragCommitInFlight ||
+            this.outlineEditor.hasPendingKeyboardPreviewCommit() ||
+            this.outlineEditor.keyboardPreviewCommitState.kind !== 'idle'
+        ) {
             console.log(
-                '[DRAG-DEBUG] Skipping updatePropertiesUI from drawingFingerprintChanged during drag'
+                '[DRAG-DEBUG] Skipping updatePropertiesUI from drawingFingerprintChanged during interactive edit'
             );
             return;
         }
-        void this.updatePropertiesUI();
+        void this.updatePropertiesUI({ skipAutoSelectMatchingDrawing: true });
     };
     /**
      * Copy selected overview glyphs as Counterpunch JSON (whole-glyph payload)
@@ -11685,10 +11690,13 @@ class GlyphCanvas {
                 }
                 if (
                     this.outlineEditor.draggingSomething ||
-                    this.outlineEditor.isDragCommitInFlight
+                    this.outlineEditor.isDragCommitInFlight ||
+                    this.outlineEditor.hasPendingKeyboardPreviewCommit() ||
+                    this.outlineEditor.keyboardPreviewCommitState.kind !==
+                        'idle'
                 ) {
                     console.log(
-                        '[DRAG-DEBUG] Skipping autoSelectMatchingDrawing from updatePropertiesUI during drag'
+                        '[DRAG-DEBUG] Skipping autoSelectMatchingDrawing from updatePropertiesUI during interactive edit'
                     );
                     return;
                 }
@@ -12826,11 +12834,15 @@ function scheduleDeferredPropertiesUiUpdate(options?: {
                 return;
             }
             const skipAutoSelectMatchingDrawing = Boolean(
-                oe?.active &&
-                oe.selectedDrawingId &&
-                oe.drawingData &&
-                oe.findMatchingDrawingForActiveEdit?.()?.id ===
-                    oe.selectedDrawingId
+                oe?.draggingSomething ||
+                oe?.isDragCommitInFlight ||
+                oe?.hasPendingKeyboardPreviewCommit?.() ||
+                (oe?.keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle' ||
+                (oe?.active &&
+                    oe.selectedDrawingId &&
+                    oe.drawingData &&
+                    oe.findMatchingDrawingForActiveEdit?.()?.id ===
+                        oe.selectedDrawingId)
             );
             void currentGc.updatePropertiesUI({
                 skipAutoSelectMatchingDrawing

@@ -2943,8 +2943,10 @@ export async function handleRemoteChangeRefresh(
  * visual-only operation.
  */
 export function queueCanvasRefreshFromCommittedModel(): Promise<void> {
-    return enqueueBridgeSync(async () => {
-        await refreshCanvasFromCommittedModelSync();
+    return enqueueCommittedChangeRefresh(async () => {
+        await refreshCanvasFromCommittedModelSync(undefined, undefined, {
+            preferExactDrawingDataRefresh: true
+        });
     });
 }
 

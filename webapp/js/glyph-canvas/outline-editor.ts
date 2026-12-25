@@ -23714,6 +23714,14 @@ export class OutlineEditor {
                 error instanceof Error &&
                 error.message.includes('Interpolation cancelled')
             ) {
+                if (
+                    this.hasPendingKeyboardPreviewCommit() ||
+                    this._keyboardPreviewCommitState.kind !== 'idle'
+                ) {
+                    this._markRefreshAfterPreviewCommit();
+                    return;
+                }
+                if (this.draggingSomething || this.isDragCommitInFlight) return;
                 if (retryCount < 1 && isCurrentFetch()) {
                     await this.fetchDrawingData(
                         skipRender,

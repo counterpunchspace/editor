@@ -11128,7 +11128,14 @@ export class Glyph extends ArrayElementBase {
     }
     private scheduleFilteredBooleanFingerprintRefresh(sourceKey: string): void {
         if (typeof window === 'undefined') return;
-        if (window.glyphCanvas?.outlineEditor?.draggingSomething) return;
+        const oe = window.glyphCanvas?.outlineEditor;
+        if (
+            oe?.draggingSomething ||
+            oe?.isDragCommitInFlight ||
+            oe?.hasPendingKeyboardPreviewCommit?.() ||
+            (oe?.keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
+        )
+            return;
         const glyphName = this.name;
         if (!glyphName) return;
         if (filteredBooleanFingerprintInflight.get(glyphName) === sourceKey)
