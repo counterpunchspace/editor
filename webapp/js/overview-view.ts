@@ -34,8 +34,13 @@ function timelineSpanEndSafe(spanId: string) {
 console.log('[OverviewView]', 'overview-view.js loaded');
 
 let glyphOverviewInstance: any = null;
+let overviewMainContainer: HTMLElement | null = null;
 let pendingInitialOpenSession: string | null = null;
 let pendingInitialOpenStartedAt: number | null = null;
+let pendingHiddenOverviewTilesDirty = false;
+let pendingHiddenOverviewRenderDirty = false;
+let pendingHiddenIdleHandle: number | null = null;
+let pendingHiddenIdleKind: 'idle' | 'timeout' | null = null;
 let initialRenderInProgress = false;
 let queuedRenderRequest: {
     reason: string;
@@ -43,6 +48,75 @@ let queuedRenderRequest: {
 } | null = null;
 let pendingFallbackAttempts = 0;
 const maxFallbackAttempts = 4;
+
+function isOverviewPaneHidden(): boolean {
+    if (typeof document === 'undefined') return false;
+    const overviewView = document.getElementById('view-overview');
+    if (!overviewView) return false;
+    if (
+        overviewView.classList.contains('collapsed-width') ||
+        overviewView.classList.contains('hidden') ||
+        overviewView.style.display === 'none'
+    ) {
+        return true;
+    }
+    return overviewMainContainer?.style.display === 'none';
+}
+
+function cancelPendingHiddenOverviewIdleBuild(): void {
+    if (pendingHiddenIdleHandle === null) return;
+    const handle = pendingHiddenIdleHandle;
+    const kind = pendingHiddenIdleKind;
+    pendingHiddenIdleHandle = null;
+    pendingHiddenIdleKind = null;
+    if (kind === 'idle' && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(handle);
+    } else {
+        clearTimeout(handle);
+    }
+}
+
+function scheduleHiddenOverviewTileBuild(): void {
+    cancelPendingHiddenOverviewIdleBuild();
+    const runIdleBuild = () => {
+        pendingHiddenIdleHandle = null;
+        pendingHiddenIdleKind = null;
+        if (!pendingHiddenOverviewTilesDirty) return;
+        if (!glyphOverviewInstance || !window.currentFontModel?.glyphs) return;
+        void (async () => {
+            if (!pendingHiddenOverviewTilesDirty) return;
+            pendingHiddenOverviewTilesDirty = false;
+            await updateOverviewTiles();
+        })();
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+        pendingHiddenIdleKind = 'idle';
+        pendingHiddenIdleHandle = window.requestIdleCallback(runIdleBuild, {
+            timeout: 2000
+        });
+    } else {
+        pendingHiddenIdleKind = 'timeout';
+        pendingHiddenIdleHandle = window.setTimeout(runIdleBuild, 1000);
+    }
+}
+
+async function flushHiddenOverviewBeforeShow(reason: string): Promise<void> {
+    cancelPendingHiddenOverviewIdleBuild();
+    const needsTiles = pendingHiddenOverviewTilesDirty;
+    const needsRender = pendingHiddenOverviewRenderDirty;
+    pendingHiddenOverviewTilesDirty = false;
+    pendingHiddenOverviewRenderDirty = false;
+    if (!glyphOverviewInstance || !window.currentFontModel?.glyphs) {
+        return;
+    }
+    if (needsTiles) {
+        glyphOverviewInstance.setOutlinePaintAllowed?.(false);
+        await updateOverviewTiles();
+    }
+    if (needsTiles || needsRender || reason === 'view-opened') {
+        await renderOverviewAndEmit(reason);
+    }
+}
 
 function emitInitialRenderComplete(
     openSessionId: string,
@@ -297,6 +371,7 @@ async function initOverviewView() {
     ) as HTMLElement | null;
     if (overviewContent) {
         const mainContainer = document.createElement('div');
+        overviewMainContainer = mainContainer;
         mainContainer.style.cssText =
             'display:flex;width:100%;height:100%;overflow:hidden';
         mainContainer.innerHTML =
@@ -330,10 +405,15 @@ async function initOverviewView() {
                 glyphOverviewInstance.attachPropertyPanel(propertyPanel);
             }
 
-            // Populate with current font glyphs if available.
+            // Populate with current font glyphs if available and visible.
             // Outline paint waits for fontReady so startup location/state settle first.
             if (window.currentFontModel?.glyphs) {
-                await updateOverviewTiles();
+                if (isOverviewPaneHidden()) {
+                    pendingHiddenOverviewTilesDirty = true;
+                    pendingHiddenOverviewRenderDirty = true;
+                } else {
+                    await updateOverviewTiles();
+                }
             }
         } else {
             console.warn(
@@ -368,7 +448,7 @@ async function initOverviewView() {
                     glyphOverviewInstance &&
                     window.currentFontModel?.glyphs
                 ) {
-                    void renderOverviewAndEmit('view-opened');
+                    void flushHiddenOverviewBeforeShow('view-opened');
                 }
                 wasCollapsed = isCollapsed;
             };
@@ -407,6 +487,35 @@ const queueOverviewRefresh = (
     pendingInitialOpenSession = openSessionId;
     pendingInitialOpenStartedAt = openedAt;
     pendingFallbackAttempts = 0;
+
+    // When the overview pane is hidden (for example opening directly in
+    // Editing View), avoid blocking startup / bridgeMs with a full-font tile
+    // rebuild + outline paint on the fontReady microtask. Mark it dirty, let
+    // idle time warm the tile list, and always rebuild/render fresh on show.
+    if (isOverviewPaneHidden()) {
+        pendingHiddenOverviewTilesDirty = true;
+        pendingHiddenOverviewRenderDirty = true;
+        scheduleHiddenOverviewTileBuild();
+        if (openSessionId) {
+            emitInitialRenderComplete(
+                openSessionId,
+                `${reason}-deferred-hidden`,
+                window.currentFontModel?.glyphs?.length || 0,
+                0,
+                openedAt !== null ? performance.now() - openedAt : null,
+                true
+            );
+            pendingInitialOpenSession = null;
+            pendingInitialOpenStartedAt = null;
+        }
+        glyphOverviewInstance?.setOutlinePaintAllowed?.(true);
+        timelineSpanEndSafe(spanId);
+        return;
+    }
+
+    cancelPendingHiddenOverviewIdleBuild();
+    pendingHiddenOverviewTilesDirty = false;
+    pendingHiddenOverviewRenderDirty = false;
 
     // Run immediately on the next microtask instead of sleeping 100ms in a
     // timer so the overview tiles render and scroll the active glyph into view

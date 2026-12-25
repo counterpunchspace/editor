@@ -1243,11 +1243,9 @@ pub(crate) fn install_font_and_feature_caches(font: babelfont::Font) {
         let mut unified = counterpunch_core::doc_store::SharedUnifiedFont::from_font(font);
         unified.publish_seq = crate::model_bridge::next_shared_active_font_publish_seq();
         crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(Arc::new(unified)));
-        crate::model_bridge::SHARED_WORKER_FONT.store(None);
         *lock_unpoisoned(&FONT_CACHE) = None;
     } else {
         let arc_font = Arc::new(font);
-        crate::model_bridge::SHARED_WORKER_FONT.store(None);
         *lock_unpoisoned(&FONT_CACHE) = Some(arc_font);
     }
     WorkerCompileCache::lock().gsub_closure_graph = None;
@@ -2310,9 +2308,6 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     let mut taken_index = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE).take();
     let mut subset_patches: Vec<babelfont::Glyph> = Vec::with_capacity(subset_present_names.len());
     let (added_new_glyph, components_changed, exported_changed) = {
-        // Release SHARED_WORKER_FONT's Arc ref before Arc::make_mut so
-        // FONT_CACHE mutates in-place (strong_count == 1, zero deep Font clone).
-        crate::model_bridge::SHARED_WORKER_FONT.store(None);
         let mut font_guard = lock_unpoisoned(&FONT_CACHE);
         let Some(font_arc) = font_guard.as_mut() else {
             drop(font_guard);
@@ -2382,9 +2377,8 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                 }
             }
         }
-        // CW-259: Do not store `Arc::clone(font_arc)` into `SHARED_WORKER_FONT` (which
-        // would raise `FONT_CACHE`'s strong_count to 2 and force full-font clones on every
-        // subsequent `Arc::make_mut` across other `FONT_CACHE` mutators).
+        // CW-259: Keep FONT_CACHE at strong_count == 1 so subsequent
+        // `Arc::make_mut` calls mutate in place without cloning the font.
         (added_new_glyph, components_changed, exported_changed)
     };
     *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = taken_index;

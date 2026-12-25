@@ -20877,11 +20877,9 @@ fn cw259_patch_seeded_glyph_shards_keeps_font_cache_arc_unique() {
         .as_ref()
         .map(Arc::strong_count)
         .unwrap_or(0);
-    let shared_worker_is_none = crate::model_bridge::SHARED_WORKER_FONT.load().is_none();
     clear_font_cache();
 
     assert_eq!(strong_count, 1, "CW-259: FONT_CACHE Arc must remain strong_count == 1");
-    assert!(shared_worker_is_none, "CW-259: SHARED_WORKER_FONT must remain None");
 }
 
 #[test]

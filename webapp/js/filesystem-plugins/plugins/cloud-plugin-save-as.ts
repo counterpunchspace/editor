@@ -27,6 +27,7 @@ import {
 import {
     estimateCloudTransferTimeoutMs,
     formatCloudByteCount,
+    isUsableInlineSeedGrant,
     prepareAndCreatePendingCloudAsset,
     recaptureCloudSaveSeedAfterDisconnect,
     recaptureCloudSaveSeedIfBridgeChanged,
@@ -166,10 +167,26 @@ export const cloudPluginSaveAsMethods = {
                                   roomUrl: asset.roomUrl
                               }
                             : null;
+                    if (inlineRoomCredentials) {
+                        this._cacheAssetRole(assetId, 'owner');
+                    }
+                    const inlineSeedGrant = isUsableInlineSeedGrant(
+                        asset.seedGrant,
+                        { assetId, glyphCount: seed.glyphCount }
+                    )
+                        ? asset.seedGrant
+                        : null;
+                    if (
+                        inlineSeedGrant &&
+                        typeof seeder.setSaveGrant === 'function'
+                    ) {
+                        seeder.setSaveGrant(inlineSeedGrant, seed.glyphCount);
+                    }
                     const [roomCredentials] = await Promise.all([
                         inlineRoomCredentials
                             ? Promise.resolve(inlineRoomCredentials)
                             : this._fetchRoomToken(assetId),
+                        !inlineSeedGrant &&
                         typeof seeder._ensureSaveGrant === 'function'
                             ? seeder._ensureSaveGrant(
                                   seed.glyphCount,

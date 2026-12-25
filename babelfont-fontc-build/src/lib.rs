@@ -3730,6 +3730,12 @@ pub fn sync_shared_font_on_worker(
         .any(|name| shared.get_glyph(name.as_str()).is_none());
 
     // CW-05: acquire SUBSET_FONT_CACHE alone, patch in-place or drop, then release.
+    let subset_is_warm_for_append = WorkerCompileCache::lock().subset_font.is_some();
+    let gsub_graph_for_subset_append = if subset_is_warm_for_append {
+        get_or_build_gsub_closure_graph_from_shared(shared)
+    } else {
+        None
+    };
     let (
         subset_cache_was_warm,
         mut subset_cleared,
@@ -3748,6 +3754,7 @@ pub fn sync_shared_font_on_worker(
                 let mut must_clear = false;
                 let mut glyph_meta_changed = false;
                 let mut patches: Vec<&babelfont::Glyph> = Vec::new();
+                let mut appended_subset_glyphs: Vec<babelfont::Glyph> = Vec::new();
                 let mut newly_present: HashSet<&str> = HashSet::new();
                 for name in &changed_glyphs {
                     let Some(subset_glyph) = subset_font.glyphs.get(name.as_str()) else {
@@ -3780,8 +3787,39 @@ pub fn sync_shared_font_on_worker(
                                     .is_some_and(|g| g.exported)
                             });
                         if !closed_exported_swap {
-                            must_clear = true;
-                            break;
+                            let header_stations: HashSet<&str> = subset_font
+                                .masters
+                                .iter()
+                                .map(|m| m.id.as_str())
+                                .collect();
+                            let appendable = if subset_glyph.exported && new_glyph.exported {
+                                collect_appendable_component_deps(
+                                    shared,
+                                    |r, _| {
+                                        subset_font
+                                            .glyphs
+                                            .get(r)
+                                            .is_some_and(|g| g.exported)
+                                    },
+                                    Some(&header_stations),
+                                    &new_refs,
+                                    gsub_graph_for_subset_append.as_deref(),
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(added) = appendable {
+                                for dep_name in added {
+                                    if let Some(dep_g) = shared.get_glyph(dep_name.as_str()) {
+                                        appended_subset_glyphs
+                                            .push(clone_glyph_for_compile(dep_g, true));
+                                    }
+                                }
+                                glyph_meta_changed = true;
+                            } else {
+                                must_clear = true;
+                                break;
+                            }
                         }
                     }
                     let layer_master_or_location_changed = new_glyph.layers.iter().any(|nl| {
@@ -3917,6 +3955,11 @@ pub fn sync_shared_font_on_worker(
                     for new_glyph in patches {
                         if let Some(slot) = subset_font_mut.glyphs.get_mut(new_glyph.name.as_str()) {
                             *slot = clone_glyph_for_compile(new_glyph, true);
+                        }
+                    }
+                    for dep_g in appended_subset_glyphs {
+                        if subset_font_mut.glyphs.get(dep_g.name.as_str()).is_none() {
+                            subset_font_mut.glyphs.push(dep_g);
                         }
                     }
                     let next_subset_epoch = cache.subset_epoch.wrapping_add(1);
@@ -8844,7 +8887,6 @@ pub fn filtered_boolean_fingerprints(glyph_name: &str) -> Result<JsValue, JsValu
 pub fn clear_font_cache() {
     LOCAL_SPARSE_BACKED_FONT.store(false, Ordering::Relaxed);
     crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
-    crate::model_bridge::SHARED_WORKER_FONT.store(None);
     *lock_unpoisoned(&FONT_CACHE) = None;
     *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
     lock_unpoisoned(&PENDING_SHARD_PREV_NAMES).clear();

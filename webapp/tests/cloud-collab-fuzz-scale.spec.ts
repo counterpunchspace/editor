@@ -322,8 +322,64 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
             await installEditingFontCompileTracker(mainPage);
             await waitForEditingCompile(mainPage, { settleMs: 0 });
             await waitForCloudLiveIdle(mainPage, 60000);
+            const countUniqueRoomCalls = (
+                targetPage: Page,
+                mark: ReturnType<typeof markOpenTraffic>
+            ) => {
+                const normalizeHttpWsUrl = (rawUrl: string): string =>
+                    rawUrl
+                        .replace(/^wss:/i, 'https:')
+                        .replace(/^ws:/i, 'http:')
+                        .split('#')[0];
+                const recorderIdx = roomTraffic.findIndex((recorder) =>
+                    recorder.sockets.some((sock) => sock.page === targetPage)
+                );
+                const socketStart =
+                    recorderIdx >= 0
+                        ? (mark.socketCounts[recorderIdx] ?? 0)
+                        : 0;
+                const openedWsEvents =
+                    recorderIdx >= 0
+                        ? roomTraffic[recorderIdx].sockets
+                              .slice(socketStart)
+                              .filter(
+                                  (sock) =>
+                                      sock.page === targetPage &&
+                                      sock.event === 'open'
+                              )
+                        : [];
+                const openedWsUrls = new Set(
+                    openedWsEvents.map((sock) => normalizeHttpWsUrl(sock.url))
+                );
+                // Exclude WebSocket HTTP upgrade requests already counted in
+                // `wsCalls` so room call counts reflect unique round-trips.
+                const httpCalls = roomTraffic.reduce(
+                    (sum, recorder, idx) =>
+                        sum +
+                        recorder.requests
+                            .slice(mark.requestCounts[idx] ?? 0)
+                            .filter((req) => {
+                                if (req.page !== targetPage) return false;
+                                if (/^wss?:/i.test(req.url)) return false;
+                                if (
+                                    req.method === 'GET' &&
+                                    openedWsUrls.has(
+                                        normalizeHttpWsUrl(req.url)
+                                    )
+                                ) {
+                                    return false;
+                                }
+                                return true;
+                            }).length,
+                    0
+                );
+                return httpCalls + openedWsEvents.length;
+            };
             const fustatSeedMs = Date.now() - seedStartMs;
-            record(`fustatSeedMs=${fustatSeedMs}ms`);
+            const seedRoomCalls = countUniqueRoomCalls(mainPage, seedMark);
+            record(
+                `fustatSeedMs=${fustatSeedMs}ms seedRoomCalls=${seedRoomCalls}`
+            );
 
             expectOpenAndSeedTrafficBudget({
                 label: 'scale: Save As -> Cloud',
@@ -647,20 +703,7 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
             const afterBridgeMs = Date.now();
             await waitForCloudLiveIdle(freshPage, 60000);
             const afterLiveIdleMs = Date.now();
-            const freshRoomHttpCalls = roomTraffic.reduce(
-                (sum, recorder, idx) =>
-                    sum +
-                    recorder.requests
-                        .slice(freshMark.requestCounts[idx] ?? 0)
-                        .filter((req) => req.page === freshPage).length,
-                0
-            );
-            const freshRoomWsCalls = freshTraffic
-                ? freshTraffic.sockets
-                      .slice(freshSocketStart)
-                      .filter((sock) => sock.event === 'open').length
-                : 0;
-            const openRoomCalls = freshRoomHttpCalls + freshRoomWsCalls;
+            const openRoomCalls = countUniqueRoomCalls(freshPage, freshMark);
             const fustatHydrateFullMs = afterLiveIdleMs - fullHydrateStartMs;
             const fustatHydrateFullPhases = {
                 gotoMs: afterGotoMs - fullHydrateStartMs,
@@ -742,6 +785,7 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
                     fustatSeedMs,
                     fustatHydrateFullMs,
                     fustatHydrateSparseMs,
+                    seedRoomCalls,
                     openRoomCalls
                 })}`
             );

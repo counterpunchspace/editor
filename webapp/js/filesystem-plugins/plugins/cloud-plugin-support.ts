@@ -465,6 +465,7 @@ export async function createPendingCloudAsset(options: {
         asset: CloudAsset;
         roomToken?: string;
         roomUrl?: string;
+        seedGrant?: unknown;
     };
     const asset = data.asset;
     const inlineRoomToken =
@@ -479,14 +480,64 @@ export async function createPendingCloudAsset(options: {
             : typeof asset?.roomUrl === 'string' && asset.roomUrl
               ? asset.roomUrl
               : undefined;
-    if (inlineRoomToken && inlineRoomUrl) {
+    const inlineSeedGrant =
+        data.seedGrant &&
+        typeof data.seedGrant === 'object' &&
+        !Array.isArray(data.seedGrant)
+            ? data.seedGrant
+            : asset?.seedGrant &&
+                typeof asset.seedGrant === 'object' &&
+                !Array.isArray(asset.seedGrant)
+              ? asset.seedGrant
+              : undefined;
+    if ((inlineRoomToken && inlineRoomUrl) || inlineSeedGrant) {
         return {
             ...asset,
-            roomToken: inlineRoomToken,
-            roomUrl: inlineRoomUrl
+            ...(inlineRoomToken && inlineRoomUrl
+                ? { roomToken: inlineRoomToken, roomUrl: inlineRoomUrl }
+                : {}),
+            ...(inlineSeedGrant ? { seedGrant: inlineSeedGrant } : {})
         };
     }
     return asset;
+}
+
+export function isUsableInlineSeedGrant(
+    grant: unknown,
+    options: { assetId?: string; glyphCount: number; now?: number }
+): grant is Record<string, unknown> {
+    if (!grant || typeof grant !== 'object' || Array.isArray(grant)) {
+        return false;
+    }
+    const record = grant as Record<string, unknown>;
+    if (
+        options.assetId &&
+        typeof record.assetId === 'string' &&
+        record.assetId !== options.assetId
+    ) {
+        return false;
+    }
+    const expiresAt =
+        typeof record.expiresAt === 'number'
+            ? record.expiresAt
+            : typeof record.exp === 'number'
+              ? record.exp
+              : null;
+    const now = options.now ?? Date.now();
+    if (
+        expiresAt !== null &&
+        (!Number.isFinite(expiresAt) || expiresAt <= now + 5_000)
+    ) {
+        return false;
+    }
+    if (
+        typeof record.glyphCount === 'number' &&
+        Number.isFinite(record.glyphCount) &&
+        record.glyphCount < options.glyphCount
+    ) {
+        return false;
+    }
+    return true;
 }
 
 export interface CloudPendingAssetHost {
@@ -1202,6 +1253,7 @@ export interface CloudAsset {
     connectedPeers?: number;
     roomToken?: string;
     roomUrl?: string;
+    seedGrant?: unknown;
 }
 
 export interface CloudEligibility {

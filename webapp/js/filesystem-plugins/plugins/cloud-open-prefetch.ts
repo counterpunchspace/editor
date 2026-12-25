@@ -15,6 +15,7 @@ import {
     type CloudRoomTokenResult
 } from '../../cloud-adapter-support';
 import { fontCompilation } from '../../font-compilation';
+import { ensureRustKernelReady } from '../../rust-kernel';
 import { resolveWebsiteURL } from '../../website-url';
 import {
     FONT_CORE_DOCUMENT_ID,
@@ -118,6 +119,12 @@ function isSparseUrlParamSet(): boolean {
     }
 }
 
+export function chooseGlyphPackConcurrency(glyphShardCount: number): number {
+    if (glyphShardCount <= 600) return 1;
+    if (glyphShardCount <= 1800) return 2;
+    return 5;
+}
+
 export function startSpeculativeCloudOpenPrefetch(
     assetId: string
 ): SpeculativeCloudOpenPrefetch | null {
@@ -137,6 +144,21 @@ export function startSpeculativeCloudOpenPrefetch(
     const controller =
         typeof AbortController !== 'undefined' ? new AbortController() : null;
     const startedAt = Date.now();
+
+    // Start worker WASM compilation as soon as main-thread WASM is ready
+    // rather than waiting for the structural `/pack` HTTP RTT too, so sparse
+    // opens (and slow structural responses) never serialize main WASM +
+    // structural pack + worker WASM.
+    if (typeof Worker !== 'undefined') {
+        void Promise.resolve()
+            .then(() => ensureRustKernelReady())
+            .then(() => {
+                if (!controller?.signal.aborted) {
+                    void fontCompilation.initialize().catch(() => undefined);
+                }
+            })
+            .catch(() => undefined);
+    }
 
     const roomTokenPromise = (async () => {
         const t0 = nowMs();
@@ -167,12 +189,6 @@ export function startSpeculativeCloudOpenPrefetch(
             const logIds = new Map<string, number | null>();
             for (const documentId of shards.keys()) {
                 logIds.set(documentId, hydrator.hydratedLogId(documentId));
-            }
-            // Start worker WASM compilation once the structural pack has landed
-            // so it does not compete with main-thread WASM compile during t=0..1.5s,
-            // while still finishing before `fontLoaded` needs it.
-            if (!controller?.signal.aborted && typeof Worker !== 'undefined') {
-                void fontCompilation.initialize().catch(() => undefined);
             }
             return {
                 shards,
@@ -242,7 +258,9 @@ export function startSpeculativeCloudOpenPrefetch(
                         result.roomUrl,
                         [...glyphShardIds],
                         {
-                            concurrency: 5,
+                            concurrency: chooseGlyphPackConcurrency(
+                                glyphShardIds.length
+                            ),
                             ...(controller
                                 ? { signal: controller.signal }
                                 : {}),

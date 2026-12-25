@@ -784,6 +784,157 @@ export type PointDragSnapState =
               | { kind: 'close-open-path'; target: OpenPathEndpointRef };
       };
 
+export type PenStrokeDragPayload = {
+    contourIndex: number;
+    pointId: string;
+    part: 'center' | 'left' | 'right' | 'tensionIn' | 'tensionOut';
+    startHandle: PenEvaluatedHandle;
+    skeletonNodeIndex: number | null;
+    startNodePos: { x: number; y: number; smooth?: boolean } | null;
+    startPrevSeg: PenNudgeSegmentSnapshot | null;
+    startNextSeg: PenNudgeSegmentSnapshot | null;
+    startInnerFoldLimit: { side: 'left' | 'right'; radius: number } | null;
+    moved: boolean;
+};
+
+export type PenThicknessDragPayload = {
+    startGlyphX: number;
+    startGlyphY: number;
+    entries: Array<{
+        contourIndex: number;
+        pointId: string;
+        startHandle: PenEvaluatedHandle;
+        isTerminal: boolean;
+    }>;
+    moved: boolean;
+};
+
+export type PenHudState = {
+    text: string;
+    accent: string;
+    mouseX: number;
+    mouseY: number;
+};
+
+export type PenFenceState = {
+    contourIndex: number;
+    pointId: string;
+    hitAngleFence: boolean;
+    hitInnerFoldFence: boolean;
+    snappedCenter: boolean;
+};
+
+export type PenStrokeDragState =
+    | { kind: 'idle' }
+    | {
+          kind: 'dragging-handle';
+          drag: PenStrokeDragPayload;
+          hud: PenHudState | null;
+          fenceState: PenFenceState | null;
+      }
+    | {
+          kind: 'dragging-thickness';
+          drag: PenThicknessDragPayload;
+          hud: PenHudState | null;
+      };
+
+export type PenLiveCompileState =
+    | {
+          kind: 'idle';
+          cancelGeneration: number;
+          didSave: boolean;
+      }
+    | {
+          kind: 'scheduled';
+          cancelGeneration: number;
+          didSave: boolean;
+          timer: number;
+          dirty: boolean;
+      }
+    | {
+          kind: 'in-flight';
+          cancelGeneration: number;
+          didSave: boolean;
+          promise: Promise<void>;
+          dirtyQueued: boolean;
+      }
+    | {
+          kind: 'reconciling';
+          cancelGeneration: number;
+          didSave: boolean;
+      };
+
+export type SidebearingTargetRef = { glyphName: string; layerId: string };
+
+export type PendingSidebearingCommitSync = {
+    changedDrawingTargets: SidebearingTargetRef[];
+    workerReplayTargets: SidebearingTargetRef[];
+    affectedGlyphNames: Set<string>;
+    recomposeTargets: SidebearingTargetRef[];
+};
+
+export type SidebearingDragSessionData = {
+    dragFrame: number | null;
+    paintFrame: number | null;
+    layout: { width: number } | null;
+    pendingBboxCenterAnchorScreen: { x: number; y: number } | null;
+    pendingBackgroundDeltaX: number;
+    affectedGlyphNames: Set<string>;
+    lastLiveAdvances: Record<string, number>;
+    sessionStartWidths: Record<string, number>;
+    sessionStartShapedAx: number[] | null;
+    previewTargets: SidebearingTargetRef[];
+    recomposeTargets: SidebearingTargetRef[];
+    widthGlyphNames: Set<string>;
+    pendingCommitSync: PendingSidebearingCommitSync | null;
+};
+
+export type SidebearingDragSessionState =
+    | { kind: 'idle' }
+    | ({
+          kind: 'dragging';
+          pointerBaselineReady: boolean;
+      } & SidebearingDragSessionData)
+    | ({ kind: 'settling' } & SidebearingDragSessionData);
+
+function createEmptySidebearingSessionData(): SidebearingDragSessionData {
+    return {
+        dragFrame: null,
+        paintFrame: null,
+        layout: null,
+        pendingBboxCenterAnchorScreen: null,
+        pendingBackgroundDeltaX: 0,
+        affectedGlyphNames: new Set(),
+        lastLiveAdvances: {},
+        sessionStartWidths: {},
+        sessionStartShapedAx: null,
+        previewTargets: [],
+        recomposeTargets: [],
+        widthGlyphNames: new Set(),
+        pendingCommitSync: null
+    };
+}
+
+function isSidebearingSessionDataEmpty(
+    data: SidebearingDragSessionData
+): boolean {
+    return (
+        data.dragFrame === null &&
+        data.paintFrame === null &&
+        data.layout === null &&
+        data.pendingBboxCenterAnchorScreen === null &&
+        data.pendingBackgroundDeltaX === 0 &&
+        data.affectedGlyphNames.size === 0 &&
+        Object.keys(data.lastLiveAdvances).length === 0 &&
+        Object.keys(data.sessionStartWidths).length === 0 &&
+        data.sessionStartShapedAx === null &&
+        data.previewTargets.length === 0 &&
+        data.recomposeTargets.length === 0 &&
+        data.widthGlyphNames.size === 0 &&
+        data.pendingCommitSync === null
+    );
+}
+
 export type TransientAnchor = {
     pluginId: string;
     name: string;
@@ -1030,37 +1181,292 @@ export class OutlineEditor {
         new Set();
     private _adjacentSnapInterpolationSessionId: number = 0;
     private _lastDragSaveTime: number = 0;
+    private _sidebearingDragSessionState: SidebearingDragSessionState = {
+        kind: 'idle'
+    };
+    get sidebearingDragSessionState(): SidebearingDragSessionState {
+        return this._sidebearingDragSessionState ?? { kind: 'idle' };
+    }
+    private ensureSidebearingSessionActive(): Exclude<
+        SidebearingDragSessionState,
+        { kind: 'idle' }
+    > {
+        const state = this._sidebearingDragSessionState;
+        if (state && state.kind !== 'idle') return state;
+        const next: SidebearingDragSessionState = {
+            kind: 'settling',
+            ...createEmptySidebearingSessionData()
+        };
+        this._sidebearingDragSessionState = next;
+        return next;
+    }
+    private collapseSidebearingSessionIfEmpty(): void {
+        const state = this._sidebearingDragSessionState;
+        if (
+            state?.kind === 'settling' &&
+            isSidebearingSessionDataEmpty(state)
+        ) {
+            this._sidebearingDragSessionState = { kind: 'idle' };
+        }
+    }
+    private beginSidebearingDragSession(): void {
+        const state = this._sidebearingDragSessionState;
+        if (state?.kind === 'dragging') {
+            this._sidebearingDragSessionState = {
+                ...state,
+                pointerBaselineReady: false
+            };
+            return;
+        }
+        const data =
+            state?.kind === 'settling'
+                ? (() => {
+                      const { kind: _kind, ...rest } = state;
+                      return rest;
+                  })()
+                : createEmptySidebearingSessionData();
+        this._sidebearingDragSessionState = {
+            kind: 'dragging',
+            pointerBaselineReady: false,
+            ...data
+        };
+    }
+    private endSidebearingDragSession(): void {
+        const state = this._sidebearingDragSessionState;
+        if (state?.kind !== 'dragging') return;
+        const {
+            kind: _kind,
+            pointerBaselineReady: _pointerBaselineReady,
+            ...data
+        } = state;
+        this._sidebearingDragSessionState = isSidebearingSessionDataEmpty(data)
+            ? { kind: 'idle' }
+            : { kind: 'settling', ...data };
+    }
+    resetSidebearingDragSessionState(options?: {
+        preservePendingBboxAnchor?: boolean;
+    }): void {
+        const state = this._sidebearingDragSessionState;
+        if (state && state.kind !== 'idle') {
+            if (state.dragFrame !== null) {
+                cancelAnimationFrame(state.dragFrame);
+            }
+            if (state.paintFrame !== null) {
+                cancelAnimationFrame(state.paintFrame);
+            }
+        }
+        const preservedAnchor =
+            options?.preservePendingBboxAnchor && state && state.kind !== 'idle'
+                ? state.pendingBboxCenterAnchorScreen
+                : null;
+        this._sidebearingDragSessionState = preservedAnchor
+            ? {
+                  kind: 'settling',
+                  ...createEmptySidebearingSessionData(),
+                  pendingBboxCenterAnchorScreen: preservedAnchor
+              }
+            : { kind: 'idle' };
+    }
     /** One mutate→anchor→paint frame for mouse sidebearing drag. */
-    private _sidebearingDragFrame: number | null = null;
+    private get _sidebearingDragFrame(): number | null {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? null : state.dragFrame;
+    }
+    private set _sidebearingDragFrame(frame: number | null) {
+        if (frame !== null) {
+            this.ensureSidebearingSessionActive().dragFrame = frame;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.dragFrame = null;
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
     /** First pointer sample seeds lastGlyphX without mutating. */
-    private _sidebearingPointerBaselineReady: boolean = false;
-    activeSidebearingDragLayout: { width: number } | null = null;
+    private get _sidebearingPointerBaselineReady(): boolean {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'dragging' ? state.pointerBaselineReady : false;
+    }
+    private set _sidebearingPointerBaselineReady(ready: boolean) {
+        if (this._sidebearingDragSessionState?.kind === 'dragging') {
+            this._sidebearingDragSessionState.pointerBaselineReady = ready;
+        }
+    }
+    get activeSidebearingDragLayout(): { width: number } | null {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? null : state.layout;
+    }
+    set activeSidebearingDragLayout(layout: { width: number } | null) {
+        if (layout !== null) {
+            this.ensureSidebearingSessionActive().layout = layout;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.layout = null;
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
     /** Keyboard bbox-center screen anchor to re-apply after preview blob swaps. */
-    private _pendingSidebearingBboxCenterAnchorScreen: {
+    private get _pendingSidebearingBboxCenterAnchorScreen(): {
         x: number;
         y: number;
-    } | null = null;
+    } | null {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle'
+            ? null
+            : state.pendingBboxCenterAnchorScreen;
+    }
+    private set _pendingSidebearingBboxCenterAnchorScreen(
+        anchor: { x: number; y: number } | null
+    ) {
+        if (anchor !== null) {
+            this.ensureSidebearingSessionActive().pendingBboxCenterAnchorScreen =
+                anchor;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.pendingBboxCenterAnchorScreen =
+                null;
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
     private _lastPropertyPanelUpdateTime: number = 0;
     private _pendingDragMetricsUpdate: boolean = false;
     private _dragMetricsFlushTimer: number | null = null;
     private _pointDragDeltaX: number = 0;
     private _componentDragDeltaX: number = 0;
-    private _pendingSidebearingBackgroundDeltaX: number = 0;
-    private _sidebearingAffectedGlyphNames: Set<string> = new Set();
+    private get _pendingSidebearingBackgroundDeltaX(): number {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? 0 : state.pendingBackgroundDeltaX;
+    }
+    private set _pendingSidebearingBackgroundDeltaX(deltaX: number) {
+        if (deltaX !== 0) {
+            this.ensureSidebearingSessionActive().pendingBackgroundDeltaX =
+                deltaX;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.pendingBackgroundDeltaX = 0;
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
+    private get _sidebearingAffectedGlyphNames(): Set<string> {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? new Set() : state.affectedGlyphNames;
+    }
+    private set _sidebearingAffectedGlyphNames(names: Set<string>) {
+        if (names && names.size > 0) {
+            this.ensureSidebearingSessionActive().affectedGlyphNames = names;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.affectedGlyphNames = new Set();
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
     /** Last live-refreshed model widths (not shaped ax) for width→width deltas. */
-    private _lastLiveSidebearingAdvances: Record<string, number> = {};
-    private _liveSidebearingSessionStartWidths: Record<string, number> = {};
-    private _liveSidebearingSessionStartShapedAx: number[] | null = null;
-    private _lastLiveSidebearingPreviewTargets: Array<{
-        glyphName: string;
-        layerId: string;
-    }> = [];
-    private _lastLiveSidebearingRecomposeTargets: Array<{
-        glyphName: string;
-        layerId: string;
-    }> = [];
+    private get _lastLiveSidebearingAdvances(): Record<string, number> {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? {} : state.lastLiveAdvances;
+    }
+    private set _lastLiveSidebearingAdvances(advances: Record<string, number>) {
+        if (advances && Object.keys(advances).length > 0) {
+            this.ensureSidebearingSessionActive().lastLiveAdvances = advances;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.lastLiveAdvances = {};
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
+    private get _liveSidebearingSessionStartWidths(): Record<string, number> {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? {} : state.sessionStartWidths;
+    }
+    private set _liveSidebearingSessionStartWidths(
+        widths: Record<string, number>
+    ) {
+        if (widths && Object.keys(widths).length > 0) {
+            this.ensureSidebearingSessionActive().sessionStartWidths = widths;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.sessionStartWidths = {};
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
+    private get _liveSidebearingSessionStartShapedAx(): number[] | null {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? null : state.sessionStartShapedAx;
+    }
+    private set _liveSidebearingSessionStartShapedAx(ax: number[] | null) {
+        if (ax !== null) {
+            this.ensureSidebearingSessionActive().sessionStartShapedAx = ax;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.sessionStartShapedAx = null;
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
+    private get _lastLiveSidebearingPreviewTargets(): SidebearingTargetRef[] {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? [] : state.previewTargets;
+    }
+    private set _lastLiveSidebearingPreviewTargets(
+        targets: SidebearingTargetRef[]
+    ) {
+        if (targets && targets.length > 0) {
+            this.ensureSidebearingSessionActive().previewTargets = targets;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.previewTargets = [];
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
+    private get _lastLiveSidebearingRecomposeTargets(): SidebearingTargetRef[] {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? [] : state.recomposeTargets;
+    }
+    private set _lastLiveSidebearingRecomposeTargets(
+        targets: SidebearingTargetRef[]
+    ) {
+        if (targets && targets.length > 0) {
+            this.ensureSidebearingSessionActive().recomposeTargets = targets;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.recomposeTargets = [];
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
     /** rAF handle for paint-only frames owned by a returning preview compile. */
-    private _sidebearingPaintFrame: number | null = null;
+    private get _sidebearingPaintFrame(): number | null {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? null : state.paintFrame;
+    }
+    private set _sidebearingPaintFrame(frame: number | null) {
+        if (frame !== null) {
+            this.ensureSidebearingSessionActive().paintFrame = frame;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.paintFrame = null;
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
     private readonly _sidebearingPreviewGate = new CascadePreviewGate<void>();
     /** True when the active anchor drag has visible dependent glyphs. */
     private _anchorDragHasCascadeDependents: boolean = false;
@@ -1078,13 +1484,38 @@ export class OutlineEditor {
     private readonly _outlinePreviewGate = new CascadePreviewGate<MouseEvent>();
     private static readonly CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS = 150;
     /** Glyphs whose stored width changed (source ∪ recompose) for live advances. */
-    private _lastLiveSidebearingWidthGlyphNames: Set<string> = new Set();
-    private _pendingSidebearingCommitSync: {
-        changedDrawingTargets: Array<{ glyphName: string; layerId: string }>;
-        workerReplayTargets: Array<{ glyphName: string; layerId: string }>;
-        affectedGlyphNames: Set<string>;
-        recomposeTargets: Array<{ glyphName: string; layerId: string }>;
-    } | null = null;
+    private get _lastLiveSidebearingWidthGlyphNames(): Set<string> {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? new Set() : state.widthGlyphNames;
+    }
+    private set _lastLiveSidebearingWidthGlyphNames(names: Set<string>) {
+        if (names && names.size > 0) {
+            this.ensureSidebearingSessionActive().widthGlyphNames = names;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.widthGlyphNames = new Set();
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
+    private get _pendingSidebearingCommitSync(): PendingSidebearingCommitSync | null {
+        const state = this.sidebearingDragSessionState;
+        return state.kind === 'idle' ? null : state.pendingCommitSync;
+    }
+    private set _pendingSidebearingCommitSync(
+        sync: PendingSidebearingCommitSync | null
+    ) {
+        if (sync !== null) {
+            this.ensureSidebearingSessionActive().pendingCommitSync = sync;
+        } else if (
+            this._sidebearingDragSessionState &&
+            this._sidebearingDragSessionState.kind !== 'idle'
+        ) {
+            this._sidebearingDragSessionState.pendingCommitSync = null;
+            this.collapseSidebearingSessionIfEmpty();
+        }
+    }
     private _lastLiveAnchorPreviewTargets: Array<{
         glyphName: string;
         layerId: string;
@@ -1178,11 +1609,28 @@ export class OutlineEditor {
         kind: Exclude<OutlineInteractionKind, 'idle'>,
         active: boolean
     ): void {
-        if (active) this._interactionState = { kind };
-        else if (this._interactionState?.kind === kind)
+        if (active) {
+            if (
+                this._interactionState?.kind === 'dragging-sidebearing' &&
+                kind !== 'dragging-sidebearing'
+            ) {
+                this.endSidebearingDragSession();
+            }
+            this._interactionState = { kind };
+            if (kind === 'dragging-sidebearing') {
+                this.beginSidebearingDragSession();
+            }
+        } else if (this._interactionState?.kind === kind) {
             this._interactionState = { kind: 'idle' };
+            if (kind === 'dragging-sidebearing') {
+                this.endSidebearingDragSession();
+            }
+        }
     }
     private resetInteractionState(): void {
+        if (this._interactionState?.kind === 'dragging-sidebearing') {
+            this.endSidebearingDragSession();
+        }
         this._interactionState = { kind: 'idle' };
     }
     get interactionState(): OutlineInteractionState {
@@ -1367,42 +1815,68 @@ export class OutlineEditor {
         preview: PenEvaluatedHandle;
         snappedNodeIndex: number | null;
     } | null = null;
-    activePenDrag: {
-        contourIndex: number;
-        pointId: string;
-        part: 'center' | 'left' | 'right' | 'tensionIn' | 'tensionOut';
-        startHandle: PenEvaluatedHandle;
-        skeletonNodeIndex: number | null;
-        startNodePos: { x: number; y: number; smooth?: boolean } | null;
-        startPrevSeg: PenNudgeSegmentSnapshot | null;
-        startNextSeg: PenNudgeSegmentSnapshot | null;
-        startInnerFoldLimit: { side: 'left' | 'right'; radius: number } | null;
-        moved: boolean;
-    } | null = null;
-    activePenThicknessDrag: {
-        startGlyphX: number;
-        startGlyphY: number;
-        entries: Array<{
-            contourIndex: number;
-            pointId: string;
-            startHandle: PenEvaluatedHandle;
-            isTerminal: boolean;
-        }>;
-        moved: boolean;
-    } | null = null;
-    activePenHud: {
-        text: string;
-        accent: string;
-        mouseX: number;
-        mouseY: number;
-    } | null = null;
-    activePenFenceState: {
-        contourIndex: number;
-        pointId: string;
-        hitAngleFence: boolean;
-        hitInnerFoldFence: boolean;
-        snappedCenter: boolean;
-    } | null = null;
+    private _penStrokeDragState: PenStrokeDragState = { kind: 'idle' };
+    get penStrokeDragState(): PenStrokeDragState {
+        return this._penStrokeDragState ?? { kind: 'idle' };
+    }
+    resetPenStrokeDragState(): void {
+        this._penStrokeDragState = { kind: 'idle' };
+    }
+    private isPenStrokeDragging(): boolean {
+        return this.penStrokeDragState.kind !== 'idle';
+    }
+    get activePenDrag(): PenStrokeDragPayload | null {
+        const state = this.penStrokeDragState;
+        return state.kind === 'dragging-handle' ? state.drag : null;
+    }
+    set activePenDrag(drag: PenStrokeDragPayload | null) {
+        if (drag) {
+            const prev = this.penStrokeDragState;
+            this._penStrokeDragState = {
+                kind: 'dragging-handle',
+                drag,
+                hud: prev.kind === 'dragging-handle' ? prev.hud : null,
+                fenceState:
+                    prev.kind === 'dragging-handle' ? prev.fenceState : null
+            };
+        } else if (this.penStrokeDragState.kind === 'dragging-handle') {
+            this._penStrokeDragState = { kind: 'idle' };
+        }
+    }
+    get activePenThicknessDrag(): PenThicknessDragPayload | null {
+        const state = this.penStrokeDragState;
+        return state.kind === 'dragging-thickness' ? state.drag : null;
+    }
+    set activePenThicknessDrag(drag: PenThicknessDragPayload | null) {
+        if (drag) {
+            const prev = this.penStrokeDragState;
+            this._penStrokeDragState = {
+                kind: 'dragging-thickness',
+                drag,
+                hud: prev.kind === 'dragging-thickness' ? prev.hud : null
+            };
+        } else if (this.penStrokeDragState.kind === 'dragging-thickness') {
+            this._penStrokeDragState = { kind: 'idle' };
+        }
+    }
+    get activePenHud(): PenHudState | null {
+        const state = this.penStrokeDragState;
+        return state.kind === 'idle' ? null : state.hud;
+    }
+    set activePenHud(hud: PenHudState | null) {
+        const state = this._penStrokeDragState;
+        if (!state || state.kind === 'idle') return;
+        this._penStrokeDragState = { ...state, hud };
+    }
+    get activePenFenceState(): PenFenceState | null {
+        const state = this.penStrokeDragState;
+        return state.kind === 'dragging-handle' ? state.fenceState : null;
+    }
+    set activePenFenceState(fenceState: PenFenceState | null) {
+        const state = this._penStrokeDragState;
+        if (state?.kind !== 'dragging-handle') return;
+        this._penStrokeDragState = { ...state, fenceState };
+    }
     activeEditTool: StickyEditTool = 'select';
     canvas: HTMLCanvasElement | null = null;
     glyphStack: string = '';
@@ -1665,10 +2139,17 @@ export class OutlineEditor {
     }
     private setSuppressEndpointSeedUntilCmdUp(suppressed: boolean): void {
         const state = this.pathDrawingState;
-        if (state.kind === 'idle') {
+        if (suppressed) {
+            this.resetPathDrawingState({
+                clearPendingEdit: false,
+                suppressEndpointSeedUntilCmdUp: true
+            });
+            return;
+        }
+        if (state.kind === 'idle' && state.suppressEndpointSeedUntilCmdUp) {
             this._pathDrawingState = {
                 ...state,
-                suppressEndpointSeedUntilCmdUp: suppressed
+                suppressEndpointSeedUntilCmdUp: false
             };
         }
     }
@@ -7232,28 +7713,10 @@ export class OutlineEditor {
     private resetLiveSidebearingRefreshState(options?: {
         preservePendingBboxAnchor?: boolean;
     }): void {
-        if (this._sidebearingDragFrame !== null) {
-            cancelAnimationFrame(this._sidebearingDragFrame);
-            this._sidebearingDragFrame = null;
-        }
+        this.resetSidebearingDragSessionState(options);
         this.liveDragEditFunnel?.clearQueued?.();
-        this._lastLiveSidebearingAdvances = {};
-        this._liveSidebearingSessionStartWidths = {};
-        this._liveSidebearingSessionStartShapedAx = null;
-        this.activeSidebearingDragLayout = null;
-        if (!options?.preservePendingBboxAnchor)
-            this._pendingSidebearingBboxCenterAnchorScreen = null;
         this._keyboardPreviewCommitState.sidebearingActive = false;
-        this._sidebearingPointerBaselineReady = false;
-        this._lastLiveSidebearingPreviewTargets = [];
-        this._lastLiveSidebearingRecomposeTargets = [];
-        this._lastLiveSidebearingWidthGlyphNames = new Set();
-        this._pendingSidebearingCommitSync = null;
         this._lastLiveAnchorPreviewTargets = [];
-        if (this._sidebearingPaintFrame !== null) {
-            cancelAnimationFrame(this._sidebearingPaintFrame);
-            this._sidebearingPaintFrame = null;
-        }
         this._sidebearingPreviewGate.reset();
     }
     /**
@@ -7423,18 +7886,19 @@ export class OutlineEditor {
     private ensureLiveSidebearingSessionBaselines(
         preUpdateWidths: Record<string, number>
     ): void {
+        const session = this.ensureSidebearingSessionActive();
         for (const [glyphName, width] of Object.entries(preUpdateWidths)) {
             if (
                 typeof width === 'number' &&
                 Number.isFinite(width) &&
-                this._liveSidebearingSessionStartWidths[glyphName] === undefined
+                session.sessionStartWidths[glyphName] === undefined
             )
-                this._liveSidebearingSessionStartWidths[glyphName] = width;
+                session.sessionStartWidths[glyphName] = width;
         }
-        if (this._liveSidebearingSessionStartShapedAx !== null) return;
+        if (session.sessionStartShapedAx !== null) return;
         const shapedGlyphs = this.glyphCanvas.textRunEditor?.shapedGlyphs;
         if (!shapedGlyphs?.length) return;
-        this._liveSidebearingSessionStartShapedAx = shapedGlyphs.map((glyph) =>
+        session.sessionStartShapedAx = shapedGlyphs.map((glyph) =>
             typeof glyph.ax === 'number' ? glyph.ax : 0
         );
     }
@@ -18125,28 +18589,187 @@ export class OutlineEditor {
         this.schedulePenDragLiveCompile();
         this.glyphCanvas.render();
     }
-    private _penLiveCompileTimer: number | null = null;
-    private _penLiveCompileInFlight = false;
-    private _penLiveCompileDirty = false;
-    private _penLiveCompilePromise: Promise<void> | null = null;
-    private _penLiveCompileDidSave = false;
-    private _penDragCancelGeneration = 0;
-    private _penCommitReconcileActive = false;
-    private cancelPenEditDragState(): { wasActive: boolean; didSave: boolean } {
-        this._penDragCancelGeneration += 1;
-        const wasActive = Boolean(
-            this.activePenDrag || this.activePenThicknessDrag
+    private _penLiveCompileState: PenLiveCompileState = {
+        kind: 'idle',
+        cancelGeneration: 0,
+        didSave: false
+    };
+    get penLiveCompileState(): PenLiveCompileState {
+        return (
+            this._penLiveCompileState ?? {
+                kind: 'idle',
+                cancelGeneration: 0,
+                didSave: false
+            }
         );
-        const didSave = this._penLiveCompileDidSave;
-        this.activePenDrag = null;
-        this.activePenThicknessDrag = null;
-        this.activePenHud = null;
-        this.activePenFenceState = null;
-        this._penLiveCompileDirty = false;
-        this._penLiveCompileDidSave = false;
-        if (this._penLiveCompileTimer !== null) {
-            window.clearTimeout(this._penLiveCompileTimer);
-            this._penLiveCompileTimer = null;
+    }
+    resetPenLiveCompileState(): void {
+        const prev = this.penLiveCompileState;
+        if (prev.kind === 'scheduled') {
+            window.clearTimeout(prev.timer);
+        }
+        this._penLiveCompileState = {
+            kind: 'idle',
+            cancelGeneration: prev.cancelGeneration,
+            didSave: false
+        };
+    }
+    private get _penLiveCompileTimer(): number | null {
+        const state = this.penLiveCompileState;
+        return state.kind === 'scheduled' ? state.timer : null;
+    }
+    private set _penLiveCompileTimer(timer: number | null) {
+        const state = this.penLiveCompileState;
+        if (timer !== null) {
+            this._penLiveCompileState = {
+                kind: 'scheduled',
+                cancelGeneration: state.cancelGeneration,
+                didSave: state.didSave,
+                timer,
+                dirty:
+                    state.kind === 'scheduled'
+                        ? state.dirty
+                        : state.kind === 'in-flight'
+                          ? state.dirtyQueued
+                          : false
+            };
+        } else if (state.kind === 'scheduled') {
+            this._penLiveCompileState = {
+                kind: 'idle',
+                cancelGeneration: state.cancelGeneration,
+                didSave: state.didSave
+            };
+        }
+    }
+    private get _penLiveCompileInFlight(): boolean {
+        return this.penLiveCompileState.kind === 'in-flight';
+    }
+    private set _penLiveCompileInFlight(inFlight: boolean) {
+        const state = this.penLiveCompileState;
+        if (inFlight) {
+            if (state.kind === 'in-flight') return;
+            this._penLiveCompileState = {
+                kind: 'in-flight',
+                cancelGeneration: state.cancelGeneration,
+                didSave: state.didSave,
+                promise: Promise.resolve(),
+                dirtyQueued: state.kind === 'scheduled' ? state.dirty : false
+            };
+        } else if (state.kind === 'in-flight') {
+            this._penLiveCompileState = {
+                kind: 'idle',
+                cancelGeneration: state.cancelGeneration,
+                didSave: state.didSave
+            };
+        }
+    }
+    private get _penLiveCompileDirty(): boolean {
+        const state = this.penLiveCompileState;
+        if (state.kind === 'scheduled') return state.dirty;
+        if (state.kind === 'in-flight') return state.dirtyQueued;
+        return false;
+    }
+    private set _penLiveCompileDirty(dirty: boolean) {
+        const state = this.penLiveCompileState;
+        if (state.kind === 'scheduled') {
+            this._penLiveCompileState = { ...state, dirty };
+        } else if (state.kind === 'in-flight') {
+            this._penLiveCompileState = { ...state, dirtyQueued: dirty };
+        }
+    }
+    private get _penLiveCompilePromise(): Promise<void> | null {
+        const state = this.penLiveCompileState;
+        return state.kind === 'in-flight' ? state.promise : null;
+    }
+    private set _penLiveCompilePromise(promise: Promise<void> | null) {
+        const state = this.penLiveCompileState;
+        if (promise !== null) {
+            this._penLiveCompileState = {
+                kind: 'in-flight',
+                cancelGeneration: state.cancelGeneration,
+                didSave: state.didSave,
+                promise,
+                dirtyQueued:
+                    state.kind === 'in-flight'
+                        ? state.dirtyQueued
+                        : state.kind === 'scheduled'
+                          ? state.dirty
+                          : false
+            };
+        } else if (state.kind === 'in-flight') {
+            this._penLiveCompileState = {
+                kind: 'idle',
+                cancelGeneration: state.cancelGeneration,
+                didSave: state.didSave
+            };
+        }
+    }
+    private get _penLiveCompileDidSave(): boolean {
+        return this.penLiveCompileState.didSave;
+    }
+    private set _penLiveCompileDidSave(didSave: boolean) {
+        this._penLiveCompileState = {
+            ...this.penLiveCompileState,
+            didSave
+        };
+    }
+    private get _penDragCancelGeneration(): number {
+        return this.penLiveCompileState.cancelGeneration;
+    }
+    private set _penDragCancelGeneration(generation: number) {
+        this._penLiveCompileState = {
+            ...this.penLiveCompileState,
+            cancelGeneration: generation
+        };
+    }
+    private get _penCommitReconcileActive(): boolean {
+        return this.penLiveCompileState.kind === 'reconciling';
+    }
+    private set _penCommitReconcileActive(active: boolean) {
+        const state = this.penLiveCompileState;
+        if (active) {
+            this._penLiveCompileState = {
+                kind: 'reconciling',
+                cancelGeneration: state.cancelGeneration,
+                didSave: state.didSave
+            };
+        } else if (state.kind === 'reconciling') {
+            this._penLiveCompileState = {
+                kind: 'idle',
+                cancelGeneration: state.cancelGeneration,
+                didSave: state.didSave
+            };
+        }
+    }
+    private cancelPenEditDragState(): { wasActive: boolean; didSave: boolean } {
+        const prev = this.penLiveCompileState;
+        const nextCancelGeneration = prev.cancelGeneration + 1;
+        const wasActive = this.isPenStrokeDragging();
+        const didSave = prev.didSave;
+        this.resetPenStrokeDragState();
+        if (prev.kind === 'scheduled') {
+            window.clearTimeout(prev.timer);
+            this._penLiveCompileState = {
+                kind: 'idle',
+                cancelGeneration: nextCancelGeneration,
+                didSave: false
+            };
+        } else if (prev.kind === 'in-flight') {
+            // Keep the in-flight promise reachable so commit/undo/finish can
+            // await it, while invalidating its generation and queued dirty bit.
+            this._penLiveCompileState = {
+                kind: 'in-flight',
+                cancelGeneration: nextCancelGeneration,
+                didSave: false,
+                promise: prev.promise,
+                dirtyQueued: false
+            };
+        } else {
+            this._penLiveCompileState = {
+                ...prev,
+                cancelGeneration: nextCancelGeneration,
+                didSave: false
+            };
         }
         this.liveDragEditFunnel?.clearQueued?.();
         return { wasActive, didSave };
@@ -18405,78 +19028,125 @@ export class OutlineEditor {
         await this.commitPenMutation('Edit pen tension', 'edit-pen-tension');
     }
     private schedulePenDragLiveCompile(): void {
-        this._penLiveCompileDirty = true;
-        if (
-            this._penLiveCompileInFlight ||
-            this._penLiveCompileTimer !== null
-        ) {
+        const current = this.penLiveCompileState;
+        if (current.kind === 'in-flight') {
+            if (!current.dirtyQueued) {
+                this._penLiveCompileState = { ...current, dirtyQueued: true };
+            }
+            return;
+        }
+        if (current.kind === 'scheduled') {
+            if (!current.dirty) {
+                this._penLiveCompileState = { ...current, dirty: true };
+            }
             return;
         }
         const elapsed = performance.now() - this._lastDragSaveTime;
         const delay = Math.max(0, 50 - elapsed);
-        this._penLiveCompileTimer = window.setTimeout(() => {
-            this._penLiveCompileTimer = null;
-            if (
-                (!this.activePenDrag && !this.activePenThicknessDrag) ||
-                !this._penLiveCompileDirty
-            )
+        const timer = window.setTimeout(() => {
+            const scheduled = this.penLiveCompileState;
+            if (scheduled.kind !== 'scheduled' || scheduled.timer !== timer) {
                 return;
-            this._penLiveCompileDirty = false;
-            this._penLiveCompileInFlight = true;
+            }
+            if (!this.isPenStrokeDragging() || !scheduled.dirty) {
+                this._penLiveCompileState = {
+                    kind: 'idle',
+                    cancelGeneration: scheduled.cancelGeneration,
+                    didSave: scheduled.didSave
+                };
+                return;
+            }
             this._lastDragSaveTime = performance.now();
-            const cancelGen = this._penDragCancelGeneration;
+            const cancelGen = scheduled.cancelGeneration;
             const parsed = this.parseGlyphStack();
             const rawGlyphName =
                 parsed.length > 0
                     ? parsed[parsed.length - 1]?.glyphName
                     : this.glyphCanvas.getCurrentGlyphName();
             const activeGlyphName = this.getAuthoringGlyphName(rawGlyphName);
-            const run = this.saveDrawingData('mouse-drag-outline')
-                .then(() => {
-                    if (cancelGen !== this._penDragCancelGeneration) {
-                        if (
-                            !this.activePenDrag &&
-                            !this.activePenThicknessDrag &&
-                            !this._activeDragCommitPromise &&
-                            activeGlyphName
-                        ) {
-                            window.patchSyncEngine?.restoreGlyphsFromYDoc?.([
+            this._penLiveCompileState = {
+                kind: 'idle',
+                cancelGeneration: scheduled.cancelGeneration,
+                didSave: scheduled.didSave
+            };
+            let run: Promise<void>;
+            try {
+                run = this.saveDrawingData('mouse-drag-outline')
+                    .then(() => {
+                        const stateNow = this.penLiveCompileState;
+                        if (cancelGen !== stateNow.cancelGeneration) {
+                            if (
+                                !this.isPenStrokeDragging() &&
+                                !this._activeDragCommitPromise &&
                                 activeGlyphName
-                            ]);
+                            ) {
+                                window.patchSyncEngine?.restoreGlyphsFromYDoc?.(
+                                    [activeGlyphName]
+                                );
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    this._penLiveCompileDidSave = true;
-                    if (
-                        (this.activePenDrag || this.activePenThicknessDrag) &&
-                        activeGlyphName
-                    ) {
-                        this.queueLiveVisibleOutlineDependentRefresh(
-                            'mouse-drag-outline',
-                            new Set([activeGlyphName])
+                        this._penLiveCompileState = {
+                            ...stateNow,
+                            didSave: true
+                        };
+                        if (this.isPenStrokeDragging() && activeGlyphName) {
+                            this.queueLiveVisibleOutlineDependentRefresh(
+                                'mouse-drag-outline',
+                                new Set([activeGlyphName])
+                            );
+                        }
+                    })
+                    .catch((error) => {
+                        console.error(
+                            '[OutlineEditor] Error during live pen drag compile:',
+                            error
                         );
-                    }
-                })
-                .catch((error) => {
-                    console.error(
-                        '[OutlineEditor] Error during live pen drag compile:',
-                        error
-                    );
-                })
-                .finally(() => {
-                    this._penLiveCompileInFlight = false;
-                    if (this._penLiveCompilePromise === run) {
-                        this._penLiveCompilePromise = null;
-                    }
-                    if (
-                        (this.activePenDrag || this.activePenThicknessDrag) &&
-                        this._penLiveCompileDirty
-                    ) {
-                        this.schedulePenDragLiveCompile();
-                    }
-                });
-            this._penLiveCompilePromise = run;
+                    })
+                    .finally(() => {
+                        const stateNow = this.penLiveCompileState;
+                        const shouldReschedule =
+                            stateNow.kind === 'in-flight' &&
+                            stateNow.promise === run &&
+                            this.isPenStrokeDragging() &&
+                            stateNow.dirtyQueued;
+                        if (
+                            stateNow.kind === 'in-flight' &&
+                            stateNow.promise === run
+                        ) {
+                            this._penLiveCompileState = {
+                                kind: 'idle',
+                                cancelGeneration: stateNow.cancelGeneration,
+                                didSave: stateNow.didSave
+                            };
+                        }
+                        if (shouldReschedule) {
+                            this.schedulePenDragLiveCompile();
+                        }
+                    });
+            } catch (error) {
+                console.error(
+                    '[OutlineEditor] Error starting live pen drag compile:',
+                    error
+                );
+                return;
+            }
+            const afterStart = this.penLiveCompileState;
+            this._penLiveCompileState = {
+                kind: 'in-flight',
+                cancelGeneration: afterStart.cancelGeneration,
+                didSave: afterStart.didSave,
+                promise: run,
+                dirtyQueued: false
+            };
         }, delay);
+        this._penLiveCompileState = {
+            kind: 'scheduled',
+            cancelGeneration: current.cancelGeneration,
+            didSave: current.didSave,
+            timer,
+            dirty: true
+        };
     }
     private async finishPenEditDrag(): Promise<void> {
         const drag = this.activePenDrag;
@@ -20049,12 +20719,12 @@ export class OutlineEditor {
         if (contour && tipIdx >= 0 && contour.nodes[tipIdx]) {
             contour.nodes[tipIdx].smooth = false;
         }
-        this.resetPathDrawingState({ clearPendingEdit: false });
+        this.resetPathDrawingState({
+            clearPendingEdit: false,
+            suppressEndpointSeedUntilCmdUp: this.cmdKeyPressed
+        });
         this.finalizePendingCommandPathEdit();
         this.selectedPoints = [];
-        if (this.cmdKeyPressed) {
-            this.setSuppressEndpointSeedUntilCmdUp(true);
-        }
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
@@ -20896,8 +21566,12 @@ export class OutlineEditor {
     ): void {
         if (options?.syncExactDrawingData !== false)
             this.syncCurrentExactDrawingDataFromModel();
-        if (options?.suppressCommandSeed)
-            this.setSuppressEndpointSeedUntilCmdUp(true);
+        if (options?.suppressCommandSeed) {
+            this.resetPathDrawingState({
+                clearPendingEdit: false,
+                suppressEndpointSeedUntilCmdUp: true
+            });
+        }
         this.selectedPoints = [selectedPoint];
         this.clearNonPointSelection();
         this.performHitDetection(null);

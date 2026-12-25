@@ -5,6 +5,7 @@
 // "editing" font: Recompiled on demand with subset of glyphs for display in canvas
 
 import APP_SETTINGS from './settings';
+import { ensureRustKernelReady } from './rust-kernel';
 import * as Y from './rust-yrs';
 import {
     fontCompilation,
@@ -8637,7 +8638,11 @@ window.addEventListener('fontLoaded', async (event: Event) => {
     fullFontCompilation.setCompileFeatureOverlay('');
     fullFontCompilation.resetStoreFontJsonState();
     fullFontCompilation.lastEditingSubsetKey = null;
-    if (!(await fontCompilationReady())) return;
+    // Wait for the main-thread Rust WASM kernel (not the compiler worker)
+    // before adopting or loading the font: `OpenedFont` and bridge startup
+    // touch WASM bindings immediately, while compiler-worker startup overlaps
+    // asynchronously with `onOpened()` below.
+    if (!(await ensureRustKernelReady().catch(() => null))) return;
     cancelActiveOpenSession();
     const openSessionSpanId = timelineSpanStart('font.openSession');
     const detail = (event as CustomEvent).detail;
@@ -8751,21 +8756,27 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             fontOpenSessionState.modelLoaded = true;
             void finalizeStartupReadiness(openSessionId);
         }
-        // Trigger initial editing compile immediately (overlapped with
-        // `onOpened()` UI chrome refresh) since all compile prerequisites are
-        // already ready after `loadFont` / `adoptResidentFont`.
+        // Trigger initial editing compile asynchronously (overlapped with
+        // `onOpened()` UI chrome refresh) without blocking font adoption,
+        // bridge initialization, or live-session attachment on compiler worker
+        // WASM readiness.
         emitOpenLifecycle(openSessionId, 'editingCompileStart');
-        window.addEventListener(
-            'editingFontCompiled',
-            () => {
-                const editingCompileElapsedMs = performance.now() - openedAt;
-                emitOpenLifecycle(openSessionId, 'editingCompileComplete', {
-                    elapsedMs: editingCompileElapsedMs
-                });
-            },
-            { once: true }
-        );
-        fontManager!.compileEditingFont().catch((error) => {
+        void (async () => {
+            if (!(await fontCompilationReady())) return;
+            if (!isActiveOpenSession(openSessionId)) return;
+            window.addEventListener(
+                'editingFontCompiled',
+                () => {
+                    const editingCompileElapsedMs =
+                        performance.now() - openedAt;
+                    emitOpenLifecycle(openSessionId, 'editingCompileComplete', {
+                        elapsedMs: editingCompileElapsedMs
+                    });
+                },
+                { once: true }
+            );
+            await fontManager!.compileEditingFont();
+        })().catch((error) => {
             console.error(
                 '[FontManager]',
                 'Initial editing compile failed:',

@@ -4257,7 +4257,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // In unified shared-memory mode, skip encoding all Y.Docs to binary (which
     // seedWorkerDocumentSet would discard) and publish SHARED_ACTIVE_FONT directly.
     if (!window.windowRole?.isLinkedWindow?.()) {
-        if (fontCompilation.isSharedMemoryUnifiedMode?.()) {
+        if (
+            fontCompilation.isSharedMemoryUnifiedMode?.() ||
+            fontCompilation.willUseSharedMemoryUnifiedMode?.()
+        ) {
             void fontCompilation
                 .trackWorkerDocumentSync(
                     fontCompilation.seedWorkerFromSharedMemory(

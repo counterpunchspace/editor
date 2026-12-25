@@ -1667,6 +1667,21 @@ export class FontCompilation {
             isWasmSharedMemoryUnifiedMode()
         );
     }
+    /**
+     * True when the worker is already in shared-memory unified mode OR will
+     * enter it once `initialize()` completes (main-thread WASM already has
+     * shared memory and `Worker`/`SharedArrayBuffer` exist). Lets bridge init
+     * skip encoding all Y.Docs to binary while `fontc-worker` is still booting.
+     */
+    willUseSharedMemoryUnifiedMode(): boolean {
+        if (this.isSharedMemoryUnifiedMode()) return true;
+        return (
+            this.connectInterpolation &&
+            typeof Worker !== 'undefined' &&
+            typeof SharedArrayBuffer !== 'undefined' &&
+            getRustKernelIfReady()?.isSharedMemory === true
+        );
+    }
     private getActiveRustDocHandle(): number | null {
         if (typeof window === 'undefined') return null;
         const snapshot =

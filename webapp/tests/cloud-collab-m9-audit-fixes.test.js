@@ -334,6 +334,10 @@ describe('Mega-Round 9 cloud collab audit fixes', () => {
         });
         try {
             jest.useFakeTimers();
+            jest.spyOn(
+                require('../js/rust-kernel'),
+                'ensureRustKernelReady'
+            ).mockResolvedValue(null);
             const plugin = new CloudPlugin();
             plugin._ensureCloudUser = jest.fn().mockResolvedValue({ id: 'u1' });
             plugin._ensureCloudSizePolicy = jest.fn().mockResolvedValue(null);

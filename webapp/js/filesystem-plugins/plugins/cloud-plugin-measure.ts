@@ -7,8 +7,13 @@ import {
     type CloudSeededShardAttestation,
     type CloudShardIoOptions
 } from '../../cloud-adapter';
+import {
+    canReuseRoomToken,
+    ROOM_TOKEN_REUSE_MIN_TTL_MS
+} from '../../cloud-adapter-support';
 import type { EncodedShard } from '../cloud-document-set';
 import {
+    isUsableInlineSeedGrant,
     prepareAndCreatePendingCloudAsset,
     type CloudPendingAssetHost
 } from './cloud-plugin-support';
@@ -53,11 +58,37 @@ export const cloudPluginMeasureMethods = {
         const assetId = asset.id;
         let seeder: CloudAdapter | null = null;
         try {
-            const { token, roomUrl } = await this._fetchRoomToken(assetId);
+            const inlineRoomCredentials =
+                typeof asset.roomToken === 'string' &&
+                asset.roomToken &&
+                typeof asset.roomUrl === 'string' &&
+                asset.roomUrl &&
+                canReuseRoomToken(
+                    asset.roomToken,
+                    ROOM_TOKEN_REUSE_MIN_TTL_MS,
+                    { reuseNonJwt: true }
+                )
+                    ? {
+                          token: asset.roomToken,
+                          roomUrl: asset.roomUrl
+                      }
+                    : null;
+            const { token, roomUrl } = inlineRoomCredentials
+                ? inlineRoomCredentials
+                : await this._fetchRoomToken(assetId);
             seeder = new CloudAdapter({
                 assetId,
                 websiteBaseUrl: this._websiteBaseUrl
             });
+            if (
+                isUsableInlineSeedGrant(asset.seedGrant, {
+                    assetId,
+                    glyphCount: seed.glyphCount
+                }) &&
+                typeof seeder.setSaveGrant === 'function'
+            ) {
+                seeder.setSaveGrant(asset.seedGrant, seed.glyphCount);
+            }
             const startedAt = performance.now();
             const seeded = await seeder.seedDocumentSet(
                 token,

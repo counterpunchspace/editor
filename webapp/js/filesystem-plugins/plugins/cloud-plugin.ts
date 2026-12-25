@@ -13,7 +13,10 @@ import {
     roomLayoutCounts
 } from '../cloud-room-layout';
 import { CloudWalPersistError } from '../../cloud-durable-wal';
-import { parseFeatureVariationGlyphName } from '../../babelfont-model';
+import {
+    cloneJsonValue,
+    parseFeatureVariationGlyphName
+} from '../../babelfont-model';
 import { broadcastBridgeSparseResidency } from '../../local-sparse-hydrator';
 import {
     keepRowUntilSession,
@@ -2291,10 +2294,18 @@ export class CloudPlugin extends FilesystemPlugin {
                     unknown
                 >;
             } else {
-                fontJson = JSON.parse(JSON.stringify(rawFontJson)) as Record<
-                    string,
-                    unknown
-                >;
+                try {
+                    fontJson = (
+                        typeof structuredClone === 'function'
+                            ? structuredClone(rawFontJson)
+                            : cloneJsonValue(rawFontJson)
+                    ) as Record<string, unknown>;
+                } catch {
+                    fontJson = cloneJsonValue(rawFontJson) as Record<
+                        string,
+                        unknown
+                    >;
+                }
             }
         } else {
             fontJson = rawFontJson;

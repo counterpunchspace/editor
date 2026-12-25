@@ -527,6 +527,14 @@ export interface CloudAdapterShardIoHost {
 }
 
 export const cloudAdapterShardIoMethods = {
+    setSaveGrant(
+        this: CloudAdapterShardIoHost,
+        grant: unknown,
+        glyphCount?: number
+    ): void {
+        this._saveGrant = grant;
+        this._saveGrantGlyphCount = glyphCount;
+    },
     async _ensureSaveGrant(
         this: CloudAdapterShardIoHost,
         glyphCount: number,

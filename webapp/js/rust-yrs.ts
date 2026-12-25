@@ -1,5 +1,8 @@
 /** Thin TS interface to the Rust `yrs` CRDT engine in `counterpunch-core`. */
-import { getRustDocBackend } from './rust-doc-store';
+import {
+    getRustDocBackend,
+    isCurrentRustDocRuntimeRealm
+} from './rust-doc-store';
 type B = typeof import('../wasm-dist/babelfont_fontc_web');
 
 export interface YjsUpdateInspection {
@@ -465,6 +468,10 @@ const cleanupReg =
               draining = true;
               const drain = () => {
                   draining = false;
+                  if (!isCurrentRustDocRuntimeRealm()) {
+                      pendingDestroy.length = 0;
+                      return;
+                  }
                   while (pendingDestroy.length) {
                       try {
                           b().yrs_doc_destroy(pendingDestroy.pop()!);
@@ -492,6 +499,7 @@ const refCleanupReg =
     typeof FinalizationRegistry !== 'undefined' &&
     typeof WeakRef !== 'undefined'
         ? new FinalizationRegistry<RefCleanupHeld>((held) => {
+              if (!isCurrentRustDocRuntimeRealm()) return;
               const doc = held.docRef.deref();
               if (
                   !doc ||

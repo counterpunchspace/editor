@@ -1052,9 +1052,18 @@ test.describe('cloud collaboration fuzz', () => {
                 );
             };
             const peerSyncTimings = { sum: 0, count: 0, peak: 0 };
-            const logRoomMetrics = async () => {
+            const savedRoomMetrics = {
+                totalAckCount: 0,
+                weightedAckSum: 0,
+                roomAckPeakMs: 0,
+                totalEditCalls: 0,
+                bytesPerEditPeak: 0,
+                nonEmptyMedians: [] as number[],
+                partedBytesPeak: 0
+            };
+            const readPeerRoomMetricSamples = () => {
                 const peerPages = [mainPage, ownerSecondPage, inviteePage];
-                const samples = await Promise.all(
+                return Promise.all(
                     peerPages.map((p) =>
                         p
                             .evaluate(
@@ -1067,11 +1076,31 @@ test.describe('cloud collaboration fuzz', () => {
                             .catch(() => null)
                     )
                 );
-                let totalAckCount = 0;
-                let weightedAckSum = 0;
-                let roomAckPeakMs = 0;
-                let bytesPerEditPeak = 0;
-                const nonEmptyMedians: number[] = [];
+            };
+            const resetPeerRoomMetrics = () => {
+                const peerPages = [mainPage, ownerSecondPage, inviteePage];
+                return Promise.all(
+                    peerPages.map((p) =>
+                        p
+                            .evaluate(() =>
+                                (
+                                    window as any
+                                ).__counterpunchCloudMetrics?.resetCloudRoomMetrics?.()
+                            )
+                            .catch(() => null)
+                    )
+                );
+            };
+            const logRoomMetrics = async () => {
+                const samples = await readPeerRoomMetricSamples();
+                let totalAckCount = savedRoomMetrics.totalAckCount;
+                let weightedAckSum = savedRoomMetrics.weightedAckSum;
+                let roomAckPeakMs = savedRoomMetrics.roomAckPeakMs;
+                let totalEditCalls = savedRoomMetrics.totalEditCalls;
+                let bytesPerEditPeak = savedRoomMetrics.bytesPerEditPeak;
+                const nonEmptyMedians: number[] = [
+                    ...savedRoomMetrics.nonEmptyMedians
+                ];
                 for (const m of samples) {
                     if (!m || typeof m !== 'object') continue;
                     const ackCount = Number(m.ackCount ?? 0);
@@ -1088,12 +1117,19 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                     if (editCount > 0) {
+                        totalEditCalls += editCount;
                         nonEmptyMedians.push(bytesMedian);
                         if (bytesPeak > bytesPerEditPeak) {
                             bytesPerEditPeak = bytesPeak;
                         }
                     }
                 }
+                const totalUserOps =
+                    appTimings.commit.count +
+                    appTimings.undo.count +
+                    appTimings.redo.count;
+                const callsPerEditAvg =
+                    totalUserOps > 0 ? totalEditCalls / totalUserOps : 0;
                 const roomAckAvgMs =
                     totalAckCount > 0 ? weightedAckSum / totalAckCount : 0;
                 const peerSyncAvgMs =
@@ -1112,8 +1148,12 @@ test.describe('cloud collaboration fuzz', () => {
                                   nonEmptyMedians[nonEmptyMedians.length / 2]) /
                               2
                         : 0;
+                const partedSuffix =
+                    savedRoomMetrics.partedBytesPeak > 0
+                        ? ` partedBytesPeak=${Math.round(savedRoomMetrics.partedBytesPeak)}`
+                        : '';
                 console.log(
-                    `[fuzz-room-metrics] roomAckAvgMs=${roomAckAvgMs.toFixed(1)} roomAckPeakMs=${roomAckPeakMs.toFixed(1)} peerSyncAvgMs=${peerSyncAvgMs.toFixed(1)} peerSyncPeakMs=${peerSyncPeakMs.toFixed(1)} bytesPerEditMed=${Math.round(bytesPerEditMed)} bytesPerEditPeak=${Math.round(bytesPerEditPeak)}`
+                    `[fuzz-room-metrics] roomAckAvgMs=${roomAckAvgMs.toFixed(1)} roomAckPeakMs=${roomAckPeakMs.toFixed(1)} peerSyncAvgMs=${peerSyncAvgMs.toFixed(1)} peerSyncPeakMs=${peerSyncPeakMs.toFixed(1)} callsPerEditAvg=${callsPerEditAvg.toFixed(2)} editCalls=${totalEditCalls} bytesPerEditMed=${Math.round(bytesPerEditMed)} bytesPerEditPeak=${Math.round(bytesPerEditPeak)}${partedSuffix}`
                 );
             };
             const appMemory = {
@@ -14509,6 +14549,36 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            // Snapshot normal-edit metrics before the intentional 1.23 MB
+            // multipart fixture so `bytesPerEditPeak` stays representative of
+            // normal live edits and `partedBytesPeak` is tracked separately.
+            {
+                const preSamples = await readPeerRoomMetricSamples();
+                for (const m of preSamples) {
+                    if (!m || typeof m !== 'object') continue;
+                    const ackCount = Number(m.ackCount ?? 0);
+                    const ackAvgMs = Number(m.ackAvgMs ?? 0);
+                    const ackPeakMs = Number(m.ackPeakMs ?? 0);
+                    const editCount = Number(m.editCount ?? 0);
+                    const bytesMedian = Number(m.bytesMedian ?? 0);
+                    const bytesPeak = Number(m.bytesPeak ?? 0);
+                    if (ackCount > 0) {
+                        savedRoomMetrics.totalAckCount += ackCount;
+                        savedRoomMetrics.weightedAckSum += ackAvgMs * ackCount;
+                        if (ackPeakMs > savedRoomMetrics.roomAckPeakMs) {
+                            savedRoomMetrics.roomAckPeakMs = ackPeakMs;
+                        }
+                    }
+                    if (editCount > 0) {
+                        savedRoomMetrics.totalEditCalls += editCount;
+                        savedRoomMetrics.nonEmptyMedians.push(bytesMedian);
+                        if (bytesPeak > savedRoomMetrics.bytesPerEditPeak) {
+                            savedRoomMetrics.bytesPerEditPeak = bytesPeak;
+                        }
+                    }
+                }
+                await resetPeerRoomMetrics();
+            }
             await logWasmPhase('before-Phase-3b-parted');
             // ── Phase 3b-parted: multipart large-update split + geometry + deletions + mid-part tail_full ─
             // Commits two >1 MiB Yjs updates on a scratch glyph (`fuzz.parted`)
@@ -16278,6 +16348,17 @@ test.describe('cloud collaboration fuzz', () => {
             const afterPhase3bPartedWasm = await logWasmPhase(
                 'after-Phase-3b-parted'
             );
+            {
+                const partedSamples = await readPeerRoomMetricSamples();
+                for (const m of partedSamples) {
+                    if (!m || typeof m !== 'object') continue;
+                    const bytesPeak = Number(m.bytesPeak ?? 0);
+                    if (bytesPeak > savedRoomMetrics.partedBytesPeak) {
+                        savedRoomMetrics.partedBytesPeak = bytesPeak;
+                    }
+                }
+                await resetPeerRoomMetrics();
+            }
             // ── Phase 3b-paged (FG-2 / Cycle 101): multi-page WS initial sync (`hasMore: true` → follow-up `sync-request` → Page 2 `hasMore: false`) + mid-page buffered live frame + deferred single worker reseed ─
             // Compacts font-core first so O2's appliedLogId matches the current
             // checkpoint with zero uncompacted rows/bytes, takes O2 offline

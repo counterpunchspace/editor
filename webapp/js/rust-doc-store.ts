@@ -299,31 +299,15 @@ export function getRustDocBackend(): RustDocBackend {
     );
 }
 
-const docCleanupRegistry: FinalizationRegistry<{
-    handle: number;
-    ref: WeakRef<object> | null;
-}> | null =
-    typeof FinalizationRegistry !== 'undefined'
-        ? new FinalizationRegistry<{
-              handle: number;
-              ref: WeakRef<object> | null;
-          }>(({ handle, ref }) => {
-              const currentRef = docLifetimeTokens.get(handle);
-              if (ref !== null && currentRef !== ref) return;
-              if (currentRef?.deref() !== undefined) return;
-              docLifetimeTokens.delete(handle);
-              clearDocProxyCache(handle);
-              glyphReadWindows.delete(handle);
-              try {
-                  getRustDocBackend().doc_close(handle);
-              } catch {
-                  // Best-effort GC cleanup
-              }
-          })
-        : null;
-
-const docLifetimeTokens = new Map<number, WeakRef<object>>();
-const plainObjectToHandle = new WeakMap<object, number>();
+type GlyphReadWindow = {
+    rev: number;
+    metaRev: number;
+    topoRev: number;
+    glyphs: Map<number, Record<string, unknown>>;
+    metaFields: Map<string, unknown>;
+    glyphNames: string[] | null;
+    glyphCodepoints: Map<number, number[] | undefined>;
+};
 
 type ProxyCacheEntry = {
     ref: WeakRef<object>;
@@ -331,23 +315,127 @@ type ProxyCacheEntry = {
     token: object;
 };
 
-const docProxyCaches = new Map<number, Map<string, ProxyCacheEntry>>();
+type SharedRustDocRuntimeState = {
+    docLifetimeTokens: Map<number, WeakRef<object>>;
+    plainObjectToHandle: WeakMap<object, number>;
+    docProxyCaches: Map<number, Map<string, ProxyCacheEntry>>;
+    glyphReadWindows: Map<number, GlyphReadWindow>;
+    docCleanupRegistry: FinalizationRegistry<{
+        handle: number;
+        ref: WeakRef<object> | null;
+    }> | null;
+    proxyCleanupRegistry: FinalizationRegistry<{
+        handle: number;
+        key: string;
+    }> | null;
+};
 
-const proxyCleanupRegistry: FinalizationRegistry<{
-    handle: number;
-    key: string;
-}> | null =
-    typeof FinalizationRegistry !== 'undefined'
-        ? new FinalizationRegistry<{ handle: number; key: string }>(
-              ({ handle, key }) => {
+// Share lifetime tokens, proxy caches, read windows, and FinalizationRegistries
+// across webpack entry bundles (`bootstrap.js`, `glyph-overview.js`,
+// `find-glyph-dialog.js`, `launcher.js`) so a secondary bundle never creates an
+// unretained lifetime token whose GC closes a live handle in the shared DOC_STORE.
+const RUST_DOC_STATE_GLOBAL = Symbol.for('counterpunch.rustDocRuntimeState');
+
+function getSharedRustDocState(): SharedRustDocRuntimeState {
+    const g = globalThis as Record<symbol, unknown>;
+    const existing = g[RUST_DOC_STATE_GLOBAL] as
+        SharedRustDocRuntimeState | undefined;
+    if (existing) return existing;
+
+    const docLifetimeTokens = new Map<number, WeakRef<object>>();
+    const plainObjectToHandle = new WeakMap<object, number>();
+    const docProxyCaches = new Map<number, Map<string, ProxyCacheEntry>>();
+    const glyphReadWindows = new Map<number, GlyphReadWindow>();
+    const proxyCleanupRegistry: FinalizationRegistry<{
+        handle: number;
+        key: string;
+    }> | null =
+        typeof FinalizationRegistry !== 'undefined'
+            ? new FinalizationRegistry<{ handle: number; key: string }>(
+                  ({ handle, key }) => {
+                      const cache = docProxyCaches.get(handle);
+                      if (!cache) return;
+                      const entry = cache.get(key);
+                      if (entry && entry.ref.deref() === undefined)
+                          cache.delete(key);
+                  }
+              )
+            : null;
+    const docCleanupRegistry: FinalizationRegistry<{
+        handle: number;
+        ref: WeakRef<object> | null;
+    }> | null =
+        typeof FinalizationRegistry !== 'undefined'
+            ? new FinalizationRegistry<{
+                  handle: number;
+                  ref: WeakRef<object> | null;
+              }>(({ handle, ref }) => {
+                  // Guard against same-origin navigation where a previous
+                  // document's FinalizationRegistry fires after `WindowProxy`
+                  // (`globalThis`) has switched to the new document's WASM
+                  // backend and `DOC_STORE` (which reuses handle IDs from 1).
+                  if (
+                      (globalThis as Record<symbol, unknown>)[
+                          RUST_DOC_STATE_GLOBAL
+                      ] !== state
+                  ) {
+                      return;
+                  }
+                  const currentRef = docLifetimeTokens.get(handle);
+                  if (ref !== null && currentRef !== ref) return;
+                  if (currentRef?.deref() !== undefined) return;
+                  docLifetimeTokens.delete(handle);
                   const cache = docProxyCaches.get(handle);
-                  if (!cache) return;
-                  const entry = cache.get(key);
-                  if (entry && entry.ref.deref() === undefined)
-                      cache.delete(key);
-              }
-          )
-        : null;
+                  if (cache) {
+                      for (const entry of cache.values())
+                          proxyCleanupRegistry?.unregister(entry.token);
+                      cache.clear();
+                      docProxyCaches.delete(handle);
+                  }
+                  glyphReadWindows.delete(handle);
+                  try {
+                      getRustDocBackend().doc_close(handle);
+                  } catch {
+                      // Best-effort GC cleanup
+                  }
+              })
+            : null;
+
+    const state: SharedRustDocRuntimeState = {
+        docLifetimeTokens,
+        plainObjectToHandle,
+        docProxyCaches,
+        glyphReadWindows,
+        docCleanupRegistry,
+        proxyCleanupRegistry
+    };
+    g[RUST_DOC_STATE_GLOBAL] = state;
+    return state;
+}
+
+const sharedRustDocState = getSharedRustDocState();
+const {
+    docLifetimeTokens,
+    plainObjectToHandle,
+    docProxyCaches,
+    glyphReadWindows,
+    docCleanupRegistry,
+    proxyCleanupRegistry
+} = sharedRustDocState;
+
+/**
+ * True while this document/realm still owns the active `RustDoc` runtime state
+ * on `globalThis`. Returns `false` if a same-origin navigation replaced the
+ * document behind `WindowProxy` so stale `FinalizationRegistry` callbacks from
+ * an unloaded page never close handles in the new page’s WASM store.
+ */
+export function isCurrentRustDocRuntimeRealm(): boolean {
+    if (typeof globalThis === 'undefined') return true;
+    return (
+        (globalThis as Record<symbol, unknown>)[RUST_DOC_STATE_GLOBAL] ===
+        sharedRustDocState
+    );
+}
 
 function deleteProxyCacheEntry(
     cache: Map<string, ProxyCacheEntry>,
@@ -1496,18 +1584,6 @@ function isArrayIndexKey(prop: string | symbol): number | null {
  * never discard and re-parse `masters`/`features`/`glyphCatalog`.
  */
 const MAX_GLYPH_READ_WINDOW = 8;
-const glyphReadWindows = new Map<
-    number,
-    {
-        rev: number;
-        metaRev: number;
-        topoRev: number;
-        glyphs: Map<number, Record<string, unknown>>;
-        metaFields: Map<string, unknown>;
-        glyphNames: string[] | null;
-        glyphCodepoints: Map<number, number[] | undefined>;
-    }
->();
 
 function getDocMetaRevision(backend: RustDocBackend, handle: number): number {
     return typeof backend.doc_meta_revision === 'function'

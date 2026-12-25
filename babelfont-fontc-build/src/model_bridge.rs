@@ -53,10 +53,6 @@ thread_local! {
     static DOC_STORE: RefCell<RustDocStore> = RefCell::new(RustDocStore::new());
 }
 
-/// Lock-free shared snapshot of the compile worker's `FONT_CACHE` (legacy/fallback).
-pub static SHARED_WORKER_FONT: LazyLock<ArcSwapOption<babelfont::Font>> =
-    LazyLock::new(ArcSwapOption::empty);
-
 /// True when `fontc-worker` is running in shared-memory unified 1-copy mode
 /// (`WebAssembly.Memory` backed by `SharedArrayBuffer`). In this mode:
 /// - `SHARED_ACTIVE_FONT` holds the single live `Arc<babelfont::Glyph>` set
@@ -2351,11 +2347,11 @@ fn sanitize_empty_ref_components(glyph_val: &mut serde_json::Value) {
     }
 }
 
-/// Lock-free shared-memory hydration: reads requested glyphs directly from the
-/// worker's `SHARED_WORKER_FONT` (`ArcSwapOption<babelfont::Font>`) on the main
+/// Lock-free shared-memory hydration: reads requested glyphs directly from
+/// `SHARED_ACTIVE_FONT` (`ArcSwapOption<SharedUnifiedFont>`) on the main
 /// thread, encodes each to Counterpunch Yjs v1 shard bytes via `yrs`, upserts
 /// into `DOC_STORE[handle]`, and returns packed `{ glyphId, bytes }`.
-/// Returns an empty `Vec` if `SHARED_WORKER_FONT` is not populated.
+/// Returns an empty `Vec` if `SHARED_ACTIVE_FONT` is not populated.
 #[wasm_bindgen]
 pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
     handle: u32,
@@ -2369,25 +2365,9 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
     }
 
     let unified_guard = SHARED_ACTIVE_FONT.load();
-    let legacy_guard = if unified_guard.is_none() {
-        Some(SHARED_WORKER_FONT.load())
-    } else {
-        None
-    };
-
-    if unified_guard.is_none()
-        && legacy_guard
-            .as_ref()
-            .and_then(|g| g.as_deref())
-            .is_none()
-    {
+    let Some(unified) = unified_guard.as_deref() else {
         return Ok(Vec::new());
-    }
-
-    let legacy_map: Option<HashMap<&str, &babelfont::Glyph>> = legacy_guard
-        .as_ref()
-        .and_then(|g| g.as_deref())
-        .map(|f| f.glyphs.iter().map(|g| (g.name.as_str(), g)).collect());
+    };
 
     let base_cid = (client_id_base.max(1.0) as u64) & 0x7fff_ffff;
     // CT-20: Clear `cached_shared` once before batch upserts so `doc.upsert_glyph`
@@ -2404,14 +2384,7 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
     let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::new();
 
     for (idx, pair) in pairs.iter().enumerate() {
-        let glyph_opt: Option<&babelfont::Glyph> = if let Some(u) = unified_guard.as_deref() {
-            u.get_glyph(pair.glyph_name.as_str())
-        } else if let Some(ref m) = legacy_map {
-            m.get(pair.glyph_name.as_str()).copied()
-        } else {
-            None
-        };
-        let Some(glyph) = glyph_opt else {
+        let Some(glyph) = unified.get_glyph(pair.glyph_name.as_str()) else {
             continue;
         };
         let mut glyph_val = serde_json::to_value(glyph).map_err(err_to_js)?;
@@ -2441,7 +2414,7 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
 
     // Keep SHARED_ACTIVE_FONT pointing at the exact same ID-stamped Arc<babelfont::Glyph>
     // instances as DOC_STORE without dropping any still-unhydrated glyphs.
-    if !updated_arcs.is_empty() && unified_guard.is_some() {
+    if !updated_arcs.is_empty() {
         drop(unified_guard);
         merge_glyph_arcs_into_shared_active_font(&updated_arcs, false, 0);
     }
