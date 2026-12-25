@@ -1220,6 +1220,75 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
+            if (pluginId === 'cloud' && fontPath) {
+                let openedFromUrl = false;
+                try {
+                    const plugin = pluginRegistry.get('cloud');
+                    if (!plugin || !plugin.isVisibleInUI()) {
+                        alert(
+                            `Error: File system plugin "cloud" not found.\n\nThe requested file cannot be loaded because the plugin is not available.`
+                        );
+                        console.error(
+                            `Plugin 'cloud' is not available for URL param`
+                        );
+                    } else {
+                        // Cloud open hydrates over HTTP before MemoryFS or the
+                        // Python editor is required. Running above
+                        // ensureMemoryFilesystemReady avoids stalling fresh
+                        // BrowserContexts behind MemoryFS initialization.
+                        window.cloudPlugin?.setPendingSparseHydration?.(
+                            readUrlState().sparse === true ||
+                                window.windowRole?.isLinkedWindow?.() === true
+                        );
+                        await openFont(
+                            `cloud://${fontPath.replace(/^\/+/, '')}`,
+                            undefined,
+                            { sourcePluginOverride: plugin }
+                        );
+                        openedFromUrl = true;
+                        // Limits and capabilities apply from the start.
+                        void window.cloudPlugin
+                            ?.checkEligibility?.()
+                            .catch((error: unknown) => {
+                                console.warn(
+                                    'Cloud eligibility check after URL open failed:',
+                                    error
+                                );
+                            });
+                    }
+                } catch (error: any) {
+                    const errorMessage = error?.message || String(error);
+                    (
+                        window as Window & {
+                            __urlFontOpenError?: string;
+                        }
+                    ).__urlFontOpenError = errorMessage;
+                    console.error(
+                        'Failed to open font from URL params:',
+                        error
+                    );
+                    if (!window.isTestMode?.()) {
+                        alert(
+                            `Error opening file from URL:\n\n${errorMessage}`
+                        );
+                    }
+                }
+
+                if (
+                    openedFromUrl ||
+                    window.fontManager?.currentFont ||
+                    window.isTestMode?.()
+                ) {
+                    return;
+                }
+
+                await ensureMemoryFilesystemReady();
+                await openDefaultStartupFont(
+                    'URL font inaccessible; opening a new font'
+                );
+                return;
+            }
+
             await ensureMemoryFilesystemReady();
 
             // The launcher reopened a font from a window it couldn't reach:
@@ -1322,61 +1391,34 @@ document.addEventListener('DOMContentLoaded', () => {
                             `Plugin '${pluginId}' is not available for URL param`
                         );
                     } else {
-                        if (pluginId === 'cloud') {
-                            // Cloud open hydrates over HTTP before the Python
-                            // editor is required. Waiting for fontEditorReady
-                            // here deadlocks URL/linked-window opens that also
-                            // wait for a font to become current.
-                            window.cloudPlugin?.setPendingSparseHydration?.(
-                                readUrlState().sparse === true ||
-                                    window.windowRole?.isLinkedWindow?.() ===
-                                        true
-                            );
-                            await openFont(
-                                `cloud://${fontPath.replace(/^\/+/, '')}`,
-                                undefined,
-                                { sourcePluginOverride: plugin }
-                            );
-                            openedFromUrl = true;
-                            // Limits and capabilities apply from the start.
-                            void window.cloudPlugin
-                                ?.checkEligibility?.()
-                                .catch((error: unknown) => {
-                                    console.warn(
-                                        'Cloud eligibility check after URL open failed:',
-                                        error
-                                    );
-                                });
-                        } else {
-                            const exists = await plugin
-                                .getAdapter()
-                                .fileExists(fontPath);
-                            if (!exists) {
-                                if (
-                                    missingFontUrlAction(pluginId) ===
-                                    'default-font'
-                                ) {
-                                    console.warn(
-                                        `Memory font not found: ${fontPath}; opening a new font`
-                                    );
-                                    await openDefaultStartupFont(
-                                        'URL memory font missing'
-                                    );
-                                    return;
-                                }
-                                alert(
-                                    `Error: File not found at "${fontPath}" in "${plugin.getName()}" plugin.\n\nThe requested file does not exist or is not accessible.`
+                        const exists = await plugin
+                            .getAdapter()
+                            .fileExists(fontPath);
+                        if (!exists) {
+                            if (
+                                missingFontUrlAction(pluginId) ===
+                                'default-font'
+                            ) {
+                                console.warn(
+                                    `Memory font not found: ${fontPath}; opening a new font`
                                 );
-                                console.error(`File not found: ${fontPath}`);
-                            } else {
-                                const urlOpenReadyPromise =
-                                    waitForUrlOpenFontReady(fontPath);
-                                await openFont(fontPath, undefined, {
-                                    sourcePluginOverride: plugin
-                                });
-                                await urlOpenReadyPromise;
-                                openedFromUrl = true;
+                                await openDefaultStartupFont(
+                                    'URL memory font missing'
+                                );
+                                return;
                             }
+                            alert(
+                                `Error: File not found at "${fontPath}" in "${plugin.getName()}" plugin.\n\nThe requested file does not exist or is not accessible.`
+                            );
+                            console.error(`File not found: ${fontPath}`);
+                        } else {
+                            const urlOpenReadyPromise =
+                                waitForUrlOpenFontReady(fontPath);
+                            await openFont(fontPath, undefined, {
+                                sourcePluginOverride: plugin
+                            });
+                            await urlOpenReadyPromise;
+                            openedFromUrl = true;
                         }
                     }
                 } catch (error: any) {

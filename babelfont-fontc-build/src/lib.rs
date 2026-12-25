@@ -3396,6 +3396,7 @@ pub fn sync_shared_font_on_worker(
             && !should_invalidate_closure
             && !should_clear_outlines
             && clear_ligature_outlines_only.unwrap_or(false);
+        let mut kerning_only_unchanged_for_retained: Option<HashSet<SmolStr>> = None;
         if kerning_only_candidate {
             if let Some(shared) = shared_guard {
                 let mut cache = WorkerCompileCache::lock();
@@ -3425,16 +3426,32 @@ pub fn sync_shared_font_on_worker(
                             .map(|(k, _)| k.as_str())
                             .collect();
                         let default_master_id = default_master_id_for_font(&shared.header);
-                        entry.pruned_masters = clone_pruned_masters_with_retained(
+                        let new_pruned_masters = clone_pruned_masters_with_retained(
                             &shared.header.masters,
                             default_master_id,
                             &retained,
                             |name| first_group_names.contains(name),
                             |name| second_group_names.contains(name),
                         );
+                        let subset_kerning_unchanged =
+                            entry.first_kern_groups == first_kern_groups
+                                && entry.second_kern_groups == second_kern_groups
+                                && entry.pruned_masters.len() == new_pruned_masters.len()
+                                && entry
+                                    .pruned_masters
+                                    .iter()
+                                    .zip(new_pruned_masters.iter())
+                                    .all(|(a, b)| {
+                                        a.kerning == b.kerning
+                                            && a.format_specific == b.format_specific
+                                    });
+                        entry.pruned_masters = new_pruned_masters;
                         entry.first_kern_groups = first_kern_groups;
                         entry.second_kern_groups = second_kern_groups;
                         entry.header_revision = shared.header_revision;
+                        if subset_kerning_unchanged {
+                            kerning_only_unchanged_for_retained = Some(retained);
+                        }
                         true
                     } else {
                         false
@@ -3505,7 +3522,12 @@ pub fn sync_shared_font_on_worker(
         // committed compile can splice `GPOS` in < 100ms instead of full `fontc`.
         if kerning_only_candidate {
             if let Some(shared) = shared_guard {
-                reconcile_kerning_only_compiled_ttf_delta(shared, prev_epoch, next_epoch);
+                reconcile_kerning_only_compiled_ttf_delta(
+                    shared,
+                    prev_epoch,
+                    next_epoch,
+                    kerning_only_unchanged_for_retained.as_ref(),
+                );
             } else {
                 invalidate_last_compiled_ttf();
             }

@@ -512,6 +512,7 @@ export const cloudPluginOpenMethods = {
         const speculativePrefetch =
             consumeSpeculativeCloudOpenPrefetch(assetId);
         let prefetchedHit = false;
+        let glyphPrefetchedHit = false;
         const phaseTimings = {
             authMs: 0,
             roomTokenMs: 0,
@@ -559,18 +560,22 @@ export const cloudPluginOpenMethods = {
             try {
                 const prefetchedToken =
                     await speculativePrefetch.roomTokenPromise;
-                const applied = this._applyRoomTokenResult
-                    ? this._applyRoomTokenResult(
-                          assetId,
-                          prefetchedToken.result
-                      )
-                    : {
-                          token: prefetchedToken.result.token,
-                          roomUrl: prefetchedToken.result.roomUrl
-                      };
-                token = applied.token;
-                roomUrl = applied.roomUrl;
-                usedPrefetchedToken = true;
+                if (canReuseRoomToken(prefetchedToken.result.token)) {
+                    const applied = this._applyRoomTokenResult
+                        ? this._applyRoomTokenResult(
+                              assetId,
+                              prefetchedToken.result
+                          )
+                        : {
+                              token: prefetchedToken.result.token,
+                              roomUrl: prefetchedToken.result.roomUrl
+                          };
+                    token = applied.token;
+                    roomUrl = applied.roomUrl;
+                    usedPrefetchedToken = true;
+                } else {
+                    speculativePrefetch.abort();
+                }
             } catch {
                 // Fall back cleanly to the normal room-token fetch on 401/error.
                 speculativePrefetch.abort();
@@ -881,6 +886,7 @@ export const cloudPluginOpenMethods = {
                         if (options?.deferGlyphHydration) {
                             // Linked windows take glyph residency from the main
                             // window snapshot. Core still carries the catalog.
+                            speculativePrefetch?.abort();
                             usedSparseHydration = false;
                         } else if (!useSparse) {
                             session.update({
@@ -888,6 +894,10 @@ export const cloudPluginOpenMethods = {
                                 message: 'Loading font…'
                             });
                             const documentIds = catalogIds.map(glyphDocumentId);
+                            const catalogDocIdSet = new Set<string>(
+                                documentIds
+                            );
+                            const ingestedDocIds = new Set<string>();
                             let prehydratedLanes = 0;
                             let prehydratedGlyphCount = 0;
                             let prehydrateTotalMs = 0;
@@ -906,91 +916,167 @@ export const cloudPluginOpenMethods = {
                                     prehydrationFailed = true;
                                 }
                             }
-                            const glyphPackT0 = nowMs();
-                            // Overlap per-lane log-id recording, shard-entry
-                            // assembly, and RustDoc glyph hydration with
-                            // remaining in-flight `/pack` lanes.
-                            glyphBytes = await fetchGlyphs(
-                                documentIds,
-                                (batchResult) => {
-                                    noteHydratedLogIds(batchResult);
-                                    const laneGlyphs: Array<{
-                                        glyphId: string;
-                                        bytes: Uint8Array;
-                                    }> = [];
-                                    for (const [
-                                        documentId,
-                                        bytes
-                                    ] of batchResult) {
-                                        if (bytes?.byteLength) {
-                                            preassembledGlyphShards.push({
+                            const ingestGlyphBatch = (
+                                batchResult: Map<string, Uint8Array>,
+                                explicitLogIds?: Map<string, number | null>
+                            ): void => {
+                                if (explicitLogIds) {
+                                    for (const documentId of batchResult.keys()) {
+                                        if (!catalogDocIdSet.has(documentId)) {
+                                            continue;
+                                        }
+                                        if (explicitLogIds.has(documentId)) {
+                                            loadedLogIds.set(
                                                 documentId,
-                                                bytes
-                                            });
-                                            if (
-                                                prehydratedRustDocHandle !==
-                                                    null &&
-                                                !prehydrationFailed &&
-                                                documentId.startsWith('glyph:')
-                                            ) {
-                                                laneGlyphs.push({
-                                                    glyphId: documentId.slice(
-                                                        'glyph:'.length
-                                                    ),
-                                                    bytes
-                                                });
-                                            }
+                                                explicitLogIds.get(
+                                                    documentId
+                                                ) ?? null
+                                            );
                                         }
                                     }
+                                } else {
+                                    noteHydratedLogIds(batchResult);
+                                }
+                                const laneGlyphs: Array<{
+                                    glyphId: string;
+                                    bytes: Uint8Array;
+                                }> = [];
+                                for (const [documentId, bytes] of batchResult) {
+                                    if (
+                                        !bytes?.byteLength ||
+                                        !catalogDocIdSet.has(documentId) ||
+                                        ingestedDocIds.has(documentId)
+                                    ) {
+                                        continue;
+                                    }
+                                    ingestedDocIds.add(documentId);
+                                    glyphBytes.set(documentId, bytes);
+                                    preassembledGlyphShards.push({
+                                        documentId,
+                                        bytes
+                                    });
                                     if (
                                         prehydratedRustDocHandle !== null &&
                                         !prehydrationFailed &&
-                                        laneGlyphs.length > 0
+                                        documentId.startsWith('glyph:')
                                     ) {
-                                        try {
-                                            const laneT0 =
+                                        laneGlyphs.push({
+                                            glyphId: documentId.slice(
+                                                'glyph:'.length
+                                            ),
+                                            bytes
+                                        });
+                                    }
+                                }
+                                if (
+                                    prehydratedRustDocHandle !== null &&
+                                    !prehydrationFailed &&
+                                    laneGlyphs.length > 0
+                                ) {
+                                    try {
+                                        const laneT0 =
+                                            typeof performance !== 'undefined'
+                                                ? performance.now()
+                                                : 0;
+                                        const results =
+                                            hydrateCloudGlyphsBatchInRust(
+                                                prehydratedRustDocHandle,
+                                                laneGlyphs
+                                            );
+                                        if (
+                                            results &&
+                                            results.length === laneGlyphs.length
+                                        ) {
+                                            for (const entry of results) {
+                                                prehydratedBatchResults!.set(
+                                                    entry.glyphId,
+                                                    entry
+                                                );
+                                            }
+                                            prehydratedLanes++;
+                                            prehydratedGlyphCount +=
+                                                results.length;
+                                            if (
                                                 typeof performance !==
                                                 'undefined'
-                                                    ? performance.now()
-                                                    : 0;
-                                            const results =
-                                                hydrateCloudGlyphsBatchInRust(
-                                                    prehydratedRustDocHandle,
-                                                    laneGlyphs
-                                                );
-                                            if (
-                                                results &&
-                                                results.length ===
-                                                    laneGlyphs.length
                                             ) {
-                                                for (const entry of results) {
-                                                    prehydratedBatchResults!.set(
-                                                        entry.glyphId,
-                                                        entry
-                                                    );
-                                                }
-                                                prehydratedLanes++;
-                                                prehydratedGlyphCount +=
-                                                    results.length;
-                                                if (
-                                                    typeof performance !==
-                                                    'undefined'
-                                                ) {
-                                                    prehydrateTotalMs +=
-                                                        performance.now() -
-                                                        laneT0;
-                                                }
-                                            } else {
-                                                prehydrationFailed = true;
-                                                disposePrehydratedRustDoc();
+                                                prehydrateTotalMs +=
+                                                    performance.now() - laneT0;
                                             }
-                                        } catch {
+                                        } else {
                                             prehydrationFailed = true;
                                             disposePrehydratedRustDoc();
                                         }
+                                    } catch {
+                                        prehydrationFailed = true;
+                                        disposePrehydratedRustDoc();
                                     }
                                 }
-                            );
+                            };
+                            const glyphPackT0 = nowMs();
+                            let missingIds = documentIds;
+                            if (
+                                usedPrefetchedToken &&
+                                speculativePrefetch?.glyphPackPromise &&
+                                !session.signal.aborted
+                            ) {
+                                try {
+                                    const prefetchedGlyphPack =
+                                        await speculativePrefetch.glyphPackPromise;
+                                    if (
+                                        !session.signal.aborted &&
+                                        prefetchedGlyphPack &&
+                                        prefetchedGlyphPack.shards.size > 0
+                                    ) {
+                                        ingestGlyphBatch(
+                                            prefetchedGlyphPack.shards,
+                                            prefetchedGlyphPack.logIds
+                                        );
+                                        if (glyphBytes.size > 0) {
+                                            glyphPrefetchedHit = true;
+                                        }
+                                        missingIds = documentIds.filter(
+                                            (documentId) =>
+                                                !glyphBytes.get(documentId)
+                                                    ?.byteLength
+                                        );
+                                        session.update({
+                                            completed:
+                                                structuralTotal +
+                                                (documentIds.length -
+                                                    missingIds.length),
+                                            total:
+                                                structuralTotal +
+                                                documentIds.length
+                                        });
+                                    }
+                                } catch {
+                                    // Fall back cleanly to a fresh glyph /pack fetch.
+                                }
+                            }
+                            if (missingIds.length > 0) {
+                                // Overlap per-lane log-id recording, shard-entry
+                                // assembly, and RustDoc glyph hydration with
+                                // remaining in-flight `/pack` lanes.
+                                const fetchedDelta = await fetchGlyphs(
+                                    missingIds,
+                                    (batchResult) => {
+                                        ingestGlyphBatch(batchResult);
+                                    }
+                                );
+                                for (const [
+                                    documentId,
+                                    bytes
+                                ] of fetchedDelta) {
+                                    if (
+                                        bytes?.byteLength &&
+                                        catalogDocIdSet.has(documentId) &&
+                                        !glyphBytes.has(documentId)
+                                    ) {
+                                        glyphBytes.set(documentId, bytes);
+                                    }
+                                }
+                            }
                             phaseTimings.glyphPackWallMs =
                                 nowMs() - glyphPackT0;
                             phaseTimings.rustStreamCpuMs = prehydrateTotalMs;
@@ -1016,6 +1102,7 @@ export const cloudPluginOpenMethods = {
                             // the throwaway CloudDocumentSet: bridge.applyDocumentSetState
                             // adopts the pre-hydrated RustDoc (or decodes once if fallback).
                         } else {
+                            speculativePrefetch?.abort();
                             const glyphPackT0 = nowMs();
                             const { seedIds, layoutIds } =
                                 resolveHydrationSeeds({
@@ -1450,6 +1537,33 @@ export const cloudPluginOpenMethods = {
                             }
                         );
 
+                        if (typeof window !== 'undefined') {
+                            globalThis.console.log(
+                                `[CloudOpenPhases] ${JSON.stringify({
+                                    authMs: Math.round(phaseTimings.authMs),
+                                    roomTokenMs: Math.round(
+                                        phaseTimings.roomTokenMs
+                                    ),
+                                    structuralPackMs: Math.round(
+                                        phaseTimings.structuralPackMs
+                                    ),
+                                    coreDecodeMs: Math.round(
+                                        phaseTimings.coreDecodeMs
+                                    ),
+                                    glyphPackWallMs: Math.round(
+                                        phaseTimings.glyphPackWallMs
+                                    ),
+                                    rustStreamCpuMs: Math.round(
+                                        phaseTimings.rustStreamCpuMs
+                                    ),
+                                    validateMs: Math.round(
+                                        phaseTimings.validateMs
+                                    ),
+                                    prefetched: prefetchedHit,
+                                    glyphPrefetched: glyphPrefetchedHit
+                                })}`
+                            );
+                        }
                         const bridgeT0 = nowMs();
                         window.dispatchEvent(
                             new CustomEvent('fontLoaded', {
@@ -1476,39 +1590,13 @@ export const cloudPluginOpenMethods = {
 
                         await bridgeReadyPromise;
                         phaseTimings.bridgeMs = nowMs() - bridgeT0;
-                        if (typeof window !== 'undefined') {
-                            globalThis.console.log(
-                                `[CloudOpenPhases] ${JSON.stringify({
-                                    authMs: Math.round(phaseTimings.authMs),
-                                    roomTokenMs: Math.round(
-                                        phaseTimings.roomTokenMs
-                                    ),
-                                    structuralPackMs: Math.round(
-                                        phaseTimings.structuralPackMs
-                                    ),
-                                    coreDecodeMs: Math.round(
-                                        phaseTimings.coreDecodeMs
-                                    ),
-                                    glyphPackWallMs: Math.round(
-                                        phaseTimings.glyphPackWallMs
-                                    ),
-                                    rustStreamCpuMs: Math.round(
-                                        phaseTimings.rustStreamCpuMs
-                                    ),
-                                    validateMs: Math.round(
-                                        phaseTimings.validateMs
-                                    ),
-                                    bridgeMs: Math.round(phaseTimings.bridgeMs),
-                                    prefetched: prefetchedHit
-                                })}`
-                            );
-                        }
                         openedFromShards = true;
                         return;
                     }
                 }
             });
         } catch (error) {
+            speculativePrefetch?.abort();
             disposePrehydratedRustDoc();
             throw error instanceof Error ? error : new Error(String(error));
         } finally {

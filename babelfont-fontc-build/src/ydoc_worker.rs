@@ -1661,6 +1661,7 @@ pub(crate) fn reconcile_kerning_only_compiled_ttf_delta(
     shared: &counterpunch_core::doc_store::SharedUnifiedFont,
     prev_epoch: u64,
     next_epoch: u64,
+    unchanged_retained_glyphs: Option<&HashSet<SmolStr>>,
 ) {
     if counterpunch_core::inktrap::inktrap_config_from_format_specific(
         &shared.header.format_specific,
@@ -1680,33 +1681,51 @@ pub(crate) fn reconcile_kerning_only_compiled_ttf_delta(
                 None => entry.base_font_cache_epoch == prev_epoch,
                 Some(d) => !d.ineligible && d.reconciled_epoch == prev_epoch,
             };
-            let has_multi_comp_ligature = state.glyph_signatures.keys().any(|name| {
-                shared.get_glyph(name.as_str()).is_some_and(|g| {
-                    g.category == babelfont::GlyphCategory::Ligature
-                        && g.layers.iter().any(|l| {
-                            !l.is_background
-                                && layer_is_automatic_aligned(l)
-                                && l.shapes
-                                    .iter()
-                                    .filter(|s| matches!(s, babelfont::Shape::Component(_)))
-                                    .count()
-                                    >= 2
-                        })
-                })
+            let subset_kerning_unchanged = unchanged_retained_glyphs.is_some_and(|retained| {
+                state
+                    .glyph_signatures
+                    .keys()
+                    .all(|name| retained.contains(name.as_str()))
             });
-            if epoch_ok && state.non_kerning_header_fp == new_header_fp && !has_multi_comp_ligature
+            if epoch_ok && state.non_kerning_header_fp == new_header_fp && subset_kerning_unchanged
             {
-                let delta = state
-                    .pending_delta
-                    .get_or_insert_with(|| CommittedTtfDirtyDelta {
-                        reconciled_epoch: next_epoch,
-                        ..Default::default()
-                    });
-                delta.reconciled_epoch = next_epoch;
-                delta.kerning_changed = true;
+                if let Some(delta) = state.pending_delta.as_mut() {
+                    delta.reconciled_epoch = next_epoch;
+                } else {
+                    entry.base_font_cache_epoch = next_epoch;
+                }
                 true
             } else {
-                false
+                let has_multi_comp_ligature = state.glyph_signatures.keys().any(|name| {
+                    shared.get_glyph(name.as_str()).is_some_and(|g| {
+                        g.category == babelfont::GlyphCategory::Ligature
+                            && g.layers.iter().any(|l| {
+                                !l.is_background
+                                    && layer_is_automatic_aligned(l)
+                                    && l.shapes
+                                        .iter()
+                                        .filter(|s| matches!(s, babelfont::Shape::Component(_)))
+                                        .count()
+                                        >= 2
+                            })
+                    })
+                });
+                if epoch_ok
+                    && state.non_kerning_header_fp == new_header_fp
+                    && !has_multi_comp_ligature
+                {
+                    let delta = state
+                        .pending_delta
+                        .get_or_insert_with(|| CommittedTtfDirtyDelta {
+                            reconciled_epoch: next_epoch,
+                            ..Default::default()
+                        });
+                    delta.reconciled_epoch = next_epoch;
+                    delta.kerning_changed = true;
+                    true
+                } else {
+                    false
+                }
             }
         } else {
             false

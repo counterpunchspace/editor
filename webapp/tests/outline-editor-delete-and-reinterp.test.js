@@ -7197,7 +7197,6 @@ describe('PM-424 / PM-425 / PM-426: in-flight drag commit guards', () => {
         const canvas = Object.create(GlyphCanvas.prototype);
         const section = document.createElement('div');
         canvas.propertiesSection = section;
-        canvas.isUpdatingPropertiesUI = false;
         canvas.axesManager = null;
         canvas.textRunEditor = {
             selectedGlyphIndex: 0,

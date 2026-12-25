@@ -24,6 +24,9 @@ import {
     catalogDocumentId,
     kerningDocumentId
 } from '../cloud-room-layout';
+import { shouldAutoSparseHydrate } from '../cloud-shard-limits';
+
+export const SPECULATIVE_PREFETCH_TTL_MS = 45_000;
 
 export const PREFETCHED_LAYOUT_DOCUMENT_IDS = [
     FONT_FEATURES_DOCUMENT_ID,
@@ -43,6 +46,13 @@ export interface SpeculativeStructuralPackResult {
     durationMs: number;
 }
 
+export interface SpeculativeGlyphPackResult {
+    requestedIds: string[];
+    shards: Map<string, Uint8Array>;
+    logIds: Map<string, number | null>;
+    durationMs: number;
+}
+
 export interface SpeculativeCloudOpenPrefetch {
     assetId: string;
     websiteBaseUrl: string;
@@ -52,6 +62,7 @@ export interface SpeculativeCloudOpenPrefetch {
         durationMs: number;
     }>;
     structuralPackPromise: Promise<SpeculativeStructuralPackResult>;
+    glyphPackPromise: Promise<SpeculativeGlyphPackResult | null>;
     abort(): void;
 }
 
@@ -80,20 +91,39 @@ function nowMs(): number {
     return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
+function isSparseUrlParamSet(): boolean {
+    if (typeof window === 'undefined' || !window.location?.search) return false;
+    try {
+        const raw = new URLSearchParams(window.location.search).get('sparse');
+        if (!raw) return false;
+        const normalized = raw.trim().toLowerCase();
+        return (
+            normalized === 'true' || normalized === '1' || normalized === 'yes'
+        );
+    } catch {
+        return false;
+    }
+}
+
 export function startSpeculativeCloudOpenPrefetch(
     assetId: string
 ): SpeculativeCloudOpenPrefetch | null {
     const trimmedId = assetId.trim();
     if (!trimmedId) return null;
-    if (pendingPrefetch && pendingPrefetch.assetId === trimmedId) {
+    if (
+        pendingPrefetch &&
+        pendingPrefetch.assetId === trimmedId &&
+        Date.now() - pendingPrefetch.startedAt <= SPECULATIVE_PREFETCH_TTL_MS
+    ) {
         return pendingPrefetch;
     }
     pendingPrefetch?.abort();
+    pendingPrefetch = null;
 
     const websiteBaseUrl = resolveWebsiteURL();
     const controller =
         typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const startedAt = nowMs();
+    const startedAt = Date.now();
 
     const roomTokenPromise = (async () => {
         const t0 = nowMs();
@@ -135,10 +165,49 @@ export function startSpeculativeCloudOpenPrefetch(
         }
     });
 
+    const glyphPackPromise: Promise<SpeculativeGlyphPackResult | null> =
+        roomTokenPromise.then(async ({ result }) => {
+            const glyphShardIds = result.glyphShardIds;
+            if (
+                !glyphShardIds ||
+                glyphShardIds.length === 0 ||
+                isSparseUrlParamSet() ||
+                shouldAutoSparseHydrate(glyphShardIds.length)
+            ) {
+                return null;
+            }
+            const t0 = nowMs();
+            const hydrator = new CloudAdapter({
+                assetId: trimmedId,
+                websiteBaseUrl
+            });
+            try {
+                const shards = await hydrator.hydrateDocumentSet(
+                    result.token,
+                    result.roomUrl,
+                    [...glyphShardIds],
+                    controller ? { signal: controller.signal } : undefined
+                );
+                const logIds = new Map<string, number | null>();
+                for (const documentId of shards.keys()) {
+                    logIds.set(documentId, hydrator.hydratedLogId(documentId));
+                }
+                return {
+                    requestedIds: [...glyphShardIds],
+                    shards,
+                    logIds,
+                    durationMs: nowMs() - t0
+                };
+            } finally {
+                hydrator.disconnect();
+            }
+        });
+
     // Speculative prefetches must never surface unhandled rejections if they
     // fail (e.g. 401 before sign-in) or are never consumed.
     roomTokenPromise.catch(() => undefined);
     structuralPackPromise.catch(() => undefined);
+    glyphPackPromise.catch(() => undefined);
 
     const entry: SpeculativeCloudOpenPrefetch = {
         assetId: trimmedId,
@@ -146,6 +215,7 @@ export function startSpeculativeCloudOpenPrefetch(
         startedAt,
         roomTokenPromise,
         structuralPackPromise,
+        glyphPackPromise,
         abort: () => {
             try {
                 controller?.abort();
@@ -162,7 +232,13 @@ export function consumeSpeculativeCloudOpenPrefetch(
     assetId: string
 ): SpeculativeCloudOpenPrefetch | null {
     if (!pendingPrefetch) return null;
-    if (pendingPrefetch.assetId !== assetId) return null;
+    const isExpired =
+        Date.now() - pendingPrefetch.startedAt > SPECULATIVE_PREFETCH_TTL_MS;
+    if (pendingPrefetch.assetId !== assetId || isExpired) {
+        pendingPrefetch.abort();
+        pendingPrefetch = null;
+        return null;
+    }
     const entry = pendingPrefetch;
     pendingPrefetch = null;
     return entry;

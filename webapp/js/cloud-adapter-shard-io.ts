@@ -192,8 +192,11 @@ function parseSeedAttestation(
 
 const LARGE_SHARD_BYTES = 1024 * 1024;
 const CLIENT_PACK_CONCURRENCY = 6;
+const CLIENT_PACK_HYDRATE_CONCURRENCY = 3;
 const CLIENT_PACK_INFLIGHT_BYTES = 48 * 1024 * 1024;
 const SEED_PACK_FETCH_TIMEOUT_MS = HYDRATE_PACK_FETCH_TIMEOUT_MS;
+const PACK_PROGRESS_YIELD_BUDGET_MS = 16;
+let lastPackProgressYieldAtMs = 0;
 
 async function readPackResponseStream(
     body: ReadableStream<Uint8Array>,
@@ -237,7 +240,18 @@ async function recordPackShardProgress(
         ...cursor,
         shardId
     });
-    if (cursor.completed % 64 === 0) await yieldToUi();
+    const now =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (lastPackProgressYieldAtMs === 0) {
+        lastPackProgressYieldAtMs = now;
+    } else if (
+        now - lastPackProgressYieldAtMs >
+        PACK_PROGRESS_YIELD_BUDGET_MS
+    ) {
+        await yieldToUi();
+        lastPackProgressYieldAtMs =
+            typeof performance !== 'undefined' ? performance.now() : Date.now();
+    }
     throwIfAborted(options?.signal);
 }
 
@@ -258,6 +272,7 @@ async function runShardBatches<T, State, BatchResult>(
     byteLengthOf: (batch: T[]) => number,
     options:
         | (CloudShardIoOptions & {
+              maxSlots?: number;
               onBatchReady?: (
                   result: BatchResult,
                   batch: T[],
@@ -289,6 +304,9 @@ async function runShardBatches<T, State, BatchResult>(
             },
             {
                 signal: options?.signal,
+                ...(options?.maxSlots !== undefined
+                    ? { maxSlots: options.maxSlots }
+                    : {}),
                 ...(options?.onBatchReady
                     ? { onBatchReady: options.onBatchReady }
                     : {})
@@ -465,6 +483,7 @@ export interface CloudAdapterShardIoHost {
         run: (batch: T[], isSlotRetry?: boolean) => Promise<R>,
         options?: {
             signal?: AbortSignal;
+            maxSlots?: number;
             onBatchReady?: (result: R, batch: T[], index: number) => void;
         }
     ): Promise<R[]>;
@@ -554,10 +573,11 @@ export const cloudAdapterShardIoMethods = {
         run: (batch: T[], isSlotRetry?: boolean) => Promise<R>,
         options?: {
             signal?: AbortSignal;
+            maxSlots?: number;
             onBatchReady?: (result: R, batch: T[], index: number) => void;
         }
     ): Promise<R[]> {
-        let slots = CLIENT_PACK_CONCURRENCY;
+        let slots = options?.maxSlots ?? CLIENT_PACK_CONCURRENCY;
         let inFlight = 0;
         let inFlightBytes = 0;
         let cursor = 0;
@@ -1123,14 +1143,18 @@ export const cloudAdapterShardIoMethods = {
             SEED_PACK_MAX_SHARDS
         );
         const maxBytes = options?.maxBytes ?? HYDRATE_BATCH_MAX_BYTES;
+        const hydrateConcurrency = Math.min(
+            CLIENT_PACK_HYDRATE_CONCURRENCY,
+            Math.max(1, options?.concurrency ?? CLIENT_PACK_HYDRATE_CONCURRENCY)
+        );
         const batches =
-            documentIds.length >= CLIENT_PACK_CONCURRENCY * 2
+            documentIds.length >= hydrateConcurrency * 2
                 ? spreadPackItems(
                       documentIds,
                       () => SPARSE_ESTIMATED_BYTES_PER_GLYPH,
                       maxItems,
                       maxBytes,
-                      CLIENT_PACK_CONCURRENCY
+                      hydrateConcurrency
                   )
                 : partitionPackItems(
                       documentIds,
@@ -1155,8 +1179,12 @@ export const cloudAdapterShardIoMethods = {
             batches,
             batchBytes,
             streamPackChunks
-                ? { ...options, onBatchReady: undefined }
-                : options,
+                ? {
+                      ...options,
+                      maxSlots: hydrateConcurrency,
+                      onBatchReady: undefined
+                  }
+                : { ...options, maxSlots: hydrateConcurrency },
             () => ({
                 accumulated: new Map<string, Uint8Array>(),
                 countedShards: new Set<string>(),
@@ -1295,6 +1323,7 @@ export const cloudAdapterShardIoMethods = {
         const deferred: string[] = [];
         // Log ids named by shard receipts, by shard.
         const receiptLogIds = new Map<string, number | null>();
+        const committedShards = new Set<string>();
         let packError: PackStreamError | null = null;
         let streamCompleted = false;
         const HYDRATE_STREAM_CHUNK_SIZE = 64;
@@ -1316,6 +1345,27 @@ export const cloudAdapterShardIoMethods = {
             }
             streamChunk.onChunk(chunk);
         };
+        const commitConfirmedShard = (
+            shardId: string,
+            bytes: Uint8Array,
+            throughLogId: number | null
+        ): void => {
+            if (committedShards.has(shardId)) return;
+            committedShards.add(shardId);
+            this._noteHydratedLogId?.(shardId, throughLogId);
+            accumulated?.set(shardId, bytes);
+            if (
+                streamChunk &&
+                pendingStreamChunk &&
+                !streamChunk.emittedShards.has(shardId) &&
+                !pendingStreamChunk.has(shardId)
+            ) {
+                pendingStreamChunk.set(shardId, bytes);
+                if (pendingStreamChunk.size >= HYDRATE_STREAM_CHUNK_SIZE) {
+                    flushStreamChunk();
+                }
+            }
+        };
         try {
             await readPackResponseStream(
                 body,
@@ -1336,20 +1386,28 @@ export const cloudAdapterShardIoMethods = {
                         }
                     } else if (frame.type === PACK_FRAME_TYPE.RECEIPT) {
                         // A shard's receipt may name the log id its
-                        // state holds every row through.
+                        // state holds every row through. Only commit a shard
+                        // to accumulated/streaming once its receipt arrives (CT-94).
                         const receipt = frame.receipt || {};
                         const shardId =
                             typeof receipt.shardId === 'string'
                                 ? receipt.shardId
                                 : frame.shardId;
                         if (shardId) {
-                            receiptLogIds.set(
-                                shardId,
+                            const throughLogId =
                                 typeof receipt.throughLogId === 'number' &&
-                                    Number.isSafeInteger(receipt.throughLogId)
+                                Number.isSafeInteger(receipt.throughLogId)
                                     ? receipt.throughLogId
-                                    : null
-                            );
+                                    : null;
+                            receiptLogIds.set(shardId, throughLogId);
+                            const bufferedBytes = result.get(shardId);
+                            if (bufferedBytes?.byteLength) {
+                                commitConfirmedShard(
+                                    shardId,
+                                    bufferedBytes,
+                                    throughLogId
+                                );
+                            }
                         }
                     } else if (frame.type === PACK_FRAME_TYPE.SHARD) {
                         const byteLength = frame.missing
@@ -1357,22 +1415,12 @@ export const cloudAdapterShardIoMethods = {
                             : frame.payload.byteLength;
                         if (byteLength > 0) {
                             result.set(frame.shardId, frame.payload);
-                            if (
-                                streamChunk &&
-                                pendingStreamChunk &&
-                                !streamChunk.emittedShards.has(frame.shardId) &&
-                                !pendingStreamChunk.has(frame.shardId)
-                            ) {
-                                pendingStreamChunk.set(
+                            if (receiptLogIds.has(frame.shardId)) {
+                                commitConfirmedShard(
                                     frame.shardId,
-                                    frame.payload
+                                    frame.payload,
+                                    receiptLogIds.get(frame.shardId) ?? null
                                 );
-                                if (
-                                    pendingStreamChunk.size >=
-                                    HYDRATE_STREAM_CHUNK_SIZE
-                                ) {
-                                    flushStreamChunk();
-                                }
                             }
                         } else {
                             missingShards?.add(frame.shardId);
@@ -1388,19 +1436,22 @@ export const cloudAdapterShardIoMethods = {
                 }
             );
             streamCompleted = true;
-            flushStreamChunk();
-        } finally {
-            // Record log ids and preserve received shards even on mid-stream
-            // errors so retries only request the unreceived remainder, but only
-            // commit shards confirmed by a receipt or a clean stream end (CT-94).
+            // Clean stream end confirms any non-receipted legacy frames (CT-94).
             for (const [documentId, bytes] of result) {
-                if (!streamCompleted && !receiptLogIds.has(documentId))
-                    continue;
-                this._noteHydratedLogId?.(
-                    documentId,
-                    receiptLogIds.get(documentId) ?? null
-                );
-                accumulated?.set(documentId, bytes);
+                if (!committedShards.has(documentId)) {
+                    commitConfirmedShard(
+                        documentId,
+                        bytes,
+                        receiptLogIds.get(documentId) ?? null
+                    );
+                }
+            }
+        } finally {
+            // Flush any receipt-confirmed shards buffered in pendingStreamChunk
+            // so retries never re-request them without emitting them, while
+            // unreceipted shards from an interrupted stream are never emitted (CT-94).
+            if (!options?.signal?.aborted) {
+                flushStreamChunk();
             }
         }
         if (packError) throw errorFromPackErrorFrame(packError);

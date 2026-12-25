@@ -579,6 +579,7 @@ export type CloudRoomTokenResult = {
     token: string;
     roomUrl: string;
     subscriptionLapse?: CloudRoomTokenSubscriptionLapse;
+    glyphShardIds?: string[];
 };
 export class CloudRoomTokenError extends Error {
     readonly status: number;
@@ -641,6 +642,7 @@ export async function fetchCloudRoomToken(options: {
         code?: string;
         error?: string;
         subscriptionLapse?: CloudRoomTokenSubscriptionLapse;
+        glyphShardIds?: unknown;
     } = {};
     if (typeof resp.text === 'function') {
         body = await resp.text().catch(() => '');
@@ -687,12 +689,19 @@ export async function fetchCloudRoomToken(options: {
     }
     if (!data.token || !data.roomUrl)
         throw new Error('room-token response missing token or roomUrl');
+    const glyphShardIds = Array.isArray(data.glyphShardIds)
+        ? data.glyphShardIds.filter(
+              (id): id is string =>
+                  typeof id === 'string' && id.startsWith('glyph:')
+          )
+        : undefined;
     return {
         token: data.token,
         roomUrl: data.roomUrl,
         ...(data.subscriptionLapse
             ? { subscriptionLapse: data.subscriptionLapse }
-            : {})
+            : {}),
+        ...(glyphShardIds && glyphShardIds.length > 0 ? { glyphShardIds } : {})
     };
 }
 export const CLOUD_SIGNED_OUT_MESSAGE =

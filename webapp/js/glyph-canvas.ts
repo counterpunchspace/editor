@@ -405,6 +405,14 @@ export type LiveKerningPreviewState =
           fallbackTimer: number;
       };
 
+export type PropertiesUiUpdateState =
+    | { kind: 'idle'; generation: number }
+    | {
+          kind: 'updating';
+          generation: number;
+          pending: { skipAutoSelectMatchingDrawing: boolean } | null;
+      };
+
 function buildTextModeKerningOperandKeys(
     fontModel: Parameters<typeof collectOperandKerningGroupMemberships>[0],
     firstGlyphName: string,
@@ -1269,12 +1277,20 @@ class GlyphCanvas {
     renderSuppressed: boolean = false;
     hasDeferredRenderRequest: boolean = false;
     pendingCanvasBackingStoreSync: boolean = false;
-    editModeGlyphResyncInProgress: boolean = false;
-    // Flag to prevent overlapping updatePropertiesUI calls
-    isUpdatingPropertiesUI: boolean = false;
-    private pendingPropertiesUIUpdate: {
-        skipAutoSelectMatchingDrawing: boolean;
-    } | null = null;
+    // Generation-fenced state machine for updatePropertiesUI / edit-mode resync
+    private _propertiesUiState: PropertiesUiUpdateState = {
+        kind: 'idle',
+        generation: 0
+    };
+    private getPropertiesUiState(): PropertiesUiUpdateState {
+        if (!this._propertiesUiState) {
+            this._propertiesUiState = { kind: 'idle', generation: 0 };
+        }
+        return this._propertiesUiState;
+    }
+    get isUpdatingPropertiesUI(): boolean {
+        return this.getPropertiesUiState().kind === 'updating';
+    }
     private cutInFlight = false;
     private clipboardPasteKind: ClipboardPasteKind = 'empty';
     private handleDrawingFingerprintChanged = (event: Event): void => {
@@ -4359,9 +4375,12 @@ class GlyphCanvas {
         void window.patchSyncEngine?.flushPendingCloudSends?.();
         this.renderSuppressed = false;
         this.hasDeferredRenderRequest = false;
-        this.editModeGlyphResyncInProgress = false;
-        this.isUpdatingPropertiesUI = false;
-        this.pendingPropertiesUIUpdate = null;
+        const prevPropertiesUiGeneration =
+            this._propertiesUiState?.generation ?? 0;
+        this._propertiesUiState = {
+            kind: 'idle',
+            generation: prevPropertiesUiGeneration + 1
+        };
         editorHealth.notePropertiesUpdateFinished();
         this.outlineEditor.active = false;
         this.outlineEditor.selectedDrawingId = null;
@@ -5880,31 +5899,33 @@ class GlyphCanvas {
         return this.outlineEditor.getAuthoringRootGlyphName() || null;
     }
     private async syncEditModeGlyphAfterTextMutation(): Promise<void> {
-        if (this.editModeGlyphResyncInProgress || !this.outlineEditor.active)
-            return;
+        const state = this.getPropertiesUiState();
+        if (state.kind === 'updating' || !this.outlineEditor.active) return;
+        const myGeneration = state.generation;
         const nextGlyphName = this.getCurrentGlyphName();
         if (!nextGlyphName || nextGlyphName === 'undefined') return;
         const nextAuthoringRootGlyphName =
             this.outlineEditor.getAuthoringGlyphName(nextGlyphName);
         const activeRootGlyphName = this.getActiveEditModeRootGlyphName();
         if (activeRootGlyphName === nextAuthoringRootGlyphName) return;
-        this.editModeGlyphResyncInProgress = true;
-        try {
-            if (activeRootGlyphName) {
-                this.outlineEditor.prepareForGlyphSwitch(
-                    nextAuthoringRootGlyphName
-                );
-            }
-            this.outlineEditor.drawingData = null;
-            this.outlineEditor.glyphStack = '';
-            this.outlineEditor.currentGlyphName = nextAuthoringRootGlyphName;
-            await this.updatePropertiesUI();
-            this.updateComponentBreadcrumb();
-            this.refreshPropertyPanelAndActiveDrawing();
-            this.outlineEditor.onGlyphSelected();
-        } finally {
-            this.editModeGlyphResyncInProgress = false;
+        if (activeRootGlyphName) {
+            this.outlineEditor.prepareForGlyphSwitch(
+                nextAuthoringRootGlyphName
+            );
         }
+        this.outlineEditor.drawingData = null;
+        this.outlineEditor.glyphStack = '';
+        this.outlineEditor.currentGlyphName = nextAuthoringRootGlyphName;
+        await this.updatePropertiesUI();
+        if (
+            this.getPropertiesUiState().generation !== myGeneration ||
+            !this.outlineEditor.active
+        ) {
+            return;
+        }
+        this.updateComponentBreadcrumb();
+        this.refreshPropertyPanelAndActiveDrawing();
+        this.outlineEditor.onGlyphSelected();
     }
     async doUIUpdateAsync(): Promise<void> {
         // Async version that waits for drawing data to be loaded
@@ -11608,11 +11629,12 @@ class GlyphCanvas {
         skipAutoSelectMatchingDrawing?: boolean;
     }): Promise<void> {
         if (!this.propertiesSection) return;
+        const state = this.getPropertiesUiState();
         // Coalesce overlapping calls so updates that arrive mid-run are not dropped
-        if (this.isUpdatingPropertiesUI) {
+        if (state.kind === 'updating') {
             const nextSkip = Boolean(options?.skipAutoSelectMatchingDrawing);
-            const prev = this.pendingPropertiesUIUpdate;
-            this.pendingPropertiesUIUpdate = {
+            const prev = state.pending;
+            state.pending = {
                 skipAutoSelectMatchingDrawing: prev
                     ? prev.skipAutoSelectMatchingDrawing && nextSkip
                     : nextSkip
@@ -11623,7 +11645,14 @@ class GlyphCanvas {
             editorHealth.notePropertiesUpdateSkipped();
             return;
         }
-        this.isUpdatingPropertiesUI = true;
+        const myGeneration = state.generation;
+        this._propertiesUiState = {
+            kind: 'updating',
+            generation: myGeneration,
+            pending: null
+        };
+        const isStale = (): boolean =>
+            this.getPropertiesUiState().generation !== myGeneration;
         editorHealth.notePropertiesUpdateStarted();
         try {
             // Check if propertiesSection is still in the DOM
@@ -11643,10 +11672,10 @@ class GlyphCanvas {
             if (!this.outlineEditor.active) {
                 // Text mode
                 await this.displayStationsList(nextContent);
+                if (isStale()) return;
                 this.propertiesSection.replaceChildren(
                     ...Array.from(nextContent.childNodes)
                 );
-                this.isUpdatingPropertiesUI = false;
                 return;
             }
             // Edit mode
@@ -11656,6 +11685,7 @@ class GlyphCanvas {
                     this.textRunEditor!.shapedGlyphs.length
             ) {
                 await this.displayStationsList(nextContent, false); // Build off-DOM first; select after mount
+                if (isStale()) return;
             } else {
                 // No glyph selected
                 nextContent.appendChild(
@@ -11690,6 +11720,7 @@ class GlyphCanvas {
                 await this.outlineEditor.autoSelectMatchingDrawing({
                     skipRender: true
                 });
+                if (isStale()) return;
                 if (
                     this.outlineEditor.active &&
                     this.textRunEditor!.selectedGlyphIndex >= 0
@@ -11699,12 +11730,18 @@ class GlyphCanvas {
                 }
             }
         } finally {
-            this.isUpdatingPropertiesUI = false;
-            editorHealth.notePropertiesUpdateFinished();
-            if (this.pendingPropertiesUIUpdate) {
-                const pending = this.pendingPropertiesUIUpdate;
-                this.pendingPropertiesUIUpdate = null;
-                void this.updatePropertiesUI(pending);
+            const current = this.getPropertiesUiState();
+            if (current.generation === myGeneration) {
+                const pending =
+                    current.kind === 'updating' ? current.pending : null;
+                this._propertiesUiState = {
+                    kind: 'idle',
+                    generation: myGeneration
+                };
+                editorHealth.notePropertiesUpdateFinished();
+                if (pending) {
+                    void this.updatePropertiesUI(pending);
+                }
             }
         }
     }
