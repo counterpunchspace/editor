@@ -1704,12 +1704,14 @@ export class FontCompilation {
                 options?.mergeIntoExisting ??
                 (this._ownsLocalSparseFontCache &&
                     window.fontManager?.isLocalSparseFont?.() === true);
+            const canUseDeltaPublish =
+                !options?.metaChanged ||
+                Boolean(options?.glyphTopologyOnly) ||
+                Boolean(options?.clearLigatureOutlinesOnly);
             publishRustDocToSharedActiveFont(
                 handle,
                 mergeIntoExisting,
-                options?.metaChanged && !options?.glyphTopologyOnly
-                    ? undefined
-                    : options?.changedGlyphs
+                canUseDeltaPublish ? options?.changedGlyphs : undefined
             );
         }
         const { epoch, replaceEpoch: rep } = this._workerDocCacheState;

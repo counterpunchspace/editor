@@ -263,6 +263,7 @@ fn patch_shared_active_font_arcs_and_deletions(
     push_to_universe: bool,
     min_revision: u64,
     meta_revision: Option<u64>,
+    updated_header: Option<(u64, &Arc<babelfont::Font>)>,
 ) -> Option<u64> {
     let mut final_rev = None;
     SHARED_ACTIVE_FONT.rcu(|current| {
@@ -340,6 +341,10 @@ fn patch_shared_active_font_arcs_and_deletions(
                 }
             }
         }
+        if let Some((hdr_rev, hdr_arc)) = updated_header {
+            next.header = Arc::clone(hdr_arc);
+            next.header_revision = hdr_rev;
+        }
         if let Some(mr) = meta_revision {
             next.meta_revision = mr;
         }
@@ -362,6 +367,7 @@ fn merge_glyph_arcs_into_shared_active_font(
         &[],
         push_to_universe,
         min_revision,
+        None,
         None,
     )
 }
@@ -567,9 +573,15 @@ pub fn doc_publish_shared_active_font_delta(
     let mut doc_len = 0usize;
     let mut all_valid = true;
     let mut retained_order_matches = true;
+    let mut new_header: Option<(u64, Arc<babelfont::Font>)> = None;
+    let mut header_err: Option<String> = None;
     DOC_STORE.with(|cell| {
-        let store = cell.borrow();
-        let Some(doc) = store.get(handle) else {
+        let mut store = cell.borrow_mut();
+        if store.is_sandbox_guard_active() {
+            header_err = Some("Font editing is locked by the sandbox write guard.".to_string());
+            return;
+        }
+        let Some(doc) = store.get_mut(handle) else {
             all_valid = false;
             return;
         };
@@ -605,7 +617,6 @@ pub fn doc_publish_shared_active_font_delta(
         // strictly increasing index order. If existing glyphs were reordered, fall
         // back to full publish.
         if all_valid
-            && prev_header_rev == doc_header_rev
             && !merge_into_existing
             && (prev_meta_rev != doc_meta_rev || !inserted_arcs.is_empty())
         {
@@ -625,14 +636,33 @@ pub fn doc_publish_shared_active_font_delta(
                 last_doc_idx = Some(doc_idx);
             }
         }
+        // When header metadata changed alongside `changed_glyphs` (e.g. `component-add`
+        // updating `first_kern_groups` and glyph `q` in one transaction), parse only
+        // the header via `get_or_parse_cached_header()` and reuse all unchanged
+        // `Arc<Glyph>` pointers from `prev` via `rcu`.
+        let retained_len_inner = prev_len.saturating_sub(deleted_names.len());
+        let expected_len_inner = retained_len_inner.saturating_add(seen_added.len());
+        let meta_drift_disallowed_inner =
+            prev_meta_rev != doc_meta_rev && (merge_into_existing || !retained_order_matches);
+        let can_use_rcu = all_valid
+            && !meta_drift_disallowed_inner
+            && (merge_into_existing || (expected_len_inner == doc_len && retained_order_matches));
+        if can_use_rcu && prev_header_rev != doc_header_rev {
+            match doc.get_or_parse_cached_header() {
+                Ok(h) => new_header = Some((doc_header_rev, h)),
+                Err(e) => header_err = Some(e),
+            }
+        }
     });
     drop(prev_guard);
+    if let Some(e) = header_err {
+        return Err(err_to_js(e));
+    }
     let retained_len = prev_len.saturating_sub(deleted_names.len());
     let expected_len = retained_len.saturating_add(seen_added.len());
     let meta_drift_disallowed =
         prev_meta_rev != doc_meta_rev && (merge_into_existing || !retained_order_matches);
     if !all_valid
-        || prev_header_rev != doc_header_rev
         || meta_drift_disallowed
         || (!merge_into_existing && (expected_len != doc_len || !retained_order_matches))
     {
@@ -645,6 +675,7 @@ pub fn doc_publish_shared_active_font_delta(
         true,
         doc_rev,
         Some(doc_meta_rev),
+        new_header.as_ref().map(|(rev, hdr)| (*rev, hdr)),
     ) else {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     };
@@ -8802,6 +8833,64 @@ mod ct4_yrs_ref_tests {
         assert!(after_undo.meta_revision > after_del.meta_revision);
         let names: Vec<&str> = after_undo.glyphs.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b", "c", "d", "e"]);
+
+        // 4. Header + glyph-delta publish: mutating `first_kern_groups` (bumps `header_revision`)
+        //    alongside glyph `c` must update `header` + `c` while reusing unchanged `Arc<Glyph>`
+        //    pointers and `glyph_index` from `prev`!
+        let before_hdr_rev = after_undo.header_revision;
+        let ptr_a = Arc::as_ptr(&after_undo.glyphs[*after_undo.glyph_index.get("a").unwrap()]);
+        let ptr_b = Arc::as_ptr(&after_undo.glyphs[*after_undo.glyph_index.get("b").unwrap()]);
+        let ptr_c = Arc::as_ptr(&after_undo.glyphs[*after_undo.glyph_index.get("c").unwrap()]);
+        let ptr_index = Arc::as_ptr(&after_undo.glyph_index);
+        assert!(
+            doc_set_path_json(h, r#"["first_kern_groups"]"#, r#"{"L":["a","c"]}"#.to_string())
+                .unwrap()
+        );
+        assert!(doc_set_path_json(h, r#"["glyphs",2,"layers",0,"width"]"#, "555.0".to_string()).unwrap());
+        doc_publish_shared_active_font_delta(h, r#"["c"]"#, false).unwrap();
+        let after_hdr_delta = SHARED_ACTIVE_FONT.load_full().unwrap();
+        assert!(
+            after_hdr_delta.header_revision > before_hdr_rev,
+            "header_revision must advance on header+glyph delta publish"
+        );
+        assert_ne!(
+            Arc::as_ptr(&after_hdr_delta.header),
+            initial_header_ptr,
+            "header Arc must reflect newly parsed kerning groups"
+        );
+        assert_eq!(
+            after_hdr_delta
+                .header
+                .first_kern_groups
+                .get("L")
+                .map(|v| v.iter().map(SmolStr::as_str).collect::<Vec<_>>()),
+            Some(vec!["a", "c"]),
+            "updated first_kern_groups must be visible in SHARED_ACTIVE_FONT.header"
+        );
+        assert_eq!(
+            Arc::as_ptr(&after_hdr_delta.glyphs[*after_hdr_delta.glyph_index.get("a").unwrap()]),
+            ptr_a,
+            "unchanged glyph a must reuse exact Arc<Glyph> pointer"
+        );
+        assert_eq!(
+            Arc::as_ptr(&after_hdr_delta.glyphs[*after_hdr_delta.glyph_index.get("b").unwrap()]),
+            ptr_b,
+            "unchanged glyph b must reuse exact Arc<Glyph> pointer"
+        );
+        assert_ne!(
+            Arc::as_ptr(&after_hdr_delta.glyphs[*after_hdr_delta.glyph_index.get("c").unwrap()]),
+            ptr_c,
+            "changed glyph c must receive updated Arc<Glyph>"
+        );
+        assert_eq!(
+            after_hdr_delta.get_glyph("c").unwrap().layers[0].width,
+            555.0
+        );
+        assert_eq!(
+            Arc::as_ptr(&after_hdr_delta.glyph_index),
+            ptr_index,
+            "glyph_index Arc must be reused without rebuild"
+        );
         for (i, n) in names.iter().enumerate() {
             assert_eq!(after_undo.glyph_index.get(*n), Some(&i));
         }

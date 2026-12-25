@@ -53,6 +53,15 @@ export interface SpeculativeGlyphPackResult {
     durationMs: number;
 }
 
+export interface SpeculativeGlyphBatch {
+    shards: Map<string, Uint8Array>;
+    logIds: Map<string, number | null>;
+}
+
+export type SpeculativeGlyphBatchSubscriber = (
+    batch: SpeculativeGlyphBatch
+) => void;
+
 export interface SpeculativeCloudOpenPrefetch {
     assetId: string;
     websiteBaseUrl: string;
@@ -63,6 +72,9 @@ export interface SpeculativeCloudOpenPrefetch {
     }>;
     structuralPackPromise: Promise<SpeculativeStructuralPackResult>;
     glyphPackPromise: Promise<SpeculativeGlyphPackResult | null>;
+    subscribeGlyphBatches(
+        subscriber: SpeculativeGlyphBatchSubscriber
+    ): () => void;
     abort(): void;
 }
 
@@ -170,11 +182,17 @@ export function startSpeculativeCloudOpenPrefetch(
     // `font-core` / `catalog:0` / `kerning:0` on single-process Workers or
     // local SQLite, while still overlapping all glyph downloads with the
     // ~1.7s cold WASM compile.
+    const bufferedGlyphBatches: SpeculativeGlyphBatch[] = [];
+    let glyphBatchSubscriber: SpeculativeGlyphBatchSubscriber | null = null;
+
     const glyphPackPromise: Promise<SpeculativeGlyphPackResult | null> =
         Promise.all([
             roomTokenPromise,
             structuralPackPromise.catch(() => null)
         ]).then(async ([{ result }]) => {
+            if (controller?.signal.aborted) {
+                return null;
+            }
             const glyphShardIds = result.glyphShardIds;
             if (
                 !glyphShardIds ||
@@ -194,7 +212,36 @@ export function startSpeculativeCloudOpenPrefetch(
                     result.token,
                     result.roomUrl,
                     [...glyphShardIds],
-                    controller ? { signal: controller.signal } : undefined
+                    {
+                        ...(controller ? { signal: controller.signal } : {}),
+                        onBatchReady: (batchShards) => {
+                            if (
+                                controller?.signal.aborted ||
+                                batchShards.size === 0
+                            ) {
+                                return;
+                            }
+                            const batchLogIds = new Map<
+                                string,
+                                number | null
+                            >();
+                            for (const documentId of batchShards.keys()) {
+                                batchLogIds.set(
+                                    documentId,
+                                    hydrator.hydratedLogId(documentId)
+                                );
+                            }
+                            const batch: SpeculativeGlyphBatch = {
+                                shards: batchShards,
+                                logIds: batchLogIds
+                            };
+                            if (glyphBatchSubscriber) {
+                                glyphBatchSubscriber(batch);
+                            } else {
+                                bufferedGlyphBatches.push(batch);
+                            }
+                        }
+                    }
                 );
                 const logIds = new Map<string, number | null>();
                 for (const documentId of shards.keys()) {
@@ -224,7 +271,32 @@ export function startSpeculativeCloudOpenPrefetch(
         roomTokenPromise,
         structuralPackPromise,
         glyphPackPromise,
+        subscribeGlyphBatches: (subscriber) => {
+            if (controller?.signal.aborted) {
+                return () => undefined;
+            }
+            glyphBatchSubscriber = subscriber;
+            if (bufferedGlyphBatches.length > 0) {
+                const pending = bufferedGlyphBatches.splice(0);
+                for (const batch of pending) {
+                    if (
+                        controller?.signal.aborted ||
+                        glyphBatchSubscriber !== subscriber
+                    ) {
+                        break;
+                    }
+                    subscriber(batch);
+                }
+            }
+            return () => {
+                if (glyphBatchSubscriber === subscriber) {
+                    glyphBatchSubscriber = null;
+                }
+            };
+        },
         abort: () => {
+            glyphBatchSubscriber = null;
+            bufferedGlyphBatches.length = 0;
             try {
                 controller?.abort();
             } catch {

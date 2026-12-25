@@ -2342,28 +2342,31 @@ impl RustDoc {
         modified
     }
 
+    /// Return the cached parsed header `Arc<babelfont::Font>` in O(1) when
+    /// `header_revision` has not changed, or re-parse only the header (without
+    /// rebuilding the full `glyphs` / `glyph_index` / `glyph_universe` vectors).
+    pub fn get_or_parse_cached_header(&mut self) -> Result<Arc<babelfont::Font>, String> {
+        if let Some((rev, ref cached)) = self.cached_header {
+            if rev == self.header_revision {
+                return Ok(Arc::clone(cached));
+            }
+            // CW-139: Drop old cached header & shared view BEFORE parsing replacement
+            // so old + new header fonts never overlap in WASM linear memory.
+            self.cached_header = None;
+            self.cached_shared = None;
+        } else {
+            self.cached_shared = None;
+        }
+        let h = Arc::new(self.parse_header_font()?);
+        self.cached_header = Some((self.header_revision, Arc::clone(&h)));
+        Ok(h)
+    }
+
     /// Build or update a `SharedUnifiedFont` view sharing this doc's exact
     /// `Arc<babelfont::Glyph>` pointers. Reuses `cached_header` in O(1) when
     /// `header_revision` has not changed since the last publish.
     pub fn to_shared_unified(&mut self) -> Result<SharedUnifiedFont, String> {
-        let header = if let Some((rev, ref cached)) = self.cached_header {
-            if rev == self.header_revision {
-                Arc::clone(cached)
-            } else {
-                // CW-139: Drop old cached header & shared view BEFORE parsing replacement
-                // so old + new header fonts never overlap in WASM linear memory.
-                self.cached_header = None;
-                self.cached_shared = None;
-                let h = Arc::new(self.parse_header_font()?);
-                self.cached_header = Some((self.header_revision, Arc::clone(&h)));
-                h
-            }
-        } else {
-            self.cached_shared = None;
-            let h = Arc::new(self.parse_header_font()?);
-            self.cached_header = Some((self.header_revision, Arc::clone(&h)));
-            h
-        };
+        let header = self.get_or_parse_cached_header()?;
 
         let mut glyphs = Vec::with_capacity(self.glyphs.len());
         let mut glyph_index = HashMap::with_capacity(self.glyphs.len());

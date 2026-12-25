@@ -26,7 +26,7 @@ describe('Cycle 55 compile-pipeline fixes (Gate B & Gate C)', () => {
             fontManager._newFontInProgress = false;
             fontManager._stagedLinkedPreview = null;
             fontManager.workerCacheUpdatePromise = null;
-            fontManager._externalReloadInProgress = false;
+            fontManager.resetExternalReloadState();
             fontManager.clearPendingCloudBadgeDelayTimer?.();
         });
 
@@ -46,7 +46,6 @@ describe('Cycle 55 compile-pipeline fixes (Gate B & Gate C)', () => {
             expect('stagedLinkedPreviewState' in fontManager).toBe(false);
             expect('workerCacheSyncState' in fontManager).toBe(false);
             expect('cloudBadgeDelayState' in fontManager).toBe(false);
-            expect('externalReloadState' in fontManager).toBe(false);
         });
 
         test('awaitWorkerCacheUpdate preserves FG-3 drain loop over plain workerCacheUpdatePromise', async () => {
@@ -108,12 +107,20 @@ describe('Cycle 55 compile-pipeline fixes (Gate B & Gate C)', () => {
             expect(fontManager._stagedLinkedPreview).toBeNull();
         });
 
-        test('_externalReloadInProgress drives isExternalReloading', () => {
+        test('externalReloadState drives isExternalReloading', () => {
             expect(fontManager.isExternalReloading).toBe(false);
-            fontManager._externalReloadInProgress = true;
+            expect(fontManager.externalReloadState.kind).toBe('idle');
+            fontManager._externalReloadState = {
+                kind: 'reloading-whole-source',
+                generation: fontManager.externalReloadState.generation,
+                queueTail: Promise.resolve(),
+                pendingPaths: new Set(),
+                retryTimer: null
+            };
             expect(fontManager.isExternalReloading).toBe(true);
-            fontManager._externalReloadInProgress = false;
+            fontManager.resetExternalReloadState();
             expect(fontManager.isExternalReloading).toBe(false);
+            expect(fontManager.externalReloadState.kind).toBe('idle');
         });
     });
 

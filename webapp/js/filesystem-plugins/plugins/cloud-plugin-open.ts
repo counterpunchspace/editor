@@ -689,6 +689,7 @@ export const cloudPluginOpenMethods = {
                             }
                         } catch {
                             // Fall back cleanly to a fresh structural /pack fetch.
+                            speculativePrefetch?.abort();
                         }
                     }
                     if (!initialShards) {
@@ -712,6 +713,7 @@ export const cloudPluginOpenMethods = {
                     phaseTimings.structuralPackMs = nowMs() - structuralT0;
                     const coreBytes = initialShards.get(FONT_CORE_DOCUMENT_ID);
                     if (!coreBytes?.byteLength) {
+                        speculativePrefetch?.abort();
                         return;
                     }
                     if (rustKernelReady) {
@@ -1020,6 +1022,24 @@ export const cloudPluginOpenMethods = {
                                 speculativePrefetch?.glyphPackPromise &&
                                 !session.signal.aborted
                             ) {
+                                const unsubscribeGlyphBatches =
+                                    speculativePrefetch.subscribeGlyphBatches?.(
+                                        ({ shards, logIds }) => {
+                                            if (session.signal.aborted) return;
+                                            ingestGlyphBatch(shards, logIds);
+                                            if (glyphBytes.size > 0) {
+                                                glyphPrefetchedHit = true;
+                                            }
+                                            session.update({
+                                                completed:
+                                                    structuralTotal +
+                                                    glyphBytes.size,
+                                                total:
+                                                    structuralTotal +
+                                                    documentIds.length
+                                            });
+                                        }
+                                    );
                                 try {
                                     const prefetchedGlyphPack =
                                         await speculativePrefetch.glyphPackPromise;
@@ -1049,9 +1069,30 @@ export const cloudPluginOpenMethods = {
                                                 structuralTotal +
                                                 documentIds.length
                                         });
+                                    } else if (
+                                        glyphBytes.size > 0 &&
+                                        !session.signal.aborted
+                                    ) {
+                                        missingIds = documentIds.filter(
+                                            (documentId) =>
+                                                !glyphBytes.get(documentId)
+                                                    ?.byteLength
+                                        );
                                     }
                                 } catch {
                                     // Fall back cleanly to a fresh glyph /pack fetch.
+                                    if (
+                                        glyphBytes.size > 0 &&
+                                        !session.signal.aborted
+                                    ) {
+                                        missingIds = documentIds.filter(
+                                            (documentId) =>
+                                                !glyphBytes.get(documentId)
+                                                    ?.byteLength
+                                        );
+                                    }
+                                } finally {
+                                    unsubscribeGlyphBatches?.();
                                 }
                             }
                             if (missingIds.length > 0) {

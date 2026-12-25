@@ -6,6 +6,7 @@ import { getSessionTokenFromCookie, isSafariUserAgent } from './state-manager'; 
 import { Logger } from './logger';
 import { timelineMark } from './perf-timeline';
 import { ensureRustKernelReady } from './rust-kernel';
+import { fontCompilation } from './font-compilation';
 import {
     parseCloudAssetIdFromFileParam,
     startSpeculativeCloudOpenPrefetch
@@ -22,6 +23,7 @@ try {
     const cloudAssetId = parseCloudAssetIdFromFileParam(startupFile);
     if (cloudAssetId) {
         void ensureRustKernelReady().catch(() => undefined);
+        void fontCompilation.initialize().catch(() => undefined);
         if (getSessionTokenFromCookie()) {
             startSpeculativeCloudOpenPrefetch(cloudAssetId);
         }

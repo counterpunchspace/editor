@@ -1542,12 +1542,16 @@ describe('FontManager editing subset inclusion', () => {
             };
         });
         fontManager.workerCacheUpdatePromise = pendingCacheUpdate;
-        fontManager._fusedPreviewOverlay = {
-            layerUpdates: [],
-            changedGlyphs: ['a'],
-            nonGlyphChangeHints: [],
-            layerTargets: [],
-            invalidateLayoutClosure: false
+        fontManager._previewOverlayState = {
+            kind: 'fused',
+            generation: 1,
+            fused: {
+                layerUpdates: [],
+                changedGlyphs: ['a'],
+                nonGlyphChangeHints: [],
+                layerTargets: [],
+                invalidateLayoutClosure: false
+            }
         };
         const submitSpy = jest
             .spyOn(fontManager, 'submitDrawingUpdatesToWorkerPreview')
@@ -1563,7 +1567,7 @@ describe('FontManager editing subset inclusion', () => {
                 layerData: { width: 500, shapes: [] }
             }
         ]);
-        expect(fontManager._fusedPreviewOverlay).toBeNull();
+        expect(fontManager.previewOverlayState.kind).toBe('none');
         expect(submitSpy).not.toHaveBeenCalled();
 
         releaseCacheUpdate();
@@ -6584,15 +6588,27 @@ describe('FontManager external source reload', () => {
         }
     });
 
-    test('resetStateForNewFont clears _externalReloadPendingPaths', () => {
-        fontManager._externalReloadPendingPaths.add(
-            '/fonts/test-a.glyphspackage/glyphs/A_.glyph'
-        );
-        fontManager._externalReloadPendingPaths.add('/fonts/test-a.glyphs');
+    test('resetStateForNewFont resets externalReloadState and clears pending paths', () => {
+        const pendingPaths = new Set([
+            '/fonts/test-a.glyphspackage/glyphs/A_.glyph',
+            '/fonts/test-a.glyphs'
+        ]);
+        const prevGeneration = fontManager.externalReloadState.generation;
+        fontManager._externalReloadState = {
+            kind: 'processing-changes',
+            generation: prevGeneration,
+            queueTail: Promise.resolve(),
+            pendingPaths,
+            retryTimer: null
+        };
 
         fontManager.resetStateForNewFont();
 
-        expect(fontManager._externalReloadPendingPaths.size).toBe(0);
+        expect(pendingPaths.size).toBe(0);
+        expect(fontManager.externalReloadState.kind).toBe('idle');
+        expect(fontManager.externalReloadState.generation).toBeGreaterThan(
+            prevGeneration
+        );
     });
 
     test('applyFolderSourceChanges aborts without reloading glyphs or whole source when font switches during file read', async () => {
@@ -7084,13 +7100,21 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
     });
 
     test('clearPendingFusedPreviewOverlay drops staged overlay without touching worker', () => {
-        fontManager._fusedPreviewOverlay = staleOverlay();
+        fontManager._previewOverlayState = {
+            kind: 'fused',
+            generation: 1,
+            fused: staleOverlay()
+        };
         fontManager.clearPendingFusedPreviewOverlay();
         expect(fontManager.hasFusedPreviewOverlay).toBe(false);
     });
 
     test('forwardWorkerYjsUpdate clears stale pendingFusedPreviewOverlay', async () => {
-        fontManager._fusedPreviewOverlay = staleOverlay();
+        fontManager._previewOverlayState = {
+            kind: 'fused',
+            generation: 1,
+            fused: staleOverlay()
+        };
         const sendSpy = jest
             .spyOn(fontManager, 'sendWorkerYjsUpdate')
             .mockResolvedValue(true);
@@ -7108,7 +7132,11 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
     });
 
     test('reseedWorkerFromBridge clears stale pendingFusedPreviewOverlay', async () => {
-        fontManager._fusedPreviewOverlay = staleOverlay();
+        fontManager._previewOverlayState = {
+            kind: 'fused',
+            generation: 1,
+            fused: staleOverlay()
+        };
         const recoverSpy = jest
             .spyOn(fontManager, 'recoverWorkerCacheFromAuthoritativeState')
             .mockResolvedValue(true);
@@ -7120,7 +7148,11 @@ describe('pendingFusedPreviewOverlay lifecycle', () => {
     });
 
     test('stageRemoteCascadePreview clears stale pendingFusedPreviewOverlay before staging', async () => {
-        fontManager._fusedPreviewOverlay = staleOverlay();
+        fontManager._previewOverlayState = {
+            kind: 'fused',
+            generation: 1,
+            fused: staleOverlay()
+        };
         const prevInit = fontCompilation.isInitialized;
         jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue({});
         fontCompilation.isInitialized = true;
@@ -7223,14 +7255,18 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
             editType: 'anchor',
             dataFreshnessMode: 'live-drag-worker-preview'
         });
-        fontManager._fusedPreviewOverlay = {
-            layerUpdates: [
-                { glyphName: 'a', layerId: 'M1', layerData: dragDrawing }
-            ],
-            changedGlyphs: ['a'],
-            nonGlyphChangeHints: [],
-            layerTargets: [{ glyphName: 'a', layerId: 'M1' }],
-            invalidateLayoutClosure: false
+        fontManager._previewOverlayState = {
+            kind: 'fused',
+            generation: 1,
+            fused: {
+                layerUpdates: [
+                    { glyphName: 'a', layerId: 'M1', layerData: dragDrawing }
+                ],
+                changedGlyphs: ['a'],
+                nonGlyphChangeHints: [],
+                layerTargets: [{ glyphName: 'a', layerId: 'M1' }],
+                invalidateLayoutClosure: false
+            }
         };
 
         try {
@@ -8599,7 +8635,7 @@ describe('Worker Yjs sync, reseed, and recovery session/epoch guards', () => {
             fontManager.clearLiveDragPreview({ notifyPeers: false });
             resolveFirstSend(true);
             await expect(firstPromise).resolves.toBe(true);
-            expect(fontManager._stagedNonFusedPreviewOverlay).toBeNull();
+            expect(fontManager.previewOverlayState.kind).toBe('none');
 
             // Case 2: stageLiveKerningPreview() during in-flight non-fused preview
             const secondPromise =
@@ -8623,7 +8659,7 @@ describe('Worker Yjs sync, reseed, and recovery session/epoch guards', () => {
             ).toBe(true);
             resolveSecondSend(true);
             await expect(secondPromise).resolves.toBe(true);
-            expect(fontManager._stagedNonFusedPreviewOverlay).toBeNull();
+            expect(fontManager.previewOverlayState.kind).toBe('fused');
         } finally {
             currentFontSpy.mockRestore();
             fontCompilation.isInitialized = prevInitialized;

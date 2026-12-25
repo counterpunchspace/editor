@@ -174,6 +174,7 @@ fn store_subset_header_cache(
     subset_key: &str,
     features_epoch: u64,
     header_revision: u64,
+    non_kerning_header_fp: Option<u64>,
     closure_subset: &[String],
     subset_font: &babelfont::Font,
     decomposed_component_deps: HashSet<SmolStr>,
@@ -190,6 +191,7 @@ fn store_subset_header_cache(
         subset_key: subset_key.to_string(),
         features_epoch,
         header_revision,
+        non_kerning_header_fp,
         features: pruned_features,
         first_kern_groups: subset_font
             .first_kern_groups
@@ -3386,19 +3388,29 @@ pub fn sync_shared_font_on_worker(
         let should_invalidate_closure =
             invalidate_layout_closure.unwrap_or(true) || shared_guard.is_none();
         let should_clear_outlines = clear_outlines.unwrap_or(true) || shared_guard.is_none();
-        // CW-9 / CW-26: Compute `kerning_only_candidate` before clearing caches so
-        // pure kerning-only metadata edits can update `SUBSET_HEADER_CACHE` in
-        // place instead of wiping it (which would otherwise cause a subsequent
-        // glyph edit before the next compile to see `topology_preserved = false`
-        // and invalidate `LAST_COMPILED_TTF_CACHE` / `LAYOUT_CLOSURE_CACHE`).
-        let kerning_only_candidate = meta_changed
-            && changed_glyphs.is_empty()
-            && !should_invalidate_closure
+        // CW-9 / CW-26: Broaden `kerning_only_candidate` to `kerning_meta_candidate`
+        // so both pure kerning-only metadata edits AND combined kerning+glyph edits
+        // (such as `component-add` enabling `automaticAlignment` and updating
+        // `first_kern_groups` in the same transaction) update `SUBSET_HEADER_CACHE`
+        // in place and preserve `LAST_COMPILED_TTF_CACHE` / `LAYOUT_CLOSURE_CACHE`
+        // whenever metadata changes are strictly kerning-only and glyph topology is
+        // closed-exported or appendable.
+        let kerning_meta_candidate = meta_changed
             && !should_clear_outlines
-            && clear_ligature_outlines_only.unwrap_or(false);
+            && clear_ligature_outlines_only.unwrap_or(false)
+            && shared_guard.is_some()
+            && (!should_invalidate_closure || !changed_glyphs.is_empty());
         let mut kerning_only_unchanged_for_retained: Option<HashSet<SmolStr>> = None;
-        if kerning_only_candidate {
+        let mut prev_subset_kerning: Option<PrevSubsetKerning> = None;
+        let mut updated_header_in_place = false;
+        if kerning_meta_candidate {
             if let Some(shared) = shared_guard {
+                let new_non_kerning_header_fp = compute_non_kerning_header_fp(shared);
+                let gsub_graph_for_append = if !changed_glyphs.is_empty() {
+                    get_or_build_gsub_closure_graph_from_shared(shared)
+                } else {
+                    None
+                };
                 let mut cache = WorkerCompileCache::lock();
                 cache.clear_subset_font();
                 let current_feat_ep = cache.features_epoch;
@@ -3410,50 +3422,201 @@ pub fn sync_shared_font_on_worker(
                             .iter()
                             .zip(shared.header.masters.iter())
                             .all(|(a, b)| a.id == b.id);
-                    if masters_match {
-                        let retained: HashSet<SmolStr> =
-                            entry.retained_glyph_names.iter().cloned().collect();
-                        let first_kern_groups: Vec<(SmolStr, Vec<SmolStr>)> =
-                            prune_kern_groups(&shared.header.first_kern_groups, &retained);
-                        let second_kern_groups: Vec<(SmolStr, Vec<SmolStr>)> =
-                            prune_kern_groups(&shared.header.second_kern_groups, &retained);
-                        let first_group_names: HashSet<&str> = first_kern_groups
-                            .iter()
-                            .map(|(k, _)| k.as_str())
-                            .collect();
-                        let second_group_names: HashSet<&str> = second_kern_groups
-                            .iter()
-                            .map(|(k, _)| k.as_str())
-                            .collect();
-                        let default_master_id = default_master_id_for_font(&shared.header);
-                        let new_pruned_masters = clone_pruned_masters_with_retained(
-                            &shared.header.masters,
-                            default_master_id,
-                            &retained,
-                            |name| first_group_names.contains(name),
-                            |name| second_group_names.contains(name),
-                        );
-                        let subset_kerning_unchanged =
-                            entry.first_kern_groups == first_kern_groups
-                                && entry.second_kern_groups == second_kern_groups
-                                && entry.pruned_masters.len() == new_pruned_masters.len()
-                                && entry
-                                    .pruned_masters
-                                    .iter()
-                                    .zip(new_pruned_masters.iter())
-                                    .all(|(a, b)| {
-                                        a.kerning == b.kerning
-                                            && a.kerning_rtl == b.kerning_rtl
-                                            && a.format_specific == b.format_specific
+                    let metadata_diff_is_kerning_only = if changed_glyphs.is_empty() {
+                        entry
+                            .non_kerning_header_fp
+                            .map_or(true, |fp| fp == new_non_kerning_header_fp)
+                    } else {
+                        entry.non_kerning_header_fp == Some(new_non_kerning_header_fp)
+                    };
+                    if masters_match && metadata_diff_is_kerning_only {
+                        let mut topology_changed = false;
+                        let mut updated_refs: Vec<(SmolStr, Vec<SmolStr>)> = Vec::new();
+                        let mut appended_header_glyphs: Vec<(SmolStr, bool, Vec<SmolStr>)> =
+                            Vec::new();
+                        if !changed_glyphs.is_empty() {
+                            let header_stations: HashSet<&str> = entry
+                                .pruned_masters
+                                .iter()
+                                .map(|m| m.id.as_str())
+                                .collect();
+                            for name in &changed_glyphs {
+                                if let Some((was_exported, prev_refs)) =
+                                    entry.glyph_topology.get(name.as_str())
+                                {
+                                    if let Some(new_glyph) = shared.get_glyph(name.as_str()) {
+                                        let station_missing = new_glyph.layers.iter().any(|l| {
+                                            layer_targets_missing_station(l, &header_stations)
+                                        });
+                                        if new_glyph.exported != *was_exported || station_missing {
+                                            topology_changed = true;
+                                            break;
+                                        }
+                                        let new_refs = collect_component_refs(new_glyph);
+                                        if new_refs != *prev_refs {
+                                            let closed_exported_swap = *was_exported
+                                                && new_glyph.exported
+                                                && new_refs.iter().all(|r| {
+                                                    entry
+                                                        .glyph_topology
+                                                        .get(r.as_str())
+                                                        .is_some_and(|(exp, _)| *exp)
+                                                });
+                                            if closed_exported_swap {
+                                                updated_refs
+                                                    .push((SmolStr::new(name.as_str()), new_refs));
+                                            } else if *was_exported && new_glyph.exported {
+                                                if let Some(added) =
+                                                    collect_appendable_component_deps(
+                                                        shared,
+                                                        |r, _| {
+                                                            entry
+                                                                .glyph_topology
+                                                                .get(r)
+                                                                .is_some_and(|(exp, _)| *exp)
+                                                        },
+                                                        Some(&header_stations),
+                                                        &new_refs,
+                                                        gsub_graph_for_append.as_deref(),
+                                                    )
+                                                {
+                                                    updated_refs.push((
+                                                        SmolStr::new(name.as_str()),
+                                                        new_refs,
+                                                    ));
+                                                    for dep_name in added {
+                                                        if let Some(dep_g) =
+                                                            shared.get_glyph(dep_name.as_str())
+                                                        {
+                                                            appended_header_glyphs.push((
+                                                                dep_name,
+                                                                dep_g.exported,
+                                                                collect_component_refs(dep_g),
+                                                            ));
+                                                        }
+                                                    }
+                                                } else {
+                                                    topology_changed = true;
+                                                    break;
+                                                }
+                                            } else {
+                                                topology_changed = true;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        topology_changed = true;
+                                        break;
+                                    }
+                                } else {
+                                    let in_key = entry.subset_key.is_empty()
+                                        || entry
+                                            .subset_key
+                                            .split('\u{1F}')
+                                            .any(|k| k == name.as_str());
+                                    let referenced = entry.glyph_topology.values().any(|(_, refs)| {
+                                        refs.iter().any(|r| r.as_str() == name.as_str())
                                     });
-                        entry.pruned_masters = new_pruned_masters;
-                        entry.first_kern_groups = first_kern_groups;
-                        entry.second_kern_groups = second_kern_groups;
-                        entry.header_revision = shared.header_revision;
-                        if subset_kerning_unchanged {
-                            kerning_only_unchanged_for_retained = Some(retained);
+                                    let in_decomposed =
+                                        entry.decomposed_component_deps.contains(name.as_str());
+                                    if in_key || referenced || in_decomposed {
+                                        topology_changed = true;
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        true
+                        if topology_changed {
+                            false
+                        } else {
+                            let mut retained: HashSet<SmolStr> =
+                                entry.retained_glyph_names.iter().cloned().collect();
+                            for (dep_name, _, _) in &appended_header_glyphs {
+                                retained.insert(dep_name.clone());
+                            }
+                            let first_kern_groups: Vec<(SmolStr, Vec<SmolStr>)> =
+                                prune_kern_groups(&shared.header.first_kern_groups, &retained);
+                            let second_kern_groups: Vec<(SmolStr, Vec<SmolStr>)> =
+                                prune_kern_groups(&shared.header.second_kern_groups, &retained);
+                            let first_group_names: HashSet<&str> = first_kern_groups
+                                .iter()
+                                .map(|(k, _)| k.as_str())
+                                .collect();
+                            let second_group_names: HashSet<&str> = second_kern_groups
+                                .iter()
+                                .map(|(k, _)| k.as_str())
+                                .collect();
+                            let default_master_id = default_master_id_for_font(&shared.header);
+                            let new_pruned_masters = clone_pruned_masters_with_retained(
+                                &shared.header.masters,
+                                default_master_id,
+                                &retained,
+                                |name| first_group_names.contains(name),
+                                |name| second_group_names.contains(name),
+                            );
+                            let kerning_rtl_changed =
+                                entry.pruned_masters.len() != new_pruned_masters.len()
+                                    || entry
+                                        .pruned_masters
+                                        .iter()
+                                        .zip(new_pruned_masters.iter())
+                                        .any(|(a, b)| a.kerning_rtl != b.kerning_rtl);
+                            if !changed_glyphs.is_empty() && kerning_rtl_changed {
+                                false
+                            } else {
+                                let subset_kerning_unchanged =
+                                    entry.first_kern_groups == first_kern_groups
+                                        && entry.second_kern_groups == second_kern_groups
+                                        && entry.pruned_masters.len() == new_pruned_masters.len()
+                                        && entry
+                                            .pruned_masters
+                                            .iter()
+                                            .zip(new_pruned_masters.iter())
+                                            .all(|(a, b)| {
+                                                a.kerning == b.kerning
+                                                    && a.kerning_rtl == b.kerning_rtl
+                                                    && a.format_specific == b.format_specific
+                                            });
+                                let old_pruned_masters = std::mem::replace(
+                                    &mut entry.pruned_masters,
+                                    new_pruned_masters,
+                                );
+                                let old_first_kern_groups = std::mem::replace(
+                                    &mut entry.first_kern_groups,
+                                    first_kern_groups,
+                                );
+                                let old_second_kern_groups = std::mem::replace(
+                                    &mut entry.second_kern_groups,
+                                    second_kern_groups,
+                                );
+                                entry.header_revision = shared.header_revision;
+                                for (gname, new_refs) in updated_refs {
+                                    if let Some((_, refs_slot)) =
+                                        entry.glyph_topology.get_mut(&gname)
+                                    {
+                                        *refs_slot = new_refs;
+                                    }
+                                }
+                                for (dep_name, dep_exp, dep_refs) in appended_header_glyphs {
+                                    if !entry.glyph_topology.contains_key(&dep_name) {
+                                        entry.retained_glyph_names.push(dep_name.clone());
+                                        entry
+                                            .glyph_topology
+                                            .insert(dep_name, (dep_exp, dep_refs));
+                                    }
+                                }
+                                if subset_kerning_unchanged {
+                                    kerning_only_unchanged_for_retained = Some(retained);
+                                } else {
+                                    prev_subset_kerning = Some(PrevSubsetKerning {
+                                        first_kern_groups: old_first_kern_groups,
+                                        second_kern_groups: old_second_kern_groups,
+                                        pruned_masters: old_pruned_masters,
+                                    });
+                                }
+                                true
+                            }
+                        }
                     } else {
                         false
                     }
@@ -3463,6 +3626,7 @@ pub fn sync_shared_font_on_worker(
                 if !updated_in_place {
                     cache.subset_header = None;
                 }
+                updated_header_in_place = updated_in_place;
             } else {
                 clear_subset_and_header_caches();
             }
@@ -3470,7 +3634,9 @@ pub fn sync_shared_font_on_worker(
             clear_subset_and_header_caches();
         }
         WorkerCompileCache::lock().filtered_font = None;
-        if should_invalidate_closure {
+        let effective_invalidate_closure =
+            should_invalidate_closure && !(kerning_meta_candidate && updated_header_in_place);
+        if effective_invalidate_closure {
             invalidate_feature_and_closure_caches();
         }
         if should_clear_outlines {
@@ -3517,18 +3683,31 @@ pub fn sync_shared_font_on_worker(
         rotate_debug_font_caches_for_document_epoch(next_epoch);
         clear_preview_overlay_internal();
 
-        // CW-9: On a pure kerning-only metadata edit (no non-kerning header
-        // changes and no multi-component ligatures in the cached subset), keep
-        // `LAST_COMPILED_TTF_CACHE` warm with `kerning_changed = true` so the
-        // committed compile can splice `GPOS` in < 100ms instead of full `fontc`.
-        if kerning_only_candidate {
+        // CW-9: On a pure kerning-only or combined kerning+glyph committed edit
+        // (no non-kerning header changes and no affected multi-component ligatures),
+        // keep `LAST_COMPILED_TTF_CACHE` warm so the committed compile can splice
+        // `glyf`/`hmtx` + `GPOS` in < 45ms instead of full `fontc`.
+        if kerning_meta_candidate && (updated_header_in_place || changed_glyphs.is_empty()) {
             if let Some(shared) = shared_guard {
                 reconcile_kerning_only_compiled_ttf_delta(
                     shared,
                     prev_epoch,
                     next_epoch,
                     kerning_only_unchanged_for_retained.as_ref(),
+                    prev_subset_kerning.as_ref(),
                 );
+                if !changed_glyphs.is_empty() {
+                    reconcile_in_subset_compiled_ttf_delta(
+                        shared,
+                        next_epoch,
+                        next_epoch,
+                        &changed_glyphs,
+                        false,
+                        false,
+                        false,
+                        true,
+                    );
+                }
             } else {
                 invalidate_last_compiled_ttf();
             }
@@ -3539,7 +3718,7 @@ pub fn sync_shared_font_on_worker(
         return Ok(format!(
             r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{},"layoutClosureCleared":{}}}"#,
             changed_glyphs.len(),
-            should_invalidate_closure
+            effective_invalidate_closure
         ));
     }
 
@@ -4753,6 +4932,7 @@ fn build_subset_font_from_closure_subset_with_key_and_shared(
             key,
             features_epoch,
             header_revision,
+            compiled_shared.as_deref().map(compute_non_kerning_header_fp),
             closure_subset,
             &subset_font,
             decomposed_component_deps,

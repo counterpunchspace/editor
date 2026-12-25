@@ -1337,6 +1337,49 @@ export type EditingCompileRunnerState =
           lastSkippedNotReady: boolean;
       };
 
+export type ExternalReloadState =
+    | {
+          kind: 'idle';
+          generation: number;
+          retryTimer: ReturnType<typeof setTimeout> | null;
+      }
+    | {
+          kind: 'processing-changes';
+          generation: number;
+          queueTail: Promise<void>;
+          pendingPaths: Set<string>;
+          retryTimer: ReturnType<typeof setTimeout> | null;
+      }
+    | {
+          kind: 'reloading-whole-source';
+          generation: number;
+          queueTail: Promise<void>;
+          pendingPaths: Set<string>;
+          retryTimer: ReturnType<typeof setTimeout> | null;
+      };
+
+export type PreviewOverlayState =
+    | {
+          kind: 'none';
+          generation: number;
+      }
+    | {
+          kind: 'fused';
+          generation: number;
+          fused: FusedPreviewOverlay;
+      }
+    | {
+          kind: 'staged-non-fused';
+          generation: number;
+          staged: FusedPreviewOverlay;
+      }
+    | {
+          kind: 'fused-with-staged';
+          generation: number;
+          fused: FusedPreviewOverlay;
+          staged: FusedPreviewOverlay;
+      };
+
 function expandComponentReferences(
     fontModel:
         | {
@@ -1457,9 +1500,11 @@ class FontManager {
         kind: 'idle',
         lastSkippedNotReady: false
     };
-    private _externalReloadInProgress = false;
-    private _externalReloadQueueTail: Promise<void> = Promise.resolve();
-    private _externalReloadPendingPaths: Set<string> = new Set();
+    private _externalReloadState: ExternalReloadState = {
+        kind: 'idle',
+        generation: 0,
+        retryTimer: null
+    };
     pendingBabelfontJsonSyncAfterDrag: boolean;
     workerCacheUpdatePromise: Promise<void> | null = null;
     /**
@@ -1489,8 +1534,24 @@ class FontManager {
     get sparseHydrationState(): SparseHydrationState {
         return this._sparseHydrationState;
     }
+    get externalReloadState(): ExternalReloadState {
+        return this._externalReloadState;
+    }
     get isExternalReloading(): boolean {
-        return this._externalReloadInProgress;
+        return this._externalReloadState.kind === 'reloading-whole-source';
+    }
+    private resetExternalReloadState(): void {
+        if (this._externalReloadState.retryTimer !== null) {
+            clearTimeout(this._externalReloadState.retryTimer);
+        }
+        if (this._externalReloadState.kind !== 'idle') {
+            this._externalReloadState.pendingPaths.clear();
+        }
+        this._externalReloadState = {
+            kind: 'idle',
+            generation: this._externalReloadState.generation + 1,
+            retryTimer: null
+        };
     }
     private _lastDerivedTextSubset: {
         fontModel: unknown;
@@ -1579,9 +1640,65 @@ class FontManager {
         EditingCompileContext
     >;
     private stickyTypingSubsetGlyphs: Set<string> = new Set();
-    private _fusedPreviewOverlay: FusedPreviewOverlay | null = null;
-    private _stagedNonFusedPreviewOverlay: FusedPreviewOverlay | null = null;
-    private _nonFusedPreviewGeneration = 0;
+    private _previewOverlayState: PreviewOverlayState = {
+        kind: 'none',
+        generation: 0
+    };
+    /** Current explicit preview-overlay state. */
+    get previewOverlayState(): PreviewOverlayState {
+        return this._previewOverlayState;
+    }
+    private getPendingFusedPreviewOverlay(): FusedPreviewOverlay | null {
+        const state = this._previewOverlayState;
+        return state.kind === 'fused' || state.kind === 'fused-with-staged'
+            ? state.fused
+            : null;
+    }
+    private getStagedNonFusedPreviewOverlay(): FusedPreviewOverlay | null {
+        const state = this._previewOverlayState;
+        return state.kind === 'staged-non-fused' ||
+            state.kind === 'fused-with-staged'
+            ? state.staged
+            : null;
+    }
+    private clearPreviewOverlays(): void {
+        this._previewOverlayState = {
+            kind: 'none',
+            generation: this._previewOverlayState.generation + 1
+        };
+    }
+    private clearPendingFusedPreviewOverlayOnly(): void {
+        const state = this._previewOverlayState;
+        if (state.kind === 'fused-with-staged') {
+            this._previewOverlayState = {
+                kind: 'staged-non-fused',
+                generation: state.generation,
+                staged: state.staged
+            };
+        } else if (state.kind === 'fused') {
+            this._previewOverlayState = {
+                kind: 'none',
+                generation: state.generation
+            };
+        }
+    }
+    private stageFusedPreviewOverlay(
+        patch: Parameters<typeof mergeFusedPreviewOverlay>[1]
+    ): void {
+        const currentFused = this.getPendingFusedPreviewOverlay();
+        const nextGeneration = this._previewOverlayState.generation + 1;
+        const merged = mergeFusedPreviewOverlay(currentFused, patch);
+        this._previewOverlayState = merged
+            ? {
+                  kind: 'fused',
+                  generation: nextGeneration,
+                  fused: merged
+              }
+            : {
+                  kind: 'none',
+                  generation: nextGeneration
+              };
+    }
     private workerYjsSendQueue: Promise<unknown>;
     private workerPreviewSendQueue: Promise<unknown>;
     private _workerYjsSendInFlight = 0;
@@ -1635,9 +1752,15 @@ class FontManager {
         this.resetSparseHydrationState();
         this.localSparseHydrator?.dispose();
         this.localSparseHydrator = null;
-        this._externalReloadInProgress = false;
-        this._externalReloadQueueTail = Promise.resolve();
-        this._externalReloadPendingPaths = new Set();
+        this._externalReloadState = {
+            kind: 'idle',
+            generation: 0,
+            retryTimer: null
+        };
+        this._previewOverlayState = {
+            kind: 'none',
+            generation: 0
+        };
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.workerCacheUpdatePromise = null;
         this.forceFullEditingCacheRefresh = false;
@@ -2612,7 +2735,7 @@ class FontManager {
     }
     private resetStateForNewFont(): void {
         this.fontSessionEpoch += 1;
-        this._externalReloadPendingPaths.clear();
+        this.resetExternalReloadState();
         this.openedFonts.clear();
         this.currentFontId = null;
         this.editingFont = null;
@@ -2636,8 +2759,7 @@ class FontManager {
         this.lastCompilationMode = 'full';
         this.lastAppliedLivePreviewRevision = -1;
         this.lastAppliedEditingRevision = -1;
-        this._fusedPreviewOverlay = null;
-        this.clearStagedNonFusedPreviewOverlay();
+        this.clearPreviewOverlays();
         this._stagedLinkedPreview = null;
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.forceFullEditingCacheRefresh = false;
@@ -2808,27 +2930,75 @@ class FontManager {
      * one is handled are handled after it.
      */
     handleExternalSourceChanges(changedPaths: string[]): Promise<void> {
-        const pendingPaths = this._externalReloadPendingPaths;
+        const generation = this._externalReloadState.generation;
+        const pendingPaths =
+            this._externalReloadState.kind === 'idle'
+                ? new Set<string>()
+                : this._externalReloadState.pendingPaths;
         for (const path of changedPaths) pendingPaths.add(path);
-        const nextQueue = this._externalReloadQueueTail
-            .then(() => this.processExternalSourceChanges(pendingPaths))
+        const prevTail =
+            this._externalReloadState.kind === 'idle'
+                ? Promise.resolve()
+                : this._externalReloadState.queueTail;
+        const retryTimer = this._externalReloadState.retryTimer;
+        const nextQueue = prevTail
+            .then(() => {
+                if (this._externalReloadState.generation !== generation) return;
+                return this.processExternalSourceChanges(
+                    pendingPaths,
+                    generation
+                );
+            })
             .catch((error) => {
+                if (this._externalReloadState.generation !== generation) return;
                 console.error('External source change failed:', error);
                 alert(
                     `Failed to reload externally changed font: ${error instanceof Error ? error.message : String(error)}`
                 );
+            })
+            .finally(() => {
+                if (
+                    this._externalReloadState.kind === 'processing-changes' &&
+                    this._externalReloadState.generation === generation &&
+                    this._externalReloadState.queueTail === nextQueue &&
+                    this._externalReloadState.pendingPaths.size === 0
+                ) {
+                    this._externalReloadState = {
+                        kind: 'idle',
+                        generation,
+                        retryTimer: this._externalReloadState.retryTimer
+                    };
+                }
             });
-        this._externalReloadQueueTail = nextQueue;
+        if (this._externalReloadState.kind === 'reloading-whole-source') {
+            this._externalReloadState = {
+                ...this._externalReloadState,
+                queueTail: nextQueue,
+                pendingPaths
+            };
+        } else {
+            this._externalReloadState = {
+                kind: 'processing-changes',
+                generation,
+                queueTail: nextQueue,
+                pendingPaths,
+                retryTimer
+            };
+        }
         return nextQueue;
     }
     private async processExternalSourceChanges(
-        pendingPaths: Set<string>
+        pendingPaths: Set<string>,
+        reloadGeneration: number = this._externalReloadState.generation
     ): Promise<void> {
         const changedPaths = [...pendingPaths];
         pendingPaths.clear();
         const font = this.currentFont;
         if (!font || changedPaths.length === 0) return;
-        const isSupersededSession = this.createSessionFence();
+        const sessionFence = this.createSessionFence();
+        const isSupersededSession = () =>
+            sessionFence() ||
+            this._externalReloadState.generation !== reloadGeneration;
         const format = folderSourceFormatForPath(font.path);
         if (format && font.folderSource) {
             await this.applyFolderSourceChanges(
@@ -3082,16 +3252,33 @@ class FontManager {
             >
         );
         if (result.status === 'stale') {
-            // Mid-transaction or sync: try again shortly.
-            window.setTimeout(() => {
-                if (!isSupersededSession()) {
-                    void this.handleExternalSourceChanges(
-                        changed.map(({ path }) =>
-                            joinSourcePath(sourceRoot, path)
-                        )
-                    );
+            // Mid-transaction or sync: try again shortly, fenced by both
+            // session and external-reload generation.
+            const reloadGeneration = this._externalReloadState.generation;
+            if (this._externalReloadState.retryTimer !== null) {
+                clearTimeout(this._externalReloadState.retryTimer);
+            }
+            const retryPaths = changed.map(({ path }) =>
+                joinSourcePath(sourceRoot, path)
+            );
+            const timer = setTimeout(() => {
+                if (this._externalReloadState.retryTimer === timer) {
+                    this._externalReloadState = {
+                        ...this._externalReloadState,
+                        retryTimer: null
+                    };
+                }
+                if (
+                    !isSupersededSession() &&
+                    this._externalReloadState.generation === reloadGeneration
+                ) {
+                    void this.handleExternalSourceChanges(retryPaths);
                 }
             }, 250);
+            this._externalReloadState = {
+                ...this._externalReloadState,
+                retryTimer: timer
+            };
             return true;
         }
         for (const { path, bytes } of changed) state.record(path, bytes);
@@ -3123,7 +3310,21 @@ class FontManager {
         const previousEditingFont = this.editingFont;
         const previousGlyphOrderCache = this.glyphOrderCache;
         const bridge = window.patchSyncEngine;
-        this._externalReloadInProgress = true;
+        const reloadGeneration = this._externalReloadState.generation;
+        const prevReloadState = this._externalReloadState;
+        this._externalReloadState = {
+            kind: 'reloading-whole-source',
+            generation: reloadGeneration,
+            queueTail:
+                prevReloadState.kind === 'idle'
+                    ? Promise.resolve()
+                    : prevReloadState.queueTail,
+            pendingPaths:
+                prevReloadState.kind === 'idle'
+                    ? new Set<string>()
+                    : prevReloadState.pendingPaths,
+            retryTimer: prevReloadState.retryTimer
+        };
         beginLoadingCursor();
         try {
             if (this.usesLocalSparseHydration()) {
@@ -3226,7 +3427,26 @@ class FontManager {
             }
             throw error;
         } finally {
-            this._externalReloadInProgress = false;
+            if (
+                this._externalReloadState.kind === 'reloading-whole-source' &&
+                this._externalReloadState.generation === reloadGeneration
+            ) {
+                const currentReload = this._externalReloadState;
+                this._externalReloadState =
+                    currentReload.pendingPaths.size > 0
+                        ? {
+                              kind: 'processing-changes',
+                              generation: reloadGeneration,
+                              queueTail: currentReload.queueTail,
+                              pendingPaths: currentReload.pendingPaths,
+                              retryTimer: currentReload.retryTimer
+                          }
+                        : {
+                              kind: 'idle',
+                              generation: reloadGeneration,
+                              retryTimer: currentReload.retryTimer
+                          };
+            }
             endLoadingCursor();
         }
     }
@@ -4859,7 +5079,7 @@ class FontManager {
     }
     /** Whether a fused live-preview overlay is currently staged. */
     get hasFusedPreviewOverlay(): boolean {
-        return this._fusedPreviewOverlay !== null;
+        return this.getPendingFusedPreviewOverlay() !== null;
     }
     async compileEditingFont(
         text: string = '',
@@ -5334,9 +5554,10 @@ class FontManager {
                     {
                         dataFreshnessModeAtRequest,
                         latestFreshnessMode,
-                        pendingFusedPreviewOverlay: this._fusedPreviewOverlay,
+                        pendingFusedPreviewOverlay:
+                            this.getPendingFusedPreviewOverlay(),
                         stagedNonFusedPreviewOverlay:
-                            this._stagedNonFusedPreviewOverlay,
+                            this.getStagedNonFusedPreviewOverlay(),
                         filterDrawingUpdates: compileFilters.drawingUpdates,
                         collectTargets: (targets) =>
                             this.collectChangedDrawingUpdatesFromTargets(
@@ -5347,10 +5568,9 @@ class FontManager {
                     }
                 );
                 if (resolvedOverlays.shouldClearStagedOverlays) {
-                    this._fusedPreviewOverlay = null;
-                    this.clearStagedNonFusedPreviewOverlay();
+                    this.clearPreviewOverlays();
                 } else if (resolvedOverlays.clearPendingFusedPreviewOverlay) {
-                    this._fusedPreviewOverlay = null;
+                    this.clearPendingFusedPreviewOverlayOnly();
                 }
                 const {
                     fusedPreviewOverlay,
@@ -6773,8 +6993,7 @@ class FontManager {
      */
     reseedWorkerFromBridge(reason: string): Promise<boolean> {
         const isSupersededSession = this.createSessionFence();
-        this._fusedPreviewOverlay = null;
-        this.clearStagedNonFusedPreviewOverlay();
+        this.clearPreviewOverlays();
         window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         this._workerYjsSendInFlight += 1;
         const queuedReseed = this.workerYjsSendQueue
@@ -6788,8 +7007,7 @@ class FontManager {
                     ?.awaitWorkerDocumentSync()
                     .catch(() => undefined);
                 if (isSupersededSession()) return false;
-                this._fusedPreviewOverlay = null;
-                this.clearStagedNonFusedPreviewOverlay();
+                this.clearPreviewOverlays();
                 return this.recoverWorkerCacheFromAuthoritativeState(reason, {
                     quiet: true
                 });
@@ -7064,13 +7282,16 @@ class FontManager {
                 !options?.documentId ||
                 options.documentId === 'font-core' ||
                 options.documentId.startsWith('kerning:');
+            const currentFused = this.getPendingFusedPreviewOverlay();
             const hasOnlyKerningPreview =
-                !!this._fusedPreviewOverlay?.kerningUpdates?.length &&
-                !this._fusedPreviewOverlay?.layerUpdates?.length &&
-                !this._fusedPreviewOverlay?.sharedPreviewTargets?.length;
-            if (!hasOnlyKerningPreview || isKerningDoc)
-                this._fusedPreviewOverlay = null;
-            this.clearStagedNonFusedPreviewOverlay();
+                !!currentFused?.kerningUpdates?.length &&
+                !currentFused?.layerUpdates?.length &&
+                !currentFused?.sharedPreviewTargets?.length;
+            if (!hasOnlyKerningPreview || isKerningDoc) {
+                this.clearPreviewOverlays();
+            } else {
+                this.clearStagedNonFusedPreviewOverlay();
+            }
         }
         const postedSeqBefore =
             fontCompilation?.getSyncSharedFontPostedSeq?.() ?? 0;
@@ -7324,7 +7545,11 @@ class FontManager {
                 layerId: update.layerId,
                 layerData: this.normalizeDrawingForRust(update.layerData)
             }));
-            const generation = ++this._nonFusedPreviewGeneration;
+            const generation = this._previewOverlayState.generation + 1;
+            this._previewOverlayState = {
+                ...this._previewOverlayState,
+                generation
+            };
             const applied = await this.sendWorkerPreviewDrawingOverlay(
                 normalizedUpdates,
                 Array.from(
@@ -7338,19 +7563,34 @@ class FontManager {
                 })),
                 options?.shouldContinue
             );
-            if (applied && this._nonFusedPreviewGeneration === generation) {
-                this._stagedNonFusedPreviewOverlay = mergeFusedPreviewOverlay(
-                    null,
-                    {
-                        layerUpdates: normalizedUpdates.map((update) => ({
-                            glyphName: update.glyphName,
-                            layerId: update.layerId,
-                            layerData: update.layerData as Babelfont.Layer
-                        })),
-                        invalidateLayoutClosure:
-                            options?.invalidateLayoutClosure ?? false
-                    }
-                );
+            if (
+                applied &&
+                this._previewOverlayState.generation === generation
+            ) {
+                const staged = mergeFusedPreviewOverlay(null, {
+                    layerUpdates: normalizedUpdates.map((update) => ({
+                        glyphName: update.glyphName,
+                        layerId: update.layerId,
+                        layerData: update.layerData as Babelfont.Layer
+                    })),
+                    invalidateLayoutClosure:
+                        options?.invalidateLayoutClosure ?? false
+                });
+                if (staged) {
+                    const currentFused = this.getPendingFusedPreviewOverlay();
+                    this._previewOverlayState = currentFused
+                        ? {
+                              kind: 'fused-with-staged',
+                              generation,
+                              fused: currentFused,
+                              staged
+                          }
+                        : {
+                              kind: 'staged-non-fused',
+                              generation,
+                              staged
+                          };
+                }
             }
             return applied;
         } catch (error) {
@@ -7839,14 +8079,10 @@ class FontManager {
                 publishSharedPreviewGlyphs(docHandle, uniqueGlyphNames) ===
                     uniqueGlyphNames.length
             ) {
-                this.clearStagedNonFusedPreviewOverlay();
-                this._fusedPreviewOverlay = mergeFusedPreviewOverlay(
-                    this._fusedPreviewOverlay,
-                    {
-                        sharedPreviewTargets: explicitTargets,
-                        invalidateLayoutClosure: false
-                    }
-                );
+                this.stageFusedPreviewOverlay({
+                    sharedPreviewTargets: explicitTargets,
+                    invalidateLayoutClosure: false
+                });
                 // Only materialize JS drawing updates for linked windows if
                 // any linked windows are actually listening.
                 this._stagedLinkedPreview = {
@@ -7885,16 +8121,12 @@ class FontManager {
                         )
                     })
                 );
-                this.clearStagedNonFusedPreviewOverlay();
-                this._fusedPreviewOverlay = mergeFusedPreviewOverlay(
-                    this._fusedPreviewOverlay,
-                    {
-                        layerUpdates: normalizedUpdates,
-                        invalidateLayoutClosure: false
-                    }
-                );
+                this.stageFusedPreviewOverlay({
+                    layerUpdates: normalizedUpdates,
+                    invalidateLayoutClosure: false
+                });
             } else {
-                this._fusedPreviewOverlay = null;
+                this.clearPreviewOverlays();
                 const updatedIncrementally =
                     !!pendingDrawingUpdates &&
                     pendingDrawingUpdates.length > 0 &&
@@ -8028,7 +8260,7 @@ class FontManager {
         // A remote cascade preview uses applyPreviewDrawingOverlay directly
         // and triggers a live-drag-worker-preview compile; never let it sweep
         // up a stale local fused preview overlay.
-        this._fusedPreviewOverlay = null;
+        this.clearPreviewOverlays();
         const shouldContinue = () =>
             !isSupersededSession() &&
             (!options?.shouldCommit || options.shouldCommit());
@@ -8045,7 +8277,7 @@ class FontManager {
         records: LivePreviewDrawingRecord[]
     ): Promise<boolean> {
         const isSupersededSession = this.createSessionFence();
-        this._fusedPreviewOverlay = null;
+        this.clearPreviewOverlays();
         if (
             !(await this.drainPendingWorkerCacheUpdates(
                 () => !isSupersededSession()
@@ -8073,20 +8305,28 @@ class FontManager {
             !fontCompilation.supportsFusedPreviewCompile?.()
         )
             return false;
-        this.clearStagedNonFusedPreviewOverlay();
-        this._fusedPreviewOverlay = mergeFusedPreviewOverlay(
-            this._fusedPreviewOverlay,
-            {
-                kerningUpdates: updates,
-                nonGlyphChangeHints: ['kerning'],
-                invalidateLayoutClosure: false
-            }
-        );
+        this.stageFusedPreviewOverlay({
+            kerningUpdates: updates,
+            nonGlyphChangeHints: ['kerning'],
+            invalidateLayoutClosure: false
+        });
         return true;
     }
     private clearStagedNonFusedPreviewOverlay(): void {
-        this._stagedNonFusedPreviewOverlay = null;
-        this._nonFusedPreviewGeneration += 1;
+        const state = this._previewOverlayState;
+        const nextGeneration = state.generation + 1;
+        if (state.kind === 'fused' || state.kind === 'fused-with-staged') {
+            this._previewOverlayState = {
+                kind: 'fused',
+                generation: nextGeneration,
+                fused: state.fused
+            };
+        } else {
+            this._previewOverlayState = {
+                kind: 'none',
+                generation: nextGeneration
+            };
+        }
     }
     /**
      * Drop any staged JS-side fused preview overlay without touching the
@@ -8094,8 +8334,7 @@ class FontManager {
      * Rust's PREVIEW_OVERLAY).
      */
     clearPendingFusedPreviewOverlay(): void {
-        this._fusedPreviewOverlay = null;
-        this.clearStagedNonFusedPreviewOverlay();
+        this.clearPreviewOverlays();
     }
     private enqueueClearPreviewOverlay(warnMessage: string): Promise<void> {
         this.clearStagedNonFusedPreviewOverlay();
@@ -8120,8 +8359,7 @@ class FontManager {
         skipWorkerClear?: boolean;
     }): void {
         this._stagedLinkedPreview = null;
-        this._fusedPreviewOverlay = null;
-        this.clearStagedNonFusedPreviewOverlay();
+        this.clearPreviewOverlays();
         if (options?.notifyPeers !== false)
             window.windowSync?.endLivePreview?.(
                 options?.recompile ? { discardPending: true } : undefined

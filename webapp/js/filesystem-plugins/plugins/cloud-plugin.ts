@@ -117,6 +117,7 @@ import {
     formatCollabSubmitRejection,
     MAX_SHARD_BYTES,
     MAX_YJS_PACKET_BYTES,
+    SPARSE_RESIDENT_GLYPH_BUDGET,
     shouldAutoSparseHydrate,
     shouldExactEncodeAssetSize,
     type ShardSizeGate,
@@ -2965,6 +2966,48 @@ export class CloudPlugin extends FilesystemPlugin {
             }
             return preserved;
         };
+        // Forward-only `purpose: 'compile'` passes intentionally omit
+        // `previousWorkingIds` from `planCompileHydration` so unrelated UI
+        // glyphs are not reverse-closed, but they must never wipe or evict
+        // previously UI-hydrated working glyphs (and their reverse dependents)
+        // when updating working residency or unloading clean documents.
+        const preservedCompileWorkingIds = (
+            workingSource: string[],
+            requiredIds: Iterable<string>
+        ): string[] => {
+            if (input.purpose !== 'compile') return [];
+            const required = new Set<string>(requiredIds);
+            const preserved: string[] = [];
+            const seen = new Set<string>();
+            const pushPreserved = (id: string) => {
+                if (
+                    !id ||
+                    seen.has(id) ||
+                    required.has(id) ||
+                    isDeletedOrEmptied(glyphDocumentId(id))
+                )
+                    return;
+                seen.add(id);
+                preserved.push(id);
+            };
+            // Always preserve the active outline editor glyph even if over budget.
+            for (const id of preservedCompileEditorIds(workingSource)) {
+                pushPreserved(id);
+            }
+            const remainingBudget = Math.max(
+                0,
+                SPARSE_RESIDENT_GLYPH_BUDGET -
+                    (required.size + preserved.length)
+            );
+            let addedWithinBudget = 0;
+            for (const id of workingSource) {
+                if (addedWithinBudget >= remainingBudget) break;
+                const before = preserved.length;
+                pushPreserved(id);
+                if (preserved.length > before) addedWithinBudget++;
+            }
+            return preserved;
+        };
         const rememberWorkingIds = (workingIds: string[]): boolean => {
             if (!isCurrent() || !isSparseSession) return false;
             const previousList = bridge.listSparseWorkingGlyphIds?.() ?? [];
@@ -2978,11 +3021,13 @@ export class CloudPlugin extends FilesystemPlugin {
                     !plannedIds.has(id) &&
                     !isDeletedOrEmptied(glyphDocumentId(id))
             );
+            const baseWorkingIds = [
+                ...new Set([...workingIds, ...unplannedWorkingIds])
+            ];
             const mergedWorkingIds = [
                 ...new Set([
-                    ...workingIds,
-                    ...unplannedWorkingIds,
-                    ...preservedCompileEditorIds(previousList)
+                    ...baseWorkingIds,
+                    ...preservedCompileWorkingIds(previousList, baseWorkingIds)
                 ])
             ];
             const previous = new Set(previousList);
@@ -3301,13 +3346,19 @@ export class CloudPlugin extends FilesystemPlugin {
                 const catchUpInFlightIds = this._glyphIdsWithCatchUpInFlight();
                 const sessionRetainedIds =
                     this._liveSession?.getRetainedGlyphIds?.() ?? [];
+                const compileRequiredIds = [
+                    ...new Set([...result.workingIds, ...result.hiddenIds])
+                ];
                 const alreadyKept = new Set<string>([
                     ...result.workingIds,
                     ...result.hiddenIds,
                     ...arrivedIds,
                     ...catchUpInFlightIds,
                     ...sessionRetainedIds,
-                    ...preservedCompileEditorIds(previousWorkingIds)
+                    ...preservedCompileWorkingIds(
+                        previousWorkingIds,
+                        compileRequiredIds
+                    )
                 ]);
                 // Also shield any resident glyph whose revision-feed stamp has
                 // arrived ahead of its body catch-up (e.g. a resurrection whose

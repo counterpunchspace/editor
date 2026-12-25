@@ -438,12 +438,16 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
             const fontManager = require('../js/font-manager').default;
             fontManager.lastAppliedLivePreviewRevision = 420;
             fontManager.lastAppliedEditingRevision = 425;
-            fontManager._fusedPreviewOverlay = {
-                layerUpdates: [],
-                changedGlyphs: ['a'],
-                nonGlyphChangeHints: [],
-                layerTargets: [],
-                invalidateLayoutClosure: false
+            fontManager._previewOverlayState = {
+                kind: 'fused',
+                generation: 1,
+                fused: {
+                    layerUpdates: [],
+                    changedGlyphs: ['a'],
+                    nonGlyphChangeHints: [],
+                    layerTargets: [],
+                    invalidateLayoutClosure: false
+                }
             };
             fontManager._stagedLinkedPreview = {
                 updates: [],
@@ -454,7 +458,7 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
 
             expect(fontManager.lastAppliedLivePreviewRevision).toBe(-1);
             expect(fontManager.lastAppliedEditingRevision).toBe(-1);
-            expect(fontManager._fusedPreviewOverlay).toBeNull();
+            expect(fontManager.previewOverlayState.kind).toBe('none');
             expect(fontManager.hasFusedPreviewOverlay).toBe(false);
             expect(fontManager._stagedLinkedPreview).toBeNull();
         });

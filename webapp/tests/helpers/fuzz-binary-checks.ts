@@ -1545,10 +1545,19 @@ export async function collectBinaryFacts(
                     if (fm._fusedPreviewOverlay != null) {
                         problems.push('fontManager.fusedPreviewOverlay=staged');
                     } else {
+                        const previewOverlay =
+                            fm.previewOverlayState ?? fm._previewOverlayState;
                         const fusedPreview =
                             fm.fusedPreviewOverlayState ??
                             fm._fusedPreviewOverlayState;
-                        if (fusedPreview && fusedPreview.kind !== 'empty') {
+                        if (previewOverlay && previewOverlay.kind !== 'none') {
+                            problems.push(
+                                `fontManager.previewOverlay=${previewOverlay.kind}`
+                            );
+                        } else if (
+                            fusedPreview &&
+                            fusedPreview.kind !== 'empty'
+                        ) {
                             problems.push(
                                 `fontManager.fusedPreviewOverlay=${fusedPreview.kind}`
                             );

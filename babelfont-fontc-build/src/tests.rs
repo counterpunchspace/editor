@@ -19887,6 +19887,7 @@ fn cw152_gsub_reachable_fip001_and_unexported_dep_detected_when_subset_cache_col
         "a",
         feat_ep,
         1,
+        None,
         &["a".to_string(), "a.alt".to_string()],
         &retained_font,
         HashSet::new(),
@@ -20945,6 +20946,7 @@ fn unified_mode_dump_state_falls_back_to_subset_header_cache() {
         subset_key: "a".to_string(),
         features_epoch: WorkerCompileCache::current_features_epoch(),
         header_revision: 0,
+        non_kerning_header_fp: None,
         features: Arc::new(babelfont::Features::default()),
         first_kern_groups: Vec::new(),
         second_kern_groups: Vec::new(),
@@ -26744,6 +26746,288 @@ fn c57_glyph_order_only_reorder_invalidates_compiled_ttf_when_subset_header_cold
     let pos_a_2 = order2.iter().position(|n| n.as_str() == "a").unwrap();
     let pos_b_2 = order2.iter().position(|n| n.as_str() == "b").unwrap();
     assert!(pos_b_2 < pos_a_2, "recompiled GID order must have b before a");
+
+    let _ = crate::model_bridge::doc_close(h);
+    clear_font_cache();
+    reset_ydoc_set();
+    crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+    crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+}
+
+#[test]
+fn c59_combined_kerning_and_glyph_delta_preserves_caches_when_component_in_topology() {
+    let prev_unified = crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+    let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+    clear_font_cache();
+    reset_ydoc_set();
+
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        serde_json::json!({
+            "nodes": [
+                {"x": x0, "y": y0, "nodetype": "Line"},
+                {"x": x1, "y": y0, "nodetype": "Line"},
+                {"x": x1, "y": y1, "nodetype": "Line"},
+                {"x": x0, "y": y1, "nodetype": "Line"}
+            ],
+            "closed": true
+        })
+    };
+
+    let font_json = serde_json::json!({
+        "upm": 1000,
+        "version": [1, 0],
+        "axes": [],
+        "first_kern_groups": { "L": ["a"] },
+        "second_kern_groups": { "R": ["o"] },
+        "masters": [{
+            "id": "M1",
+            "name": {"dflt": "Regular"},
+            "location": {},
+            "metrics": {"Ascender": 800, "Descender": -200},
+            "kerning": { "@L:@R": -30 }
+        }],
+        "glyphs": [
+            {"name": ".notdef", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": [rect(20.0, 0.0, 480.0, 700.0)]}]},
+            {"name": "a", "codepoints": [97], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": [rect(30.0, 0.0, 470.0, 500.0)]}]},
+            {"name": "o", "codepoints": [111], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": [rect(30.0, 0.0, 470.0, 500.0)]}]},
+            {"name": "q", "codepoints": [113], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 520.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": [rect(30.0, -150.0, 490.0, 500.0)]}]},
+            {"name": "dotaccentcomb", "codepoints": [775], "category": "Mark", "exported": true, "layers": [{"id": "M1", "width": 0.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": [rect(-50.0, 550.0, 50.0, 650.0)]}]}
+        ]
+    });
+
+    let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+    crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+    sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
+
+    let _ = prime_layout_closure_cache(
+        "c59-combined-kern-glyph",
+        r#"["a","o","q","dotaccentcomb"]"#,
+    )
+    .unwrap();
+    let opts = CompilationOptions::default();
+    let _ttf1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+    assert!(WorkerCompileCache::lock().subset_header.is_some());
+    assert!(WorkerCompileCache::lock().compiled_ttf.is_some());
+    let prev_header_rev = crate::model_bridge::SHARED_ACTIVE_FONT
+        .load_full()
+        .unwrap()
+        .header_revision;
+
+    // Combined transaction: add component `dotaccentcomb` to `q` AND add `q` to `first_kern_groups.L`.
+    let q_comp = serde_json::json!([
+        rect(30.0, -150.0, 490.0, 500.0),
+        {
+            "reference": "dotaccentcomb",
+            "transform": {
+                "translation": [200.0, 0.0],
+                "scale": [1.0, 1.0],
+                "rotation": 0.0,
+                "skew": [0.0, 0.0],
+                "order": "Glyphs"
+            }
+        }
+    ]);
+    assert!(
+        crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["glyphs",3,"layers",0,"shapes"]"#,
+            q_comp.to_string(),
+        )
+        .unwrap()
+    );
+    assert!(
+        crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["first_kern_groups","L"]"#,
+            r#"["a","q"]"#.to_string(),
+        )
+        .unwrap()
+    );
+    crate::model_bridge::doc_publish_shared_active_font_delta(h, r#"["q"]"#, false).unwrap();
+    let sync_res: serde_json::Value = serde_json::from_str(
+        &sync_shared_font_on_worker(
+            r#"["q"]"#,
+            true,
+            Some(true),
+            Some(false),
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        sync_res["layoutClosureCleared"],
+        serde_json::json!(false),
+        "combined kerning+glyph edit with in-topology component must NOT clear layout closure"
+    );
+
+    {
+        let cache = WorkerCompileCache::lock();
+        let hdr = cache
+            .subset_header
+            .as_ref()
+            .expect("subset_header must stay warm on combined kerning+glyph edit");
+        assert!(hdr.header_revision > prev_header_rev);
+        assert!(
+            hdr.first_kern_groups
+                .iter()
+                .any(|(g, members)| g == "L" && members.iter().any(|m| m == "q")),
+            "subset_header.first_kern_groups must be updated in place with q"
+        );
+        let (_, q_refs) = hdr.glyph_topology.get("q").expect("q in glyph_topology");
+        assert!(
+            q_refs.iter().any(|r| r == "dotaccentcomb"),
+            "subset_header.glyph_topology[q] must include dotaccentcomb"
+        );
+        let ttf_entry = cache
+            .compiled_ttf
+            .as_ref()
+            .expect("LAST_COMPILED_TTF_CACHE must stay warm on combined kerning+glyph edit");
+        let delta = ttf_entry
+            .committed_patch_state
+            .as_ref()
+            .and_then(|s| s.pending_delta.as_ref())
+            .expect("pending_delta must be recorded");
+        assert!(delta.kerning_changed, "pending_delta must record kerning_changed");
+        assert!(
+            delta.dirty_outline_glyphs.contains("q"),
+            "pending_delta must record q in dirty_outline_glyphs"
+        );
+    }
+
+    let subset_key = {
+        WorkerCompileCache::lock()
+            .compiled_ttf
+            .as_ref()
+            .unwrap()
+            .subset_key
+            .clone()
+    };
+    let patched = try_committed_fast_ttf_patch(
+        &subset_key,
+        FILTER_EPOCH.load(Ordering::Relaxed),
+        FONT_CACHE_EPOCH.load(Ordering::Relaxed),
+        &opts,
+        &["a".into(), "o".into(), "q".into(), "dotaccentcomb".into()],
+    )
+    .unwrap();
+    assert!(
+        patched.is_some(),
+        "try_committed_fast_ttf_patch must splice combined glyf+GPOS delta without full fontc"
+    );
+
+    let _ = crate::model_bridge::doc_close(h);
+    clear_font_cache();
+    reset_ydoc_set();
+    crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+    crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+}
+
+#[test]
+fn c59_multi_comp_ligature_preserves_cache_on_unrelated_kern_change_and_invalidates_on_pair_change()
+{
+    let prev_unified = crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+    let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+    clear_font_cache();
+    reset_ydoc_set();
+
+    let align_key = counterpunch_core::metrics::COMPONENT_ALIGNMENT_KEY;
+    let font_json = serde_json::json!({
+        "upm": 1000,
+        "version": [1, 0],
+        "axes": [],
+        "first_kern_groups": { "L": ["a"], "Q": [] },
+        "second_kern_groups": { "R": ["o"] },
+        "masters": [{
+            "id": "M1",
+            "name": {"dflt": "Regular"},
+            "location": {},
+            "metrics": {"Ascender": 800, "Descender": -200},
+            "kerning": { "@L:@R": -30, "@Q:@R": -10 }
+        }],
+        "glyphs": [
+            {"name": ".notdef", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+            {"name": "a", "codepoints": [97], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+            {"name": "o", "codepoints": [111], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+            {"name": "q", "codepoints": [113], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 520.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+            {
+                "name": "a_o",
+                "category": "Ligature",
+                "exported": true,
+                "layers": [{
+                    "id": "M1",
+                    "width": 970.0,
+                    "master": {"type": "DefaultForMaster", "master": "M1"},
+                    "shapes": [
+                        {
+                            "reference": "a",
+                            "transform": {"translation": [0.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "order": "Glyphs"},
+                            "format_specific": { align_key: 1 }
+                        },
+                        {
+                            "reference": "o",
+                            "transform": {"translation": [470.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "order": "Glyphs"},
+                            "format_specific": { align_key: 1 }
+                        }
+                    ]
+                }]
+            }
+        ]
+    });
+
+    let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+    crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+    sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
+
+    let _ = prime_layout_closure_cache("c59-ligature-kern", r#"["a","o","q","a_o"]"#).unwrap();
+    let opts = CompilationOptions::default();
+    let _ttf1 = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+    assert!(WorkerCompileCache::lock().compiled_ttf.is_some());
+
+    // 1. Unrelated kerning group edit (`q` joins `@Q`): `a_o`'s (`a`, `o`) kerning is unchanged,
+    //    so `LAST_COMPILED_TTF_CACHE` must remain warm!
+    assert!(
+        crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["first_kern_groups","Q"]"#,
+            r#"["q"]"#.to_string(),
+        )
+        .unwrap()
+    );
+    crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+    sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true), None).unwrap();
+    {
+        let cache = WorkerCompileCache::lock();
+        let ttf_entry = cache
+            .compiled_ttf
+            .as_ref()
+            .expect("unrelated q/@Q kerning change must preserve LAST_COMPILED_TTF_CACHE even with a_o ligature");
+        let delta = ttf_entry
+            .committed_patch_state
+            .as_ref()
+            .and_then(|s| s.pending_delta.as_ref())
+            .expect("pending_delta must be present");
+        assert!(delta.kerning_changed);
+    }
+
+    // 2. Kerning edit that DOES affect `a_o`'s adjacent pair (`@L:@R`: -30 -> -60):
+    //    must invalidate `LAST_COMPILED_TTF_CACHE` so `a_o` is rebuilt!
+    assert!(
+        crate::model_bridge::doc_set_path_json(
+            h,
+            r#"["masters",0,"kerning","@L:@R"]"#,
+            "-60".to_string(),
+        )
+        .unwrap()
+    );
+    crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+    sync_shared_font_on_worker("[]", true, Some(false), Some(false), Some(true), None).unwrap();
+    assert!(
+        WorkerCompileCache::lock().compiled_ttf.is_none(),
+        "kerning change affecting a_o's (a, o) pair must invalidate LAST_COMPILED_TTF_CACHE"
+    );
 
     let _ = crate::model_bridge::doc_close(h);
     clear_font_cache();

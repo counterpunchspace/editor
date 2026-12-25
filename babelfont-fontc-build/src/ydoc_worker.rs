@@ -1654,14 +1654,138 @@ pub(crate) fn reconcile_off_subset_compiled_caches(
     }
 }
 
+/// Snapshot of the previous pruned kerning state from `SubsetHeaderCacheEntry`
+/// before an in-place kerning update, used to determine whether any automatic
+/// multi-component ligature's adjacent component pair actually had its kerning
+/// or group membership changed.
+pub(crate) struct PrevSubsetKerning {
+    pub first_kern_groups: Vec<(SmolStr, Vec<SmolStr>)>,
+    pub second_kern_groups: Vec<(SmolStr, Vec<SmolStr>)>,
+    pub pruned_masters: Vec<babelfont::Master>,
+}
+
+fn lookup_glyph_kern_groups<'a>(
+    groups: &'a [(SmolStr, Vec<SmolStr>)],
+    glyph_name: &str,
+) -> Vec<&'a str> {
+    groups
+        .iter()
+        .filter_map(|(group, members)| {
+            members
+                .iter()
+                .any(|m| m.as_str() == glyph_name)
+                .then_some(group.as_str())
+        })
+        .collect()
+}
+
+fn master_pair_kerning_profile(
+    master: &babelfont::Master,
+    left: &str,
+    right: &str,
+    left_group: Option<&str>,
+    right_group: Option<&str>,
+) -> [Option<i16>; 4] {
+    let left_s = SmolStr::new(left);
+    let right_s = SmolStr::new(right);
+    let left_g = left_group.map(|g| SmolStr::new(format!("@{g}")));
+    let right_g = right_group.map(|g| SmolStr::new(format!("@{g}")));
+    let k_gg = master
+        .kerning
+        .get(&(left_s.clone(), right_s.clone()))
+        .copied();
+    let k_gr = right_g
+        .as_ref()
+        .and_then(|rg| master.kerning.get(&(left_s.clone(), rg.clone())).copied());
+    let k_lg = left_g
+        .as_ref()
+        .and_then(|lg| master.kerning.get(&(lg.clone(), right_s.clone())).copied());
+    let k_lr = match (left_g, right_g) {
+        (Some(lg), Some(rg)) => master.kerning.get(&(lg, rg)).copied(),
+        _ => None,
+    };
+    [k_gg, k_gr, k_lg, k_lr]
+}
+
+fn ligature_affected_by_kerning_change(
+    glyph: &babelfont::Glyph,
+    old_kern: &PrevSubsetKerning,
+    new_header: &crate::compile_cache::SubsetHeaderCacheEntry,
+) -> bool {
+    if old_kern.pruned_masters.len() != new_header.pruned_masters.len() {
+        return true;
+    }
+    if old_kern
+        .pruned_masters
+        .iter()
+        .zip(new_header.pruned_masters.iter())
+        .any(|(a, b)| a.kerning_rtl != b.kerning_rtl)
+    {
+        return true;
+    }
+    for layer in &glyph.layers {
+        if layer.is_background || !layer_is_automatic_aligned(layer) {
+            continue;
+        }
+        let comps: Vec<&str> = layer
+            .shapes
+            .iter()
+            .filter_map(|s| match s {
+                babelfont::Shape::Component(c) => Some(c.reference.as_str()),
+                _ => None,
+            })
+            .collect();
+        if comps.len() < 2 {
+            continue;
+        }
+        for pair in comps.windows(2) {
+            let (left, right) = (pair[0], pair[1]);
+            if !new_header.glyph_topology.contains_key(left)
+                || !new_header.glyph_topology.contains_key(right)
+            {
+                return true;
+            }
+            let old_l_groups = lookup_glyph_kern_groups(&old_kern.first_kern_groups, left);
+            let old_r_groups = lookup_glyph_kern_groups(&old_kern.second_kern_groups, right);
+            let new_l_groups = lookup_glyph_kern_groups(&new_header.first_kern_groups, left);
+            let new_r_groups = lookup_glyph_kern_groups(&new_header.second_kern_groups, right);
+            if old_l_groups.len() > 1
+                || old_r_groups.len() > 1
+                || new_l_groups.len() > 1
+                || new_r_groups.len() > 1
+            {
+                return true;
+            }
+            let old_lg = old_l_groups.first().copied();
+            let old_rg = old_r_groups.first().copied();
+            let new_lg = new_l_groups.first().copied();
+            let new_rg = new_r_groups.first().copied();
+            for (old_m, new_m) in old_kern
+                .pruned_masters
+                .iter()
+                .zip(new_header.pruned_masters.iter())
+            {
+                if master_pair_kerning_profile(old_m, left, right, old_lg, old_rg)
+                    != master_pair_kerning_profile(new_m, left, right, new_lg, new_rg)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// CW-9: Record a pure kerning-only committed edit against `LAST_COMPILED_TTF_CACHE`
-/// when all non-kerning header fields are unchanged and no multi-component ligatures
-/// exist in the cached subset; otherwise invalidate `LAST_COMPILED_TTF_CACHE`.
+/// when all non-kerning header fields are unchanged and no automatic multi-component
+/// ligature in the cached subset has an affected adjacent component pair; otherwise
+/// invalidate `LAST_COMPILED_TTF_CACHE`.
 pub(crate) fn reconcile_kerning_only_compiled_ttf_delta(
     shared: &counterpunch_core::doc_store::SharedUnifiedFont,
     prev_epoch: u64,
     next_epoch: u64,
     unchanged_retained_glyphs: Option<&HashSet<SmolStr>>,
+    prev_subset_kerning: Option<&PrevSubsetKerning>,
 ) {
     if counterpunch_core::inktrap::inktrap_config_from_format_specific(
         &shared.header.format_specific,
@@ -1672,7 +1796,10 @@ pub(crate) fn reconcile_kerning_only_compiled_ttf_delta(
         return;
     }
     let new_header_fp = compute_non_kerning_header_fp(shared);
-    let mut ttf_guard_guard = WorkerCompileCache::lock(); let ttf_guard = &mut ttf_guard_guard.compiled_ttf;
+    let mut cache_guard = WorkerCompileCache::lock();
+    let cache = &mut *cache_guard;
+    let subset_header_ref = cache.subset_header.as_ref();
+    let ttf_guard = &mut cache.compiled_ttf;
     let eligible = if let Some(ref mut entry) = *ttf_guard {
         if !matches!(entry.overlay, CompiledTtfOverlayKind::Clean) {
             false
@@ -1696,9 +1823,10 @@ pub(crate) fn reconcile_kerning_only_compiled_ttf_delta(
                 }
                 true
             } else {
-                let has_multi_comp_ligature = state.glyph_signatures.keys().any(|name| {
+                let has_affected_multi_comp_ligature = state.glyph_signatures.keys().any(|name| {
                     shared.get_glyph(name.as_str()).is_some_and(|g| {
-                        g.category == babelfont::GlyphCategory::Ligature
+                        let is_auto_multi_comp_lig = g.category
+                            == babelfont::GlyphCategory::Ligature
                             && g.layers.iter().any(|l| {
                                 !l.is_background
                                     && layer_is_automatic_aligned(l)
@@ -1707,12 +1835,21 @@ pub(crate) fn reconcile_kerning_only_compiled_ttf_delta(
                                         .filter(|s| matches!(s, babelfont::Shape::Component(_)))
                                         .count()
                                         >= 2
-                            })
+                            });
+                        if !is_auto_multi_comp_lig {
+                            return false;
+                        }
+                        match (prev_subset_kerning, subset_header_ref) {
+                            (Some(old_kern), Some(new_hdr)) => {
+                                ligature_affected_by_kerning_change(g, old_kern, new_hdr)
+                            }
+                            _ => true,
+                        }
                     })
                 });
                 if epoch_ok
                     && state.non_kerning_header_fp == new_header_fp
-                    && !has_multi_comp_ligature
+                    && !has_affected_multi_comp_ligature
                 {
                     let delta = state
                         .pending_delta
@@ -1863,6 +2000,14 @@ pub(crate) fn reconcile_in_subset_compiled_ttf_delta(
                     // `entry.name_to_gid` (matching CW-304).
                     let comp_refs_changed = old_sig.component_refs != new_sig.component_refs;
                     if comp_refs_changed {
+                        let in_compiled_subset = |r: &str, pn: Option<&str>| {
+                            state
+                                .glyph_signatures
+                                .get(r)
+                                .is_some_and(|sig| sig.exported)
+                                || entry.name_to_gid.contains_key(r)
+                                || pn.is_some_and(|p| entry.name_to_gid.contains_key(p))
+                        };
                         let closed_exported_swap = old_sig.exported
                             && new_sig.exported
                             && new_sig.component_refs.iter().all(|ref_name| {
@@ -1872,20 +2017,16 @@ pub(crate) fn reconcile_in_subset_compiled_ttf_delta(
                                 if !ref_glyph.exported {
                                     return false;
                                 }
-                                entry.name_to_gid.contains_key(ref_name.as_str())
-                                    || ref_glyph
-                                        .production_name
-                                        .as_deref()
-                                        .is_some_and(|pn| entry.name_to_gid.contains_key(pn))
+                                in_compiled_subset(
+                                    ref_name.as_str(),
+                                    ref_glyph.production_name.as_deref(),
+                                )
                             });
                         if !closed_exported_swap {
                             let appendable = if old_sig.exported && new_sig.exported {
                                 collect_appendable_component_deps(
                                     shared,
-                                    |r, pn| {
-                                        entry.name_to_gid.contains_key(r)
-                                            || pn.is_some_and(|p| entry.name_to_gid.contains_key(p))
-                                    },
+                                    in_compiled_subset,
                                     header_station_refs.as_ref(),
                                     &new_sig.component_refs,
                                     gsub_graph_for_append.as_deref(),

@@ -56,6 +56,7 @@ pub(crate) struct SubsetHeaderCacheEntry {
     pub subset_key: String,
     pub features_epoch: u64,
     pub header_revision: u64,
+    pub non_kerning_header_fp: Option<u64>,
     pub features: Arc<babelfont::Features>,
     pub first_kern_groups: Vec<(SmolStr, Vec<SmolStr>)>,
     pub second_kern_groups: Vec<(SmolStr, Vec<SmolStr>)>,

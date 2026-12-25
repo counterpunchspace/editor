@@ -126,27 +126,33 @@ describe('Cycle 9 Wave 1 App Fixes', () => {
             const trackSpy = jest
                 .spyOn(fm, 'trackWorkerCacheUpdate')
                 .mockImplementation((p) => p);
-            const prevOverlay = fm._fusedPreviewOverlay;
+            const prevOverlayState = fm._previewOverlayState;
             try {
                 const sentinelOverlay = {
                     layerUpdates: [
                         { glyphName: 'a', layerId: 'M1', layerData: {} }
                     ]
                 };
-                fm._fusedPreviewOverlay = sentinelOverlay;
+                fm._previewOverlayState = {
+                    kind: 'fused',
+                    generation: 1,
+                    fused: sentinelOverlay
+                };
                 await fm.forwardWorkerYjsUpdate(new Uint8Array([1]), [], {
                     documentId: 'catalog:0',
                     nonGlyphChangeHints: []
                 });
-                expect(fm._fusedPreviewOverlay).toBe(sentinelOverlay);
+                expect(fm.previewOverlayState.kind).toBe('fused');
+                expect(fm.previewOverlayState.fused).toBe(sentinelOverlay);
 
                 await fm.forwardWorkerYjsUpdate(new Uint8Array([2]), [], {
                     documentId: 'font-core',
                     nonGlyphChangeHints: ['cache-neutral']
                 });
-                expect(fm._fusedPreviewOverlay).toBe(sentinelOverlay);
+                expect(fm.previewOverlayState.kind).toBe('fused');
+                expect(fm.previewOverlayState.fused).toBe(sentinelOverlay);
             } finally {
-                fm._fusedPreviewOverlay = prevOverlay;
+                fm._previewOverlayState = prevOverlayState;
                 internalSpy.mockRestore();
                 trackSpy.mockRestore();
             }

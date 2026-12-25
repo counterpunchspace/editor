@@ -402,6 +402,7 @@ pub(crate) fn take_or_build_filtered_base_font_owned(
                         prepared_subset_key,
                         features_epoch,
                         header_revision,
+                        Some(compute_non_kerning_header_fp(shared)),
                         closure_subset,
                         &owned,
                         HashSet::new(),
