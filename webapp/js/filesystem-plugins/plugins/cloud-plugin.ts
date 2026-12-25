@@ -2845,7 +2845,11 @@ export class CloudPlugin extends FilesystemPlugin {
                             window.patchSyncEngine?.listSparseWorkingGlyphIds?.() ??
                             [];
                         for (const id of workingAfterUi) {
-                            if (id) protectedUiIds.add(id);
+                            if (!id) continue;
+                            // Refresh insertion order so the newest UI working
+                            // glyphs sit at the tail of `protectedUiIds`.
+                            protectedUiIds.delete(id);
+                            protectedUiIds.add(id);
                         }
                     }
                     if (
@@ -3056,12 +3060,27 @@ export class CloudPlugin extends FilesystemPlugin {
                     SPARSE_RESIDENT_GLYPH_BUDGET -
                         (required.size + preserved.length)
                 );
-                let addedWithinBudget = 0;
-                for (const id of input.protectedCompileIds) {
-                    if (addedWithinBudget >= remainingBudget) break;
-                    const before = preserved.length;
-                    pushPreserved(id);
-                    if (preserved.length > before) addedWithinBudget++;
+                // `protectedCompileIds` is ordered oldest-to-newest (matching
+                // `listSparseWorkingGlyphIds()`). Walk newest-first so a
+                // trailing `purpose: 'compile'` pass trims stale working glyphs
+                // and preserves the most recently requested UI glyphs and their
+                // write-closure dependents, then restore oldest-to-newest order.
+                const newestFirst = [...input.protectedCompileIds].reverse();
+                const keptFromProtected: string[] = [];
+                for (const id of newestFirst) {
+                    if (keptFromProtected.length >= remainingBudget) break;
+                    if (
+                        !id ||
+                        seen.has(id) ||
+                        required.has(id) ||
+                        isDeletedOrEmptied(glyphDocumentId(id))
+                    )
+                        continue;
+                    seen.add(id);
+                    keptFromProtected.push(id);
+                }
+                for (let i = keptFromProtected.length - 1; i >= 0; i--) {
+                    preserved.push(keptFromProtected[i]!);
                 }
             }
             return preserved;

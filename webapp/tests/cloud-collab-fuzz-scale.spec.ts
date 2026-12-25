@@ -124,6 +124,13 @@ async function applyBrowserGlyphEdit(
             const w = window as any;
             const bridge = w.changeBridge;
             let lastHydrated: string[] = [];
+            const attemptTrace: Array<{
+                attempt: number;
+                blockers: number;
+                hydrated: number;
+                working: number;
+                held: number;
+            }> = [];
             if (
                 w.fontManager?.getSparseResidencyMode?.() === 'cloud' &&
                 typeof w.fontManager?.ensureSparseHydration === 'function'
@@ -143,7 +150,25 @@ async function applyBrowserGlyphEdit(
                         glyphNames: [name, ...blockers],
                         purpose: 'ui'
                     });
+                    attemptTrace.push({
+                        attempt,
+                        blockers: blockers.length,
+                        hydrated: lastHydrated.length,
+                        working:
+                            w.patchSyncEngine?.listSparseWorkingGlyphIds?.()
+                                ?.length ?? -1,
+                        held:
+                            w.patchSyncEngine?.listLiveGlyphDocumentIds?.()
+                                ?.length ?? -1
+                    });
                 }
+            }
+            const postBlockers: string[] =
+                w.patchSyncEngine?.listSparseWriteBlockers?.([name]) ?? [];
+            if (postBlockers.length > 0) {
+                throw new Error(
+                    `scale-fuzz: post-hydrate blockers remain for ${name} (mode=${w.fontManager?.getSparseResidencyMode?.()}, previewOnly=${w.cloudPlugin?._sparsePreviewOnly}, postBlockers=${postBlockers.length}:${postBlockers.slice(0, 8).join(',')}, attempts=${JSON.stringify(attemptTrace)})`
+                );
             }
             const font = w.currentFontModel;
             const glyph = font?.findGlyph?.(name);
