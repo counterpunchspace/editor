@@ -3164,6 +3164,13 @@ type BridgeBootstrapWindow = Window & {
         documentId: string;
         bytes: Uint8Array;
     }>;
+    __pendingCloudBridgePrehydratedGlyphs?: {
+        docHandle: number;
+        resultsByGlyphId: ReadonlyMap<
+            string,
+            import('./rust-doc-store').HydratedCloudGlyphBatchEntry
+        >;
+    };
     __pendingCloudBridgeBootstrapState?: Uint8Array;
     __pendingCloudBridgeBootstrapChangeLog?: ChangeLogEntry[];
     __pendingSparseSession?: boolean;
@@ -3224,9 +3231,12 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     window.changeBridge = bridge;
     const bridgeWin = window as BridgeBootstrapWindow;
     const bootstrapDocuments = bridgeWin.__pendingCloudBridgeBootstrapDocuments;
+    const bootstrapPrehydratedGlyphs =
+        bridgeWin.__pendingCloudBridgePrehydratedGlyphs;
     const bootstrapState = bridgeWin.__pendingCloudBridgeBootstrapState;
     const bootstrapChangeLog = bridgeWin.__pendingCloudBridgeBootstrapChangeLog;
     delete bridgeWin.__pendingCloudBridgeBootstrapDocuments;
+    delete bridgeWin.__pendingCloudBridgePrehydratedGlyphs;
     delete bridgeWin.__pendingCloudBridgeBootstrapState;
     delete bridgeWin.__pendingCloudBridgeBootstrapChangeLog;
     // Taken before anything can fail, like the bootstrap documents: a load
@@ -3576,7 +3586,12 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         // while the BroadcastChannel handshake completes.
         bridge.setFontJson(fontData);
         if (hasBootstrapDocuments)
-            bridge.applyDocumentSetState(bootstrapDocuments!);
+            bridge.applyDocumentSetState(
+                bootstrapDocuments!,
+                bootstrapPrehydratedGlyphs
+                    ? { prehydratedGlyphs: bootstrapPrehydratedGlyphs }
+                    : undefined
+            );
         else if (hasBootstrapState) bridge.applyFullState(bootstrapState!);
         if (!syncWindow && bootstrapChangeLog?.length)
             bridge.importChangeLog(bootstrapChangeLog);

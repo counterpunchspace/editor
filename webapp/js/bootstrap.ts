@@ -1,3 +1,4 @@
+import './wasm-early-preload'; // Must be line 1: start WASM fetch+compile before other modules evaluate
 import './wasm-init'; // Initialize WASM module
 import './tab-lifecycle';
 import './critical-error-handler';

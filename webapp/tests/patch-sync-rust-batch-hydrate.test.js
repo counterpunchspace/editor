@@ -3,7 +3,9 @@ import { PatchSyncEngine } from '../js/patch-sync-engine';
 import {
     getRustDocBackend,
     openRustDoc,
-    closeRustDoc
+    closeRustDoc,
+    createRustDocRootView,
+    hydrateCloudGlyphsBatchInRust
 } from '../js/rust-doc-store';
 
 function makeFontJson(glyphCount) {
@@ -82,9 +84,7 @@ describe('CT-4: PatchSyncEngine Rust batch hydrate filters tombstones, merges du
             for (let i = 0; i < 36; i++) {
                 yCatalog.set(
                     `id-g${i}`,
-                    i === 0
-                        ? { name: 'g0', deleted: true }
-                        : { name: `g${i}` }
+                    i === 0 ? { name: 'g0', deleted: true } : { name: `g${i}` }
                 );
             }
 
@@ -96,7 +96,11 @@ describe('CT-4: PatchSyncEngine Rust batch hydrate filters tombstones, merges du
             );
             const g3Doc = new Y.Doc({ gc: true });
             Y.applyUpdate(g3Doc, g3Base.bytes);
-            g3Doc.getMap('glyph').get('layers').get('layer-3').set('width', 777);
+            g3Doc
+                .getMap('glyph')
+                .get('layers')
+                .get('layer-3')
+                .set('width', 777);
             const g3DeltaBytes = Y.encodeStateAsUpdate(g3Doc);
             g3Doc.destroy();
 
@@ -160,6 +164,78 @@ describe('CT-4: PatchSyncEngine Rust batch hydrate filters tombstones, merges du
             source.destroy();
             target.destroy();
             closeRustDoc(docHandle);
+        }
+    });
+
+    test('adopts prehydrated RustDoc glyphs without re-calling ydoc_hydrate_cloud_glyphs_batch or wiping glyphs', () => {
+        const source = new PatchSyncEngine('src-prehydrate');
+        const target = new PatchSyncEngine('dst-prehydrate');
+        const coreJson = makeFontJson(0);
+        const fontJson = makeFontJson(12);
+        source.initFromJson(fontJson);
+        const allShards = source.encodeDocumentSet();
+        const glyphShards = allShards.filter((s) =>
+            s.documentId.startsWith('glyph:')
+        );
+        coreJson.glyphOrder = fontJson.glyphOrder;
+
+        const prehydratedHandle = openRustDoc(coreJson);
+        const backend = getRustDocBackend();
+        const batchSpy = jest.spyOn(backend, 'ydoc_hydrate_cloud_glyphs_batch');
+
+        try {
+            // Stream two lanes directly into prehydratedHandle (simulating /pack onBatchReady).
+            const lane1 = glyphShards.slice(0, 6).map((s) => ({
+                glyphId: s.documentId.slice('glyph:'.length),
+                bytes: s.bytes
+            }));
+            const lane2 = glyphShards.slice(6).map((s) => ({
+                glyphId: s.documentId.slice('glyph:'.length),
+                bytes: s.bytes
+            }));
+            const results1 = hydrateCloudGlyphsBatchInRust(
+                prehydratedHandle,
+                lane1
+            );
+            const results2 = hydrateCloudGlyphsBatchInRust(
+                prehydratedHandle,
+                lane2
+            );
+            expect(results1).toHaveLength(6);
+            expect(results2).toHaveLength(6);
+
+            const resultsByGlyphId = new Map();
+            for (const entry of [...results1, ...results2]) {
+                resultsByGlyphId.set(entry.glyphId, entry);
+            }
+
+            batchSpy.mockClear();
+
+            // Attach the prehydrated RustDoc root view and adopt it in applyDocumentSetState.
+            target.setFontJson(createRustDocRootView(prehydratedHandle));
+            target.applyDocumentSetState(allShards, {
+                prehydratedGlyphs: {
+                    docHandle: prehydratedHandle,
+                    resultsByGlyphId
+                }
+            });
+
+            // Zero redundant Rust batch calls during applyDocumentSetState.
+            expect(batchSpy).not.toHaveBeenCalled();
+
+            // All 12 glyphs remain intact in RustDoc with their decoded widths and names.
+            const docView = target.getDocView();
+            expect(docView.glyphs).toHaveLength(12);
+            expect(docView.glyphs[0].name).toBe('g0');
+            expect(docView.glyphs[0].layers[0].width).toBe(500);
+            expect(docView.glyphs[11].name).toBe('g11');
+            expect(docView.glyphs[11].layers[0].width).toBe(511);
+            expect(target._glyphIdByName.get('g5')).toBe('id-g5');
+        } finally {
+            batchSpy.mockRestore();
+            source.destroy();
+            target.destroy();
+            closeRustDoc(prehydratedHandle);
         }
     });
 });

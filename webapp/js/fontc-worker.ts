@@ -979,7 +979,10 @@ async function initializeWasm(
             );
         }
 
+        const workerInitStartMs = performance.now();
+        let initPath = 'cold-fetch';
         if (sharedInit?.module && sharedInit?.memory) {
+            initPath = 'shared-module+memory';
             await init({
                 module_or_path: sharedInit.module,
                 memory: sharedInit.memory
@@ -988,15 +991,20 @@ async function initializeWasm(
                 set_shared_memory_unified_mode(true);
             }
         } else if (sharedInit?.memory) {
+            initPath = 'shared-memory-only';
             await init({ memory: sharedInit.memory });
             if (typeof set_shared_memory_unified_mode === 'function') {
                 set_shared_memory_unified_mode(true);
             }
         } else if (sharedInit?.module) {
+            initPath = 'shared-module-only';
             await init({ module_or_path: sharedInit.module });
         } else {
             await init();
         }
+        console.log(
+            `[WASM] fontc-worker initialized in ${(performance.now() - workerInitStartMs).toFixed(1)}ms (path=${initPath})`
+        );
 
         // NOTE: initThreadPool causes Memory cloning errors in some browsers (Brave, etc.)
         // Skip it - fontc will run single-threaded but still works

@@ -8,6 +8,12 @@
 
 import { Logger } from './logger';
 import { registerRustDocBackend, type RustDocBackend } from './rust-doc-store';
+import {
+    compileWasmModule,
+    getPreloadedWasmModulePromise,
+    getWasmPreloadStartMs
+} from './wasm-early-preload';
+import { getBabelfontWasmUrl } from './wasm-url';
 import init, * as wasmBindings from '../wasm-dist/babelfont_fontc_web';
 const {
     harfrust_create_font,
@@ -519,19 +525,55 @@ export async function ensureRustKernelReady(
     const promise = (async () => {
         try {
             const t0 = performance.now();
-            const exports = wasmUrl
-                ? await init({ module_or_path: wasmUrl })
-                : await init();
+            let compiledModule: WebAssembly.Module | null = null;
+            let usedPreload = false;
+            const resolvedUrl = wasmUrl ?? getBabelfontWasmUrl();
+            if (!wasmUrl) {
+                const preloaded = getPreloadedWasmModulePromise();
+                if (preloaded) {
+                    try {
+                        compiledModule = await preloaded;
+                        usedPreload = true;
+                    } catch {
+                        compiledModule = null;
+                    }
+                }
+            }
+            if (
+                !compiledModule &&
+                resolvedUrl &&
+                typeof fetch === 'function' &&
+                typeof WebAssembly !== 'undefined' &&
+                typeof WebAssembly.compile === 'function'
+            ) {
+                try {
+                    compiledModule = await compileWasmModule(resolvedUrl);
+                } catch {
+                    compiledModule = null;
+                }
+            }
+            const exports = compiledModule
+                ? await init({ module_or_path: compiledModule })
+                : wasmUrl
+                  ? await init({ module_or_path: wasmUrl })
+                  : await init();
             registerRustDocBackend(wasmBindings as unknown as RustDocBackend);
             const memory =
                 exports && typeof exports === 'object' && 'memory' in exports
                     ? exports.memory
                     : null;
-            const instance = buildKernelInstance(null, memory);
+            const instance = buildKernelInstance(compiledModule, memory);
             kernelState = { kind: 'ready', instance };
-            console.log(
-                `Rust kernel ready in ${(performance.now() - t0).toFixed(1)}ms (sharedMemory=${instance.isSharedMemory})`
-            );
+            const preloadStart = getWasmPreloadStartMs();
+            const preloadInfo =
+                usedPreload && preloadStart !== null
+                    ? `, preloaded=true, sincePreload=${(performance.now() - preloadStart).toFixed(1)}ms`
+                    : ', preloaded=false';
+            const readyMsg = `[WASM] Rust kernel ready in ${(performance.now() - t0).toFixed(1)}ms (sharedMemory=${instance.isSharedMemory}, sharedModule=${instance.module !== null}${preloadInfo})`;
+            console.log(readyMsg);
+            if (instance.isSharedMemory || instance.module !== null) {
+                globalThis.console.log(readyMsg);
+            }
             return instance;
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);

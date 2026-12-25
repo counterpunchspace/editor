@@ -10,6 +10,7 @@ module.exports = {
         '\\.css$': '<rootDir>/tests/__mocks__/styleMock.js',
         // Mock WASM modules since they can't be loaded in Jest environment
         '^.+\\.wasm$': '<rootDir>/tests/__mocks__/wasmMock.js',
+        '(^|/)wasm-url(\\.ts)?$': '<rootDir>/tests/__mocks__/wasmUrlMock.js',
         '^../wasm-dist/babelfont_fontc_web$':
             '<rootDir>/tests/__mocks__/babelfontWasmMock.js',
         '^\\.\\.\/wasm-dist\/babelfont_fontc_web$':

@@ -13,7 +13,14 @@ import { fetchCloudDocumentStateWithLogId } from '../../cloud-adapter-bootstrap'
 import { beginLoadingCursor, endLoadingCursor } from '../../loading-cursor';
 import { readUrlState } from '../../url-state';
 import { ensureRustKernelReady } from '../../rust-kernel';
-import { isRustDocReady } from '../../rust-doc-store';
+import {
+    closeRustDoc,
+    createRustDocRootView,
+    hydrateCloudGlyphsBatchInRust,
+    isRustDocReady,
+    openRustDoc,
+    type HydratedCloudGlyphBatchEntry
+} from '../../rust-doc-store';
 import type * as Y from '../../rust-yrs';
 import { CloudAdapter } from '../../cloud-adapter';
 import type { FontModelReadyDetail } from '../../change-bridge-init';
@@ -128,6 +135,10 @@ function destroyPredecodedShardDocs(
 type CloudBootstrapWindow = Window & {
     __cloudOpenError?: string;
     __pendingCloudBridgeBootstrapDocuments?: PredecodedEncodedShard[];
+    __pendingCloudBridgePrehydratedGlyphs?: {
+        docHandle: number;
+        resultsByGlyphId: ReadonlyMap<string, HydratedCloudGlyphBatchEntry>;
+    };
     __skipCloudBridgeRebindMerge?: boolean;
     __pendingSparseSession?: boolean;
     __pendingSparseWorkingGlyphIds?: string[];
@@ -530,6 +541,27 @@ export const cloudPluginOpenMethods = {
         });
         let hydratedShards: PredecodedEncodedShard[] | null = null;
         let hydratedFontJson: Record<string, unknown> | null = null;
+        let prehydratedRustDocHandle: number | null = null;
+        let prehydratedBatchResults: Map<
+            string,
+            HydratedCloudGlyphBatchEntry
+        > | null = null;
+        let prehydratedHandleHandedOff = false;
+        const disposePrehydratedRustDoc = (): void => {
+            if (
+                prehydratedRustDocHandle !== null &&
+                !prehydratedHandleHandedOff
+            ) {
+                const handleToClose = prehydratedRustDocHandle;
+                prehydratedRustDocHandle = null;
+                prehydratedBatchResults = null;
+                try {
+                    closeRustDoc(handleToClose);
+                } catch {
+                    // Best-effort cleanup
+                }
+            }
+        };
         let openedFromShards = false;
         let sparseWorkingGlyphIds: string[] = [];
         let usedSparseHydration = options?.sparseHydration === true;
@@ -760,12 +792,31 @@ export const cloudPluginOpenMethods = {
                                 message: 'Loading font…'
                             });
                             const documentIds = catalogIds.map(glyphDocumentId);
-                            // Overlap per-lane log-id recording and shard-entry
-                            // assembly with remaining in-flight `/pack` lanes.
+                            let prehydratedLanes = 0;
+                            let prehydratedGlyphCount = 0;
+                            let prehydrateTotalMs = 0;
+                            let prehydrationFailed = false;
+                            if (catalogIds.length >= 8 && isRustDocReady()) {
+                                try {
+                                    prehydratedRustDocHandle =
+                                        openRustDoc(coreJson);
+                                    prehydratedBatchResults = new Map();
+                                } catch {
+                                    disposePrehydratedRustDoc();
+                                    prehydrationFailed = true;
+                                }
+                            }
+                            // Overlap per-lane log-id recording, shard-entry
+                            // assembly, and RustDoc glyph hydration with
+                            // remaining in-flight `/pack` lanes.
                             glyphBytes = await fetchGlyphs(
                                 documentIds,
                                 (batchResult) => {
                                     noteHydratedLogIds(batchResult);
+                                    const laneGlyphs: Array<{
+                                        glyphId: string;
+                                        bytes: Uint8Array;
+                                    }> = [];
                                     for (const [
                                         documentId,
                                         bytes
@@ -775,6 +826,66 @@ export const cloudPluginOpenMethods = {
                                                 documentId,
                                                 bytes
                                             });
+                                            if (
+                                                prehydratedRustDocHandle !==
+                                                    null &&
+                                                !prehydrationFailed &&
+                                                documentId.startsWith('glyph:')
+                                            ) {
+                                                laneGlyphs.push({
+                                                    glyphId: documentId.slice(
+                                                        'glyph:'.length
+                                                    ),
+                                                    bytes
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if (
+                                        prehydratedRustDocHandle !== null &&
+                                        !prehydrationFailed &&
+                                        laneGlyphs.length > 0
+                                    ) {
+                                        try {
+                                            const laneT0 =
+                                                typeof performance !==
+                                                'undefined'
+                                                    ? performance.now()
+                                                    : 0;
+                                            const results =
+                                                hydrateCloudGlyphsBatchInRust(
+                                                    prehydratedRustDocHandle,
+                                                    laneGlyphs
+                                                );
+                                            if (
+                                                results &&
+                                                results.length ===
+                                                    laneGlyphs.length
+                                            ) {
+                                                for (const entry of results) {
+                                                    prehydratedBatchResults!.set(
+                                                        entry.glyphId,
+                                                        entry
+                                                    );
+                                                }
+                                                prehydratedLanes++;
+                                                prehydratedGlyphCount +=
+                                                    results.length;
+                                                if (
+                                                    typeof performance !==
+                                                    'undefined'
+                                                ) {
+                                                    prehydrateTotalMs +=
+                                                        performance.now() -
+                                                        laneT0;
+                                                }
+                                            } else {
+                                                prehydrationFailed = true;
+                                                disposePrehydratedRustDoc();
+                                            }
+                                        } catch {
+                                            prehydrationFailed = true;
+                                            disposePrehydratedRustDoc();
                                         }
                                     }
                                 }
@@ -788,9 +899,18 @@ export const cloudPluginOpenMethods = {
                                     `Published glyph shards not found: ${missingPublished.join(', ')}`
                                 );
                             }
+                            if (
+                                prehydratedRustDocHandle !== null &&
+                                prehydratedGlyphCount > 0 &&
+                                typeof window !== 'undefined'
+                            ) {
+                                globalThis.console.log(
+                                    `[WASM] streamed ${prehydratedGlyphCount} glyphs across ${prehydratedLanes} /pack lanes into RustDoc in ${prehydrateTotalMs.toFixed(1)}ms`
+                                );
+                            }
                             // Full open skips decoding all glyph shards into
                             // the throwaway CloudDocumentSet: bridge.applyDocumentSetState
-                            // decodes them once directly into the live model.
+                            // adopts the pre-hydrated RustDoc (or decodes once if fallback).
                         } else {
                             const { seedIds, layoutIds } =
                                 resolveHydrationSeeds({
@@ -827,12 +947,16 @@ export const cloudPluginOpenMethods = {
                                 }
                             }
                         }
-                        // Both full open and sparse open pass `coreJson` into
-                        // `fontLoaded`: `bridge.applyDocumentSetState` decodes
-                        // the fetched glyph shards once directly into RustDoc
-                        // via `ydoc_hydrate_cloud_glyphs_batch`, avoiding a
-                        // redundant JS JSON serialization + re-parse pass.
-                        hydratedFontJson = coreJson;
+                        // Full opens that streamed `/pack` lanes directly into
+                        // RustDoc hand over its root view; sparse/fallback opens
+                        // pass `coreJson` so `bridge.applyDocumentSetState`
+                        // decodes once directly into RustDoc.
+                        hydratedFontJson =
+                            prehydratedRustDocHandle !== null
+                                ? createRustDocRootView<
+                                      Record<string, unknown>
+                                  >(prehydratedRustDocHandle)
+                                : coreJson;
                         const structuralSha256ById = new Map<
                             string,
                             string | undefined
@@ -895,10 +1019,12 @@ export const cloudPluginOpenMethods = {
                             documentSet.layoutDocs.clear();
                         } else {
                             documentSet.destroy();
+                            disposePrehydratedRustDoc();
                         }
                         hydrator.disconnect();
                     }
                     if (isSuperseded()) {
+                        disposePrehydratedRustDoc();
                         destroyPredecodedShardDocs(hydratedShards);
                         return;
                     }
@@ -923,6 +1049,7 @@ export const cloudPluginOpenMethods = {
                         })
                     );
                     if (isSuperseded()) {
+                        disposePrehydratedRustDoc();
                         destroyPredecodedShardDocs(openedShards);
                         return;
                     }
@@ -935,6 +1062,7 @@ export const cloudPluginOpenMethods = {
                         try {
                             validateCloudExportForFontOpen(hydratedFontJson);
                         } catch (error) {
+                            disposePrehydratedRustDoc();
                             destroyPredecodedShardDocs(openedShards);
                             throw error;
                         }
@@ -949,6 +1077,20 @@ export const cloudPluginOpenMethods = {
                         const bootstrapWin = window as CloudBootstrapWindow;
                         bootstrapWin.__pendingCloudBridgeBootstrapDocuments =
                             openedShards;
+                        const pendingPrehydratedGlyphs =
+                            prehydratedRustDocHandle !== null &&
+                            prehydratedBatchResults
+                                ? {
+                                      docHandle: prehydratedRustDocHandle,
+                                      resultsByGlyphId: prehydratedBatchResults
+                                  }
+                                : undefined;
+                        if (pendingPrehydratedGlyphs) {
+                            bootstrapWin.__pendingCloudBridgePrehydratedGlyphs =
+                                pendingPrehydratedGlyphs;
+                        } else {
+                            delete bootstrapWin.__pendingCloudBridgePrehydratedGlyphs;
+                        }
                         bootstrapWin.__skipCloudBridgeRebindMerge = true;
 
                         this._activeAssetId = assetId;
@@ -959,6 +1101,22 @@ export const cloudPluginOpenMethods = {
                         }
                         const clearPendingBootstrapGlobals = (): void => {
                             destroyPredecodedShardDocs(openedShards);
+                            if (
+                                pendingPrehydratedGlyphs &&
+                                bootstrapWin.__pendingCloudBridgePrehydratedGlyphs ===
+                                    pendingPrehydratedGlyphs
+                            ) {
+                                delete bootstrapWin.__pendingCloudBridgePrehydratedGlyphs;
+                                const liveFontHandle =
+                                    window.fontManager?.currentFont?.fontModel
+                                        ?.docHandle;
+                                if (
+                                    liveFontHandle !==
+                                    pendingPrehydratedGlyphs.docHandle
+                                ) {
+                                    disposePrehydratedRustDoc();
+                                }
+                            }
                             if (
                                 bootstrapWin.__pendingCloudBridgeBootstrapDocuments &&
                                 bootstrapWin.__pendingCloudBridgeBootstrapDocuments !==
@@ -1043,6 +1201,7 @@ export const cloudPluginOpenMethods = {
                                         return;
                                     }
                                     modelReadySeen = true;
+                                    prehydratedHandleHandedOff = true;
                                     detachBootstrapListener();
                                     if (
                                         this._activeAssetId !== assetId ||
@@ -1199,6 +1358,7 @@ export const cloudPluginOpenMethods = {
                 }
             });
         } catch (error) {
+            disposePrehydratedRustDoc();
             throw error instanceof Error ? error : new Error(String(error));
         } finally {
             hydrator.disconnect();

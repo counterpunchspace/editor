@@ -615,6 +615,13 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
             const freshContext = await createOwnerContext();
             const freshPage = await freshContext.newPage();
             const freshErrors = await collectPageErrors(freshPage);
+            const freshWasmLogs: string[] = [];
+            freshPage.on('console', (msg) => {
+                const text = msg.text();
+                if (text.includes('[WASM]') || text.includes('fontc-worker')) {
+                    freshWasmLogs.push(text);
+                }
+            });
             const freshMark = markOpenTraffic(...roomTraffic);
             const fullHydrateStartMs = Date.now();
             await gotoEditorPage(
@@ -623,13 +630,34 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
                     `${LOCAL_EDITOR_ORIGIN}/?file=${encodeURIComponent(`cloud:///${assetId}`)}`
                 )
             );
+            const afterGotoMs = Date.now();
             await waitForCanvasReady(freshPage);
+            const afterCanvasMs = Date.now();
             await waitForFontLoaded(freshPage);
+            const afterFontMs = Date.now();
             await waitForOpenSessionReady(freshPage, assetId);
+            const afterSessionMs = Date.now();
             await waitForBridgeReady(freshPage);
+            const afterBridgeMs = Date.now();
             await waitForCloudLiveIdle(freshPage, 60000);
-            const fustatHydrateFullMs = Date.now() - fullHydrateStartMs;
-            record(`fustatHydrateFullMs=${fustatHydrateFullMs}ms`);
+            const afterLiveIdleMs = Date.now();
+            const fustatHydrateFullMs = afterLiveIdleMs - fullHydrateStartMs;
+            const fustatHydrateFullPhases = {
+                gotoMs: afterGotoMs - fullHydrateStartMs,
+                canvasMs: afterCanvasMs - afterGotoMs,
+                fontMs: afterFontMs - afterCanvasMs,
+                sessionMs: afterSessionMs - afterFontMs,
+                bridgeMs: afterBridgeMs - afterSessionMs,
+                liveIdleMs: afterLiveIdleMs - afterBridgeMs
+            };
+            record(
+                `fustatHydrateFullMs=${fustatHydrateFullMs}ms fustatHydrateFullPhases=${JSON.stringify(fustatHydrateFullPhases)}`
+            );
+            if (freshWasmLogs.length > 0) {
+                record(
+                    `fustatHydrateFullWasmLogs=${JSON.stringify(freshWasmLogs)}`
+                );
+            }
 
             await assertNoSilentBailouts(freshPage, {
                 label: 'scale: fresh full open after compaction',

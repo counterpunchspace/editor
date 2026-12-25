@@ -155,6 +155,7 @@ import {
     getRustDocPath,
     getRustGlyphLayerCount,
     hydrateCloudGlyphsBatchInRust,
+    type HydratedCloudGlyphBatchEntry,
     hydrateLocalGlyphsBatchInRust,
     hydrateLocalGlyphsFromSharedWorkerInRust,
     invalidateGlyphReadWindowEntry,
@@ -7369,9 +7370,20 @@ export class PatchSyncEngine {
         const doc = this._docForId(documentId);
         return doc ? (this._documentCheckpoints.get(doc) ?? null) : null;
     }
-    applyDocumentSetState(shards: EncodedShard[]): void {
+    applyDocumentSetState(
+        shards: EncodedShard[],
+        options?: {
+            prehydratedGlyphs?: {
+                docHandle: number;
+                resultsByGlyphId: ReadonlyMap<
+                    string,
+                    HydratedCloudGlyphBatchEntry
+                >;
+            };
+        }
+    ): void {
         this._withGlyphModelRebuild('snapshot', null, () =>
-            this._applyDocumentSetState(shards)
+            this._applyDocumentSetState(shards, options)
         );
     }
     private _applyEncodedShards(
@@ -7411,7 +7423,18 @@ export class PatchSyncEngine {
             );
         }
     }
-    private _applyDocumentSetState(shards: EncodedShard[]): void {
+    private _applyDocumentSetState(
+        shards: EncodedShard[],
+        options?: {
+            prehydratedGlyphs?: {
+                docHandle: number;
+                resultsByGlyphId: ReadonlyMap<
+                    string,
+                    HydratedCloudGlyphBatchEntry
+                >;
+            };
+        }
+    ): void {
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
@@ -7448,6 +7471,13 @@ export class PatchSyncEngine {
                 }
             }
 
+            const prehydrated =
+                options?.prehydratedGlyphs &&
+                options.prehydratedGlyphs.docHandle === this._docHandle &&
+                otherGlyphShards.length === 0
+                    ? options.prehydratedGlyphs
+                    : null;
+
             let usedRustBatch = false;
             if (
                 freshGlyphShards.length >= 8 &&
@@ -7465,7 +7495,11 @@ export class PatchSyncEngine {
                                 { cacheFreshGlyphBytes: true }
                             );
                             this._rebuildGlyphNameIndexFromDocs(true);
-                            this._rehydrateEntireFontJsonFromYDoc();
+                            if (prehydrated) {
+                                this._rehydrateNonGlyphTopLevelFromYDoc();
+                            } else {
+                                this._rehydrateEntireFontJsonFromYDoc();
+                            }
                         }
                         const liveCatalogRaw = this._readTopLevelJsonFromY(
                             CORE_GLYPH_CATALOG_KEY
@@ -7501,18 +7535,74 @@ export class PatchSyncEngine {
                             }
                             liveBatchShards.push(item);
                         }
-                        const batchResults =
-                            liveBatchShards.length > 0
-                                ? hydrateCloudGlyphsBatchInRust(
-                                      this._docHandle!,
-                                      liveBatchShards.map(
-                                          ({ glyphId, shard }) => ({
-                                              glyphId,
-                                              bytes: shard.bytes
-                                          })
-                                      )
-                                  )
-                                : [];
+                        let batchResults:
+                            HydratedCloudGlyphBatchEntry[] | null = null;
+                        if (liveBatchShards.length === 0) {
+                            batchResults = [];
+                        } else if (prehydrated) {
+                            const missingShards: Array<{
+                                index: number;
+                                glyphId: string;
+                                bytes: Uint8Array;
+                            }> = [];
+                            const merged: Array<
+                                HydratedCloudGlyphBatchEntry | undefined
+                            > = new Array(liveBatchShards.length);
+                            for (let i = 0; i < liveBatchShards.length; i++) {
+                                const item = liveBatchShards[i]!;
+                                const cached = prehydrated.resultsByGlyphId.get(
+                                    item.glyphId
+                                );
+                                if (cached) {
+                                    merged[i] = cached;
+                                } else {
+                                    missingShards.push({
+                                        index: i,
+                                        glyphId: item.glyphId,
+                                        bytes: item.shard.bytes
+                                    });
+                                }
+                            }
+                            if (missingShards.length === 0) {
+                                batchResults =
+                                    merged as HydratedCloudGlyphBatchEntry[];
+                            } else {
+                                const missingResults =
+                                    hydrateCloudGlyphsBatchInRust(
+                                        this._docHandle!,
+                                        missingShards.map(
+                                            ({ glyphId, bytes }) => ({
+                                                glyphId,
+                                                bytes
+                                            })
+                                        )
+                                    );
+                                if (
+                                    missingResults &&
+                                    missingResults.length ===
+                                        missingShards.length
+                                ) {
+                                    for (
+                                        let j = 0;
+                                        j < missingShards.length;
+                                        j++
+                                    ) {
+                                        merged[missingShards[j]!.index] =
+                                            missingResults[j]!;
+                                    }
+                                    batchResults =
+                                        merged as HydratedCloudGlyphBatchEntry[];
+                                }
+                            }
+                        } else {
+                            batchResults = hydrateCloudGlyphsBatchInRust(
+                                this._docHandle!,
+                                liveBatchShards.map(({ glyphId, shard }) => ({
+                                    glyphId,
+                                    bytes: shard.bytes
+                                }))
+                            );
+                        }
                         if (
                             batchResults &&
                             batchResults.length === liveBatchShards.length
@@ -14950,10 +15040,7 @@ export class PatchSyncEngine {
      * Rehydrate every top-level font key and glyph snapshot from the current
      * Y.Doc after an explicit full-state bootstrap or rebaseline.
      */
-    private _rehydrateEntireFontJsonFromYDoc(options?: {
-        mergeExistingGlyphs?: boolean;
-        preserveDormantExisting?: boolean;
-    }): void {
+    private _rehydrateNonGlyphTopLevelFromYDoc(): void {
         if (!this._docView()) return;
         this._invalidateFontJsonGlyphIndex();
         const fontRecord = this._docView() as Record<string, unknown>;
@@ -14969,6 +15056,13 @@ export class PatchSyncEngine {
             if (key === CORE_CODEPOINT_INDEX_KEY && this.roomLayout) continue;
             if (!nextTopLevelKeys.has(key)) delete fontRecord[key];
         }
+    }
+    private _rehydrateEntireFontJsonFromYDoc(options?: {
+        mergeExistingGlyphs?: boolean;
+        preserveDormantExisting?: boolean;
+    }): void {
+        if (!this._docView()) return;
+        this._rehydrateNonGlyphTopLevelFromYDoc();
         const preserveDormantExisting =
             options?.preserveDormantExisting === true;
         if (!preserveDormantExisting) {
