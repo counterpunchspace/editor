@@ -51806,13 +51806,68 @@ test.describe('cloud collaboration fuzz', () => {
             trafficNames.set(freshPage, 'fresh');
             await openEditor(freshPage);
             await loadCatalogGlyphs(freshPage);
-            await expect
-                .poll(async () => flatten(await readFuzzSnapshot(freshPage)), {
-                    timeout: 90000,
-                    message: 'a new owner window loads what the windows show',
-                    intervals: [25, 50, 100, 200]
-                })
-                .toEqual(flatten(snapshot));
+            try {
+                await expect
+                    .poll(
+                        async () => flatten(await readFuzzSnapshot(freshPage)),
+                        {
+                            timeout: 90000,
+                            message:
+                                'a new owner window loads what the windows show',
+                            intervals: [25, 50, 100, 200]
+                        }
+                    )
+                    .toEqual(flatten(snapshot));
+            } catch (freshErr) {
+                const featDiag = await freshPage
+                    .evaluate(() => {
+                        const b = (window as any).patchSyncEngine;
+                        const cp = (window as any).cloudPlugin;
+                        const fDoc = b?._layoutDocs?.get?.('features');
+                        const fMap = fDoc?.getMap?.('font');
+                        const fAdapter =
+                            cp?._liveSession?._adapters?.get?.('features');
+                        const encoded = fDoc
+                            ? b?.encodeDocumentState?.('features')
+                            : null;
+                        return {
+                            hasLayoutDoc: !!fDoc,
+                            bytes: encoded?.byteLength ?? -1,
+                            hexHead: encoded
+                                ? Array.from(
+                                      (encoded as Uint8Array).slice(0, 24)
+                                  )
+                                      .map((v) =>
+                                          v.toString(16).padStart(2, '0')
+                                      )
+                                      .join('')
+                                : null,
+                            hasKey: fMap?.has?.('features') ?? null,
+                            rootKeys: fMap ? [...fMap.keys()] : null,
+                            modelFeat:
+                                (window as any).currentFontModel?.features
+                                    ?.features?.length ?? null,
+                            adapter: fAdapter
+                                ? {
+                                      state: fAdapter._wsState,
+                                      synced: fAdapter.synced,
+                                      logId: fAdapter._appliedLogId,
+                                      cpLogId: fAdapter._checkpointLogId,
+                                      cpSha:
+                                          fAdapter._checkpointSha256?.slice?.(
+                                              0,
+                                              16
+                                          ) ?? null
+                                  }
+                                : null
+                        };
+                    })
+                    .catch((e) => ({ evalError: String(e) }));
+                console.log(
+                    `[fuzz] freshPage features diag: ${JSON.stringify(featDiag)}`
+                );
+                throw freshErr;
+            }
             // FS-7: fuse freshPage state-machine check into readCompiledOutlines
             // and run in parallel with mainCompiled.
             const [freshCompiled, mainCompiled] = await Promise.all([
