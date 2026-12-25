@@ -316,6 +316,7 @@ type ProxyCacheEntry = {
 };
 
 type SharedRustDocRuntimeState = {
+    backend: RustDocBackend | null;
     docLifetimeTokens: Map<number, WeakRef<object>>;
     plainObjectToHandle: WeakMap<object, number>;
     docProxyCaches: Map<number, Map<string, ProxyCacheEntry>>;
@@ -337,10 +338,25 @@ type SharedRustDocRuntimeState = {
 const RUST_DOC_STATE_GLOBAL = Symbol.for('counterpunch.rustDocRuntimeState');
 
 function getSharedRustDocState(): SharedRustDocRuntimeState {
+    // In Node/Jest, `jest.resetModules()` reloads `wasm-dist-node` into a fresh
+    // WASM linear memory whose `DOC_STORE` handle IDs restart at 1. Bind the
+    // shared runtime state to the active Node backend instance so stale caches
+    // and FinalizationRegistry callbacks from an earlier module realm never
+    // collide with or close handles in the new WASM store.
+    let nodeBackend: RustDocBackend | null = null;
+    if (isNodeRuntime()) {
+        try {
+            nodeBackend = getRustDocBackend();
+        } catch {
+            nodeBackend = null;
+        }
+    }
     const g = globalThis as Record<symbol, unknown>;
     const existing = g[RUST_DOC_STATE_GLOBAL] as
         SharedRustDocRuntimeState | undefined;
-    if (existing) return existing;
+    if (existing && (!nodeBackend || existing.backend === nodeBackend)) {
+        return existing;
+    }
 
     const docLifetimeTokens = new Map<number, WeakRef<object>>();
     const plainObjectToHandle = new WeakMap<object, number>();
@@ -402,6 +418,7 @@ function getSharedRustDocState(): SharedRustDocRuntimeState {
             : null;
 
     const state: SharedRustDocRuntimeState = {
+        backend: nodeBackend,
         docLifetimeTokens,
         plainObjectToHandle,
         docProxyCaches,

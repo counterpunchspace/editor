@@ -970,6 +970,9 @@ export type CloudSaveSeedCapture = {
     changeVersion?: number;
     coreStateVector?: Uint8Array | null;
     deferredNormalization?: boolean;
+    normalizedNonGlyphOnly?: boolean;
+    postNormalizationChangeVersion?: number;
+    postNormalizationCoreStateVector?: Uint8Array | null;
 };
 
 export function estimateCloudTransferTimeoutMs(
@@ -1067,7 +1070,7 @@ export function encodeCoreDocStateVector(
     return sv && sv.byteLength > 0 ? sv : null;
 }
 
-function sameOptionalBytes(
+export function sameOptionalBytes(
     a: Uint8Array | null | undefined,
     b: Uint8Array | null | undefined
 ): boolean {
@@ -1191,6 +1194,81 @@ export async function recaptureCloudSaveSeedAfterDisconnect(
         sameOptionalBytes(capture.coreStateVector, currentCoreStateVector)
     ) {
         return { seed: capture, changedShards: [] };
+    }
+    // When deferred normalization ran on an otherwise untouched bridge (no
+    // edits during Pass 1) and no edits landed after normalization, only
+    // non-glyph shards (`font-core`, `font-deps`, layout docs) could possibly
+    // have changed — avoid re-encoding 1,000+ untouched glyph shards.
+    if (
+        bridge === capture.bridge &&
+        capture.normalizedNonGlyphOnly === true &&
+        typeof capture.postNormalizationChangeVersion === 'number' &&
+        currentChangeVersion === capture.postNormalizationChangeVersion &&
+        sameOptionalBytes(
+            capture.postNormalizationCoreStateVector,
+            currentCoreStateVector
+        ) &&
+        typeof bridge.encodeNonGlyphShardsForSeed === 'function'
+    ) {
+        const latestNonGlyphShards =
+            bridge.encodeNonGlyphShardsForSeed({ copyBytes: false }) ?? [];
+        if (latestNonGlyphShards.length > 0) {
+            const latestNonGlyphIds = new Set(
+                latestNonGlyphShards.map((shard) => shard.documentId)
+            );
+            const previousNonGlyphCount = capture.shards.reduce(
+                (count, shard) =>
+                    glyphIdFromDocumentId(shard.documentId) === null
+                        ? count + 1
+                        : count,
+                0
+            );
+            const allPreviousNonGlyphPresent = capture.shards.every(
+                (shard) =>
+                    glyphIdFromDocumentId(shard.documentId) !== null ||
+                    latestNonGlyphIds.has(shard.documentId)
+            );
+            if (
+                allPreviousNonGlyphPresent &&
+                previousNonGlyphCount <= latestNonGlyphShards.length
+            ) {
+                const changedNonGlyphShards = findChangedCloudSaveSeedShards(
+                    capture.shards,
+                    latestNonGlyphShards
+                );
+                if (
+                    changedNonGlyphShards.length === 0 &&
+                    latestNonGlyphShards.length === previousNonGlyphCount
+                ) {
+                    return { seed: capture, changedShards: [] };
+                }
+                const mergedShards: EncodedShard[] = [
+                    ...latestNonGlyphShards,
+                    ...capture.shards.filter(
+                        (shard) =>
+                            glyphIdFromDocumentId(shard.documentId) !== null
+                    )
+                ];
+                assertEncodableDocumentSet(mergedShards);
+                const snapshot = getCloudFontJsonFromBridge(bridge);
+                const fontJson = snapshot ?? capture.fontJson;
+                return {
+                    seed: {
+                        ...capture,
+                        bridge,
+                        fontJson,
+                        shards: mergedShards,
+                        glyphCount: listGlyphRecords(fontJson).length,
+                        byteLength: encodedShardByteLength(mergedShards),
+                        changeVersion: currentChangeVersion,
+                        coreStateVector: currentCoreStateVector,
+                        deferredNormalization: false,
+                        normalizedNonGlyphOnly: false
+                    },
+                    changedShards: changedNonGlyphShards
+                };
+            }
+        }
     }
     const latestShards =
         typeof bridge.encodeDocumentSetForSeed === 'function'

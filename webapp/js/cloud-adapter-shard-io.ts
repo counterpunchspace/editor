@@ -526,6 +526,29 @@ export interface CloudAdapterShardIoHost {
     ): Promise<Map<string, Uint8Array>>;
 }
 
+const SAVE_GRANT_EXPIRY_MARGIN_MS = 5_000;
+
+function isSaveGrantFresh(grant: unknown, now = Date.now()): boolean {
+    if (!grant || typeof grant !== 'object' || Array.isArray(grant)) {
+        return false;
+    }
+    const record = grant as Record<string, unknown>;
+    const expiresAt =
+        typeof record.expiresAt === 'number'
+            ? record.expiresAt
+            : typeof record.exp === 'number'
+              ? record.exp
+              : null;
+    if (
+        expiresAt !== null &&
+        (!Number.isFinite(expiresAt) ||
+            expiresAt <= now + SAVE_GRANT_EXPIRY_MARGIN_MS)
+    ) {
+        return false;
+    }
+    return true;
+}
+
 export const cloudAdapterShardIoMethods = {
     setSaveGrant(
         this: CloudAdapterShardIoHost,
@@ -540,8 +563,13 @@ export const cloudAdapterShardIoMethods = {
         glyphCount: number,
         signal?: AbortSignal
     ): Promise<void> {
+        if (this._saveGrant && !isSaveGrantFresh(this._saveGrant)) {
+            this._saveGrant = null;
+            this._saveGrantGlyphCount = undefined;
+        }
         if (
             (this._saveGrant &&
+                isSaveGrantFresh(this._saveGrant) &&
                 (this._saveGrantGlyphCount === undefined ||
                     this._saveGrantGlyphCount >= glyphCount)) ||
             !this._assetId ||
@@ -838,7 +866,7 @@ export const cloudAdapterShardIoMethods = {
             `seed-${Date.now()}-${Math.random().toString(16).slice(2)}`;
         let idempotencyKey = makeIdempotencyKey();
         let idempotencyRemainingCount = state.remaining.length;
-        const saveGrantHeader = this._saveGrant
+        const saveGrantHeader = isSaveGrantFresh(this._saveGrant)
             ? JSON.stringify(this._saveGrant)
             : null;
         return runPackAttempts({
@@ -862,7 +890,7 @@ export const cloudAdapterShardIoMethods = {
                 this._noteTransferActivity('sending');
                 const remainingFrames: Uint8Array[] = [];
                 const assemblyStartedAt = performance.now();
-                const HASH_CHUNK_SIZE = 64;
+                const HASH_CHUNK_SIZE = 256;
                 for (
                     let chunkStart = 0;
                     chunkStart < state.remaining.length;

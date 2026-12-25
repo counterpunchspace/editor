@@ -2440,12 +2440,11 @@ export class GlyphOverviewView {
         }
         const buildVirtualizedOnly =
             totalGlyphs >= this.linesVirtualizationThreshold;
-        // Large fonts: build the initial interaction-ready chunk synchronously
-        // in one batch (avoiding 6+ setTimeout+rAF layout-thrashing round-trips
-        // on ~1,000-glyph fonts), then stream any remaining tiles in background
-        // chunks for very large (CJK) fonts.
-        const initialVisibleTarget =
-            totalGlyphs <= 1500 ? totalGlyphs : Math.min(totalGlyphs, 720);
+        // Large fonts: build only the first interaction-ready chunk (240 tiles,
+        // ~3–4 full viewports) synchronously so virtualized fonts (~1,000+
+        // glyphs) never create 1,000+ DOM nodes on the initial frame, then
+        // stream remaining tiles in background chunks.
+        const initialVisibleTarget = Math.min(totalGlyphs, 240);
         let initialChunkReady = false;
         const buildChunk = (startIndex: number) => {
             if (!this.container || currentBuildRunId !== this.tileBuildRunId)

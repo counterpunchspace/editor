@@ -708,6 +708,7 @@ export type KeyboardPreviewCommitState =
 export type OutlineInteractionKind =
     | 'idle'
     | 'dragging-point'
+    | 'sliding-point'
     | 'dragging-component'
     | 'dragging-anchor'
     | 'dragging-sidebearing'
@@ -717,6 +718,46 @@ export type OutlineInteractionKind =
     | 'marquee-selecting';
 
 export type OutlineInteractionState = { kind: OutlineInteractionKind };
+
+export type OutlineDragType =
+    | 'anchor'
+    | 'point'
+    | 'slide-point'
+    | 'component'
+    | 'transform'
+    | 'sidebearing'
+    | 'guide'
+    | 'transient-anchor';
+
+const DRAG_TYPE_TO_INTERACTION_KIND: Record<
+    OutlineDragType,
+    Exclude<OutlineInteractionKind, 'idle' | 'marquee-selecting'>
+> = {
+    'point': 'dragging-point',
+    'slide-point': 'sliding-point',
+    'component': 'dragging-component',
+    'anchor': 'dragging-anchor',
+    'sidebearing': 'dragging-sidebearing',
+    'guide': 'dragging-guide',
+    'transient-anchor': 'dragging-transient-anchor',
+    'transform': 'resizing-selection'
+};
+
+const INTERACTION_KIND_TO_DRAG_TYPE: Record<
+    OutlineInteractionKind,
+    OutlineDragType | null
+> = {
+    'idle': null,
+    'dragging-point': 'point',
+    'sliding-point': 'slide-point',
+    'dragging-component': 'component',
+    'dragging-anchor': 'anchor',
+    'dragging-sidebearing': 'sidebearing',
+    'dragging-guide': 'guide',
+    'dragging-transient-anchor': 'transient-anchor',
+    'resizing-selection': 'transform',
+    'marquee-selecting': null
+};
 
 export type PenDrawHandleDrag = {
     session: ActivePathDrawingSession;
@@ -932,6 +973,71 @@ function isSidebearingSessionDataEmpty(
         data.recomposeTargets.length === 0 &&
         data.widthGlyphNames.size === 0 &&
         data.pendingCommitSync === null
+    );
+}
+
+const EMPTY_READONLY_STRING_SET: ReadonlySet<string> = Object.freeze(
+    Object.defineProperties(new Set<string>(), {
+        add: {
+            value(): never {
+                throw new TypeError(
+                    'Cannot mutate idle empty Set; activate the session first'
+                );
+            },
+            enumerable: false
+        },
+        delete: {
+            value(): never {
+                throw new TypeError(
+                    'Cannot mutate idle empty Set; activate the session first'
+                );
+            },
+            enumerable: false
+        },
+        clear: {
+            value(): never {
+                throw new TypeError(
+                    'Cannot mutate idle empty Set; activate the session first'
+                );
+            },
+            enumerable: false
+        }
+    })
+);
+
+const EMPTY_READONLY_TARGET_ARRAY: readonly SidebearingTargetRef[] =
+    Object.freeze([]);
+
+const EMPTY_READONLY_NUMBER_RECORD: Readonly<Record<string, number>> =
+    Object.freeze({});
+
+export type AnchorTargetRef = { glyphName: string; layerId: string };
+
+export type AnchorDragSessionData = {
+    hasCascadeDependents: boolean;
+    previewTargets: AnchorTargetRef[];
+    recomposeTargets: AnchorTargetRef[];
+    affectedGlyphNames: Set<string>;
+};
+
+export type AnchorDragSessionState =
+    { kind: 'idle' } | ({ kind: 'active' } & AnchorDragSessionData);
+
+function createEmptyAnchorSessionData(): AnchorDragSessionData {
+    return {
+        hasCascadeDependents: false,
+        previewTargets: [],
+        recomposeTargets: [],
+        affectedGlyphNames: new Set()
+    };
+}
+
+function isAnchorSessionDataEmpty(data: AnchorDragSessionData): boolean {
+    return (
+        !data.hasCascadeDependents &&
+        data.previewTargets.length === 0 &&
+        data.recomposeTargets.length === 0 &&
+        data.affectedGlyphNames.size === 0
     );
 }
 
@@ -1356,7 +1462,9 @@ export class OutlineEditor {
     }
     private get _sidebearingAffectedGlyphNames(): Set<string> {
         const state = this.sidebearingDragSessionState;
-        return state.kind === 'idle' ? new Set() : state.affectedGlyphNames;
+        return state.kind === 'idle'
+            ? (EMPTY_READONLY_STRING_SET as unknown as Set<string>)
+            : state.affectedGlyphNames;
     }
     private set _sidebearingAffectedGlyphNames(names: Set<string>) {
         if (names && names.size > 0) {
@@ -1372,7 +1480,9 @@ export class OutlineEditor {
     /** Last live-refreshed model widths (not shaped ax) for width→width deltas. */
     private get _lastLiveSidebearingAdvances(): Record<string, number> {
         const state = this.sidebearingDragSessionState;
-        return state.kind === 'idle' ? {} : state.lastLiveAdvances;
+        return state.kind === 'idle'
+            ? (EMPTY_READONLY_NUMBER_RECORD as Record<string, number>)
+            : state.lastLiveAdvances;
     }
     private set _lastLiveSidebearingAdvances(advances: Record<string, number>) {
         if (advances && Object.keys(advances).length > 0) {
@@ -1387,7 +1497,9 @@ export class OutlineEditor {
     }
     private get _liveSidebearingSessionStartWidths(): Record<string, number> {
         const state = this.sidebearingDragSessionState;
-        return state.kind === 'idle' ? {} : state.sessionStartWidths;
+        return state.kind === 'idle'
+            ? (EMPTY_READONLY_NUMBER_RECORD as Record<string, number>)
+            : state.sessionStartWidths;
     }
     private set _liveSidebearingSessionStartWidths(
         widths: Record<string, number>
@@ -1419,7 +1531,9 @@ export class OutlineEditor {
     }
     private get _lastLiveSidebearingPreviewTargets(): SidebearingTargetRef[] {
         const state = this.sidebearingDragSessionState;
-        return state.kind === 'idle' ? [] : state.previewTargets;
+        return state.kind === 'idle'
+            ? (EMPTY_READONLY_TARGET_ARRAY as SidebearingTargetRef[])
+            : state.previewTargets;
     }
     private set _lastLiveSidebearingPreviewTargets(
         targets: SidebearingTargetRef[]
@@ -1436,7 +1550,9 @@ export class OutlineEditor {
     }
     private get _lastLiveSidebearingRecomposeTargets(): SidebearingTargetRef[] {
         const state = this.sidebearingDragSessionState;
-        return state.kind === 'idle' ? [] : state.recomposeTargets;
+        return state.kind === 'idle'
+            ? (EMPTY_READONLY_TARGET_ARRAY as SidebearingTargetRef[])
+            : state.recomposeTargets;
     }
     private set _lastLiveSidebearingRecomposeTargets(
         targets: SidebearingTargetRef[]
@@ -1468,8 +1584,62 @@ export class OutlineEditor {
         }
     }
     private readonly _sidebearingPreviewGate = new CascadePreviewGate<void>();
+    private _anchorDragSessionState: AnchorDragSessionState = {
+        kind: 'idle'
+    };
+    get anchorDragSessionState(): AnchorDragSessionState {
+        return this._anchorDragSessionState ?? { kind: 'idle' };
+    }
+    private ensureAnchorSessionActive(): Extract<
+        AnchorDragSessionState,
+        { kind: 'active' }
+    > {
+        const state = this._anchorDragSessionState;
+        if (state?.kind === 'active') return state;
+        const next: Extract<AnchorDragSessionState, { kind: 'active' }> = {
+            kind: 'active',
+            ...createEmptyAnchorSessionData()
+        };
+        this._anchorDragSessionState = next;
+        return next;
+    }
+    private collapseAnchorSessionIfEmpty(): void {
+        const state = this._anchorDragSessionState;
+        if (state?.kind === 'active' && isAnchorSessionDataEmpty(state)) {
+            this._anchorDragSessionState = { kind: 'idle' };
+        }
+    }
+    resetAnchorDragSessionState(options?: {
+        preserveAffectedGlyphNames?: boolean;
+    }): void {
+        const state = this._anchorDragSessionState;
+        const preservedAffected =
+            options?.preserveAffectedGlyphNames &&
+            state?.kind === 'active' &&
+            state.affectedGlyphNames.size > 0
+                ? state.affectedGlyphNames
+                : null;
+        this._anchorDragSessionState = preservedAffected
+            ? {
+                  kind: 'active',
+                  ...createEmptyAnchorSessionData(),
+                  affectedGlyphNames: preservedAffected
+              }
+            : { kind: 'idle' };
+    }
     /** True when the active anchor drag has visible dependent glyphs. */
-    private _anchorDragHasCascadeDependents: boolean = false;
+    private get _anchorDragHasCascadeDependents(): boolean {
+        const state = this.anchorDragSessionState;
+        return state.kind === 'active' ? state.hasCascadeDependents : false;
+    }
+    private set _anchorDragHasCascadeDependents(hasDependents: boolean) {
+        if (hasDependents) {
+            this.ensureAnchorSessionActive().hasCascadeDependents = true;
+        } else if (this._anchorDragSessionState?.kind === 'active') {
+            this._anchorDragSessionState.hasCascadeDependents = false;
+            this.collapseAnchorSessionIfEmpty();
+        }
+    }
     private readonly _anchorPreviewGate = new CascadePreviewGate<MouseEvent>();
     private _pendingLiveOutlineAdvanceSync: {
         glyphName: string;
@@ -1486,7 +1656,9 @@ export class OutlineEditor {
     /** Glyphs whose stored width changed (source ∪ recompose) for live advances. */
     private get _lastLiveSidebearingWidthGlyphNames(): Set<string> {
         const state = this.sidebearingDragSessionState;
-        return state.kind === 'idle' ? new Set() : state.widthGlyphNames;
+        return state.kind === 'idle'
+            ? (EMPTY_READONLY_STRING_SET as unknown as Set<string>)
+            : state.widthGlyphNames;
     }
     private set _lastLiveSidebearingWidthGlyphNames(names: Set<string>) {
         if (names && names.size > 0) {
@@ -1516,15 +1688,48 @@ export class OutlineEditor {
             this.collapseSidebearingSessionIfEmpty();
         }
     }
-    private _lastLiveAnchorPreviewTargets: Array<{
-        glyphName: string;
-        layerId: string;
-    }> = [];
-    private _lastLiveAnchorRecomposeTargets: Array<{
-        glyphName: string;
-        layerId: string;
-    }> = [];
-    private _anchorAffectedGlyphNames: Set<string> = new Set();
+    private get _lastLiveAnchorPreviewTargets(): AnchorTargetRef[] {
+        const state = this.anchorDragSessionState;
+        return state.kind === 'active'
+            ? state.previewTargets
+            : (EMPTY_READONLY_TARGET_ARRAY as AnchorTargetRef[]);
+    }
+    private set _lastLiveAnchorPreviewTargets(targets: AnchorTargetRef[]) {
+        if (targets && targets.length > 0) {
+            this.ensureAnchorSessionActive().previewTargets = targets;
+        } else if (this._anchorDragSessionState?.kind === 'active') {
+            this._anchorDragSessionState.previewTargets = [];
+            this.collapseAnchorSessionIfEmpty();
+        }
+    }
+    private get _lastLiveAnchorRecomposeTargets(): AnchorTargetRef[] {
+        const state = this.anchorDragSessionState;
+        return state.kind === 'active'
+            ? state.recomposeTargets
+            : (EMPTY_READONLY_TARGET_ARRAY as AnchorTargetRef[]);
+    }
+    private set _lastLiveAnchorRecomposeTargets(targets: AnchorTargetRef[]) {
+        if (targets && targets.length > 0) {
+            this.ensureAnchorSessionActive().recomposeTargets = targets;
+        } else if (this._anchorDragSessionState?.kind === 'active') {
+            this._anchorDragSessionState.recomposeTargets = [];
+            this.collapseAnchorSessionIfEmpty();
+        }
+    }
+    private get _anchorAffectedGlyphNames(): Set<string> {
+        const state = this.anchorDragSessionState;
+        return state.kind === 'active'
+            ? state.affectedGlyphNames
+            : (EMPTY_READONLY_STRING_SET as unknown as Set<string>);
+    }
+    private set _anchorAffectedGlyphNames(names: Set<string>) {
+        if (names && names.size > 0) {
+            this.ensureAnchorSessionActive().affectedGlyphNames = names;
+        } else if (this._anchorDragSessionState?.kind === 'active') {
+            this._anchorDragSessionState.affectedGlyphNames = new Set();
+            this.collapseAnchorSessionIfEmpty();
+        }
+    }
     private livePreviewEditFunnel = new LiveDragEditFunnel();
     private get liveDragEditFunnel(): LiveDragEditFunnel {
         return this.livePreviewEditFunnel;
@@ -1637,10 +1842,17 @@ export class OutlineEditor {
         return this._interactionState ?? { kind: 'idle' };
     }
     get isDraggingPoint(): boolean {
-        return this._interactionState?.kind === 'dragging-point';
+        const kind = this._interactionState?.kind;
+        return kind === 'dragging-point' || kind === 'sliding-point';
     }
     set isDraggingPoint(v: boolean) {
-        this.setInteractionFlag('dragging-point', v);
+        if (v) {
+            this.setInteractionFlag('dragging-point', true);
+        } else if (this._interactionState?.kind === 'sliding-point') {
+            this.setInteractionFlag('sliding-point', false);
+        } else {
+            this.setInteractionFlag('dragging-point', false);
+        }
     }
     get isDraggingComponent(): boolean {
         return this._interactionState?.kind === 'dragging-component';
@@ -1687,16 +1899,24 @@ export class OutlineEditor {
     _preDragDesc: string | null = null;
     _metricsKeyEditedSide: SidebearingSide | null = null;
     _metricsKeyInteractionSide: SidebearingSide | null = null;
-    _dragType:
-        | 'anchor'
-        | 'point'
-        | 'slide-point'
-        | 'component'
-        | 'transform'
-        | 'sidebearing'
-        | 'guide'
-        | 'transient-anchor'
-        | null = null;
+    get _dragType(): OutlineDragType | null {
+        return INTERACTION_KIND_TO_DRAG_TYPE[
+            this._interactionState?.kind ?? 'idle'
+        ];
+    }
+    set _dragType(value: OutlineDragType | null) {
+        if (value === null) {
+            if (this._interactionState?.kind !== 'marquee-selecting') {
+                this.resetInteractionState();
+            }
+            return;
+        }
+        const kind = DRAG_TYPE_TO_INTERACTION_KIND[value];
+        if (kind) {
+            this.setInteractionFlag(kind, true);
+        }
+    }
+    private _committingDragType: OutlineDragType | null = null;
     private _hasOpenDragTransaction = false;
     private _dragTransactionGeneration = 0;
     private _pointerReleaseGeneration = 0;
@@ -6743,7 +6963,7 @@ export class OutlineEditor {
         // toRestingDrawingJson and re-writing all 7 drawing subtrees (shapes,
         // guides, format_specific, etc.) across the JS↔Rust boundary.
         if (
-            this._dragType === 'anchor' &&
+            this.interactionState.kind === 'dragging-anchor' &&
             Array.isArray(currentDrawingData.anchors)
         ) {
             const modelAnchors = drawingModel.anchors;
@@ -6799,7 +7019,7 @@ export class OutlineEditor {
         authoritativeOptionalFields?: readonly string[]
     ): WorkingDrawingWritePolicy {
         return resolveWorkingDrawingWritePolicy({
-            dragType: this._dragType,
+            dragType: this._dragType ?? this._committingDragType ?? null,
             isPenDragOrCommit: Boolean(
                 this.activePenDrag ||
                 this.activePenThicknessDrag ||
@@ -7313,9 +7533,7 @@ export class OutlineEditor {
         this._cachedAnchorDragScopeSourceGlyphName = null;
         this._cachedAnchorDragScopeVisibleKey = '';
         this._cachedAnchorDragScopeGlyphNames = null;
-        this._lastLiveAnchorPreviewTargets = [];
-        this._lastLiveAnchorRecomposeTargets = [];
-        this._anchorDragHasCascadeDependents = false;
+        this.resetAnchorDragSessionState({ preserveAffectedGlyphNames: true });
         this._anchorPreviewGate?.reset?.();
         this.resetLiveOutlineRefreshState();
         this.resetLiveSidebearingRefreshState();
@@ -7677,18 +7895,22 @@ export class OutlineEditor {
         if (this.selectedComponents.length > 0) kinds.add('component');
         if (this.selectedSidebearingHandle) kinds.add('sidebearing');
         // Drag type also contributes.
-        if (this._dragType === 'point' || this._dragType === 'transform')
+        const activeDragType =
+            this._dragType ?? this._committingDragType ?? null;
+        if (activeDragType === 'point' || activeDragType === 'transform')
             kinds.add('outline');
-        if (this._dragType === 'anchor') kinds.add('anchor');
-        if (this._dragType === 'component') kinds.add('component');
-        if (this._dragType === 'sidebearing') kinds.add('sidebearing');
+        if (activeDragType === 'anchor') kinds.add('anchor');
+        if (activeDragType === 'component') kinds.add('component');
+        if (activeDragType === 'sidebearing') kinds.add('sidebearing');
         return kinds;
     }
     private getAuthoritativeOptionalDrawingFields(
         editKinds: ReadonlySet<
             'outline' | 'anchor' | 'sidebearing' | 'component'
         >,
-        dragType: string | null = this._dragType
+        dragType: string | null = this._dragType ??
+            this._committingDragType ??
+            null
     ): Array<'anchors' | 'guides' | 'format_specific'> {
         const fields = new Set<'anchors' | 'guides' | 'format_specific'>();
         if (
@@ -11683,11 +11905,12 @@ export class OutlineEditor {
         this._dragTransactionGeneration =
             (this._dragTransactionGeneration ?? 0) + 1;
         const hadOpenTx = this._hasOpenDragTransaction;
-        const hadCompilingDrag = this._hasMoved && this._dragType !== 'guide';
+        const hadCompilingDrag =
+            this._hasMoved && this.interactionState.kind !== 'dragging-guide';
         if (hadOpenTx) {
             this.abortActiveDragTransaction();
             fontManager.clearLiveDragPreview?.({ recompile: hadCompilingDrag });
-            this._dragType = null;
+            this.resetInteractionState();
             this._hasMoved = false;
             this._preDragDesc = null;
         }
@@ -11717,6 +11940,7 @@ export class OutlineEditor {
             fontManager.clearLiveDragPreview?.({ recompile: true });
         this._restorePenDragGlyphsIfNeeded(cancelledPen, hadOpenTx);
         this.resetInteractionState();
+        this._committingDragType = null;
         this.isSlidingSmoothPointAlongCurve = false;
         this.selectedGuideHandle = null;
         this.clearSnapDragState();
@@ -12400,7 +12624,6 @@ export class OutlineEditor {
             this.selectedTransientAnchor = { ...this.hoveredTransientAnchor };
             this.isDraggingTransientAnchor = true;
             this._hasMoved = false;
-            this._dragType = 'transient-anchor';
             this._transientDrag = { ...this.hoveredTransientAnchor };
             this.glyphCanvas.lastMouseX = e.clientX;
             this.glyphCanvas.lastMouseY = e.clientY;
@@ -12720,7 +12943,7 @@ export class OutlineEditor {
     private beginPointerDragTransaction(
         e: MouseEvent,
         options: {
-            dragType: NonNullable<OutlineEditor['_dragType']>;
+            dragType: OutlineDragType;
             label: string;
             compileChangeSource: string;
             compileEditType?: 'guide' | null;
@@ -12731,7 +12954,10 @@ export class OutlineEditor {
         this._dragTransactionGeneration =
             (this._dragTransactionGeneration ?? 0) + 1;
         this._hasMoved = false;
-        this._dragType = options.dragType;
+        this.setInteractionFlag(
+            DRAG_TYPE_TO_INTERACTION_KIND[options.dragType],
+            true
+        );
         this._preDragDesc = options.preDragDesc;
         window.patchSyncEngine?.beginTransaction(options.label, null, {
             compileChangeSource: options.compileChangeSource,
@@ -15301,12 +15527,13 @@ export class OutlineEditor {
         this.abortActiveDragTransaction();
         this._restorePenDragGlyphsIfNeeded(cancelledPen, hadOpenTx);
         const hadCompilingLivePreview =
-            (this._hasMoved && this._dragType !== 'guide') ||
+            (this._hasMoved &&
+                this.interactionState.kind !== 'dragging-guide') ||
             cancelledPen.wasActive;
         this.resetInteractionState();
         this.resetMarqueeSelection();
         this.resetDragGestureState();
-        this._dragType = null;
+        this._committingDragType = null;
         this._transientDrag = null;
         this._hasMoved = false;
         this._preDragDesc = null;
@@ -15336,7 +15563,6 @@ export class OutlineEditor {
         this.isDraggingGuide = false;
         this._hasMoved = false;
         this._preDragDesc = null;
-        this._dragType = null;
         this.resetInteractionState();
         this.abortActiveDragTransaction();
         this.syncCurrentExactDrawingDataFromModel();
@@ -15620,7 +15846,6 @@ export class OutlineEditor {
             const drag = this._transientDrag;
             const moved = this._hasMoved;
             this.isDraggingTransientAnchor = false;
-            this._dragType = null;
             this._transientDrag = null;
             this._hasMoved = false;
             if (drag) {
@@ -15790,7 +16015,6 @@ export class OutlineEditor {
                 // drag + close appear as a single undo entry.
                 this._hasMoved = false;
                 this._preDragDesc = null;
-                this._dragType = null;
                 if (
                     endedOnCoincidentOpenEndpoint ||
                     (snappedEndpointTarget &&
@@ -15852,6 +16076,7 @@ export class OutlineEditor {
                 let syncedToYDoc = false;
                 let preSerializedDirectDrawing: Babelfont.Layer | null = null;
                 const hadMovedAtMouseUp = this._hasMoved;
+                this._committingDragType = dragType;
                 try {
                     await this.drainLiveDragRefreshBeforeCommit();
                     if ((this._dragTransactionGeneration ?? 0) !== dragGen)
@@ -16265,8 +16490,10 @@ export class OutlineEditor {
                         this.revertLiveSidebearingSessionAdvances();
                     recoverRefusedEdit(this, error, { reportBeforeSync: true });
                 } finally {
-                    if (this._activeDragCommitPromise === commitPromise)
+                    if (this._activeDragCommitPromise === commitPromise) {
                         this._activeDragCommitPromise = null;
+                        this._committingDragType = null;
+                    }
                     if (
                         (this._dragTransactionGeneration ?? 0) === dragGen ||
                         abortedInCatch
@@ -17815,7 +18042,7 @@ export class OutlineEditor {
     private resetDragInteractionTail(): void {
         this._hasMoved = false;
         this._preDragDesc = null;
-        this._dragType = null;
+        this._committingDragType = null;
         this._metricsKeyInteractionSide = null;
         this.hoveredResizeHandle = null;
         if (this.pendingRemoteRefreshAfterDrag) {
@@ -22190,7 +22417,7 @@ export class OutlineEditor {
         const currentPoint = this.selectedPoints[0];
         if (!this.canSlideSmoothPointOnCurve(currentPoint)) return false;
         this.isSlidingSmoothPointAlongCurve = true;
-        this._dragType = 'slide-point';
+        this.setInteractionFlag('sliding-point', true);
         this._smoothOnCurveAltDragConstraint = null;
         this._pointDragPreserveHandlePositions = false;
         this.lastGlyphX = null;
@@ -23549,7 +23776,6 @@ export class OutlineEditor {
                 this.resetInteractionState();
                 if (wasMarqueeSelecting) this.resetMarqueeSelection();
                 if (wasDraggingTransientAnchor) {
-                    this._dragType = null;
                     this._transientDrag = null;
                     this._hasMoved = false;
                     this.resetDragGestureState();

@@ -138,7 +138,7 @@ describe('Cycle 61 Wave 1B: cloud-open-prefetch concurrency & WASM overlap', () 
         expect(glyphCall.concurrency).toBe(2);
     });
 
-    test('abort() before ensureRustKernelReady() settles prevents fontCompilation.initialize()', async () => {
+    test('abort() before ensureRustKernelReady() settles still runs fontCompilation.initialize() while aborting HTTP fetches', async () => {
         global.Worker = class MockWorker {};
         const kernelGate = createDeferred();
 
@@ -148,14 +148,20 @@ describe('Cycle 61 Wave 1B: cloud-open-prefetch concurrency & WASM overlap', () 
         const initSpy = jest
             .spyOn(fontCompilation, 'initialize')
             .mockResolvedValue(true);
-        global.fetch = jest.fn(() => new Promise(() => {}));
+        let capturedSignal = null;
+        global.fetch = jest.fn((_url, init) => {
+            capturedSignal = init?.signal ?? null;
+            return new Promise(() => {});
+        });
 
         const entry = startSpeculativeCloudOpenPrefetch('asset-wasm-abort');
         entry.abort();
+        expect(capturedSignal?.aborted).toBe(true);
         kernelGate.resolve({});
         await flushMicrotasks();
 
-        expect(initSpy).not.toHaveBeenCalled();
+        // Cycle 62: worker WASM startup is detached from speculative HTTP prefetch abort.
+        expect(initSpy).toHaveBeenCalledTimes(1);
     });
 });
 

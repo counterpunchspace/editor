@@ -3730,12 +3730,6 @@ pub fn sync_shared_font_on_worker(
         .any(|name| shared.get_glyph(name.as_str()).is_none());
 
     // CW-05: acquire SUBSET_FONT_CACHE alone, patch in-place or drop, then release.
-    let subset_is_warm_for_append = WorkerCompileCache::lock().subset_font.is_some();
-    let gsub_graph_for_subset_append = if subset_is_warm_for_append {
-        get_or_build_gsub_closure_graph_from_shared(shared)
-    } else {
-        None
-    };
     let (
         subset_cache_was_warm,
         mut subset_cleared,
@@ -3747,7 +3741,8 @@ pub fn sync_shared_font_on_worker(
         subset_seeds_for_closure,
     ) = {
         let mut cache = WorkerCompileCache::lock();
-        match cache.subset_font.as_mut() {
+        let cache_ref = &mut *cache;
+        match cache_ref.subset_font.as_mut() {
             Some(entry) => {
                 let subset_key = &entry.subset_key;
                 let subset_font = &mut entry.font;
@@ -3793,6 +3788,20 @@ pub fn sync_shared_font_on_worker(
                                 .map(|m| m.id.as_str())
                                 .collect();
                             let appendable = if subset_glyph.exported && new_glyph.exported {
+                                // Lazily populate the GSUB closure graph only on non-closed
+                                // component-topology changes, avoiding unnecessary lookups on
+                                // pure outline/width/kerning edits.
+                                let gsub_graph = if let Some(existing) =
+                                    cache_ref.gsub_closure_graph.as_ref()
+                                {
+                                    Some(Arc::clone(existing))
+                                } else {
+                                    let built = build_gsub_closure_graph_from_shared(shared);
+                                    if let Some(ref arc) = built {
+                                        cache_ref.gsub_closure_graph = Some(Arc::clone(arc));
+                                    }
+                                    built
+                                };
                                 collect_appendable_component_deps(
                                     shared,
                                     |r, _| {
@@ -3803,7 +3812,7 @@ pub fn sync_shared_font_on_worker(
                                     },
                                     Some(&header_stations),
                                     &new_refs,
-                                    gsub_graph_for_subset_append.as_deref(),
+                                    gsub_graph.as_deref(),
                                 )
                             } else {
                                 None
@@ -8467,16 +8476,10 @@ fn get_or_build_gsub_closure_graph(
     }
 }
 
-/// Lazily build and cache `GSUB_CLOSURE_GRAPH_CACHE` directly from
-/// `&SharedUnifiedFont` (avoiding conservative cache invalidation when the
-/// graph is cold on off-subset glyph topology mutations).
-fn get_or_build_gsub_closure_graph_from_shared(
+/// Lock-free builder for `GsubClosureGraph` directly from `&SharedUnifiedFont`.
+fn build_gsub_closure_graph_from_shared(
     shared: &counterpunch_core::doc_store::SharedUnifiedFont,
 ) -> Option<Arc<gsub_closure::GsubClosureGraph>> {
-    let existing = WorkerCompileCache::lock().gsub_closure_graph.clone();
-    if let Some(graph) = existing {
-        return Some(graph);
-    }
     let mut seen: HashSet<String> =
         HashSet::with_capacity(shared.glyph_universe.len().max(shared.glyphs.len()));
     let mut universe_names: Vec<String> = Vec::with_capacity(seen.capacity());
@@ -8492,10 +8495,22 @@ fn get_or_build_gsub_closure_graph_from_shared(
             universe_names.push(s);
         }
     }
-    if let Ok(graph) =
-        gsub_closure::GsubClosureGraph::build_with_universe(&shared.header, &universe_names)
-    {
-        let arc = Arc::new(graph);
+    gsub_closure::GsubClosureGraph::build_with_universe(&shared.header, &universe_names)
+        .ok()
+        .map(Arc::new)
+}
+
+/// Lazily build and cache `GSUB_CLOSURE_GRAPH_CACHE` directly from
+/// `&SharedUnifiedFont` (avoiding conservative cache invalidation when the
+/// graph is cold on off-subset glyph topology mutations).
+fn get_or_build_gsub_closure_graph_from_shared(
+    shared: &counterpunch_core::doc_store::SharedUnifiedFont,
+) -> Option<Arc<gsub_closure::GsubClosureGraph>> {
+    let existing = WorkerCompileCache::lock().gsub_closure_graph.clone();
+    if let Some(graph) = existing {
+        return Some(graph);
+    }
+    if let Some(arc) = build_gsub_closure_graph_from_shared(shared) {
         WorkerCompileCache::lock().gsub_closure_graph = Some(Arc::clone(&arc));
         Some(arc)
     } else {

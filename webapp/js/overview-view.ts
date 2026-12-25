@@ -41,6 +41,11 @@ let pendingHiddenOverviewTilesDirty = false;
 let pendingHiddenOverviewRenderDirty = false;
 let pendingHiddenIdleHandle: number | null = null;
 let pendingHiddenIdleKind: 'idle' | 'timeout' | null = null;
+let pendingHiddenOverviewTileBuildPromise: Promise<unknown> | null = null;
+let pendingVisibleRefreshHandle: number | null = null;
+let pendingVisibleRefreshKind: 'raf' | 'timeout' | null = null;
+let pendingVisibleRefreshSpanId: string | null = null;
+let overviewFontEpoch = 0;
 let initialRenderInProgress = false;
 let queuedRenderRequest: {
     reason: string;
@@ -76,18 +81,50 @@ function cancelPendingHiddenOverviewIdleBuild(): void {
     }
 }
 
+function cancelPendingVisibleOverviewRefresh(): void {
+    if (pendingVisibleRefreshHandle !== null) {
+        const handle = pendingVisibleRefreshHandle;
+        const kind = pendingVisibleRefreshKind;
+        pendingVisibleRefreshHandle = null;
+        pendingVisibleRefreshKind = null;
+        if (
+            kind === 'raf' &&
+            typeof window.cancelAnimationFrame === 'function'
+        ) {
+            window.cancelAnimationFrame(handle);
+        } else {
+            clearTimeout(handle);
+        }
+    }
+    if (pendingVisibleRefreshSpanId !== null) {
+        const staleSpanId = pendingVisibleRefreshSpanId;
+        pendingVisibleRefreshSpanId = null;
+        timelineSpanEndSafe(staleSpanId);
+    }
+}
+
 function scheduleHiddenOverviewTileBuild(): void {
     cancelPendingHiddenOverviewIdleBuild();
+    const scheduledEpoch = overviewFontEpoch;
     const runIdleBuild = () => {
         pendingHiddenIdleHandle = null;
         pendingHiddenIdleKind = null;
+        if (scheduledEpoch !== overviewFontEpoch) return;
         if (!pendingHiddenOverviewTilesDirty) return;
         if (!glyphOverviewInstance || !window.currentFontModel?.glyphs) return;
-        void (async () => {
-            if (!pendingHiddenOverviewTilesDirty) return;
-            pendingHiddenOverviewTilesDirty = false;
-            await updateOverviewTiles();
+        pendingHiddenOverviewTilesDirty = false;
+        let buildPromise: Promise<unknown> | null = null;
+        buildPromise = (async () => {
+            try {
+                if (scheduledEpoch !== overviewFontEpoch) return;
+                await updateOverviewTiles();
+            } finally {
+                if (pendingHiddenOverviewTileBuildPromise === buildPromise) {
+                    pendingHiddenOverviewTileBuildPromise = null;
+                }
+            }
         })();
+        pendingHiddenOverviewTileBuildPromise = buildPromise;
     };
     if (typeof window.requestIdleCallback === 'function') {
         pendingHiddenIdleKind = 'idle';
@@ -102,6 +139,13 @@ function scheduleHiddenOverviewTileBuild(): void {
 
 async function flushHiddenOverviewBeforeShow(reason: string): Promise<void> {
     cancelPendingHiddenOverviewIdleBuild();
+    const epochAtStart = overviewFontEpoch;
+    if (pendingHiddenOverviewTileBuildPromise) {
+        await pendingHiddenOverviewTileBuildPromise;
+    }
+    if (epochAtStart !== overviewFontEpoch) {
+        return;
+    }
     const needsTiles = pendingHiddenOverviewTilesDirty;
     const needsRender = pendingHiddenOverviewRenderDirty;
     pendingHiddenOverviewTilesDirty = false;
@@ -112,6 +156,9 @@ async function flushHiddenOverviewBeforeShow(reason: string): Promise<void> {
     if (needsTiles) {
         glyphOverviewInstance.setOutlinePaintAllowed?.(false);
         await updateOverviewTiles();
+        if (epochAtStart !== overviewFontEpoch) {
+            return;
+        }
     }
     if (needsTiles || needsRender || reason === 'view-opened') {
         await renderOverviewAndEmit(reason);
@@ -437,20 +484,21 @@ async function initOverviewView() {
         if (overviewView) {
             attachTopRowSidebarInterpolation(overviewView);
 
-            let wasCollapsed: boolean | null = null;
-            const updateCollapsedState = () => {
+            let wasHidden: boolean | null = null;
+            const updateVisibilityState = () => {
                 const isCollapsed =
                     overviewView.classList.contains('collapsed-width');
                 mainContainer.style.display = isCollapsed ? 'none' : 'flex';
+                const isHidden = isOverviewPaneHidden();
                 if (
-                    wasCollapsed === true &&
-                    !isCollapsed &&
+                    wasHidden === true &&
+                    !isHidden &&
                     glyphOverviewInstance &&
                     window.currentFontModel?.glyphs
                 ) {
                     void flushHiddenOverviewBeforeShow('view-opened');
                 }
-                wasCollapsed = isCollapsed;
+                wasHidden = isHidden;
             };
 
             const observer = new MutationObserver((mutations) => {
@@ -458,17 +506,18 @@ async function initOverviewView() {
                     mutations.some(
                         (m) =>
                             m.type === 'attributes' &&
-                            m.attributeName === 'class'
+                            (m.attributeName === 'class' ||
+                                m.attributeName === 'style')
                     )
                 ) {
-                    updateCollapsedState();
+                    updateVisibilityState();
                 }
             });
             observer.observe(overviewView, {
                 attributes: true,
-                attributeFilter: ['class']
+                attributeFilter: ['class', 'style']
             });
-            updateCollapsedState();
+            updateVisibilityState();
         }
 
         console.log('[OverviewView]', 'Overview view initialized with sidebar');
@@ -484,6 +533,9 @@ const queueOverviewRefresh = (
     openSessionId: string | null,
     openedAt: number | null
 ) => {
+    overviewFontEpoch += 1;
+    const scheduledEpoch = overviewFontEpoch;
+    cancelPendingVisibleOverviewRefresh();
     pendingInitialOpenSession = openSessionId;
     pendingInitialOpenStartedAt = openedAt;
     pendingFallbackAttempts = 0;
@@ -517,16 +569,35 @@ const queueOverviewRefresh = (
     pendingHiddenOverviewTilesDirty = false;
     pendingHiddenOverviewRenderDirty = false;
 
-    // Run immediately on the next microtask instead of sleeping 100ms in a
-    // timer so the overview tiles render and scroll the active glyph into view
-    // as soon as fontReady fires.
-    queueMicrotask(() => {
+    // Yield one frame / macrotask after `startupReleased` instead of running
+    // synchronously on the `fontReady` microtask so the browser can paint and
+    // service pending tasks before the overview builds tiles and outlines.
+    pendingVisibleRefreshSpanId = spanId;
+    const runVisibleRefresh = () => {
+        pendingVisibleRefreshHandle = null;
+        pendingVisibleRefreshKind = null;
+        if (pendingVisibleRefreshSpanId === spanId) {
+            pendingVisibleRefreshSpanId = null;
+        }
+        if (scheduledEpoch !== overviewFontEpoch) {
+            timelineSpanEndSafe(spanId);
+            return;
+        }
         void (async () => {
             try {
+                if (pendingHiddenOverviewTileBuildPromise) {
+                    await pendingHiddenOverviewTileBuildPromise;
+                }
+                if (scheduledEpoch !== overviewFontEpoch) {
+                    return;
+                }
                 if (glyphOverviewInstance && window.currentFontModel?.glyphs) {
                     glyphOverviewInstance.setOutlinePaintAllowed?.(false);
 
                     const glyphData = await updateOverviewTiles();
+                    if (scheduledEpoch !== overviewFontEpoch) {
+                        return;
+                    }
                     const renderReason =
                         openSessionId !== null
                             ? `${reason}-open-session`
@@ -563,7 +634,15 @@ const queueOverviewRefresh = (
                 timelineSpanEndSafe(spanId);
             }
         })();
-    });
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+        pendingVisibleRefreshKind = 'raf';
+        pendingVisibleRefreshHandle =
+            window.requestAnimationFrame(runVisibleRefresh);
+    } else {
+        pendingVisibleRefreshKind = 'timeout';
+        pendingVisibleRefreshHandle = window.setTimeout(runVisibleRefresh, 0);
+    }
 };
 
 window.addEventListener('fontReady', (event: Event) => {

@@ -144,6 +144,7 @@ import {
     pathFromCommittedEntry,
     committedChangeAffectsResidentClosure,
     encodeCoreDocStateVector,
+    sameOptionalBytes,
     extractRoleFromRoomToken,
     fetchCloudWebsite,
     formatCloudDebugTimestamp,
@@ -176,6 +177,7 @@ export {
     committedChangeAffectsResidentClosure,
     decodeBase64UrlJson,
     encodeCoreDocStateVector,
+    sameOptionalBytes,
     extractRoleFromRoomToken,
     normalizeCloudComponentTransform,
     formatCloudByteCount,
@@ -2210,6 +2212,14 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!seed.deferredNormalization) return;
         const liveBridge = window.patchSyncEngine ?? seed.bridge;
         if (typeof liveBridge?.adoptPreparedSeedShards !== 'function') return;
+        const preNormChangeVersion =
+            window.fontManager?.currentFont?.changeVersion;
+        const preNormCoreStateVector = encodeCoreDocStateVector(liveBridge);
+        const wasUnchangedBeforeNormalization =
+            liveBridge === seed.bridge &&
+            typeof seed.changeVersion === 'number' &&
+            preNormChangeVersion === seed.changeVersion &&
+            sameOptionalBytes(seed.coreStateVector, preNormCoreStateVector);
         const fontJson = this._currentFontJson() ?? seed.fontJson;
         const owned = applyCloudOwnedData(fontJson);
         liveBridge.adoptPreparedSeedShards({
@@ -2217,6 +2227,16 @@ export class CloudPlugin extends FilesystemPlugin {
             owned,
             fontJson
         });
+        if (wasUnchangedBeforeNormalization) {
+            seed.normalizedNonGlyphOnly = true;
+            const postNormChangeVersion =
+                window.fontManager?.currentFont?.changeVersion;
+            if (typeof postNormChangeVersion === 'number') {
+                seed.postNormalizationChangeVersion = postNormChangeVersion;
+            }
+            seed.postNormalizationCoreStateVector =
+                encodeCoreDocStateVector(liveBridge);
+        }
     }
     private _buildCloudOwnedAndDepsForSeed(fontJson: Record<string, unknown>): {
         owned: CloudOwnedFontData;

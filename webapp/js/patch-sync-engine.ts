@@ -7045,6 +7045,44 @@ export class PatchSyncEngine {
             copyBytes: options?.copyBytes !== false
         });
     }
+    /**
+     * Encode only the non-glyph shards (`font-core`, `font-deps`, and room
+     * layout documents) without touching glyph shards. Used after deferred
+     * Save As normalization when no edits occurred during Pass 1 so we never
+     * re-encode 1,000+ untouched glyph shards.
+     */
+    encodeNonGlyphShardsForSeed(options?: {
+        copyBytes?: boolean;
+    }): EncodedShard[] {
+        const copyBytes = options?.copyBytes !== false;
+        const maybeCopy = (bytes: Uint8Array): Uint8Array =>
+            copyBytes ? bytes.slice() : bytes;
+        const shards: EncodedShard[] = [
+            {
+                documentId: FONT_CORE_DOCUMENT_ID,
+                bytes: maybeCopy(this._encodeDocCached(this.yDoc))
+            },
+            {
+                documentId: FONT_DEPS_DOCUMENT_ID,
+                bytes: maybeCopy(this._encodeDocCached(this.depsDoc))
+            }
+        ];
+        for (const documentId of this.layoutDocumentIds()) {
+            shards.push({
+                documentId,
+                bytes: maybeCopy(
+                    this._encodeDocCached(this._ensureLayoutDoc(documentId))
+                )
+            });
+        }
+        for (const shard of shards) {
+            this._lastEncodedShardBytes.set(
+                shard.documentId,
+                shard.bytes.byteLength
+            );
+        }
+        return shards;
+    }
     getEstimatedLiveEncodedBytes(): number {
         let total = 0;
         for (const byteLength of this._lastEncodedShardBytes.values()) {

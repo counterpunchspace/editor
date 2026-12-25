@@ -1059,7 +1059,14 @@ test.describe('cloud collaboration fuzz', () => {
                 totalEditCalls: 0,
                 bytesPerEditPeak: 0,
                 nonEmptyMedians: [] as number[],
-                partedBytesPeak: 0
+                partedBytesPeak: 0,
+                phase1Snapshot: null as null | {
+                    callsPerEditAvg: number;
+                    editCalls: number;
+                    userOps: number;
+                    bytesPerEditMed: number;
+                    bytesPerEditPeak: number;
+                }
             };
             const readPeerRoomMetricSamples = () => {
                 const peerPages = [mainPage, ownerSecondPage, inviteePage];
@@ -1090,6 +1097,51 @@ test.describe('cloud collaboration fuzz', () => {
                             .catch(() => null)
                     )
                 );
+            };
+            const snapshotPhase1RoomMetrics = async () => {
+                const samples = await readPeerRoomMetricSamples();
+                let phase1EditCalls = savedRoomMetrics.totalEditCalls;
+                let phase1BytesPerEditPeak = savedRoomMetrics.bytesPerEditPeak;
+                const phase1Medians: number[] = [
+                    ...savedRoomMetrics.nonEmptyMedians
+                ];
+                for (const m of samples) {
+                    if (!m || typeof m !== 'object') continue;
+                    const editCount = Number(m.editCount ?? 0);
+                    const bytesMedian = Number(m.bytesMedian ?? 0);
+                    const bytesPeak = Number(m.bytesPeak ?? 0);
+                    if (editCount > 0) {
+                        phase1EditCalls += editCount;
+                        phase1Medians.push(bytesMedian);
+                        if (bytesPeak > phase1BytesPerEditPeak) {
+                            phase1BytesPerEditPeak = bytesPeak;
+                        }
+                    }
+                }
+                const userOps =
+                    appTimings.commit.count +
+                    appTimings.undo.count +
+                    appTimings.redo.count;
+                const callsPerEditAvg =
+                    userOps > 0 ? phase1EditCalls / userOps : 0;
+                phase1Medians.sort((a, b) => a - b);
+                const bytesPerEditMed =
+                    phase1Medians.length > 0
+                        ? phase1Medians.length % 2 === 1
+                            ? phase1Medians[
+                                  Math.floor(phase1Medians.length / 2)
+                              ]
+                            : (phase1Medians[phase1Medians.length / 2 - 1] +
+                                  phase1Medians[phase1Medians.length / 2]) /
+                              2
+                        : 0;
+                savedRoomMetrics.phase1Snapshot = {
+                    callsPerEditAvg,
+                    editCalls: phase1EditCalls,
+                    userOps,
+                    bytesPerEditMed,
+                    bytesPerEditPeak: phase1BytesPerEditPeak
+                };
             };
             const logRoomMetrics = async () => {
                 const samples = await readPeerRoomMetricSamples();
@@ -1152,8 +1204,21 @@ test.describe('cloud collaboration fuzz', () => {
                     savedRoomMetrics.partedBytesPeak > 0
                         ? ` partedBytesPeak=${Math.round(savedRoomMetrics.partedBytesPeak)}`
                         : '';
+                const phase1 = savedRoomMetrics.phase1Snapshot;
+                const phase1CallsPerEditAvg = phase1
+                    ? phase1.callsPerEditAvg
+                    : callsPerEditAvg;
+                const phase1EditCalls = phase1
+                    ? phase1.editCalls
+                    : totalEditCalls;
+                const phase1BytesPerEditMed = phase1
+                    ? phase1.bytesPerEditMed
+                    : bytesPerEditMed;
+                const phase1BytesPerEditPeak = phase1
+                    ? phase1.bytesPerEditPeak
+                    : bytesPerEditPeak;
                 console.log(
-                    `[fuzz-room-metrics] roomAckAvgMs=${roomAckAvgMs.toFixed(1)} roomAckPeakMs=${roomAckPeakMs.toFixed(1)} peerSyncAvgMs=${peerSyncAvgMs.toFixed(1)} peerSyncPeakMs=${peerSyncPeakMs.toFixed(1)} callsPerEditAvg=${callsPerEditAvg.toFixed(2)} editCalls=${totalEditCalls} bytesPerEditMed=${Math.round(bytesPerEditMed)} bytesPerEditPeak=${Math.round(bytesPerEditPeak)}${partedSuffix}`
+                    `[fuzz-room-metrics] roomAckAvgMs=${roomAckAvgMs.toFixed(1)} roomAckPeakMs=${roomAckPeakMs.toFixed(1)} peerSyncAvgMs=${peerSyncAvgMs.toFixed(1)} peerSyncPeakMs=${peerSyncPeakMs.toFixed(1)} callsPerEditAvg=${phase1CallsPerEditAvg.toFixed(2)} phase1CallsPerEditAvg=${phase1CallsPerEditAvg.toFixed(2)} editCalls=${phase1EditCalls} allPhasesEditCalls=${totalEditCalls} bytesPerEditMed=${Math.round(phase1BytesPerEditMed)} bytesPerEditPeak=${Math.round(phase1BytesPerEditPeak)} phase1BytesPerEditPeak=${Math.round(phase1BytesPerEditPeak)} allPhasesBytesPerEditPeak=${Math.round(bytesPerEditPeak)}${partedSuffix}`
                 );
             };
             const appMemory = {
@@ -6984,6 +7049,9 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
             printProfileSummary();
+            // Snapshot clean Phase-1 normal-editing room traffic metrics
+            // before Phases 2–5 synthetic chaos / paged / parted fixtures.
+            await snapshotPhase1RoomMetrics();
 
             // ── Phase 2: all windows edit at once, each on its own glyphs ─
             // Concurrent edits to one glyph may leave a composite where its
