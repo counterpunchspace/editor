@@ -165,8 +165,16 @@ export function startSpeculativeCloudOpenPrefetch(
         }
     });
 
+    // Sequence the large glyph `/pack` download after the tiny 5-shard
+    // structural `/pack` settles so 1,000+ glyph shard reads never starve
+    // `font-core` / `catalog:0` / `kerning:0` on single-process Workers or
+    // local SQLite, while still overlapping all glyph downloads with the
+    // ~1.7s cold WASM compile.
     const glyphPackPromise: Promise<SpeculativeGlyphPackResult | null> =
-        roomTokenPromise.then(async ({ result }) => {
+        Promise.all([
+            roomTokenPromise,
+            structuralPackPromise.catch(() => null)
+        ]).then(async ([{ result }]) => {
             const glyphShardIds = result.glyphShardIds;
             if (
                 !glyphShardIds ||

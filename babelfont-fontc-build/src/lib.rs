@@ -3443,6 +3443,7 @@ pub fn sync_shared_font_on_worker(
                                     .zip(new_pruned_masters.iter())
                                     .all(|(a, b)| {
                                         a.kerning == b.kerning
+                                            && a.kerning_rtl == b.kerning_rtl
                                             && a.format_specific == b.format_specific
                                     });
                         entry.pruned_masters = new_pruned_masters;
