@@ -2257,14 +2257,20 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
             }
         );
-        const policyPreflightPromise = this._ensureCloudSizePolicy().catch(
-            () => null
-        );
+        const policyPreflightPromise =
+            typeof this._ensureCloudSizePolicy === 'function'
+                ? this._ensureCloudSizePolicy().catch(() => null)
+                : Promise.resolve(null);
         await Promise.all([localPrepPromise, policyPreflightPromise]);
         const rawFontJson = this._currentFontJson();
         if (!rawFontJson) return;
         const blockerPromise = this.getSaveAsBlocker();
-        const gatePromise = this.canAddGlyphs(0);
+        const gatePromise =
+            typeof this.canAddGlyphs === 'function'
+                ? this.canAddGlyphs(0)
+                : Promise.resolve<{ allowed: boolean; reason?: string }>({
+                      allowed: true
+                  });
         // Prevent unhandled rejection if an earlier check throws before
         // `await gatePromise` is reached (await still propagates rejections).
         gatePromise.catch(() => {});
