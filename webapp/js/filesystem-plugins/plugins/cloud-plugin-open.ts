@@ -19,6 +19,7 @@ import {
     hydrateCloudGlyphsBatchInRust,
     isRustDocReady,
     openRustDoc,
+    retainRustDocToken,
     type HydratedCloudGlyphBatchEntry
 } from '../../rust-doc-store';
 import type * as Y from '../../rust-yrs';
@@ -542,6 +543,7 @@ export const cloudPluginOpenMethods = {
         let hydratedShards: PredecodedEncodedShard[] | null = null;
         let hydratedFontJson: Record<string, unknown> | null = null;
         let prehydratedRustDocHandle: number | null = null;
+        let prehydratedRustDocToken: object | null = null;
         let prehydratedBatchResults: Map<
             string,
             HydratedCloudGlyphBatchEntry
@@ -554,6 +556,7 @@ export const cloudPluginOpenMethods = {
             ) {
                 const handleToClose = prehydratedRustDocHandle;
                 prehydratedRustDocHandle = null;
+                prehydratedRustDocToken = null;
                 prehydratedBatchResults = null;
                 try {
                     closeRustDoc(handleToClose);
@@ -800,6 +803,10 @@ export const cloudPluginOpenMethods = {
                                 try {
                                     prehydratedRustDocHandle =
                                         openRustDoc(coreJson);
+                                    prehydratedRustDocToken =
+                                        retainRustDocToken(
+                                            prehydratedRustDocHandle
+                                        );
                                     prehydratedBatchResults = new Map();
                                 } catch {
                                     disposePrehydratedRustDoc();
@@ -1202,6 +1209,7 @@ export const cloudPluginOpenMethods = {
                                     }
                                     modelReadySeen = true;
                                     prehydratedHandleHandedOff = true;
+                                    prehydratedRustDocToken = null;
                                     detachBootstrapListener();
                                     if (
                                         this._activeAssetId !== assetId ||

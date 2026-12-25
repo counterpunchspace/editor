@@ -298,9 +298,18 @@ export function getRustDocBackend(): RustDocBackend {
     );
 }
 
-const docCleanupRegistry: FinalizationRegistry<number> | null =
+const docCleanupRegistry: FinalizationRegistry<{
+    handle: number;
+    ref: WeakRef<object> | null;
+}> | null =
     typeof FinalizationRegistry !== 'undefined'
-        ? new FinalizationRegistry<number>((handle) => {
+        ? new FinalizationRegistry<{
+              handle: number;
+              ref: WeakRef<object> | null;
+          }>(({ handle, ref }) => {
+              const currentRef = docLifetimeTokens.get(handle);
+              if (ref !== null && currentRef !== ref) return;
+              if (currentRef?.deref() !== undefined) return;
               docLifetimeTokens.delete(handle);
               clearDocProxyCache(handle);
               glyphReadWindows.delete(handle);
@@ -353,9 +362,9 @@ function getOrCreateLifetimeToken(handle: number): object {
     let token = docLifetimeTokens.get(handle)?.deref();
     if (!token) {
         token = {};
-        if (typeof WeakRef !== 'undefined')
-            docLifetimeTokens.set(handle, new WeakRef(token));
-        docCleanupRegistry?.register(token, handle, token);
+        const ref = typeof WeakRef !== 'undefined' ? new WeakRef(token) : null;
+        if (ref) docLifetimeTokens.set(handle, ref);
+        docCleanupRegistry?.register(token, { handle, ref }, token);
     }
     return token;
 }
@@ -502,16 +511,13 @@ export function openRustDoc(input: string | Record<string, unknown>): number {
     const json =
         typeof input === 'string' ? input : JSON.stringify(input ?? {});
     const handle = backend.doc_open_json(json);
-    getOrCreateLifetimeToken(handle);
     if (input && typeof input === 'object')
         plainObjectToHandle.set(input, handle);
     return handle;
 }
 
 export function copyRustDoc(handle: number): number {
-    const copied = getRustDocBackend().doc_copy(handle);
-    getOrCreateLifetimeToken(copied);
-    return copied;
+    return getRustDocBackend().doc_copy(handle);
 }
 
 function clearDocProxyCache(handle: number): void {
