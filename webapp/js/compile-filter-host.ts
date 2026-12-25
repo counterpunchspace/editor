@@ -9,7 +9,7 @@ import { writePluginSettingValue } from './babelfont-model';
 import { processCommittedEdit } from './compiled-edit-funnel';
 import { fingerprintFontJsonParts } from './font-json-fingerprint';
 import { isReadOnlyFontError } from './glyph-canvas/edit-refusal-notice';
-import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/outline-editor';
+import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/interactive-edit-state';
 import { runHostPythonAsync } from './skills/host-python';
 
 const { waitForFontEditorReady } = require('./editor-startup-ready.js');

@@ -20,7 +20,7 @@
 import { Logger } from './logger';
 import type { EditingCompileContext } from './font-manager';
 import { compilationPlan, normalizeCompileEditStamp } from './edit-intent';
-import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/outline-editor';
+import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/interactive-edit-state';
 
 const console = new Logger('CompiledEditFunnel');
 

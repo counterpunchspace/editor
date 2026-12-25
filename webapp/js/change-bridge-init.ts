@@ -3,7 +3,7 @@ import {
     consumePendingCloudBridgeBootstrap,
     markBridgeSkipRebindMerge
 } from './cloud-bridge-bootstrap';
-import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/outline-editor';
+import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/interactive-edit-state';
 import { endLoadingCursor } from './loading-cursor';
 import { NON_COMPILING_EDIT_TYPES } from './compiled-edit-funnel';
 import {

@@ -769,38 +769,11 @@ export function resolveDrawingStationId(
     return null;
 }
 
-export type InteractiveEditState =
-    | { kind: 'idle' }
-    | { kind: 'dragging' }
-    | { kind: 'drag-commit-in-flight' }
-    | {
-          kind: 'keyboard-preview';
-          commitKind: KeyboardPreviewCommitState['kind'];
-      };
-
-export function isOutlineEditorInteractiveEditActive(
-    oe:
-        | {
-              isInteractiveEditActive?: () => boolean;
-              draggingSomething?: boolean;
-              isDragCommitInFlight?: boolean;
-              hasPendingKeyboardPreviewCommit?: () => boolean;
-              keyboardPreviewCommitState?: { kind?: string };
-          }
-        | null
-        | undefined
-): boolean {
-    if (!oe) return false;
-    if (typeof oe.isInteractiveEditActive === 'function') {
-        return oe.isInteractiveEditActive();
-    }
-    return Boolean(
-        oe.draggingSomething ||
-        oe.isDragCommitInFlight ||
-        oe.hasPendingKeyboardPreviewCommit?.() ||
-        (oe.keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
-    );
-}
+import {
+    type InteractiveEditState,
+    isOutlineEditorInteractiveEditActive
+} from './interactive-edit-state';
+export { type InteractiveEditState, isOutlineEditorInteractiveEditActive };
 
 export class OutlineEditor {
     active: boolean = false;
