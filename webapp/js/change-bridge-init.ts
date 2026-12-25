@@ -3840,7 +3840,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             (batch.changedGlyphs.size > 0 || batch.hasTopologyEntry) &&
             batch.glyphRenames.length === 0 &&
             !batch.invalidateLayoutClosure &&
-            batchHints.length > 0 &&
+            (batchHints.length > 0 ||
+                (batch.changedGlyphs.size > 0 &&
+                    batch.hasTopologyEntry &&
+                    !batch.hasNonTopologyGlyphEntry)) &&
             batchHints.every(
                 (h) =>
                     h === 'top-level:glyphOrder' ||
@@ -4202,7 +4205,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             const singleShardGlyphTopologyOnly =
                 glyphRenames.length === 0 &&
                 !invalidateLayoutClosure &&
-                nonGlyphChangeHints.length > 0 &&
+                (singleShardChangedGlyphs.length > 0 ||
+                    nonGlyphChangeHints.length > 0) &&
                 nonGlyphChangeHints.every(
                     (h) =>
                         h === 'top-level:glyphOrder' ||

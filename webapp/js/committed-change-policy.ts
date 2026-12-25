@@ -357,10 +357,17 @@ export function collectNonGlyphChangeHints(
     const hints = new Set<NonGlyphChangeHint>();
     for (const entry of flattenCommittedSemanticEntries(entries)) {
         const path = entry.path ?? '';
+        const isStationGuidePath =
+            path.startsWith('masters.') &&
+            (() => {
+                const segs = path.split('.');
+                return segs.length >= 3 && segs[2] === 'guides';
+            })();
         if (
             path === 'glyphRevisions' ||
             path.startsWith('glyphRevisions.') ||
             path === FONT_DEPS_ENTRY_PATH ||
+            isStationGuidePath ||
             isEditorTabsFormatSpecificPath(path) ||
             entry.compileChangeSource === 'editor-tabs' ||
             entry.compileChangeSource === 'editor-tabs-passive'

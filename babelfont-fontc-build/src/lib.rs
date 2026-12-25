@@ -3231,28 +3231,19 @@ fn can_preserve_caches_for_glyph_order_only(snap: &CompileSnapshot) -> bool {
             prev_idx = Some(idx);
         }
     }
-    let mut prev_idx: Option<usize> = None;
     for name in entry.glyph_order.iter() {
         let s = name.as_str();
         if s == ".notdef" || s.contains(".VAR.") {
             continue;
         }
-        let idx = if let Some(&i) = shared.glyph_index.get(s) {
-            i
-        } else if let Some((i, _)) = shared
-            .glyphs
-            .iter()
-            .enumerate()
-            .find(|(_, g)| g.production_name.as_deref() == Some(s))
-        {
-            i
-        } else {
-            return false;
-        };
-        if prev_idx.is_some_and(|p| idx <= p) {
+        let exists = shared.glyph_index.contains_key(s)
+            || shared
+                .glyphs
+                .iter()
+                .any(|g| g.production_name.as_deref() == Some(s));
+        if !exists {
             return false;
         }
-        prev_idx = Some(idx);
     }
     true
 }
@@ -10609,7 +10600,7 @@ fn reconcile_off_subset_compiled_caches(
     let mut cache = WorkerCompileCache::lock();
     if let Some(seq) = shared_publish_seq {
         if let Some(ref mut sub) = cache.subset_font {
-            if sub.publish_seq != 0 && seq == sub.publish_seq + 1 {
+            if sub.publish_seq != 0 && seq >= sub.publish_seq {
                 sub.publish_seq = seq;
             }
         }
@@ -10619,7 +10610,7 @@ fn reconcile_off_subset_compiled_caches(
             if entry.cache_epoch == prev_epoch {
                 entry.cache_epoch = next_epoch;
                 if let Some(seq) = shared_publish_seq {
-                    if entry.publish_seq != 0 && seq == entry.publish_seq + 1 {
+                    if entry.publish_seq != 0 && seq >= entry.publish_seq {
                         entry.publish_seq = seq;
                     }
                 }
@@ -10831,6 +10822,11 @@ fn reconcile_in_subset_compiled_ttf_delta(
                         break;
                     };
                     let new_sig = compute_glyph_patch_signature(new_glyph);
+                    // Compile-invisible edits (e.g. background drawing or drawing guide)
+                    // leave the entire compile signature identical: skip bailouts and dirty lists.
+                    if new_sig == *old_sig {
+                        continue;
+                    }
                     let metric_left_introduces_external_dep = old_sig.metric_left
                         != new_sig.metric_left
                         && new_sig.metric_left.as_deref().is_some_and(|raw| {
@@ -10947,29 +10943,42 @@ fn reconcile_in_subset_compiled_ttf_delta(
                 }
 
                 if all_ok {
-                    let delta =
-                        state
-                            .pending_delta
-                            .get_or_insert_with(|| CommittedTtfDirtyDelta {
+                    let nothing_compiled_changed = new_dirty_outlines.is_empty()
+                        && new_added_components.is_empty()
+                        && new_dirty_meta.is_empty()
+                        && !any_codepoints_changed
+                        && !any_anchors_changed;
+                    if nothing_compiled_changed {
+                        if let Some(ref mut delta) = state.pending_delta {
+                            delta.reconciled_epoch = next_epoch;
+                        } else {
+                            entry.base_font_cache_epoch = next_epoch;
+                        }
+                        true
+                    } else {
+                        let delta = state.pending_delta.get_or_insert_with(|| {
+                            CommittedTtfDirtyDelta {
                                 reconciled_epoch: next_epoch,
                                 ..Default::default()
-                            });
-                    delta.reconciled_epoch = next_epoch;
-                    for g in new_dirty_outlines {
-                        delta.dirty_outline_glyphs.insert(g);
-                    }
-                    for g in new_added_components {
-                        if !delta.added_component_glyphs.contains(&g) {
-                            delta.added_component_glyphs.push(g);
+                            }
+                        });
+                        delta.reconciled_epoch = next_epoch;
+                        for g in new_dirty_outlines {
+                            delta.dirty_outline_glyphs.insert(g);
                         }
+                        for g in new_added_components {
+                            if !delta.added_component_glyphs.contains(&g) {
+                                delta.added_component_glyphs.push(g);
+                            }
+                        }
+                        for g in new_dirty_meta {
+                            delta.dirty_meta_glyphs.insert(g);
+                        }
+                        delta.codepoints_changed |= any_codepoints_changed;
+                        delta.anchors_changed |= any_anchors_changed;
+                        delta.dirty_outline_glyphs.len() <= 32
+                            && delta.added_component_glyphs.len() <= 16
                     }
-                    for g in new_dirty_meta {
-                        delta.dirty_meta_glyphs.insert(g);
-                    }
-                    delta.codepoints_changed |= any_codepoints_changed;
-                    delta.anchors_changed |= any_anchors_changed;
-                    delta.dirty_outline_glyphs.len() <= 32
-                        && delta.added_component_glyphs.len() <= 16
                 } else {
                     false
                 }

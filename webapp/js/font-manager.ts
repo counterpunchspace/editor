@@ -6540,7 +6540,7 @@ class FontManager {
                     changedGlyphs.length > 0 &&
                     glyphRenames.length === 0 &&
                     !invalidateLayoutClosure &&
-                    nonGlyphChangeHints.length > 0 &&
+                    (glyphTopologyOnly || nonGlyphChangeHints.length > 0) &&
                     nonGlyphChangeHints.every(
                         (h) =>
                             h === 'top-level:glyphOrder' ||
