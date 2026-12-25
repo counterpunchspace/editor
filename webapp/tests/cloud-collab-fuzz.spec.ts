@@ -1051,6 +1051,71 @@ test.describe('cloud collaboration fuzz', () => {
                     `[fuzz-app-timings] commit=${fmt(appTimings.commit)} commitSync=${fmt(appTimings.commitSync)} undo=${fmt(appTimings.undo)} undoSync=${fmt(appTimings.undoSync)} redo=${fmt(appTimings.redo)} redoSync=${fmt(appTimings.redoSync)}`
                 );
             };
+            const peerSyncTimings = { sum: 0, count: 0, peak: 0 };
+            const logRoomMetrics = async () => {
+                const peerPages = [mainPage, ownerSecondPage, inviteePage];
+                const samples = await Promise.all(
+                    peerPages.map((p) =>
+                        p
+                            .evaluate(
+                                () =>
+                                    (
+                                        window as any
+                                    ).__counterpunchCloudMetrics?.readCloudRoomMetrics?.() ??
+                                    null
+                            )
+                            .catch(() => null)
+                    )
+                );
+                let totalAckCount = 0;
+                let weightedAckSum = 0;
+                let roomAckPeakMs = 0;
+                let bytesPerEditPeak = 0;
+                const nonEmptyMedians: number[] = [];
+                for (const m of samples) {
+                    if (!m || typeof m !== 'object') continue;
+                    const ackCount = Number(m.ackCount ?? 0);
+                    const ackAvgMs = Number(m.ackAvgMs ?? 0);
+                    const ackPeakMs = Number(m.ackPeakMs ?? 0);
+                    const editCount = Number(m.editCount ?? 0);
+                    const bytesMedian = Number(m.bytesMedian ?? 0);
+                    const bytesPeak = Number(m.bytesPeak ?? 0);
+                    if (ackCount > 0) {
+                        totalAckCount += ackCount;
+                        weightedAckSum += ackAvgMs * ackCount;
+                        if (ackPeakMs > roomAckPeakMs) {
+                            roomAckPeakMs = ackPeakMs;
+                        }
+                    }
+                    if (editCount > 0) {
+                        nonEmptyMedians.push(bytesMedian);
+                        if (bytesPeak > bytesPerEditPeak) {
+                            bytesPerEditPeak = bytesPeak;
+                        }
+                    }
+                }
+                const roomAckAvgMs =
+                    totalAckCount > 0 ? weightedAckSum / totalAckCount : 0;
+                const peerSyncAvgMs =
+                    peerSyncTimings.count > 0
+                        ? peerSyncTimings.sum / peerSyncTimings.count
+                        : 0;
+                const peerSyncPeakMs = peerSyncTimings.peak;
+                nonEmptyMedians.sort((a, b) => a - b);
+                const bytesPerEditMed =
+                    nonEmptyMedians.length > 0
+                        ? nonEmptyMedians.length % 2 === 1
+                            ? nonEmptyMedians[
+                                  Math.floor(nonEmptyMedians.length / 2)
+                              ]
+                            : (nonEmptyMedians[nonEmptyMedians.length / 2 - 1] +
+                                  nonEmptyMedians[nonEmptyMedians.length / 2]) /
+                              2
+                        : 0;
+                console.log(
+                    `[fuzz-room-metrics] roomAckAvgMs=${roomAckAvgMs.toFixed(1)} roomAckPeakMs=${roomAckPeakMs.toFixed(1)} peerSyncAvgMs=${peerSyncAvgMs.toFixed(1)} peerSyncPeakMs=${peerSyncPeakMs.toFixed(1)} bytesPerEditMed=${Math.round(bytesPerEditMed)} bytesPerEditPeak=${Math.round(bytesPerEditPeak)}`
+                );
+            };
             const appMemory = {
                 baselineHeapMb: null as number | null,
                 baselineWasmMb: null as number | null,
@@ -5848,6 +5913,7 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 }
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
+                const tCommitDone = performance.now();
                 const tCheck = performance.now();
                 const senderExpectedHash =
                     appliedHistoryMeta.postCommitHash &&
@@ -5871,6 +5937,17 @@ test.describe('cloud collaboration fuzz', () => {
                     expectChange: !isUndoOrRedo,
                     expectedHash: senderExpectedHash,
                     onConverged: (convergedSnap) => {
+                        if (!crossUser && senderExpectedHash) {
+                            const syncMs = Math.max(
+                                0,
+                                performance.now() - tCommitDone
+                            );
+                            peerSyncTimings.sum += syncMs;
+                            peerSyncTimings.count += 1;
+                            if (syncMs > peerSyncTimings.peak) {
+                                peerSyncTimings.peak = syncMs;
+                            }
+                        }
                         // FH-16: kick off Python's pull + snapshot build the
                         // moment converge() completes so it overlaps with
                         // checkAll()'s ~500–900ms compile/tile/binary checks.
@@ -6836,6 +6913,7 @@ test.describe('cloud collaboration fuzz', () => {
                 if (STOP_AT !== null && step >= STOP_AT) {
                     printProfileSummary();
                     logAppTimings();
+                    await logRoomMetrics();
                     await logAppMemory();
                     record(`stopped at step ${step}`);
                     return;
@@ -52054,6 +52132,7 @@ test.describe('cloud collaboration fuzz', () => {
             }
             expect(freshErrors).toEqual([]);
             logAppTimings();
+            await logRoomMetrics();
             const afterPhase5Wasm = await logWasmPhase('after-Phase-5');
             expect(
                 afterPhase5Wasm.mMb - afterPhase3bPartedWasm.mMb,

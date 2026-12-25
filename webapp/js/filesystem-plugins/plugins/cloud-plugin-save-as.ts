@@ -151,8 +151,25 @@ export const cloudPluginSaveAsMethods = {
                         assetId,
                         websiteBaseUrl: this._websiteBaseUrl
                     });
+                    const inlineRoomCredentials =
+                        typeof asset.roomToken === 'string' &&
+                        asset.roomToken &&
+                        typeof asset.roomUrl === 'string' &&
+                        asset.roomUrl &&
+                        canReuseRoomToken(
+                            asset.roomToken,
+                            ROOM_TOKEN_REUSE_MIN_TTL_MS,
+                            { reuseNonJwt: true }
+                        )
+                            ? {
+                                  token: asset.roomToken,
+                                  roomUrl: asset.roomUrl
+                              }
+                            : null;
                     const [roomCredentials] = await Promise.all([
-                        this._fetchRoomToken(assetId),
+                        inlineRoomCredentials
+                            ? Promise.resolve(inlineRoomCredentials)
+                            : this._fetchRoomToken(assetId),
                         typeof seeder._ensureSaveGrant === 'function'
                             ? seeder._ensureSaveGrant(
                                   seed.glyphCount,

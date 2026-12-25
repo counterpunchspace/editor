@@ -1719,7 +1719,7 @@ fn ligature_affected_by_kerning_change(
         .pruned_masters
         .iter()
         .zip(new_header.pruned_masters.iter())
-        .any(|(a, b)| a.kerning_rtl != b.kerning_rtl)
+        .any(|(a, b)| a.kerning_rtl != b.kerning_rtl || a.format_specific != b.format_specific)
     {
         return true;
     }

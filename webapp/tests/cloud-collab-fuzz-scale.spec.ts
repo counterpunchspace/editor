@@ -626,7 +626,9 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
                     freshWasmLogs.push(text);
                 }
             });
+            const freshTraffic = roomTraffic[roomTraffic.length - 1];
             const freshMark = markOpenTraffic(...roomTraffic);
+            const freshSocketStart = freshTraffic?.sockets.length ?? 0;
             const fullHydrateStartMs = Date.now();
             await gotoEditorPage(
                 freshPage,
@@ -645,6 +647,20 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
             const afterBridgeMs = Date.now();
             await waitForCloudLiveIdle(freshPage, 60000);
             const afterLiveIdleMs = Date.now();
+            const freshRoomHttpCalls = roomTraffic.reduce(
+                (sum, recorder, idx) =>
+                    sum +
+                    recorder.requests
+                        .slice(freshMark.requestCounts[idx] ?? 0)
+                        .filter((req) => req.page === freshPage).length,
+                0
+            );
+            const freshRoomWsCalls = freshTraffic
+                ? freshTraffic.sockets
+                      .slice(freshSocketStart)
+                      .filter((sock) => sock.event === 'open').length
+                : 0;
+            const openRoomCalls = freshRoomHttpCalls + freshRoomWsCalls;
             const fustatHydrateFullMs = afterLiveIdleMs - fullHydrateStartMs;
             const fustatHydrateFullPhases = {
                 gotoMs: afterGotoMs - fullHydrateStartMs,
@@ -725,7 +741,8 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
                     delayTarget,
                     fustatSeedMs,
                     fustatHydrateFullMs,
-                    fustatHydrateSparseMs
+                    fustatHydrateSparseMs,
+                    openRoomCalls
                 })}`
             );
             record(`done seed=${SEED}`);

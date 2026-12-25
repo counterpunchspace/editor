@@ -517,6 +517,7 @@ export const cloudPluginOpenMethods = {
             authMs: 0,
             roomTokenMs: 0,
             structuralPackMs: 0,
+            structuralPrefetchMs: null as number | null,
             coreDecodeMs: 0,
             glyphPackWallMs: 0,
             rustStreamCpuMs: 0,
@@ -682,6 +683,8 @@ export const cloudPluginOpenMethods = {
                                     loadedLogIds.set(docId, logId);
                                 }
                                 prefetchedHit = true;
+                                phaseTimings.structuralPrefetchMs =
+                                    prefetchedPack.durationMs;
                                 session.update({
                                     completed: initialDocumentIds.length,
                                     total: initialDocumentIds.length
@@ -1595,6 +1598,13 @@ export const cloudPluginOpenMethods = {
                                     structuralPackMs: Math.round(
                                         phaseTimings.structuralPackMs
                                     ),
+                                    structuralPrefetchMs:
+                                        phaseTimings.structuralPrefetchMs !==
+                                        null
+                                            ? Math.round(
+                                                  phaseTimings.structuralPrefetchMs
+                                              )
+                                            : null,
                                     coreDecodeMs: Math.round(
                                         phaseTimings.coreDecodeMs
                                     ),

@@ -2185,6 +2185,9 @@ async function publishCloudDocumentPart(
     };
     if (options.collaborationMessage)
         body.collaborationMessages = [options.collaborationMessage];
+    const sentPerfAt =
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
+    recordCloudRoomOutboundBytes(options.update.byteLength);
     const response = await fetch(liveUrl, {
         method: 'POST',
         headers: {
@@ -2237,6 +2240,13 @@ async function publishCloudDocumentPart(
             seq: options.seq
         }
     );
+    if (durable) {
+        const ackElapsedMs =
+            (typeof performance !== 'undefined'
+                ? performance.now()
+                : Date.now()) - sentPerfAt;
+        recordCloudRoomAckMs(ackElapsedMs);
+    }
     if (durable && options.onAck) {
         const rawLastLogId = payload?.lastLogId;
         const lastLogId =
@@ -2466,6 +2476,103 @@ export function importCollaborationMessageHistory(
             })
         )
     );
+}
+
+// ── DO round-trip & room traffic efficiency metrics ──────────────────────────
+
+const CLOUD_ROOM_METRICS_MAX_SAMPLES = 2000;
+
+export interface CloudRoomMetricsSummary {
+    ackCount: number;
+    ackAvgMs: number;
+    ackPeakMs: number;
+    editCount: number;
+    bytesMedian: number;
+    bytesPeak: number;
+}
+
+const cloudRoomAckRing: number[] = [];
+let cloudRoomAckWriteIdx = 0;
+const cloudRoomBytesRing: number[] = [];
+let cloudRoomBytesWriteIdx = 0;
+
+export function recordCloudRoomAckMs(ms: number): void {
+    if (!Number.isFinite(ms) || ms < 0) return;
+    if (cloudRoomAckRing.length < CLOUD_ROOM_METRICS_MAX_SAMPLES) {
+        cloudRoomAckRing.push(ms);
+    } else {
+        cloudRoomAckRing[
+            cloudRoomAckWriteIdx % CLOUD_ROOM_METRICS_MAX_SAMPLES
+        ] = ms;
+    }
+    cloudRoomAckWriteIdx += 1;
+}
+
+export function recordCloudRoomOutboundBytes(byteLength: number): void {
+    if (!Number.isFinite(byteLength) || byteLength < 0) return;
+    if (cloudRoomBytesRing.length < CLOUD_ROOM_METRICS_MAX_SAMPLES) {
+        cloudRoomBytesRing.push(byteLength);
+    } else {
+        cloudRoomBytesRing[
+            cloudRoomBytesWriteIdx % CLOUD_ROOM_METRICS_MAX_SAMPLES
+        ] = byteLength;
+    }
+    cloudRoomBytesWriteIdx += 1;
+}
+
+export function resetCloudRoomMetrics(): void {
+    cloudRoomAckRing.length = 0;
+    cloudRoomAckWriteIdx = 0;
+    cloudRoomBytesRing.length = 0;
+    cloudRoomBytesWriteIdx = 0;
+}
+
+export function readCloudRoomMetrics(): CloudRoomMetricsSummary {
+    const ackCount = cloudRoomAckRing.length;
+    let ackSum = 0;
+    let ackPeakMs = 0;
+    for (let i = 0; i < ackCount; i += 1) {
+        const value = cloudRoomAckRing[i];
+        ackSum += value;
+        if (value > ackPeakMs) ackPeakMs = value;
+    }
+    const ackAvgMs = ackCount > 0 ? ackSum / ackCount : 0;
+
+    const editCount = cloudRoomBytesRing.length;
+    let bytesMedian = 0;
+    let bytesPeak = 0;
+    if (editCount > 0) {
+        const sorted = [...cloudRoomBytesRing].sort((a, b) => a - b);
+        const mid = Math.floor(editCount / 2);
+        bytesMedian =
+            editCount % 2 === 1
+                ? sorted[mid]
+                : (sorted[mid - 1] + sorted[mid]) / 2;
+        bytesPeak = sorted[editCount - 1];
+    }
+
+    return {
+        ackCount,
+        ackAvgMs,
+        ackPeakMs,
+        editCount,
+        bytesMedian,
+        bytesPeak
+    };
+}
+
+if (typeof window !== 'undefined') {
+    (
+        window as Window & {
+            __counterpunchCloudMetrics?: {
+                resetCloudRoomMetrics: typeof resetCloudRoomMetrics;
+                readCloudRoomMetrics: typeof readCloudRoomMetrics;
+            };
+        }
+    ).__counterpunchCloudMetrics = {
+        resetCloudRoomMetrics,
+        readCloudRoomMetrics
+    };
 }
 
 // ── Binary ↔ base64 helpers ──────────────────────────────────────────────────

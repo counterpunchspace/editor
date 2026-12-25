@@ -14,6 +14,7 @@ import {
     fetchCloudRoomToken,
     type CloudRoomTokenResult
 } from '../../cloud-adapter-support';
+import { fontCompilation } from '../../font-compilation';
 import { resolveWebsiteURL } from '../../website-url';
 import {
     FONT_CORE_DOCUMENT_ID,
@@ -167,6 +168,12 @@ export function startSpeculativeCloudOpenPrefetch(
             for (const documentId of shards.keys()) {
                 logIds.set(documentId, hydrator.hydratedLogId(documentId));
             }
+            // Start worker WASM compilation once the structural pack has landed
+            // so it does not compete with main-thread WASM compile during t=0..1.5s,
+            // while still finishing before `fontLoaded` needs it.
+            if (!controller?.signal.aborted && typeof Worker !== 'undefined') {
+                void fontCompilation.initialize().catch(() => undefined);
+            }
             return {
                 shards,
                 logIds,
@@ -177,86 +184,115 @@ export function startSpeculativeCloudOpenPrefetch(
         }
     });
 
-    // Sequence the large glyph `/pack` download after the tiny 5-shard
-    // structural `/pack` settles so 1,000+ glyph shard reads never starve
-    // `font-core` / `catalog:0` / `kerning:0` on single-process Workers or
-    // local SQLite, while still overlapping all glyph downloads with the
-    // ~1.7s cold WASM compile.
+    // Give the tiny 5-shard structural `/pack` a 50ms head start so it hits
+    // the server first with zero contention, then launch glyph `/pack` at
+    // concurrency 5 (leaving 1 of the 6 HTTP/1.1 connections free for
+    // structural `/pack`) so all glyphs download in parallel with WASM compile.
     const bufferedGlyphBatches: SpeculativeGlyphBatch[] = [];
     let glyphBatchSubscriber: SpeculativeGlyphBatchSubscriber | null = null;
+    let cancelStaggerWait: (() => void) | null = null;
+
+    const structuralHeadStartPromise = new Promise<void>((resolve) => {
+        let done = false;
+        let staggerTimer: ReturnType<typeof setTimeout> | null = null;
+        const finish = (): void => {
+            if (done) return;
+            done = true;
+            if (staggerTimer !== null) {
+                clearTimeout(staggerTimer);
+                staggerTimer = null;
+            }
+            cancelStaggerWait = null;
+            resolve();
+        };
+        cancelStaggerWait = finish;
+        void roomTokenPromise.then(
+            () => {
+                if (done) return;
+                staggerTimer = setTimeout(finish, 50);
+            },
+            () => finish()
+        );
+        void structuralPackPromise.then(finish, finish);
+    });
 
     const glyphPackPromise: Promise<SpeculativeGlyphPackResult | null> =
-        Promise.all([
-            roomTokenPromise,
-            structuralPackPromise.catch(() => null)
-        ]).then(async ([{ result }]) => {
-            if (controller?.signal.aborted) {
-                return null;
-            }
-            const glyphShardIds = result.glyphShardIds;
-            if (
-                !glyphShardIds ||
-                glyphShardIds.length === 0 ||
-                isSparseUrlParamSet() ||
-                shouldAutoSparseHydrate(glyphShardIds.length)
-            ) {
-                return null;
-            }
-            const t0 = nowMs();
-            const hydrator = new CloudAdapter({
-                assetId: trimmedId,
-                websiteBaseUrl
-            });
-            try {
-                const shards = await hydrator.hydrateDocumentSet(
-                    result.token,
-                    result.roomUrl,
-                    [...glyphShardIds],
-                    {
-                        ...(controller ? { signal: controller.signal } : {}),
-                        onBatchReady: (batchShards) => {
-                            if (
-                                controller?.signal.aborted ||
-                                batchShards.size === 0
-                            ) {
-                                return;
-                            }
-                            const batchLogIds = new Map<
-                                string,
-                                number | null
-                            >();
-                            for (const documentId of batchShards.keys()) {
-                                batchLogIds.set(
-                                    documentId,
-                                    hydrator.hydratedLogId(documentId)
-                                );
-                            }
-                            const batch: SpeculativeGlyphBatch = {
-                                shards: batchShards,
-                                logIds: batchLogIds
-                            };
-                            if (glyphBatchSubscriber) {
-                                glyphBatchSubscriber(batch);
-                            } else {
-                                bufferedGlyphBatches.push(batch);
+        Promise.all([roomTokenPromise, structuralHeadStartPromise]).then(
+            async ([{ result }]) => {
+                if (controller?.signal.aborted) {
+                    return null;
+                }
+                const glyphShardIds = result.glyphShardIds;
+                if (
+                    !glyphShardIds ||
+                    glyphShardIds.length === 0 ||
+                    isSparseUrlParamSet() ||
+                    shouldAutoSparseHydrate(glyphShardIds.length)
+                ) {
+                    return null;
+                }
+                const t0 = nowMs();
+                const hydrator = new CloudAdapter({
+                    assetId: trimmedId,
+                    websiteBaseUrl
+                });
+                try {
+                    const shards = await hydrator.hydrateDocumentSet(
+                        result.token,
+                        result.roomUrl,
+                        [...glyphShardIds],
+                        {
+                            concurrency: 5,
+                            ...(controller
+                                ? { signal: controller.signal }
+                                : {}),
+                            onBatchReady: (batchShards) => {
+                                if (
+                                    controller?.signal.aborted ||
+                                    batchShards.size === 0
+                                ) {
+                                    return;
+                                }
+                                const batchLogIds = new Map<
+                                    string,
+                                    number | null
+                                >();
+                                for (const documentId of batchShards.keys()) {
+                                    batchLogIds.set(
+                                        documentId,
+                                        hydrator.hydratedLogId(documentId)
+                                    );
+                                }
+                                const batch: SpeculativeGlyphBatch = {
+                                    shards: batchShards,
+                                    logIds: batchLogIds
+                                };
+                                if (glyphBatchSubscriber) {
+                                    glyphBatchSubscriber(batch);
+                                } else {
+                                    bufferedGlyphBatches.push(batch);
+                                }
                             }
                         }
+                    );
+                    const logIds = new Map<string, number | null>();
+                    for (const documentId of shards.keys()) {
+                        logIds.set(
+                            documentId,
+                            hydrator.hydratedLogId(documentId)
+                        );
                     }
-                );
-                const logIds = new Map<string, number | null>();
-                for (const documentId of shards.keys()) {
-                    logIds.set(documentId, hydrator.hydratedLogId(documentId));
+                    return {
+                        requestedIds: [...glyphShardIds],
+                        shards,
+                        logIds,
+                        durationMs: nowMs() - t0
+                    };
+                } finally {
+                    hydrator.disconnect();
                 }
-                return {
-                    requestedIds: [...glyphShardIds],
-                    shards,
-                    logIds,
-                    durationMs: nowMs() - t0
-                };
-            } finally {
-                hydrator.disconnect();
             }
-        });
+        );
 
     // Speculative prefetches must never surface unhandled rejections if they
     // fail (e.g. 401 before sign-in) or are never consumed.
@@ -302,6 +338,8 @@ export function startSpeculativeCloudOpenPrefetch(
             } catch {
                 // Ignore abort errors
             }
+            cancelStaggerWait?.();
+            cancelStaggerWait = null;
         }
     };
     pendingPrefetch = entry;

@@ -461,7 +461,31 @@ export async function createPendingCloudAsset(options: {
         throw new Error(`Failed to create cloud asset: ${resp.status} ${err}`);
     }
 
-    const { asset } = (await resp.json()) as { asset: CloudAsset };
+    const data = (await resp.json()) as {
+        asset: CloudAsset;
+        roomToken?: string;
+        roomUrl?: string;
+    };
+    const asset = data.asset;
+    const inlineRoomToken =
+        typeof data.roomToken === 'string' && data.roomToken
+            ? data.roomToken
+            : typeof asset?.roomToken === 'string' && asset.roomToken
+              ? asset.roomToken
+              : undefined;
+    const inlineRoomUrl =
+        typeof data.roomUrl === 'string' && data.roomUrl
+            ? data.roomUrl
+            : typeof asset?.roomUrl === 'string' && asset.roomUrl
+              ? asset.roomUrl
+              : undefined;
+    if (inlineRoomToken && inlineRoomUrl) {
+        return {
+            ...asset,
+            roomToken: inlineRoomToken,
+            roomUrl: inlineRoomUrl
+        };
+    }
     return asset;
 }
 
@@ -469,6 +493,7 @@ export interface CloudPendingAssetHost {
     _websiteBaseUrl: string;
     _eligibility: unknown;
     _ensureCloudUser(options: { allowSignInPrompt: boolean }): Promise<unknown>;
+    _ensureCloudSizePolicy?(): Promise<unknown>;
     prepareToSeed(): Promise<void>;
     _consumePreparedSeed?(): CloudPreparedSeedShards | null;
 }
@@ -495,8 +520,17 @@ export async function prepareAndCreatePendingCloudAsset(
                   (error) => ({ ok: false as const, error })
               )
         : null;
+    const userPromise = host._ensureCloudUser({ allowSignInPrompt: true });
+    // Overlap size-policy fetch with local hydration and seed preparation once
+    // auth resolves (never before auth, to avoid double prompts or unauth calls).
+    const sizePolicyPrefetch =
+        typeof host._ensureCloudSizePolicy === 'function'
+            ? userPromise.then((u) =>
+                  u ? host._ensureCloudSizePolicy!().catch(() => null) : null
+              )
+            : null;
     const [user, localHydrateResult] = await Promise.all([
-        host._ensureCloudUser({ allowSignInPrompt: true }),
+        userPromise,
         localHydratePromise
     ]);
     if (!user) {
@@ -505,6 +539,7 @@ export async function prepareAndCreatePendingCloudAsset(
     if (localHydrateResult && !localHydrateResult.ok) {
         throw localHydrateResult.error;
     }
+    void sizePolicyPrefetch;
     await host.prepareToSeed();
     const preEncoded = host._consumePreparedSeed?.() ?? null;
     const seed = await captureCloudSaveSeedState(undefined, preEncoded);
@@ -1165,6 +1200,8 @@ export interface CloudAsset {
     createdAt: number;
     updatedAt: number;
     connectedPeers?: number;
+    roomToken?: string;
+    roomUrl?: string;
 }
 
 export interface CloudEligibility {

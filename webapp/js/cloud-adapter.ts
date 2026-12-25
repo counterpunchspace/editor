@@ -129,6 +129,8 @@ import {
     extractRoleFromRoomToken,
     abortSignalWithTimeout,
     ackIsDurable,
+    recordCloudRoomAckMs,
+    recordCloudRoomOutboundBytes,
     assertAndAssembleContiguousTailFrames,
     isWebSocketOpen,
     assertEncodableDocumentState,
@@ -446,6 +448,7 @@ export type WorkerRebaselineState =
 export type OutboundInFlightAck = {
     transactionIds: string[];
     sentAt: number;
+    sentPerfAt?: number;
 };
 
 export class CloudAdapter {
@@ -4485,12 +4488,15 @@ export class CloudAdapter {
             return false;
         }
         const seq = this._seqFor(item.clientTransactionId);
+        const sentPerfAt =
+            typeof performance !== 'undefined' ? performance.now() : Date.now();
         if (item.clientTransactionId || options.alwaysTrackAckTimestamp) {
             this._outboundInFlightAcks.set(seq, {
                 transactionIds: item.clientTransactionId
                     ? [item.clientTransactionId]
                     : [],
-                sentAt: Date.now()
+                sentAt: Date.now(),
+                sentPerfAt
             });
         }
         options.onBeforeSend?.(seq);
@@ -4506,6 +4512,7 @@ export class CloudAdapter {
                         : null
                 })
             );
+            recordCloudRoomOutboundBytes(item.update.byteLength);
             options.onSent?.();
             return true;
         } catch (error) {
@@ -4667,8 +4674,15 @@ export class CloudAdapter {
         if (this._outboundQueueState.kind === 'transient-hold')
             this._outboundQueueState.retries = 0;
         this._transientRefusedSeqs.delete(seq);
-        const pendingTransactionIds =
-            this._outboundInFlightAcks.get(seq)?.transactionIds ?? [];
+        const ackEntry = this._outboundInFlightAcks.get(seq);
+        if (ackEntry?.sentPerfAt !== undefined) {
+            const elapsedMs =
+                (typeof performance !== 'undefined'
+                    ? performance.now()
+                    : Date.now()) - ackEntry.sentPerfAt;
+            recordCloudRoomAckMs(elapsedMs);
+        }
+        const pendingTransactionIds = ackEntry?.transactionIds ?? [];
         this._outboundInFlightAcks.delete(seq);
         for (const id of pendingTransactionIds)
             this._seqByTransactionId.delete(id);
