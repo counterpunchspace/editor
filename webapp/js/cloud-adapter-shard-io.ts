@@ -458,7 +458,8 @@ type ShardIoSeedArgs = [
     options: CloudShardIoOptions | undefined,
     cursor: CloudShardIoProgress,
     sharedState?: SeedPackSharedState,
-    maxAttempts?: number
+    maxAttempts?: number,
+    saveGrantPromise?: Promise<void>
 ];
 
 type ShardIoHydrateArgs = [
@@ -474,6 +475,7 @@ export interface CloudAdapterShardIoHost {
     _websiteBaseUrl: string;
     _saveGrant: unknown;
     _saveGrantGlyphCount?: number;
+    _saveGrantInFlight?: { glyphCount: number; promise: Promise<void> } | null;
     _noteTransferActivity(activity: 'sending' | 'receiving'): void;
     _noteHydratedLogId?(documentId: string, logId: number | null): void;
     _ensureSaveGrant(glyphCount: number, signal?: AbortSignal): Promise<void>;
@@ -578,29 +580,48 @@ export const cloudAdapterShardIoMethods = {
             return;
         }
         throwIfAborted(signal);
-        try {
-            const response = await fetch(
-                `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(this._assetId)}/seed-grant`,
-                {
-                    method: 'POST',
-                    credentials: 'include',
-                    cache: 'no-store',
-                    headers: getCloudRequestHeaders({
-                        'Content-Type': 'application/json'
-                    }),
-                    body: JSON.stringify({ glyphCount }),
-                    signal: abortSignalWithTimeout(signal, 15_000)
+        const existingInFlight = this._saveGrantInFlight;
+        if (existingInFlight && existingInFlight.glyphCount >= glyphCount) {
+            await existingInFlight.promise;
+            throwIfAborted(signal);
+            return;
+        }
+        const inFlightPromise = (async () => {
+            try {
+                const response = await fetch(
+                    `${this._websiteBaseUrl}/api/cloud/assets/${encodeURIComponent(this._assetId)}/seed-grant`,
+                    {
+                        method: 'POST',
+                        credentials: 'include',
+                        cache: 'no-store',
+                        headers: getCloudRequestHeaders({
+                            'Content-Type': 'application/json'
+                        }),
+                        body: JSON.stringify({ glyphCount }),
+                        signal: abortSignalWithTimeout(signal, 15_000)
+                    }
+                );
+                if (!response.ok) return;
+                const data = (await response.json()) as {
+                    grant?: unknown;
+                } | null;
+                if (data?.grant) {
+                    this._saveGrant = data.grant;
+                    this._saveGrantGlyphCount = glyphCount;
                 }
-            );
-            if (!response.ok) return;
-            const data = (await response.json()) as { grant?: unknown } | null;
-            if (data?.grant) {
-                this._saveGrant = data.grant;
-                this._saveGrantGlyphCount = glyphCount;
+            } catch (error) {
+                if (signal?.aborted) throw error;
+                /* The room still accepts a per-pack authorize grant. */
             }
-        } catch (error) {
-            if (signal?.aborted) throw error;
-            /* The room still accepts a per-pack authorize grant. */
+        })();
+        const inFlight = { glyphCount, promise: inFlightPromise };
+        this._saveGrantInFlight = inFlight;
+        try {
+            await inFlightPromise;
+        } finally {
+            if (this._saveGrantInFlight === inFlight) {
+                this._saveGrantInFlight = null;
+            }
         }
     },
     async _runPackSlots<T, R>(
@@ -755,8 +776,15 @@ export const cloudAdapterShardIoMethods = {
         glyphCount: number,
         options?: CloudShardIoOptions
     ): Promise<CloudSeedDocumentSetResult> {
-        await this._ensureSaveGrant(glyphCount, options?.signal);
         const seedStartedAt = performance.now();
+        // Overlap `/seed-grant` fetch (when not already cached from an inline
+        // `POST /api/cloud/assets` grant) with pack partitioning and SHA-256
+        // frame assembly so grant RTT is hidden behind CPU work.
+        const saveGrantPromise = this._ensureSaveGrant(
+            glyphCount,
+            options?.signal
+        );
+        saveGrantPromise.catch(() => undefined);
         const batches = spreadPackItems(
             shards,
             (shard) => shard.bytes.byteLength,
@@ -804,7 +832,8 @@ export const cloudAdapterShardIoMethods = {
                         options,
                         cursor,
                         state,
-                        maxAttempts
+                        maxAttempts,
+                        saveGrantPromise
                     ),
                 (batch) =>
                     mapPool(
@@ -847,7 +876,8 @@ export const cloudAdapterShardIoMethods = {
         options: CloudShardIoOptions | undefined,
         cursor: CloudShardIoProgress,
         sharedState?: SeedPackSharedState,
-        maxAttempts = 4
+        maxAttempts = 4,
+        saveGrantPromise?: Promise<void>
     ): Promise<SeedRowResult[]> {
         const bytesById = new Map(
             shards.map((shard) => [shard.documentId, shard.bytes.byteLength])
@@ -866,9 +896,6 @@ export const cloudAdapterShardIoMethods = {
             `seed-${Date.now()}-${Math.random().toString(16).slice(2)}`;
         let idempotencyKey = makeIdempotencyKey();
         let idempotencyRemainingCount = state.remaining.length;
-        const saveGrantHeader = isSaveGrantFresh(this._saveGrant)
-            ? JSON.stringify(this._saveGrant)
-            : null;
         return runPackAttempts({
             attempts: maxAttempts,
             channel: 'pack seed failed',
@@ -924,6 +951,13 @@ export const cloudAdapterShardIoMethods = {
                 const assemblyMs = Math.round(
                     performance.now() - assemblyStartedAt
                 );
+                if (saveGrantPromise) {
+                    await saveGrantPromise;
+                    throwIfAborted(options?.signal);
+                }
+                const saveGrantHeader = isSaveGrantFresh(this._saveGrant)
+                    ? JSON.stringify(this._saveGrant)
+                    : null;
                 const httpStartedAt = performance.now();
                 const { response, body } = await fetchPackResponseStream(
                     normalizeCloudShardPackUrl(

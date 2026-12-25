@@ -160,6 +160,7 @@ export function startSpeculativeCloudOpenPrefetch(
             .catch(() => undefined);
     }
 
+    let roomTokenResult: CloudRoomTokenResult | null = null;
     const roomTokenPromise = (async () => {
         const t0 = nowMs();
         const result = await fetchCloudRoomToken({
@@ -167,6 +168,7 @@ export function startSpeculativeCloudOpenPrefetch(
             assetId: trimmedId,
             signal: controller?.signal
         });
+        roomTokenResult = result;
         return {
             result,
             durationMs: nowMs() - t0
@@ -200,44 +202,25 @@ export function startSpeculativeCloudOpenPrefetch(
         }
     });
 
-    // Give the tiny 5-shard structural `/pack` a 50ms head start so it hits
-    // the server first with zero contention, then launch glyph `/pack` at
-    // concurrency 5 (leaving 1 of the 6 HTTP/1.1 connections free for
-    // structural `/pack`) so all glyphs download in parallel with WASM compile.
+    // Wait for the tiny 5-shard structural `/pack` to complete before starting
+    // the multi-lane glyph `/pack` prefetch. Firing glyph `/pack` requests
+    // earlier sends 2–5 concurrent requests to the single-threaded `font-core`
+    // DO (`fetchHubAccessEpochContext`) while `structuralPackPromise` is still
+    // reading `font-core`, starving structural hydration. Starting glyph
+    // `/pack` immediately upon `structuralPackPromise` resolution gives
+    // structural reads uncontended DO access while glyph downloads still
+    // overlap with WASM ready, `coreDecodeMs`, `openRustDoc`, and SHA-256
+    // hashing.
     const bufferedGlyphBatches: SpeculativeGlyphBatch[] = [];
     let glyphBatchSubscriber: SpeculativeGlyphBatchSubscriber | null = null;
-    let cancelStaggerWait: (() => void) | null = null;
-
-    const structuralHeadStartPromise = new Promise<void>((resolve) => {
-        let done = false;
-        let staggerTimer: ReturnType<typeof setTimeout> | null = null;
-        const finish = (): void => {
-            if (done) return;
-            done = true;
-            if (staggerTimer !== null) {
-                clearTimeout(staggerTimer);
-                staggerTimer = null;
-            }
-            cancelStaggerWait = null;
-            resolve();
-        };
-        cancelStaggerWait = finish;
-        void roomTokenPromise.then(
-            () => {
-                if (done) return;
-                staggerTimer = setTimeout(finish, 50);
-            },
-            () => finish()
-        );
-        void structuralPackPromise.then(finish, finish);
-    });
 
     const glyphPackPromise: Promise<SpeculativeGlyphPackResult | null> =
-        Promise.all([roomTokenPromise, structuralHeadStartPromise]).then(
-            async ([{ result }]) => {
-                if (controller?.signal.aborted) {
+        structuralPackPromise.then(
+            async () => {
+                if (controller?.signal.aborted || !roomTokenResult) {
                     return null;
                 }
+                const result = roomTokenResult;
                 const glyphShardIds = result.glyphShardIds;
                 if (
                     !glyphShardIds ||
@@ -309,7 +292,8 @@ export function startSpeculativeCloudOpenPrefetch(
                 } finally {
                     hydrator.disconnect();
                 }
-            }
+            },
+            () => null
         );
 
     // Speculative prefetches must never surface unhandled rejections if they
@@ -356,8 +340,6 @@ export function startSpeculativeCloudOpenPrefetch(
             } catch {
                 // Ignore abort errors
             }
-            cancelStaggerWait?.();
-            cancelStaggerWait = null;
         }
     };
     pendingPrefetch = entry;

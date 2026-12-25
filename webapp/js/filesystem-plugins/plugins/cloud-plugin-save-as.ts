@@ -181,19 +181,21 @@ export const cloudPluginSaveAsMethods = {
                         typeof seeder.setSaveGrant === 'function'
                     ) {
                         seeder.setSaveGrant(inlineSeedGrant, seed.glyphCount);
-                    }
-                    const [roomCredentials] = await Promise.all([
-                        inlineRoomCredentials
-                            ? Promise.resolve(inlineRoomCredentials)
-                            : this._fetchRoomToken(assetId),
-                        !inlineSeedGrant &&
+                    } else if (
+                        !inlineRoomCredentials &&
                         typeof seeder._ensureSaveGrant === 'function'
-                            ? seeder._ensureSaveGrant(
-                                  seed.glyphCount,
-                                  session.signal
-                              )
-                            : Promise.resolve()
-                    ]);
+                    ) {
+                        // Start `/seed-grant` concurrently with `_fetchRoomToken`
+                        // without blocking `seedDocumentSet` from beginning pack
+                        // framing as soon as room credentials arrive (the
+                        // adapter deduplicates the in-flight grant request).
+                        seeder
+                            ._ensureSaveGrant(seed.glyphCount, session.signal)
+                            .catch(() => undefined);
+                    }
+                    const roomCredentials = inlineRoomCredentials
+                        ? inlineRoomCredentials
+                        : await this._fetchRoomToken(assetId);
                     ({ token, roomUrl } = roomCredentials);
                     throwIfAborted(session.signal);
                     seed = await recaptureCloudSaveSeedIfBridgeChanged(seed);

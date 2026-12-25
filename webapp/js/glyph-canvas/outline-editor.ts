@@ -1041,6 +1041,43 @@ function isAnchorSessionDataEmpty(data: AnchorDragSessionData): boolean {
     );
 }
 
+export type OffCurveAltDragConstraint = {
+    contourIndex: number;
+    nodeIndex: number;
+    anchorX: number;
+    anchorY: number;
+    directionX: number;
+    directionY: number;
+    anchorIsSmooth: boolean;
+};
+
+export type SmoothOnCurveAltDragConstraint = {
+    contourIndex: number;
+    nodeIndex: number;
+    linePointX: number;
+    linePointY: number;
+    directionX: number;
+    directionY: number;
+};
+
+export type PendingAltDuplicateDrag = {
+    sourceShapeIndices: number[];
+    duplicated: boolean;
+    totalDeltaX: number;
+    totalDeltaY: number;
+};
+
+export type PointDragModifierState =
+    | { kind: 'none' }
+    | { kind: 'preserve-handles' }
+    | { kind: 'off-curve-alt'; constraint: OffCurveAltDragConstraint }
+    | {
+          kind: 'smooth-on-curve-alt';
+          constraint: SmoothOnCurveAltDragConstraint;
+      }
+    | { kind: 'alt-duplicate'; duplicate: PendingAltDuplicateDrag }
+    | { kind: 'proportional-nudge'; plan: ProportionalNudgeDragPlan };
+
 export type TransientAnchor = {
     pluginId: string;
     name: string;
@@ -1048,6 +1085,28 @@ export type TransientAnchor = {
     y: number;
     defaultX: number;
 };
+
+export type TransientAnchorState = {
+    anchors: TransientAnchor[];
+    cacheKey: string;
+    queryGeneration: number;
+    hovered: TransientAnchor | null;
+    selected: TransientAnchor | null;
+    drag: TransientAnchor | null;
+};
+
+function createEmptyTransientAnchorState(
+    queryGeneration: number = 0
+): TransientAnchorState {
+    return {
+        anchors: [],
+        cacheKey: '',
+        queryGeneration,
+        hovered: null,
+        selected: null,
+        drag: null
+    };
+}
 
 export type PendingTransientKeyboardCommit = TransientAnchor & {
     glyphName: string;
@@ -1069,6 +1128,7 @@ export type TransientKeyboardCommitState =
           kind: 'committing';
           generation: number;
           pending: PendingTransientKeyboardCommit;
+          inFlight: Promise<void> | null;
       };
 
 const MAX_DRAWING_SELECTION_STATE_CACHE = 64;
@@ -1769,46 +1829,163 @@ export class OutlineEditor {
     private _cachedAnchorDragScopeVisibleKey: string = '';
     private _cachedAnchorDragScopeGlyphNames: Set<string> | null = null;
     private _liveOutlineRefreshGlyphNames: Set<string> = new Set();
-    private _pointDragPreserveHandlePositions: boolean = false;
-    private _offCurveAltDragConstraint: {
-        contourIndex: number;
-        nodeIndex: number;
-        anchorX: number;
-        anchorY: number;
-        directionX: number;
-        directionY: number;
-        anchorIsSmooth: boolean;
-    } | null = null;
-    private _smoothOnCurveAltDragConstraint: {
-        contourIndex: number;
-        nodeIndex: number;
-        linePointX: number;
-        linePointY: number;
-        directionX: number;
-        directionY: number;
-    } | null = null;
-    private _pendingAltDuplicateDrag: {
-        sourceShapeIndices: number[];
-        duplicated: boolean;
-        totalDeltaX: number;
-        totalDeltaY: number;
-    } | null = null;
+    private _pointDragModifierState: PointDragModifierState = { kind: 'none' };
+    get pointDragModifierState(): PointDragModifierState {
+        return this._pointDragModifierState ?? { kind: 'none' };
+    }
+    resetPointDragModifiers(): void {
+        this._pointDragModifierState = { kind: 'none' };
+    }
+    private get _pointDragPreserveHandlePositions(): boolean {
+        return this.pointDragModifierState.kind === 'preserve-handles';
+    }
+    private set _pointDragPreserveHandlePositions(preserve: boolean) {
+        if (preserve) {
+            this._pointDragModifierState = { kind: 'preserve-handles' };
+        } else if (this._pointDragModifierState?.kind === 'preserve-handles') {
+            this._pointDragModifierState = { kind: 'none' };
+        }
+    }
+    private get _offCurveAltDragConstraint(): OffCurveAltDragConstraint | null {
+        const state = this.pointDragModifierState;
+        return state.kind === 'off-curve-alt' ? state.constraint : null;
+    }
+    private set _offCurveAltDragConstraint(
+        constraint: OffCurveAltDragConstraint | null
+    ) {
+        if (constraint) {
+            this._pointDragModifierState = {
+                kind: 'off-curve-alt',
+                constraint
+            };
+        } else if (this._pointDragModifierState?.kind === 'off-curve-alt') {
+            this._pointDragModifierState = { kind: 'none' };
+        }
+    }
+    private get _smoothOnCurveAltDragConstraint(): SmoothOnCurveAltDragConstraint | null {
+        const state = this.pointDragModifierState;
+        return state.kind === 'smooth-on-curve-alt' ? state.constraint : null;
+    }
+    private set _smoothOnCurveAltDragConstraint(
+        constraint: SmoothOnCurveAltDragConstraint | null
+    ) {
+        if (constraint) {
+            this._pointDragModifierState = {
+                kind: 'smooth-on-curve-alt',
+                constraint
+            };
+        } else if (
+            this._pointDragModifierState?.kind === 'smooth-on-curve-alt'
+        ) {
+            this._pointDragModifierState = { kind: 'none' };
+        }
+    }
+    private get _pendingAltDuplicateDrag(): PendingAltDuplicateDrag | null {
+        const state = this.pointDragModifierState;
+        return state.kind === 'alt-duplicate' ? state.duplicate : null;
+    }
+    private set _pendingAltDuplicateDrag(
+        duplicate: PendingAltDuplicateDrag | null
+    ) {
+        if (duplicate) {
+            this._pointDragModifierState = {
+                kind: 'alt-duplicate',
+                duplicate
+            };
+        } else if (this._pointDragModifierState?.kind === 'alt-duplicate') {
+            this._pointDragModifierState = { kind: 'none' };
+        }
+    }
     private _lastResizePointerClient: {
         clientX: number;
         clientY: number;
     } | null = null;
-    private _proportionalNudgeDrag: ProportionalNudgeDragPlan | null = null;
-    hoveredTransientAnchor: TransientAnchor | null = null;
-    selectedTransientAnchor: TransientAnchor | null = null;
-    private _transientAnchors: TransientAnchor[] = [];
-    private _transientAnchorKey = '';
-    private _transientAnchorQueryGeneration = 0;
-    private _transientDrag: TransientAnchor | null = null;
+    private get _proportionalNudgeDrag(): ProportionalNudgeDragPlan | null {
+        const state = this.pointDragModifierState;
+        return state.kind === 'proportional-nudge' ? state.plan : null;
+    }
+    private set _proportionalNudgeDrag(plan: ProportionalNudgeDragPlan | null) {
+        if (plan) {
+            this._pointDragModifierState = {
+                kind: 'proportional-nudge',
+                plan
+            };
+        } else if (
+            this._pointDragModifierState?.kind === 'proportional-nudge'
+        ) {
+            this._pointDragModifierState = { kind: 'none' };
+        }
+    }
+    private _transientAnchorState: TransientAnchorState =
+        createEmptyTransientAnchorState();
+    private ensureTransientAnchorState(): TransientAnchorState {
+        if (!this._transientAnchorState) {
+            this._transientAnchorState = createEmptyTransientAnchorState();
+        }
+        return this._transientAnchorState;
+    }
+    get transientAnchorState(): TransientAnchorState {
+        return this.ensureTransientAnchorState();
+    }
+    resetTransientAnchorState(): void {
+        const prev = this._transientAnchorState;
+        const nextGeneration = prev ? prev.queryGeneration + 1 : 0;
+        this._transientAnchorState =
+            createEmptyTransientAnchorState(nextGeneration);
+    }
+    get hoveredTransientAnchor(): TransientAnchor | null {
+        return this.ensureTransientAnchorState().hovered;
+    }
+    set hoveredTransientAnchor(anchor: TransientAnchor | null) {
+        this.ensureTransientAnchorState().hovered = anchor;
+    }
+    get selectedTransientAnchor(): TransientAnchor | null {
+        return this.ensureTransientAnchorState().selected;
+    }
+    set selectedTransientAnchor(anchor: TransientAnchor | null) {
+        this.ensureTransientAnchorState().selected = anchor;
+    }
+    private get _transientAnchors(): TransientAnchor[] {
+        return this.ensureTransientAnchorState().anchors;
+    }
+    private set _transientAnchors(anchors: TransientAnchor[]) {
+        this.ensureTransientAnchorState().anchors = anchors;
+    }
+    private get _transientAnchorKey(): string {
+        return this.ensureTransientAnchorState().cacheKey;
+    }
+    private set _transientAnchorKey(key: string) {
+        this.ensureTransientAnchorState().cacheKey = key;
+    }
+    private get _transientAnchorQueryGeneration(): number {
+        return this.ensureTransientAnchorState().queryGeneration;
+    }
+    private set _transientAnchorQueryGeneration(generation: number) {
+        this.ensureTransientAnchorState().queryGeneration = generation;
+    }
+    private get _transientDrag(): TransientAnchor | null {
+        return this.ensureTransientAnchorState().drag;
+    }
+    private set _transientDrag(drag: TransientAnchor | null) {
+        this.ensureTransientAnchorState().drag = drag;
+    }
     private _transientKeyboardCommitState: TransientKeyboardCommitState = {
         kind: 'idle',
         generation: 0
     };
-    private _transientKeyboardCommitPromise: Promise<void> | null = null;
+    get transientKeyboardCommitState(): TransientKeyboardCommitState {
+        return this.getTransientKeyboardCommitState();
+    }
+    private get _transientKeyboardCommitPromise(): Promise<void> | null {
+        const state = this.getTransientKeyboardCommitState();
+        return state.kind === 'committing' ? state.inFlight : null;
+    }
+    private set _transientKeyboardCommitPromise(promise: Promise<void> | null) {
+        const state = this._transientKeyboardCommitState;
+        if (state?.kind === 'committing') {
+            state.inFlight = promise;
+        }
+    }
     _hasMoved: boolean = false;
     private setInteractionFlag(
         kind: Exclude<OutlineInteractionKind, 'idle'>,
@@ -11948,7 +12125,7 @@ export class OutlineEditor {
         this._lastPropertyPanelUpdateTime = 0;
         this._resetDragInteractionState();
         this.pendingRemoteRefreshAfterDrag = false;
-        this._pointDragPreserveHandlePositions = false;
+        this.resetPointDragModifiers();
         this.resetPathDrawingState();
         this.resetMarqueeSelection();
         this.drawingDataDirty = false;
@@ -12734,7 +12911,7 @@ export class OutlineEditor {
                 this.isSlidingSmoothPointAlongCurve = true;
                 this._metricsKeyInteractionSide = null;
                 this.lastPointDragShiftKey = e.shiftKey;
-                this._pointDragPreserveHandlePositions = false;
+                this.resetPointDragModifiers();
                 this.beginPointerDragTransaction(e, {
                     dragType: 'slide-point',
                     label: 'Move point along curve',
@@ -12755,7 +12932,6 @@ export class OutlineEditor {
                     this._metricsKeyInteractionSide = null;
                     this._pointDragDeltaX = 0;
                     this.lastPointDragShiftKey = e.shiftKey;
-                    this._pointDragPreserveHandlePositions = false;
                     this.beginPointerDragTransaction(e, {
                         dragType: 'point',
                         label: 'Nudge curve',
@@ -12772,7 +12948,6 @@ export class OutlineEditor {
                     this._metricsKeyInteractionSide = null;
                     this._pointDragDeltaX = 0;
                     this.lastPointDragShiftKey = e.shiftKey;
-                    this._pointDragPreserveHandlePositions = false;
                     this.beginPointerDragTransaction(e, {
                         dragType: 'point',
                         label: 'Nudge curve',
@@ -12850,7 +13025,7 @@ export class OutlineEditor {
                 this._pointDragDeltaX = 0;
                 this.lastPointDragShiftKey = e.shiftKey;
                 this.altKeyPressed = e.altKey;
-                this._pointDragPreserveHandlePositions = false;
+                this.resetPointDragModifiers();
                 this._captureSmoothOnCurveAltDragConstraint();
                 this._captureOffCurveAltDragConstraint();
                 this._capturePendingAltDuplicateDrag(e);
@@ -14644,10 +14819,8 @@ export class OutlineEditor {
         this.selectedComponents = this.selectedComponents.map(
             (idx) => indexMap.get(idx) ?? idx
         );
-        // Clear single-node Alt constraints so duplicated contours drag rigidly.
-        this._pointDragPreserveHandlePositions = false;
-        this._smoothOnCurveAltDragConstraint = null;
-        this._offCurveAltDragConstraint = null;
+        // Alt-duplicate mode is mutually exclusive with single-node Alt
+        // constraints, so duplicated contours drag rigidly.
         pending.duplicated = true;
         return true;
     }
@@ -15539,8 +15712,7 @@ export class OutlineEditor {
         this._preDragDesc = null;
         this.selectionResizeSnapshot = null;
         this._lastResizePointerClient = null;
-        this._pendingAltDuplicateDrag = null;
-        this._proportionalNudgeDrag = null;
+        this.resetPointDragModifiers();
         this.clearPenDrawHandleDrag();
         this.resetDragTeardownFlags();
         this.hoveredResizeHandle = null;
@@ -15958,12 +16130,8 @@ export class OutlineEditor {
             this.resetInteractionState();
         this.resetDragTeardownFlags();
         this.lastPointDragShiftKey = null;
-        this._pointDragPreserveHandlePositions = false;
-        this._offCurveAltDragConstraint = null;
-        this._smoothOnCurveAltDragConstraint = null;
         const altDuplicateDrag = this._pendingAltDuplicateDrag;
-        this._pendingAltDuplicateDrag = null;
-        this._proportionalNudgeDrag = null;
+        this.resetPointDragModifiers();
         const selectionResizeSnapshot = this.selectionResizeSnapshot;
         this.selectionResizeSnapshot = null;
         this._lastResizePointerClient = null;
@@ -17260,10 +17428,7 @@ export class OutlineEditor {
         };
     }
     hasPendingTransientAnchorKeyboardCommit(): boolean {
-        return (
-            this.getTransientKeyboardCommitState().kind !== 'idle' ||
-            this._transientKeyboardCommitPromise !== null
-        );
+        return this.getTransientKeyboardCommitState().kind !== 'idle';
     }
     async flushTransientAnchorKeyboardCommitAsync(): Promise<void> {
         const state = this.getTransientKeyboardCommitState();
@@ -17273,13 +17438,14 @@ export class OutlineEditor {
             this._transientKeyboardCommitState = {
                 kind: 'committing',
                 generation,
-                pending: state.pending
+                pending: state.pending,
+                inFlight: null
             };
             await this.commitPendingTransientAnchor(generation);
             return;
         }
-        if (this._transientKeyboardCommitPromise) {
-            await this._transientKeyboardCommitPromise;
+        if (state.kind === 'committing' && state.inFlight) {
+            await state.inFlight;
         }
     }
     private flushTransientAnchorKeyboardCommit(): void {
@@ -17311,7 +17477,8 @@ export class OutlineEditor {
         this._transientKeyboardCommitState = {
             kind: 'committing',
             generation,
-            pending
+            pending,
+            inFlight: null
         };
         const commitPromise = (async () => {
             try {
@@ -17338,12 +17505,23 @@ export class OutlineEditor {
             this._transientKeyboardCommitState = { kind: 'idle', generation };
             this.reloadTransientAnchors();
         })();
-        this._transientKeyboardCommitPromise = commitPromise;
+        if (
+            this._transientKeyboardCommitState.kind === 'committing' &&
+            this._transientKeyboardCommitState.generation === generation
+        ) {
+            this._transientKeyboardCommitState.inFlight = commitPromise;
+        }
         try {
             await commitPromise;
         } finally {
-            if (this._transientKeyboardCommitPromise === commitPromise) {
-                this._transientKeyboardCommitPromise = null;
+            if (
+                this._transientKeyboardCommitState.kind === 'committing' &&
+                this._transientKeyboardCommitState.inFlight === commitPromise
+            ) {
+                this._transientKeyboardCommitState = {
+                    kind: 'idle',
+                    generation
+                };
             }
         }
     }
@@ -17394,11 +17572,7 @@ export class OutlineEditor {
     }
     invalidateTransientAnchors(): void {
         this.cancelTransientAnchorKeyboardCommit();
-        this._transientAnchorKey = '';
-        this._transientAnchors = [];
-        this.hoveredTransientAnchor = null;
-        this.selectedTransientAnchor = null;
-        this._transientDrag = null;
+        this.resetTransientAnchorState();
         this.isDraggingTransientAnchor = false;
         this.refreshTransientAnchors();
         this.glyphCanvas.render();
@@ -22418,8 +22592,7 @@ export class OutlineEditor {
         if (!this.canSlideSmoothPointOnCurve(currentPoint)) return false;
         this.isSlidingSmoothPointAlongCurve = true;
         this.setInteractionFlag('sliding-point', true);
-        this._smoothOnCurveAltDragConstraint = null;
-        this._pointDragPreserveHandlePositions = false;
+        this.resetPointDragModifiers();
         this.lastGlyphX = null;
         this.lastGlyphY = null;
         return true;

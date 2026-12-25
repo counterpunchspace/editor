@@ -83,13 +83,15 @@ const {
 } = require('../js/cloud-adapter');
 const { CloudRefusalError } = require('../js/cloud-adapter-support');
 
+let envelopeSeq = 0;
 function makeEnvelope(id = 'tx-1') {
+    envelopeSeq += 1;
     return {
         id,
         clientTransactionId: id,
         source: 'local',
-        timestamp: Date.now(),
-        label: 'Edit',
+        timestamp: Date.now() + envelopeSeq,
+        label: `Edit ${id}`,
         changes: [],
         metadata: { action: 'edit' }
     };
