@@ -2,27 +2,32 @@ import './wasm-early-preload'; // Must be line 1: start WASM fetch+compile befor
 import './wasm-init'; // Initialize WASM module
 import './tab-lifecycle';
 import './critical-error-handler';
-import { isSafariUserAgent } from './state-manager'; // Initialize state manager early
+import { getSessionTokenFromCookie, isSafariUserAgent } from './state-manager'; // Initialize state manager early
 import { Logger } from './logger';
 import { timelineMark } from './perf-timeline';
 import { ensureRustKernelReady } from './rust-kernel';
+import {
+    parseCloudAssetIdFromFileParam,
+    startSpeculativeCloudOpenPrefetch
+} from './filesystem-plugins/plugins/cloud-open-prefetch';
 
 const console = new Logger('Bootstrap');
 
 timelineMark('app.bootstrap.moduleLoaded');
 
 // Overlap the 21 MB WASM download + compile with DOM parse, auth check, and
-// the initial 5-shard structural /pack when opening a cloud URL directly.
+// the initial room-token + 5-shard structural /pack when opening a cloud URL directly.
 try {
     const startupFile = new URLSearchParams(window.location.search).get('file');
-    if (
-        startupFile &&
-        startupFile.trim().toLowerCase().startsWith('cloud://')
-    ) {
+    const cloudAssetId = parseCloudAssetIdFromFileParam(startupFile);
+    if (cloudAssetId) {
         void ensureRustKernelReady().catch(() => undefined);
+        if (getSessionTokenFromCookie()) {
+            startSpeculativeCloudOpenPrefetch(cloudAssetId);
+        }
     }
 } catch {
-    // Non-fatal: cloud-plugin-open also starts WASM initialization.
+    // Non-fatal: cloud-plugin-open also starts WASM initialization and fetches.
 }
 
 function summarizeStartupEvent(

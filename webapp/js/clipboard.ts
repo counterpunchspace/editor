@@ -680,10 +680,11 @@ export function applyReplaceSelectedPaths(
         alignedSources.push(aligned);
     }
 
+    const activeDrawingOffsetX = getDrawingOffsetX(activeDrawing);
     for (let i = 0; i < selectedPaths.length; i++) {
         const target = selectedPaths[i];
         const source = alignedSources[i];
-        target.nodes = toBabelfontNodes(source.nodes);
+        target.nodes = toBabelfontNodes(source.nodes, activeDrawingOffsetX);
         if (typeof source.closed === 'boolean') {
             target.closed = source.closed;
         }
@@ -963,6 +964,14 @@ function pasteDrawingContent(
         keepAbsoluteCoords: true
     };
 
+    if (
+        typeof sourceDrawing.offset === 'number' &&
+        Number.isFinite(sourceDrawing.offset) &&
+        sourceDrawing.offset !== 0
+    ) {
+        targetDrawing.offset = sourceDrawing.offset;
+    }
+
     for (const path of fragment.paths) {
         appendPathToDrawing(targetDrawing, path);
     }
@@ -1181,18 +1190,34 @@ function emptyResult(fragment: PasteFragment): ApplyPasteResult {
     };
 }
 
-function toBabelfontNodes(nodes: PastePath['nodes']): Babelfont.Node[] {
-    return nodes.map((node) => ({
-        x: node.x,
-        y: node.y,
-        nodetype: node.nodetype as Babelfont.NodeType,
-        ...(node.smooth ? { smooth: true } : {})
-    }));
+function getDrawingOffsetX(drawing: Drawing | null | undefined): number {
+    const offset = drawing?.offset;
+    return typeof offset === 'number' && Number.isFinite(offset) ? offset : 0;
+}
+
+function toBabelfontNodes(
+    nodes: PastePath['nodes'],
+    drawingOffsetX = 0
+): Babelfont.Node[] {
+    return nodes.map((node) => {
+        const x =
+            drawingOffsetX !== 0
+                ? node.x - drawingOffsetX === 0
+                    ? 0
+                    : node.x - drawingOffsetX
+                : node.x;
+        return {
+            x,
+            y: node.y,
+            nodetype: node.nodetype as Babelfont.NodeType,
+            ...(node.smooth ? { smooth: true } : {})
+        };
+    });
 }
 
 function appendPathToDrawing(drawing: Drawing, path: PastePath): void {
     const added = drawing.addPath(path.closed);
-    added.nodes = toBabelfontNodes(path.nodes);
+    added.nodes = toBabelfontNodes(path.nodes, getDrawingOffsetX(drawing));
     if (path.closed && !added.closed) {
         added.closed = true;
     }

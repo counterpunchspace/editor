@@ -6813,4 +6813,51 @@ describe('PM-37: syncedEntriesTouchGlyphTopology and Font.carryPureTopologyCache
             window.removeEventListener('glyphChanged', glyphChangedHandler);
         }
     });
+
+    test('defers committed model sync refresh during active keyboard preview instead of clobbering drawingData', async () => {
+        const originalGlyphCanvas = window.glyphCanvas;
+        const fetchDrawingData = jest.fn(async () => {});
+        const markRefreshAfterPreviewCommit = jest.fn();
+        const requestCompile = jest.fn(async () => {});
+        const outlineEditor = {
+            active: true,
+            draggingSomething: false,
+            isDragCommitInFlight: false,
+            pendingRemoteRefreshAfterDrag: false,
+            selectedDrawingId: 'layer-1',
+            isInteractiveEditActive: jest.fn(() => true),
+            _markRefreshAfterPreviewCommit: markRefreshAfterPreviewCommit,
+            parseGlyphStack: jest.fn(() => [{ glyphName: 'a' }]),
+            reconcileSelectionAfterModelSync: jest.fn(async () => false),
+            fetchDrawingData
+        };
+
+        window.glyphCanvas = {
+            outlineEditor,
+            requestRepaintAfterCompile: jest.fn(),
+            getCurrentGlyphName: jest.fn(() => 'a')
+        };
+
+        try {
+            await handleCommittedChangeRefresh(
+                [
+                    {
+                        path: 'glyphs.a.layers.layer-1.shapes.0.nodes.0.x',
+                        op: 'set'
+                    }
+                ],
+                'remote',
+                {
+                    awaitWorkerSync: jest.fn(async () => {}),
+                    requestCompile
+                }
+            );
+        } finally {
+            window.glyphCanvas = originalGlyphCanvas;
+        }
+
+        expect(markRefreshAfterPreviewCommit).toHaveBeenCalledTimes(1);
+        expect(outlineEditor.pendingRemoteRefreshAfterDrag).toBe(false);
+        expect(fetchDrawingData).not.toHaveBeenCalled();
+    });
 });

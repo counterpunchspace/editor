@@ -20,6 +20,7 @@
 import { Logger } from './logger';
 import type { EditingCompileContext } from './font-manager';
 import { compilationPlan, normalizeCompileEditStamp } from './edit-intent';
+import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/outline-editor';
 
 const console = new Logger('CompiledEditFunnel');
 
@@ -300,8 +301,7 @@ function shouldPostponeDeferredFullCompile(): boolean {
     }
 
     return !!(
-        canvas.outlineEditor?.draggingSomething ||
-        canvas.outlineEditor?.hasPendingKeyboardPreviewCommit?.() ||
+        isOutlineEditorInteractiveEditActive(canvas.outlineEditor) ||
         canvas.hasActiveLiveKerningPreview?.()
     );
 }

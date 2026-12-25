@@ -54,6 +54,7 @@ import { adoptTransferredUint8Array } from './font-compilation';
 import fontManager from './font-manager';
 import {
     OutlineEditor,
+    isOutlineEditorInteractiveEditActive,
     notifyGuidePositionCommitted
 } from './glyph-canvas/outline-editor';
 import { transformBoundsWithAffine } from './glyph-path-geometry';
@@ -1283,12 +1284,7 @@ class GlyphCanvas {
             this.outlineEditor.getDrawingLinkGlyphName() ||
             this.getCurrentGlyphName();
         if (detail?.glyphName && detail.glyphName !== currentGlyphName) return;
-        if (
-            this.outlineEditor.draggingSomething ||
-            this.outlineEditor.isDragCommitInFlight ||
-            this.outlineEditor.hasPendingKeyboardPreviewCommit() ||
-            this.outlineEditor.keyboardPreviewCommitState.kind !== 'idle'
-        ) {
+        if (isOutlineEditorInteractiveEditActive(this.outlineEditor)) {
             console.log(
                 '[DRAG-DEBUG] Skipping updatePropertiesUI from drawingFingerprintChanged during interactive edit'
             );
@@ -11681,20 +11677,11 @@ class GlyphCanvas {
             ) {
                 if (options?.skipAutoSelectMatchingDrawing) {
                     this.outlineEditor.updateDrawingSelection();
-                    if (
-                        !this.outlineEditor.draggingSomething &&
-                        !this.outlineEditor.isDragCommitInFlight
-                    )
+                    if (!this.outlineEditor.isInteractiveEditActive())
                         this.updatePropertyPanel();
                     return;
                 }
-                if (
-                    this.outlineEditor.draggingSomething ||
-                    this.outlineEditor.isDragCommitInFlight ||
-                    this.outlineEditor.hasPendingKeyboardPreviewCommit() ||
-                    this.outlineEditor.keyboardPreviewCommitState.kind !==
-                        'idle'
-                ) {
+                if (isOutlineEditorInteractiveEditActive(this.outlineEditor)) {
                     console.log(
                         '[DRAG-DEBUG] Skipping autoSelectMatchingDrawing from updatePropertiesUI during interactive edit'
                     );
@@ -12834,10 +12821,7 @@ function scheduleDeferredPropertiesUiUpdate(options?: {
                 return;
             }
             const skipAutoSelectMatchingDrawing = Boolean(
-                oe?.draggingSomething ||
-                oe?.isDragCommitInFlight ||
-                oe?.hasPendingKeyboardPreviewCommit?.() ||
-                (oe?.keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle' ||
+                isOutlineEditorInteractiveEditActive(oe) ||
                 (oe?.active &&
                     oe.selectedDrawingId &&
                     oe.drawingData &&

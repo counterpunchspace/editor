@@ -618,7 +618,11 @@ test.describe('cloud collaboration scale fuzz (Fustat regime thresholds)', () =>
             const freshWasmLogs: string[] = [];
             freshPage.on('console', (msg) => {
                 const text = msg.text();
-                if (text.includes('[WASM]') || text.includes('fontc-worker')) {
+                if (
+                    text.includes('[WASM]') ||
+                    text.includes('[CloudOpenPhases]') ||
+                    text.includes('fontc-worker')
+                ) {
                     freshWasmLogs.push(text);
                 }
             });

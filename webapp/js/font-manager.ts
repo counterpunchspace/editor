@@ -17,6 +17,7 @@ import {
 } from './font-compilation';
 import { bakeFontDrawingOffsetsForExport } from './x-translation-utils';
 import {
+    assertRustDocDrawingWidths,
     getRustDocBackend,
     getRustDocHandle,
     getRustDocMetaRevision,
@@ -736,6 +737,17 @@ function assertBabelfontDrawingWidths(
     data: SerializableFontRecord,
     operation: string
 ): void {
+    const handle = getRustDocHandle(data);
+    if (handle !== null) {
+        try {
+            if (assertRustDocDrawingWidths(handle, operation)) return;
+        } catch (error) {
+            if (error instanceof FontDataIntegrityError) throw error;
+            throw new FontDataIntegrityError(
+                error instanceof Error ? error.message : String(error)
+            );
+        }
+    }
     if (!Array.isArray(data?.glyphs)) return;
     for (const glyph of data.glyphs) {
         if (!Array.isArray(glyph?.layers)) continue;

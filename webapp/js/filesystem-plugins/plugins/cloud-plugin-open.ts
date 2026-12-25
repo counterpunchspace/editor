@@ -5,8 +5,16 @@ import {
     CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
     rememberLoadedDocumentLogCursors,
     sha256Hex,
+    type CloudRoomTokenResult,
     type CloudShardIoOptions
 } from '../../cloud-adapter-support';
+import {
+    clearPendingCloudBridgeBootstrap,
+    getPendingCloudBridgeBootstrap,
+    setPendingCloudBridgeBootstrap,
+    type CloudBridgeBootstrapPayload,
+    type PredecodedEncodedShard
+} from '../../cloud-bridge-bootstrap';
 import type { PatchSyncEngine } from '../../patch-sync-engine';
 import { mapPool } from '../cloud-bounded-io';
 import { fetchCloudDocumentStateWithLogId } from '../../cloud-adapter-bootstrap';
@@ -16,6 +24,7 @@ import { ensureRustKernelReady } from '../../rust-kernel';
 import {
     closeRustDoc,
     createRustDocRootView,
+    getRustDocHandle,
     hydrateCloudGlyphsBatchInRust,
     isRustDocReady,
     openRustDoc,
@@ -29,21 +38,23 @@ import {
     CloudDocumentSet,
     FONT_CORE_DOCUMENT_ID,
     FONT_DEPS_DOCUMENT_ID,
-    type EncodedShard,
     hydrateSparseGlyphsToFixedPoint,
     glyphDocumentId
 } from '../cloud-document-set';
-import {
-    FONT_FEATURES_DOCUMENT_ID,
-    catalogDocumentId,
-    kerningDocumentId
-} from '../cloud-room-layout';
 import {
     loadDocumentSetWithProgress,
     shardIoOptionsFromSession
 } from '../cancellable-shard-transfer';
 import { resolveHydrationSeeds } from '../cloud-font-deps';
 import { shouldAutoSparseHydrate } from '../cloud-shard-limits';
+import {
+    catalogFromCoreJson,
+    type GlyphCatalogEntry
+} from '../cloud-glyph-catalog';
+import {
+    INITIAL_STRUCTURAL_DOCUMENT_IDS,
+    consumeSpeculativeCloudOpenPrefetch
+} from './cloud-open-prefetch';
 import {
     catalogEntriesFromCoreJson,
     glyphIdsFromCoreJson,
@@ -53,16 +64,10 @@ import {
 const OPEN_RETRY_BASE_MS = 1000;
 const OPEN_RETRY_MAX_MS = 15000;
 const OPEN_RETRY_DEADLINE_MS = 10 * 60 * 1000;
-const PREFETCHED_LAYOUT_DOCUMENT_IDS = [
-    FONT_FEATURES_DOCUMENT_ID,
-    catalogDocumentId(0),
-    kerningDocumentId(0)
-] as const;
-const INITIAL_STRUCTURAL_DOCUMENT_IDS = [
-    FONT_CORE_DOCUMENT_ID,
-    FONT_DEPS_DOCUMENT_ID,
-    ...PREFETCHED_LAYOUT_DOCUMENT_IDS
-] as const;
+
+function nowMs(): number {
+    return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
 
 function isCloudNetworkFailure(error: unknown): boolean {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -111,10 +116,6 @@ export type OpenAssetState =
           cancel: () => void;
       };
 
-type PredecodedEncodedShard = EncodedShard & {
-    predecodedDoc?: Y.Doc;
-};
-
 function destroyPredecodedShardDocs(
     shards: Iterable<PredecodedEncodedShard> | null | undefined
 ): void {
@@ -135,14 +136,6 @@ function destroyPredecodedShardDocs(
 
 type CloudBootstrapWindow = Window & {
     __cloudOpenError?: string;
-    __pendingCloudBridgeBootstrapDocuments?: PredecodedEncodedShard[];
-    __pendingCloudBridgePrehydratedGlyphs?: {
-        docHandle: number;
-        resultsByGlyphId: ReadonlyMap<string, HydratedCloudGlyphBatchEntry>;
-    };
-    __skipCloudBridgeRebindMerge?: boolean;
-    __pendingSparseSession?: boolean;
-    __pendingSparseWorkingGlyphIds?: string[];
 };
 
 function resetOpenStateToIdle(
@@ -185,6 +178,10 @@ export interface CloudPluginOpenHost {
     _fetchRoomToken(
         assetId: string
     ): Promise<{ token: string; roomUrl: string }>;
+    _applyRoomTokenResult?(
+        assetId: string,
+        data: CloudRoomTokenResult
+    ): { token: string; roomUrl: string };
     _hydrateCoreDepsConsistent(
         hydrator: CloudAdapter,
         token: string,
@@ -510,6 +507,22 @@ export const cloudPluginOpenMethods = {
             }
         };
 
+        // Consume any speculative early prefetch started by bootstrap.ts so
+        // room-token and structural /pack overlap with auth and WASM compile.
+        const speculativePrefetch =
+            consumeSpeculativeCloudOpenPrefetch(assetId);
+        let prefetchedHit = false;
+        const phaseTimings = {
+            authMs: 0,
+            roomTokenMs: 0,
+            structuralPackMs: 0,
+            coreDecodeMs: 0,
+            glyphPackWallMs: 0,
+            rustStreamCpuMs: 0,
+            validateMs: 0,
+            bridgeMs: 0
+        };
+
         // Start loading the Rust WASM kernel before auth, room-token, and
         // structural /pack fetches so WASM download+compile overlaps with
         // network round-trips and `new CloudDocumentSet()` never stalls.
@@ -517,13 +530,17 @@ export const cloudPluginOpenMethods = {
             ? null
             : ensureRustKernelReady().catch(() => undefined);
 
+        const authT0 = nowMs();
         const user = await this._ensureCloudUser({
             allowSignInPrompt: true
         });
+        phaseTimings.authMs = nowMs() - authT0;
         if (!user) {
+            speculativePrefetch?.abort();
             throw new Error('Authentication required');
         }
         if (isSuperseded()) {
+            speculativePrefetch?.abort();
             return;
         }
 
@@ -531,8 +548,44 @@ export const cloudPluginOpenMethods = {
             void window.fontManager?.updateFontDisplay?.();
         });
 
-        let { token, roomUrl } = await this._fetchRoomToken(assetId);
+        const tokenT0 = nowMs();
+        let token = '';
+        let roomUrl = '';
+        let usedPrefetchedToken = false;
+        if (
+            speculativePrefetch &&
+            speculativePrefetch.websiteBaseUrl === this._websiteBaseUrl
+        ) {
+            try {
+                const prefetchedToken =
+                    await speculativePrefetch.roomTokenPromise;
+                const applied = this._applyRoomTokenResult
+                    ? this._applyRoomTokenResult(
+                          assetId,
+                          prefetchedToken.result
+                      )
+                    : {
+                          token: prefetchedToken.result.token,
+                          roomUrl: prefetchedToken.result.roomUrl
+                      };
+                token = applied.token;
+                roomUrl = applied.roomUrl;
+                usedPrefetchedToken = true;
+            } catch {
+                // Fall back cleanly to the normal room-token fetch on 401/error.
+                speculativePrefetch.abort();
+            }
+        } else {
+            speculativePrefetch?.abort();
+        }
+        if (!usedPrefetchedToken) {
+            const fetched = await this._fetchRoomToken(assetId);
+            token = fetched.token;
+            roomUrl = fetched.roomUrl;
+        }
+        phaseTimings.roomTokenMs = nowMs() - tokenT0;
         if (isSuperseded()) {
+            speculativePrefetch?.abort();
             return;
         }
 
@@ -542,6 +595,7 @@ export const cloudPluginOpenMethods = {
         });
         let hydratedShards: PredecodedEncodedShard[] | null = null;
         let hydratedFontJson: Record<string, unknown> | null = null;
+        let coreCatalog: Record<string, GlyphCatalogEntry> | undefined;
         let prehydratedRustDocHandle: number | null = null;
         let prehydratedRustDocToken: object | null = null;
         let prehydratedBatchResults: Map<
@@ -600,22 +654,57 @@ export const cloudPluginOpenMethods = {
                     const io = shardIoOptionsFromSession(session, {
                         progressTotal: initialDocumentIds.length
                     });
-                    const initialShards = noteHydratedLogIds(
-                        hasOwnCoreDepsOverride
-                            ? await this._hydrateCoreDepsConsistent(
-                                  hydrator,
-                                  token,
-                                  roomUrl,
-                                  assetId,
-                                  io
-                              )
-                            : await hydrator.hydrateDocumentSet(
-                                  token,
-                                  roomUrl,
-                                  initialDocumentIds,
-                                  io
-                              )
-                    );
+                    const structuralT0 = nowMs();
+                    let initialShards: Map<string, Uint8Array> | null = null;
+                    if (
+                        !hasOwnCoreDepsOverride &&
+                        usedPrefetchedToken &&
+                        speculativePrefetch
+                    ) {
+                        try {
+                            const prefetchedPack =
+                                await speculativePrefetch.structuralPackPromise;
+                            if (
+                                !session.signal.aborted &&
+                                prefetchedPack.shards.get(FONT_CORE_DOCUMENT_ID)
+                                    ?.byteLength
+                            ) {
+                                initialShards = prefetchedPack.shards;
+                                for (const [
+                                    docId,
+                                    logId
+                                ] of prefetchedPack.logIds) {
+                                    loadedLogIds.set(docId, logId);
+                                }
+                                prefetchedHit = true;
+                                session.update({
+                                    completed: initialDocumentIds.length,
+                                    total: initialDocumentIds.length
+                                });
+                            }
+                        } catch {
+                            // Fall back cleanly to a fresh structural /pack fetch.
+                        }
+                    }
+                    if (!initialShards) {
+                        initialShards = noteHydratedLogIds(
+                            hasOwnCoreDepsOverride
+                                ? await this._hydrateCoreDepsConsistent(
+                                      hydrator,
+                                      token,
+                                      roomUrl,
+                                      assetId,
+                                      io
+                                  )
+                                : await hydrator.hydrateDocumentSet(
+                                      token,
+                                      roomUrl,
+                                      initialDocumentIds,
+                                      io
+                                  )
+                        );
+                    }
+                    phaseTimings.structuralPackMs = nowMs() - structuralT0;
                     const coreBytes = initialShards.get(FONT_CORE_DOCUMENT_ID);
                     if (!coreBytes?.byteLength) {
                         return;
@@ -623,6 +712,7 @@ export const cloudPluginOpenMethods = {
                     if (rustKernelReady) {
                         await rustKernelReady;
                     }
+                    const coreDecodeT0 = nowMs();
                     const documentSet = new CloudDocumentSet();
                     const applyUpdates = (
                         entries: Iterable<readonly [string, Uint8Array]>
@@ -735,6 +825,9 @@ export const cloudPluginOpenMethods = {
                             applyUpdates(layoutBytes);
                         }
                         const coreJson = documentSet.assembleFontJson();
+                        phaseTimings.coreDecodeMs = nowMs() - coreDecodeT0;
+                        coreCatalog =
+                            catalogFromCoreJson(coreJson)?.glyphCatalog;
                         const catalogIds = glyphIdsFromCoreJson(coreJson);
                         const urlText = readUrlState().text || '';
                         const useSparse =
@@ -813,6 +906,7 @@ export const cloudPluginOpenMethods = {
                                     prehydrationFailed = true;
                                 }
                             }
+                            const glyphPackT0 = nowMs();
                             // Overlap per-lane log-id recording, shard-entry
                             // assembly, and RustDoc glyph hydration with
                             // remaining in-flight `/pack` lanes.
@@ -897,6 +991,9 @@ export const cloudPluginOpenMethods = {
                                     }
                                 }
                             );
+                            phaseTimings.glyphPackWallMs =
+                                nowMs() - glyphPackT0;
+                            phaseTimings.rustStreamCpuMs = prehydrateTotalMs;
                             const missingPublished = documentIds.filter(
                                 (documentId) =>
                                     !glyphBytes.get(documentId)?.byteLength
@@ -912,13 +1009,14 @@ export const cloudPluginOpenMethods = {
                                 typeof window !== 'undefined'
                             ) {
                                 globalThis.console.log(
-                                    `[WASM] streamed ${prehydratedGlyphCount} glyphs across ${prehydratedLanes} /pack lanes into RustDoc in ${prehydrateTotalMs.toFixed(1)}ms`
+                                    `[WASM] streamed ${prehydratedGlyphCount} glyphs across ${prehydratedLanes} /pack chunks into RustDoc in ${prehydrateTotalMs.toFixed(1)}ms`
                                 );
                             }
                             // Full open skips decoding all glyph shards into
                             // the throwaway CloudDocumentSet: bridge.applyDocumentSetState
                             // adopts the pre-hydrated RustDoc (or decodes once if fallback).
                         } else {
+                            const glyphPackT0 = nowMs();
                             const { seedIds, layoutIds } =
                                 resolveHydrationSeeds({
                                     fontJson: coreJson,
@@ -953,6 +1051,8 @@ export const cloudPluginOpenMethods = {
                                     hydratedUrlText = urlText;
                                 }
                             }
+                            phaseTimings.glyphPackWallMs =
+                                nowMs() - glyphPackT0;
                         }
                         // Full opens that streamed `/pack` lanes directly into
                         // RustDoc hand over its root view; sparse/fallback opens
@@ -1066,6 +1166,7 @@ export const cloudPluginOpenMethods = {
                             completed: session.total,
                             total: session.total
                         });
+                        const validateT0 = nowMs();
                         try {
                             validateCloudExportForFontOpen(hydratedFontJson);
                         } catch (error) {
@@ -1073,6 +1174,7 @@ export const cloudPluginOpenMethods = {
                             destroyPredecodedShardDocs(openedShards);
                             throw error;
                         }
+                        phaseTimings.validateMs = nowMs() - validateT0;
 
                         this._disconnectCurrent({ preserveOpeningState: true });
                         syncGenerationRef();
@@ -1081,39 +1183,46 @@ export const cloudPluginOpenMethods = {
                             this._sparsePreviewOnly = true;
                         }
 
-                        const bootstrapWin = window as CloudBootstrapWindow;
-                        bootstrapWin.__pendingCloudBridgeBootstrapDocuments =
-                            openedShards;
                         const pendingPrehydratedGlyphs =
                             prehydratedRustDocHandle !== null &&
                             prehydratedBatchResults
                                 ? {
                                       docHandle: prehydratedRustDocHandle,
-                                      resultsByGlyphId: prehydratedBatchResults
+                                      resultsByGlyphId: prehydratedBatchResults,
+                                      ...(coreCatalog
+                                          ? { catalog: coreCatalog }
+                                          : {})
                                   }
                                 : undefined;
-                        if (pendingPrehydratedGlyphs) {
-                            bootstrapWin.__pendingCloudBridgePrehydratedGlyphs =
-                                pendingPrehydratedGlyphs;
-                        } else {
-                            delete bootstrapWin.__pendingCloudBridgePrehydratedGlyphs;
-                        }
-                        bootstrapWin.__skipCloudBridgeRebindMerge = true;
+                        const bootstrapPayload: CloudBridgeBootstrapPayload = {
+                            documents: openedShards,
+                            ...(pendingPrehydratedGlyphs
+                                ? {
+                                      prehydratedGlyphs:
+                                          pendingPrehydratedGlyphs
+                                  }
+                                : {}),
+                            skipRebindMerge: true,
+                            ...(usedSparseHydration
+                                ? {
+                                      sparseSession: {
+                                          workingGlyphIds: sparseWorkingGlyphIds
+                                      }
+                                  }
+                                : {})
+                        };
+                        setPendingCloudBridgeBootstrap(bootstrapPayload);
 
                         this._activeAssetId = assetId;
-                        if (usedSparseHydration) {
-                            bootstrapWin.__pendingSparseSession = true;
-                            bootstrapWin.__pendingSparseWorkingGlyphIds =
-                                sparseWorkingGlyphIds;
-                        }
                         const clearPendingBootstrapGlobals = (): void => {
                             destroyPredecodedShardDocs(openedShards);
+                            const currentPending =
+                                getPendingCloudBridgeBootstrap();
                             if (
                                 pendingPrehydratedGlyphs &&
-                                bootstrapWin.__pendingCloudBridgePrehydratedGlyphs ===
+                                currentPending?.prehydratedGlyphs ===
                                     pendingPrehydratedGlyphs
                             ) {
-                                delete bootstrapWin.__pendingCloudBridgePrehydratedGlyphs;
                                 const liveFontHandle =
                                     window.fontManager?.currentFont?.fontModel
                                         ?.docHandle;
@@ -1124,17 +1233,7 @@ export const cloudPluginOpenMethods = {
                                     disposePrehydratedRustDoc();
                                 }
                             }
-                            if (
-                                bootstrapWin.__pendingCloudBridgeBootstrapDocuments &&
-                                bootstrapWin.__pendingCloudBridgeBootstrapDocuments !==
-                                    openedShards
-                            ) {
-                                return;
-                            }
-                            delete bootstrapWin.__pendingCloudBridgeBootstrapDocuments;
-                            delete bootstrapWin.__skipCloudBridgeRebindMerge;
-                            delete bootstrapWin.__pendingSparseSession;
-                            delete bootstrapWin.__pendingSparseWorkingGlyphIds;
+                            clearPendingCloudBridgeBootstrap(bootstrapPayload);
                         };
                         const bridgeReadyPromise = new Promise<void>(
                             (resolve, reject) => {
@@ -1245,10 +1344,25 @@ export const cloudPluginOpenMethods = {
                                             const hydratedLiveJson =
                                                 window.fontManager?.currentFont
                                                     ?.babelfontData;
-                                            if (hydratedLiveJson) {
+                                            const alreadyValidatedPrehydrated =
+                                                Boolean(
+                                                    pendingPrehydratedGlyphs &&
+                                                    hydratedLiveJson &&
+                                                    getRustDocHandle(
+                                                        hydratedLiveJson
+                                                    ) ===
+                                                        pendingPrehydratedGlyphs.docHandle
+                                                );
+                                            if (
+                                                hydratedLiveJson &&
+                                                !alreadyValidatedPrehydrated
+                                            ) {
+                                                const vT0 = nowMs();
                                                 validateCloudExportForFontOpen(
                                                     hydratedLiveJson
                                                 );
+                                                phaseTimings.validateMs +=
+                                                    nowMs() - vT0;
                                             }
                                         }
                                         if (
@@ -1336,6 +1450,7 @@ export const cloudPluginOpenMethods = {
                             }
                         );
 
+                        const bridgeT0 = nowMs();
                         window.dispatchEvent(
                             new CustomEvent('fontLoaded', {
                                 detail: {
@@ -1360,6 +1475,34 @@ export const cloudPluginOpenMethods = {
                         }
 
                         await bridgeReadyPromise;
+                        phaseTimings.bridgeMs = nowMs() - bridgeT0;
+                        if (typeof window !== 'undefined') {
+                            globalThis.console.log(
+                                `[CloudOpenPhases] ${JSON.stringify({
+                                    authMs: Math.round(phaseTimings.authMs),
+                                    roomTokenMs: Math.round(
+                                        phaseTimings.roomTokenMs
+                                    ),
+                                    structuralPackMs: Math.round(
+                                        phaseTimings.structuralPackMs
+                                    ),
+                                    coreDecodeMs: Math.round(
+                                        phaseTimings.coreDecodeMs
+                                    ),
+                                    glyphPackWallMs: Math.round(
+                                        phaseTimings.glyphPackWallMs
+                                    ),
+                                    rustStreamCpuMs: Math.round(
+                                        phaseTimings.rustStreamCpuMs
+                                    ),
+                                    validateMs: Math.round(
+                                        phaseTimings.validateMs
+                                    ),
+                                    bridgeMs: Math.round(phaseTimings.bridgeMs),
+                                    prefetched: prefetchedHit
+                                })}`
+                            );
+                        }
                         openedFromShards = true;
                         return;
                     }

@@ -11130,10 +11130,15 @@ export class Glyph extends ArrayElementBase {
         if (typeof window === 'undefined') return;
         const oe = window.glyphCanvas?.outlineEditor;
         if (
-            oe?.draggingSomething ||
-            oe?.isDragCommitInFlight ||
-            oe?.hasPendingKeyboardPreviewCommit?.() ||
-            (oe?.keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
+            typeof oe?.isInteractiveEditActive === 'function'
+                ? oe.isInteractiveEditActive()
+                : Boolean(
+                      oe?.draggingSomething ||
+                      oe?.isDragCommitInFlight ||
+                      oe?.hasPendingKeyboardPreviewCommit?.() ||
+                      (oe?.keyboardPreviewCommitState?.kind ?? 'idle') !==
+                          'idle'
+                  )
         )
             return;
         const glyphName = this.name;

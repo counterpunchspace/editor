@@ -53,6 +53,7 @@ export type PasteGlyphDrawing = {
     /** Designspace location for free drawings (axis id or tag keys). */
     location?: Record<string, number>;
     width?: number;
+    offset?: number;
     leftMetricsKey?: string | null;
     rightMetricsKey?: string | null;
     paths: PastePath[];
@@ -350,12 +351,14 @@ function parseGlyphDrawing(
     if (!station) {
         return null;
     }
+    const offset = optionalNumber(value.offset);
     return {
         layerId: optionalString(value.layerId) ?? undefined,
         name: optionalString(value.name) ?? undefined,
         master: station,
         location: parseLocation(value.location) ?? undefined,
         width: optionalNumber(value.width) ?? undefined,
+        ...(offset !== null && offset !== 0 ? { offset } : {}),
         leftMetricsKey: optionalString(value.leftMetricsKey),
         rightMetricsKey: optionalString(value.rightMetricsKey),
         paths: parsePaths(value.paths, nodeOrder),

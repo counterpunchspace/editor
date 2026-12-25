@@ -412,6 +412,7 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
                 awaitLiveBridge: true,
                 sparseHydration: true
             });
+            expect(window.__pendingCloudBridgeBootstrap).toBeUndefined();
             expect(
                 window.__pendingCloudBridgeBootstrapDocuments
             ).toBeUndefined();

@@ -982,12 +982,15 @@ fn splice_hvar(
 /// Splice the `GPOS` (and `GDEF`, if present) table from a `skip_outlines=true`
 /// kerning-only TTF into `base_ttf`, preserving `glyf`, `loca`, `gvar`, `hmtx`,
 /// `HVAR`, `GSUB`, `cmap`, `fvar`, `STAT`, `name`, `OS/2`, `post`, `head`, `maxp`
-/// verbatim. Returns `None` if glyph order does not match 1-for-1 (caller falls
-/// back cleanly to full `fontc`).
+/// verbatim. When `drop_gdef_if_missing` is `true` and `gpos_ttf` omits `GDEF`,
+/// any stale `GDEF` table in `base_ttf` is dropped instead of copied verbatim.
+/// Returns `None` if glyph order does not match 1-for-1 (caller falls back
+/// cleanly to full `fontc`).
 pub fn splice_gpos_into_ttf(
     base_ttf: &[u8],
     base_glyph_order: &[SmolStr],
     gpos_ttf: &[u8],
+    drop_gdef_if_missing: bool,
 ) -> Option<Vec<u8>> {
     let base_font = FontRef::new(base_ttf).ok()?;
     let gpos_font = FontRef::new(gpos_ttf).ok()?;
@@ -1015,7 +1018,7 @@ pub fn splice_gpos_into_ttf(
 
     for record in base_font.table_directory.table_records() {
         let tag = record.tag();
-        if tag == TAG_GPOS || (tag == TAG_GDEF && gpos_has_gdef) {
+        if tag == TAG_GPOS || (tag == TAG_GDEF && (gpos_has_gdef || drop_gdef_if_missing)) {
             continue;
         }
         let raw = base_font.table_data(tag)?.as_bytes();
@@ -1361,5 +1364,65 @@ mod tests {
             splice_cmap_into_ttf(&base_ttf, &[(0xD800, 1)]).is_err(),
             "surrogate codepoint must fail cleanly"
         );
+    }
+
+    #[test]
+    fn c57_splice_gpos_drops_stale_gdef_when_requested() {
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes()); // version 0.5
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes()); // numGlyphs = 2
+        let head = vec![0u8; 54];
+        let post = write_fonts::tables::post::Post::new_v2([".notdef", "a"]);
+        let post_bytes = write_fonts::dump_table(&post).unwrap();
+        let fake_gpos = vec![0u8; 12];
+        let fake_gdef = vec![0xDE, 0xAD, 0xBE, 0xEF, 0, 1, 0, 0, 0, 0, 0, 0];
+
+        let mut base_builder = FontBuilder::new();
+        base_builder.add_raw(TAG_MAXP, maxp.clone());
+        base_builder.add_raw(TAG_HEAD, head.clone());
+        base_builder.add_raw(TAG_POST, post_bytes.clone());
+        base_builder.add_raw(TAG_GPOS, fake_gpos.clone());
+        base_builder.add_raw(TAG_GDEF, fake_gdef.clone());
+        let base_ttf = base_builder.build();
+
+        // gpos_ttf has GPOS but NO GDEF (e.g. last mark category / anchor removed).
+        let mut gpos_builder = FontBuilder::new();
+        gpos_builder.add_raw(TAG_MAXP, maxp);
+        gpos_builder.add_raw(TAG_HEAD, head);
+        gpos_builder.add_raw(TAG_POST, post_bytes);
+        gpos_builder.add_raw(TAG_GPOS, vec![1u8; 12]);
+        let gpos_ttf = gpos_builder.build();
+
+        let order = vec![SmolStr::new(".notdef"), SmolStr::new("a")];
+
+        // 1. drop_gdef_if_missing = true must drop the stale GDEF and produce a valid SFNT.
+        let dropped = splice_gpos_into_ttf(&base_ttf, &order, &gpos_ttf, true)
+            .expect("splice_gpos_into_ttf(drop_gdef_if_missing=true) should succeed");
+        let dropped_font = FontRef::new(&dropped).expect("valid SFNT after dropping GDEF");
+        assert!(
+            dropped_font.table_data(TAG_GDEF).is_none(),
+            "stale GDEF must be omitted when drop_gdef_if_missing is true and gpos_ttf has no GDEF"
+        );
+        assert_eq!(
+            dropped_font.table_data(TAG_GPOS).unwrap().as_bytes(),
+            &[1u8; 12],
+            "new GPOS must be spliced in"
+        );
+        assert_eq!(
+            dropped_font.table_directory.num_tables(),
+            4,
+            "table directory must contain exact 4 remaining tables (head, maxp, post, GPOS)"
+        );
+
+        // 2. drop_gdef_if_missing = false keeps base_ttf's GDEF verbatim.
+        let kept = splice_gpos_into_ttf(&base_ttf, &order, &gpos_ttf, false)
+            .expect("splice_gpos_into_ttf(drop_gdef_if_missing=false) should succeed");
+        let kept_font = FontRef::new(&kept).expect("valid SFNT when keeping GDEF");
+        assert_eq!(
+            kept_font.table_data(TAG_GDEF).unwrap().as_bytes(),
+            fake_gdef.as_slice(),
+            "GDEF should be retained when drop_gdef_if_missing is false"
+        );
+        assert_eq!(kept_font.table_directory.num_tables(), 5);
     }
 }

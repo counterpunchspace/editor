@@ -2630,6 +2630,74 @@ pub fn doc_validate_cloud_export(doc_handle: u32) -> Result<(), JsValue> {
     doc_validate_cloud_export_inner(doc_handle).map_err(|e| JsValue::from_str(&e))
 }
 
+fn doc_assert_drawing_widths_inner(handle: u32, context: &str) -> Result<(), String> {
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let doc = store
+            .get(handle)
+            .ok_or_else(|| format!("DocHandle {handle} not found"))?;
+        for slot in &doc.glyphs {
+            match slot {
+                counterpunch_core::doc_store::GlyphSlot::Typed(tg) => {
+                    let glyph_name = if tg.glyph.name.is_empty() {
+                        "[unknown glyph]"
+                    } else {
+                        tg.glyph.name.as_str()
+                    };
+                    for layer in &tg.glyph.layers {
+                        if !layer.width.is_finite() {
+                            let drawing_id = layer
+                                .id
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("[unknown drawing]");
+                            return Err(format!(
+                                "Drawing {glyph_name}/{drawing_id} has invalid width during {context}; refusing to serialize malformed drawing data."
+                            ));
+                        }
+                    }
+                }
+                counterpunch_core::doc_store::GlyphSlot::Raw(val) => {
+                    let Some(layers) = val.get("layers").and_then(serde_json::Value::as_array)
+                    else {
+                        continue;
+                    };
+                    let glyph_name = val
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("[unknown glyph]");
+                    for drawing in layers {
+                        let valid = drawing
+                            .get("width")
+                            .and_then(serde_json::Value::as_f64)
+                            .is_some_and(f64::is_finite);
+                        if !valid {
+                            let drawing_id = drawing
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("[unknown drawing]");
+                            return Err(format!(
+                                "Drawing {glyph_name}/{drawing_id} has invalid width during {context}; refusing to serialize malformed drawing data."
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Validate every glyph drawing width in `DOC_STORE[handle]` directly in Rust
+/// (< 1 ms for 1,000+ glyphs, zero JS Proxy crossings), matching JS
+/// `assertBabelfontDrawingWidths(fontData, context)`.
+#[wasm_bindgen]
+pub fn doc_assert_drawing_widths(handle: u32, context: &str) -> Result<(), JsValue> {
+    doc_assert_drawing_widths_inner(handle, context).map_err(|e| JsValue::from_str(&e))
+}
+
 /// CT-18a: Canonicalize all drawings in `DOC_STORE[doc_handle]` in-place:
 /// strips `isInterpolated: false` (top-level / `format_specific`) and strips
 /// redundant default-station `drawing.name` (empty or matching station name).
@@ -9574,6 +9642,93 @@ mod ct4_yrs_ref_tests {
         let bad_handle = doc_open_json(bad_json.to_string()).unwrap();
         assert!(doc_validate_cloud_export_inner(bad_handle).is_err());
         let _ = doc_close(bad_handle);
+    }
+
+    #[test]
+    fn doc_assert_drawing_widths_validates_typed_and_raw_slots() {
+        // 1. Valid typed + raw glyphs pass.
+        let valid_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [{ "id": "m1", "name": "Regular", "location": {} }],
+            "glyphs": [
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "l1",
+                        "width": 500.0,
+                        "master": { "type": "DefaultForMaster", "master": "m1" },
+                        "shapes": []
+                    }]
+                },
+                {
+                    "name": "RawOk",
+                    "layers": [{
+                        "id": "l2",
+                        "width": 0
+                    }]
+                }
+            ]
+        });
+        let handle = doc_open_json(valid_json.to_string()).unwrap();
+        assert!(doc_assert_drawing_widths_inner(handle, "cloud open").is_ok());
+
+        // 2. Typed glyph with NaN or Infinity width fails with exact JS message format.
+        for bad_width in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            DOC_STORE.with(|cell| {
+                let mut store = cell.borrow_mut();
+                let doc = store.get_mut(handle).unwrap();
+                let counterpunch_core::doc_store::GlyphSlot::Typed(ref mut tg) = doc.glyphs[0]
+                else {
+                    panic!("expected Typed glyph slot");
+                };
+                Arc::make_mut(&mut tg.glyph).layers[0].width = bad_width;
+            });
+            let err = doc_assert_drawing_widths_inner(handle, "export").unwrap_err();
+            assert_eq!(
+                err,
+                "Drawing A/l1 has invalid width during export; refusing to serialize malformed drawing data."
+            );
+        }
+        let _ = doc_close(handle);
+
+        // 3. Raw glyph with missing width fails with exact message.
+        let missing_width_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [],
+            "glyphs": [{
+                "name": "Bad",
+                "layers": [{ "id": "l1", "shapes": [] }]
+            }]
+        });
+        let missing_handle = doc_open_json(missing_width_json.to_string()).unwrap();
+        let err = doc_assert_drawing_widths_inner(missing_handle, "cloud open").unwrap_err();
+        assert_eq!(
+            err,
+            "Drawing Bad/l1 has invalid width during cloud open; refusing to serialize malformed drawing data."
+        );
+        let _ = doc_close(missing_handle);
+
+        // 4. Raw glyph with null/string width and missing name/id falls back to placeholders.
+        let null_width_json = serde_json::json!({
+            "upm": 1000,
+            "masters": [],
+            "glyphs": [{
+                "name": "",
+                "layers": [{ "width": null }]
+            }]
+        });
+        let null_handle = doc_open_json(null_width_json.to_string()).unwrap();
+        let err = doc_assert_drawing_widths_inner(null_handle, "save").unwrap_err();
+        assert_eq!(
+            err,
+            "Drawing [unknown glyph]/[unknown drawing] has invalid width during save; refusing to serialize malformed drawing data."
+        );
+        let _ = doc_close(null_handle);
+
+        // 5. Missing handle returns DocHandle error.
+        assert!(doc_assert_drawing_widths_inner(u32::MAX, "save").is_err());
     }
 
     #[test]

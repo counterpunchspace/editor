@@ -5166,6 +5166,12 @@ export class CloudPlugin extends FilesystemPlugin {
             }
             throw error;
         }
+        return this._applyRoomTokenResult(assetId, data);
+    }
+    _applyRoomTokenResult(
+        assetId: string,
+        data: CloudRoomTokenResult
+    ): { token: string; roomUrl: string } {
         // A lapsed owner’s fonts keep working for a grace period; say until when.
         if (
             data.subscriptionLapse?.state === 'grace' &&

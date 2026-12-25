@@ -208,6 +208,7 @@ export type RustDocBackend = typeof webWasm & {
         offset: number
     ): boolean;
     doc_canonicalize_drawings?(docHandle: number): boolean;
+    doc_assert_drawing_widths?(handle: number, context: string): void;
     doc_build_cloud_owned_and_deps?(handle: number): string;
     harfrust_set_variations_typed?(
         fontId: number,
@@ -636,6 +637,24 @@ export function getRustDocHandle(value: unknown): number | null {
         if (typeof h === 'number') return h;
     }
     return null;
+}
+
+/**
+ * Validate all drawing widths for `handle` inside Rust without traversing
+ * JS↔WASM Proxy traps. Returns `true` when checked in Rust, or `false` when
+ * the loaded WASM backend does not expose `doc_assert_drawing_widths` (e.g. a
+ * Jest mock). Throws if Rust detects a non-finite drawing width.
+ */
+export function assertRustDocDrawingWidths(
+    handle: number,
+    context: string
+): boolean {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_assert_drawing_widths !== 'function') {
+        return false;
+    }
+    backend.doc_assert_drawing_widths(handle, context);
+    return true;
 }
 
 export function getRustDocPath(value: unknown): (string | number)[] | null {

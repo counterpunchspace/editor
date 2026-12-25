@@ -78,6 +78,8 @@ class AuthManager {
     sessionToken: string | null = null;
     private localCloudBootstrapPromise: Promise<AuthUser | null> | null = null;
     private initialAuthBootstrapPromise: Promise<void> | null = null;
+    private inFlightAuthCheckPromise: Promise<AuthUser | null> | null = null;
+    private inFlightAuthCheckEpoch = 0;
     private signInPromise: Promise<AuthUser | null> | null = null;
     private authChannel: BroadcastChannel | null = null;
     private announcedAuthenticated: boolean | null = null;
@@ -240,15 +242,33 @@ class AuthManager {
         ).catch(() => {});
     }
 
-    async checkAuthStatus(): Promise<AuthUser | null> {
-        const waitEpoch = ++this.authCheckEpoch;
+    checkAuthStatus(): Promise<AuthUser | null> {
+        // Coalesce concurrent callers on the same auth epoch instead of
+        // cancelling the in-flight `/api/auth/me` and firing a duplicate one.
+        if (
+            this.inFlightAuthCheckPromise &&
+            this.inFlightAuthCheckEpoch === this.authCheckEpoch
+        ) {
+            return this.inFlightAuthCheckPromise;
+        }
+        const epoch = ++this.authCheckEpoch;
+        this.inFlightAuthCheckEpoch = epoch;
+        const promise = this._runCheckAuthStatus(epoch).finally(() => {
+            if (this.inFlightAuthCheckPromise === promise) {
+                this.inFlightAuthCheckPromise = null;
+            }
+        });
+        this.inFlightAuthCheckPromise = promise;
+        return promise;
+    }
+
+    private async _runCheckAuthStatus(epoch: number): Promise<AuthUser | null> {
         if (this.initialAuthBootstrapPromise) {
             await this.initialAuthBootstrapPromise;
-            if (waitEpoch !== this.authCheckEpoch) {
+            if (epoch !== this.authCheckEpoch) {
                 return this.user;
             }
         }
-        const epoch = ++this.authCheckEpoch;
 
         try {
             // Prefer the shared editor_session cookie over a cached in-memory
@@ -487,6 +507,9 @@ class AuthManager {
     async ensureCloudSession(
         options: EnsureCloudSessionOptions = {}
     ): Promise<AuthUser | null> {
+        if (this.authChecked && this.user) {
+            return this.user;
+        }
         const currentUser = await this.checkAuthStatus();
         if (currentUser) {
             return currentUser;

@@ -381,9 +381,15 @@ describe('Mega-Round 9 cloud collab audit fixes', () => {
             expect(earlyError).toBeNull();
             expect(fontLoadedFired).toBe(true);
             expect(plugin._activeAssetId).toBe('asset-1');
-            expect(window.__pendingCloudBridgeBootstrapDocuments).toBeDefined();
-            expect(window.__skipCloudBridgeRebindMerge).toBe(true);
-            expect(window.__pendingSparseSession).toBe(true);
+            expect(
+                window.__pendingCloudBridgeBootstrap?.documents
+            ).toBeDefined();
+            expect(window.__pendingCloudBridgeBootstrap?.skipRebindMerge).toBe(
+                true
+            );
+            expect(
+                window.__pendingCloudBridgeBootstrap?.sparseSession
+            ).toBeDefined();
 
             // Advance 30s without firing fontModelReady -> timeout must clean up.
             const rejection = expect(openPromise).rejects.toThrow(
@@ -392,6 +398,7 @@ describe('Mega-Round 9 cloud collab audit fixes', () => {
             await jest.advanceTimersByTimeAsync(30_000);
             await rejection;
             expect(plugin._activeAssetId).toBeNull();
+            expect(window.__pendingCloudBridgeBootstrap).toBeUndefined();
             expect(
                 window.__pendingCloudBridgeBootstrapDocuments
             ).toBeUndefined();

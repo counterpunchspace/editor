@@ -379,7 +379,7 @@ pub(crate) fn try_build_filtered_preview_from_cache(
         {
             return Ok(None);
         }
-        let (owned, _, _) = take_or_build_filtered_base_font_owned(
+        let (owned, _, _, _) = take_or_build_filtered_base_font_owned(
             prepared_subset_key,
             current_filter_epoch,
             current_base_epoch,
@@ -1060,7 +1060,7 @@ pub(crate) fn try_fast_patch_or_build_filtered_overlay(
             if compilation_options.skip_features {
                 return Ok(Some(patched_outlines));
             }
-            let (base_filtered, _, _) = take_or_build_filtered_base_font_owned(
+            let (base_filtered, _, _, _) = take_or_build_filtered_base_font_owned(
                 prepared_subset_key,
                 current_filter_epoch,
                 current_base_epoch,
@@ -1075,7 +1075,13 @@ pub(crate) fn try_fast_patch_or_build_filtered_overlay(
             );
             drop(base_filtered);
             return Ok(prepared.and_then(|(gpos_font, gpos_opts)| {
-                run_gpos_fontc_and_splice(gpos_font, gpos_opts, &patched_outlines, base_glyph_order)
+                run_gpos_fontc_and_splice(
+                    gpos_font,
+                    gpos_opts,
+                    &patched_outlines,
+                    base_glyph_order,
+                    true,
+                )
             }));
         }
         let (base_filtered_arc, _) = get_or_populate_filtered_base_font(
@@ -1269,7 +1275,7 @@ pub(crate) fn load_filtered_base_font_with_kerning_overlay(
     closure_subset: &[String],
     kerning_overlay_entries: &[PreviewKerningOverlayEntry],
 ) -> Result<babelfont::Font, JsValue> {
-    let (mut kerning_font, _, _) = take_or_build_filtered_base_font_owned(
+    let (mut kerning_font, _, _, _) = take_or_build_filtered_base_font_owned(
         prepared_subset_key,
         current_filter_epoch,
         current_base_epoch,
@@ -1438,6 +1444,7 @@ pub(crate) fn compile_preview_cached_font_from_last_layout_closure_arc(
                                             gpos_opts,
                                             &base_ttf,
                                             &base_glyph_order,
+                                            false,
                                         ) {
                                             return Ok(Arc::new(patched));
                                         }
@@ -1446,7 +1453,7 @@ pub(crate) fn compile_preview_cached_font_from_last_layout_closure_arc(
                             }
                         }
                     }
-                    let (owned, _, _) = take_or_build_filtered_base_font_owned(
+                    let (owned, _, _, _) = take_or_build_filtered_base_font_owned(
                         &prepared_subset_key,
                         current_filter_epoch,
                         current_base_epoch,
@@ -1466,6 +1473,7 @@ pub(crate) fn compile_preview_cached_font_from_last_layout_closure_arc(
                             gpos_opts,
                             &base_ttf,
                             &base_glyph_order,
+                            false,
                         ) {
                             return Ok(Arc::new(patched));
                         }
@@ -1531,7 +1539,7 @@ pub(crate) fn compile_preview_cached_font_from_last_layout_closure_arc(
             ) {
                 return Ok(base_ttf);
             }
-            let (filtered, _, _) = take_or_build_filtered_base_font_owned(
+            let (filtered, _, _, _) = take_or_build_filtered_base_font_owned(
                 &prepared_subset_key,
                 current_filter_epoch,
                 current_base_epoch,

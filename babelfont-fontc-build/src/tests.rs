@@ -25423,6 +25423,7 @@ fn cycle53_wave2_seed_53002_single_snapshot_store_prevents_stale_signature_poiso
         Arc::clone(&ttf_s1),
         CompiledTtfOverlayKind::Clean,
         Some(s1.as_ref()),
+        Some(s1.publish_seq),
     );
 
     // Now worker processes S2's sync message: `adieresis` MUST be marked dirty in
@@ -26584,6 +26585,165 @@ fn p55_off_subset_glyph_add_warms_cold_gsub_graph_and_preserves_caches() {
         ttf1_ptr,
         "clean compile after off-subset glyph-add must hit cached compiled_ttf Arc directly"
     );
+
+    let _ = crate::model_bridge::doc_close(h);
+    clear_font_cache();
+    reset_ydoc_set();
+    crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+    crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+}
+
+#[test]
+fn c57_stale_publish_with_none_compiled_shared_cannot_overwrite_compiled_ttf() {
+    let prev_unified = crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+    let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+    clear_font_cache();
+    reset_ydoc_set();
+
+    let font_json = serde_json::json!({
+        "upm": 1000,
+        "version": [1, 0],
+        "axes": [],
+        "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}, "metrics": {"Ascender": 800, "Descender": -200}}],
+        "glyphs": [
+            {"name": ".notdef", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+            {"name": "a", "codepoints": [97], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+        ]
+    });
+
+    let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+    crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+    sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
+
+    let _ = prime_layout_closure_cache("c57-stale-guard", r#"["a"]"#).unwrap();
+    let opts = CompilationOptions::default();
+
+    // Compile S1.
+    let s1 = crate::model_bridge::SHARED_ACTIVE_FONT
+        .load_full()
+        .expect("S1 snapshot");
+    let ttf_s1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+    let s1_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+    let subset_key = WorkerCompileCache::lock()
+        .compiled_ttf
+        .as_ref()
+        .expect("S1 cached TTF")
+        .subset_key
+        .clone();
+
+    // Publish S2 (modifying glyph `a` width to 620) and compile S2.
+    let mut a_val: serde_json::Value = serde_json::from_str(
+        &crate::model_bridge::doc_get_path_json(h, r#"["glyphs","a"]"#).unwrap(),
+    )
+    .unwrap();
+    a_val["layers"][0]["width"] = serde_json::json!(620.0);
+    crate::model_bridge::doc_set_path_json(h, r#"["glyphs","a"]"#, a_val.to_string()).unwrap();
+    crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+    sync_shared_font_on_worker(r#"["a"]"#, false, Some(false), None, None, None).unwrap();
+    let s2 = crate::model_bridge::SHARED_ACTIVE_FONT
+        .load_full()
+        .expect("S2 snapshot");
+    assert!(s2.publish_seq > s1.publish_seq);
+
+    let ttf_s2 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+    let ttf_s2_ptr = Arc::as_ptr(&ttf_s2);
+    assert_eq!(WorkerCompileCache::lock().active_publish_seq, s2.publish_seq);
+
+    // Attempt stale write-back of S1 with `compiled_shared = None` and
+    // `expected_publish_seq = Some(s1.publish_seq)` — must be rejected!
+    store_last_compiled_ttf_with_overlay_arc(
+        &subset_key,
+        s1_epoch,
+        &opts,
+        Arc::clone(&ttf_s1),
+        CompiledTtfOverlayKind::Clean,
+        None,
+        Some(s1.publish_seq),
+    );
+
+    {
+        let cache = WorkerCompileCache::lock();
+        let entry = cache
+            .compiled_ttf
+            .as_ref()
+            .expect("S2 cached TTF must remain intact");
+        assert_eq!(
+            Arc::as_ptr(&entry.ttf_bytes),
+            ttf_s2_ptr,
+            "stale S1 write-back with compiled_shared=None must NOT overwrite S2 compiled_ttf"
+        );
+        assert_eq!(entry.publish_seq, s2.publish_seq);
+        assert_eq!(cache.active_publish_seq, s2.publish_seq);
+    }
+
+    let _ = crate::model_bridge::doc_close(h);
+    clear_font_cache();
+    reset_ydoc_set();
+    crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
+    crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
+}
+
+#[test]
+fn c57_glyph_order_only_reorder_invalidates_compiled_ttf_when_subset_header_cold() {
+    let prev_unified = crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.swap(true, Ordering::Relaxed);
+    let prev_shared = crate::model_bridge::SHARED_ACTIVE_FONT.swap(None);
+    clear_font_cache();
+    reset_ydoc_set();
+
+    let font_json = serde_json::json!({
+        "upm": 1000,
+        "version": [1, 0],
+        "axes": [],
+        "masters": [{"id": "M1", "name": {"dflt": "Regular"}, "location": {}, "metrics": {"Ascender": 800, "Descender": -200}}],
+        "glyphs": [
+            {"name": ".notdef", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+            {"name": "a", "codepoints": [97], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+            {"name": "b", "codepoints": [98], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 550.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+            {"name": "c", "codepoints": [99], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 600.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+        ]
+    });
+
+    let h = crate::model_bridge::doc_open_json(font_json.to_string()).unwrap();
+    crate::model_bridge::doc_publish_shared_active_font(h, false).unwrap();
+    sync_shared_font_on_worker("[]", true, Some(true), None, None, None).unwrap();
+
+    let _ = prime_layout_closure_cache("c57-glyph-order-cold", r#"["a","b"]"#).unwrap();
+    let opts = CompilationOptions::default();
+    let ttf1 = compile_cached_font_from_last_layout_closure_arc(opts.clone()).unwrap();
+    let order1 = fast_ttf_patch::extract_ttf_glyph_order(ttf1.as_slice()).unwrap();
+    let pos_a_1 = order1.iter().position(|n| n.as_str() == "a").unwrap();
+    let pos_b_1 = order1.iter().position(|n| n.as_str() == "b").unwrap();
+    assert!(pos_a_1 < pos_b_1, "initial GID order must have a before b");
+
+    // Evict `subset_header` so `cache.subset_header` is `None`.
+    WorkerCompileCache::lock().subset_header = None;
+    assert!(WorkerCompileCache::lock().compiled_ttf.is_some());
+
+    // Swap `a` and `b` in `glyphs` (a glyphOrder-only change: `changed_glyphs = []`,
+    // `header_changed = false`).
+    let reordered_glyphs = serde_json::json!([
+        {"name": ".notdef", "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+        {"name": "b", "codepoints": [98], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 550.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+        {"name": "a", "codepoints": [97], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]},
+        {"name": "c", "codepoints": [99], "category": "Base", "exported": true, "layers": [{"id": "M1", "width": 600.0, "master": {"type": "DefaultForMaster", "master": "M1"}, "shapes": []}]}
+    ]);
+    crate::model_bridge::doc_set_path_json(h, r#"["glyphs"]"#, reordered_glyphs.to_string())
+        .unwrap();
+    crate::model_bridge::doc_publish_shared_active_font_delta(h, "[]", false).unwrap();
+    sync_shared_font_on_worker("[]", false, Some(false), None, None, None).unwrap();
+
+    assert!(
+        WorkerCompileCache::lock().compiled_ttf.is_none(),
+        "glyphOrder-only reorder of in-subset glyphs must invalidate compiled_ttf even when subset_header is None"
+    );
+
+    // Recompile must reflect the new GID order (`b` before `a`).
+    let _ = prime_layout_closure_cache("c57-glyph-order-cold", r#"["a","b"]"#).unwrap();
+    let ttf2 = compile_cached_font_from_last_layout_closure_arc(opts).unwrap();
+    let order2 = fast_ttf_patch::extract_ttf_glyph_order(ttf2.as_slice()).unwrap();
+    let pos_a_2 = order2.iter().position(|n| n.as_str() == "a").unwrap();
+    let pos_b_2 = order2.iter().position(|n| n.as_str() == "b").unwrap();
+    assert!(pos_b_2 < pos_a_2, "recompiled GID order must have b before a");
 
     let _ = crate::model_bridge::doc_close(h);
     clear_font_cache();

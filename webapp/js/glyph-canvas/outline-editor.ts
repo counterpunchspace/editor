@@ -769,6 +769,39 @@ export function resolveDrawingStationId(
     return null;
 }
 
+export type InteractiveEditState =
+    | { kind: 'idle' }
+    | { kind: 'dragging' }
+    | { kind: 'drag-commit-in-flight' }
+    | {
+          kind: 'keyboard-preview';
+          commitKind: KeyboardPreviewCommitState['kind'];
+      };
+
+export function isOutlineEditorInteractiveEditActive(
+    oe:
+        | {
+              isInteractiveEditActive?: () => boolean;
+              draggingSomething?: boolean;
+              isDragCommitInFlight?: boolean;
+              hasPendingKeyboardPreviewCommit?: () => boolean;
+              keyboardPreviewCommitState?: { kind?: string };
+          }
+        | null
+        | undefined
+): boolean {
+    if (!oe) return false;
+    if (typeof oe.isInteractiveEditActive === 'function') {
+        return oe.isInteractiveEditActive();
+    }
+    return Boolean(
+        oe.draggingSomething ||
+        oe.isDragCommitInFlight ||
+        oe.hasPendingKeyboardPreviewCommit?.() ||
+        (oe.keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
+    );
+}
+
 export class OutlineEditor {
     active: boolean = false;
     isPreviewMode: boolean = false;
@@ -897,7 +930,7 @@ export class OutlineEditor {
             ? state.inFlight
             : null;
     }
-    private _markRefreshAfterPreviewCommit(): void {
+    public _markRefreshAfterPreviewCommit(): void {
         if (this._keyboardPreviewCommitState.kind !== 'idle')
             this._keyboardPreviewCommitState.refreshAfterCommit = true;
     }
@@ -1035,6 +1068,24 @@ export class OutlineEditor {
     } | null = null;
     public get isDragCommitInFlight(): boolean {
         return this._activeDragCommitPromise != null;
+    }
+
+    /**
+     * Explicit interactive-edit state machine uniting active pointer drags,
+     * in-flight drag commits, and pending/committing keyboard preview nudges.
+     */
+    public getInteractiveEditState(): InteractiveEditState {
+        if (this.draggingSomething) return { kind: 'dragging' };
+        if (this.isDragCommitInFlight) return { kind: 'drag-commit-in-flight' };
+        const commitKind = this._keyboardPreviewCommitState?.kind ?? 'idle';
+        if (this.hasPendingKeyboardPreviewCommit() || commitKind !== 'idle') {
+            return { kind: 'keyboard-preview', commitKind };
+        }
+        return { kind: 'idle' };
+    }
+
+    public isInteractiveEditActive(): boolean {
+        return this.getInteractiveEditState().kind !== 'idle';
     }
     public get hasOpenDragTransaction(): boolean {
         return this._hasOpenDragTransaction;
@@ -1816,11 +1867,20 @@ export class OutlineEditor {
             ? pairedDrawing.shapes
             : pairedDrawing.toJSON?.()?.shapes;
         if (!Array.isArray(shapes) || shapes.length === 0) return [];
+        const pairedDrawingOffsetX =
+            typeof pairedDrawing.offset === 'number' &&
+            Number.isFinite(pairedDrawing.offset)
+                ? pairedDrawing.offset
+                : 0;
         const pendingBackgroundOffsetX = !this.isEditingBackgroundDrawing()
             ? this._pendingSidebearingBackgroundDeltaX
             : 0;
         const paths: Array<{ nodes: Babelfont.Node[]; closed: boolean }> = [];
-        const appendPath = (rawNodes: unknown, closed: boolean): void => {
+        const appendPath = (
+            rawNodes: unknown,
+            closed: boolean,
+            extraOffsetX = 0
+        ): void => {
             if (!Array.isArray(rawNodes) || rawNodes.length === 0) return;
             const nodes: Babelfont.Node[] = rawNodes.map((node, index) => {
                 const x = Number(node?.x);
@@ -1836,7 +1896,7 @@ export class OutlineEditor {
                     );
                 }
                 return {
-                    x: x + pendingBackgroundOffsetX,
+                    x: x + pendingBackgroundOffsetX + extraOffsetX,
                     y,
                     nodetype: nodetype as Babelfont.Node['nodetype'],
                     smooth: node?.smooth === true
@@ -1859,7 +1919,8 @@ export class OutlineEditor {
                 continue;
             }
             const contour = getEditableContour(shape);
-            if (contour) appendPath(contour.nodes, contour.closed);
+            if (contour)
+                appendPath(contour.nodes, contour.closed, pairedDrawingOffsetX);
         }
         return paths;
     }
@@ -2036,13 +2097,39 @@ export class OutlineEditor {
                 const component = shape.asComponent();
                 componentShapes.push({
                     reference: component.reference,
-                    transform: component.transform,
+                    transform: component.transform
+                        ? cloneJsonValue(component.transform)
+                        : undefined,
                     anchor: component.anchor,
                     automaticAlignment: !!component.automaticAlignment
                 });
             }
         });
         if (pathData.length === 0 && componentShapes.length === 0) return false;
+        const sourceOffsetX =
+            typeof sourceDrawing.offset === 'number' &&
+            Number.isFinite(sourceDrawing.offset)
+                ? sourceDrawing.offset
+                : 0;
+        const targetOffsetX =
+            typeof targetDrawing.offset === 'number' &&
+            Number.isFinite(targetDrawing.offset)
+                ? targetDrawing.offset
+                : 0;
+        const pathOffsetDeltaX = sourceOffsetX - targetOffsetX;
+        const shiftNodesForTarget = (
+            nodes: Babelfont.Node[] | undefined
+        ): Babelfont.Node[] => {
+            const cloned = cloneJsonValue(nodes || []);
+            if (pathOffsetDeltaX === 0) return cloned;
+            for (const node of cloned) {
+                if (typeof node?.x === 'number' && Number.isFinite(node.x)) {
+                    const nextX = node.x + pathOffsetDeltaX;
+                    node.x = nextX === 0 ? 0 : nextX;
+                }
+            }
+            return cloned;
+        };
         const filteredOutlinePaths = targetDrawing.is_background
             ? this.collectFilteredOutlinePathsForBackground(
                   pathData,
@@ -2059,13 +2146,13 @@ export class OutlineEditor {
                     const path = targetDrawing.addPath(
                         Boolean(copiedPath.closed)
                     );
-                    path.nodes = cloneJsonValue(copiedPath.nodes || []);
+                    path.nodes = shiftNodesForTarget(copiedPath.nodes);
                 });
                 filteredOutlinePaths.forEach((finalPath) => {
                     const path = targetDrawing.addPath(
                         Boolean(finalPath.closed)
                     );
-                    path.nodes = cloneJsonValue(finalPath.nodes || []);
+                    path.nodes = shiftNodesForTarget(finalPath.nodes);
                 });
                 componentShapes.forEach((componentShape) => {
                     const added = targetDrawing.addComponent(
@@ -23687,16 +23774,12 @@ export class OutlineEditor {
                       glyphName,
                       userspaceLocation
                   );
-            if (this.hasPendingKeyboardPreviewCommit()) {
+            const postFetchEditState = this.getInteractiveEditState();
+            if (postFetchEditState.kind === 'keyboard-preview') {
                 this._markRefreshAfterPreviewCommit();
                 return;
             }
-            if (
-                !isCurrentFetch() ||
-                this.draggingSomething ||
-                this.isDragCommitInFlight
-            )
-                return;
+            if (!isCurrentFetch() || postFetchEditState.kind !== 'idle') return;
             if (exactDrawingData) {
                 this.applyExactSelectedDrawingData(
                     exactDrawingData,
@@ -23714,14 +23797,12 @@ export class OutlineEditor {
                 error instanceof Error &&
                 error.message.includes('Interpolation cancelled')
             ) {
-                if (
-                    this.hasPendingKeyboardPreviewCommit() ||
-                    this._keyboardPreviewCommitState.kind !== 'idle'
-                ) {
+                const cancelEditState = this.getInteractiveEditState();
+                if (cancelEditState.kind === 'keyboard-preview') {
                     this._markRefreshAfterPreviewCommit();
                     return;
                 }
-                if (this.draggingSomething || this.isDragCommitInFlight) return;
+                if (cancelEditState.kind !== 'idle') return;
                 if (retryCount < 1 && isCurrentFetch()) {
                     await this.fetchDrawingData(
                         skipRender,

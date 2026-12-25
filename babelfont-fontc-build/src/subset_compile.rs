@@ -309,6 +309,7 @@ pub(crate) fn take_or_build_filtered_base_font_owned(
         babelfont::Font,
         bool,
         Option<Arc<counterpunch_core::doc_store::SharedUnifiedFont>>,
+        Option<u64>,
     ),
     JsValue,
 > {
@@ -320,12 +321,15 @@ pub(crate) fn take_or_build_filtered_base_font_owned(
             compilation_options,
             closure_subset,
         )?;
-        let entry_seq = WorkerCompileCache::lock().filtered_font.as_ref()
-            .map(|e| e.publish_seq);
+        let entry_seq = WorkerCompileCache::lock()
+            .filtered_font
+            .as_ref()
+            .map(|e| e.publish_seq)
+            .filter(|&seq| seq != 0);
         let compiled_shared = crate::model_bridge::SHARED_ACTIVE_FONT
             .load_full()
             .filter(|s| entry_seq == Some(s.publish_seq));
-        return Ok((Arc::unwrap_or_clone(arc), was_hit, compiled_shared));
+        return Ok((Arc::unwrap_or_clone(arc), was_hit, compiled_shared, entry_seq));
     }
     {
         let mut guard_guard = WorkerCompileCache::lock(); let guard = &mut guard_guard.filtered_font;
@@ -338,10 +342,16 @@ pub(crate) fn take_or_build_filtered_base_font_owned(
         if hit {
             let entry = guard.take().unwrap();
             drop(guard_guard);
+            let expected_publish_seq = (entry.publish_seq != 0).then_some(entry.publish_seq);
             let compiled_shared = crate::model_bridge::SHARED_ACTIVE_FONT
                 .load_full()
                 .filter(|s| s.publish_seq == entry.publish_seq);
-            return Ok((Arc::unwrap_or_clone(entry.font), true, compiled_shared));
+            return Ok((
+                Arc::unwrap_or_clone(entry.font),
+                true,
+                compiled_shared,
+                expected_publish_seq,
+            ));
         }
         // Drop stale FILTERED_FONT_CACHE entry before building the new one.
         *guard = None;
@@ -367,9 +377,10 @@ pub(crate) fn take_or_build_filtered_base_font_owned(
             None
         }
     };
-    let (subset_owned, compiled_shared) = match taken_subset {
+    let (subset_owned, compiled_shared, expected_publish_seq) = match taken_subset {
         Some((entry_publish_seq, arc)) => {
             let owned = Arc::unwrap_or_clone(arc);
+            let expected_publish_seq = (entry_publish_seq != 0).then_some(entry_publish_seq);
             // Only pair with `SHARED_ACTIVE_FONT` and populate `SUBSET_HEADER_CACHE`
             // when `publish_seq` matches the taken subset font (eliminates Sibling C).
             let compiled_shared = crate::model_bridge::SHARED_ACTIVE_FONT
@@ -397,18 +408,26 @@ pub(crate) fn take_or_build_filtered_base_font_owned(
                     );
                 }
             }
-            (owned, compiled_shared)
+            (owned, compiled_shared, expected_publish_seq)
         }
-        None => build_subset_font_from_closure_subset_with_key_and_shared(
-            Some(prepared_subset_key),
-            closure_subset,
-            compilation_options.drop_incompatible_paths,
-        )?,
+        None => {
+            let (owned, compiled_shared) =
+                build_subset_font_from_closure_subset_with_key_and_shared(
+                    Some(prepared_subset_key),
+                    closure_subset,
+                    compilation_options.drop_incompatible_paths,
+                )?;
+            let expected_publish_seq = compiled_shared
+                .as_ref()
+                .map(|s| s.publish_seq)
+                .filter(|&seq| seq != 0);
+            (owned, compiled_shared, expected_publish_seq)
+        }
     };
     let base_compile = prepare_compile_facing_font(subset_owned, &[])?;
     let mut filtered = apply_filter_pipeline_owned(base_compile, compilation_options, false)?;
     sanitize_dangling_axis_references(&mut filtered);
-    Ok((filtered, false, compiled_shared))
+    Ok((filtered, false, compiled_shared, expected_publish_seq))
 }
 
 pub(crate) fn font_has_exported_anchors(font: &babelfont::Font) -> bool {
@@ -765,6 +784,7 @@ pub(crate) fn run_gpos_fontc_and_splice(
     gpos_opts: CompilationOptions,
     base_ttf: &[u8],
     base_glyph_order: &[SmolStr],
+    drop_gdef_if_missing: bool,
 ) -> Option<Vec<u8>> {
     // `can_compile_already_filtered` was verified above, and `splice_gpos_into_ttf`
     // discards `gpos_ttf`'s `head` table (copying `head` from `base_ttf` with
@@ -774,7 +794,12 @@ pub(crate) fn run_gpos_fontc_and_splice(
     fontc_opts.skip_features = gpos_opts.skip_features;
     let source = BabelfontIrSource::new(gpos_font, gpos_opts);
     let gpos_ttf = fontc::generate_font(Box::new(source), fontc_opts).ok()?;
-    fast_ttf_patch::splice_gpos_into_ttf(base_ttf, base_glyph_order, &gpos_ttf)
+    fast_ttf_patch::splice_gpos_into_ttf(
+        base_ttf,
+        base_glyph_order,
+        &gpos_ttf,
+        drop_gdef_if_missing,
+    )
 }
 
 pub(crate) fn prepare_anchor_gpos_font(
@@ -898,7 +923,7 @@ pub(crate) fn try_fast_patch_anchor_gpos(
         kerning_overlay_entries,
         compilation_options,
     )?;
-    run_gpos_fontc_and_splice(gpos_font, gpos_opts, base_ttf, base_glyph_order)
+    run_gpos_fontc_and_splice(gpos_font, gpos_opts, base_ttf, base_glyph_order, true)
 }
 
 pub(crate) fn prepare_kerning_gpos_font(
@@ -936,7 +961,7 @@ pub(crate) fn try_fast_patch_kerning_gpos(
         kerning_overlay_entries,
         compilation_options,
     )?;
-    run_gpos_fontc_and_splice(gpos_font, gpos_opts, base_ttf, base_glyph_order)
+    run_gpos_fontc_and_splice(gpos_font, gpos_opts, base_ttf, base_glyph_order, false)
 }
 
 
@@ -1204,7 +1229,7 @@ pub(crate) fn try_committed_fast_ttf_patch(
         ) {
             Some(pair) => Some(pair),
             None => {
-                let (owned, _, gpos_shared) = take_or_build_filtered_base_font_owned(
+                let (owned, _, gpos_shared, _) = take_or_build_filtered_base_font_owned(
                     prepared_subset_key,
                     current_filter_epoch,
                     current_cache_epoch,
@@ -1222,9 +1247,14 @@ pub(crate) fn try_committed_fast_ttf_patch(
             return Ok(None);
         };
         let input_slice = patched_ttf.as_deref().unwrap_or(base_ttf.as_slice());
-        let Some(spliced) =
-            run_gpos_fontc_and_splice(gpos_font, gpos_opts, input_slice, &working_glyph_order)
-        else {
+        let drop_gdef_if_missing = delta.gdef_changed || delta.anchors_changed;
+        let Some(spliced) = run_gpos_fontc_and_splice(
+            gpos_font,
+            gpos_opts,
+            input_slice,
+            &working_glyph_order,
+            drop_gdef_if_missing,
+        ) else {
             return Ok(None);
         };
         patched_ttf = Some(spliced);
@@ -1322,12 +1352,12 @@ pub(crate) fn try_committed_fast_ttf_patch(
     } else {
         None
     };
-    let updated_in_place = {
+    let (updated_in_place, stale_publish) = {
         let mut cache = WorkerCompileCache::lock();
         let stale_publish = snap.publish_seq != 0
             && cache.active_publish_seq != 0
             && snap.publish_seq < cache.active_publish_seq;
-        if stale_publish {
+        let updated = if stale_publish {
             false
         } else if let Some(ref mut entry) = cache.compiled_ttf {
             let current_has_smart = shared_subset_has_smart_composites(
@@ -1400,9 +1430,10 @@ pub(crate) fn try_committed_fast_ttf_patch(
             }
         } else {
             false
-        }
+        };
+        (updated, stale_publish)
     };
-    if !updated_in_place {
+    if !updated_in_place && !stale_publish {
         store_last_compiled_ttf_with_overlay_arc(
             prepared_subset_key,
             current_cache_epoch,
@@ -1410,6 +1441,7 @@ pub(crate) fn try_committed_fast_ttf_patch(
             Arc::clone(&result_arc),
             CompiledTtfOverlayKind::Clean,
             None,
+            (snap.publish_seq != 0).then_some(snap.publish_seq),
         );
     }
     #[cfg(test)]
@@ -1518,11 +1550,14 @@ pub(crate) fn compile_cached_font_from_last_layout_closure_arc(
     let mut overlay_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
     let mut compiled_shared_for_cache: Option<Arc<counterpunch_core::doc_store::SharedUnifiedFont>> =
         None;
+    let expected_publish_seq_for_cache: Option<u64>;
     let mut overlay_mutates_anchors = false;
     let mut overlay_touches_feature_variation = false;
     let _filter_cache_span =
         PerfSpan::start("compile_cached_font_from_last_layout_closure.filter_cache");
     let filtered_font = if !overlay_layers.is_empty() {
+        let active_seq = WorkerCompileCache::lock().active_publish_seq;
+        expected_publish_seq_for_cache = (active_seq != 0).then_some(active_seq);
         // Authoritative/committed compiles (e.g. linked compile-filter
         // drawing updates) MUST NEVER splice via `fast_ttf_patch` — direct TTF
         // splicing is strictly live-preview only (`compile_preview_*`).
@@ -1552,14 +1587,16 @@ pub(crate) fn compile_cached_font_from_last_layout_closure_arc(
         // Check FILTERED_FONT_CACHE BEFORE fetching/cloning SUBSET_FONT_CACHE
         // so steady-state visual commits never waste a full subset Font clone.
         // CW-113: In unified mode, take/build owned without holding a 3rd copy in FILTERED_FONT_CACHE.
-        let (filtered_owned, was_hit, compiled_shared) = take_or_build_filtered_base_font_owned(
-            &prepared_subset_key,
-            current_filter_epoch,
-            current_cache_epoch,
-            &compilation_options,
-            &closure_subset,
-        )?;
+        let (filtered_owned, was_hit, compiled_shared, expected_publish_seq) =
+            take_or_build_filtered_base_font_owned(
+                &prepared_subset_key,
+                current_filter_epoch,
+                current_cache_epoch,
+                &compilation_options,
+                &closure_subset,
+            )?;
         compiled_shared_for_cache = compiled_shared;
+        expected_publish_seq_for_cache = expected_publish_seq;
         perf_mark(&format!(
             "{}:compile_cached_font_from_last_layout_closure.filter_cache.{}{}",
             PERF_PREFIX,
@@ -1593,6 +1630,7 @@ pub(crate) fn compile_cached_font_from_last_layout_closure_arc(
             Arc::clone(&compiled_arc),
             CompiledTtfOverlayKind::Clean,
             compiled_shared_for_cache.as_deref(),
+            expected_publish_seq_for_cache,
         );
     } else if overlay_is_compile_filter && !overlay_touches_feature_variation {
         let overlay_hash = hash_overlay_layers_iter(overlay_layers.iter().map(|(t, v)| (t, v)));
@@ -1613,6 +1651,7 @@ pub(crate) fn compile_cached_font_from_last_layout_closure_arc(
                 anchor_dirty_glyphs,
             },
             None,
+            expected_publish_seq_for_cache,
         );
     } else if !overlay_mutates_anchors && !overlay_touches_feature_variation {
         if let Some(dirty_glyphs) = overlay_dirty_glyphs_for_cache {
@@ -1721,7 +1760,7 @@ pub fn compile_debug_cached_font_from_last_layout_closure(
     let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
     let current_base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
     // CW-121(b): Match CW-113 in debug compile to avoid a 3rd simultaneous subset Font copy.
-    let (filtered_owned, _, _) = take_or_build_filtered_base_font_owned(
+    let (filtered_owned, _, _, _) = take_or_build_filtered_base_font_owned(
         &prepared_subset_key,
         current_filter_epoch,
         current_base_epoch,

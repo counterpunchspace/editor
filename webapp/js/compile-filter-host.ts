@@ -9,6 +9,7 @@ import { writePluginSettingValue } from './babelfont-model';
 import { processCommittedEdit } from './compiled-edit-funnel';
 import { fingerprintFontJsonParts } from './font-json-fingerprint';
 import { isReadOnlyFontError } from './glyph-canvas/edit-refusal-notice';
+import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/outline-editor';
 import { runHostPythonAsync } from './skills/host-python';
 
 const { waitForFontEditorReady } = require('./editor-startup-ready.js');
@@ -995,10 +996,7 @@ async function prepareCompileFiltersAsync(
     // frames run against the live model and stay 100% point-identical to commit.
     const hasUncommittedPreview =
         options?.bypassChangeVersionCache === true ||
-        Boolean(
-            window.glyphCanvas?.outlineEditor?.draggingSomething ||
-            window.glyphCanvas?.outlineEditor?.hasPendingKeyboardPreviewCommit?.()
-        );
+        isOutlineEditorInteractiveEditActive(window.glyphCanvas?.outlineEditor);
     if (
         !hasUncommittedPreview &&
         !needsDrawingData &&

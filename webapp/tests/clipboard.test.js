@@ -2484,3 +2484,248 @@ describe('Fontra clipboard tagged MIME', () => {
         expect(parsed.fragment.anchors[0].name).toBe('top');
     });
 });
+
+describe('drawing.offset preservation in clipboard copy/paste', () => {
+    const { Font } = require('../js/babelfont-model');
+    const {
+        buildGlyphsClipboardDocument,
+        serializeFontStationsForClipboard,
+        serializeGlyphForClipboard,
+        serializePathForClipboard,
+        serializeComponentForClipboard,
+        serializeAnchorForClipboard,
+        stringifyClipboardDocument
+    } = require('../js/clipboard/serialize');
+    const { applyReplaceSelectedPaths } = require('../js/clipboard');
+
+    function createOffsetTestFont() {
+        return new Font({
+            upm: 1000,
+            axes: [
+                {
+                    id: 'wght',
+                    tag: 'wght',
+                    name: { dflt: 'Weight' },
+                    min: 400,
+                    default: 400,
+                    max: 700
+                }
+            ],
+            masters: [
+                {
+                    id: 'm0',
+                    name: { dflt: 'Regular' },
+                    location: { wght: 400 }
+                },
+                {
+                    id: 'm1',
+                    name: { dflt: 'Bold' },
+                    location: { wght: 700 }
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'l-a-0',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm0' },
+                            shapes: []
+                        },
+                        {
+                            id: 'l-a-1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    name: 'B',
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'l-b-0',
+                            width: 600,
+                            offset: 100,
+                            master: { type: 'DefaultForMaster', master: 'm0' },
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 150, y: 0, nodetype: 'Line' },
+                                        { x: 150, y: 200, nodetype: 'Line' }
+                                    ]
+                                },
+                                {
+                                    reference: 'A',
+                                    transform: {
+                                        translation: [80, 10],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0],
+                                        order: 'RestOfTheWorld'
+                                    }
+                                }
+                            ],
+                            anchors: [{ name: 'top', x: 120, y: 700 }]
+                        },
+                        {
+                            id: 'l-b-1',
+                            width: 620,
+                            offset: -50,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: []
+                        }
+                    ]
+                }
+            ]
+        });
+    }
+
+    test('whole-glyph copy/paste preserves non-zero drawing.offset and visual coordinates', () => {
+        const font = createOffsetTestFont();
+        const glyphB = font.findGlyph('B');
+        const doc = buildGlyphsClipboardDocument(
+            [serializeGlyphForClipboard(glyphB)],
+            serializeFontStationsForClipboard(font)
+        );
+        expect(doc).not.toBeNull();
+        expect(doc.glyphs[0].layers[0].offset).toBe(100);
+
+        const parsed = parseCounterpunchJson(stringifyClipboardDocument(doc));
+        expect(parsed?.kind).toBe('glyphs');
+        expect(parsed.document.glyphs[0].layers[0].offset).toBe(100);
+
+        const result = applyPasteGlyphsDocument(parsed.document, {
+            font,
+            glyphExists: (name) => !!font.findGlyph(name)
+        });
+        expect(result.error).toBeUndefined();
+        expect(result.createdGlyphNames).toHaveLength(1);
+
+        const pastedGlyph = font.findGlyph(result.createdGlyphNames[0]);
+        const pastedDrawing = pastedGlyph.drawings.find(
+            (d) => d.station?.master === 'm0'
+        );
+        expect(pastedDrawing.offset).toBe(100);
+
+        // Visual coordinates match source (stored + 100).
+        const pastedPath = pastedDrawing.shapes[0].asPath();
+        expect(pastedPath.nodes[0].x).toBe(150);
+        expect(pastedPath.nodes[1].x).toBe(250);
+        const pastedComponent = pastedDrawing.shapes[1].asComponent();
+        expect(pastedComponent.transform.translation[0]).toBe(180);
+        expect(pastedDrawing.anchors[0].x).toBe(220);
+
+        // Raw stored JSON coordinates also match source (visual - 100).
+        const raw = pastedDrawing.toJSON();
+        expect(raw.offset).toBe(100);
+        expect(raw.shapes[0].nodes[0].x).toBe(50);
+        expect(raw.shapes[1].transform.translation[0]).toBe(80);
+        expect(raw.anchors[0].x).toBe(120);
+    });
+
+    test('selection copy/paste converts visual coordinates to each target drawing offset including linked fan-out', () => {
+        const font = createOffsetTestFont();
+        const glyphB = font.findGlyph('B');
+        const sourceDrawing = glyphB.drawings[0]; // offset = 100
+
+        const fragment = {
+            format: 'counterpunch-json',
+            paths: [
+                serializePathForClipboard(sourceDrawing.shapes[0].asPath())
+            ],
+            components: [
+                serializeComponentForClipboard(
+                    sourceDrawing.shapes[1].asComponent()
+                )
+            ],
+            anchors: [serializeAnchorForClipboard(sourceDrawing.anchors[0])],
+            guides: [],
+            keepAbsoluteCoords: true
+        };
+        // Serialized clipboard coordinates are visual.
+        expect(fragment.paths[0].nodes[0].x).toBe(150);
+        expect(fragment.components[0].x).toBe(180);
+        expect(fragment.anchors[0].x).toBe(220);
+
+        const glyphA = font.findGlyph('A');
+        const activeTarget = glyphA.drawings[0];
+        const linkedTarget = glyphA.drawings[1];
+        activeTarget.offset = 100;
+        linkedTarget.offset = -50;
+
+        applyPasteFragment(fragment, {
+            activeDrawing: activeTarget,
+            linkedDrawings: [linkedTarget],
+            drawingWidth: 500,
+            verticalMetrics: { ascender: 800, descender: -200 },
+            glyphExists: (name) => !!font.findGlyph(name)
+        });
+
+        // Active target (offset = +100): visual 150/180/220, stored 50/80/120.
+        expect(activeTarget.shapes[0].asPath().nodes[0].x).toBe(150);
+        expect(
+            activeTarget.shapes[1].asComponent().transform.translation[0]
+        ).toBe(180);
+        expect(activeTarget.anchors[0].x).toBe(220);
+        expect(activeTarget.toJSON().shapes[0].nodes[0].x).toBe(50);
+        expect(activeTarget.toJSON().shapes[1].transform.translation[0]).toBe(
+            80
+        );
+        expect(activeTarget.toJSON().anchors[0].x).toBe(120);
+
+        // Linked target (offset = -50): visual 150/180/220, stored 200/230/270.
+        expect(linkedTarget.shapes[0].asPath().nodes[0].x).toBe(150);
+        expect(
+            linkedTarget.shapes[1].asComponent().transform.translation[0]
+        ).toBe(180);
+        expect(linkedTarget.anchors[0].x).toBe(220);
+        expect(linkedTarget.toJSON().shapes[0].nodes[0].x).toBe(200);
+        expect(linkedTarget.toJSON().shapes[1].transform.translation[0]).toBe(
+            230
+        );
+        expect(linkedTarget.toJSON().anchors[0].x).toBe(270);
+    });
+
+    test('replace-in-place converts visual clipboard coordinates into active drawing offset', () => {
+        const font = createOffsetTestFont();
+        const drawing = font.findGlyph('B').drawings[0]; // offset = 100
+        const targetPath = drawing.shapes[0].asPath();
+
+        const res = applyReplaceSelectedPaths({
+            activeDrawing: drawing,
+            selectedPaths: [targetPath],
+            selectedAnchorNames: ['top'],
+            fragment: {
+                format: 'counterpunch-json',
+                paths: [
+                    {
+                        closed: true,
+                        nodes: [
+                            { x: 300, y: 0, nodetype: 'Line' },
+                            { x: 400, y: 0, nodetype: 'Line' },
+                            { x: 400, y: 200, nodetype: 'Line' }
+                        ]
+                    }
+                ],
+                components: [],
+                anchors: [{ name: 'top', x: 260, y: 720 }],
+                guides: [],
+                keepAbsoluteCoords: true
+            }
+        });
+
+        expect(res.error).toBeUndefined();
+        expect(res.replacedPathCount).toBe(1);
+        expect(res.updatedAnchorCount).toBe(1);
+        expect(targetPath.nodes[0].x).toBe(300);
+        expect(drawing.anchors[0].x).toBe(260);
+        expect(drawing.toJSON().shapes[0].nodes[0].x).toBe(200);
+        expect(drawing.toJSON().anchors[0].x).toBe(160);
+    });
+});

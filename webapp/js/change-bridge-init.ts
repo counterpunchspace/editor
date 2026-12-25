@@ -1,4 +1,9 @@
 import { ensureRustKernelReady } from './rust-kernel';
+import {
+    consumePendingCloudBridgeBootstrap,
+    markBridgeSkipRebindMerge
+} from './cloud-bridge-bootstrap';
+import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/outline-editor';
 import { endLoadingCursor } from './loading-cursor';
 import { NON_COMPILING_EDIT_TYPES } from './compiled-edit-funnel';
 import {
@@ -982,12 +987,17 @@ async function refreshCanvasFromCommittedModelSync(
         undefined;
     let selectedDrawingId = oe?.selectedDrawingId ?? undefined;
     if (gc) {
-        // If a drag is in progress, loading drawing data from the model would
-        // reset layerData to the pre-drag (Y.Doc) state, corrupting the drag
-        // baseline and producing wrong undo history. Defer the refresh until
-        // the drag ends (onMouseUp checks pendingRemoteRefreshAfterDrag).
-        if (oe?.draggingSomething || oe?.isDragCommitInFlight) {
-            if (oe) oe.pendingRemoteRefreshAfterDrag = true;
+        // If an interactive edit (pointer drag, in-flight drag commit, or
+        // pending/committing keyboard preview) is active, loading drawing data
+        // from the model would reset layerData to the pre-edit state,
+        // corrupting the baseline and producing wrong undo history. Defer the
+        // refresh until the interactive edit finishes.
+        if (isOutlineEditorInteractiveEditActive(oe)) {
+            if (oe?.draggingSomething || oe?.isDragCommitInFlight) {
+                oe.pendingRemoteRefreshAfterDrag = true;
+            } else {
+                oe?._markRefreshAfterPreviewCommit?.();
+            }
             return;
         }
         const reconcileResult = oe?.reconcileSelectionAfterModelSync?.({
@@ -1081,11 +1091,8 @@ function requestPreviewOverlayCompile(compile: {
 }
 
 function isBusyWithOwnEdit(): boolean {
-    const oe = window.glyphCanvas?.outlineEditor;
-    return (
-        oe?.draggingSomething === true ||
-        oe?.isDragCommitInFlight === true ||
-        oe?.hasPendingKeyboardPreviewCommit?.() === true
+    return isOutlineEditorInteractiveEditActive(
+        window.glyphCanvas?.outlineEditor
     );
 }
 
@@ -3160,21 +3167,6 @@ let activePendingUnifiedWorkerBatches: Map<string, unknown> | null = null;
 
 type BridgeBootstrapWindow = Window & {
     remoteCascadePreview?: RemoteCascadePreview;
-    __pendingCloudBridgeBootstrapDocuments?: Array<{
-        documentId: string;
-        bytes: Uint8Array;
-    }>;
-    __pendingCloudBridgePrehydratedGlyphs?: {
-        docHandle: number;
-        resultsByGlyphId: ReadonlyMap<
-            string,
-            import('./rust-doc-store').HydratedCloudGlyphBatchEntry
-        >;
-    };
-    __pendingCloudBridgeBootstrapState?: Uint8Array;
-    __pendingCloudBridgeBootstrapChangeLog?: ChangeLogEntry[];
-    __pendingSparseSession?: boolean;
-    __pendingSparseWorkingGlyphIds?: string[];
 };
 
 /**
@@ -3230,22 +3222,19 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     window.patchSyncEngine = bridge;
     window.changeBridge = bridge;
     const bridgeWin = window as BridgeBootstrapWindow;
-    const bootstrapDocuments = bridgeWin.__pendingCloudBridgeBootstrapDocuments;
-    const bootstrapPrehydratedGlyphs =
-        bridgeWin.__pendingCloudBridgePrehydratedGlyphs;
-    const bootstrapState = bridgeWin.__pendingCloudBridgeBootstrapState;
-    const bootstrapChangeLog = bridgeWin.__pendingCloudBridgeBootstrapChangeLog;
-    delete bridgeWin.__pendingCloudBridgeBootstrapDocuments;
-    delete bridgeWin.__pendingCloudBridgePrehydratedGlyphs;
-    delete bridgeWin.__pendingCloudBridgeBootstrapState;
-    delete bridgeWin.__pendingCloudBridgeBootstrapChangeLog;
+    const pendingBootstrap = consumePendingCloudBridgeBootstrap();
+    if (pendingBootstrap?.skipRebindMerge) {
+        markBridgeSkipRebindMerge(bridge);
+    }
+    const bootstrapDocuments = pendingBootstrap?.documents;
+    const bootstrapPrehydratedGlyphs = pendingBootstrap?.prehydratedGlyphs;
+    const bootstrapState = pendingBootstrap?.state;
+    const bootstrapChangeLog = pendingBootstrap?.changeLog;
     // Taken before anything can fail, like the bootstrap documents: a load
     // that fails must not hand them to the next font's open.
-    const sparseWorkingGlyphIds = bridgeWin.__pendingSparseSession
-        ? (bridgeWin.__pendingSparseWorkingGlyphIds ?? [])
+    const sparseWorkingGlyphIds = pendingBootstrap?.sparseSession
+        ? pendingBootstrap.sparseSession.workingGlyphIds
         : null;
-    delete bridgeWin.__pendingSparseSession;
-    delete bridgeWin.__pendingSparseWorkingGlyphIds;
     // Called after _syncJsonFromYDoc in undo/redo/remote.
     // Rebuilds the Font model from the already-patched babelfontData.
     // babelfontJson is marked stale and rebuilt lazily:
@@ -3268,6 +3257,16 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         // CT-29: Drawing-scoped undo/redo already patched babelfontData and
         // synced the touched drawings into the live fontModel in place.
         if (options?.drawingScoped === true && fm.currentFont.fontModel) return;
+        // Prehydrated cloud bootstrap adopted the exact RustDoc handle that
+        // `fm.currentFont.fontModel` already wraps; skip the redundant second
+        // `Font.fromData()` + synchronous `fontModelSync` storm.
+        if (
+            options?.skipFontModelRebuild === true &&
+            fm.currentFont.fontModel &&
+            getRustDocHandle(fm.currentFont.babelfontData) ===
+                fm.currentFont.fontModel.docHandle
+        )
+            return;
         const prevModel = fm.currentFont.fontModel;
         // PM-151 / PM-159 / PM-304: Outline-unaffected metadata/kerning/feature/
         // instance/catalog syncs already patched babelfontData in place (and Font

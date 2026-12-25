@@ -1,4 +1,5 @@
 import { recordCollabTrace } from './collab-trace';
+import { shouldSkipBridgeRebindMerge } from './cloud-bridge-bootstrap';
 import { isLayoutDocumentId } from './filesystem-plugins/cloud-room-layout';
 import {
     EnvelopeTooLargeError,
@@ -277,7 +278,6 @@ const RECONNECT_TRANSIENT_CODES: ReadonlySet<string> = new Set([
     'spool_busy'
 ]);
 
-/** Bridges for which `window.__skipCloudBridgeRebindMerge` was set. */
 const skipRebindMergeBridges = new WeakSet<object>();
 
 /** In-flight state of a single large edit being sent part by part. */
@@ -1555,19 +1555,9 @@ export class CloudAdapter {
         const currentFontJson = window.fontManager?.currentFont
             ?.babelfontData as
             Record<string, ReturnType<typeof JSON.parse>> | undefined;
-        const win = window as Window & {
-            __skipCloudBridgeRebindMerge?: boolean;
-        };
-        if (win.__skipCloudBridgeRebindMerge) {
-            // Multiple shard adapters listen to the same `fontModelReady`
-            // event: associate the skip with this bridge so every adapter
-            // sees it, then clear the window flag on a microtask.
-            skipRebindMergeBridges.add(newBridge);
-            queueMicrotask(() => {
-                delete win.__skipCloudBridgeRebindMerge;
-            });
-        }
-        const skipMerge = skipRebindMergeBridges.has(newBridge);
+        const skipMerge =
+            shouldSkipBridgeRebindMerge(newBridge) ||
+            skipRebindMergeBridges.has(newBridge);
         // Bridge was replaced by initializeBridge() — re-seed the new bridge's
         // Y.Doc with the accumulated CRDT state from the old bridge so future
         // incremental updates from remote peers can resolve correctly.

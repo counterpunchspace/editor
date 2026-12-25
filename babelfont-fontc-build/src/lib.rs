@@ -3101,19 +3101,24 @@ fn can_preserve_caches_for_glyph_order_only(snap: &CompileSnapshot) -> bool {
             prev_idx = Some(idx);
         }
     }
+    let mut prev_entry_idx: Option<usize> = None;
     for name in entry.glyph_order.iter() {
         let s = name.as_str();
         if s == ".notdef" || s.contains(".VAR.") {
             continue;
         }
-        let exists = shared.glyph_index.contains_key(s)
-            || shared
+        let Some(idx) = shared.glyph_index.get(s).copied().or_else(|| {
+            shared
                 .glyphs
                 .iter()
-                .any(|g| g.production_name.as_deref() == Some(s));
-        if !exists {
+                .position(|g| g.production_name.as_deref() == Some(s))
+        }) else {
+            return false;
+        };
+        if prev_entry_idx.is_some_and(|p| idx <= p) {
             return false;
         }
+        prev_entry_idx = Some(idx);
     }
     true
 }
@@ -6721,6 +6726,7 @@ fn store_last_compiled_ttf_with_overlay_arc(
     ttf_bytes: Arc<Vec<u8>>,
     overlay: CompiledTtfOverlayKind,
     compiled_shared: Option<&counterpunch_core::doc_store::SharedUnifiedFont>,
+    expected_publish_seq: Option<u64>,
 ) {
     if options.skip_outlines {
         return;
@@ -6744,9 +6750,14 @@ fn store_last_compiled_ttf_with_overlay_arc(
                     committed_patch_state.as_ref(),
                 )
             }));
-    let publish_seq = compiled_shared.map(|s| s.publish_seq).unwrap_or(0);
+    let effective_expected_publish_seq = expected_publish_seq
+        .filter(|&seq| seq != 0)
+        .or_else(|| compiled_shared.map(|s| s.publish_seq));
+    let publish_seq = compiled_shared
+        .map(|s| s.publish_seq)
+        .or(effective_expected_publish_seq)
+        .unwrap_or(0);
     let header_revision = compiled_shared.map(|s| s.header_revision).unwrap_or(0);
-    let expected_publish_seq = compiled_shared.map(|s| s.publish_seq);
     let entry = CompiledTtfCacheEntry {
         subset_key: subset_key.to_string(),
         base_font_cache_epoch,
@@ -6761,7 +6772,7 @@ fn store_last_compiled_ttf_with_overlay_arc(
         overlay,
         committed_patch_state,
     };
-    WorkerCompileCache::lock().commit_compiled_ttf(expected_publish_seq, entry);
+    WorkerCompileCache::lock().commit_compiled_ttf(effective_expected_publish_seq, entry);
 }
 
 #[cfg(test)]
@@ -6775,6 +6786,7 @@ fn store_last_compiled_ttf_with_overlay(
     // CW-121(a): Drop old cached TTF bytes BEFORE allocating `ttf_bytes.to_vec()`.
     WorkerCompileCache::lock().compiled_ttf = None;
     let shared = crate::model_bridge::SHARED_ACTIVE_FONT.load_full();
+    let expected_publish_seq = shared.as_ref().map(|s| s.publish_seq);
     store_last_compiled_ttf_with_overlay_arc(
         subset_key,
         base_font_cache_epoch,
@@ -6782,6 +6794,7 @@ fn store_last_compiled_ttf_with_overlay(
         Arc::new(ttf_bytes.to_vec()),
         overlay,
         shared.as_deref(),
+        expected_publish_seq,
     );
 }
 
@@ -6839,9 +6852,11 @@ fn store_preview_compiled_ttf_if_needed_arc(
 ) {
     let requested_fp = options_compile_fingerprint(options);
     let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
-    let should_store = {
-        let guard_guard = WorkerCompileCache::lock(); let guard = &guard_guard.compiled_ttf;
-        !guard.as_ref().is_some_and(|e| {
+    let (should_store, expected_publish_seq) = {
+        let guard_guard = WorkerCompileCache::lock();
+        let active_publish_seq = guard_guard.active_publish_seq;
+        let guard = &guard_guard.compiled_ttf;
+        let should_store = !guard.as_ref().is_some_and(|e| {
             let current_has_smart = shared_guard.as_deref().map_or(true, |shared| {
                 shared_subset_has_smart_composites(
                     shared,
@@ -6856,7 +6871,11 @@ fn store_preview_compiled_ttf_if_needed_arc(
                     CompiledTtfOverlayKind::Clean | CompiledTtfOverlayKind::CompileFilter { .. }
                 )
                 && compiled_ttf_entry_options_compatible(e, requested_fp, current_has_smart)
-        })
+        });
+        let expected_publish_seq = (active_publish_seq != 0)
+            .then_some(active_publish_seq)
+            .or_else(|| shared_guard.as_deref().map(|s| s.publish_seq));
+        (should_store, expected_publish_seq)
     };
     if should_store {
         store_last_compiled_ttf_with_overlay_arc(
@@ -6866,6 +6885,7 @@ fn store_preview_compiled_ttf_if_needed_arc(
             ttf_bytes,
             overlay,
             None,
+            expected_publish_seq,
         );
     }
 }

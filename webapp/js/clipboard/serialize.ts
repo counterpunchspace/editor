@@ -208,12 +208,19 @@ export function serializeDrawingForClipboard(
     }
 
     const location = plainLocation(drawing.location);
+    const offset =
+        typeof drawing.offset === 'number' &&
+        Number.isFinite(drawing.offset) &&
+        drawing.offset !== 0
+            ? drawing.offset
+            : undefined;
     return {
         layerId: drawing.id,
         name: drawing.name,
         master: station,
         ...(location ? { location } : {}),
         width: Number(drawing.width),
+        ...(offset !== undefined ? { offset } : {}),
         leftMetricsKey: drawing.leftMetricsKey ?? null,
         rightMetricsKey: drawing.rightMetricsKey ?? null,
         paths,

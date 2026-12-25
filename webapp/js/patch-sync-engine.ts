@@ -1737,6 +1737,7 @@ export class PatchSyncEngine {
               drawingScoped?: boolean;
               syncedEntries?: ChangeLogEntry[];
               catalogMutatedGlyphs?: boolean;
+              skipFontModelRebuild?: boolean;
           }) => void)
         | null = null;
     /** Nested HTTP hydrate applies one Font.fromData at the end, not per shard. */
@@ -7379,6 +7380,7 @@ export class PatchSyncEngine {
                     string,
                     HydratedCloudGlyphBatchEntry
                 >;
+                catalog?: Record<string, GlyphCatalogEntry>;
             };
         }
     ): void {
@@ -7432,6 +7434,7 @@ export class PatchSyncEngine {
                     string,
                     HydratedCloudGlyphBatchEntry
                 >;
+                catalog?: Record<string, GlyphCatalogEntry>;
             };
         }
     ): void {
@@ -7479,6 +7482,7 @@ export class PatchSyncEngine {
                     : null;
 
             let usedRustBatch = false;
+            let skipFontModelRebuild = false;
             if (
                 freshGlyphShards.length >= 8 &&
                 this._docHandle !== null &&
@@ -7495,26 +7499,35 @@ export class PatchSyncEngine {
                                 { cacheFreshGlyphBytes: true }
                             );
                             this._rebuildGlyphNameIndexFromDocs(true);
-                            if (prehydrated) {
-                                this._rehydrateNonGlyphTopLevelFromYDoc();
-                            } else {
+                            // When `prehydrated` is active (which requires
+                            // `otherGlyphShards.length === 0`), the prehydrated
+                            // RustDoc was built from the exact adopted coreDoc +
+                            // layoutDocs, so rehydrating non-glyph top-level keys
+                            // again is redundant; `glyphOrder` alignment still
+                            // runs below when no fallback shards occur.
+                            if (!prehydrated) {
                                 this._rehydrateEntireFontJsonFromYDoc();
                             }
                         }
-                        const liveCatalogRaw = this._readTopLevelJsonFromY(
-                            CORE_GLYPH_CATALOG_KEY
-                        );
-                        const liveCatalog = isPlainRecord(liveCatalogRaw)
-                            ? catalogFromCoreJson({
-                                  [CORE_GLYPH_CATALOG_KEY]: liveCatalogRaw
-                              })?.glyphCatalog
-                            : undefined;
-                        const fontJsonCatalog = this._docView()
-                            ? catalogFromCoreJson(
-                                  this._docView() as Record<string, unknown>
-                              )?.glyphCatalog
-                            : undefined;
-                        const catalog = liveCatalog ?? fontJsonCatalog;
+                        let catalog:
+                            Record<string, GlyphCatalogEntry> | undefined =
+                            prehydrated?.catalog;
+                        if (catalog === undefined) {
+                            const liveCatalogRaw = this._readTopLevelJsonFromY(
+                                CORE_GLYPH_CATALOG_KEY
+                            );
+                            const liveCatalog = isPlainRecord(liveCatalogRaw)
+                                ? catalogFromCoreJson({
+                                      [CORE_GLYPH_CATALOG_KEY]: liveCatalogRaw
+                                  })?.glyphCatalog
+                                : undefined;
+                            const fontJsonCatalog = this._docView()
+                                ? catalogFromCoreJson(
+                                      this._docView() as Record<string, unknown>
+                                  )?.glyphCatalog
+                                : undefined;
+                            catalog = liveCatalog ?? fontJsonCatalog;
+                        }
                         const liveBatchShards: Array<{
                             shard: EncodedShard;
                             glyphId: string;
@@ -7703,6 +7716,7 @@ export class PatchSyncEngine {
                                     this._syncTopLevelFontKeyFromYDoc(
                                         'glyphOrder'
                                     );
+                                    skipFontModelRebuild = true;
                                 }
                                 this._invalidateFontJsonGlyphIndex();
                                 this._noteGlyphModelRebuilt(null);
@@ -7746,7 +7760,11 @@ export class PatchSyncEngine {
             this._evictIdleLiveGlyphDocs(
                 PatchSyncEngine.INITIAL_LIVE_GLYPH_DOCS
             );
-            this._onAfterSync?.();
+            this._onAfterSync?.(
+                skipFontModelRebuild
+                    ? { skipFontModelRebuild: true }
+                    : undefined
+            );
             this._onRemoteChange?.([]);
         } finally {
             this._popApplyKind();
@@ -10768,6 +10786,7 @@ export class PatchSyncEngine {
             drawingScoped?: boolean;
             syncedEntries?: ChangeLogEntry[];
             catalogMutatedGlyphs?: boolean;
+            skipFontModelRebuild?: boolean;
         }) => void
     ): void {
         this._onAfterSync = cb;
