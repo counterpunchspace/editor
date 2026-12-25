@@ -992,14 +992,16 @@ async function refreshCanvasFromCommittedModelSync(
         // from the model would reset layerData to the pre-edit state,
         // corrupting the baseline and producing wrong undo history. Defer the
         // refresh until the interactive edit finishes.
-        if (isOutlineEditorInteractiveEditActive(oe)) {
+        const deferIfInteractiveEditActive = (): boolean => {
+            if (!isOutlineEditorInteractiveEditActive(oe)) return false;
             if (oe?.draggingSomething || oe?.isDragCommitInFlight) {
                 oe.pendingRemoteRefreshAfterDrag = true;
             } else {
                 oe?._markRefreshAfterPreviewCommit?.();
             }
-            return;
-        }
+            return true;
+        };
+        if (deferIfInteractiveEditActive()) return;
         const reconcileResult = oe?.reconcileSelectionAfterModelSync?.({
             skipRender: true
         });
@@ -1007,12 +1009,15 @@ async function refreshCanvasFromCommittedModelSync(
             (typeof reconcileResult === 'boolean'
                 ? reconcileResult
                 : await reconcileResult) === true;
+        if (deferIfInteractiveEditActive()) return;
         selectedDrawingId = oe?.selectedDrawingId ?? undefined;
         const refreshOutlineEditor = async () => {
+            if (deferIfInteractiveEditActive()) return;
             const shouldInterpolateActiveGlyph =
                 gc.outlineEditor?.active && !selectedDrawingId;
             if (shouldInterpolateActiveGlyph) {
                 await options?.beforeWorkerFetch?.();
+                if (deferIfInteractiveEditActive()) return;
                 await gc.outlineEditor?.interpolateCurrentGlyph(true);
                 return;
             }
@@ -1029,6 +1034,7 @@ async function refreshCanvasFromCommittedModelSync(
                 typeof gc.outlineEditor?.fetchDrawingData === 'function'
             ) {
                 await options?.beforeWorkerFetch?.();
+                if (deferIfInteractiveEditActive()) return;
                 await gc.outlineEditor.fetchDrawingData(
                     true,
                     refreshRootGlyphName

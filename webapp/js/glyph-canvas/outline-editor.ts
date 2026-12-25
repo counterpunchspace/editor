@@ -5694,14 +5694,17 @@ export class OutlineEditor {
      * flight the reload waits for it ('deferred').
      */
     private protectPendingPreviewBeforeReload(
-        reason: string
+        _reason: string
     ): 'proceed' | 'deferred' {
-        if (this._isKeyboardPreviewCommitBusy()) {
+        // A model reload into the editor working copy must never silently
+        // force-commit an uncommitted keyboard preview (just as pointer drags
+        // defer reloads instead of force-committing). When the preview later
+        // commits normally, finishKeyboardPreviewCommit triggers the deferred
+        // reload; when discarded (e.g. clearState), nothing is written.
+        if (this._keyboardPreviewCommitState.kind !== 'idle') {
             this._markRefreshAfterPreviewCommit();
             return 'deferred';
         }
-        if (this._keyboardPreviewCommitState.kind === 'pending')
-            this.commitPendingKeyboardPreviewNow(reason);
         return 'proceed';
     }
     /** Listen for glyph model rebuilds of the current engine. */
@@ -23455,6 +23458,12 @@ export class OutlineEditor {
             await this.prepareForHistoryUndoRedo();
             if (!this.active || this.suppressAutoDrawingMatching) return;
         }
+        const editState = this.getInteractiveEditState();
+        if (editState.kind === 'keyboard-preview') {
+            this._markRefreshAfterPreviewCommit();
+            return;
+        }
+        if (editState.kind !== 'idle') return;
         const rootGlyphName = this.getAuthoringRootGlyphName();
         const skipRender = options?.skipRender === true;
         const previousDrawing = this.isEditingComponent()

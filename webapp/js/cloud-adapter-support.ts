@@ -18,6 +18,7 @@ import {
 import { ROOM_LAYOUT_VERSION } from './filesystem-plugins/cloud-room-layout';
 import { getCloudRequestHeaders } from './cloud-website-api';
 import { throwIfAborted, yieldToUi } from './yield-to-ui';
+import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/interactive-edit-state';
 import {
     collaborationEnvelopeToLogItem,
     collaborationMessageKey,
@@ -1268,6 +1269,17 @@ export function refreshEditorAfterGlyphDocumentCatchUp(
         return;
     }
     const outlineEditor = window.glyphCanvas?.outlineEditor;
+    if (isOutlineEditorInteractiveEditActive(outlineEditor)) {
+        if (
+            outlineEditor?.draggingSomething ||
+            outlineEditor?.isDragCommitInFlight
+        ) {
+            outlineEditor.pendingRemoteRefreshAfterDrag = true;
+        } else {
+            outlineEditor?._markRefreshAfterPreviewCommit?.();
+        }
+        return;
+    }
     if (outlineEditor?.selectedDrawingId) {
         void outlineEditor.fetchDrawingData?.(true, showing[0]);
         return;
