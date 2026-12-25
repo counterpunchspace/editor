@@ -51825,41 +51825,30 @@ test.describe('cloud collaboration fuzz', () => {
                         const cp = (window as any).cloudPlugin;
                         const fDoc = b?._layoutDocs?.get?.('features');
                         const fMap = fDoc?.getMap?.('font');
-                        const fAdapter =
-                            cp?._liveSession?._adapters?.get?.('features');
+                        const fVal = fMap?.get?.('features');
                         const encoded = fDoc
                             ? b?.encodeDocumentState?.('features')
                             : null;
                         return {
                             hasLayoutDoc: !!fDoc,
+                            roomLayout: b?.roomLayout ?? null,
                             bytes: encoded?.byteLength ?? -1,
-                            hexHead: encoded
-                                ? Array.from(
-                                      (encoded as Uint8Array).slice(0, 24)
-                                  )
-                                      .map((v) =>
-                                          v.toString(16).padStart(2, '0')
+                            b64: encoded
+                                ? btoa(
+                                      String.fromCharCode(
+                                          ...(encoded as Uint8Array)
                                       )
-                                      .join('')
+                                  )
                                 : null,
                             hasKey: fMap?.has?.('features') ?? null,
                             rootKeys: fMap ? [...fMap.keys()] : null,
+                            fValJson: fVal?.toJSON?.() ?? fVal ?? null,
+                            readTopLevel:
+                                b?._readTopLevelJsonFromY?.('features') ?? null,
+                            docViewFeat: b?._docView?.()?.features ?? null,
                             modelFeat:
                                 (window as any).currentFontModel?.features
-                                    ?.features?.length ?? null,
-                            adapter: fAdapter
-                                ? {
-                                      state: fAdapter._wsState,
-                                      synced: fAdapter.synced,
-                                      logId: fAdapter._appliedLogId,
-                                      cpLogId: fAdapter._checkpointLogId,
-                                      cpSha:
-                                          fAdapter._checkpointSha256?.slice?.(
-                                              0,
-                                              16
-                                          ) ?? null
-                                  }
-                                : null
+                                    ?.features?.length ?? null
                         };
                     })
                     .catch((e) => ({ evalError: String(e) }));
