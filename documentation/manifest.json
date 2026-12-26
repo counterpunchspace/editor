@@ -50,6 +50,12 @@
                     "title": "Designspace, stations and drawings",
                     "kind": "page",
                     "path": "type-design/01-designspace.md"
+                },
+                {
+                    "id": "type-design/kerning",
+                    "title": "Kerning and kerning groups",
+                    "kind": "page",
+                    "path": "type-design/02-kerning.md"
                 }
             ]
         },

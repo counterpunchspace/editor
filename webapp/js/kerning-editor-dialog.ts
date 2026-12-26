@@ -13,9 +13,19 @@ import { runBridgeTransaction } from './bridge-transaction';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import { escapeHtml } from './ui/escape-html';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
+import {
+    commitKerningGroupMembershipEdit,
+    commitKerningGroupRename,
+    type KerningPairSide
+} from './glyph-canvas/kerning-group-widget';
+import {
+    planAutomaticKerningGroupsForFont,
+    inspectGlyphKerningGroupStatus
+} from './skills/managed-kerning-groups';
 
 const console = new Logger('KerningEditorDialog');
 
+type KerningEditorView = 'pairs' | 'groups';
 type KerningDirection = 'ltr' | 'rtl';
 type SortColumn = 'first' | 'second';
 type SortDirection = 'asc' | 'desc';
@@ -56,6 +66,8 @@ export class KerningEditorDialog {
         'kerning-editor-modal-content'
     );
     private escapeBinding: ModalEscapeBinding | null = null;
+    private activeView: KerningEditorView = 'pairs';
+    private activeGroupSide: KerningPairSide = 'second';
     private direction: KerningDirection = 'ltr';
     private sortColumn: SortColumn = 'first';
     private sortDirection: SortDirection = 'asc';
@@ -64,15 +76,20 @@ export class KerningEditorDialog {
     private searchQuery = '';
     private tableWrap: HTMLElement | null = null;
     private deleteButton: HTMLButtonElement | null = null;
+    private cleanupButton: HTMLButtonElement | null = null;
+    private managedCheckbox: HTMLInputElement | null = null;
+    private statusMessageEl: HTMLElement | null = null;
+    private directionGroupEl: HTMLElement | null = null;
+    private groupSideGroupEl: HTMLElement | null = null;
     private searchInput: HTMLInputElement | null = null;
     private arrowInputs: ArrowAdjustableTextInput[] = [];
     private readonly handleFontModelSync = () => {
         if (this.isOpen()) {
-            this.renderTable({ preserveScroll: true });
+            this.renderActiveView({ preserveScroll: true });
         }
     };
     private readonly handleKeyDown = (event: KeyboardEvent) => {
-        if (!this.isOpen()) {
+        if (!this.isOpen() || this.activeView !== 'pairs') {
             return;
         }
         if (event.key !== 'Delete' && event.key !== 'Backspace') {
@@ -115,6 +132,7 @@ export class KerningEditorDialog {
             null;
         let scrollSelectedToCenter = false;
         if (textModePair) {
+            this.activeView = 'pairs';
             this.applyDirection(textModePair.isRTL ? 'rtl' : 'ltr', {
                 clearSelection: false
             });
@@ -138,7 +156,9 @@ export class KerningEditorDialog {
         if (this.searchInput) {
             this.searchInput.value = this.searchQuery;
         }
-        this.renderTable({
+        this.setStatusMessage('');
+        this.syncToolbarControls();
+        this.renderActiveView({
             preserveScroll: false,
             scrollSelectedToCenter
         });
@@ -171,9 +191,17 @@ export class KerningEditorDialog {
         this.content.innerHTML = `
             <div class="kerning-editor-toolbar">
                 <div class="kerning-editor-toolbar-start">
-                    <div class="kerning-editor-direction" role="group" aria-label="Kerning direction">
+                    <div class="kerning-editor-direction" role="group" aria-label="Kerning editor view">
+                        <button type="button" class="kerning-editor-view-btn active" data-view="pairs">Pairs</button>
+                        <button type="button" class="kerning-editor-view-btn" data-view="groups">Groups</button>
+                    </div>
+                    <div class="kerning-editor-direction" id="kerning-editor-direction-group" role="group" aria-label="Kerning direction">
                         <button type="button" class="kerning-editor-direction-btn active" data-direction="ltr">LTR</button>
                         <button type="button" class="kerning-editor-direction-btn" data-direction="rtl">RTL</button>
+                    </div>
+                    <div class="kerning-editor-direction" id="kerning-editor-side-group" role="group" aria-label="Kerning group side" hidden>
+                        <button type="button" class="kerning-editor-side-btn active" data-group-side="second">Left (LKG)</button>
+                        <button type="button" class="kerning-editor-side-btn" data-group-side="first">Right (RKG)</button>
                     </div>
                     <div class="find-glyph-search overview-search-control kerning-editor-search">
                         <span class="material-symbols-outlined overview-search-icon">search</span>
@@ -186,8 +214,16 @@ export class KerningEditorDialog {
                             spellcheck="false"
                         >
                     </div>
+                    <label class="kerning-editor-managed-toggle" title="Counterpunch automatically assigns kerning groups from writing-script skills and automatic composites">
+                        <input type="checkbox" id="kerning-editor-managed-toggle" />
+                        <span>Automatic groups</span>
+                    </label>
                 </div>
-                <button type="button" class="dialog-button dialog-button-danger" id="kerning-editor-delete-btn" disabled>Delete</button>
+                <div class="kerning-editor-toolbar-end">
+                    <span class="kerning-editor-status" id="kerning-editor-status"></span>
+                    <button type="button" class="dialog-button" id="kerning-editor-cleanup-btn" disabled>Clean up pairs</button>
+                    <button type="button" class="dialog-button dialog-button-danger" id="kerning-editor-delete-btn" disabled>Delete</button>
+                </div>
             </div>
             <div class="kerning-editor-table-wrap" id="kerning-editor-table-wrap"></div>
         `;
@@ -197,6 +233,21 @@ export class KerningEditorDialog {
         );
         this.deleteButton = this.content.querySelector(
             '#kerning-editor-delete-btn'
+        );
+        this.cleanupButton = this.content.querySelector(
+            '#kerning-editor-cleanup-btn'
+        );
+        this.managedCheckbox = this.content.querySelector(
+            '#kerning-editor-managed-toggle'
+        );
+        this.statusMessageEl = this.content.querySelector(
+            '#kerning-editor-status'
+        );
+        this.directionGroupEl = this.content.querySelector(
+            '#kerning-editor-direction-group'
+        );
+        this.groupSideGroupEl = this.content.querySelector(
+            '#kerning-editor-side-group'
         );
         this.searchInput = this.content.querySelector(
             '#kerning-editor-search-input'
@@ -216,12 +267,36 @@ export class KerningEditorDialog {
 
         this.searchInput?.addEventListener('input', () => {
             this.searchQuery = this.searchInput?.value || '';
-            this.renderTable({ preserveScroll: true });
+            this.renderActiveView({ preserveScroll: true });
+        });
+
+        this.managedCheckbox?.addEventListener('change', () => {
+            void this.handleManagedToggle(
+                Boolean(this.managedCheckbox?.checked)
+            );
         });
 
         this.content?.addEventListener('click', (event) => {
             const target = event.target;
             if (!(target instanceof Element)) {
+                return;
+            }
+
+            const viewBtn = target.closest('.kerning-editor-view-btn');
+            if (viewBtn instanceof HTMLElement) {
+                const next = viewBtn.dataset.view;
+                if (next === 'pairs' || next === 'groups') {
+                    this.setView(next);
+                }
+                return;
+            }
+
+            const sideBtn = target.closest('.kerning-editor-side-btn');
+            if (sideBtn instanceof HTMLElement) {
+                const next = sideBtn.dataset.groupSide;
+                if (next === 'first' || next === 'second') {
+                    this.setGroupSide(next);
+                }
                 return;
             }
 
@@ -236,8 +311,19 @@ export class KerningEditorDialog {
                 return;
             }
 
+            if (target.closest('#kerning-editor-cleanup-btn')) {
+                this.runPairCleanup();
+                return;
+            }
+
             if (target.closest('#kerning-editor-delete-btn')) {
                 this.deleteSelectedRow();
+                return;
+            }
+
+            const groupAction = target.closest('[data-group-action]');
+            if (groupAction instanceof HTMLElement) {
+                this.handleGroupAction(groupAction);
                 return;
             }
 
@@ -265,8 +351,519 @@ export class KerningEditorDialog {
             return;
         }
         this.applyDirection(direction, { clearSelection: true });
-        this.renderTable();
+        this.renderActiveView();
         this.updateDeleteEnabled();
+    }
+
+    private setView(view: KerningEditorView): void {
+        if (this.activeView === view) return;
+        this.activeView = view;
+        this.syncToolbarControls();
+        this.renderActiveView();
+    }
+
+    private setGroupSide(side: KerningPairSide): void {
+        if (this.activeGroupSide === side) return;
+        this.activeGroupSide = side;
+        this.syncToolbarControls();
+        this.renderActiveView();
+    }
+
+    private setStatusMessage(text: string): void {
+        if (this.statusMessageEl) {
+            this.statusMessageEl.textContent = text;
+        }
+    }
+
+    private syncToolbarControls(): void {
+        const font = window.currentFontModel;
+        this.content
+            ?.querySelectorAll('.kerning-editor-view-btn')
+            .forEach((btn) => {
+                btn.classList.toggle(
+                    'active',
+                    btn instanceof HTMLElement &&
+                        btn.dataset.view === this.activeView
+                );
+            });
+        this.content
+            ?.querySelectorAll('.kerning-editor-side-btn')
+            .forEach((btn) => {
+                btn.classList.toggle(
+                    'active',
+                    btn instanceof HTMLElement &&
+                        btn.dataset.groupSide === this.activeGroupSide
+                );
+            });
+        if (this.directionGroupEl) {
+            this.directionGroupEl.hidden = this.activeView !== 'pairs';
+        }
+        if (this.groupSideGroupEl) {
+            this.groupSideGroupEl.hidden = this.activeView !== 'groups';
+        }
+        if (this.deleteButton) {
+            this.deleteButton.hidden = this.activeView !== 'pairs';
+        }
+        if (this.managedCheckbox) {
+            this.managedCheckbox.checked = Boolean(
+                font?.counterpunchManagesKerningGroups
+            );
+        }
+        if (this.cleanupButton && font) {
+            const plan = font.planKerningPairCleanup();
+            const total = plan.promotedCount + plan.removedRedundantCount;
+            this.cleanupButton.disabled = total === 0;
+            this.cleanupButton.textContent =
+                total > 0 ? `Clean up pairs (${total})` : 'Clean up pairs';
+            this.cleanupButton.title =
+                total > 0
+                    ? `Promote ${plan.promotedCount} glyph pair${plan.promotedCount === 1 ? '' : 's'} and remove ${plan.removedRedundantCount} redundant exception${plan.removedRedundantCount === 1 ? '' : 's'}`
+                    : 'No pairs to promote or clean up';
+        }
+    }
+
+    private renderActiveView(
+        options: {
+            preserveScroll?: boolean;
+            scrollSelectedToCenter?: boolean;
+        } = {}
+    ): void {
+        this.syncToolbarControls();
+        if (this.activeView === 'groups') {
+            this.renderGroupsView(options);
+        } else {
+            this.renderTable(options);
+        }
+    }
+
+    private async handleManagedToggle(enabled: boolean): Promise<void> {
+        const font = window.currentFontModel;
+        if (!font) return;
+        try {
+            if (!enabled) {
+                runBridgeTransaction(
+                    window.patchSyncEngine,
+                    'Turn off automatic kerning groups',
+                    null,
+                    {
+                        compileChangeSource: 'keyboard-kerning-groups',
+                        compileEditType: 'kerning-groups'
+                    },
+                    () => font.setCounterpunchManagesKerningGroups(false)
+                );
+                this.setStatusMessage('Automatic kerning groups turned off.');
+            } else {
+                const preflight = await planAutomaticKerningGroupsForFont(
+                    font,
+                    {
+                        mode: 'fill-missing'
+                    }
+                );
+                if (window.currentFontModel !== font) return;
+                runBridgeTransaction(
+                    window.patchSyncEngine,
+                    'Turn on automatic kerning groups',
+                    null,
+                    {
+                        compileChangeSource: 'keyboard-kerning-groups',
+                        compileEditType: 'kerning-groups'
+                    },
+                    () => {
+                        font.applyAutomaticKerningGroups(preflight.skillHints, {
+                            mode: 'fill-missing',
+                            skipGlyphs: preflight.skipGlyphs,
+                            enableManaged: true
+                        });
+                    }
+                );
+                const n = preflight.plan.changes.length;
+                this.setStatusMessage(
+                    n > 0
+                        ? `Enabled automatic groups (${n} filled).`
+                        : 'Enabled automatic groups.'
+                );
+            }
+        } catch (error) {
+            reportRefusedEdit(error);
+        }
+        window.glyphCanvas?.updatePropertyPanel?.();
+        window.glyphOverviewInstance?.updatePropertyPanel?.();
+        this.renderActiveView({ preserveScroll: true });
+    }
+
+    private runPairCleanup(): void {
+        const font = window.currentFontModel;
+        if (!font) return;
+        try {
+            const result = runBridgeTransaction(
+                window.patchSyncEngine,
+                'Clean up kerning pairs',
+                null,
+                {
+                    compileChangeSource: 'keyboard-kerning-value',
+                    compileEditType: 'kerning-value'
+                },
+                () => font.cleanUpKerningPairs()
+            );
+            const parts: string[] = [];
+            if (result.promotedCount > 0) {
+                parts.push(
+                    `Promoted ${result.promotedCount} ${result.promotedCount === 1 ? 'pair' : 'pairs'}`
+                );
+            }
+            if (result.removedRedundantCount > 0) {
+                parts.push(`removed ${result.removedRedundantCount} redundant`);
+            }
+            this.setStatusMessage(
+                parts.length ? `${parts.join(', ')}.` : 'Nothing to clean up.'
+            );
+        } catch (error) {
+            reportRefusedEdit(error);
+        }
+        this.renderActiveView({ preserveScroll: true });
+    }
+
+    private renderGroupsView(options: { preserveScroll?: boolean } = {}): void {
+        if (!this.tableWrap) return;
+        const font = window.currentFontModel;
+        if (!font) {
+            this.tableWrap.innerHTML =
+                '<div class="kerning-editor-empty">No font open.</div>';
+            return;
+        }
+        const scrollTop = options.preserveScroll ? this.tableWrap.scrollTop : 0;
+        const side = this.activeGroupSide;
+        const groupMap =
+            side === 'first' ? font.first_kern_groups : font.second_kern_groups;
+        const query = this.searchQuery.trim().toLowerCase();
+        const managed = font.counterpunchManagesKerningGroups;
+
+        const allEntries = Object.entries(groupMap || {})
+            .filter(
+                ([, members]) => Array.isArray(members) && members.length > 0
+            )
+            .map(([name, members]) => ({ name, members: [...members].sort() }))
+            .sort((a, b) => compareStrings(a.name, b.name));
+
+        const groupedGlyphs = new Set<string>();
+        for (const entry of allEntries) {
+            for (const m of entry.members) groupedGlyphs.add(m);
+        }
+
+        const filteredEntries = allEntries.filter((entry) => {
+            if (!query) return true;
+            return (
+                entry.name.toLowerCase().includes(query) ||
+                entry.members.some((m) => m.toLowerCase().includes(query))
+            );
+        });
+
+        const ungrouped = (font.glyphs || [])
+            .filter(
+                (g) =>
+                    g?.name &&
+                    g.name !== '.notdef' &&
+                    g.name !== 'space' &&
+                    g.category !== 'Mark' &&
+                    !groupedGlyphs.has(g.name) &&
+                    (!query || g.name.toLowerCase().includes(query))
+            )
+            .map((g) => g.name);
+
+        const groupRowsHtml = filteredEntries
+            .map((entry) => {
+                const mergeOptions = allEntries
+                    .filter((other) => other.name !== entry.name)
+                    .map(
+                        (other) =>
+                            `<option value="${escapeHtml(other.name)}">@${escapeHtml(other.name)}</option>`
+                    )
+                    .join('');
+                const chipsHtml = entry.members
+                    .map((member) => {
+                        const status = managed
+                            ? inspectGlyphKerningGroupStatus(font, member, side)
+                            : null;
+                        const autoCls =
+                            status?.status === 'auto' ? ' is-auto' : '';
+                        return `<span class="kerning-editor-member-chip${autoCls}" title="${escapeHtml(status?.sourceLabel || member)}">
+                            <span>${escapeHtml(member)}</span>
+                            <button type="button" class="kerning-editor-member-remove" data-group-action="remove-member" data-group-name="${escapeHtml(entry.name)}" data-glyph-name="${escapeHtml(member)}" aria-label="Remove ${escapeHtml(member)}">×</button>
+                        </span>`;
+                    })
+                    .join('');
+                return `<div class="kerning-editor-group-row" data-group-row="${escapeHtml(entry.name)}">
+                    <div class="kerning-editor-group-header">
+                        <div class="kerning-editor-group-title">
+                            <strong class="kerning-editor-class-name">@${escapeHtml(entry.name)}</strong>
+                            <span class="kerning-editor-group-count">${entry.members.length}</span>
+                        </div>
+                        <div class="kerning-editor-group-actions">
+                            <button type="button" class="kerning-editor-mini-btn" data-group-action="select-members" data-group-name="${escapeHtml(entry.name)}">Select</button>
+                            <button type="button" class="kerning-editor-mini-btn" data-group-action="rename-group" data-group-name="${escapeHtml(entry.name)}">Rename</button>
+                            ${mergeOptions ? `<select class="kerning-editor-merge-select" data-merge-source="${escapeHtml(entry.name)}" aria-label="Merge @${escapeHtml(entry.name)} into"><option value="">Merge into…</option>${mergeOptions}</select>` : ''}
+                            <button type="button" class="kerning-editor-mini-btn is-danger" data-group-action="delete-group" data-group-name="${escapeHtml(entry.name)}">Delete</button>
+                        </div>
+                    </div>
+                    <div class="kerning-editor-group-members">${chipsHtml}</div>
+                </div>`;
+            })
+            .join('');
+
+        const ungroupedChips = ungrouped
+            .slice(0, 120)
+            .map(
+                (name) =>
+                    `<span class="kerning-editor-member-chip is-ungrouped">${escapeHtml(name)}</span>`
+            )
+            .join('');
+        const ungroupedSection =
+            ungrouped.length > 0
+                ? `<div class="kerning-editor-ungrouped">
+                    <div class="kerning-editor-group-header">
+                        <div class="kerning-editor-group-title">
+                            <strong>Ungrouped glyphs</strong>
+                            <span class="kerning-editor-group-count">${ungrouped.length}</span>
+                        </div>
+                        <button type="button" class="kerning-editor-mini-btn" data-group-action="fill-missing">Assign automatic groups</button>
+                    </div>
+                    <div class="kerning-editor-group-members">${ungroupedChips}${ungrouped.length > 120 ? `<span class="kerning-editor-group-count">+${ungrouped.length - 120} more</span>` : ''}</div>
+                </div>`
+                : '';
+
+        const emptyHtml =
+            filteredEntries.length === 0
+                ? `<div class="kerning-editor-empty">${query ? 'No kerning groups match this search.' : `No ${side === 'second' ? 'left (LKG)' : 'right (RKG)'} kerning groups defined.`}</div>`
+                : '';
+
+        this.tableWrap.innerHTML = `<div class="kerning-editor-groups-wrap">${groupRowsHtml}${emptyHtml}${ungroupedSection}</div>`;
+
+        // Bind merge selects
+        this.tableWrap
+            .querySelectorAll<HTMLSelectElement>('.kerning-editor-merge-select')
+            .forEach((select) => {
+                select.addEventListener('change', () => {
+                    const source = select.dataset.mergeSource || '';
+                    const target = select.value;
+                    if (!source || !target) return;
+                    this.mergeGroups(source, target);
+                });
+            });
+
+        if (options.preserveScroll) {
+            this.tableWrap.scrollTop = scrollTop;
+        }
+    }
+
+    private handleGroupAction(btn: HTMLElement): void {
+        const font = window.currentFontModel;
+        if (!font) return;
+        const action = btn.dataset.groupAction;
+        const groupName = btn.dataset.groupName || '';
+        const side = this.activeGroupSide;
+
+        if (action === 'select-members' && groupName) {
+            const map =
+                side === 'first'
+                    ? font.first_kern_groups
+                    : font.second_kern_groups;
+            const members = map?.[groupName] || [];
+            if (members.length > 0) {
+                this.close();
+                window.glyphOverviewInstance?.selectGlyphsByNames?.(members);
+                window.focusView?.('view-overview');
+            }
+            return;
+        }
+
+        if (action === 'remove-member' && groupName) {
+            const glyphName = btn.dataset.glyphName || '';
+            if (!glyphName) return;
+            commitKerningGroupMembershipEdit(
+                font,
+                side,
+                [glyphName],
+                groupName,
+                false,
+                () => this.renderActiveView({ preserveScroll: true })
+            );
+            this.renderActiveView({ preserveScroll: true });
+            return;
+        }
+
+        if (action === 'rename-group' && groupName) {
+            const row = btn.closest('.kerning-editor-group-row');
+            const titleEl = row?.querySelector('.kerning-editor-group-title');
+            if (!titleEl) return;
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.className = 'kerning-editor-value-input';
+            input.style.textAlign = 'left';
+            input.style.width = '11rem';
+            input.value = groupName;
+            input.spellcheck = false;
+            const commit = () => {
+                const next = input.value.trim().replace(/^@+/, '');
+                if (next && next !== groupName) {
+                    const res = commitKerningGroupRename(
+                        font,
+                        side,
+                        groupName,
+                        next,
+                        () => this.renderActiveView({ preserveScroll: true })
+                    );
+                    if (res.changed) {
+                        this.setStatusMessage(
+                            `Renamed @${groupName} to @${next}${res.updatedPairCount ? ` (${res.updatedPairCount} pairs updated)` : ''}.`
+                        );
+                    }
+                }
+                this.renderActiveView({ preserveScroll: true });
+            };
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commit();
+                } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.renderActiveView({ preserveScroll: true });
+                }
+            });
+            input.addEventListener('blur', commit);
+            titleEl.innerHTML = '';
+            titleEl.appendChild(input);
+            input.focus();
+            input.select();
+            return;
+        }
+
+        if (action === 'delete-group' && groupName) {
+            const map =
+                side === 'first'
+                    ? font.first_kern_groups
+                    : font.second_kern_groups;
+            const members = map?.[groupName] ? [...map[groupName]!] : [];
+            if (!members.length) return;
+            try {
+                runBridgeTransaction(
+                    window.patchSyncEngine,
+                    `Delete kerning group @${groupName}`,
+                    null,
+                    {
+                        compileChangeSource: 'keyboard-kerning-groups',
+                        compileEditType: 'kerning-groups'
+                    },
+                    () => {
+                        const nextMap: Record<string, string[]> = {};
+                        for (const [k, v] of Object.entries(map || {})) {
+                            if (k !== groupName && Array.isArray(v)) {
+                                nextMap[k] = [...v];
+                            }
+                        }
+                        if (side === 'first') font.first_kern_groups = nextMap;
+                        else font.second_kern_groups = nextMap;
+                        const classKey = `@${groupName}`;
+                        for (const station of font.stations || []) {
+                            for (const isRTL of [false, true]) {
+                                const container = isRTL
+                                    ? station.kerning_rtl
+                                    : station.kerning;
+                                const matchFirst =
+                                    kerningGroupListSide('first', isRTL) ===
+                                    side;
+                                const toDelete: Array<[string, string]> = [];
+                                forEachKerningPair(
+                                    container as KerningContainer | undefined,
+                                    (f, s) => {
+                                        if (
+                                            (matchFirst && f === classKey) ||
+                                            (!matchFirst && s === classKey)
+                                        ) {
+                                            toDelete.push([f, s]);
+                                        }
+                                    }
+                                );
+                                for (const [f, s] of toDelete) {
+                                    setKerningPairValueOnStation(
+                                        station,
+                                        f,
+                                        s,
+                                        null,
+                                        isRTL
+                                    );
+                                }
+                            }
+                        }
+                    }
+                );
+                this.setStatusMessage(`Deleted @${groupName}.`);
+            } catch (error) {
+                reportRefusedEdit(error);
+            }
+            this.renderActiveView({ preserveScroll: true });
+            return;
+        }
+
+        if (action === 'fill-missing') {
+            void planAutomaticKerningGroupsForFont(font, {
+                mode: 'fill-missing'
+            }).then((preflight) => {
+                if (window.currentFontModel !== font) return;
+                try {
+                    runBridgeTransaction(
+                        window.patchSyncEngine,
+                        'Assign automatic kerning groups',
+                        null,
+                        {
+                            compileChangeSource: 'keyboard-kerning-groups',
+                            compileEditType: 'kerning-groups'
+                        },
+                        () => {
+                            font.applyAutomaticKerningGroups(
+                                preflight.skillHints,
+                                {
+                                    mode: 'fill-missing',
+                                    skipGlyphs: preflight.skipGlyphs
+                                }
+                            );
+                        }
+                    );
+                    this.setStatusMessage(
+                        `Assigned ${preflight.plan.changes.length} automatic group ${preflight.plan.changes.length === 1 ? 'membership' : 'memberships'}.`
+                    );
+                } catch (error) {
+                    reportRefusedEdit(error);
+                }
+                this.renderActiveView({ preserveScroll: true });
+            });
+        }
+    }
+
+    private mergeGroups(sourceName: string, targetName: string): void {
+        const font = window.currentFontModel;
+        if (!font) return;
+        const side = this.activeGroupSide;
+        try {
+            const res = runBridgeTransaction(
+                window.patchSyncEngine,
+                `Merge @${sourceName} into @${targetName}`,
+                null,
+                {
+                    compileChangeSource: 'keyboard-kerning-groups',
+                    compileEditType: 'kerning-groups'
+                },
+                () => font.mergeKerningGroups(side, sourceName, targetName)
+            );
+            if (res.changed) {
+                this.setStatusMessage(
+                    `Merged @${sourceName} into @${targetName} (${res.movedMemberCount} glyphs, ${res.migratedPairCount} pairs migrated).`
+                );
+            }
+        } catch (error) {
+            reportRefusedEdit(error);
+        }
+        this.renderActiveView({ preserveScroll: true });
     }
 
     private applyDirection(

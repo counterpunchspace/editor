@@ -80,6 +80,7 @@ font = Font.open("MyFont.glyphspackage", automatics=True)
 - **`stations`** (`Any`)
 - **`instances`** (`Any`)
 - **`glyphs`** (`Any`)
+- **`counterpunchManagesKerningGroups`** (`bool`): Whether Counterpunch manages automatic kerning groups on this font.
 
 ### Methods
 
@@ -207,6 +208,21 @@ Convert eligible manual composites to automatic alignment.
 
 #### `rebuildAutomaticCompositesForKerningGroupMembership(pair_side: str, glyph_names: Iterable[str]) -> set[str]`
 Rebuild automatic ligatures affected by a kerning-group membership change.
+
+#### `setCounterpunchManagesKerningGroups(enabled: bool) -> None`
+Enable or disable Counterpunch-managed kerning groups on this font.
+
+#### `renameKerningGroup(pair_side: str, old_name: str, new_name: str) -> dict[str, Any]`
+Rename a kerning group (`'first'` or `'second'`) and update all referencing pairs.
+
+#### `mergeKerningGroups(pair_side: str, source_name: str, target_name: str) -> dict[str, Any]`
+Merge `source_name` kerning group into `target_name` and migrate non-conflicting pairs.
+
+#### `planKerningPairCleanup() -> dict[str, Any]`
+Preflight kerning-pair promotion and redundant-exception cleanup.
+
+#### `cleanUpKerningPairs() -> dict[str, Any]`
+Promote unambiguous glyph pairs to group pairs and remove redundant exceptions.
 
 #### `getPluginSetting(plugin_id: str, setting_id: str) -> Any`
 Read a font-stored plugin setting.
@@ -349,6 +365,9 @@ drawing = glyph.findDrawingByStationId(station.id)  # or glyph.drawings[0]
 
 #### `parent() -> Glyph`
 Return the owning `Glyph`.
+
+#### `getBoundingBox(include_anchors: bool = False) -> dict[str, float] | None`
+Return the canonical bounding box dict or ``None`` for an empty drawing.
 
 #### `findAnchor(anchor_name: str) -> Anchor | None`
 Find a stored anchor on this drawing by name.
@@ -629,6 +648,9 @@ component = drawing.components[0]
 
 #### `parent() -> Shape`
 Return the wrapping `Shape`.
+
+#### `decompose() -> int | None`
+Replace this component with transformed copies of its referenced paths.
 
 ---
 

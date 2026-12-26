@@ -1557,6 +1557,244 @@ export function runRustPreflightManualComponentConversion(handle: number): {
     }
 }
 
+export interface RustSkillKerningGroupHint {
+    left?: string;
+    right?: string;
+}
+
+export interface RustKerningGroupChangeRow {
+    glyph: string;
+    side: 'left' | 'right';
+    previousGroup: string | null;
+    nextGroup: string | null;
+    source: string;
+}
+
+export interface RustStationKerningPatch {
+    stationId: string;
+    kerning?: Record<string, number>;
+    kerningRtl?: Record<string, number>;
+}
+
+export interface RustKerningGroupPlan {
+    changes: RustKerningGroupChangeRow[];
+    keptCount: number;
+    migratedPairCount: number;
+    nextFirstGroups: Record<string, string[]>;
+    nextSecondGroups: Record<string, string[]>;
+    stationPatches: RustStationKerningPatch[];
+}
+
+export interface RustPropagateKerningGroupsPatch {
+    changes: RustKerningGroupChangeRow[];
+    nextFirstGroups: Record<string, string[]> | null;
+    nextSecondGroups: Record<string, string[]> | null;
+}
+
+export interface RustKerningPairReconcilePatch {
+    migratedPairCount: number;
+    removedOrphanCount: number;
+    stationPatches: RustStationKerningPatch[];
+}
+
+export interface RustKerningGroupRenamePatch {
+    changed: boolean;
+    updatedPairCount: number;
+    nextGroups: Record<string, string[]>;
+    stationPatches: RustStationKerningPatch[];
+}
+
+export interface RustKerningGroupMergePatch {
+    changed: boolean;
+    movedMemberCount: number;
+    migratedPairCount: number;
+    removedPairCount: number;
+    nextGroups: Record<string, string[]>;
+    stationPatches: RustStationKerningPatch[];
+}
+
+export interface RustKerningPairCleanupPlan {
+    promotedCount: number;
+    removedRedundantCount: number;
+}
+
+export interface RustKerningPairCleanupPatch extends RustKerningPairCleanupPlan {
+    stationPatches: RustStationKerningPatch[];
+}
+
+export function runRustResolveAutomaticKerningTerminal(
+    handle: number,
+    glyphName: string,
+    drawingId: string | undefined,
+    side: 'left' | 'right'
+): string | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_resolve_automatic_kerning_terminal !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_resolve_automatic_kerning_terminal(
+            handle,
+            glyphName,
+            drawingId ?? null,
+            side
+        );
+        if (!raw || raw === 'null') return null;
+        const parsed: unknown = JSON.parse(raw);
+        return typeof parsed === 'string' ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustPlanAutomaticKerningGroups(
+    handle: number,
+    skillHints: Record<string, RustSkillKerningGroupHint>,
+    mode: 'fill-missing' | 'replace-all',
+    skipGlyphs: string[],
+    onlyGlyphs?: string[] | null,
+    onlySide?: 'left' | 'right' | null
+): RustKerningGroupPlan | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_plan_automatic_kerning_groups !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_plan_automatic_kerning_groups(
+            handle,
+            JSON.stringify(skillHints),
+            mode,
+            JSON.stringify(skipGlyphs),
+            onlyGlyphs ? JSON.stringify(onlyGlyphs) : null,
+            onlySide ?? null
+        );
+        if (!raw || raw === 'null') return null;
+        return JSON.parse(raw) as RustKerningGroupPlan;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustComputeReconcileKerningPairsForGroupChanges(
+    handle: number,
+    previousFirstGroups?: Record<string, string[]> | null,
+    previousSecondGroups?: Record<string, string[]> | null,
+    migrateEmptiedIntoExisting: boolean = false
+): RustKerningPairReconcilePatch | null {
+    const backend = getRustDocBackend();
+    if (
+        typeof backend.doc_compute_reconcile_kerning_pairs_for_group_changes !==
+        'function'
+    )
+        return null;
+    try {
+        const raw =
+            backend.doc_compute_reconcile_kerning_pairs_for_group_changes(
+                handle,
+                previousFirstGroups
+                    ? JSON.stringify(previousFirstGroups)
+                    : null,
+                previousSecondGroups
+                    ? JSON.stringify(previousSecondGroups)
+                    : null,
+                migrateEmptiedIntoExisting
+            );
+        if (!raw || raw === 'null') return null;
+        return JSON.parse(raw) as RustKerningPairReconcilePatch;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustComputePropagateBaseKerningGroups(
+    handle: number,
+    changedGlyphs: string[],
+    previousFirstGroups?: Record<string, string[]> | null,
+    previousSecondGroups?: Record<string, string[]> | null
+): RustPropagateKerningGroupsPatch | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_compute_propagate_base_kerning_groups !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_compute_propagate_base_kerning_groups(
+            handle,
+            JSON.stringify(changedGlyphs),
+            previousFirstGroups ? JSON.stringify(previousFirstGroups) : null,
+            previousSecondGroups ? JSON.stringify(previousSecondGroups) : null
+        );
+        if (!raw || raw === 'null') return null;
+        return JSON.parse(raw) as RustPropagateKerningGroupsPatch;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustComputeKerningGroupRename(
+    handle: number,
+    isFirst: boolean,
+    oldName: string,
+    newName: string
+): RustKerningGroupRenamePatch | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_compute_kerning_group_rename !== 'function')
+        return null;
+    const raw = backend.doc_compute_kerning_group_rename(
+        handle,
+        isFirst,
+        oldName,
+        newName
+    );
+    if (!raw || raw === 'null') return null;
+    return JSON.parse(raw) as RustKerningGroupRenamePatch;
+}
+
+export function runRustComputeKerningGroupMerge(
+    handle: number,
+    isFirst: boolean,
+    sourceName: string,
+    targetName: string
+): RustKerningGroupMergePatch | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_compute_kerning_group_merge !== 'function')
+        return null;
+    const raw = backend.doc_compute_kerning_group_merge(
+        handle,
+        isFirst,
+        sourceName,
+        targetName
+    );
+    if (!raw || raw === 'null') return null;
+    return JSON.parse(raw) as RustKerningGroupMergePatch;
+}
+
+export function runRustPlanKerningPairCleanup(
+    handle: number
+): RustKerningPairCleanupPlan | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_plan_kerning_pair_cleanup !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_plan_kerning_pair_cleanup(handle);
+        if (!raw || raw === 'null') return null;
+        return JSON.parse(raw) as RustKerningPairCleanupPlan;
+    } catch {
+        return null;
+    }
+}
+
+export function runRustComputeKerningPairCleanup(
+    handle: number
+): RustKerningPairCleanupPatch | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_compute_kerning_pair_cleanup !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_compute_kerning_pair_cleanup(handle);
+        if (!raw || raw === 'null') return null;
+        return JSON.parse(raw) as RustKerningPairCleanupPatch;
+    } catch {
+        return null;
+    }
+}
+
 export function runRustOutlineCompatibility(
     handle: number,
     glyphName: string

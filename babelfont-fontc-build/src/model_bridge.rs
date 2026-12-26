@@ -4292,6 +4292,261 @@ pub fn doc_recompose_for_kerning_group_membership_with_diff(
     })
 }
 
+/// Resolve the non-automatic terminal base glyph for `glyph_name` on `side` (`"left"` or `"right"`).
+#[wasm_bindgen]
+pub fn doc_resolve_automatic_kerning_terminal(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: Option<String>,
+    side: &str,
+) -> Result<String, JsValue> {
+    let kside = match side {
+        "left" => counterpunch_core::kerning_groups::GlyphKerningSide::Left,
+        "right" => counterpunch_core::kerning_groups::GlyphKerningSide::Right,
+        other => return Err(err_to_js(format!("Unknown kerning side: {other}"))),
+    };
+    let terminal = with_doc_read_layer_result(handle, || None, |layer| {
+        Ok(
+            counterpunch_core::kerning_groups::resolve_automatic_composite_terminal(
+                layer,
+                glyph_name,
+                drawing_id.as_deref(),
+                kside,
+            ),
+        )
+    })?;
+    serde_json::to_string(&terminal).map_err(err_to_js)
+}
+
+/// Plan automatic kerning groups across the font (or an optional glyph subset) in Rust,
+/// returning the full plan including station remap patches so JS can apply them through
+/// `PatchSyncEngine`.
+#[wasm_bindgen]
+pub fn doc_plan_automatic_kerning_groups(
+    handle: u32,
+    skill_hints_json: &str,
+    mode: &str,
+    skip_glyphs_json: &str,
+    only_glyphs_json: Option<String>,
+    only_side: Option<String>,
+) -> Result<String, JsValue> {
+    let hints: std::collections::HashMap<
+        SmolStr,
+        counterpunch_core::kerning_groups::SkillKerningGroupHint,
+    > = serde_json::from_str(skill_hints_json).map_err(err_to_js)?;
+    let auto_mode = match mode {
+        "replace-all" => counterpunch_core::kerning_groups::KerningGroupAutoMode::ReplaceAll,
+        _ => counterpunch_core::kerning_groups::KerningGroupAutoMode::FillMissing,
+    };
+    let skip_list: Vec<SmolStr> = serde_json::from_str(skip_glyphs_json).map_err(err_to_js)?;
+    let skip_set: std::collections::HashSet<SmolStr> = skip_list.into_iter().collect();
+    let only_set: Option<std::collections::HashSet<SmolStr>> = match only_glyphs_json {
+        Some(raw) if !raw.is_empty() && raw != "null" => {
+            let list: Vec<SmolStr> = serde_json::from_str(&raw).map_err(err_to_js)?;
+            Some(list.into_iter().collect())
+        }
+        _ => None,
+    };
+    let side_filter = match only_side.as_deref() {
+        Some("left") => Some(counterpunch_core::kerning_groups::GlyphKerningSide::Left),
+        Some("right") => Some(counterpunch_core::kerning_groups::GlyphKerningSide::Right),
+        _ => None,
+    };
+    let payload = with_doc_read_layer_result(
+        handle,
+        || serde_json::json!(null),
+        |layer| {
+            let plan = counterpunch_core::kerning_groups::plan_automatic_kerning_groups(
+                layer,
+                &hints,
+                auto_mode,
+                &skip_set,
+                only_set.as_ref(),
+                side_filter,
+            );
+            let reconcile =
+                counterpunch_core::kerning_groups::compute_reconcile_kerning_pairs_for_groups(
+                    layer,
+                    Some(layer.first_kern_groups()),
+                    &plan.next_first_groups,
+                    Some(layer.second_kern_groups()),
+                    &plan.next_second_groups,
+                    auto_mode == counterpunch_core::kerning_groups::KerningGroupAutoMode::ReplaceAll,
+                );
+            Ok(serde_json::json!({
+                "changes": plan.changes,
+                "keptCount": plan.kept_count,
+                "migratedPairCount": reconcile.migrated_pair_count,
+                "nextFirstGroups": plan.next_first_groups,
+                "nextSecondGroups": plan.next_second_groups,
+                "stationPatches": reconcile.station_patches,
+            }))
+        },
+    )?;
+    serde_json::to_string(&payload).map_err(err_to_js)
+}
+
+/// Reconcile LTR/RTL station kerning pairs after kerning-group membership changes
+/// (copying pairs to split-off newly created groups, migrating emptied groups when requested,
+/// and pruning dead orphan pairs for removed groups).
+#[wasm_bindgen]
+pub fn doc_compute_reconcile_kerning_pairs_for_group_changes(
+    handle: u32,
+    previous_first_groups_json: Option<String>,
+    previous_second_groups_json: Option<String>,
+    migrate_emptied_into_existing: bool,
+) -> Result<String, JsValue> {
+    let prev_first: Option<counterpunch_core::kerning_groups::KerningGroupsMap> =
+        match previous_first_groups_json {
+            Some(raw) if !raw.is_empty() && raw != "null" => {
+                Some(serde_json::from_str(&raw).map_err(err_to_js)?)
+            }
+            _ => None,
+        };
+    let prev_second: Option<counterpunch_core::kerning_groups::KerningGroupsMap> =
+        match previous_second_groups_json {
+            Some(raw) if !raw.is_empty() && raw != "null" => {
+                Some(serde_json::from_str(&raw).map_err(err_to_js)?)
+            }
+            _ => None,
+        };
+    let patch = with_doc_read_layer_result(
+        handle,
+        counterpunch_core::kerning_groups::KerningPairReconcilePatch::default,
+        |layer| {
+            Ok(
+                counterpunch_core::kerning_groups::compute_reconcile_kerning_pairs_for_group_changes(
+                    layer,
+                    prev_first.as_ref(),
+                    prev_second.as_ref(),
+                    migrate_emptied_into_existing,
+                ),
+            )
+        },
+    )?;
+    serde_json::to_string(&patch).map_err(err_to_js)
+}
+
+/// Compute kerning-group propagation from changed base glyphs to matching automatic composites.
+#[wasm_bindgen]
+pub fn doc_compute_propagate_base_kerning_groups(
+    handle: u32,
+    changed_glyphs_json: &str,
+    previous_first_groups_json: Option<String>,
+    previous_second_groups_json: Option<String>,
+) -> Result<String, JsValue> {
+    let changed = parse_smolstr_list_json(changed_glyphs_json)?;
+    let prev_first: Option<counterpunch_core::kerning_groups::KerningGroupsMap> =
+        match previous_first_groups_json {
+            Some(raw) if !raw.is_empty() && raw != "null" => {
+                Some(serde_json::from_str(&raw).map_err(err_to_js)?)
+            }
+            _ => None,
+        };
+    let prev_second: Option<counterpunch_core::kerning_groups::KerningGroupsMap> =
+        match previous_second_groups_json {
+            Some(raw) if !raw.is_empty() && raw != "null" => {
+                Some(serde_json::from_str(&raw).map_err(err_to_js)?)
+            }
+            _ => None,
+        };
+    let patch = with_doc_read_layer_result(
+        handle,
+        || counterpunch_core::kerning_groups::PropagateKerningGroupsPatch {
+            changes: Vec::new(),
+            next_first_groups: None,
+            next_second_groups: None,
+        },
+        |layer| {
+            Ok(
+                counterpunch_core::kerning_groups::compute_propagate_base_kerning_groups(
+                    layer,
+                    &changed,
+                    prev_first.as_ref(),
+                    prev_second.as_ref(),
+                ),
+            )
+        },
+    )?;
+    serde_json::to_string(&patch).map_err(err_to_js)
+}
+
+/// Compute a kerning-group rename (groups + station LTR/RTL kerning patches) in Rust.
+#[wasm_bindgen]
+pub fn doc_compute_kerning_group_rename(
+    handle: u32,
+    is_first: bool,
+    old_name: &str,
+    new_name: &str,
+) -> Result<String, JsValue> {
+    let patch = with_doc_read_layer_result(
+        handle,
+        || None,
+        |layer| {
+            counterpunch_core::kerning_groups::compute_kerning_group_rename(
+                layer, is_first, old_name, new_name,
+            )
+            .map(Some)
+            .map_err(err_to_js)
+        },
+    )?;
+    serde_json::to_string(&patch).map_err(err_to_js)
+}
+
+/// Compute a kerning-group merge (groups + station LTR/RTL kerning patches) in Rust.
+#[wasm_bindgen]
+pub fn doc_compute_kerning_group_merge(
+    handle: u32,
+    is_first: bool,
+    source_name: &str,
+    target_name: &str,
+) -> Result<String, JsValue> {
+    let patch = with_doc_read_layer_result(
+        handle,
+        || None,
+        |layer| {
+            counterpunch_core::kerning_groups::compute_kerning_group_merge(
+                layer,
+                is_first,
+                source_name,
+                target_name,
+            )
+            .map(Some)
+            .map_err(err_to_js)
+        },
+    )?;
+    serde_json::to_string(&patch).map_err(err_to_js)
+}
+
+/// Preflight kerning-pair promotion and redundant-exception cleanup in Rust.
+#[wasm_bindgen]
+pub fn doc_plan_kerning_pair_cleanup(handle: u32) -> Result<String, JsValue> {
+    let plan = with_doc_read_layer_result(
+        handle,
+        || counterpunch_core::kerning_groups::KerningPairCleanupPlan {
+            promoted_count: 0,
+            removed_redundant_count: 0,
+        },
+        |layer| Ok(counterpunch_core::kerning_groups::plan_kerning_pair_cleanup(layer)),
+    )?;
+    serde_json::to_string(&plan).map_err(err_to_js)
+}
+
+/// Compute kerning-pair promotion and redundant-exception cleanup patches in Rust.
+#[wasm_bindgen]
+pub fn doc_compute_kerning_pair_cleanup(handle: u32) -> Result<String, JsValue> {
+    let patch = with_doc_read_layer_result(
+        handle,
+        || counterpunch_core::kerning_groups::KerningPairCleanupPatch {
+            promoted_count: 0,
+            removed_redundant_count: 0,
+            station_patches: Vec::new(),
+        },
+        |layer| Ok(counterpunch_core::kerning_groups::compute_kerning_pair_cleanup(layer)),
+    )?;
+    serde_json::to_string(&patch).map_err(err_to_js)
+}
+
 fn with_doc_drawing<R>(
     handle: u32,
     glyph_idx: usize,

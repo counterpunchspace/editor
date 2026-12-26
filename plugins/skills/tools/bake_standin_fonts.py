@@ -138,13 +138,33 @@ def bake_glyphs_file(glyphs_path: Path) -> dict:
         return json.loads(font.toJSONString())
 
 
+def _preserve_kern_groups(target: dict, existing: dict) -> None:
+    glyph_names = {g["name"] for g in target.get("glyphs") or []}
+    for key in ("first_kern_groups", "second_kern_groups"):
+        if target.get(key):
+            continue
+        prev = existing.get(key) or {}
+        if not prev:
+            continue
+        kept: dict[str, list[str]] = {}
+        for gname, members in prev.items():
+            filtered = [m for m in members if m in glyph_names]
+            if filtered:
+                kept[gname] = filtered
+        target[key] = kept
+
+
 def bake_lcg(script: str, pkg_name: str, family_name: str) -> None:
     src = SKILLS / script / "assets" / f"{script}.glyphs"
     dst = SKILLS / script / pkg_name / "data" / f"{script}.babelfont"
     dst.parent.mkdir(parents=True, exist_ok=True)
 
+    existing = (
+        json.loads(dst.read_text(encoding="utf-8")) if dst.is_file() else {}
+    )
     baked = bake_glyphs_file(src)
     compact = _compact_babelfont(baked, family_name)
+    _preserve_kern_groups(compact, existing)
     dst.write_text(
         json.dumps(compact, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8",

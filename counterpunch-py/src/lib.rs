@@ -732,6 +732,62 @@ fn set_kern_groups(handle: u32, is_first: bool, groups_json: &str) -> PyResult<(
         .map_err(map_err)
 }
 
+#[pyfunction]
+fn counterpunch_manages_kerning_groups(handle: u32) -> PyResult<bool> {
+    lock_arena()
+        .counterpunch_manages_kerning_groups(FontHandle(handle))
+        .map_err(map_err)
+}
+
+#[pyfunction]
+fn set_counterpunch_manages_kerning_groups(handle: u32, enabled: bool) -> PyResult<bool> {
+    lock_arena()
+        .set_counterpunch_manages_kerning_groups(FontHandle(handle), enabled)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+fn rename_kerning_group(
+    handle: u32,
+    is_first: bool,
+    old_name: &str,
+    new_name: &str,
+) -> PyResult<String> {
+    let res = lock_arena()
+        .rename_kerning_group(FontHandle(handle), is_first, old_name, new_name)
+        .map_err(map_err)?;
+    serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn merge_kerning_groups(
+    handle: u32,
+    is_first: bool,
+    source_name: &str,
+    target_name: &str,
+) -> PyResult<String> {
+    let res = lock_arena()
+        .merge_kerning_groups(FontHandle(handle), is_first, source_name, target_name)
+        .map_err(map_err)?;
+    serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn plan_kerning_pair_cleanup(handle: u32) -> PyResult<String> {
+    let res = lock_arena()
+        .plan_kerning_pair_cleanup(FontHandle(handle))
+        .map_err(map_err)?;
+    serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn apply_kerning_pair_cleanup(handle: u32) -> PyResult<String> {
+    let res = lock_arena()
+        .apply_kerning_pair_cleanup(FontHandle(handle))
+        .map_err(map_err)?;
+    serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 arena_pyfn!(fn set_station_metric(handle: u32, station_id: &str, metric_name: &str, value: i32) -> ());
 
 #[pyfunction]
@@ -927,6 +983,15 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(set_kerning_pair, m)?)?;
     m.add_function(wrap_pyfunction!(set_kerning_rtl_pair, m)?)?;
     m.add_function(wrap_pyfunction!(set_kern_groups, m)?)?;
+    m.add_function(wrap_pyfunction!(counterpunch_manages_kerning_groups, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        set_counterpunch_manages_kerning_groups,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(rename_kerning_group, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_kerning_groups, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_kerning_pair_cleanup, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_kerning_pair_cleanup, m)?)?;
     m.add_function(wrap_pyfunction!(set_station_metric, m)?)?;
     m.add_function(wrap_pyfunction!(add_feature_variation, m)?)?;
     m.add_function(wrap_pyfunction!(set_feature_variation_axis_rules, m)?)?;

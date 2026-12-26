@@ -442,6 +442,38 @@ class PyodideJSBackend:
         finally:
             self._invalidate_caches()
 
+    def counterpunch_manages_kerning_groups(self) -> bool:
+        return bool(getattr(self._js_font, "counterpunchManagesKerningGroups", False))
+
+    def set_counterpunch_manages_kerning_groups(self, enabled: bool) -> None:
+        try:
+            self._js_font.setCounterpunchManagesKerningGroups(bool(enabled))
+        finally:
+            self._invalidate_caches()
+
+    def rename_kerning_group(self, is_first: bool, old_name: str, new_name: str) -> dict[str, Any]:
+        try:
+            side = "first" if is_first else "second"
+            return _to_py_json(self._js_font.renameKerningGroup(side, str(old_name), str(new_name))) or {}
+        finally:
+            self._invalidate_caches()
+
+    def merge_kerning_groups(self, is_first: bool, source_name: str, target_name: str) -> dict[str, Any]:
+        try:
+            side = "first" if is_first else "second"
+            return _to_py_json(self._js_font.mergeKerningGroups(side, str(source_name), str(target_name))) or {}
+        finally:
+            self._invalidate_caches()
+
+    def plan_kerning_pair_cleanup(self) -> dict[str, Any]:
+        return _to_py_json(self._js_font.planKerningPairCleanup()) or {}
+
+    def apply_kerning_pair_cleanup(self) -> dict[str, Any]:
+        try:
+            return _to_py_json(self._js_font.cleanUpKerningPairs()) or {}
+        finally:
+            self._invalidate_caches()
+
     def find_glyph_by_codepoint(self, codepoint: int) -> str | None:
         g = self._js_font.findGlyphByCodepoint(int(codepoint))
         return None if _is_nullish(g) else str(g.name)

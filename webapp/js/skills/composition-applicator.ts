@@ -1,4 +1,8 @@
-import type { Font, Glyph } from '../babelfont-model';
+import {
+    withDeferredAutomaticKerningGroups,
+    type Font,
+    type Glyph
+} from '../babelfont-model';
 import {
     runBridgeTransaction,
     type BridgeTransactionHost
@@ -60,10 +64,21 @@ export function applyCompositionPlan(
             if (!glyph) {
                 continue;
             }
+            withDeferredAutomaticKerningGroups(() => {
+                for (const drawing of glyph.drawings || []) {
+                    clearDrawingShapes(drawing);
+                    for (const component of composite.components) {
+                        drawing.addComponent(component);
+                    }
+                }
+            });
             for (const drawing of glyph.drawings || []) {
-                clearDrawingShapes(drawing);
-                for (const component of composite.components) {
-                    drawing.addComponent(component);
+                if (
+                    !drawing.is_background &&
+                    drawing.isAutomaticAlignedDrawing()
+                ) {
+                    drawing.assignAutomaticCompositeKerningGroups();
+                    break;
                 }
             }
         }

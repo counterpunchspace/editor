@@ -37,6 +37,14 @@ import {
     runRustMutatedGlyphsOp,
     runRustOutlineCompatibility,
     runRustPreflightManualComponentConversion,
+    runRustResolveAutomaticKerningTerminal,
+    runRustPlanAutomaticKerningGroups,
+    runRustComputePropagateBaseKerningGroups,
+    runRustComputeReconcileKerningPairsForGroupChanges,
+    runRustComputeKerningGroupRename,
+    runRustComputeKerningGroupMerge,
+    runRustPlanKerningPairCleanup,
+    runRustComputeKerningPairCleanup,
     runRustRecomposeCascade,
     runRustRecomposeCascadeWithDiff,
     scanRustComponentGraph,
@@ -44,7 +52,13 @@ import {
     snapshotRustDocProxy,
     spliceArrayDiscard,
     unregisterRustDocForGC,
-    type RustCascadeLayerDiff
+    type RustCascadeLayerDiff,
+    type RustKerningGroupMergePatch,
+    type RustKerningGroupPlan,
+    type RustKerningGroupRenamePatch,
+    type RustKerningPairCleanupPlan,
+    type RustSkillKerningGroupHint,
+    type RustStationKerningPatch
 } from './rust-doc-store';
 import type { Babelfont } from './babelfont';
 import type { RustBatchMetadata, RustBatchResult } from './font-manager';
@@ -675,6 +689,10 @@ function assignAutomaticCompositeKerningGroupsForSide(
     compositeGlyphName: string
 ): boolean {
     const currentGroups = getKerningGroupsForPairSide(font, pairSide);
+    // Never silently overwrite an existing kerning group on the composite.
+    if (findKerningGroupNameForGlyph(currentGroups, compositeGlyphName)) {
+        return false;
+    }
     let nextGroups = cloneKerningGroups(currentGroups);
     let groupName = findKerningGroupNameForGlyph(nextGroups, terminalGlyphName);
     if (!groupName) {
@@ -695,6 +713,21 @@ function assignAutomaticCompositeKerningGroupsForSide(
     if (kerningGroupsEqual(currentGroups, nextGroups)) return false;
     setKerningGroupsForPairSide(font, pairSide, nextGroups);
     return true;
+}
+
+let suppressAutomaticKerningGroupsDepth = 0;
+
+/**
+ * Defer automatic composite kerning-group assignment until a batch of
+ * component additions finishes (avoids orphan single-member groups on ligatures).
+ */
+export function withDeferredAutomaticKerningGroups<T>(fn: () => T): T {
+    suppressAutomaticKerningGroupsDepth++;
+    try {
+        return fn();
+    } finally {
+        suppressAutomaticKerningGroupsDepth--;
+    }
 }
 
 function isAutomaticSidebearingOverrideKey(value: string | undefined): boolean {
@@ -7399,24 +7432,37 @@ export class Drawing extends ArrayElementBase {
     /**
      * Copy kerning groups from resolved automatic bases onto this glyph.
      * Invoked only when enabling automatic alignment makes the drawing automatic.
+     * Preserves any existing group already set on the composite.
      */
     assignAutomaticCompositeKerningGroups(): boolean {
+        if (suppressAutomaticKerningGroupsDepth > 0) return false;
         if (!this.isAutomaticAlignedDrawing()) return false;
         const font = this.getFont();
-        const glyphName = this.getGlyphName();
+        const glyph = this.parent() as Glyph | undefined;
+        const glyphName = glyph?.name ?? this.getGlyphName();
         if (!font || !glyphName) return false;
         let changed = false;
         for (const side of ['left', 'right'] as const) {
-            const terminal = this.resolveAutomaticKerningGroupTerminal(
-                side,
-                new Set()
-            );
-            if (!terminal?.name) continue;
+            const rustTerminal: string | null =
+                font.docHandle > 0
+                    ? runRustResolveAutomaticKerningTerminal(
+                          font.docHandle,
+                          glyphName,
+                          this.id,
+                          side
+                      )
+                    : null;
+            const terminalName: string | null =
+                rustTerminal ??
+                this.resolveAutomaticKerningGroupTerminal(side, new Set())
+                    ?.name ??
+                null;
+            if (!terminalName || terminalName === glyphName) continue;
             if (
                 assignAutomaticCompositeKerningGroupsForSide(
                     font,
                     glyphSideToKerningGroupPairSide(side),
-                    terminal.name,
+                    terminalName,
                     glyphName
                 )
             )
@@ -12007,6 +12053,8 @@ export type GlyphRenameOptions = {
 
 const FONT_PLUGIN_SETTINGS_KEY = 'com.counterpunch.plugin-settings';
 const AUTOMATIC_FEATURES_KEY = 'com.counterpunch.automatic-features';
+const AUTOMATIC_KERNING_GROUPS_KEY =
+    'com.counterpunch.automatic-kerning-groups';
 const GENERATOR_STAMP_KEY = 'com.counterpunch.generator';
 
 function pluginValuesBag(
@@ -12994,32 +13042,40 @@ export class Font extends ModelBase {
         }
         return { convertibleGlyphNames, compositeGlyphCount };
     }
-    convertMatchingManualComponentsToAutomatic(): {
+    convertMatchingManualComponentsToAutomatic(options?: {
+        assignKerningGroups?: boolean;
+    }): {
         convertedGlyphNames: Set<string>;
         compositeGlyphCount: number;
     } {
         assertModelMutationAllowed();
+        const assignKerningGroups = options?.assignKerningGroups !== false;
         const preflight = this.preflightManualComponentConversion();
         const convertedGlyphNames = new Set<string>();
         const eligible = new Set(preflight.convertibleGlyphNames);
         const compositeGlyphCount = preflight.compositeGlyphCount;
-        for (const glyph of this.glyphs) {
-            if (!eligible.has(glyph.name)) continue;
-            const drawings = (glyph.drawings || []).filter(
-                (drawing) =>
-                    !drawing.is_background && (drawing.shapes?.length ?? 0) > 0
-            );
-            let changed = false;
-            for (const drawing of drawings) {
-                if (drawing.isAutomaticAlignedDrawing()) continue;
-                for (const component of drawing.components) {
-                    if (component.automaticAlignment) continue;
-                    component.automaticAlignment = true;
-                    changed = true;
+        const run = () => {
+            for (const glyph of this.glyphs) {
+                if (!eligible.has(glyph.name)) continue;
+                const drawings = (glyph.drawings || []).filter(
+                    (drawing) =>
+                        !drawing.is_background &&
+                        (drawing.shapes?.length ?? 0) > 0
+                );
+                let changed = false;
+                for (const drawing of drawings) {
+                    if (drawing.isAutomaticAlignedDrawing()) continue;
+                    for (const component of drawing.components) {
+                        if (component.automaticAlignment) continue;
+                        component.automaticAlignment = true;
+                        changed = true;
+                    }
                 }
+                if (changed) convertedGlyphNames.add(glyph.name);
             }
-            if (changed) convertedGlyphNames.add(glyph.name);
-        }
+        };
+        if (assignKerningGroups) run();
+        else withDeferredAutomaticKerningGroups(run);
         if (convertedGlyphNames.size > 0)
             this.recomputeMetricsKeys(convertedGlyphNames);
         return { convertedGlyphNames, compositeGlyphCount };
@@ -13364,6 +13420,266 @@ export class Font extends ModelBase {
         this.format_specific = {
             ...(this._doc().format_specific || {}),
             [AUTOMATIC_FEATURES_KEY]: on
+        };
+    }
+    /**
+     * Whether Counterpunch manages automatic kerning groups on this font.
+     * Defaults to `false` when unset so imported fonts are never altered on open.
+     */
+    get counterpunchManagesKerningGroups(): boolean {
+        const stored =
+            this._doc().format_specific?.[AUTOMATIC_KERNING_GROUPS_KEY];
+        return stored === true;
+    }
+    /** Set the managed kerning-groups switch as an undoable edit. */
+    setCounterpunchManagesKerningGroups(on: boolean): void {
+        assertModelMutationAllowed();
+        if (this._doc().format_specific?.[AUTOMATIC_KERNING_GROUPS_KEY] === on)
+            return;
+        this.format_specific = {
+            ...(this._doc().format_specific || {}),
+            [AUTOMATIC_KERNING_GROUPS_KEY]: on
+        };
+    }
+    private _applyStationKerningPatches(
+        patches: readonly RustStationKerningPatch[]
+    ): void {
+        if (!patches.length) return;
+        const stations = this.stations || [];
+        for (const patch of patches) {
+            const station = stations.find((s) => s.id === patch.stationId);
+            if (!station) continue;
+            if (patch.kerning !== undefined) {
+                station.kerning = patch.kerning;
+            }
+            if (patch.kerningRtl !== undefined) {
+                station.kerning_rtl = patch.kerningRtl;
+            }
+        }
+    }
+    /** Preflight automatic kerning groups in Rust (`counterpunch-core`). */
+    planAutomaticKerningGroups(
+        skillHints: Record<string, RustSkillKerningGroupHint>,
+        options: {
+            mode?: 'fill-missing' | 'replace-all';
+            skipGlyphs?: Iterable<string>;
+            onlyGlyphs?: Iterable<string> | null;
+            onlySide?: 'left' | 'right' | null;
+        } = {}
+    ): RustKerningGroupPlan {
+        const mode = options.mode ?? 'fill-missing';
+        const skipGlyphs = options.skipGlyphs
+            ? Array.from(options.skipGlyphs)
+            : [];
+        const onlyGlyphs =
+            options.onlyGlyphs != null ? Array.from(options.onlyGlyphs) : null;
+        if (this._docHandle > 0) {
+            const rustPlan = runRustPlanAutomaticKerningGroups(
+                this._docHandle,
+                skillHints,
+                mode,
+                skipGlyphs,
+                onlyGlyphs,
+                options.onlySide ?? null
+            );
+            if (rustPlan) return rustPlan;
+        }
+        return {
+            changes: [],
+            keptCount: 0,
+            migratedPairCount: 0,
+            nextFirstGroups: cloneKerningGroups(this.first_kern_groups),
+            nextSecondGroups: cloneKerningGroups(this.second_kern_groups),
+            stationPatches: []
+        };
+    }
+    /** Apply automatic kerning groups computed by Rust (`counterpunch-core`). */
+    applyAutomaticKerningGroups(
+        skillHints: Record<string, RustSkillKerningGroupHint>,
+        options: {
+            mode?: 'fill-missing' | 'replace-all';
+            skipGlyphs?: Iterable<string>;
+            onlyGlyphs?: Iterable<string> | null;
+            onlySide?: 'left' | 'right' | null;
+            enableManaged?: boolean;
+        } = {}
+    ): RustKerningGroupPlan {
+        assertModelMutationAllowed();
+        const plan = this.planAutomaticKerningGroups(skillHints, options);
+        if (options.enableManaged) {
+            this.setCounterpunchManagesKerningGroups(true);
+        }
+        if (!kerningGroupsEqual(this.first_kern_groups, plan.nextFirstGroups)) {
+            this.first_kern_groups = plan.nextFirstGroups;
+        }
+        if (
+            !kerningGroupsEqual(this.second_kern_groups, plan.nextSecondGroups)
+        ) {
+            this.second_kern_groups = plan.nextSecondGroups;
+        }
+        this._applyStationKerningPatches(plan.stationPatches);
+        return plan;
+    }
+    /** Reconcile station LTR/RTL kerning pairs after kerning-group changes in Rust. */
+    reconcileKerningPairsForGroupChanges(
+        previousFirstGroups?: Record<string, string[]> | null,
+        previousSecondGroups?: Record<string, string[]> | null,
+        migrateEmptiedIntoExisting: boolean = false
+    ): { migratedPairCount: number; removedOrphanCount: number } {
+        assertModelMutationAllowed();
+        if (this._docHandle <= 0) {
+            return { migratedPairCount: 0, removedOrphanCount: 0 };
+        }
+        const patch = runRustComputeReconcileKerningPairsForGroupChanges(
+            this._docHandle,
+            previousFirstGroups ?? null,
+            previousSecondGroups ?? null,
+            migrateEmptiedIntoExisting
+        );
+        if (!patch || patch.stationPatches.length === 0) {
+            return {
+                migratedPairCount: patch?.migratedPairCount ?? 0,
+                removedOrphanCount: patch?.removedOrphanCount ?? 0
+            };
+        }
+        this._applyStationKerningPatches(patch.stationPatches);
+        return {
+            migratedPairCount: patch.migratedPairCount,
+            removedOrphanCount: patch.removedOrphanCount
+        };
+    }
+    /** Propagate base-glyph group edits to automatic composites that still matched the base’s prior group. */
+    propagateBaseKerningGroupChanges(
+        changedBaseGlyphs: Iterable<string>,
+        previousFirstGroups?: Record<string, string[]> | null,
+        previousSecondGroups?: Record<string, string[]> | null
+    ): boolean {
+        assertModelMutationAllowed();
+        if (!this.counterpunchManagesKerningGroups || this._docHandle <= 0)
+            return false;
+        const names = Array.from(new Set(changedBaseGlyphs)).filter(Boolean);
+        if (names.length === 0) return false;
+        const patch = runRustComputePropagateBaseKerningGroups(
+            this._docHandle,
+            names,
+            previousFirstGroups ?? null,
+            previousSecondGroups ?? null
+        );
+        if (!patch || patch.changes.length === 0) return false;
+        let changed = false;
+        if (
+            patch.nextFirstGroups &&
+            !kerningGroupsEqual(this.first_kern_groups, patch.nextFirstGroups)
+        ) {
+            this.first_kern_groups = patch.nextFirstGroups;
+            changed = true;
+        }
+        if (
+            patch.nextSecondGroups &&
+            !kerningGroupsEqual(this.second_kern_groups, patch.nextSecondGroups)
+        ) {
+            this.second_kern_groups = patch.nextSecondGroups;
+            changed = true;
+        }
+        return changed;
+    }
+    /** Rename a kerning group and rewrite all referencing LTR/RTL kerning pairs. */
+    renameKerningGroup(
+        pairSide: 'first' | 'second',
+        oldName: string,
+        newName: string
+    ): Pick<RustKerningGroupRenamePatch, 'changed' | 'updatedPairCount'> {
+        assertModelMutationAllowed();
+        if (this._docHandle <= 0) {
+            throw new Error(
+                'Kerning group rename requires a Rust-backed font document.'
+            );
+        }
+        const patch = runRustComputeKerningGroupRename(
+            this._docHandle,
+            pairSide === 'first',
+            oldName,
+            newName
+        );
+        if (!patch || !patch.changed) {
+            return { changed: false, updatedPairCount: 0 };
+        }
+        if (pairSide === 'first') this.first_kern_groups = patch.nextGroups;
+        else this.second_kern_groups = patch.nextGroups;
+        this._applyStationKerningPatches(patch.stationPatches);
+        return {
+            changed: true,
+            updatedPairCount: patch.updatedPairCount
+        };
+    }
+    /** Merge `sourceName` kerning group into `targetName` and migrate non-conflicting pairs. */
+    mergeKerningGroups(
+        pairSide: 'first' | 'second',
+        sourceName: string,
+        targetName: string
+    ): Pick<
+        RustKerningGroupMergePatch,
+        | 'changed'
+        | 'movedMemberCount'
+        | 'migratedPairCount'
+        | 'removedPairCount'
+    > {
+        assertModelMutationAllowed();
+        if (this._docHandle <= 0) {
+            throw new Error(
+                'Kerning group merge requires a Rust-backed font document.'
+            );
+        }
+        const patch = runRustComputeKerningGroupMerge(
+            this._docHandle,
+            pairSide === 'first',
+            sourceName,
+            targetName
+        );
+        if (!patch || !patch.changed) {
+            return {
+                changed: false,
+                movedMemberCount: 0,
+                migratedPairCount: 0,
+                removedPairCount: 0
+            };
+        }
+        if (pairSide === 'first') this.first_kern_groups = patch.nextGroups;
+        else this.second_kern_groups = patch.nextGroups;
+        this._applyStationKerningPatches(patch.stationPatches);
+        return {
+            changed: true,
+            movedMemberCount: patch.movedMemberCount,
+            migratedPairCount: patch.migratedPairCount,
+            removedPairCount: patch.removedPairCount
+        };
+    }
+    /** Preflight kerning-pair promotion and redundant-exception cleanup. */
+    planKerningPairCleanup(): RustKerningPairCleanupPlan {
+        if (this._docHandle <= 0) {
+            return { promotedCount: 0, removedRedundantCount: 0 };
+        }
+        return (
+            runRustPlanKerningPairCleanup(this._docHandle) ?? {
+                promotedCount: 0,
+                removedRedundantCount: 0
+            }
+        );
+    }
+    /** Promote unambiguous glyph pairs to group pairs and remove redundant exceptions. */
+    cleanUpKerningPairs(): RustKerningPairCleanupPlan {
+        assertModelMutationAllowed();
+        if (this._docHandle <= 0) {
+            return { promotedCount: 0, removedRedundantCount: 0 };
+        }
+        const patch = runRustComputeKerningPairCleanup(this._docHandle);
+        if (!patch) {
+            return { promotedCount: 0, removedRedundantCount: 0 };
+        }
+        this._applyStationKerningPatches(patch.stationPatches);
+        return {
+            promotedCount: patch.promotedCount,
+            removedRedundantCount: patch.removedRedundantCount
         };
     }
     get source(): string | null {

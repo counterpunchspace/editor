@@ -37,3 +37,37 @@ def test_opentype_features_and_analysis(font: Any) -> None:
 
     gpos_analysis = font.analyzeOpenTypeCode("pos A V -40;")
     assert gpos_analysis["hasGPOS"] is True
+
+
+def test_kerning_group_management_and_cleanup(font: Any) -> None:
+    assert font.counterpunchManagesKerningGroups is False
+    font.setCounterpunchManagesKerningGroups(True)
+    assert font.counterpunchManagesKerningGroups is True
+
+    # Rename kerning group updates groups and station kerning pairs
+    res = font.renameKerningGroup("first", "kern1_A", "A_right")
+    assert res["changed"] is True
+    assert res["updatedPairCount"] >= 1
+    assert "A_right" in font.first_kern_groups
+    assert "kern1_A" not in font.first_kern_groups
+    reg = font.findStation("m-reg")
+    assert reg.kerning["@A_right:@kern2_V"] == -20
+
+    # Merge a second group into A_right
+    groups = dict(font.first_kern_groups)
+    groups["ExtraA"] = ["V"]
+    font.first_kern_groups = groups
+    reg.kerning["@ExtraA:@kern2_V"] = -15
+    merged = font.mergeKerningGroups("first", "ExtraA", "A_right")
+    assert merged["changed"] is True
+    assert merged["movedMemberCount"] >= 1
+    assert "ExtraA" not in font.first_kern_groups
+    assert "V" in font.first_kern_groups["A_right"]
+
+    # Redundant exception matches group pair and is cleaned up
+    reg.kerning["A:V"] = -20
+    plan = font.planKerningPairCleanup()
+    assert plan["removedRedundantCount"] >= 1
+    cleaned = font.cleanUpKerningPairs()
+    assert cleaned["removedRedundantCount"] >= 1
+    assert "A:V" not in reg.kerning

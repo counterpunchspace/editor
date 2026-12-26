@@ -74,6 +74,8 @@ import {
     renderKerningGroupWidget,
     type KerningGroupChip
 } from './glyph-canvas/kerning-group-widget';
+import { openKerningGroupPopover } from './glyph-canvas/kerning-group-popover';
+import { inspectGlyphKerningGroupStatus } from './skills/managed-kerning-groups';
 import { Logger } from './logger';
 import { isViewFocused } from './undo-redo-context';
 import { editorHealth } from './editor-health-monitor';
@@ -8217,14 +8219,37 @@ class GlyphCanvas {
     private promptAndAddTextModeKerningGroup(
         side: KerningSide,
         glyphName: string | null,
-        sideTitle: string = side
+        sideTitle: string = side,
+        anchorEl?: HTMLElement,
+        currentGroupName?: string | null
     ): void {
         if (!glyphName) return;
         const fontModel = fontManager.currentFont?.fontModel;
+        if (!fontModel) return;
+        if (anchorEl) {
+            openKerningGroupPopover({
+                anchor: anchorEl,
+                fontModel,
+                pairSide: side,
+                sideLabel: sideTitle,
+                glyphNames: [glyphName],
+                currentGroupName: currentGroupName ?? null,
+                replaceExisting: Boolean(currentGroupName),
+                onChanged: () => {
+                    this.scheduleTextModeKerningCompile(
+                        'kerning-group-membership'
+                    );
+                    this.invalidateTextModeKerningOverlayCache();
+                    this.updatePropertyPanel();
+                    this.render();
+                }
+            });
+            return;
+        }
         const existingGroupNames = collectKerningGroupMemberships(
             side === 'first'
-                ? fontModel?.first_kern_groups
-                : fontModel?.second_kern_groups,
+                ? fontModel.first_kern_groups
+                : fontModel.second_kern_groups,
             glyphName
         );
         if (existingGroupNames.length > 0) return;
@@ -11145,14 +11170,38 @@ class GlyphCanvas {
             startSide: buildEditViewKerningGroupSide(
                 'second',
                 glyphNames,
-                fontModel?.second_kern_groups
+                fontModel?.second_kern_groups,
+                false,
+                fontModel
             ),
             endSide: buildEditViewKerningGroupSide(
                 'first',
                 glyphNames,
-                fontModel?.first_kern_groups
+                fontModel?.first_kern_groups,
+                false,
+                fontModel
             ),
             center: content,
+            onSelectChip: (chip, anchorEl) => {
+                if (!glyphName || chip.kind !== 'group') return;
+                this.promptAndAddTextModeKerningGroup(
+                    chip.pairSide,
+                    glyphName,
+                    formatKerningGroupKindLabel(chip.pairSide),
+                    anchorEl,
+                    chip.name
+                );
+            },
+            onInspectChip: (chip, anchorEl) => {
+                if (!glyphName || chip.kind !== 'group') return;
+                this.promptAndAddTextModeKerningGroup(
+                    chip.pairSide,
+                    glyphName,
+                    formatKerningGroupKindLabel(chip.pairSide),
+                    anchorEl,
+                    chip.name
+                );
+            },
             onRemoveChip: (chip) => {
                 if (!glyphName) return;
                 this.updateTextModeKerningGroupMembership(
@@ -11162,11 +11211,12 @@ class GlyphCanvas {
                     false
                 );
             },
-            onAdd: (pairSide, sideGlyphNames) => {
+            onAdd: (pairSide, sideGlyphNames, anchorEl) => {
                 this.promptAndAddTextModeKerningGroup(
                     pairSide,
                     sideGlyphNames[0] ?? null,
-                    formatKerningGroupKindLabel(pairSide)
+                    formatKerningGroupKindLabel(pairSide),
+                    anchorEl
                 );
             }
         });
@@ -11429,12 +11479,37 @@ class GlyphCanvas {
         ) => {
             const glyphNames = glyphName ? [glyphName] : [];
             const hasGroup = options.some((option) => option.kind === 'group');
+            const listSide = kerningGroupListSide(pairSide, context.isRTL);
+            const fontModel = fontManager.currentFont?.fontModel;
+            const groupMap =
+                listSide === 'first'
+                    ? fontModel?.first_kern_groups
+                    : fontModel?.second_kern_groups;
+            const inspection = inspectGlyphKerningGroupStatus(
+                fontModel,
+                glyphName,
+                listSide
+            );
             return {
                 pairSide,
                 title: formatTextModeKerningSideTitle(pairSide, context.isRTL),
                 glyphNames,
                 missingGlyphNames: hasGroup ? [] : glyphNames,
-                chips: options.map(toChip)
+                hasManualOverride: inspection.isManualOverride,
+                chips: options.map((option) => {
+                    const chip = toChip(option);
+                    if (option.kind === 'group') {
+                        const members = Array.isArray(groupMap?.[option.name])
+                            ? [...groupMap![option.name]!]
+                            : undefined;
+                        if (members) chip.members = members;
+                        if (inspection.managed) {
+                            chip.autoStatus = inspection.status;
+                            chip.sourceLabel = inspection.sourceLabel;
+                        }
+                    }
+                    return chip;
+                })
             };
         };
         const firstSide = buildKerningSide(
@@ -11459,6 +11534,20 @@ class GlyphCanvas {
             onSelectChip: (chip) => {
                 this.setTextModeKerningSelection(chip.pairSide, chip.key);
             },
+            onInspectChip: (chip, anchorEl) => {
+                const glyphName =
+                    chip.pairSide === 'first'
+                        ? context.firstGlyphName
+                        : context.secondGlyphName;
+                if (!glyphName || chip.kind !== 'group') return;
+                this.promptAndAddTextModeKerningGroup(
+                    kerningGroupListSide(chip.pairSide, context.isRTL),
+                    glyphName,
+                    formatKerningGroupKindLabel(chip.pairSide, context.isRTL),
+                    anchorEl,
+                    chip.name
+                );
+            },
             // Chips sit on a pair side; the group list they name follows
             // the reading direction (an RTL pair's first glyph shows LKG).
             onRemoveChip: (chip) => {
@@ -11474,11 +11563,12 @@ class GlyphCanvas {
                     false
                 );
             },
-            onAdd: (pairSide, glyphNames) => {
+            onAdd: (pairSide, glyphNames, anchorEl) => {
                 this.promptAndAddTextModeKerningGroup(
                     kerningGroupListSide(pairSide, context.isRTL),
                     glyphNames[0] ?? null,
-                    formatKerningGroupKindLabel(pairSide, context.isRTL)
+                    formatKerningGroupKindLabel(pairSide, context.isRTL),
+                    anchorEl
                 );
             }
         });

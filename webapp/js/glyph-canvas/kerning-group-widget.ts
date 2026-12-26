@@ -2,6 +2,12 @@ import { collectKerningGroupMemberships } from '../kerning-utils';
 import { createEl as el } from '../ui/dom';
 import { runBridgeTransaction } from '../bridge-transaction';
 import { reportRefusedEdit } from './edit-refusal-notice';
+import {
+    inspectGlyphKerningGroupStatus,
+    resetGlyphKerningGroupsToAuto
+} from '../skills/managed-kerning-groups';
+import type { Font } from '../babelfont-model';
+import type { RustSkillKerningGroupHint } from '../rust-doc-store';
 
 export type KerningPairSide = 'first' | 'second';
 
@@ -10,10 +16,26 @@ export { collectKerningGroupMemberships };
 export type KerningGroupsHost = {
     first_kern_groups?: Record<string, string[]>;
     second_kern_groups?: Record<string, string[]>;
+    counterpunchManagesKerningGroups?: boolean;
     rebuildAutomaticCompositesForKerningGroupMembership?: (
         pairSide: KerningPairSide,
         glyphNames: Iterable<string>
     ) => Set<string>;
+    propagateBaseKerningGroupChanges?: (
+        changedBaseGlyphs: Iterable<string>,
+        previousFirstGroups?: Record<string, string[]> | null,
+        previousSecondGroups?: Record<string, string[]> | null
+    ) => boolean;
+    reconcileKerningPairsForGroupChanges?: (
+        previousFirstGroups?: Record<string, string[]> | null,
+        previousSecondGroups?: Record<string, string[]> | null,
+        migrateEmptiedIntoExisting?: boolean
+    ) => { migratedPairCount: number; removedOrphanCount: number };
+    renameKerningGroup?: (
+        pairSide: KerningPairSide,
+        oldName: string,
+        newName: string
+    ) => { changed: boolean; updatedPairCount: number };
 };
 
 export type KerningGroupChip = {
@@ -26,6 +48,9 @@ export type KerningGroupChip = {
     participates?: boolean;
     compatible?: boolean;
     active?: boolean;
+    autoStatus?: 'auto' | 'manual' | 'mixed';
+    sourceLabel?: string | null;
+    members?: string[];
 };
 
 export type KerningGroupWidgetSide = {
@@ -34,6 +59,7 @@ export type KerningGroupWidgetSide = {
     glyphNames: string[];
     missingGlyphNames: string[];
     chips: KerningGroupChip[];
+    hasManualOverride?: boolean;
 };
 
 export type KerningGroupWidgetOptions = {
@@ -41,9 +67,14 @@ export type KerningGroupWidgetOptions = {
     endSide: KerningGroupWidgetSide;
     center: HTMLElement;
     isRTL?: boolean;
-    onSelectChip?: (chip: KerningGroupChip) => void;
+    onSelectChip?: (chip: KerningGroupChip, anchorEl: HTMLElement) => void;
+    onInspectChip?: (chip: KerningGroupChip, anchorEl: HTMLElement) => void;
     onRemoveChip?: (chip: KerningGroupChip) => void;
-    onAdd?: (pairSide: KerningPairSide, glyphNames: string[]) => void;
+    onAdd?: (
+        pairSide: KerningPairSide,
+        glyphNames: string[],
+        anchorEl: HTMLElement
+    ) => void;
 };
 
 export function summarizeKerningGroupsForGlyphs(
@@ -107,31 +138,89 @@ export function formatTextModeKerningSideTitle(
 
 export function buildGroupKerningChips(
     pairSide: KerningPairSide,
-    groupNames: string[]
+    groupNames: string[],
+    options?: {
+        groups?: Record<string, string[]>;
+        fontModel?: Font | null;
+        glyphNames?: string[];
+    }
 ): KerningGroupChip[] {
-    return groupNames.map((groupName) => ({
-        pairSide,
-        kind: 'group' as const,
-        name: groupName,
-        key: `@${groupName}`,
-        label: formatKerningOperandLabel('group', groupName),
-        removable: true
-    }));
+    const fontModel = options?.fontModel;
+    const managed = Boolean(fontModel?.counterpunchManagesKerningGroups);
+    const glyphNames = options?.glyphNames ?? [];
+    const groups = options?.groups;
+
+    return groupNames.map((groupName) => {
+        const members = Array.isArray(groups?.[groupName])
+            ? [...groups![groupName]!]
+            : undefined;
+        let autoStatus: 'auto' | 'manual' | 'mixed' | undefined;
+        let sourceLabel: string | null | undefined;
+        if (managed && fontModel && glyphNames.length > 0) {
+            const groupGlyphs = members
+                ? glyphNames.filter((g) => members.includes(g))
+                : glyphNames;
+            const inspected = (
+                groupGlyphs.length > 0 ? groupGlyphs : glyphNames
+            ).map((g) =>
+                inspectGlyphKerningGroupStatus(fontModel, g, pairSide)
+            );
+            const allAuto = inspected.every((s) => s.status === 'auto');
+            const allManual = inspected.every((s) => s.status === 'manual');
+            autoStatus = allAuto ? 'auto' : allManual ? 'manual' : 'mixed';
+            sourceLabel =
+                inspected.length === 1
+                    ? inspected[0]!.sourceLabel
+                    : allAuto
+                      ? 'Automatic'
+                      : allManual
+                        ? 'Manual override'
+                        : 'Mixed automatic and manual';
+        }
+        return {
+            pairSide,
+            kind: 'group' as const,
+            name: groupName,
+            key: `@${groupName}`,
+            label: formatKerningOperandLabel('group', groupName),
+            removable: true,
+            ...(autoStatus !== undefined ? { autoStatus } : {}),
+            ...(sourceLabel !== undefined ? { sourceLabel } : {}),
+            ...(members !== undefined ? { members } : {})
+        };
+    });
 }
 
 export function buildEditViewKerningGroupSide(
     pairSide: KerningPairSide,
     glyphNames: string[],
     groups: Record<string, string[]> | undefined,
-    isRTL: boolean = false
+    isRTL: boolean = false,
+    fontModel?: Font | null
 ): KerningGroupWidgetSide {
     const summary = summarizeKerningGroupsForGlyphs(groups, glyphNames);
+    const managed = Boolean(fontModel?.counterpunchManagesKerningGroups);
+    const hasManualOverride =
+        managed &&
+        Boolean(
+            fontModel &&
+            glyphNames.some(
+                (g) =>
+                    inspectGlyphKerningGroupStatus(fontModel, g, pairSide)
+                        .isManualOverride
+            )
+        );
     return {
         pairSide,
         title: formatKerningGroupKindLabel(pairSide, isRTL),
         glyphNames,
         missingGlyphNames: summary.missingGlyphNames,
-        chips: buildGroupKerningChips(pairSide, summary.groupNames)
+        chips: buildGroupKerningChips(pairSide, summary.groupNames, {
+            groups,
+            fontModel,
+            glyphNames
+        }),
+        hasManualOverride
     };
 }
 
@@ -167,14 +256,25 @@ export function applyKerningGroupMembership(
     pairSide: KerningPairSide,
     glyphNames: string[],
     groupName: string,
-    include: boolean
+    include: boolean,
+    options?: { replaceExisting?: boolean }
 ): boolean {
     const normalizedGroupName = groupName.trim().replace(/^@+/, '');
     if (!normalizedGroupName || glyphNames.length === 0) {
         return false;
     }
 
-    let groups = getGroupsForPairSide(fontModel, pairSide);
+    const replaceExisting = options?.replaceExisting === true;
+
+    const existingGroups = getGroupsForPairSide(fontModel, pairSide);
+    const previousGroupsSnapshot: Record<string, string[]> = {};
+    if (existingGroups) {
+        for (const [k, v] of Object.entries(existingGroups)) {
+            if (Array.isArray(v)) previousGroupsSnapshot[k] = [...v];
+        }
+    }
+
+    let groups = existingGroups;
     if (!groups) {
         if (!include) {
             return false;
@@ -183,6 +283,7 @@ export function applyKerningGroupMembership(
     }
 
     let changed = false;
+    const touchedGlyphs: string[] = [];
     for (const glyphName of glyphNames) {
         const existingGroupNames = collectKerningGroupMemberships(
             groups,
@@ -193,7 +294,21 @@ export function applyKerningGroupMembership(
                 existingGroupNames.length > 0 &&
                 !existingGroupNames.includes(normalizedGroupName)
             ) {
-                continue;
+                if (!replaceExisting) {
+                    continue;
+                }
+                for (const prevGroup of existingGroupNames) {
+                    const prevMembers = groups[prevGroup];
+                    if (!Array.isArray(prevMembers)) continue;
+                    const idx = prevMembers.indexOf(glyphName);
+                    if (idx >= 0) {
+                        prevMembers.splice(idx, 1);
+                        changed = true;
+                    }
+                    if (prevMembers.length === 0) {
+                        delete groups[prevGroup];
+                    }
+                }
             }
             if (!Array.isArray(groups[normalizedGroupName])) {
                 groups[normalizedGroupName] = [];
@@ -205,6 +320,7 @@ export function applyKerningGroupMembership(
                 );
                 changed = true;
             }
+            touchedGlyphs.push(glyphName);
             continue;
         }
 
@@ -216,6 +332,7 @@ export function applyKerningGroupMembership(
         if (memberIndex >= 0) {
             members.splice(memberIndex, 1);
             changed = true;
+            touchedGlyphs.push(glyphName);
         }
         if (members.length === 0) {
             delete groups[normalizedGroupName];
@@ -225,8 +342,24 @@ export function applyKerningGroupMembership(
     if (changed) {
         fontModel.rebuildAutomaticCompositesForKerningGroupMembership?.(
             pairSide,
-            glyphNames
+            touchedGlyphs.length > 0 ? touchedGlyphs : glyphNames
         );
+        if (!window.patchSyncEngine) {
+            const prevFirst =
+                pairSide === 'first' ? previousGroupsSnapshot : null;
+            const prevSecond =
+                pairSide === 'second' ? previousGroupsSnapshot : null;
+            fontModel.propagateBaseKerningGroupChanges?.(
+                touchedGlyphs.length > 0 ? touchedGlyphs : glyphNames,
+                prevFirst,
+                prevSecond
+            );
+            fontModel.reconcileKerningPairsForGroupChanges?.(
+                prevFirst,
+                prevSecond,
+                false
+            );
+        }
     }
 
     return changed;
@@ -240,10 +373,32 @@ function formatAddChipTitle(side: KerningGroupWidgetSide): string {
     ) {
         return 'Only empty fields will be filled';
     }
+    if (side.hasManualOverride && missingGlyphNames.length > 0) {
+        return 'Manual (no group) — click to assign or restore automatic';
+    }
     if (missingGlyphNames.length === 1) {
-        return `Add kerning group to glyph "${missingGlyphNames[0]}"`;
+        return `Add kerning group to glyph “${missingGlyphNames[0]}”`;
     }
     return 'Add kerning group';
+}
+
+function formatChipTooltip(chip: KerningGroupChip): string {
+    if (chip.kind !== 'group') {
+        return chip.label;
+    }
+    const lines: string[] = [];
+    if (chip.sourceLabel) {
+        lines.push(`${chip.label} · ${chip.sourceLabel}`);
+    } else {
+        lines.push(chip.label);
+    }
+    if (chip.members && chip.members.length > 0) {
+        const shown = chip.members.slice(0, 12).join(', ');
+        const suffix =
+            chip.members.length > 12 ? `, +${chip.members.length - 12}` : '';
+        lines.push(`Members (${chip.members.length}): ${shown}${suffix}`);
+    }
+    return lines.join('\n');
 }
 
 function formatRemoveChipTitle(
@@ -279,7 +434,19 @@ function createSide(
         button.type = 'button';
         button.dataset.kerningSide = chip.pairSide;
         button.dataset.kerningKey = chip.key;
-        button.title = chip.label;
+        if (chip.autoStatus) {
+            button.dataset.autoStatus = chip.autoStatus;
+        }
+        button.title = formatChipTooltip(chip);
+        if (chip.kind === 'group' && chip.autoStatus === 'auto') {
+            const autoIcon = el(
+                'span',
+                'material-symbols-outlined glyph-kerning-pill-auto-icon',
+                'sync'
+            );
+            autoIcon.setAttribute('aria-hidden', 'true');
+            button.appendChild(autoIcon);
+        }
         button.appendChild(
             el(
                 'span',
@@ -290,6 +457,14 @@ function createSide(
         button.classList.toggle(
             'glyph-kerning-pill-base',
             chip.kind === 'glyph'
+        );
+        button.classList.toggle(
+            'glyph-kerning-pill-auto',
+            chip.kind === 'group' && chip.autoStatus === 'auto'
+        );
+        button.classList.toggle(
+            'glyph-kerning-pill-manual-override',
+            chip.kind === 'group' && chip.autoStatus === 'manual'
         );
         button.classList.toggle(
             'glyph-kerning-pill-participates',
@@ -322,8 +497,16 @@ function createSide(
                 options.onRemoveChip?.(chip);
                 return;
             }
-            options.onSelectChip?.(chip);
+            options.onSelectChip?.(chip, button);
         });
+
+        if (chip.kind === 'group' && options.onInspectChip) {
+            button.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                options.onInspectChip?.(chip, button);
+            });
+        }
 
         pills.appendChild(button);
     }
@@ -343,9 +526,13 @@ function createSide(
         if (canAdd) {
             (placeholder as HTMLButtonElement).type = 'button';
             placeholder.addEventListener('click', () =>
-                options.onAdd?.(side.pairSide, missingGlyphNames)
+                options.onAdd?.(side.pairSide, missingGlyphNames, placeholder)
             );
         }
+        placeholder.classList.toggle(
+            'glyph-kerning-pill-manual-override',
+            !!side.hasManualOverride
+        );
         placeholder.dataset.kerningSide = side.pairSide;
         placeholder.title = formatAddChipTitle(side);
         pills.appendChild(placeholder);
@@ -386,7 +573,8 @@ export function commitKerningGroupMembershipEdit(
     glyphNames: string[],
     groupName: string,
     include: boolean,
-    onRefused?: () => void
+    onRefused?: () => void,
+    options?: { replaceExisting?: boolean }
 ): boolean {
     const normalizedGroupName = groupName.trim().replace(/^@+/, '');
     if (!fontModel || !normalizedGroupName || glyphNames.length === 0)
@@ -395,7 +583,9 @@ export function commitKerningGroupMembershipEdit(
         return runBridgeTransaction(
             window.patchSyncEngine,
             include
-                ? 'Add kern group membership'
+                ? options?.replaceExisting
+                    ? 'Change kern group membership'
+                    : 'Add kern group membership'
                 : 'Remove kern group membership',
             null,
             {
@@ -408,7 +598,82 @@ export function commitKerningGroupMembershipEdit(
                     pairSide,
                     glyphNames,
                     normalizedGroupName,
-                    include
+                    include,
+                    {
+                        replaceExisting: options?.replaceExisting ?? false
+                    }
+                )
+        );
+    } catch (error) {
+        reportRefusedEdit(error);
+        onRefused?.();
+        return false;
+    }
+}
+
+export function commitKerningGroupRename(
+    fontModel: KerningGroupsHost | null | undefined,
+    pairSide: KerningPairSide,
+    oldName: string,
+    newName: string,
+    onRefused?: () => void
+): { changed: boolean; updatedPairCount: number } {
+    const normalizedOld = oldName.trim().replace(/^@+/, '');
+    const normalizedNew = newName.trim().replace(/^@+/, '');
+    if (
+        !fontModel?.renameKerningGroup ||
+        !normalizedOld ||
+        !normalizedNew ||
+        normalizedOld === normalizedNew
+    ) {
+        return { changed: false, updatedPairCount: 0 };
+    }
+    try {
+        return runBridgeTransaction(
+            window.patchSyncEngine,
+            `Rename kerning group @${normalizedOld} to @${normalizedNew}`,
+            null,
+            {
+                compileChangeSource: 'keyboard-kerning-groups',
+                compileEditType: 'kerning-groups'
+            },
+            () =>
+                fontModel.renameKerningGroup!(
+                    pairSide,
+                    normalizedOld,
+                    normalizedNew
+                )
+        );
+    } catch (error) {
+        reportRefusedEdit(error);
+        onRefused?.();
+        return { changed: false, updatedPairCount: 0 };
+    }
+}
+
+export function commitKerningGroupResetToAuto(
+    fontModel: Font | null | undefined,
+    pairSide: KerningPairSide,
+    glyphNames: readonly string[],
+    skillHints: Record<string, RustSkillKerningGroupHint>,
+    onRefused?: () => void
+): boolean {
+    if (!fontModel || glyphNames.length === 0) return false;
+    try {
+        return runBridgeTransaction(
+            window.patchSyncEngine,
+            'Reset kerning group to automatic',
+            null,
+            {
+                compileChangeSource: 'keyboard-kerning-groups',
+                compileEditType: 'kerning-groups'
+            },
+            () =>
+                resetGlyphKerningGroupsToAuto(
+                    fontModel,
+                    pairSide,
+                    glyphNames,
+                    skillHints
                 )
         );
     } catch (error) {

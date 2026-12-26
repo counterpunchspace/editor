@@ -51,6 +51,7 @@ import {
     renderKerningGroupWidget,
     type KerningPairSide
 } from './glyph-canvas/kerning-group-widget';
+import { openKerningGroupPopover } from './glyph-canvas/kerning-group-popover';
 import {
     getSidebearingTransactionLabel,
     type SidebearingSide
@@ -241,9 +242,7 @@ class GlyphOverview extends GlyphOverviewView {
         if (!this.pendingHiddenGlyphSync) return;
         this.pendingHiddenGlyphSync = false;
         const fontJson = window.fontManager?.currentFont?.babelfontData as
-            | Record<string, unknown>
-            | null
-            | undefined;
+            Record<string, unknown> | null | undefined;
         const hydratedGlyphNames = fontJson?.glyphCatalog
             ? window.currentFontModel?.getResidentGlyphNames?.()
             : undefined;
@@ -2766,12 +2765,16 @@ class GlyphOverview extends GlyphOverviewView {
         const startSide = buildEditViewKerningGroupSide(
             'second',
             selectedNames,
-            fontModel?.second_kern_groups
+            fontModel?.second_kern_groups,
+            false,
+            fontModel
         );
         const endSide = buildEditViewKerningGroupSide(
             'first',
             selectedNames,
-            fontModel?.first_kern_groups
+            fontModel?.first_kern_groups,
+            false,
+            fontModel
         );
 
         this.propertyPanel.classList.add('glyph-kerning-groups-panel');
@@ -2779,7 +2782,7 @@ class GlyphOverview extends GlyphOverviewView {
             startSide,
             endSide,
             center: content,
-            onSelectChip: (chip) => {
+            onSelectChip: (chip, anchorEl) => {
                 if (chip.kind !== 'group') {
                     return;
                 }
@@ -2787,11 +2790,33 @@ class GlyphOverview extends GlyphOverviewView {
                     chip.pairSide === 'second'
                         ? startSide.missingGlyphNames
                         : endSide.missingGlyphNames;
-                this.updateOverviewKerningGroupMembership(
+                if (missingGlyphNames.length > 0) {
+                    this.updateOverviewKerningGroupMembership(
+                        chip.pairSide,
+                        missingGlyphNames,
+                        chip.name,
+                        true
+                    );
+                    return;
+                }
+                this.promptAndAddOverviewKerningGroup(
                     chip.pairSide,
-                    missingGlyphNames,
-                    chip.name,
-                    true
+                    selectedNames,
+                    formatKerningGroupKindLabel(chip.pairSide),
+                    anchorEl,
+                    chip.name
+                );
+            },
+            onInspectChip: (chip, anchorEl) => {
+                if (chip.kind !== 'group') {
+                    return;
+                }
+                this.promptAndAddOverviewKerningGroup(
+                    chip.pairSide,
+                    selectedNames,
+                    formatKerningGroupKindLabel(chip.pairSide),
+                    anchorEl,
+                    chip.name
                 );
             },
             onRemoveChip: (chip) => {
@@ -2802,11 +2827,12 @@ class GlyphOverview extends GlyphOverviewView {
                     false
                 );
             },
-            onAdd: (pairSide, glyphNames) => {
+            onAdd: (pairSide, glyphNames, anchorEl) => {
                 this.promptAndAddOverviewKerningGroup(
                     pairSide,
                     glyphNames,
-                    formatKerningGroupKindLabel(pairSide)
+                    formatKerningGroupKindLabel(pairSide),
+                    anchorEl
                 );
             }
         });
@@ -3155,9 +3181,25 @@ class GlyphOverview extends GlyphOverviewView {
     private promptAndAddOverviewKerningGroup(
         pairSide: KerningPairSide,
         glyphNames: string[],
-        sideTitle: string
+        sideTitle: string,
+        anchorEl?: HTMLElement,
+        currentGroupName?: string | null
     ): void {
         if (glyphNames.length === 0) {
+            return;
+        }
+        const fontModel = window.currentFontModel;
+        if (anchorEl && fontModel) {
+            openKerningGroupPopover({
+                anchor: anchorEl,
+                fontModel,
+                pairSide,
+                sideLabel: sideTitle,
+                glyphNames,
+                currentGroupName: currentGroupName ?? null,
+                replaceExisting: Boolean(currentGroupName),
+                onChanged: () => this.updatePropertyPanel()
+            });
             return;
         }
 

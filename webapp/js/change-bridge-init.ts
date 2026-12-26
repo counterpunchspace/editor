@@ -56,6 +56,7 @@ import { timelineSpanEnd, timelineSpanStart } from './perf-timeline';
 import { Logger } from './logger';
 import { resetUndoRedoContextStickyState } from './undo-redo-context';
 import { featureGeneratorEngine } from './skills/feature-generator-engine';
+import { buildDerivedKerningGroupOperations } from './skills/managed-kerning-groups';
 import { processCommittedEdit } from './compiled-edit-funnel';
 import { readCommittedCompileStamp } from './edit-intent';
 import {
@@ -3223,7 +3224,11 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             [...operations, ...recomposition],
             { label: context.label, intents: context.intents }
         );
-        return [...recomposition, ...features];
+        const kerningGroups = buildDerivedKerningGroupOperations(
+            [...operations, ...recomposition, ...features],
+            { label: context.label }
+        );
+        return [...recomposition, ...features, ...kerningGroups];
     });
     window.patchSyncEngine = bridge;
     window.changeBridge = bridge;

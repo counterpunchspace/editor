@@ -4,6 +4,15 @@
 use crate::error::{CoreError, CoreResult};
 use crate::handles::{generate_stable_id, FontHandle, FontOpenOptions};
 use crate::kerning::parse_pair_key;
+use crate::kerning_groups::{
+    apply_automatic_kerning_groups, apply_kerning_pair_cleanup,
+    assign_automatic_composite_kerning_groups, font_manages_kerning_groups,
+    merge_kerning_groups, plan_automatic_kerning_groups, plan_kerning_pair_cleanup,
+    propagate_base_group_changes_to_composites, rename_kerning_group,
+    set_font_manages_kerning_groups, GlyphKerningSide, KerningGroupAutoMode,
+    KerningGroupMergeResult, KerningGroupPlan, KerningGroupRenameResult, KerningPairCleanupPlan,
+    SkillKerningGroupHint,
+};
 use crate::layer::{DirtyReport, FontLayer};
 use crate::metrics::{
     apply_direct_rsb, drawing_lsb, drawing_rsb, drawing_station_id,
@@ -1789,7 +1798,17 @@ impl SessionArena {
                 set_component_automatic(comp, automatic);
                 Ok(())
             },
-        )
+        )?;
+        if automatic {
+            let slot = self.slot_mut_writable(handle, "set_component_automatic_alignment")?;
+            let _ = assign_automatic_composite_kerning_groups(
+                &mut slot.layer,
+                glyph_name,
+                Some(drawing_id),
+                false,
+            );
+        }
+        Ok(())
     }
 
     /// 4c. Add a component to a drawing -> eager cascade when `automatics=True`.
@@ -1955,8 +1974,116 @@ impl SessionArena {
         if slot.options.automatics && !affected.is_empty() {
             let list: Vec<SmolStr> = affected.into_iter().collect();
             let _ = recompose_for_kerning_group_membership(&mut slot.layer, &list);
+            let _ = propagate_base_group_changes_to_composites(
+                &mut slot.layer,
+                &list,
+                if is_first { Some(&prev) } else { None },
+                if !is_first { Some(&prev) } else { None },
+            );
         }
         Ok(())
+    }
+
+    /// Whether Counterpunch manages kerning groups on this font.
+    pub fn counterpunch_manages_kerning_groups(&self, handle: FontHandle) -> CoreResult<bool> {
+        let slot = self.slot(handle)?;
+        Ok(font_manages_kerning_groups(&slot.layer))
+    }
+
+    /// Enable or disable Counterpunch-managed kerning groups on this font.
+    pub fn set_counterpunch_manages_kerning_groups(
+        &mut self,
+        handle: FontHandle,
+        enabled: bool,
+    ) -> CoreResult<bool> {
+        let slot = self.slot_mut_writable(handle, "set_counterpunch_manages_kerning_groups")?;
+        Ok(set_font_manages_kerning_groups(&mut slot.layer, enabled))
+    }
+
+    /// Preflight automatic kerning groups across the font (or an optional glyph subset).
+    pub fn plan_automatic_kerning_groups(
+        &self,
+        handle: FontHandle,
+        skill_hints: &HashMap<SmolStr, SkillKerningGroupHint>,
+        mode: KerningGroupAutoMode,
+        skip_glyphs: &HashSet<SmolStr>,
+        only_glyphs: Option<&HashSet<SmolStr>>,
+        only_side: Option<GlyphKerningSide>,
+    ) -> CoreResult<KerningGroupPlan> {
+        let slot = self.slot(handle)?;
+        Ok(plan_automatic_kerning_groups(
+            &slot.layer,
+            skill_hints,
+            mode,
+            skip_glyphs,
+            only_glyphs,
+            only_side,
+        ))
+    }
+
+    /// Apply automatic kerning groups across the font (or an optional glyph subset).
+    pub fn apply_automatic_kerning_groups(
+        &mut self,
+        handle: FontHandle,
+        skill_hints: &HashMap<SmolStr, SkillKerningGroupHint>,
+        mode: KerningGroupAutoMode,
+        skip_glyphs: &HashSet<SmolStr>,
+        only_glyphs: Option<&HashSet<SmolStr>>,
+        only_side: Option<GlyphKerningSide>,
+        enable_managed: bool,
+    ) -> CoreResult<KerningGroupPlan> {
+        let slot = self.slot_mut_writable(handle, "apply_automatic_kerning_groups")?;
+        Ok(apply_automatic_kerning_groups(
+            &mut slot.layer,
+            skill_hints,
+            mode,
+            skip_glyphs,
+            only_glyphs,
+            only_side,
+            enable_managed,
+        ))
+    }
+
+    /// Rename a kerning group and rewrite all referencing LTR/RTL kerning pairs.
+    pub fn rename_kerning_group(
+        &mut self,
+        handle: FontHandle,
+        is_first: bool,
+        old_name: &str,
+        new_name: &str,
+    ) -> CoreResult<KerningGroupRenameResult> {
+        let slot = self.slot_mut_writable(handle, "rename_kerning_group")?;
+        rename_kerning_group(&mut slot.layer, is_first, old_name, new_name)
+    }
+
+    /// Merge `source_name` kerning group into `target_name` and migrate non-conflicting pairs.
+    pub fn merge_kerning_groups(
+        &mut self,
+        handle: FontHandle,
+        is_first: bool,
+        source_name: &str,
+        target_name: &str,
+    ) -> CoreResult<KerningGroupMergeResult> {
+        let slot = self.slot_mut_writable(handle, "merge_kerning_groups")?;
+        merge_kerning_groups(&mut slot.layer, is_first, source_name, target_name)
+    }
+
+    /// Preflight kerning-pair promotion and redundant-exception cleanup.
+    pub fn plan_kerning_pair_cleanup(
+        &self,
+        handle: FontHandle,
+    ) -> CoreResult<KerningPairCleanupPlan> {
+        let slot = self.slot(handle)?;
+        Ok(plan_kerning_pair_cleanup(&slot.layer))
+    }
+
+    /// Apply kerning-pair promotion and redundant-exception cleanup across all stations.
+    pub fn apply_kerning_pair_cleanup(
+        &mut self,
+        handle: FontHandle,
+    ) -> CoreResult<KerningPairCleanupPlan> {
+        let slot = self.slot_mut_writable(handle, "apply_kerning_pair_cleanup")?;
+        Ok(apply_kerning_pair_cleanup(&mut slot.layer))
     }
 
     // ── Glyph Lifecycle Operations ───────────────────────────────────────────

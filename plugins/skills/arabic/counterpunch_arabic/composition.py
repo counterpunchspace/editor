@@ -87,6 +87,9 @@ class ArabicCompositionProvider:
     ) -> dict[str, str]:
         return ArabicRenames().rename_suggestions(glyphs, renames)
 
+    def kerning_groups(self, glyphs: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+        return self._font.kerning_groups(glyphs)
+
 
 def _identity(codepoint: int) -> str:
     if codepoint <= 0xFFFF:

@@ -2269,6 +2269,31 @@ class Font(_ModelBase):
         """Rebuild automatic ligatures affected by a kerning-group membership change."""
         return self._backend.recompose_for_kerning_group_membership(pair_side, [str(n) for n in glyph_names])
 
+    @property
+    def counterpunchManagesKerningGroups(self) -> bool:
+        """Whether Counterpunch manages automatic kerning groups on this font."""
+        return self._backend.counterpunch_manages_kerning_groups()
+
+    def setCounterpunchManagesKerningGroups(self, enabled: bool) -> None:
+        """Enable or disable Counterpunch-managed kerning groups on this font."""
+        self._backend.set_counterpunch_manages_kerning_groups(bool(enabled))
+
+    def renameKerningGroup(self, pair_side: str, old_name: str, new_name: str) -> dict[str, Any]:
+        """Rename a kerning group (`'first'` or `'second'`) and update all referencing pairs."""
+        return self._backend.rename_kerning_group(pair_side == "first", str(old_name), str(new_name))
+
+    def mergeKerningGroups(self, pair_side: str, source_name: str, target_name: str) -> dict[str, Any]:
+        """Merge `source_name` kerning group into `target_name` and migrate non-conflicting pairs."""
+        return self._backend.merge_kerning_groups(pair_side == "first", str(source_name), str(target_name))
+
+    def planKerningPairCleanup(self) -> dict[str, Any]:
+        """Preflight kerning-pair promotion and redundant-exception cleanup."""
+        return self._backend.plan_kerning_pair_cleanup()
+
+    def cleanUpKerningPairs(self) -> dict[str, Any]:
+        """Promote unambiguous glyph pairs to group pairs and remove redundant exceptions."""
+        return self._backend.apply_kerning_pair_cleanup()
+
     def getPluginSetting(self, plugin_id: str, setting_id: str) -> Any:
         """Read a font-stored plugin setting."""
         return self._backend.get_plugin_setting(str(plugin_id), str(setting_id))

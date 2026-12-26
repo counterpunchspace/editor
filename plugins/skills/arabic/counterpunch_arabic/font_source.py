@@ -92,6 +92,20 @@ def _split(name: str) -> tuple[str, str]:
     return name, ""
 
 
+def _parse_arabic_name(name: str) -> tuple[str, str, tuple[str, ...]]:
+    """Split an Arabic glyph name into `(root, pos_form, extra_suffixes)`."""
+    parts = name.split(".")
+    root = parts[0]
+    pos = ""
+    extra: list[str] = []
+    for part in parts[1:]:
+        if not pos and part in _FORM_SUFFIXES:
+            pos = part
+        else:
+            extra.append(part)
+    return root, pos, tuple(extra)
+
+
 def _load() -> dict[str, Any]:
     pkg = files("counterpunch_arabic")
     gz_path = pkg.joinpath("data/arabic.babelfont.gz")
@@ -125,6 +139,14 @@ class ArabicFontSource:
                 self.by_codepoint[int(codepoints[0])] = name
         self.ccmp = _ccmp_rules(font)
         self.forms = _form_rules(font)
+        self.left_group_by_name: dict[str, str] = {}
+        self.right_group_by_name: dict[str, str] = {}
+        for group_name, members in (font.get("second_kern_groups") or {}).items():
+            for member in members or []:
+                self.left_group_by_name[str(member)] = str(group_name)
+        for group_name, members in (font.get("first_kern_groups") or {}).items():
+            for member in members or []:
+                self.right_group_by_name[str(member)] = str(group_name)
         self.characters = self._characters()
         self.unencoded = self._unencoded()
         self.rlig = _RLIG
@@ -479,6 +501,154 @@ class ArabicFontSource:
                 entry["positions"] = positions
             unencoded[name] = entry
         return unencoded
+
+    def _skeleton_candidates(self, root: str) -> list[str]:
+        """Return `root` followed by its dotless/base skeleton candidates via `ccmp` and components."""
+        seen: list[str] = []
+        queue = [root]
+        while queue and len(seen) < 6:
+            cur = queue.pop(0)
+            if cur in seen:
+                continue
+            seen.append(cur)
+            ccmp_parts = self.ccmp.get(cur)
+            if ccmp_parts:
+                first_part = ccmp_parts[0].split(".")[0]
+                if first_part not in seen:
+                    queue.append(first_part)
+            comp_parts = self.components(cur)
+            if comp_parts:
+                first_comp = comp_parts[0].split(".")[0]
+                if first_comp not in seen:
+                    queue.append(first_comp)
+        return seen
+
+    def _resolve_root_for_kerning(
+        self,
+        root: str,
+        codepoints: list[int],
+        font_cp_by_name: dict[str, int],
+    ) -> str | None:
+        if (
+            root in self.glyphs
+            or root in self.left_group_by_name
+            or root in self.right_group_by_name
+        ):
+            return root
+        if codepoints:
+            by_cp = self.by_codepoint.get(int(codepoints[0]))
+            if by_cp:
+                return by_cp
+        cp = font_cp_by_name.get(root)
+        if cp is not None:
+            by_cp = self.by_codepoint.get(cp)
+            if by_cp:
+                return by_cp
+        if root.startswith("uni"):
+            by_tok = self.name_for_token(root)
+            if by_tok:
+                return by_tok
+        return None
+
+    def kerning_groups(
+        self, glyphs: list[dict[str, Any]]
+    ) -> dict[str, dict[str, str]]:
+        """Return canonical Arabic kerning groups read from `arabic.babelfont`.
+
+        Resolution order per glyph:
+        1. Exact glyph name in `arabic.babelfont`'s kerning groups (overrides inference).
+        2. Parse `(root, pos_form, extra_suffixes)` — covers positional forms,
+           contextual connections (`.fina.conn-high1-2`, `.init.conn-hah-1`,
+           `.medi.conn-high1-1`), and unknown user suffixes (Option A: `.swash`,
+           `.alt`, `.ss01`).
+        3. Apply the connection-type rule using the skeleton's groups in `arabic.babelfont`:
+           - `medi`: no left or right group (connects cursively on both sides).
+           - `fina`: left group only (`second_kern_groups`); no right group.
+           - `init`: right group only (`first_kern_groups`); no left group.
+           - `isol`: both left and right groups.
+        """
+        font_cp_by_name: dict[str, int] = {}
+        for glyph in glyphs:
+            gname = str(glyph.get("name") or "")
+            cps = glyph.get("codepoints") or []
+            if gname and cps:
+                font_cp_by_name[gname] = int(cps[0])
+
+        result: dict[str, dict[str, str]] = {}
+        for glyph in glyphs:
+            name = str(glyph.get("name") or "")
+            if not name or str(glyph.get("category") or "") == "Mark":
+                continue
+
+            # 1. Exact glyph match in `arabic.babelfont` wins over inference.
+            exact_left = self.left_group_by_name.get(name)
+            exact_right = self.right_group_by_name.get(name)
+            if exact_left is not None or exact_right is not None:
+                entry: dict[str, str] = {}
+                if exact_left:
+                    entry["left"] = exact_left
+                if exact_right:
+                    entry["right"] = exact_right
+                result[name] = entry
+                continue
+
+            # 2. Parse `(root, pos_form, extra_suffixes)`.
+            root, pos, _extra = _parse_arabic_name(name)
+            if pos == "medi":
+                continue
+
+            codepoints = [int(cp) for cp in (glyph.get("codepoints") or [])]
+            resolved_root = self._resolve_root_for_kerning(
+                root, codepoints, font_cp_by_name
+            )
+            if resolved_root is None:
+                continue
+
+            candidates = self._skeleton_candidates(resolved_root)
+            left: str | None = None
+            right: str | None = None
+
+            if pos == "fina":
+                for cand in candidates:
+                    left = self.left_group_by_name.get(
+                        f"{cand}.fina"
+                    ) or self.left_group_by_name.get(cand)
+                    if left:
+                        break
+                    for mapped in self.forms.get("fina", {}).get(cand) or []:
+                        left = self.left_group_by_name.get(mapped)
+                        if left:
+                            break
+                    if left:
+                        break
+            elif pos == "init":
+                for cand in candidates:
+                    right = self.right_group_by_name.get(f"{cand}.init")
+                    if right:
+                        break
+                    for mapped in self.forms.get("init", {}).get(cand) or []:
+                        right = self.right_group_by_name.get(mapped)
+                        if right:
+                            break
+                    if right:
+                        break
+            else:
+                for cand in candidates:
+                    if left is None:
+                        left = self.left_group_by_name.get(cand)
+                    if right is None:
+                        right = self.right_group_by_name.get(cand)
+                    if left and right:
+                        break
+
+            entry = {}
+            if left:
+                entry["left"] = left
+            if right:
+                entry["right"] = right
+            if entry:
+                result[name] = entry
+        return result
 
 
 def _substitution_rules(font: dict[str, Any], tag: str) -> dict[str, list[str]]:

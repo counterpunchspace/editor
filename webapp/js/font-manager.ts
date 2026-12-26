@@ -3677,6 +3677,9 @@ class FontManager {
                 prefixes: {},
                 features: []
             },
+            format_specific: {
+                'com.counterpunch.automatic-kerning-groups': true
+            },
             // No axes — a static font with no axes and one station means the
             // glyph rendering path uses the single station directly instead
             // of trying to interpolate between nonexistent stations.

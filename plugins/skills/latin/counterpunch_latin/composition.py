@@ -37,10 +37,13 @@ class LatinCompositionProvider:
         self._anchors = anchors
         self._standin: StandInFontSource | None = None
 
-    def drawings(self, names: list[str]) -> dict[str, Any]:
+    def _get_standin(self) -> StandInFontSource:
         if self._standin is None:
             self._standin = StandInFontSource("counterpunch_latin", "latin.babelfont")
-        return self._standin.drawings(names)
+        return self._standin
+
+    def drawings(self, names: list[str]) -> dict[str, Any]:
+        return self._get_standin().drawings(names)
 
     def recipe(self, codepoint: int, lookup: Lookup) -> dict[str, Any] | None:
         record = lookup(int(codepoint))
@@ -101,6 +104,9 @@ class LatinCompositionProvider:
                 }
             )
         return positioned
+
+    def kerning_groups(self, glyphs: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+        return self._get_standin().kerning_groups(glyphs)
 
 
 def _bbox(value: Any) -> tuple[float, float, float, float] | None:

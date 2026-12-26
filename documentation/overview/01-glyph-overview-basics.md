@@ -21,7 +21,7 @@ At the bottom of Overview, the property panel shows the selected glyph’s key s
 - **LKG** and **RKG** — left and right kerning groups
 - **Name** and **Unicode** — the glyph name and assigned character code
 
-When you select multiple glyphs at once, the panel shows all kerning groups used across the selection. Click **`+`** to assign a group to any selected glyphs that do not have one on that side yet.
+When you select multiple glyphs at once, the panel shows all kerning groups used across the selection. Automatic group chips display a **`sync`** icon when automatic kerning groups are enabled. Click **`+`** (or click a group chip when all selected glyphs are grouped, or right-click any chip) to open the inline kerning-group popover where you can assign, switch, inspect members, rename, remove, or reset to automatic.
 
 ## Adding languages and characters
 

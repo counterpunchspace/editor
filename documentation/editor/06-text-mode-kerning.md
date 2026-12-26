@@ -18,10 +18,12 @@ Switch to **text mode** (`T` or `Esc`) and click between two glyphs. The bottom 
 
 ## Glyph pairs vs. kerning groups
 
-To avoid kerning every accented letter separately (`A`, `Á`, `Ä`, `À`), put glyphs with matching side shapes into a **kerning group**:
+To avoid kerning every similar or accented letter separately (`O`, `C`, `G`, `Q`, or `A`, `Á`, `Ä`, `À`), put glyphs with matching side shapes into a **kerning group**:
 
-- Click the **`+`** chip on either side to add the glyph to a kerning group (each glyph can belong to one group per side; click **`×`** to remove it).
-- Counterpunch automatically picks an existing glyph-to-glyph or glyph-to-group exception if one exists, otherwise the group-to-group pair. Click any chip to switch between kerning the whole group or making a single-glyph exception.
+- **Automatic kerning groups:** New Counterpunch fonts turn automatic kerning groups on by default. Writing-script skills assign canonical groups to base letters (and infer groups for small caps, Arabic connections, and suffixed variants), and automatic composites inherit groups from their base glyphs. Automatic group chips show a **`sync`** icon and dashed border so you can tell them apart from manual edits. See [Kerning and kerning groups](../type-design/02-kerning.md) for the full guide.
+- **Inspecting and editing from the property panel:** Click **`+`** (or click a group chip in outline edit view or Overview, or right-click any group chip in text mode) to open the inline kerning-group popover. From there you can filter and switch to an existing group, create a new group, see all members, select them in Overview, rename the group across all pairs, remove the glyph from the group, or choose **Reset to automatic** after a manual override.
+- **Exceptions in text mode:** Counterpunch automatically picks an existing glyph-to-glyph or glyph-to-group exception if one exists, otherwise the group-to-group pair. Click any chip in text mode to switch between kerning the whole group or making a single-glyph exception.
+- **Existing fonts:** Imported `.glyphs`, `.ufo`, and `.designspace` fonts keep automatic kerning groups off so your existing groups are never changed on open. Turn them on via **Font → Convert to Counterpunch** (filling missing groups or replacing existing ones while migrating pairs) or via the **Automatic groups** switch in **Font → Kerning Editor…**.
 
 ## Adjusting values and shortcuts
 
@@ -35,8 +37,12 @@ You can type a number directly into the center field, or keep your eyes on the l
 
 Changes update live as you tap and commit automatically after a brief pause. Every other occurrence of that pair in your text updates right after compile.
 
-## Viewing all kerning pairs
+## Viewing and managing pairs and groups
 
-Open **Font → Kerning Editor…** to see every kerning pair in a spreadsheet table with columns for each station. If you open it from text mode, it automatically jumps to the pair under your cursor. You can edit values directly or delete a pair across all stations, with full undo support.
+Open **Font → Kerning Editor…** to inspect and edit both **Pairs** and **Groups**:
 
-Related: [Glyph editor](01-glyph-editor.md), [Sidebearing arithmetics](04-sidebearing-arithmetics.md), and [Keyboard shortcuts](../reference/keyboard-shortcuts.md).
+- **Pairs view:** A spreadsheet table with columns for each station. Opening it from text mode jumps straight to the pair under your cursor. Edit values directly or delete a pair across all stations, with full undo support.
+- **Groups view:** Browse all left (**LKG**) and right (**RKG**) kerning groups, inspect ungrouped glyphs, remove members, select a group’s members in Overview, rename groups (updating all LTR and RTL pairs), merge one group into another, or delete a group.
+- **Automatic groups & Clean up pairs:** Toggle **Automatic groups** on or off for the whole font, or click **Clean up pairs** to promote unambiguous direct glyph pairs into group pairs and remove redundant exceptions that already match their group value.
+
+Related: [Kerning and kerning groups](../type-design/02-kerning.md), [Glyph editor](01-glyph-editor.md), [Sidebearing arithmetics](04-sidebearing-arithmetics.md), and [Keyboard shortcuts](../reference/keyboard-shortcuts.md).

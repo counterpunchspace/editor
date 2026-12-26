@@ -377,11 +377,13 @@ export function collectNonGlyphChangeHints(
             hints.add('cache-neutral');
             continue;
         }
+        const pathKerningHint = kerningHintFromPath(path);
         const kerningEditType =
-            entry.compileEditType === 'kerning-value' ||
+            pathKerningHint ??
+            (entry.compileEditType === 'kerning-value' ||
             entry.compileEditType === 'kerning-groups'
                 ? entry.compileEditType
-                : kerningHintFromPath(path);
+                : null);
         let hasSpecializedHint = false;
         if (path === 'features' || path.startsWith('features.')) {
             hints.add('feature-code');

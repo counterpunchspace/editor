@@ -8,6 +8,7 @@
 pub mod doc_store;
 pub mod expand_strokes;
 pub mod inktrap;
+pub mod kerning_groups;
 pub mod pen;
 pub mod error {
 // Error types for `counterpunch-core`.

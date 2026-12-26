@@ -581,9 +581,23 @@ def drawn_tokens(characters: dict, unencoded: dict) -> set[str]:
 
 
 def main() -> None:
+    existing = (
+        json.loads(FONT_OUTPUT.read_text(encoding="utf-8"))
+        if FONT_OUTPUT.is_file()
+        else {}
+    )
     data = build(center_marks=False)
     fustat = json.loads(FUSTAT.read_text(encoding="utf-8"))
     font = FontBuilder(fustat, data).build()
+    glyph_names = {g["name"] for g in font.get("glyphs") or []}
+    for key in ("first_kern_groups", "second_kern_groups"):
+        prev = existing.get(key) or {}
+        if prev and not font.get(key):
+            kept = {
+                k: [m for m in members if m in glyph_names]
+                for k, members in prev.items()
+            }
+            font[key] = {k: v for k, v in kept.items() if v}
     FONT_OUTPUT.write_text(json.dumps(font, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     charset = {"leaves": data["leaves"]}
     OUTPUT.write_text(json.dumps(charset, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

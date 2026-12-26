@@ -244,6 +244,83 @@ for skill in builtins._cp_skills:
 json.dumps(found)`);
     }
 
+    /**
+     * Optional `kerning_groups(glyphs)` hook: each active skill returns
+     * canonical `{glyphName: {left?, right?}}` default kerning groups.
+     */
+    async kerningGroups(
+        glyphs: ReadonlyArray<{
+            name: string;
+            codepoints: readonly number[] | undefined;
+            category?: string;
+        }>
+    ): Promise<Record<string, { left?: string; right?: string }>> {
+        if (!glyphs.length) {
+            return {};
+        }
+        return this.runSkillPythonJson<
+            Record<string, { left?: string; right?: string }>
+        >(this.kerningGroupsPython(glyphs));
+    }
+
+    /**
+     * Synchronous skill kerning-group lookup for commit finalizers when Pyodide
+     * is already loaded. Returns `{}` if Pyodide is not yet initialized.
+     */
+    kerningGroupsSync(
+        glyphs: ReadonlyArray<{
+            name: string;
+            codepoints: readonly number[] | undefined;
+            category?: string;
+        }>
+    ): Record<string, { left?: string; right?: string }> {
+        if (!glyphs.length || !window.pyodide) {
+            return {};
+        }
+        try {
+            const result = runHostPython(`
+import json, builtins
+${ENSURE_SKILLS}
+${this.kerningGroupsPython(glyphs)}
+`);
+            return JSON.parse(String(result)) as Record<
+                string,
+                { left?: string; right?: string }
+            >;
+        } catch (error) {
+            console.warn('kerningGroupsSync failed', error);
+            return {};
+        }
+    }
+
+    private kerningGroupsPython(
+        glyphs: ReadonlyArray<{
+            name: string;
+            codepoints: readonly number[] | undefined;
+            category?: string;
+        }>
+    ): string {
+        return `
+glyphs = json.loads(${JSON.stringify(JSON.stringify(glyphs))})
+found = {}
+for skill in builtins._cp_skills:
+    fn = getattr(skill["provider"], "kerning_groups", None)
+    if not callable(fn):
+        continue
+    payload = fn(glyphs) or {}
+    if not isinstance(payload, dict):
+        continue
+    for key, value in payload.items():
+        if not isinstance(value, dict):
+            continue
+        entry = found.setdefault(key, {})
+        if "left" in value and value["left"] and "left" not in entry:
+            entry["left"] = str(value["left"])
+        if "right" in value and value["right"] and "right" not in entry:
+            entry["right"] = str(value["right"])
+json.dumps(found)`;
+    }
+
     glyphNameForCodepoint(codepoint: number): string | undefined {
         return glyphDataIndex.getGlyphDataForUnicode([codepoint])?.glyph_name;
     }

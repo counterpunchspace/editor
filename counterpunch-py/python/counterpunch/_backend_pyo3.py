@@ -70,6 +70,24 @@ class PyO3Backend:
     def set_kern_groups(self, is_first: bool, groups: dict[str, list[str]]) -> None:
         _core.set_kern_groups(self._handle, is_first, json.dumps(groups))
 
+    def counterpunch_manages_kerning_groups(self) -> bool:
+        return bool(_core.counterpunch_manages_kerning_groups(self._handle))
+
+    def set_counterpunch_manages_kerning_groups(self, enabled: bool) -> None:
+        _core.set_counterpunch_manages_kerning_groups(self._handle, bool(enabled))
+
+    def rename_kerning_group(self, is_first: bool, old_name: str, new_name: str) -> dict[str, Any]:
+        return json.loads(_core.rename_kerning_group(self._handle, bool(is_first), str(old_name), str(new_name)))
+
+    def merge_kerning_groups(self, is_first: bool, source_name: str, target_name: str) -> dict[str, Any]:
+        return json.loads(_core.merge_kerning_groups(self._handle, bool(is_first), str(source_name), str(target_name)))
+
+    def plan_kerning_pair_cleanup(self) -> dict[str, Any]:
+        return json.loads(_core.plan_kerning_pair_cleanup(self._handle))
+
+    def apply_kerning_pair_cleanup(self) -> dict[str, Any]:
+        return json.loads(_core.apply_kerning_pair_cleanup(self._handle))
+
     def find_glyph_by_codepoint(self, codepoint: int) -> str | None:
         return _core.find_glyph_by_codepoint(self._handle, int(codepoint))
 
