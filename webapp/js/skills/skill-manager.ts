@@ -14,6 +14,15 @@ import {
     type SkillSummary
 } from './skill-registry';
 
+export interface SkillKerningGlyphInput {
+    name: string;
+    codepoints: readonly number[] | undefined;
+    category?: string;
+    tabular?: boolean;
+    features?: readonly string[];
+    featureSource?: string;
+}
+
 const console = new Logger('Skills');
 
 function lookupRecord(codepoint: number): Record<string, unknown> | null {
@@ -246,20 +255,18 @@ json.dumps(found)`);
 
     /**
      * Optional `kerning_groups(glyphs)` hook: each active skill returns
-     * canonical `{glyphName: {left?, right?}}` default kerning groups.
+     * canonical `{glyphName: {left?, right?, exclude?}}` default kerning groups.
      */
     async kerningGroups(
-        glyphs: ReadonlyArray<{
-            name: string;
-            codepoints: readonly number[] | undefined;
-            category?: string;
-        }>
-    ): Promise<Record<string, { left?: string; right?: string }>> {
+        glyphs: ReadonlyArray<SkillKerningGlyphInput>
+    ): Promise<
+        Record<string, { left?: string; right?: string; exclude?: boolean }>
+    > {
         if (!glyphs.length) {
             return {};
         }
         return this.runSkillPythonJson<
-            Record<string, { left?: string; right?: string }>
+            Record<string, { left?: string; right?: string; exclude?: boolean }>
         >(this.kerningGroupsPython(glyphs));
     }
 
@@ -268,12 +275,8 @@ json.dumps(found)`);
      * is already loaded. Returns `{}` if Pyodide is not yet initialized.
      */
     kerningGroupsSync(
-        glyphs: ReadonlyArray<{
-            name: string;
-            codepoints: readonly number[] | undefined;
-            category?: string;
-        }>
-    ): Record<string, { left?: string; right?: string }> {
+        glyphs: ReadonlyArray<SkillKerningGlyphInput>
+    ): Record<string, { left?: string; right?: string; exclude?: boolean }> {
         if (!glyphs.length || !window.pyodide) {
             return {};
         }
@@ -285,7 +288,7 @@ ${this.kerningGroupsPython(glyphs)}
 `);
             return JSON.parse(String(result)) as Record<
                 string,
-                { left?: string; right?: string }
+                { left?: string; right?: string; exclude?: boolean }
             >;
         } catch (error) {
             console.warn('kerningGroupsSync failed', error);
@@ -294,11 +297,7 @@ ${this.kerningGroupsPython(glyphs)}
     }
 
     private kerningGroupsPython(
-        glyphs: ReadonlyArray<{
-            name: string;
-            codepoints: readonly number[] | undefined;
-            category?: string;
-        }>
+        glyphs: ReadonlyArray<SkillKerningGlyphInput>
     ): string {
         return `
 glyphs = json.loads(${JSON.stringify(JSON.stringify(glyphs))})
@@ -314,6 +313,13 @@ for skill in builtins._cp_skills:
         if not isinstance(value, dict):
             continue
         entry = found.setdefault(key, {})
+        if value.get("exclude") is True:
+            entry["exclude"] = True
+            entry.pop("left", None)
+            entry.pop("right", None)
+            continue
+        if entry.get("exclude") is True:
+            continue
         if "left" in value and value["left"] and "left" not in entry:
             entry["left"] = str(value["left"])
         if "right" in value and value["right"] and "right" not in entry:

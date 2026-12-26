@@ -8,6 +8,14 @@ from importlib.resources import files
 from typing import Any
 
 _FORM_SUFFIXES = ("init", "medi", "fina")
+_TABULAR_SUFFIXES = frozenset({"tf", "tosf", "tnum", "tlf", "tab"})
+_MINI_OR_MIRROR_FEATURES = frozenset(
+    {"sups", "subs", "sinf", "numr", "dnom", "ordn", "rtlm"}
+)
+_MINI_OR_MIRROR_SUFFIXES = frozenset(
+    {"sups", "sup", "subs", "sub", "sinf", "numr", "num", "dnom", "den", "ordn", "rtlm"}
+)
+_CASE_SUFFIXES = frozenset({"case", "cap", "uc"})
 _RLIG = [
     {
         "inputs": ["uni0644.init", "uni0627.fina"],
@@ -574,26 +582,57 @@ class ArabicFontSource:
             if gname and cps:
                 font_cp_by_name[gname] = int(cps[0])
 
-        result: dict[str, dict[str, str]] = {}
+        result: dict[str, dict[str, Any]] = {}
         for glyph in glyphs:
             name = str(glyph.get("name") or "")
             if not name or str(glyph.get("category") or "") == "Mark":
                 continue
 
-            # 1. Exact glyph match in `arabic.babelfont` wins over inference.
-            exact_left = self.left_group_by_name.get(name)
-            exact_right = self.right_group_by_name.get(name)
-            if exact_left is not None or exact_right is not None:
-                entry: dict[str, str] = {}
-                if exact_left:
-                    entry["left"] = exact_left
-                if exact_right:
-                    entry["right"] = exact_right
-                result[name] = entry
+            feat_set = {str(t) for t in (glyph.get("features") or []) if t}
+            feature_source = str(glyph.get("featureSource") or "")
+            suffix_set = set(name.split(".")[1:])
+
+            # Tabular glyphs must never be kerned; emit `exclude: True` so `ReplaceAll`
+            # explicitly ungroups them. Mini-scale/mirrored glyphs are simply omitted.
+            if (
+                glyph.get("tabular") is True
+                or "tnum" in feat_set
+                or bool(suffix_set & _TABULAR_SUFFIXES)
+            ):
+                result[name] = {"exclude": True}
+                continue
+            if (
+                bool(feat_set & _MINI_OR_MIRROR_FEATURES)
+                or bool(suffix_set & _MINI_OR_MIRROR_SUFFIXES)
+                or name.endswith("superior")
+                or name.endswith("inferior")
+            ):
                 continue
 
-            # 2. Parse `(root, pos_form, extra_suffixes)`.
+            is_case = "case" in feat_set or bool(suffix_set & _CASE_SUFFIXES)
+
+            # 1. Exact glyph match in `arabic.babelfont` wins over inference (unless `.case` shifts namespace).
+            if not is_case:
+                exact_left = self.left_group_by_name.get(name)
+                exact_right = self.right_group_by_name.get(name)
+                if exact_left is not None or exact_right is not None:
+                    entry: dict[str, str] = {}
+                    if exact_left:
+                        entry["left"] = exact_left
+                    if exact_right:
+                        entry["right"] = exact_right
+                    result[name] = entry
+                    continue
+
+            # 2. Parse `(root, pos_form, extra_suffixes)`, falling back to OT feature tags.
             root, pos, _extra = _parse_arabic_name(name)
+            if not pos:
+                if "medi" in feat_set:
+                    pos = "medi"
+                elif "fina" in feat_set:
+                    pos = "fina"
+                elif "init" in feat_set:
+                    pos = "init"
             if pos == "medi":
                 continue
 
@@ -601,6 +640,11 @@ class ArabicFontSource:
             resolved_root = self._resolve_root_for_kerning(
                 root, codepoints, font_cp_by_name
             )
+            if resolved_root is None and feature_source:
+                src_root = feature_source.split(".", 1)[0]
+                resolved_root = self._resolve_root_for_kerning(
+                    src_root, [], font_cp_by_name
+                )
             if resolved_root is None:
                 continue
 
@@ -643,9 +687,9 @@ class ArabicFontSource:
 
             entry = {}
             if left:
-                entry["left"] = left
+                entry["left"] = f"{left}.case" if is_case else left
             if right:
-                entry["right"] = right
+                entry["right"] = f"{right}.case" if is_case else right
             if entry:
                 result[name] = entry
         return result

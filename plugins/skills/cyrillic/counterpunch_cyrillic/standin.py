@@ -8,6 +8,20 @@ import unicodedata
 from importlib.resources import files
 from typing import Any
 
+_TABULAR_SUFFIXES = frozenset({"tf", "tosf", "tnum", "tlf", "tab"})
+_MINI_OR_MIRROR_FEATURES = frozenset(
+    {"sups", "subs", "sinf", "numr", "dnom", "ordn", "rtlm"}
+)
+_MINI_OR_MIRROR_SUFFIXES = frozenset(
+    {"sups", "sup", "subs", "sub", "sinf", "numr", "num", "dnom", "den", "ordn", "rtlm"}
+)
+_SC_FEATURES = frozenset({"smcp", "c2sc"})
+_SC_SUFFIXES = frozenset({"sc", "smcp", "c2sc"})
+_PC_FEATURES = frozenset({"pcap", "c2pc"})
+_PC_SUFFIXES = frozenset({"pc", "pcap", "c2pc"})
+_CASE_SUFFIXES = frozenset({"case", "cap", "uc"})
+_OSF_SUFFIXES = frozenset({"osf", "onum"})
+
 # Common Glyphs/AGL base-name fallbacks for unencoded `.sc` / `.smcp` and suffixed variants.
 _GLYPH_NAME_TO_CHAR: dict[str, str] = {
     "ae": "æ",
@@ -144,6 +158,13 @@ class StandInFontSource:
     def _groups_for_name(
         self, name: str, font_cp_by_name: dict[str, int]
     ) -> tuple[str | None, str | None]:
+        # Prefer the user font's own codepoint for `name` first (e.g. Glyphs `hyphen` = U+002D
+        # vs Unicode `hyphen` = U+2010).
+        cp = font_cp_by_name.get(name)
+        if cp is not None:
+            left, right = self._groups_for_codepoint(cp)
+            if left is not None or right is not None:
+                return left, right
         resolved = self._resolve_name(name)
         if resolved is not None:
             left = self.left_group_by_name.get(resolved)
@@ -153,9 +174,6 @@ class StandInFontSource:
             cps = self.glyphs.get(resolved, {}).get("codepoints") or []
             if cps:
                 return self._groups_for_codepoint(int(cps[0]))
-        cp = font_cp_by_name.get(name)
-        if cp is not None:
-            return self._groups_for_codepoint(cp)
         return None, None
 
     def _codepoint_for_root(
@@ -186,11 +204,18 @@ class StandInFontSource:
     ) -> dict[str, dict[str, str]]:
         """Return canonical kerning groups read from the skill's `.babelfont`.
 
-        Resolution order per glyph:
-        1. Small caps (`.sc` / `.smcp`): uppercase base groups with `.sc` suffix.
-        2. Exact glyph name in `.babelfont` (with script-tag alias support).
-        3. Unicode codepoint in `.babelfont` (with NFD decomposition fallback).
-        4. Suffix-stripped base inference (Option A: e.g. `A.ss01`, `a.alt`, `Ograve.locl`).
+        Prefers OpenType feature roles (`tabular`, `features`, `featureSource`)
+        extracted from the font's feature code, with glyph-name suffixes as
+        fallback. Precedence per glyph:
+        1. Marks, tabular glyphs (`tnum` / `.tf` / `.tosf`), and mini-scale or
+           mirrored glyphs (`sups`, `subs`, `numr`, `dnom`, `ordn`, `rtlm`)
+           stay ungrouped.
+        2. Dedicated namespaces (`smcp`/`c2sc` -> `.sc`, `pcap`/`c2pc` -> `.pc`,
+           `case` -> `.case`, `onum`/`.osf` -> `.osf`, `titl` -> `.titl`).
+        3. Exact glyph name in `.babelfont` (with script-tag alias support).
+        4. Unicode codepoint in `.babelfont` (with NFD decomposition fallback).
+        5. Option A suffix / `featureSource` base inference (`A.ss01`, `a.alt`,
+           `Ograve.locl`, `zero.zero`).
         """
         font_cp_by_name: dict[str, int] = {}
         for glyph in glyphs:
@@ -199,42 +224,104 @@ class StandInFontSource:
             if gname and cps:
                 font_cp_by_name[gname] = int(cps[0])
 
-        result: dict[str, dict[str, str]] = {}
+        result: dict[str, dict[str, Any]] = {}
         for glyph in glyphs:
             name = str(glyph.get("name") or "")
             if not name or str(glyph.get("category") or "") == "Mark":
                 continue
+
+            feat_set = {str(t) for t in (glyph.get("features") or []) if t}
+            feature_source = str(glyph.get("featureSource") or "")
             codepoints = glyph.get("codepoints") or []
             parts = name.split(".")
             root = parts[0]
             suffixes = parts[1:]
+            suffix_set = set(suffixes)
+
+            # 1a. Tabular glyphs must never be kerned (wins over `.zero`, `.case`, etc.).
+            # Emit `{"exclude": True}` so `ReplaceAll` explicitly removes any existing group.
+            if (
+                glyph.get("tabular") is True
+                or "tnum" in feat_set
+                or bool(suffix_set & _TABULAR_SUFFIXES)
+            ):
+                result[name] = {"exclude": True}
+                continue
+
+            # 1b. Mini-scale & mirrored glyphs must never inherit full-size groups.
+            if (
+                bool(feat_set & _MINI_OR_MIRROR_FEATURES)
+                or bool(suffix_set & _MINI_OR_MIRROR_SUFFIXES)
+                or name.endswith("superior")
+                or name.endswith("inferior")
+            ):
+                continue
+
+            base_candidates: list[str] = []
+            if feature_source:
+                src_root = feature_source.split(".", 1)[0]
+                if src_root:
+                    base_candidates.append(src_root)
+            if root and root not in base_candidates:
+                base_candidates.append(root)
+
+            def _resolve_upper_namespace(tag: str) -> tuple[str | None, str | None]:
+                for cand in base_candidates:
+                    base_cp = self._codepoint_for_root(cand, font_cp_by_name)
+                    if base_cp is None:
+                        continue
+                    upper = chr(base_cp).upper()
+                    if len(upper) != 1:
+                        continue
+                    u_left, u_right = self._groups_for_codepoint(ord(upper))
+                    if u_left or u_right:
+                        return (
+                            f"{u_left}.{tag}" if u_left else None,
+                            f"{u_right}.{tag}" if u_right else None,
+                        )
+                return None, None
+
+            def _resolve_base_namespace(tag: str) -> tuple[str | None, str | None]:
+                for cand in base_candidates:
+                    b_left, b_right = self._groups_for_name(cand, font_cp_by_name)
+                    if b_left or b_right:
+                        return (
+                            f"{b_left}.{tag}" if b_left else None,
+                            f"{b_right}.{tag}" if b_right else None,
+                        )
+                return None, None
 
             left: str | None = None
             right: str | None = None
 
-            # 1. Small caps (`.sc` / `.smcp`) get dedicated `.sc` groups from uppercase base.
-            if any(s in ("sc", "smcp") for s in suffixes):
-                base_cp = self._codepoint_for_root(root, font_cp_by_name)
-                if base_cp is not None:
-                    upper = chr(base_cp).upper()
-                    if len(upper) == 1:
-                        u_left, u_right = self._groups_for_codepoint(ord(upper))
-                        left = f"{u_left}.sc" if u_left else None
-                        right = f"{u_right}.sc" if u_right else None
+            # 2. Dedicated namespaces (feature code first, suffix fallback).
+            if bool(feat_set & _SC_FEATURES) or bool(suffix_set & _SC_SUFFIXES):
+                left, right = _resolve_upper_namespace("sc")
+            elif bool(feat_set & _PC_FEATURES) or bool(suffix_set & _PC_SUFFIXES):
+                left, right = _resolve_upper_namespace("pc")
+            elif "case" in feat_set or bool(suffix_set & _CASE_SUFFIXES):
+                left, right = _resolve_base_namespace("case")
+            elif "onum" in feat_set or bool(suffix_set & _OSF_SUFFIXES):
+                left, right = _resolve_base_namespace("osf")
+            elif "titl" in feat_set or "titl" in suffix_set:
+                left, right = _resolve_base_namespace("titl")
             else:
-                # 2. Exact match in `.babelfont` (overrides inference).
+                # 3. Exact match in `.babelfont` (overrides inference).
                 resolved = self._resolve_name(name)
                 if resolved is not None:
                     left = self.left_group_by_name.get(resolved)
                     right = self.right_group_by_name.get(resolved)
 
-                # 3. Codepoint lookup (+ NFD fallback).
+                # 4. Codepoint lookup (+ NFD fallback).
                 if left is None and right is None and codepoints:
                     left, right = self._groups_for_codepoint(int(codepoints[0]))
 
-                # 4. Option A suffix inference (e.g. `A.ss01`, `a.alt`, `O.locl`).
-                if left is None and right is None and suffixes:
-                    left, right = self._groups_for_name(root, font_cp_by_name)
+                # 5. Option A suffix / `featureSource` inference.
+                if left is None and right is None and (suffixes or feature_source):
+                    for cand in base_candidates:
+                        left, right = self._groups_for_name(cand, font_cp_by_name)
+                        if left is not None or right is not None:
+                            break
 
             entry: dict[str, str] = {}
             if left:

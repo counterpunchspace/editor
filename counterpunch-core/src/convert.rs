@@ -164,6 +164,8 @@ pub struct ConvertToCounterpunchResult {
     pub composite_glyph_count: usize,
     pub kerning_group_change_count: usize,
     pub migrated_kerning_pair_count: usize,
+    pub preserved_kerning_exception_count: usize,
+    pub excluded_tabular_kerning_count: usize,
     pub enabled_managed_kerning_groups: bool,
     pub removed_feature_count: usize,
     pub kept_feature_count: usize,
@@ -1694,6 +1696,14 @@ pub fn convert_to_counterpunch(
         );
         result.kerning_group_change_count = plan.changes.len();
         result.migrated_kerning_pair_count = plan.migrated_pair_count;
+        result.preserved_kerning_exception_count = plan.preserved_exception_count;
+        result.excluded_tabular_kerning_count = plan
+            .changes
+            .iter()
+            .filter(|c| c.source == "exclude:tabular")
+            .map(|c| c.glyph.as_str())
+            .collect::<HashSet<_>>()
+            .len();
         result.enabled_managed_kerning_groups = !was_managed;
     }
 
@@ -1848,6 +1858,7 @@ mod tests {
             SkillKerningGroupHint {
                 left: Some(SmolStr::new("A")),
                 right: Some(SmolStr::new("A")),
+                exclude: false,
             },
         );
 

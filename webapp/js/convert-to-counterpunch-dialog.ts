@@ -40,8 +40,12 @@ import {
 } from './rust-doc-store';
 import type { SyntheticChangeOperation } from './python-post-execution';
 import { featureGeneratorEngine } from './skills/feature-generator-engine';
+import { extractKerningFeatureRoles } from './skills/feature-code-reader';
 import type { KerningGroupAutoMode } from './skills/managed-kerning-groups';
-import { skillManager } from './skills/skill-manager';
+import {
+    skillManager,
+    type SkillKerningGlyphInput
+} from './skills/skill-manager';
 
 const console = new Logger('ConvertToCounterpunch');
 
@@ -51,6 +55,8 @@ export interface ConvertSummary {
     compositeCount?: number;
     kerningGroupChangeCount?: number;
     migratedKerningPairCount?: number;
+    preservedKerningExceptionCount?: number;
+    excludedTabularKerningCount?: number;
     enabledManagedKerningGroups?: boolean;
     replacedFeatureCount?: number;
 }
@@ -76,14 +82,34 @@ export function formatConvertToCounterpunchSummary(
     if (summary.kerningGroupChangeCount !== undefined) {
         const changes = summary.kerningGroupChangeCount;
         const migrated = summary.migratedKerningPairCount ?? 0;
+        const exceptions = summary.preservedKerningExceptionCount ?? 0;
+        const ungroupedTabular = summary.excludedTabularKerningCount ?? 0;
         if (changes > 0) {
             const groupWord = changes === 1 ? 'assignment' : 'assignments';
-            const pairPart =
-                migrated > 0
-                    ? ` and migrated ${migrated} kerning ${migrated === 1 ? 'pair' : 'pairs'}`
-                    : '';
+            const details: string[] = [];
+            if (migrated > 0) {
+                details.push(
+                    `migrated ${migrated} kerning ${migrated === 1 ? 'pair' : 'pairs'}`
+                );
+            }
+            if (exceptions > 0) {
+                details.push(
+                    `preserved ${exceptions} conflict ${exceptions === 1 ? 'exception' : 'exceptions'}`
+                );
+            }
+            if (ungroupedTabular > 0) {
+                details.push(
+                    `ungrouped ${ungroupedTabular} tabular ${ungroupedTabular === 1 ? 'glyph' : 'glyphs'}`
+                );
+            }
+            const detailText =
+                details.length === 0
+                    ? ''
+                    : details.length === 1
+                      ? ` and ${details[0]}`
+                      : `, ${details.slice(0, -1).join(', ')}, and ${details[details.length - 1]}`;
             parts.push(
-                `Updated ${changes} kerning group ${groupWord}${pairPart}.`
+                `Updated ${changes} kerning group ${groupWord}${detailText}.`
             );
         } else if (summary.enabledManagedKerningGroups) {
             parts.push('Enabled automatic kerning groups.');
@@ -274,6 +300,10 @@ function buildConvertSummary(
     if (selected.has('kerningGroups')) {
         summary.kerningGroupChangeCount = result.kerningGroupChangeCount;
         summary.migratedKerningPairCount = result.migratedKerningPairCount;
+        summary.preservedKerningExceptionCount =
+            result.preservedKerningExceptionCount ?? 0;
+        summary.excludedTabularKerningCount =
+            result.excludedTabularKerningCount ?? 0;
         summary.enabledManagedKerningGroups =
             result.enabledManagedKerningGroups;
     }
@@ -332,6 +362,7 @@ async function prepareSessionSkillCache(
 
 async function runSpeculativeConversion(
     liveHandle: number,
+    liveFont: NonNullable<typeof window.currentFontModel>,
     selected: Set<OptionId>,
     kerningGroupsMode: KerningGroupAutoMode,
     cache: SessionSkillCache
@@ -346,13 +377,44 @@ async function runSpeculativeConversion(
             kerningHints = cached;
         } else {
             const rows = runRustGlyphFeatureSnapshot(liveHandle) ?? [];
-            const inputs = rows.map((r) => ({
-                name: willRename
+            const rawHints = liveFont.getPluginSetting?.(
+                'space.counterpunch.languages',
+                'standin_hints'
+            );
+            const defaultZeroHint =
+                rawHints &&
+                typeof rawHints === 'object' &&
+                !Array.isArray(rawHints) &&
+                typeof (rawHints as Record<string, unknown>).zero === 'string'
+                    ? ((rawHints as Record<string, unknown>).zero as string)
+                    : null;
+            // Read OpenType feature roles from the PRE-conversion features so
+            // non-standard names (e.g. `capHyphen`, `zero.tnum`, un-suffixed
+            // tabular `0–9`) are classified before automatic feature takeover.
+            const rolesByOldName = extractKerningFeatureRoles(
+                liveFont.features,
+                { defaultZeroHint }
+            );
+            const inputs: SkillKerningGlyphInput[] = rows.map((r) => {
+                const name = willRename
                     ? (cache.plannedRenamesMap.get(r.name) ?? r.name)
-                    : r.name,
-                codepoints: r.codepoints,
-                category: r.category
-            }));
+                    : r.name;
+                const role = rolesByOldName.get(r.name);
+                const item: SkillKerningGlyphInput = {
+                    name,
+                    codepoints: r.codepoints,
+                    category: r.category
+                };
+                if (role?.tabular) item.tabular = true;
+                if (role?.features?.length) item.features = role.features;
+                if (role?.featureSource) {
+                    item.featureSource = willRename
+                        ? (cache.plannedRenamesMap.get(role.featureSource) ??
+                          role.featureSource)
+                        : role.featureSource;
+                }
+                return item;
+            });
             kerningHints = await skillManager
                 .kerningGroups(inputs)
                 .catch(() => ({}));
@@ -785,6 +847,7 @@ export function openConvertToCounterpunchDialog(): void {
                 }
                 const preview = await runSpeculativeConversion(
                     liveHandle,
+                    fontBefore,
                     chosen,
                     kgMode,
                     skillCache
@@ -800,9 +863,24 @@ export function openConvertToCounterpunchDialog(): void {
                 }
                 releaseActivePreview();
                 activePreview = preview;
-                subtitleEl.textContent = formatFontDiffBriefSummary(
-                    preview.diff
-                );
+                const subtitleNotes: string[] = [
+                    formatFontDiffBriefSummary(preview.diff)
+                ];
+                const preservedExceptions =
+                    preview.result.preservedKerningExceptionCount ?? 0;
+                if (preservedExceptions > 0) {
+                    subtitleNotes.push(
+                        `${preservedExceptions} conflict ${preservedExceptions === 1 ? 'exception' : 'exceptions'} preserved`
+                    );
+                }
+                const ungroupedTabular =
+                    preview.result.excludedTabularKerningCount ?? 0;
+                if (ungroupedTabular > 0) {
+                    subtitleNotes.push(
+                        `${ungroupedTabular} tabular ${ungroupedTabular === 1 ? 'glyph' : 'glyphs'} ungrouped`
+                    );
+                }
+                subtitleEl.textContent = subtitleNotes.join(' · ');
                 mountFontDiffView(diffHost, {
                     diff: preview.diff,
                     initialCategory: activeCategory,

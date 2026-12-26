@@ -17,7 +17,8 @@ import {
 } from '../rust-doc-store';
 import type { TransactionBufferedOperation } from '../patch-sync-engine';
 import { ccmpShellNames } from './ccmp-shells';
-import { skillManager } from './skill-manager';
+import { extractKerningFeatureRoles } from './feature-code-reader';
+import { skillManager, type SkillKerningGlyphInput } from './skill-manager';
 
 const SKIP_LABELS =
     /^(Load font|Open font|Import font|Reload source|Convert to Counterpunch)\b/;
@@ -38,28 +39,38 @@ export interface FontKerningGroupPreflight {
     skipGlyphs: Set<string>;
 }
 
-function collectGlyphInputs(
+function readDefaultZeroHint(font: Font): string | null {
+    const raw = font.getPluginSetting?.(
+        'space.counterpunch.languages',
+        'standin_hints'
+    );
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const zero = (raw as Record<string, unknown>).zero;
+    return typeof zero === 'string' ? zero : null;
+}
+
+export function collectSkillKerningGlyphInputs(
     font: Font,
     onlyGlyphNames?: ReadonlySet<string> | null
-): Array<{
-    name: string;
-    codepoints: readonly number[] | undefined;
-    category?: string;
-}> {
-    const inputs: Array<{
-        name: string;
-        codepoints: readonly number[] | undefined;
-        category?: string;
-    }> = [];
+): SkillKerningGlyphInput[] {
+    const rolesByGlyph = extractKerningFeatureRoles(font.features, {
+        defaultZeroHint: readDefaultZeroHint(font)
+    });
+    const inputs: SkillKerningGlyphInput[] = [];
     for (const glyph of font.glyphs || []) {
         if (!glyph?.name) continue;
         if (onlyGlyphNames && !onlyGlyphNames.has(glyph.name)) continue;
-        inputs.push({
+        const role = rolesByGlyph.get(glyph.name);
+        const item: SkillKerningGlyphInput = {
             name: glyph.name,
             codepoints: glyph.codepoints,
             category:
                 typeof glyph.category === 'string' ? glyph.category : undefined
-        });
+        };
+        if (role?.tabular) item.tabular = true;
+        if (role?.features?.length) item.features = role.features;
+        if (role?.featureSource) item.featureSource = role.featureSource;
+        inputs.push(item);
     }
     return inputs;
 }
@@ -244,7 +255,9 @@ export async function planAutomaticKerningGroupsForFont(
     const skillHints =
         options.cachedHints ??
         (await skillManager
-            .kerningGroups(collectGlyphInputs(font, options.onlyGlyphs))
+            .kerningGroups(
+                collectSkillKerningGlyphInputs(font, options.onlyGlyphs)
+            )
             .catch(() => ({})));
     const plan = font.planAutomaticKerningGroups(skillHints, {
         mode: options.mode ?? 'fill-missing',
@@ -291,35 +304,34 @@ export function inspectGlyphKerningGroupStatus(
     let expectedGroup: string | null = null;
     let autoLabel = 'Automatic from skill';
 
-    const hasAutoComposite = (glyph.drawings || []).some(
-        (d) => !d.is_background && d.isAutomaticAlignedDrawing()
+    const hints = skillManager.kerningGroupsSync(
+        collectSkillKerningGlyphInputs(font, new Set([glyph.name]))
     );
-    let resolvedComposite = false;
-    if (hasAutoComposite && font.docHandle > 0) {
-        const terminal = runRustResolveAutomaticKerningTerminal(
-            font.docHandle,
-            glyphName,
-            undefined,
-            glyphSide
+    const glyphHint = hints[glyph.name];
+    if (glyphHint?.exclude) {
+        expectedGroup = null;
+        autoLabel = 'Excluded (tabular)';
+    } else {
+        const hasAutoComposite = (glyph.drawings || []).some(
+            (d) => !d.is_background && d.isAutomaticAlignedDrawing()
         );
-        if (terminal && terminal !== glyphName) {
-            resolvedComposite = true;
-            expectedGroup = findGroupForGlyphInMap(groupMap, terminal);
-            autoLabel = `Automatic from “${terminal}”`;
-        }
-    }
-    if (!resolvedComposite) {
-        const hints = skillManager.kerningGroupsSync([
-            {
-                name: glyph.name,
-                codepoints: glyph.codepoints,
-                category:
-                    typeof glyph.category === 'string'
-                        ? glyph.category
-                        : undefined
+        let resolvedComposite = false;
+        if (hasAutoComposite && font.docHandle > 0) {
+            const terminal = runRustResolveAutomaticKerningTerminal(
+                font.docHandle,
+                glyphName,
+                undefined,
+                glyphSide
+            );
+            if (terminal && terminal !== glyphName) {
+                resolvedComposite = true;
+                expectedGroup = findGroupForGlyphInMap(groupMap, terminal);
+                autoLabel = `Automatic from “${terminal}”`;
             }
-        ]);
-        expectedGroup = normalizeHintGroup(hints[glyph.name]?.[glyphSide]);
+        }
+        if (!resolvedComposite) {
+            expectedGroup = normalizeHintGroup(glyphHint?.[glyphSide]);
+        }
     }
 
     if (currentGroup === expectedGroup) {
@@ -504,7 +516,7 @@ export function buildDerivedKerningGroupOperations(
 
     if (manages && addedOrUpdatedGlyphs.size > 0) {
         const hints = skillManager.kerningGroupsSync(
-            collectGlyphInputs(font, addedOrUpdatedGlyphs)
+            collectSkillKerningGlyphInputs(font, addedOrUpdatedGlyphs)
         );
         const plan = font.planAutomaticKerningGroups(hints, {
             mode: 'fill-missing',

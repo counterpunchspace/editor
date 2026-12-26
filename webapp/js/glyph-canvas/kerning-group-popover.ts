@@ -8,7 +8,10 @@ import type { Font } from '../babelfont-model';
 import { createBackdropTippyMenu } from '../tippy-utils';
 import { createEl as el } from '../ui/dom';
 import { skillManager } from '../skills/skill-manager';
-import { inspectGlyphKerningGroupStatus } from '../skills/managed-kerning-groups';
+import {
+    collectSkillKerningGlyphInputs,
+    inspectGlyphKerningGroupStatus
+} from '../skills/managed-kerning-groups';
 import {
     commitKerningGroupMembershipEdit,
     commitKerningGroupRename,
@@ -338,15 +341,10 @@ export function openKerningGroupPopover(
         resetBtn.type = 'button';
         resetBtn.addEventListener('click', () => {
             closeActiveKerningGroupPopover();
-            const glyphInputs = glyphNames
-                .map((name) => fontModel.findGlyph(name))
-                .filter((g): g is NonNullable<typeof g> => Boolean(g))
-                .map((g) => ({
-                    name: g.name,
-                    codepoints: g.codepoints,
-                    category:
-                        typeof g.category === 'string' ? g.category : undefined
-                }));
+            const glyphInputs = collectSkillKerningGlyphInputs(
+                fontModel,
+                new Set(glyphNames)
+            );
             const applyReset = (
                 hints: Record<string, { left?: string; right?: string }>
             ) => {

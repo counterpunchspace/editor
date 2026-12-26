@@ -18,9 +18,11 @@ import {
 } from '../js/glyph-canvas/kerning-group-widget';
 import {
     buildDerivedKerningGroupOperations,
+    collectSkillKerningGlyphInputs,
     inspectGlyphKerningGroupStatus,
     resetGlyphKerningGroupsToAuto
 } from '../js/skills/managed-kerning-groups';
+import { extractKerningFeatureRoles } from '../js/skills/feature-code-reader';
 import { collectNonGlyphChangeHints } from '../js/committed-change-policy';
 import { formatConvertToCounterpunchSummary } from '../js/convert-to-counterpunch-dialog';
 
@@ -634,5 +636,245 @@ describe('Managed kerning groups end-to-end', () => {
         ]);
         expect(hints).toContain('kerning-groups');
         expect(hints).toContain('kerning-value');
+    });
+
+    test('extractKerningFeatureRoles detects tabular, case, smallcap, and mini-scale roles from OpenType features before conversion', () => {
+        const features = {
+            classes: {},
+            prefixes: {},
+            features: [
+                [
+                    'pnum',
+                    {
+                        code: 'sub zero by zero.prop;\nsub one by one.prop;'
+                    }
+                ],
+                [
+                    'tnum',
+                    {
+                        code: 'sub zero.prop by zero;\nsub dollar by dollar.tab;'
+                    }
+                ],
+                [
+                    'zero',
+                    {
+                        code: 'sub zero by zero.slash;'
+                    }
+                ],
+                [
+                    'case',
+                    {
+                        code: 'sub hyphen by capHyphen;'
+                    }
+                ],
+                [
+                    'smcp',
+                    {
+                        code: 'sub c by cSmall;'
+                    }
+                ],
+                [
+                    'sups',
+                    {
+                        code: 'sub one by oneSuper;'
+                    }
+                ]
+            ]
+        };
+        const roles = extractKerningFeatureRoles(features);
+        // Un-suffixed default `zero`..`nine` proven tabular because `pnum` swaps them out & `tnum` targets `zero`
+        expect(roles.get('zero')?.tabular).toBe(true);
+        expect(roles.get('one')?.tabular).toBe(true);
+        expect(roles.get('zero.prop')?.tabular).toBeUndefined();
+        // Slashed zero of tabular `zero` inherits tabular=true
+        expect(roles.get('zero.slash')?.tabular).toBe(true);
+        // Arbitrary target of `tnum` marked tabular
+        expect(roles.get('dollar.tab')?.tabular).toBe(true);
+        // Unconventional `.case` / `.smcp` / `.sups` names carry feature tag + source glyph
+        expect(roles.get('capHyphen')).toEqual({
+            features: ['case'],
+            featureSource: 'hyphen'
+        });
+        expect(roles.get('cSmall')).toEqual({
+            features: ['smcp'],
+            featureSource: 'c'
+        });
+        expect(roles.get('oneSuper')).toEqual({
+            features: ['sups'],
+            featureSource: 'one'
+        });
+
+        // collectSkillKerningGlyphInputs forwards feature roles on font glyphs
+        const font = makeTestFont({
+            features,
+            glyphs: [
+                {
+                    name: 'zero',
+                    category: 'Base',
+                    codepoints: [48],
+                    exported: true,
+                    layers: []
+                },
+                {
+                    name: 'capHyphen',
+                    category: 'Base',
+                    codepoints: [],
+                    exported: true,
+                    layers: []
+                }
+            ]
+        });
+        const inputs = collectSkillKerningGlyphInputs(font);
+        const byName = Object.fromEntries(inputs.map((i) => [i.name, i]));
+        expect(byName.zero.tabular).toBe(true);
+        expect(byName.capHyphen.features).toEqual(['case']);
+        expect(byName.capHyphen.featureSource).toBe('hyphen');
+    });
+
+    test('replace-all copies split groups, preserves lossless merge conflict exceptions, keeps custom glyphs, and ungroups tabular glyphs', () => {
+        const font = makeTestFont({
+            glyphs: [
+                {
+                    name: 'O',
+                    category: 'Base',
+                    codepoints: [0x4f],
+                    exported: true,
+                    layers: []
+                },
+                {
+                    name: 'Oacute',
+                    category: 'Base',
+                    codepoints: [0xd3],
+                    exported: true,
+                    layers: []
+                },
+                {
+                    name: 'Q',
+                    category: 'Base',
+                    codepoints: [0x51],
+                    exported: true,
+                    layers: []
+                },
+                {
+                    name: 'J',
+                    category: 'Base',
+                    codepoints: [0x4a],
+                    exported: true,
+                    layers: []
+                },
+                {
+                    name: 'hyphen',
+                    category: 'Base',
+                    codepoints: [0x2d],
+                    exported: true,
+                    layers: []
+                },
+                {
+                    name: 'hyphen.case',
+                    category: 'Base',
+                    codepoints: [],
+                    exported: true,
+                    layers: []
+                },
+                {
+                    name: 'zero.tf',
+                    category: 'Base',
+                    codepoints: [],
+                    exported: true,
+                    layers: []
+                },
+                {
+                    name: 'ornament',
+                    category: 'Base',
+                    codepoints: [],
+                    exported: true,
+                    layers: []
+                }
+            ],
+            first_kern_groups: {
+                OldO: ['O', 'Oacute'],
+                OldQ: ['Q'],
+                hyphen: ['hyphen', 'hyphen.case'],
+                OldZero: ['zero.tf'],
+                CustomOrn: ['ornament']
+            },
+            second_kern_groups: {
+                J: ['J']
+            },
+            masters: [
+                {
+                    id: 'm1',
+                    name: 'Regular',
+                    location: { wght: 400 },
+                    kerning: {
+                        '@OldO:@J': -50,
+                        '@OldQ:@J': -10,
+                        '@hyphen:@J': -40
+                    },
+                    kerning_rtl: {}
+                }
+            ]
+        });
+
+        const hints = {
+            'O': { left: 'O', right: 'O' },
+            'Oacute': { left: 'O', right: 'O' },
+            'Q': { left: 'O', right: 'O' },
+            'J': { left: 'J', right: 'J' },
+            'hyphen': { left: 'hyphen', right: 'hyphen' },
+            'hyphen.case': { left: 'hyphen.case', right: 'hyphen.case' },
+            'zero.tf': { exclude: true }
+        };
+
+        // Fill-missing leaves zero.tf's existing OldZero group untouched
+        const fillPlan = font.planAutomaticKerningGroups(hints, {
+            mode: 'fill-missing'
+        });
+        expect(fillPlan.nextFirstGroups.OldZero).toEqual(['zero.tf']);
+
+        // Replace-all applies all 6 conduct rules
+        const plan = font.applyAutomaticKerningGroups(hints, {
+            mode: 'replace-all',
+            enableManaged: true
+        });
+        // Rule 1: split copies @hyphen:@J = -40 onto @hyphen.case:@J = -40
+        expect(font.first_kern_groups.hyphen).toEqual(['hyphen']);
+        expect(font.first_kern_groups['hyphen.case']).toEqual(['hyphen.case']);
+        expect(font.stations[0].kerning['@hyphen:@J']).toBe(-40);
+        expect(font.stations[0].kerning['@hyphen.case:@J']).toBe(-40);
+
+        // Rule 3: dominant @OldO (-50) wins @O:@J; minority Q (-10) preserved as exception
+        expect(font.first_kern_groups.O).toEqual(['O', 'Oacute', 'Q']);
+        expect(font.stations[0].kerning['@O:@J']).toBe(-50);
+        expect(font.stations[0].kerning['Q:@J']).toBe(-10);
+        expect(plan.preservedExceptionCount).toBe(1);
+
+        // Rule 4: custom glyph without hint keeps its existing group
+        expect(font.first_kern_groups.CustomOrn).toEqual(['ornament']);
+
+        // Rule 5: tabular glyph explicitly removed from kerning groups
+        expect(font.first_kern_groups.OldZero).toBeUndefined();
+        expect(
+            plan.changes.some(
+                (c) => c.glyph === 'zero.tf' && c.source === 'exclude:tabular'
+            )
+        ).toBe(true);
+
+        // Rule 6: emptied @OldO and @OldQ orphans pruned
+        expect(font.stations[0].kerning['@OldO:@J']).toBeUndefined();
+        expect(font.stations[0].kerning['@OldQ:@J']).toBeUndefined();
+    });
+
+    test('formatConvertToCounterpunchSummary reports preserved conflict exceptions and ungrouped tabular glyphs', () => {
+        expect(
+            formatConvertToCounterpunchSummary({
+                kerningGroupChangeCount: 6,
+                migratedKerningPairCount: 4,
+                preservedKerningExceptionCount: 2,
+                excludedTabularKerningCount: 10
+            })
+        ).toBe(
+            'Updated 6 kerning group assignments, migrated 4 kerning pairs, preserved 2 conflict exceptions, and ungrouped 10 tabular glyphs.'
+        );
     });
 });

@@ -66,6 +66,10 @@ pub struct SkillKerningGroupHint {
     pub left: Option<SmolStr>,
     #[serde(default)]
     pub right: Option<SmolStr>,
+    /// When `true` (e.g. tabular figures), the glyph must not belong to any kerning
+    /// group: never added in `FillMissing` and explicitly ungrouped in `ReplaceAll`.
+    #[serde(default)]
+    pub exclude: bool,
 }
 
 /// One planned or applied kerning-group change for preview/reporting.
@@ -86,6 +90,7 @@ pub struct KerningGroupPlan {
     pub changes: Vec<KerningGroupChangeRow>,
     pub kept_count: usize,
     pub migrated_pair_count: usize,
+    pub preserved_exception_count: usize,
     pub next_first_groups: IndexMap<SmolStr, Vec<SmolStr>>,
     pub next_second_groups: IndexMap<SmolStr, Vec<SmolStr>>,
     pub first_remaps: BTreeMap<String, String>,
@@ -176,6 +181,7 @@ pub struct PropagateKerningGroupsPatch {
 pub struct KerningPairReconcilePatch {
     pub migrated_pair_count: usize,
     pub removed_orphan_count: usize,
+    pub preserved_exception_count: usize,
     pub station_patches: Vec<StationKerningPatch>,
 }
 
@@ -493,14 +499,18 @@ fn is_skippable_glyph(glyph: &Glyph, skip_glyphs: &HashSet<SmolStr>) -> bool {
 
 #[derive(Debug, Default)]
 struct SideGroupTransition {
-    /// `old_group -> Vec<new_group>` for newly created groups whose members came
-    /// predominantly from `old_group` (strict majority among previously grouped members).
+    /// `old_group -> Vec<new_group>` for newly created groups receiving members from `old_group`.
     sources_for_new: BTreeMap<SmolStr, Vec<SmolStr>>,
     /// `old_group -> existing_target` for emptied groups migrated into an already-existing
     /// group when `migrate_emptied_into_existing` is true.
     emptied_targets: BTreeMap<SmolStr, SmolStr>,
     /// Groups that existed in `prev_groups` and are no longer present in `next_groups`.
     removed_groups: HashSet<SmolStr>,
+    /// `(old_group, target_group) -> moved_members` for weighted dominant-value voting
+    /// and lossless minority conflict-exception preservation.
+    moved_members_by_edge: BTreeMap<(SmolStr, SmolStr), Vec<SmolStr>>,
+    /// Whether conflicting minority values on merged groups are preserved as glyph exceptions.
+    preserve_merge_conflicts: bool,
 }
 
 impl SideGroupTransition {
@@ -519,7 +529,10 @@ fn analyze_side_group_transition(
     let Some(prev) = prev_groups else {
         return SideGroupTransition::default();
     };
-    let mut transition = SideGroupTransition::default();
+    let mut transition = SideGroupTransition {
+        preserve_merge_conflicts: migrate_emptied_into_existing,
+        ..Default::default()
+    };
 
     let mut old_by_glyph: HashMap<&str, &SmolStr> = HashMap::new();
     for (old_name, members) in prev {
@@ -534,7 +547,22 @@ fn analyze_side_group_transition(
         }
     }
 
-    // 1. Newly created groups inherit pairs from their predominant source group.
+    // Track exact moved members for every (old_group -> new_group) edge.
+    for (new_name, new_members) in next_groups {
+        for m in new_members {
+            if let Some(&old_name) = old_by_glyph.get(m.as_str()) {
+                if old_name != new_name {
+                    transition
+                        .moved_members_by_edge
+                        .entry((old_name.clone(), new_name.clone()))
+                        .or_default()
+                        .push(m.clone());
+                }
+            }
+        }
+    }
+
+    // 1. Newly created groups inherit pairs from their source group(s).
     for (new_name, new_members) in next_groups {
         if new_members.is_empty() || prev.contains_key(new_name) {
             continue;
@@ -550,7 +578,22 @@ fn analyze_side_group_transition(
         if from_old_total == 0 {
             continue;
         }
-        if let Some((&best_old, &best_count)) = counts.iter().max_by_key(|(_, c)| *c) {
+        if migrate_emptied_into_existing {
+            // In ReplaceAll / Reset mode, let every contributing old group participate
+            // so the dominant group wins the group pair and any conflicting minority
+            // group preserves its differing values as glyph exceptions.
+            for (&old_name, _) in &counts {
+                if old_name != new_name {
+                    let list = transition
+                        .sources_for_new
+                        .entry(old_name.clone())
+                        .or_default();
+                    if !list.contains(new_name) {
+                        list.push(new_name.clone());
+                    }
+                }
+            }
+        } else if let Some((&best_old, &best_count)) = counts.iter().max_by_key(|(_, c)| *c) {
             if best_count * 2 > from_old_total && best_old != new_name {
                 transition
                     .sources_for_new
@@ -616,17 +659,43 @@ fn expand_operand_transition(
     (keep, derived)
 }
 
+fn edge_weight_and_members<'a>(
+    orig_key: &SmolStr,
+    target_key: &SmolStr,
+    trans: &'a SideGroupTransition,
+) -> (usize, bool, Option<&'a [SmolStr]>) {
+    if orig_key == target_key {
+        return (1, true, None);
+    }
+    let Some(old_name) = orig_key.strip_prefix('@') else {
+        return (1, true, None);
+    };
+    let Some(new_name) = target_key.strip_prefix('@') else {
+        return (1, false, None);
+    };
+    if let Some(members) = trans
+        .moved_members_by_edge
+        .get(&(SmolStr::new(old_name), SmolStr::new(new_name)))
+    {
+        let has_rep = members.iter().any(|m| m.as_str() == new_name);
+        (members.len().max(1), has_rep, Some(members.as_slice()))
+    } else {
+        (1, false, None)
+    }
+}
+
 fn reconcile_kerning_table(
     table: &IndexMap<(SmolStr, SmolStr), i16>,
     l_trans: &SideGroupTransition,
     r_trans: &SideGroupTransition,
-) -> (IndexMap<(SmolStr, SmolStr), i16>, usize, usize) {
+) -> (IndexMap<(SmolStr, SmolStr), i16>, usize, usize, usize) {
     if l_trans.is_noop() && r_trans.is_noop() {
-        return (table.clone(), 0, 0);
+        return (table.clone(), 0, 0, 0);
     }
     let mut next: IndexMap<(SmolStr, SmolStr), i16> = IndexMap::new();
     let mut migrated = 0usize;
     let mut removed_orphans = 0usize;
+    let mut preserved_exceptions = 0usize;
 
     // Pass 1: preserve all surviving pairs so explicit existing pairs always win.
     for ((l, r), &val) in table {
@@ -637,16 +706,29 @@ fn reconcile_kerning_table(
         }
     }
 
-    // Pass 2: emit copied / migrated pairs for newly created or migrated groups
-    // into non-conflicting slots, and count pruned dead orphan pairs.
-    for ((l, r), &val) in table {
+    struct Proposal<'a> {
+        source_idx: usize,
+        val: i16,
+        weight: usize,
+        has_rep: bool,
+        orig_l: &'a SmolStr,
+        orig_r: &'a SmolStr,
+        moved_l: Option<&'a [SmolStr]>,
+        moved_r: Option<&'a [SmolStr]>,
+    }
+
+    // Pass 2: collect all candidate migrated/copied pairs grouped by target slot
+    // so dominant-weight contributors win the group pair and minority conflicts
+    // can be preserved losslessly as glyph exceptions.
+    let mut pair_survived = vec![false; table.len()];
+    let mut pair_migrated = vec![false; table.len()];
+    let mut proposals_by_slot: BTreeMap<(SmolStr, SmolStr), Vec<Proposal<'_>>> = BTreeMap::new();
+    for (source_idx, ((l, r), &val)) in table.iter().enumerate() {
         let (l_keep, l_derived) = expand_operand_transition(l, l_trans);
         let (r_keep, r_derived) = expand_operand_transition(r, r_trans);
         let survived = l_keep.is_some() && r_keep.is_some();
+        pair_survived[source_idx] = survived;
         if l_derived.is_empty() && r_derived.is_empty() {
-            if !survived {
-                removed_orphans += 1;
-            }
             continue;
         }
         let mut l_targets = Vec::with_capacity(1 + l_derived.len());
@@ -661,25 +743,94 @@ fn reconcile_kerning_table(
         }
         r_targets.extend(r_derived);
 
-        let mut produced_any = false;
         for nl in &l_targets {
+            let (lw, l_rep, moved_l) = edge_weight_and_members(l, nl, l_trans);
             for nr in &r_targets {
                 if nl == l && nr == r {
                     continue;
                 }
-                if !next.contains_key(&(nl.clone(), nr.clone())) {
-                    next.insert((nl.clone(), nr.clone()), val);
-                    migrated += 1;
-                    produced_any = true;
+                let (rw, r_rep, moved_r) = edge_weight_and_members(r, nr, r_trans);
+                proposals_by_slot
+                    .entry((nl.clone(), nr.clone()))
+                    .or_default()
+                    .push(Proposal {
+                        source_idx,
+                        val,
+                        weight: lw.saturating_mul(rw),
+                        has_rep: l_rep && r_rep,
+                        orig_l: l,
+                        orig_r: r,
+                        moved_l,
+                        moved_r,
+                    });
+            }
+        }
+    }
+
+    let preserve_conflicts = l_trans.preserve_merge_conflicts || r_trans.preserve_merge_conflicts;
+    let mut pending_exceptions: Vec<((SmolStr, SmolStr), i16)> = Vec::new();
+
+    for (slot, proposals) in proposals_by_slot {
+        let winning_val = if let Some(&existing) = next.get(&slot) {
+            existing
+        } else {
+            // Pick dominant proposal by largest member weight, then representative glyph match,
+            // then deterministic lexical order.
+            let best = proposals
+                .iter()
+                .max_by(|a, b| {
+                    a.weight
+                        .cmp(&b.weight)
+                        .then_with(|| a.has_rep.cmp(&b.has_rep))
+                        .then_with(|| b.orig_l.cmp(a.orig_l))
+                        .then_with(|| b.orig_r.cmp(a.orig_r))
+                })
+                .expect("non-empty proposals");
+            next.insert(slot.clone(), best.val);
+            pair_migrated[best.source_idx] = true;
+            migrated += 1;
+            best.val
+        };
+
+        if preserve_conflicts {
+            for prop in &proposals {
+                if prop.val == winning_val {
+                    continue;
+                }
+                let l_glyphs: Vec<SmolStr> = match prop.moved_l {
+                    Some(ms) if !ms.is_empty() => ms.to_vec(),
+                    _ => vec![slot.0.clone()],
+                };
+                let r_glyphs: Vec<SmolStr> = match prop.moved_r {
+                    Some(ms) if !ms.is_empty() => ms.to_vec(),
+                    _ => vec![slot.1.clone()],
+                };
+                for ex_l in &l_glyphs {
+                    for ex_r in &r_glyphs {
+                        if ex_l == &slot.0 && ex_r == &slot.1 {
+                            continue;
+                        }
+                        pending_exceptions.push(((ex_l.clone(), ex_r.clone()), prop.val));
+                    }
                 }
             }
         }
-        if !survived && !produced_any {
+    }
+
+    for (ex_key, ex_val) in pending_exceptions {
+        if !next.contains_key(&ex_key) {
+            next.insert(ex_key, ex_val);
+            preserved_exceptions += 1;
+        }
+    }
+
+    for idx in 0..table.len() {
+        if !pair_survived[idx] && !pair_migrated[idx] {
             removed_orphans += 1;
         }
     }
 
-    (next, migrated, removed_orphans)
+    (next, migrated, removed_orphans, preserved_exceptions)
 }
 
 /// Compute station kerning patches reconciling pairs between `(prev_first, prev_second)`
@@ -703,18 +854,20 @@ pub fn compute_reconcile_kerning_pairs_for_groups(
     let mut station_patches = Vec::new();
     let mut migrated_pair_count = 0usize;
     let mut removed_orphan_count = 0usize;
+    let mut preserved_exception_count = 0usize;
 
     for station in layer.stations() {
-        let (next_ltr, m_ltr, r_ltr) =
+        let (next_ltr, m_ltr, r_ltr, e_ltr) =
             reconcile_kerning_table(&station.kerning, &first_trans, &second_trans);
         // RTL uses second_kern_groups on first side, first_kern_groups on second side.
-        let (next_rtl, m_rtl, r_rtl) =
+        let (next_rtl, m_rtl, r_rtl, e_rtl) =
             reconcile_kerning_table(&station.kerning_rtl, &second_trans, &first_trans);
 
         let ltr_changed = next_ltr != station.kerning;
         let rtl_changed = next_rtl != station.kerning_rtl;
         migrated_pair_count += m_ltr + m_rtl;
         removed_orphan_count += r_ltr + r_rtl;
+        preserved_exception_count += e_ltr + e_rtl;
 
         if ltr_changed || rtl_changed {
             station_patches.push(StationKerningPatch {
@@ -736,6 +889,7 @@ pub fn compute_reconcile_kerning_pairs_for_groups(
     KerningPairReconcilePatch {
         migrated_pair_count,
         removed_orphan_count,
+        preserved_exception_count,
         station_patches,
     }
 }
@@ -759,12 +913,13 @@ pub fn compute_reconcile_kerning_pairs_for_group_changes(
 }
 
 /// Apply kerning-pair reconciliation in place on `layer`.
+/// Returns `(migrated_pair_count, removed_orphan_count, preserved_exception_count)`.
 pub fn reconcile_kerning_pairs_for_group_changes(
     layer: &mut FontLayer,
     prev_first: Option<&KerningGroupsMap>,
     prev_second: Option<&KerningGroupsMap>,
     migrate_emptied_into_existing: bool,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let first_trans = analyze_side_group_transition(
         prev_first,
         layer.first_kern_groups(),
@@ -776,28 +931,31 @@ pub fn reconcile_kerning_pairs_for_group_changes(
         migrate_emptied_into_existing,
     );
     if first_trans.is_noop() && second_trans.is_noop() {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let mut migrated_total = 0usize;
     let mut removed_total = 0usize;
+    let mut preserved_total = 0usize;
     for station in layer.stations_mut() {
-        let (next_ltr, m_ltr, r_ltr) =
+        let (next_ltr, m_ltr, r_ltr, e_ltr) =
             reconcile_kerning_table(&station.kerning, &first_trans, &second_trans);
         if next_ltr != station.kerning {
             station.kerning = next_ltr;
         }
         migrated_total += m_ltr;
         removed_total += r_ltr;
+        preserved_total += e_ltr;
 
-        let (next_rtl, m_rtl, r_rtl) =
+        let (next_rtl, m_rtl, r_rtl, e_rtl) =
             reconcile_kerning_table(&station.kerning_rtl, &second_trans, &first_trans);
         if next_rtl != station.kerning_rtl {
             station.kerning_rtl = next_rtl;
         }
         migrated_total += m_rtl;
         removed_total += r_rtl;
+        preserved_total += e_rtl;
     }
-    (migrated_total, removed_total)
+    (migrated_total, removed_total, preserved_total)
 }
 
 fn compute_group_remaps(
@@ -960,6 +1118,7 @@ pub fn plan_automatic_kerning_groups(
     // Pass 1: Non-composite glyphs receive skill-defined groups.
     for gname in &base_glyphs {
         let hint = skill_hints.get(gname);
+        let is_excluded = hint.is_some_and(|h| h.exclude);
         for &side in sides {
             let map = if side.is_first_group_map() {
                 &mut next_first
@@ -969,6 +1128,19 @@ pub fn plan_automatic_kerning_groups(
             let current = find_group_for_glyph(map, gname.as_str());
             if mode == KerningGroupAutoMode::FillMissing && current.is_some() {
                 kept_count += 1;
+                continue;
+            }
+            if is_excluded {
+                if mode == KerningGroupAutoMode::ReplaceAll && current.is_some() {
+                    set_glyph_group_in_map(map, gname, None);
+                    changes.push(KerningGroupChangeRow {
+                        glyph: gname.to_string(),
+                        side: side.as_str().to_string(),
+                        previous_group: current.map(|s| s.to_string()),
+                        next_group: None,
+                        source: "exclude:tabular".to_string(),
+                    });
+                }
                 continue;
             }
             let suggested = hint
@@ -1000,6 +1172,7 @@ pub fn plan_automatic_kerning_groups(
 
     // Pass 2: Automatic composites inherit from their resolved terminal bases.
     for gname in &composite_glyphs {
+        let is_excluded = skill_hints.get(gname).is_some_and(|h| h.exclude);
         for &side in sides {
             let current = {
                 let map = if side.is_first_group_map() {
@@ -1011,6 +1184,24 @@ pub fn plan_automatic_kerning_groups(
             };
             if mode == KerningGroupAutoMode::FillMissing && current.is_some() {
                 kept_count += 1;
+                continue;
+            }
+            if is_excluded {
+                if mode == KerningGroupAutoMode::ReplaceAll && current.is_some() {
+                    let map = if side.is_first_group_map() {
+                        &mut next_first
+                    } else {
+                        &mut next_second
+                    };
+                    set_glyph_group_in_map(map, gname, None);
+                    changes.push(KerningGroupChangeRow {
+                        glyph: gname.to_string(),
+                        side: side.as_str().to_string(),
+                        previous_group: current.map(|s| s.to_string()),
+                        next_group: None,
+                        source: "exclude:tabular".to_string(),
+                    });
+                }
                 continue;
             }
             let terminal = resolve_automatic_composite_terminal(layer, gname.as_str(), None, side);
@@ -1114,6 +1305,7 @@ pub fn plan_automatic_kerning_groups(
         changes,
         kept_count,
         migrated_pair_count: reconcile.migrated_pair_count,
+        preserved_exception_count: reconcile.preserved_exception_count,
         next_first_groups: next_first,
         next_second_groups: next_second,
         first_remaps,
@@ -1156,13 +1348,14 @@ pub fn apply_automatic_kerning_groups(
     }
 
     if first_changed || second_changed {
-        let (migrated, _) = reconcile_kerning_pairs_for_group_changes(
+        let (migrated, _, preserved) = reconcile_kerning_pairs_for_group_changes(
             layer,
             if first_changed { Some(&old_first) } else { None },
             if second_changed { Some(&old_second) } else { None },
             mode == KerningGroupAutoMode::ReplaceAll,
         );
         plan.migrated_pair_count = migrated;
+        plan.preserved_exception_count = preserved;
     }
 
     if !plan.changes.is_empty() {
@@ -2149,6 +2342,7 @@ mod tests {
             SkillKerningGroupHint {
                 left: Some(SmolStr::new("A")),
                 right: Some(SmolStr::new("A")),
+                exclude: false,
             },
         );
         hints.insert(
@@ -2156,6 +2350,7 @@ mod tests {
             SkillKerningGroupHint {
                 left: Some(SmolStr::new("V")),
                 right: Some(SmolStr::new("V")),
+                exclude: false,
             },
         );
 
@@ -2340,7 +2535,7 @@ mod tests {
             (SmolStr::new("OO"), vec![SmolStr::new("V")]),
             (SmolStr::new("A"), vec![SmolStr::new("A")]),
         ]);
-        let (migrated, removed) =
+        let (migrated, removed, _) =
             reconcile_kerning_pairs_for_group_changes(&mut layer, Some(&prev_first), None, true);
         assert_eq!(migrated, 2);
         assert_eq!(removed, 0);
@@ -2369,7 +2564,7 @@ mod tests {
             SmolStr::new("A"),
             vec![SmolStr::new("A"), SmolStr::new("V")],
         )]);
-        let (_, removed2) =
+        let (_, removed2, _) =
             reconcile_kerning_pairs_for_group_changes(&mut layer, Some(&prev_first2), None, true);
         assert_eq!(removed2, 2);
         assert!(
@@ -2387,11 +2582,82 @@ mod tests {
         // 3. Removing the last member of @A (all ungrouped) prunes dead @A orphans.
         let prev_first3 = layer.first_kern_groups().clone();
         layer.first_kern_groups_mut().clear();
-        let (_, removed3) =
+        let (_, removed3, _) =
             reconcile_kerning_pairs_for_group_changes(&mut layer, Some(&prev_first3), None, false);
         assert_eq!(removed3, 2);
         assert!(layer.stations()[0].kerning.is_empty());
         assert!(layer.stations()[0].kerning_rtl.is_empty());
+    }
+
+    #[test]
+    fn merge_conflict_preserves_dominant_group_and_minority_exceptions_and_excludes_tabular() {
+        // Two old groups OldA (A, Aacute -> weight 2) and OldV (V -> weight 1) merge into new group M:
+        // @OldA:@OldV = -50 vs @OldV:@OldV = -10 -> @M:@M gets -50 (dominant), V gets exception V:@M = -10!
+        let mut layer = make_font_layer(base_font_json());
+        *layer.first_kern_groups_mut() = IndexMap::from([
+            (SmolStr::new("OldA"), vec![SmolStr::new("A"), SmolStr::new("Aacute")]),
+            (SmolStr::new("OldV"), vec![SmolStr::new("V")]),
+        ]);
+        *layer.second_kern_groups_mut() = IndexMap::from([
+            (SmolStr::new("Target"), vec![SmolStr::new("V")]),
+        ]);
+        layer.stations_mut()[0].kerning = IndexMap::from([
+            ((SmolStr::new("@OldA"), SmolStr::new("@Target")), -50),
+            ((SmolStr::new("@OldV"), SmolStr::new("@Target")), -10),
+        ]);
+
+        let prev_first = layer.first_kern_groups().clone();
+        *layer.first_kern_groups_mut() = IndexMap::from([(
+            SmolStr::new("M"),
+            vec![SmolStr::new("A"), SmolStr::new("Aacute"), SmolStr::new("V")],
+        )]);
+        let (migrated, _, preserved) =
+            reconcile_kerning_pairs_for_group_changes(&mut layer, Some(&prev_first), None, true);
+        assert_eq!(migrated, 1);
+        assert_eq!(preserved, 1);
+        assert_eq!(
+            layer.stations()[0]
+                .kerning
+                .get(&(SmolStr::new("@M"), SmolStr::new("@Target"))),
+            Some(&-50)
+        );
+        assert_eq!(
+            layer.stations()[0]
+                .kerning
+                .get(&(SmolStr::new("V"), SmolStr::new("@Target"))),
+            Some(&-10)
+        );
+
+        // Tabular exclude: FillMissing leaves existing group alone, ReplaceAll removes it!
+        let mut hints = HashMap::new();
+        hints.insert(
+            SmolStr::new("V"),
+            SkillKerningGroupHint {
+                left: None,
+                right: None,
+                exclude: true,
+            },
+        );
+        let fill = plan_automatic_kerning_groups(
+            &layer,
+            &hints,
+            KerningGroupAutoMode::FillMissing,
+            &HashSet::new(),
+            None,
+            None,
+        );
+        assert_eq!(find_group_for_glyph(&fill.next_first_groups, "V"), Some(SmolStr::new("M")));
+
+        let rep = plan_automatic_kerning_groups(
+            &layer,
+            &hints,
+            KerningGroupAutoMode::ReplaceAll,
+            &HashSet::new(),
+            None,
+            None,
+        );
+        assert_eq!(find_group_for_glyph(&rep.next_first_groups, "V"), None);
+        assert!(rep.changes.iter().any(|c| c.glyph == "V" && c.source == "exclude:tabular"));
     }
 
     #[test]
@@ -2402,6 +2668,7 @@ mod tests {
             SkillKerningGroupHint {
                 left: Some(SmolStr::new("A_left")),
                 right: Some(SmolStr::new("A_right")),
+                exclude: false,
             },
         );
         let mut layer = make_font_layer(base_font_json());

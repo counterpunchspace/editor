@@ -4476,6 +4476,7 @@ pub fn doc_plan_automatic_kerning_groups(
                 "changes": plan.changes,
                 "keptCount": plan.kept_count,
                 "migratedPairCount": reconcile.migrated_pair_count,
+                "preservedExceptionCount": reconcile.preserved_exception_count,
                 "nextFirstGroups": plan.next_first_groups,
                 "nextSecondGroups": plan.next_second_groups,
                 "stationPatches": reconcile.station_patches,

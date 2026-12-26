@@ -511,11 +511,128 @@ const READ_TAGS = new Set<string>([
     'sups',
     'subs',
     'sinf',
+    'ordn',
     'smcp',
     'c2sc',
+    'pcap',
+    'c2pc',
     'case',
-    'frac'
+    'titl',
+    'rtlm',
+    'frac',
+    'init',
+    'medi',
+    'fina'
 ]);
+
+export interface GlyphFeatureKerningRole {
+    /** True when the glyph is tabular (`tnum` target, or default `0–9` proven tabular). */
+    tabular?: boolean;
+    /** OpenType feature tags that produce this glyph via substitution. */
+    features?: string[];
+    /** Source glyph name from the first matching feature substitution (e.g. `hyphen` for `capHyphen`). */
+    featureSource?: string;
+}
+
+const KERNING_ROLE_TAGS = [
+    'tnum',
+    'pnum',
+    'onum',
+    'lnum',
+    'zero',
+    'numr',
+    'dnom',
+    'sups',
+    'subs',
+    'sinf',
+    'ordn',
+    'smcp',
+    'c2sc',
+    'pcap',
+    'c2pc',
+    'case',
+    'titl',
+    'rtlm',
+    'init',
+    'medi',
+    'fina'
+] as const;
+
+/**
+ * Extract per-glyph kerning-group roles from existing OpenType feature code
+ * (before Convert to Counterpunch rewrites features), so non-standard suffixes
+ * (`.cap`, `.tab`, `.tnum`, `capHyphen`) and un-suffixed tabular default `0–9`
+ * are classified accurately.
+ */
+export function extractKerningFeatureRoles(
+    features: FeaturesDocument | null | undefined,
+    options?: { defaultZeroHint?: string | null }
+): Map<string, GlyphFeatureKerningRole> {
+    const roles = new Map<string, GlyphFeatureKerningRole>();
+    const parsed = parseFontFeatures(features);
+
+    const ensure = (glyphName: string): GlyphFeatureKerningRole => {
+        let entry = roles.get(glyphName);
+        if (!entry) {
+            entry = {};
+            roles.set(glyphName, entry);
+        }
+        return entry;
+    };
+
+    const addFeature = (glyphName: string, tag: string, src?: string): void => {
+        const entry = ensure(glyphName);
+        if (!entry.features) entry.features = [];
+        if (!entry.features.includes(tag)) entry.features.push(tag);
+        if (src && !entry.featureSource && src !== glyphName) {
+            entry.featureSource = src;
+        }
+    };
+
+    for (const tag of KERNING_ROLE_TAGS) {
+        const subs = parsed.byTag[tag];
+        if (!subs) continue;
+        for (const sub of subs) {
+            if (!sub.dst) continue;
+            addFeature(sub.dst, tag, sub.src);
+            if (tag === 'tnum') {
+                ensure(sub.dst).tabular = true;
+            }
+        }
+    }
+
+    // Mark digits whose suffix (including `""` for default `0–9`) is proven tabular
+    // by `tnum`/`pnum`/`onum`/`lnum` analysis (e.g. default `zero`..`nine` when `pnum`
+    // substitutes them out and `tnum` targets them or does not).
+    for (const [suffix, info] of parsed.figures.bySuffix.entries()) {
+        if (info.width === 'tabular') {
+            for (const digit of DIGITS) {
+                const glyphName = suffix ? `${digit}${suffix}` : digit;
+                ensure(glyphName).tabular = true;
+            }
+        }
+    }
+
+    // Fallback: if no figure feature rules resolved default `0–9`, honor saved stand-in hint.
+    if (
+        !parsed.figures.bySuffix.get('')?.width &&
+        (options?.defaultZeroHint === 'tf' ||
+            options?.defaultZeroHint === 'tosf')
+    ) {
+        for (const digit of DIGITS) {
+            ensure(digit).tabular = true;
+        }
+    }
+
+    // Propagate tabular flag through `zero` (slashed zero of a tabular zero is still tabular).
+    for (const sub of parsed.byTag.zero || []) {
+        if (sub.src && sub.dst && roles.get(sub.src)?.tabular) {
+            ensure(sub.dst).tabular = true;
+        }
+    }
+
+    return roles;
+}
 
 export function parseFontFeatures(
     features: FeaturesDocument | null | undefined

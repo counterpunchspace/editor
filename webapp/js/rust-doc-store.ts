@@ -1606,6 +1606,8 @@ export interface RustConvertToCounterpunchResult {
     compositeGlyphCount: number;
     kerningGroupChangeCount: number;
     migratedKerningPairCount: number;
+    preservedKerningExceptionCount?: number;
+    excludedTabularKerningCount?: number;
     enabledManagedKerningGroups: boolean;
     removedFeatureCount: number;
     keptFeatureCount: number;
@@ -1696,6 +1698,7 @@ export function runRustGlyphFeatureSnapshot(
 export interface RustSkillKerningGroupHint {
     left?: string;
     right?: string;
+    exclude?: boolean;
 }
 
 export interface RustKerningGroupChangeRow {
@@ -1716,6 +1719,7 @@ export interface RustKerningGroupPlan {
     changes: RustKerningGroupChangeRow[];
     keptCount: number;
     migratedPairCount: number;
+    preservedExceptionCount?: number;
     nextFirstGroups: Record<string, string[]>;
     nextSecondGroups: Record<string, string[]>;
     stationPatches: RustStationKerningPatch[];
@@ -1730,6 +1734,7 @@ export interface RustPropagateKerningGroupsPatch {
 export interface RustKerningPairReconcilePatch {
     migratedPairCount: number;
     removedOrphanCount: number;
+    preservedExceptionCount?: number;
     stationPatches: RustStationKerningPatch[];
 }
 

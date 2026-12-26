@@ -33,9 +33,10 @@ When automatic kerning groups are on, Counterpunch assigns groups from two sourc
 1. **Writing-script skills:** The Latin, Cyrillic, Greek, and Arabic skills store their canonical kerning groups inside each skill’s bundled `.babelfont` font, verified against common conventions across hundreds of real typefaces. Matching works by glyph name, Unicode codepoint, and Unicode decomposition, so it works whether a glyph is named `A` or `A-lat`.
 2. **Automatic composites:** Any component-only glyph with **Auto Align** turned on inherits its left group from its first base component and its right group from its last base component, ignoring attached marks. For example, `Á` inherits both sides from `A`, while a ligature like `Æ` inherits its left side from `A` and its right side from `E`.
 
-Skills also infer groups automatically for variants without needing every glyph listed by hand:
+Skills also infer groups automatically for variants — reading existing OpenType feature code first (before conversion) and falling back to glyph-name suffixes — without needing every glyph listed by hand:
 
-- **Small caps** (`.sc`, `.smcp`) derive dedicated `.sc` groups from their uppercase base letter (for example, `o.sc` receives `O.sc` on both sides, and `c.sc` receives `O.sc` on the left and `C.sc` on the right).
+- **Small caps and all-caps forms** (`.sc`/`.smcp`/`c2sc`, `.pc`/`.pcap`, `.case`/`case`, `.osf`/`onum`, `.titl`) get their own dedicated namespaces (`<group>.sc`, `<group>.case`, `<group>.osf`, and so on) so all-caps punctuation and small caps never collide with default-height kerning.
+- **Tabular, mini-scale, and mirrored glyphs** (`.tf`, `.tosf`, `tnum` targets, tabular default figures, `.sups`, `.subs`, `.numr`, `.dnom`, `.ordn`, `.rtlm`) stay **ungrouped** so tabular columns never lose alignment and scaled or mirrored glyphs never inherit full-size groups.
 - **Contextual Arabic connections** inherit from their base character and positional form. For example, `reh-ar.fina.conn-high1-2` keeps `reh-ar` on the left and stays ungrouped on the right, `lam-ar.init.conn-hah-1` keeps `lam-ar.init` on the right, and `behDotless-ar.medi.conn-high1-1` stays ungrouped on both sides.
 - **Stylistic and custom suffixes** (such as `A.ss01`, `Ograve.alt`, `reh-ar.fina.swash`, or `zain-ar.fina.alt`) inherit from their base character and positional form by default. If a stylistic alternate has a different outer silhouette — such as a wide swash tail or a single-story `a.ss01` — change or clear that side directly in the property panel.
 
@@ -88,11 +89,33 @@ Open **Font → Kerning Editor…** to review and edit kerning across every stat
 
 ## Onboarding an existing font
 
-To adopt automatic kerning groups on an imported `.glyphs`, `.ufo`, or `.designspace` font, open **Font → Convert to Counterpunch** and enable **Automatic kerning groups**. Before applying, Counterpunch previews how many glyph sides will change and how many kerning pairs will migrate.
+To adopt automatic kerning groups on an imported `.glyphs`, `.ufo`, or `.designspace` font, open **Font → Convert to Counterpunch** and enable **Automatic kerning groups**. Before applying anything, Counterpunch previews every group change, every migrated kerning pair, any conflict exceptions it kept to protect your spacing, and any tabular glyphs it ungrouped. Everything applies in a single undo step.
 
 Choose between two modes:
 
 - **Fill missing groups only:** Keeps every existing group in your font and assigns automatic groups only to glyphs that currently have none on that side.
-- **Replace existing groups:** Replaces existing groups with Counterpunch’s skill and composite groups across the font, and automatically migrates matching LTR and RTL kerning pairs to the new group names.
+- **Replace existing groups:** Replaces existing groups with Counterpunch’s skill and composite groups across the font, and automatically reconciles every LTR and RTL kerning pair so your rendered kerning stays intact.
+
+## What happens to your kerning values when groups change
+
+Changing kerning groups should never silently wipe out or shift the kerning you already drew. Whether you run **Convert to Counterpunch**, click **Reset to automatic**, or edit a group in the property panel, Counterpunch follows six simple rules:
+
+1. **Splitting one group into two copies your kerning to both.**
+   Suppose your imported font had `hyphen` and `hyphen.case` in the same `@hyphen` group, with `@hyphen : @T = -40`. When Counterpunch separates `hyphen.case` into its own `@hyphen.case` group, it keeps `@hyphen : @T = -40` **and** copies `@hyphen.case : @T = -40` to the new group. Your all-caps punctuation starts with the same kerning it had before — nothing disappears — and from then on you can adjust `hyphen.case` without affecting `hyphen`.
+
+2. **Merging two groups with different values never silently changes your spacing.**
+   Suppose your imported font had `@OldO` (containing `O`, `Oacute`, `Ograve`, `Odieresis`) with `@OldO : @J = -50`, and a separate `@OldQ` (containing `Q`) with `@OldQ : @J = -10`. When **Replace existing groups** combines them into `@O`, Counterpunch puts the majority value (`-50`) on `@O : @J` and automatically saves `Q : @J = -10` as a single-glyph exception. Every pair still renders identically to before; if you later want `Q` to share `-50`, simply delete that exception or run **Clean up pairs**.
+
+3. **Existing glyph exceptions are never overwritten.**
+   If you already had a custom exception such as `A : V = -80` or `Q : @J = -15`, group changes always leave it untouched.
+
+4. **Custom glyphs keep their groups.**
+   If a glyph has no automatic group suggestion (for example, an ornament, logo, or custom symbol), Counterpunch leaves its existing group alone — even in **Replace existing groups** mode.
+
+5. **Tabular figures stay ungrouped so columns align.**
+   Tabular glyphs (such as `zero.tf`, `one.tosf`, `tnum` targets, or default figures that are tabular) are never added to kerning groups. In **Fill missing**, Counterpunch leaves any existing group untouched; in **Replace existing groups**, it removes tabular glyphs from kerning groups and tells you how many were ungrouped in the preview.
+
+6. **Emptied groups are cleaned up automatically.**
+   When every member of an old group like `@OldA` moves into `@A`, Counterpunch migrates its pairs to `@A` and removes the leftover empty `@OldA` pairs so your kerning table stays tidy.
 
 Related: [Text-mode kerning](../editor/06-text-mode-kerning.md), [Sidebearing arithmetics](../editor/04-sidebearing-arithmetics.md), [Automatic composition](../editor/07-automatic-composition.md), [Designspace, stations and drawings](01-designspace.md), and [Migrating from Glyphs.app](../migrate/01-glyphs.md).

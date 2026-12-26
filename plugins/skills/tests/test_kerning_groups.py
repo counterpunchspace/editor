@@ -162,3 +162,117 @@ def test_arabic_kerning_groups_from_babelfont_with_connection_and_suffix_inferen
     assert ar["sad-ar"]["right"] == "sad-ar"
     assert ar["tah-ar"]["right"] == "sad-ar"
     assert "fatha-ar" not in ar
+
+
+def test_feature_roles_and_suffix_rules_for_case_tabular_and_mini_scale():
+    latin = LatinCompositionProvider().kerning_groups(
+        [
+            {"name": "hyphen", "codepoints": [0x002D], "category": "Base"},
+            {"name": "hyphen.case", "codepoints": [], "category": "Base"},
+            # Non-standard name identified via OpenType `case` feature code
+            {
+                "name": "capHyphen",
+                "codepoints": [],
+                "category": "Base",
+                "features": ["case"],
+                "featureSource": "hyphen",
+            },
+            # Non-standard small cap identified via `smcp` feature code
+            {
+                "name": "cSmall",
+                "codepoints": [],
+                "category": "Base",
+                "features": ["smcp"],
+                "featureSource": "c",
+            },
+            {"name": "c", "codepoints": [0x0063], "category": "Base"},
+            # Tabular glyphs MUST stay ungrouped (even when combined with `.zero` or `.case`)
+            {"name": "hyphen.tf", "codepoints": [], "category": "Base"},
+            {"name": "hyphen.tosf", "codepoints": [], "category": "Base"},
+            {"name": "hyphen.tf.case", "codepoints": [], "category": "Base"},
+            {"name": "A.tab", "codepoints": [], "category": "Base"},
+            {"name": "A", "codepoints": [0x0041], "category": "Base", "tabular": True},
+            # Mini-scale & mirrored glyphs MUST stay ungrouped
+            {"name": "A.sups", "codepoints": [], "category": "Base"},
+            {"name": "A.subs", "codepoints": [], "category": "Base"},
+            {"name": "A.numr", "codepoints": [], "category": "Base"},
+            {"name": "A.dnom", "codepoints": [], "category": "Base"},
+            {"name": "A.ordn", "codepoints": [], "category": "Base"},
+            {"name": "Asuperior", "codepoints": [], "category": "Base"},
+            {"name": "parenleft.rtlm", "codepoints": [], "category": "Base"},
+            {
+                "name": "customSupA",
+                "codepoints": [],
+                "category": "Base",
+                "features": ["sups"],
+                "featureSource": "A",
+            },
+            # Petite caps & titling get dedicated namespaces
+            {"name": "o.pcap", "codepoints": [], "category": "Base"},
+            {"name": "O.titl", "codepoints": [], "category": "Base"},
+            {"name": "O", "codepoints": [0x004F], "category": "Base"},
+        ]
+    )
+    assert latin["hyphen"] == {"left": "hyphen", "right": "hyphen"}
+    assert latin["hyphen.case"] == {"left": "hyphen.case", "right": "hyphen.case"}
+    assert latin["capHyphen"] == {"left": "hyphen.case", "right": "hyphen.case"}
+    assert latin["cSmall"] == {"left": "O.sc", "right": "C.sc"}
+    assert latin["o.pcap"] == {"left": "O.pc", "right": "O.pc"}
+    assert latin["O.titl"] == {"left": "O.titl", "right": "O.titl"}
+    for tabular_name in (
+        "hyphen.tf",
+        "hyphen.tosf",
+        "hyphen.tf.case",
+        "A.tab",
+        "A",
+    ):
+        assert latin[tabular_name] == {"exclude": True}, (
+            f"{tabular_name} must be explicitly excluded from kerning groups"
+        )
+    for mini_name in (
+        "A.sups",
+        "A.subs",
+        "A.numr",
+        "A.dnom",
+        "A.ordn",
+        "Asuperior",
+        "parenleft.rtlm",
+        "customSupA",
+    ):
+        assert mini_name not in latin, f"{mini_name} must stay ungrouped"
+
+    # Arabic tabular digits stay ungrouped even though proportional Arabic digits are grouped!
+    ar = ArabicCompositionProvider().kerning_groups(
+        [
+            {"name": "zero-ar", "codepoints": [0x0660], "category": "Base"},
+            {"name": "zero-ar.tf", "codepoints": [], "category": "Base"},
+            {"name": "zero-ar.tosf", "codepoints": [], "category": "Base"},
+            {
+                "name": "zero-ar.tnum",
+                "codepoints": [],
+                "category": "Base",
+                "tabular": True,
+            },
+            # Legacy pre-rename Arabic glyph identified via `fina` feature code
+            {
+                "name": "rehFinalLegacy",
+                "codepoints": [],
+                "category": "Base",
+                "features": ["fina"],
+                "featureSource": "reh-ar",
+            },
+            {
+                "name": "behMedialLegacy",
+                "codepoints": [],
+                "category": "Base",
+                "features": ["medi"],
+                "featureSource": "beh-ar",
+            },
+        ]
+    )
+    assert ar["zero-ar"] == {"left": "zero-ar", "right": "zero-ar"}
+    assert ar["zero-ar.tf"] == {"exclude": True}
+    assert ar["zero-ar.tosf"] == {"exclude": True}
+    assert ar["zero-ar.tnum"] == {"exclude": True}
+    assert ar["rehFinalLegacy"] == {"left": "reh-ar"}
+    assert "behMedialLegacy" not in ar
