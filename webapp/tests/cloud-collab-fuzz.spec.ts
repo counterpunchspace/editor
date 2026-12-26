@@ -25104,6 +25104,10 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 };
                 try {
+                    // Install the 1-shot /pack 503 route before eviction so any
+                    // background viewport/closure re-hydration on I during M's
+                    // edit cannot race ahead of the route registration.
+                    await iPage.route('**/room/*/pack*', linkedPack503Handler);
                     const evicted = await iPage.evaluate(() => {
                         const w = window as any;
                         const bridge = w.patchSyncEngine;
@@ -25178,7 +25182,6 @@ test.describe('cloud collaboration fuzz', () => {
                         dw: 5
                     });
                     await waitForCloudLiveIdle(mainPage, 60000);
-                    await iPage.route('**/room/*/pack*', linkedPack503Handler);
                     // FH-102 Part B: hydrate via fontManager.ensureSparseHydration
                     // on linked L2 and verify _sparseHydrationSetVersion increments.
                     const l2HydrationVer = await l2Page.evaluate(async () => {
