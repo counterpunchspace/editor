@@ -29,6 +29,11 @@ export type AddAxisDialogOptions = {
     font: AxisDialogFont;
     /** Shown on step 2 when stations can't be added right now (e.g. a partly downloaded cloud font). */
     blockedNotice?: HTMLElement | null;
+    /** Optional Inspect handler that previews the planned axis/station changes on a copy-on-write font copy. */
+    onInspect?: (
+        kind: 'axis-only' | 'with-stations',
+        model: AddAxisModel
+    ) => Promise<'apply' | 'close'>;
 };
 
 type Page = 1 | 2 | 3;
@@ -159,6 +164,7 @@ const DIALOG_HTML = `
         </div>
         <div class="add-axis-foot-group add-axis-foot-end">
             <span class="add-axis-foot-why" data-role="why"></span>
+            <button type="button" class="dialog-button" data-role="inspect" hidden>Inspect…</button>
             <button type="button" class="dialog-button" data-role="cancel">Cancel</button>
             <button type="button" class="dialog-button" data-role="axis-only">Add axis without stations</button>
             <button type="button" class="dialog-button dialog-button-primary" data-role="commit"></button>
@@ -812,6 +818,9 @@ export function openAddAxisDialog(
             const axisOnly = $<HTMLButtonElement>('axis-only');
             axisOnly.hidden = count === 0;
             axisOnly.disabled = axisOnlyBlocked;
+            const inspect = $<HTMLButtonElement>('inspect');
+            inspect.hidden = !options.onInspect;
+            inspect.disabled = commit.disabled;
             $<HTMLButtonElement>('back').disabled = page === 1;
             $<HTMLButtonElement>('next').disabled = page === 3;
         };
@@ -851,6 +860,30 @@ export function openAddAxisDialog(
                 const [stationId, side] = splitStationKey(target.dataset.reset);
                 model.resetCell(stationId, side);
                 render(false);
+            } else if (role === 'inspect' && options.onInspect) {
+                const count = stationsBlocked ? 0 : model.newStations().length;
+                const inspectKind: 'axis-only' | 'with-stations' = count
+                    ? 'with-stations'
+                    : 'axis-only';
+                const inspectBtn = $<HTMLButtonElement>('inspect');
+                inspectBtn.disabled = true;
+                inspectBtn.textContent = 'Inspecting…';
+                void options
+                    .onInspect(inspectKind, model)
+                    .then((decision) => {
+                        if (!overlay.isConnected) return;
+                        if (decision === 'apply') {
+                            close({ kind: inspectKind, model });
+                            return;
+                        }
+                        inspectBtn.textContent = 'Inspect…';
+                        render(false);
+                    })
+                    .catch(() => {
+                        if (!overlay.isConnected) return;
+                        inspectBtn.textContent = 'Inspect…';
+                        render(false);
+                    });
             } else if (role === 'close' || role === 'cancel') {
                 close({ kind: 'cancel' });
             } else if (role === 'axis-only') {

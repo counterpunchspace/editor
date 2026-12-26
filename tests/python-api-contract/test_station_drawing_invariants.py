@@ -102,3 +102,38 @@ def test_add_reinterpolate_and_remove_station(font: Any) -> None:
     assert removed["removedStationIds"] == ["m-med"]
     assert font.findStation("m-med") is None
     assert glyph_a.findDrawingByStationId("m-med") is None
+
+
+def test_add_axis_and_station_copies(font: Any) -> None:
+    wdth = font.addAxis(
+        "wdth",
+        "Width",
+        min=100,
+        default=100,
+        max=125,
+        existing_value=100,
+        copies=[
+            {
+                "sourceStationId": "m-reg",
+                "newStationId": "m-reg-wide",
+                "newStationName": "Regular Expanded",
+                "value": 125,
+            }
+        ],
+        copy_kerning=True,
+        copy_free_drawings=True,
+    )
+    assert wdth.tag == "wdth"
+    assert font.findAxisByTag("wdth") is not None
+    reg = font.findStation("m-reg")
+    assert reg is not None
+    assert reg.location.wdth == 100
+    wide = font.findStation("m-reg-wide")
+    assert wide is not None
+    assert wide.name.dflt == "Regular Expanded"
+    assert wide.location.wdth == 125
+
+    glyph_a = font.findGlyph("a")
+    wide_drawing = glyph_a.findDrawingByStationId("m-reg-wide")
+    assert wide_drawing is not None
+    assert wide_drawing.width == glyph_a.findDrawingByStationId("m-reg").width

@@ -829,6 +829,16 @@ fn reinterpolate_station(handle: u32, station_id: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
+fn add_axis(handle: u32, request_json: &str) -> PyResult<String> {
+    let req: counterpunch_core::axis_ops::AddAxisRequest =
+        serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let res = lock_arena()
+        .add_axis(FontHandle(handle), &req)
+        .map_err(map_err)?;
+    serde_json::to_string(&res).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
 fn add_feature_variation(handle: u32, glyph_name: &str, axis_rules_json: &str) -> PyResult<String> {
     let rules: Vec<serde_json::Value> =
         serde_json::from_str(axis_rules_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -1035,6 +1045,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(add_station, m)?)?;
     m.add_function(wrap_pyfunction!(remove_stations, m)?)?;
     m.add_function(wrap_pyfunction!(reinterpolate_station, m)?)?;
+    m.add_function(wrap_pyfunction!(add_axis, m)?)?;
     m.add_function(wrap_pyfunction!(add_feature_variation, m)?)?;
     m.add_function(wrap_pyfunction!(set_feature_variation_axis_rules, m)?)?;
     m.add_function(wrap_pyfunction!(remove_feature_variation, m)?)?;

@@ -2257,6 +2257,44 @@ class Font(_ModelBase):
         """Remove a single station by ID."""
         return self.removeStations([station_id])
 
+    def addAxis(
+        self,
+        tag: str,
+        name: str | None = None,
+        *,
+        min: float | None = None,
+        default: float | None = None,
+        max: float | None = None,
+        map: list[tuple[float, float]] | None = None,
+        existing_value: float = 0.0,
+        copies: list[dict[str, Any]] | None = None,
+        copy_kerning: bool = True,
+        copy_free_drawings: bool = True,
+        copy_instances: bool = False,
+    ) -> Axis:
+        """Add an axis (and optionally copy existing stations, drawings, and instances) in pure Rust."""
+        request: dict[str, Any] = {
+            "tag": str(tag),
+            "existingValue": float(existing_value),
+            "copyKerning": bool(copy_kerning),
+            "copyFreeDrawings": bool(copy_free_drawings),
+            "copyInstances": bool(copy_instances),
+        }
+        if name is not None:
+            request["name"] = str(name)
+        if min is not None:
+            request["min"] = float(min)
+        if default is not None:
+            request["default"] = float(default)
+        if max is not None:
+            request["max"] = float(max)
+        if map is not None:
+            request["map"] = [[float(u), float(d)] for u, d in map]
+        if copies:
+            request["copies"] = list(copies)
+        res = self._backend.add_axis(request)
+        return Axis(self, str(res["axisTag"]))
+
     def addGlyph(self, name: str, category: str = "Base", *, codepoints: list[int] | None = None) -> Glyph:
         """Add a new glyph to the font."""
         self._backend.add_glyph(str(name), str(category), list(codepoints or []))

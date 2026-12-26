@@ -1678,6 +1678,39 @@ export interface RustReinterpolateStationResult {
     changedGlyphs: string[];
 }
 
+export interface RustAddAxisStationCopy {
+    sourceStationId: string;
+    newStationId?: string;
+    newStationName?: string;
+    value: number;
+}
+
+export interface RustAddAxisRequest {
+    axis?: Babelfont.Axis;
+    tag?: string;
+    name?: string;
+    min?: number;
+    default?: number;
+    max?: number;
+    map?: Array<[number, number]>;
+    existingValue?: number;
+    copies?: RustAddAxisStationCopy[];
+    copyKerning?: boolean;
+    copyFreeDrawings?: boolean;
+    copyInstances?: boolean;
+    masters?: Babelfont.Master[];
+    instances?: Babelfont.Instance[];
+}
+
+export interface RustAddAxisResult {
+    axisTag: string;
+    axisName: string;
+    addedStationIds: string[];
+    copiedDrawingCount: number;
+    updatedDrawingCount: number;
+    changedGlyphs: string[];
+}
+
 export function runRustAddStation(
     handle: number,
     request: RustAddStationRequest
@@ -1718,6 +1751,21 @@ export function runRustReinterpolateStation(
     const raw = (fn as (h: number, id: string) => string)(handle, stationId);
     if (!raw || raw === 'null') return null;
     return JSON.parse(raw) as RustReinterpolateStationResult;
+}
+
+export function runRustAddAxis(
+    handle: number,
+    request: RustAddAxisRequest
+): RustAddAxisResult | null {
+    const backend = getRustDocBackend() as Record<string, unknown>;
+    const fn = backend.doc_add_axis;
+    if (typeof fn !== 'function') return null;
+    const raw = (fn as (h: number, req: string) => string)(
+        handle,
+        JSON.stringify(request)
+    );
+    if (!raw || raw === 'null') return null;
+    return JSON.parse(raw) as RustAddAxisResult;
 }
 
 export function runRustConvertToCounterpunch(

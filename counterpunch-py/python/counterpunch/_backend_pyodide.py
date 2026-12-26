@@ -638,6 +638,13 @@ class PyodideJSBackend:
         finally:
             self._invalidate_caches()
 
+    def add_axis(self, request: dict[str, Any]) -> dict[str, Any]:
+        try:
+            res = self._js_font.addAxisSync(_to_js_value(request))
+            return _to_py_json(res) or {}
+        finally:
+            self._invalidate_caches()
+
     def set_station_metric(self, station_id: str, metric_name: str, value: int) -> None:
         try:
             st = self._js_station(station_id)

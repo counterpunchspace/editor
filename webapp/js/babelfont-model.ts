@@ -40,7 +40,10 @@ import {
     runRustAddStation,
     runRustRemoveStations,
     runRustReinterpolateStation,
+    runRustAddAxis,
     runRustPreflightManualComponentConversion,
+    type RustAddAxisRequest,
+    type RustAddAxisResult,
     type RustAddStationRequest,
     type RustAddStationResult,
     type RustRemoveStationsResult,
@@ -13181,6 +13184,25 @@ export class Font extends ModelBase {
             throw new Error(
                 'Reinterpolate Station failed: Rust backend unavailable.'
             );
+        }
+        this._glyphWrappers = null;
+        this.invalidateGlyphNameIndex();
+        this.invalidateReverseComponentIndex();
+        return result;
+    }
+    /**
+     * Synchronously add an axis (and optional station/drawing/instance copies)
+     * in pure Rust on this font's RustDoc handle (used by Python/Pyodide and
+     * copy-on-write Inspect previews).
+     */
+    addAxisSync(request: RustAddAxisRequest): RustAddAxisResult {
+        assertModelMutationAllowed();
+        if (this._docHandle <= 0) {
+            throw new Error('Add Axis requires a Rust-backed font document.');
+        }
+        const result = runRustAddAxis(this._docHandle, request);
+        if (!result) {
+            throw new Error('Add Axis failed: Rust backend unavailable.');
         }
         this._glyphWrappers = null;
         this.invalidateGlyphNameIndex();

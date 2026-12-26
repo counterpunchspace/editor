@@ -66,7 +66,9 @@ import {
     closeRustDoc,
     copyRustDoc,
     retainRustDocHandle,
-    runRustAddStation
+    runRustAddAxis,
+    runRustAddStation,
+    type RustAddAxisRequest
 } from './rust-doc-store';
 import {
     attachCursorContextMenu,
@@ -6968,7 +6970,154 @@ class FontInfoManager {
                           gate.reason ||
                               'Stations cannot be added to this font right now.',
                           gate.canReopenWithAllGlyphs === true
-                      )
+                      ),
+                onInspect: async (inspectKind, model) => {
+                    beginLoadingCursor();
+                    let cloneHandle: number | null = null;
+                    let cloneLifetimeToken: object | null = null;
+                    const releaseClone = () => {
+                        if (cloneHandle !== null && cloneHandle > 0) {
+                            closeRustDoc(cloneHandle);
+                            cloneHandle = null;
+                        }
+                        cloneLifetimeToken = null;
+                    };
+                    try {
+                        await (
+                            window as any
+                        ).fontManager?.hydrateAllLocalGlyphs?.();
+                        if (window.currentFontModel !== font) return 'close';
+                        if (inspectKind === 'with-stations') {
+                            const inspectGate = this.getStationTopologyGate();
+                            if (!inspectGate.allowed) {
+                                reportRefusedEdit(
+                                    new Error(
+                                        inspectGate.reason ||
+                                            'Stations cannot be added to this font right now.'
+                                    )
+                                );
+                                return 'close';
+                            }
+                        }
+                        const liveHandle = font.docHandle;
+                        if (liveHandle <= 0) {
+                            reportRefusedEdit(
+                                new Error(
+                                    'Inspect requires a Rust-backed font document.'
+                                )
+                            );
+                            return 'close';
+                        }
+                        cloneHandle = copyRustDoc(liveHandle);
+                        if (cloneHandle <= 0) {
+                            reportRefusedEdit(
+                                new Error(
+                                    'Failed to create a copy-on-write font preview.'
+                                )
+                            );
+                            return 'close';
+                        }
+                        cloneLifetimeToken = retainRustDocHandle(cloneHandle);
+                        let request: RustAddAxisRequest;
+                        let stationCount = 0;
+                        if (inspectKind === 'axis-only') {
+                            request = {
+                                axis: model.axisRecord(false),
+                                existingValue: model.existingAt,
+                                copies: []
+                            };
+                        } else {
+                            const built = model.buildPlan(
+                                plainRecords<Babelfont.Axis>(font.axes),
+                                plainRecords<Babelfont.Master>(font.stations),
+                                plainRecords<Babelfont.Instance>(
+                                    font.instances
+                                ),
+                                () => generateStableId()
+                            );
+                            stationCount = built.stationCount;
+                            request = {
+                                axis: built.plan.axes[
+                                    built.plan.axes.length - 1
+                                ],
+                                existingValue: built.plan.existingValue,
+                                copies: built.plan.copies.map((c) => ({
+                                    sourceStationId: c.sourceMasterId,
+                                    newStationId: c.newMasterId,
+                                    value: c.value
+                                })),
+                                copyKerning: model.copyKerning,
+                                copyFreeDrawings:
+                                    built.plan.copyIntermediateLayers,
+                                copyInstances: model.copyInstances,
+                                masters: built.plan.masters,
+                                instances: built.plan.instances
+                            };
+                        }
+                        const previewResult = runRustAddAxis(
+                            cloneHandle,
+                            request
+                        );
+                        if (!previewResult) {
+                            reportRefusedEdit(
+                                new Error(
+                                    'Add Axis preview failed: Rust backend unavailable.'
+                                )
+                            );
+                            releaseClone();
+                            return 'close';
+                        }
+                        const diff = computeFontDiff(liveHandle, cloneHandle, {
+                            deferShapes: true
+                        });
+                        endLoadingCursor();
+                        const activeCloneHandle = cloneHandle;
+                        return await new Promise<'apply' | 'close'>(
+                            (resolveInspect) => {
+                                let settled = false;
+                                const finish = (
+                                    decision: 'apply' | 'close'
+                                ) => {
+                                    if (settled) return;
+                                    settled = true;
+                                    void cloneLifetimeToken;
+                                    releaseClone();
+                                    resolveInspect(decision);
+                                };
+                                const axisTitle =
+                                    model.name.trim() || model.tag;
+                                openFontDiffPanel({
+                                    diff,
+                                    title: `Preview New Axis: ${axisTitle} (${model.tag})`,
+                                    initialCategory:
+                                        stationCount > 0
+                                            ? 'stations'
+                                            : 'fontInfo',
+                                    applyLabel:
+                                        stationCount > 0
+                                            ? `Add Axis & ${stationCount} ${stationCount === 1 ? 'Station' : 'Stations'}`
+                                            : 'Add Axis',
+                                    resolveDrawingShapes: (glyph, drawing) => {
+                                        resolveDrawingShapesOnDemand(
+                                            liveHandle,
+                                            activeCloneHandle,
+                                            glyph,
+                                            drawing
+                                        );
+                                    },
+                                    onApply: () => finish('apply'),
+                                    onClose: () => finish('close')
+                                });
+                            }
+                        );
+                    } catch (error) {
+                        releaseClone();
+                        reportRefusedEdit(error);
+                        return 'close';
+                    } finally {
+                        endLoadingCursor();
+                    }
+                }
             });
             if (result.kind === 'cancel' || window.currentFontModel !== font)
                 return;

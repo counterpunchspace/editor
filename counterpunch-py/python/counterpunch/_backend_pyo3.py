@@ -170,6 +170,9 @@ class PyO3Backend:
     def reinterpolate_station(self, station_id: str) -> dict[str, Any]:
         return json.loads(_core.reinterpolate_station(self._handle, str(station_id)))
 
+    def add_axis(self, request: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(_core.add_axis(self._handle, json.dumps(request)))
+
     def set_station_metric(self, station_id: str, metric_name: str, value: int) -> None:
         _core.set_station_metric(self._handle, station_id, metric_name, int(round(float(value))))
 

@@ -188,6 +188,9 @@ Remove one or more stations, restoring former free drawings and relinking/removi
 #### `removeStation(station_id: str) -> dict[str, Any]`
 Remove a single station by ID.
 
+#### `addAxis(tag: str, name: str | None = None, *, min: float | None = None, default: float | None = None, max: float | None = None, map: list[tuple[float, float]] | None = None, existing_value: float = 0.0, copies: list[dict[str, Any]] | None = None, copy_kerning: bool = True, copy_free_drawings: bool = True, copy_instances: bool = False) -> Axis`
+Add an axis (and optionally copy existing stations, drawings, and instances) in pure Rust.
+
 #### `addGlyph(name: str, category: str = 'Base', *, codepoints: list[int] | None = None) -> Glyph`
 Add a new glyph to the font.
 

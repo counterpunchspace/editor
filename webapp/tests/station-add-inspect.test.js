@@ -5,6 +5,7 @@ import {
     copyRustDoc,
     getRustDocBackend,
     retainRustDocHandle,
+    runRustAddAxis,
     runRustAddStation
 } from '../js/rust-doc-store';
 import {
@@ -155,5 +156,76 @@ describe('Add station pure-Rust interpolation & Inspect diff', () => {
             { wght: 41.5, KSHD: 0, SWSH: 0 }
         );
         expect(il.withShapes).toBe(2);
+    });
+
+    test('Fustat.glyphs: pure-Rust addAxis with station copies populates diff stations, axes, and all glyph drawings', () => {
+        const backend = getRustDocBackend();
+        const fontPath = path.resolve(
+            __dirname,
+            '../examples',
+            'Fustat.glyphs'
+        );
+        const glyphsBytes = new Uint8Array(fs.readFileSync(fontPath));
+        const fontJson = backend.open_font_file('Fustat.glyphs', glyphsBytes);
+        const liveHandle = backend.doc_open_json(fontJson);
+        const liveToken = retainRustDocHandle(liveHandle);
+        const cloneHandle = copyRustDoc(liveHandle);
+        const cloneToken = retainRustDocHandle(cloneHandle);
+        try {
+            expect(liveToken).toBeTruthy();
+            expect(cloneToken).toBeTruthy();
+            const existingStations = JSON.parse(fontJson).masters;
+            const copies = existingStations.map((st) => ({
+                sourceStationId: st.id,
+                newStationId: `${st.id}-wide`,
+                newStationName: `${st.name?.dflt ?? st.id} Expanded`,
+                value: 125
+            }));
+            const res = runRustAddAxis(cloneHandle, {
+                tag: 'wdth',
+                name: 'Width',
+                min: 100,
+                default: 100,
+                max: 125,
+                existingValue: 100,
+                copies,
+                copyKerning: true,
+                copyFreeDrawings: true,
+                copyInstances: false
+            });
+            expect(res).not.toBeNull();
+            expect(res.axisTag).toBe('wdth');
+            expect(res.addedStationIds.length).toBe(existingStations.length);
+
+            const diff = computeFontDiff(liveHandle, cloneHandle, {
+                deferShapes: true
+            });
+            expect(diff.isEmpty).toBe(false);
+            expect(diff.stations.filter((s) => s.kind === 'added').length).toBe(
+                existingStations.length
+            );
+            expect(diff.fontInfo.some((fi) => fi.path?.[0] === 'axes')).toBe(
+                true
+            );
+            expect(diff.glyphs.length).toBeGreaterThan(1000);
+
+            for (const g of [
+                diff.glyphs[0],
+                diff.glyphs[diff.glyphs.length - 1]
+            ]) {
+                const addedDrawings = g.drawings.filter(
+                    (d) => d.kind === 'added'
+                );
+                expect(addedDrawings.length).toBeGreaterThanOrEqual(
+                    existingStations.length
+                );
+                for (const d of addedDrawings) {
+                    resolveDrawingShapesOnDemand(liveHandle, cloneHandle, g, d);
+                }
+            }
+        } finally {
+            closeRustDoc(cloneHandle);
+            closeRustDoc(liveHandle);
+        }
     });
 });

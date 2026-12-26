@@ -517,6 +517,14 @@ impl FontLayer {
         self.resolve_field(|d| d.instances.as_deref(), |b| &b.instances)
     }
 
+    pub fn instances_mut(&mut self) -> &mut Vec<Instance> {
+        if self.delta.instances.is_none() {
+            let current = self.instances().to_vec();
+            self.delta.instances = Some(current);
+        }
+        self.delta.instances.as_mut().unwrap()
+    }
+
     pub fn features(&self) -> &Features {
         self.resolve_field(|d| d.features.as_ref(), |b| &b.features)
     }

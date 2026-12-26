@@ -2117,6 +2117,16 @@ impl SessionArena {
         crate::station_ops::reinterpolate_station_in_layer(&mut slot.layer, station_id)
     }
 
+    /// Add an axis (and optionally station/drawing/instance copies) in pure Rust.
+    pub fn add_axis(
+        &mut self,
+        handle: FontHandle,
+        request: &crate::axis_ops::AddAxisRequest,
+    ) -> CoreResult<crate::axis_ops::AddAxisResult> {
+        let slot = self.slot_mut_writable(handle, "add_axis")?;
+        crate::axis_ops::add_axis_in_layer(&mut slot.layer, request)
+    }
+
     /// Rename a kerning group and rewrite all referencing LTR/RTL kerning pairs.
     pub fn rename_kerning_group(
         &mut self,

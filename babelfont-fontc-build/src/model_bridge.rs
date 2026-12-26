@@ -4055,6 +4055,20 @@ pub fn doc_reinterpolate_station(handle: u32, station_id: &str) -> Result<String
     })
 }
 
+/// Add an axis (and optionally station/drawing/instance copies) in pure Rust.
+#[wasm_bindgen]
+pub fn doc_add_axis(handle: u32, request_json: &str) -> Result<String, JsValue> {
+    let req: counterpunch_core::axis_ops::AddAxisRequest =
+        serde_json::from_str(request_json).map_err(err_to_js)?;
+    with_doc_mut_result(handle, || "null".to_string(), |doc| {
+        let (res, _modified) = doc
+            .with_layer_mut(|layer| counterpunch_core::axis_ops::add_axis_in_layer(layer, &req))
+            .map_err(err_to_js)?;
+        let res = res.map_err(err_to_js)?;
+        serde_json::to_string(&res).map_err(err_to_js)
+    })
+}
+
 /// Apply automatic OpenType feature & class takeover in pure Rust on `handle`.
 #[wasm_bindgen]
 pub fn doc_apply_feature_takeover(
