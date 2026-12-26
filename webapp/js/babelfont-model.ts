@@ -4,18 +4,25 @@ import {
 } from './sparse-rename';
 import {
     CLONE_FALLBACK,
-    cloneJsonValue,
+    cloneJsonValue as cloneJsonValueImpl,
     clonePlainJsonFast,
     isAutomaticKerningGroupsDeferred,
     isGlobalModelRecordingSuppressed,
-    withDeferredAutomaticKerningGroups,
-    withSuppressedModelRecording
+    withDeferredAutomaticKerningGroups as withDeferredAutomaticKerningGroupsImpl,
+    withSuppressedModelRecording as withSuppressedModelRecordingImpl
 } from './model-helpers';
-export {
-    cloneJsonValue,
-    withDeferredAutomaticKerningGroups,
-    withSuppressedModelRecording
-};
+
+export function cloneJsonValue<T>(value: T): T {
+    return cloneJsonValueImpl(value);
+}
+
+export function withDeferredAutomaticKerningGroups<T>(fn: () => T): T {
+    return withDeferredAutomaticKerningGroupsImpl(fn);
+}
+
+export function withSuppressedModelRecording<T>(fn: () => T): T {
+    return withSuppressedModelRecordingImpl(fn);
+}
 import { type RustCompileOptions } from './rust-kernel';
 import {
     closeRustDoc,

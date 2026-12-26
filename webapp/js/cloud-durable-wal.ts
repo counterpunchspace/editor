@@ -483,8 +483,10 @@ export class CloudDurableWal {
     }
 
     private _clearRecords(): void {
+        for (const key of this._records.keys()) {
+            this._latestWriteVersion.delete(key);
+        }
         this._records.clear();
-        this._latestWriteVersion.clear();
         this._pendingCount = 0;
         this._unacknowledgedCount = 0;
         this._pendingByDoc.clear();

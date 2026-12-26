@@ -1,3 +1,4 @@
+jest.resetModules();
 jest.mock('../js/skills/host-python', () => ({
     runHostPython: jest.fn(() => 'null'),
     runHostPythonAsync: jest.fn(async () => '[]')
@@ -5,7 +6,8 @@ jest.mock('../js/skills/host-python', () => ({
 jest.mock('../js/glyph-data', () => ({
     glyphDataIndex: {
         ensureReady: jest.fn(async () => {}),
-        getGlyphDataForUnicode: jest.fn(() => null)
+        getGlyphDataForUnicode: jest.fn(() => null),
+        getGlyphDataForName: jest.fn(() => null)
     }
 }));
 
