@@ -3474,9 +3474,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // their files already match them.
     bridge.onCommittedChange((entries, context) => {
         if (
-            context.uiBatch &&
+            context.uiBatch?.sharedEntries &&
             context.origin === 'local' &&
-            context.uiBatch.index < context.uiBatch.count - 1
+            context.uiBatch.index > 0
         ) {
             return;
         }
@@ -3490,6 +3490,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         );
     });
     let latestWorkerForward: Promise<void> = Promise.resolve();
+    let lastSharedUiBatchId: string | null = null;
+    let lastSharedUiBatchSkipped = false;
     const dispatchCommittedUiRefresh = (refresh: {
         entries: ChangeLogEntry[];
         origin: CommittedChangeOrigin;
@@ -3527,23 +3529,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         // never inherits a stale (or previously rejected) worker forward.
         const workerForward = latestWorkerForward;
         latestWorkerForward = Promise.resolve();
-        // Local uiBatch packets all carry the exact same commit `allEntries`;
-        // only collect `workerForward` on intermediate packets and run
-        // filtering, AutoQA marking, and UI refresh once on the final packet.
-        if (
-            context.origin === 'local' &&
-            context.uiBatch &&
-            context.uiBatch.index < context.uiBatch.count - 1
-        ) {
-            takeCommittedUiRefresh(
-                [],
-                context.origin,
-                context.uiBatch,
-                workerForward,
-                undefined
-            );
-            return;
-        }
         // Font-deps packets and glyph-revision stamps are derived data:
         // nothing to refresh or compile. A revision stamp only announces a
         // glyph edit; the glyph’s own packet or its catch-up carries it, and
@@ -3551,6 +3536,32 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         const isCatalogDoc =
             typeof context.documentId === 'string' &&
             catalogBucketOfDocument(context.documentId) !== null;
+        // When every packet in a local uiBatch carries the exact same commit
+        // `allEntries` (e.g. bulk add/remove station), filter and mark AutoQA
+        // once on the first non-catalog shard and only collect `workerForward`
+        // on the remaining shards. Per-document batches (normal multi-glyph
+        // commits, undo/redo, stranded outboxes) carry distinct entries per
+        // shard and must filter and accumulate every shard.
+        if (
+            context.origin === 'local' &&
+            context.uiBatch?.sharedEntries &&
+            !isCatalogDoc &&
+            lastSharedUiBatchId === context.uiBatch.id
+        ) {
+            const refresh = takeCommittedUiRefresh(
+                [],
+                context.origin,
+                context.uiBatch,
+                workerForward,
+                undefined,
+                { skipped: lastSharedUiBatchSkipped }
+            );
+            if (refresh) {
+                lastSharedUiBatchId = null;
+                dispatchCommittedUiRefresh(refresh);
+            }
+            return;
+        }
         const isCloudCatalogEntry = (entry: ChangeLogEntry): boolean => {
             if (entry.compileChangeSource === 'cloud-catalog' || isCatalogDoc)
                 return true;
@@ -3567,6 +3578,14 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 !(!context.catalogMutatedGlyphs && isCloudCatalogEntry(entry))
         );
         const skipped = allEntries.length > 0 && entries.length === 0;
+        if (
+            context.origin === 'local' &&
+            context.uiBatch?.sharedEntries &&
+            !isCatalogDoc
+        ) {
+            lastSharedUiBatchId = context.uiBatch.id;
+            lastSharedUiBatchSkipped = skipped;
+        }
         if (!skipped) markAutoQaGlyphsFromCommittedEntries(entries);
         const localUndoRedoContext =
             !skipped &&

@@ -489,6 +489,8 @@ export type CommittedUiBatch = {
     id: string;
     index: number;
     count: number;
+    /** True when every packet in the batch carries the exact same entries array. */
+    sharedEntries?: boolean;
 };
 
 /**
@@ -8781,7 +8783,18 @@ export class PatchSyncEngine {
                     packet.documentId,
                     {
                         ...packet.options,
-                        ...(id ? { uiBatch: { id, index, count } } : {}),
+                        ...(id
+                            ? {
+                                  uiBatch: {
+                                      id,
+                                      index,
+                                      count,
+                                      ...(sharedEntries
+                                          ? { sharedEntries: true }
+                                          : {})
+                                  }
+                              }
+                            : {}),
                         ...(renameBatch ? { renameBatch } : {}),
                         ...(sharedEmission ? { sharedEmission } : {})
                     }
@@ -9048,8 +9061,9 @@ export class PatchSyncEngine {
                     }
                 );
             }
-            // This window's UI listeners coalesce a uiBatch and still see
-            // the whole commit on every packet.
+            // This window's UI listeners coalesce a uiBatch; shared-entry bulk
+            // batches carry the full commit on every packet, while per-document
+            // batches carry each packet's own entries.
             for (const cb of this._committedChangeListeners) {
                 cb(emissionEntries, {
                     origin: 'local',
