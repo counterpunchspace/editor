@@ -2504,13 +2504,25 @@ impl RustDoc {
             "second_kern_groups",
             delta.second_kern_groups,
         );
-        insert_meta_opt(
-            &mut self.meta,
-            &mut header_changed,
-            &mut meta_changed,
-            "format_specific",
-            delta.format_specific,
-        );
+        if let Some(next_fs) = delta.format_specific {
+            if let Ok(Value::Object(mut next_obj)) = serde_json::to_value(next_fs) {
+                // Preserve non-compile keys (such as `com.schriftgestalt.Glyphs.userData`)
+                // that `parse_header_font` stripped from `prev_shared.header.format_specific`.
+                if let Some(Value::Object(prev_meta_fs)) = self.meta.get("format_specific") {
+                    for (k, v) in prev_meta_fs {
+                        if !next_obj.contains_key(k)
+                            && !prev_shared.header.format_specific.contains_key(k)
+                        {
+                            next_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                Arc::make_mut(&mut self.meta)
+                    .insert("format_specific".to_string(), Value::Object(next_obj));
+                header_changed = true;
+                meta_changed = true;
+            }
+        }
         if let Some(upm) = delta.upm {
             Arc::make_mut(&mut self.meta).insert("upm".to_string(), Value::from(upm));
             header_changed = true;
@@ -2523,6 +2535,36 @@ impl RustDoc {
             meta_changed = true;
         }
         if let Some(order) = delta.glyph_order {
+            if !order.is_empty() && !self.glyphs.is_empty() {
+                let rank: HashMap<&str, usize> = order
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.as_str(), i))
+                    .collect();
+                let fallback = order.len();
+                let mut needs_sort = false;
+                let mut prev_rank = 0usize;
+                for (i, slot) in self.glyphs.iter().enumerate() {
+                    let r = slot
+                        .name()
+                        .and_then(|n| rank.get(n).copied())
+                        .unwrap_or(fallback);
+                    if i > 0 && r < prev_rank {
+                        needs_sort = true;
+                        break;
+                    }
+                    prev_rank = r;
+                }
+                if needs_sort {
+                    self.glyphs.sort_by_key(|slot| {
+                        slot.name()
+                            .and_then(|n| rank.get(n).copied())
+                            .unwrap_or(fallback)
+                    });
+                    self.rebuild_glyph_index();
+                    self.cached_shared = None;
+                }
+            }
             let order_val = Value::Array(
                 order
                     .iter()

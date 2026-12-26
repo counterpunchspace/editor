@@ -3965,6 +3965,105 @@ pub fn doc_preflight_manual_component_conversion(handle: u32) -> Result<String, 
     })
 }
 
+/// Plan Counterpunch glyph renames in pure Rust (Unicode names, skill suggestions,
+/// feature-aware suffix normalization, followers, and collision resolution).
+#[wasm_bindgen]
+pub fn doc_plan_counterpunch_glyph_renames(
+    handle: u32,
+    codepoint_names_json: &str,
+    extra_renames_json: &str,
+) -> Result<String, JsValue> {
+    let codepoint_names: HashMap<u32, String> =
+        serde_json::from_str(codepoint_names_json).map_err(err_to_js)?;
+    let extra_renames: HashMap<String, String> =
+        serde_json::from_str(extra_renames_json).map_err(err_to_js)?;
+    with_doc_read_layer_result(handle, || "null".to_string(), |layer| {
+        let plan = counterpunch_core::convert::plan_counterpunch_glyph_renames(
+            layer,
+            &codepoint_names,
+            &extra_renames,
+        );
+        serde_json::to_string(&plan).map_err(err_to_js)
+    })
+}
+
+/// Run the unified Convert to Counterpunch pipeline in pure Rust on `handle`.
+#[wasm_bindgen]
+pub fn doc_convert_to_counterpunch(
+    handle: u32,
+    options_json: &str,
+    inputs_json: &str,
+) -> Result<String, JsValue> {
+    let options: counterpunch_core::convert::ConvertToCounterpunchOptions =
+        serde_json::from_str(options_json).map_err(err_to_js)?;
+    let inputs: counterpunch_core::convert::ConvertToCounterpunchInputs =
+        serde_json::from_str(inputs_json).map_err(err_to_js)?;
+    with_doc_mut_result(handle, || "null".to_string(), |doc| {
+        let (res, _modified) = doc
+            .with_layer_mut(|layer| {
+                counterpunch_core::convert::convert_to_counterpunch(layer, &options, &inputs)
+            })
+            .map_err(err_to_js)?;
+        let res = res.map_err(err_to_js)?;
+        serde_json::to_string(&res).map_err(err_to_js)
+    })
+}
+
+/// Apply automatic OpenType feature & class takeover in pure Rust on `handle`.
+#[wasm_bindgen]
+pub fn doc_apply_feature_takeover(
+    handle: u32,
+    generated_json: &str,
+) -> Result<String, JsValue> {
+    let generated: Vec<counterpunch_core::convert::GeneratedFeatureBatch> =
+        serde_json::from_str(generated_json).map_err(err_to_js)?;
+    with_doc_mut_result(handle, || "null".to_string(), |doc| {
+        let (res, _modified) = doc
+            .with_layer_mut(|layer| {
+                counterpunch_core::convert::apply_feature_takeover_in_layer(layer, &generated)
+            })
+            .map_err(err_to_js)?;
+        serde_json::to_string(&res).map_err(err_to_js)
+    })
+}
+
+/// Return a compact JSON array of `{name, codepoints, category, components}` for
+/// every glyph in `handle` so Python skills and feature generators can inspect
+/// the font in one JSON parse without per-glyph JS/Pyodide FFI proxy crossings.
+#[wasm_bindgen]
+pub fn doc_glyph_feature_snapshot_json(handle: u32) -> Result<String, JsValue> {
+    with_doc_read_layer_result(handle, || "[]".to_string(), |layer| {
+        let mut rows: Vec<serde_json::Value> = Vec::new();
+        for gname in layer.glyph_order() {
+            let Some(g) = layer.get_glyph(&gname) else {
+                continue;
+            };
+            let components: Vec<&str> = g
+                .layers
+                .iter()
+                .find(|d| !d.is_background)
+                .map(|d| {
+                    d.shapes
+                        .iter()
+                        .filter_map(|s| match s {
+                            babelfont::Shape::Component(c) => Some(c.reference.as_str()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let category = format!("{:?}", g.category);
+            rows.push(serde_json::json!({
+                "name": g.name.as_str(),
+                "codepoints": g.codepoints,
+                "category": category,
+                "components": components,
+            }));
+        }
+        serde_json::to_string(&rows).map_err(err_to_js)
+    })
+}
+
 fn parse_optional_smolstr_set(raw: Option<String>) -> Result<Option<HashSet<SmolStr>>, JsValue> {
     match raw {
         Some(ref j) if !j.is_empty() => Ok(Some(

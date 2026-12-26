@@ -957,12 +957,16 @@ pub fn rename_glyphs_in_layer(
         }
     }
 
-    // Extract renamed glyphs
-    let mut moved: Vec<(SmolStr, SmolStr, Glyph)> = Vec::new();
-    for (old_name, new_name) in &map {
-        let mut glyph = layer.get_glyph(old_name).unwrap().clone();
-        glyph.name = new_name.clone();
-        moved.push((old_name.clone(), new_name.clone(), glyph));
+    // Extract renamed glyphs in font glyph order.
+    let mut moved: Vec<(SmolStr, SmolStr, Glyph)> = Vec::with_capacity(map.len());
+    for old_name in layer.glyph_order() {
+        if let Some(new_name) = map.get(&old_name) {
+            if let Some(existing) = layer.get_glyph(&old_name) {
+                let mut glyph = existing.clone();
+                glyph.name = new_name.clone();
+                moved.push((old_name, new_name.clone(), glyph));
+            }
+        }
     }
 
     // Apply removals and insertions in delta

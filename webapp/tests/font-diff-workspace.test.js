@@ -5,13 +5,17 @@ import {
 } from '../js/font-diff/font-diff-apply';
 import {
     computeFontDiff,
-    formatFontDiffBriefSummary
+    formatFontDiffBriefSummary,
+    resolveDrawingShapesOnDemand
 } from '../js/font-diff/font-diff-model';
+import { renderGlyphDiffSvg } from '../js/ui/font-diff-panel/glyph-outline-svg';
 import { StagedFontWorkspace } from '../js/font-diff/staged-font-workspace';
 import {
     closeRustDoc,
+    copyRustDoc,
     createRustDocRootView,
-    openRustDoc
+    openRustDoc,
+    runRustConvertToCounterpunch
 } from '../js/rust-doc-store';
 
 function makeFontData() {
@@ -373,6 +377,154 @@ describe('FontDiff & StagedFontWorkspace', () => {
             closeRustDoc(beforeHandle);
             closeRustDoc(afterHandle);
             closeRustDoc(liveHandle);
+        }
+    });
+
+    test('Convert to Counterpunch diff deduplicates pure renames and renders blue auto components in After view', () => {
+        const fontData = {
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    metrics: { Ascender: 800, Descender: -200 }
+                }
+            ],
+            instances: [],
+            names: { family_name: { dflt: 'ConvertDiffTest' } },
+            features: { features: [], classes: {}, prefixes: {} },
+            glyphs: [
+                {
+                    name: 'uni0041',
+                    category: 'Base',
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 600,
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        {
+                                            x: 0,
+                                            y: 0,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        },
+                                        {
+                                            x: 500,
+                                            y: 0,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        },
+                                        {
+                                            x: 250,
+                                            y: 700,
+                                            nodetype: 'Line',
+                                            smooth: false
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    name: 'uni00C1',
+                    category: 'Base',
+                    codepoints: [193],
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 600,
+                            shapes: [
+                                {
+                                    reference: 'uni0041',
+                                    transform: {
+                                        translation: [0, 0],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0],
+                                        order: 'Glyphs'
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        };
+        const beforeHandle = openRustDoc(fontData);
+        const afterHandle = copyRustDoc(beforeHandle);
+        try {
+            const res = runRustConvertToCounterpunch(
+                afterHandle,
+                {
+                    renameGlyphs: true,
+                    automaticComponents: true,
+                    automaticKerningGroups: false,
+                    automaticFeatures: false
+                },
+                { codepointNames: { 65: 'A', 193: 'Aacute' } }
+            );
+            expect(res.renamed).toEqual([
+                ['uni0041', 'A'],
+                ['uni00C1', 'Aacute']
+            ]);
+            expect(res.convertedGlyphNames).toEqual(['Aacute']);
+
+            const diff = computeFontDiff(beforeHandle, afterHandle, {
+                renamedGlyphs: res.renamed,
+                deferShapes: true
+            });
+            expect(diff.renames.map((r) => `${r.from}->${r.to}`)).toEqual([
+                'uni0041->A',
+                'uni00C1->Aacute'
+            ]);
+            // Purely renamed glyph 'A' must not appear in diff.glyphs
+            expect(diff.glyphs.map((g) => g.name)).toEqual(['Aacute']);
+            const aacute = diff.glyphs[0];
+            expect(aacute.beforeName).toBe('uni00C1');
+            expect(aacute.drawings).toHaveLength(1);
+            expect(aacute.drawings[0].metadataChanges).toEqual([
+                {
+                    label: 'component “A” alignment',
+                    beforeValue: 'unset (manual)',
+                    afterValue: 'automatic (1)'
+                }
+            ]);
+
+            resolveDrawingShapesOnDemand(
+                beforeHandle,
+                afterHandle,
+                aacute,
+                aacute.drawings[0]
+            );
+            expect(aacute.drawings[0].beforeShapes.length).toBeGreaterThan(0);
+            expect(aacute.drawings[0].afterShapes.length).toBeGreaterThan(0);
+            expect(aacute.drawings[0].beforeShapes[0].__diffFillKind).toBe(
+                'manual'
+            );
+            expect(aacute.drawings[0].afterShapes[0].__diffFillKind).toBe(
+                'auto'
+            );
+
+            const afterSvg = renderGlyphDiffSvg({
+                beforeShapes: aacute.drawings[0].beforeShapes,
+                afterShapes: aacute.drawings[0].afterShapes,
+                beforeWidth: aacute.drawings[0].beforeWidth,
+                afterWidth: aacute.drawings[0].afterWidth,
+                mode: 'after'
+            });
+            expect(afterSvg).toContain('font-diff-kind-auto');
+        } finally {
+            closeRustDoc(beforeHandle);
+            closeRustDoc(afterHandle);
         }
     });
 });

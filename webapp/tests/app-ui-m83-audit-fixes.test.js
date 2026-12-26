@@ -14,7 +14,10 @@
 
 const sparseRename = require('../js/sparse-rename');
 const editRefusalNotice = require('../js/glyph-canvas/edit-refusal-notice');
-const counterpunchGlyphRenames = require('../js/counterpunch-glyph-renames');
+const rustDocStore = require('../js/rust-doc-store');
+const fontDiffModel = require('../js/font-diff/font-diff-model');
+const { glyphDataIndex } = require('../js/glyph-data');
+const { skillManager } = require('../js/skills/skill-manager');
 const {
     featureGeneratorEngine
 } = require('../js/skills/feature-generator-engine');
@@ -259,27 +262,78 @@ describe('Cycle 83 AP-2: Convert to Counterpunch preflight and convert rejection
         expect(unhandledRejections).toHaveLength(0);
     });
 
-    test('catches planGlyphRenamesForFont rejection inside runConvertToCounterpunch and reports refusal', async () => {
-        const error = new Error('Skill rename planner crashed');
+    test('catches convertToCounterpunch rejection on confirm and reports refusal', async () => {
+        const error = new Error('Rust conversion failed');
         const reportSpy = jest
             .spyOn(editRefusalNotice, 'reportRefusedEdit')
             .mockImplementation(() => {});
-        jest.spyOn(counterpunchGlyphRenames, 'planGlyphRenamesForFont')
-            .mockResolvedValueOnce({
-                renames: new Map([['oldA', 'A']]),
-                skipped: []
-            })
-            .mockRejectedValueOnce(error);
+        jest.spyOn(glyphDataIndex, 'ensureReady').mockResolvedValue();
+        jest.spyOn(skillManager, 'ensureReady').mockResolvedValue();
+        jest.spyOn(skillManager, 'renameSuggestions').mockResolvedValue({});
+        jest.spyOn(skillManager, 'kerningGroups').mockResolvedValue({});
         jest.spyOn(featureGeneratorEngine, 'ensureReady').mockResolvedValue();
-        jest.spyOn(featureGeneratorEngine, 'previewTakeover').mockReturnValue(
-            null
+        jest.spyOn(
+            featureGeneratorEngine,
+            'generateBatchesForHandle'
+        ).mockReturnValue({ batches: [], diagnostics: [] });
+        jest.spyOn(rustDocStore, 'runRustGlyphFeatureSnapshot').mockReturnValue(
+            []
         );
+        jest.spyOn(
+            rustDocStore,
+            'runRustPlanCounterpunchGlyphRenames'
+        ).mockReturnValue({ renames: [['oldA', 'A']], skipped: [] });
+        jest.spyOn(rustDocStore, 'copyRustDoc').mockReturnValue(2);
+        jest.spyOn(rustDocStore, 'closeRustDoc').mockImplementation(() => {});
+        jest.spyOn(rustDocStore, 'getRustDocRevision').mockReturnValue(1);
+        jest.spyOn(
+            rustDocStore,
+            'runRustConvertToCounterpunch'
+        ).mockReturnValue({
+            renamed: [['oldA', 'A']],
+            skippedRenames: [],
+            convertedGlyphNames: [],
+            compositeGlyphCount: 0,
+            kerningGroupChangeCount: 0,
+            migratedKerningPairCount: 0,
+            enabledManagedKerningGroups: false,
+            removedFeatureCount: 0,
+            keptFeatureCount: 0,
+            generatedFeatureCount: 0
+        });
+        jest.spyOn(rustDocStore, 'runRustApplyFeatureTakeover').mockReturnValue(
+            {
+                removedCount: 0,
+                keptCount: 0,
+                generatedCount: 0,
+                retainedKeys: []
+            }
+        );
+        jest.spyOn(fontDiffModel, 'computeFontDiff').mockReturnValue({
+            isEmpty: false,
+            summary: {
+                totalOperations: 1,
+                glyphsAdded: 0,
+                glyphsModified: 0,
+                glyphsRemoved: 0,
+                glyphsRenamed: 1,
+                kerningChanged: 0,
+                featuresChanged: 0,
+                fontInfoChanged: 0
+            },
+            renames: [{ id: 'rename:oldA->A', from: 'oldA', to: 'A' }],
+            glyphs: [],
+            kerning: [],
+            features: [],
+            fontInfo: [],
+            operations: []
+        });
 
         const font = {
-            preflightManualComponentConversion: jest.fn(() => ({
-                convertibleGlyphNames: [],
-                compositeGlyphCount: 0
-            }))
+            docHandle: 1,
+            convertToCounterpunch: jest.fn(() => {
+                throw error;
+            })
         };
         window.currentFontModel = font;
         window.fontManager = {

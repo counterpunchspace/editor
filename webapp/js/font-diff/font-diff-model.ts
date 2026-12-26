@@ -10,10 +10,19 @@ import { isPlainObject } from '../yjs-prelim';
 
 export type FontDiffItemKind = 'added' | 'modified' | 'removed';
 
+export interface FontDiffFieldChange {
+    label: string;
+    beforeValue: unknown;
+    afterValue: unknown;
+}
+
+export type FontDiffDrawingKind = 'station' | 'copy' | 'free' | 'background';
+
 export interface FontDiffDrawingSnapshot {
     drawingId: string;
     stationId: string | null;
     stationName: string | null;
+    drawingKind?: FontDiffDrawingKind;
     kind: FontDiffItemKind;
     beforeWidth: number | null;
     afterWidth: number | null;
@@ -22,14 +31,17 @@ export interface FontDiffDrawingSnapshot {
     beforeAnchors: unknown[];
     afterAnchors: unknown[];
     changedFields: string[];
+    metadataChanges?: FontDiffFieldChange[];
 }
 
 export interface FontDiffGlyphItem {
     id: string;
     name: string;
+    beforeName?: string;
     kind: FontDiffItemKind;
     drawings: FontDiffDrawingSnapshot[];
     changedProperties: string[];
+    propertyChanges?: FontDiffFieldChange[];
     operationIndices: number[];
 }
 
@@ -67,11 +79,18 @@ export interface FontDiffPropertyItem {
     operationIndices: number[];
 }
 
+export interface FontDiffRenameItem {
+    id: string;
+    from: string;
+    to: string;
+}
+
 export interface FontDiffSummaryCounts {
     totalOperations: number;
     glyphsAdded: number;
     glyphsModified: number;
     glyphsRemoved: number;
+    glyphsRenamed?: number;
     kerningChanged: number;
     featuresChanged: number;
     fontInfoChanged: number;
@@ -90,11 +109,18 @@ export interface FontDiff {
     /** Default station metrics; glyph drawings are ordered default station first. */
     metrics?: FontDiffMetrics | null;
     defaultStationId?: string | null;
+    renames?: FontDiffRenameItem[];
     glyphs: FontDiffGlyphItem[];
     kerning: FontDiffKerningItem[];
     features: FontDiffFeatureItem[];
     fontInfo: FontDiffPropertyItem[];
     operations: SyntheticChangeOperation[];
+}
+
+export interface ComputeFontDiffOptions {
+    renamedGlyphs?: ReadonlyArray<[string, string]>;
+    /** Skip eager SVG shape resolution across all changed glyphs for fast previews. */
+    deferShapes?: boolean;
 }
 
 function readJsonPathFromHandle(
@@ -125,22 +151,56 @@ function readJsonPathFromHandle(
     return cursor;
 }
 
+let activeGlyphNameIndexCache: Map<number, Map<string, number>> | null = null;
+let activeGlyphRecordCache: Map<
+    number,
+    Map<string, Record<string, unknown> | null>
+> | null = null;
+
 function readGlyphRecordByName(
     handle: number,
     glyphName: string
 ): Record<string, unknown> | null {
+    if (activeGlyphRecordCache) {
+        let perHandle = activeGlyphRecordCache.get(handle);
+        if (!perHandle) {
+            perHandle = new Map();
+            activeGlyphRecordCache.set(handle, perHandle);
+        }
+        if (perHandle.has(glyphName)) {
+            return perHandle.get(glyphName) ?? null;
+        }
+    }
     const backend = getRustDocBackend();
     if (typeof backend.doc_glyph_names_json === 'function') {
         try {
-            const rawNames = backend.doc_glyph_names_json(handle);
-            if (typeof rawNames === 'string') {
-                const names = JSON.parse(rawNames) as unknown[];
-                const idx = names.indexOf(glyphName);
-                if (idx >= 0) {
-                    const rec = readJsonPathFromHandle(handle, ['glyphs', idx]);
-                    return isPlainObject(rec) ? rec : null;
+            let nameMap = activeGlyphNameIndexCache?.get(handle);
+            if (!nameMap) {
+                const rawNames = backend.doc_glyph_names_json(handle);
+                if (typeof rawNames === 'string') {
+                    const names = JSON.parse(rawNames) as unknown[];
+                    nameMap = new Map<string, number>();
+                    for (let i = 0; i < names.length; i += 1) {
+                        const n = names[i];
+                        if (typeof n === 'string') nameMap.set(n, i);
+                    }
+                    activeGlyphNameIndexCache?.set(handle, nameMap);
                 }
-                return null;
+            }
+            if (nameMap) {
+                const idx = nameMap.get(glyphName);
+                const result =
+                    idx !== undefined
+                        ? (() => {
+                              const rec = readJsonPathFromHandle(handle, [
+                                  'glyphs',
+                                  idx
+                              ]);
+                              return isPlainObject(rec) ? rec : null;
+                          })()
+                        : null;
+                activeGlyphRecordCache?.get(handle)?.set(glyphName, result);
+                return result;
             }
         } catch {
             // Fall through
@@ -637,7 +697,25 @@ function diffKerningMapEntries(
  */
 export function computeFontDiff(
     beforeHandle: number,
-    afterHandle: number
+    afterHandle: number,
+    options?: ComputeFontDiffOptions
+): FontDiff {
+    const prevNameCache = activeGlyphNameIndexCache;
+    const prevRecCache = activeGlyphRecordCache;
+    activeGlyphNameIndexCache = new Map();
+    activeGlyphRecordCache = new Map();
+    try {
+        return computeFontDiffInner(beforeHandle, afterHandle, options);
+    } finally {
+        activeGlyphNameIndexCache = prevNameCache;
+        activeGlyphRecordCache = prevRecCache;
+    }
+}
+
+function computeFontDiffInner(
+    beforeHandle: number,
+    afterHandle: number,
+    options?: ComputeFontDiffOptions
 ): FontDiff {
     const afterRoot = createRustDocRootView(afterHandle) as Record<
         string,
@@ -658,10 +736,12 @@ export function computeFontDiff(
                 glyphsAdded: 0,
                 glyphsModified: 0,
                 glyphsRemoved: 0,
+                glyphsRenamed: 0,
                 kerningChanged: 0,
                 featuresChanged: 0,
                 fontInfoChanged: 0
             },
+            renames: [],
             glyphs: [],
             kerning: [],
             features: [],
@@ -670,10 +750,21 @@ export function computeFontDiff(
         };
     }
 
+    const afterStationNames = readStationNameMap(afterHandle);
     const stationNames = new Map<string, string>([
         ...readStationNameMap(beforeHandle),
-        ...readStationNameMap(afterHandle)
+        ...afterStationNames
     ]);
+    const stationOrder = new Map<string, number>();
+    let stationOrdIdx = 0;
+    for (const sid of afterStationNames.keys()) {
+        stationOrder.set(sid, stationOrdIdx++);
+    }
+    for (const sid of stationNames.keys()) {
+        if (!stationOrder.has(sid)) {
+            stationOrder.set(sid, stationOrdIdx++);
+        }
+    }
     const defaultStation = readDefaultStation(afterHandle);
     const defaultStationId =
         typeof defaultStation?.id === 'string' ? defaultStation.id : null;
@@ -712,6 +803,52 @@ export function computeFontDiff(
         }
 
         if (head === 'first_kern_groups' || head === 'second_kern_groups') {
+            if (path.length === 1) {
+                const beforeMap = isPlainObject(op.oldValue)
+                    ? (op.oldValue as Record<string, unknown>)
+                    : {};
+                const afterMap = isPlainObject(op.newValue)
+                    ? (op.newValue as Record<string, unknown>)
+                    : {};
+                const allGroupNames = Array.from(
+                    new Set([
+                        ...Object.keys(beforeMap),
+                        ...Object.keys(afterMap)
+                    ])
+                ).sort((a, b) => a.localeCompare(b));
+                for (const groupName of allGroupNames) {
+                    const beforeMembers = Array.isArray(beforeMap[groupName])
+                        ? beforeMap[groupName]
+                        : null;
+                    const afterMembers = Array.isArray(afterMap[groupName])
+                        ? afterMap[groupName]
+                        : null;
+                    if (isDeepEqual(beforeMembers, afterMembers)) continue;
+                    const kind: FontDiffItemKind = !beforeMembers
+                        ? 'added'
+                        : !afterMembers
+                          ? 'removed'
+                          : 'modified';
+                    kerning.push({
+                        id: `kern-group:${head}:${groupName}`,
+                        kind,
+                        entryType: 'group',
+                        stationId: null,
+                        stationName: null,
+                        direction: null,
+                        left:
+                            head === 'first_kern_groups' ? `@${groupName}` : '',
+                        right:
+                            head === 'second_kern_groups'
+                                ? `@${groupName}`
+                                : '',
+                        beforeValue: beforeMembers,
+                        afterValue: afterMembers,
+                        operationIndices: [index]
+                    });
+                }
+                return;
+            }
             const groupName = path[1] != null ? String(path[1]) : head;
             kerning.push({
                 id: `kern-group:${head}:${groupName}`,
@@ -804,6 +941,139 @@ export function computeFontDiff(
         }
 
         if (head === 'features') {
+            const pushFeatureItem = (
+                section: 'features' | 'classes' | 'prefixes',
+                tag: string,
+                kind: FontDiffItemKind,
+                beforeCode: string,
+                afterCode: string
+            ) => {
+                const existing = features.find(
+                    (f) => f.section === section && f.tag === tag
+                );
+                if (existing) {
+                    if (!existing.operationIndices.includes(index)) {
+                        existing.operationIndices.push(index);
+                    }
+                    return;
+                }
+                features.push({
+                    id: `feat:${section}:${tag}:${index}`,
+                    kind,
+                    section,
+                    tag,
+                    beforeCode,
+                    afterCode,
+                    operationIndices: [index]
+                });
+            };
+
+            const diffFeatureTupleArray = (
+                beforeArr: unknown,
+                afterArr: unknown
+            ) => {
+                const indexTuples = (raw: unknown) => {
+                    const arr = Array.isArray(raw) ? raw : [];
+                    const counts = new Map<string, number>();
+                    const entries: Array<{
+                        key: string;
+                        code: string;
+                        raw: unknown;
+                    }> = [];
+                    for (const item of arr) {
+                        if (!Array.isArray(item) || typeof item[0] !== 'string')
+                            continue;
+                        const baseTag = item[0];
+                        const occ = (counts.get(baseTag) ?? 0) + 1;
+                        counts.set(baseTag, occ);
+                        const key =
+                            occ === 1 ? baseTag : `${baseTag} (#${occ})`;
+                        entries.push({
+                            key,
+                            code: extractFeatureCode(item[1]),
+                            raw: item[1]
+                        });
+                    }
+                    return entries;
+                };
+                const beforeEntries = indexTuples(beforeArr);
+                const afterEntries = indexTuples(afterArr);
+                const beforeByKey = new Map(
+                    beforeEntries.map((e) => [e.key, e])
+                );
+                const afterByKey = new Map(afterEntries.map((e) => [e.key, e]));
+                const orderedKeys: string[] = [];
+                const seen = new Set<string>();
+                for (const e of afterEntries) {
+                    if (!seen.has(e.key)) {
+                        seen.add(e.key);
+                        orderedKeys.push(e.key);
+                    }
+                }
+                for (const e of beforeEntries) {
+                    if (!seen.has(e.key)) {
+                        seen.add(e.key);
+                        orderedKeys.push(e.key);
+                    }
+                }
+                for (const key of orderedKeys) {
+                    const b = beforeByKey.get(key);
+                    const a = afterByKey.get(key);
+                    if (b && a && isDeepEqual(b.raw, a.raw)) continue;
+                    const kind: FontDiffItemKind = !b
+                        ? 'added'
+                        : !a
+                          ? 'removed'
+                          : 'modified';
+                    pushFeatureItem(
+                        'features',
+                        key,
+                        kind,
+                        b?.code ?? '',
+                        a?.code ?? ''
+                    );
+                }
+            };
+
+            const diffFeatureRecordMap = (
+                section: 'classes' | 'prefixes',
+                beforeRaw: unknown,
+                afterRaw: unknown
+            ) => {
+                const bMap = isPlainObject(beforeRaw) ? beforeRaw : {};
+                const aMap = isPlainObject(afterRaw) ? afterRaw : {};
+                const keys = Array.from(
+                    new Set([...Object.keys(aMap), ...Object.keys(bMap)])
+                );
+                for (const k of keys) {
+                    const bv = bMap[k];
+                    const av = aMap[k];
+                    if (isDeepEqual(bv, av)) continue;
+                    const kind: FontDiffItemKind =
+                        bv === undefined
+                            ? 'added'
+                            : av === undefined
+                              ? 'removed'
+                              : 'modified';
+                    pushFeatureItem(
+                        section,
+                        k,
+                        kind,
+                        bv === undefined ? '' : extractFeatureCode(bv),
+                        av === undefined ? '' : extractFeatureCode(av)
+                    );
+                }
+            };
+
+            if (path.length === 1) {
+                const bObj = isPlainObject(op.oldValue) ? op.oldValue : {};
+                const aObj = isPlainObject(op.newValue) ? op.newValue : {};
+                diffFeatureTupleArray(bObj.features, aObj.features);
+                diffFeatureRecordMap('classes', bObj.classes, aObj.classes);
+                diffFeatureRecordMap('prefixes', bObj.prefixes, aObj.prefixes);
+                return;
+            }
+
             const sectionRaw = path[1];
             const section: 'features' | 'classes' | 'prefixes' =
                 sectionRaw === 'classes'
@@ -811,36 +1081,81 @@ export function computeFontDiff(
                     : sectionRaw === 'prefixes'
                       ? 'prefixes'
                       : 'features';
-            let tag = path.slice(2).join('.') || section;
-            if (section === 'features' && typeof path[2] === 'number') {
-                const afterFeats = readJsonPathFromHandle(afterHandle, [
-                    'features',
-                    'features',
-                    path[2]
-                ]);
-                const beforeFeats = readJsonPathFromHandle(beforeHandle, [
-                    'features',
-                    'features',
-                    path[2]
-                ]);
-                const tuple = Array.isArray(afterFeats)
-                    ? afterFeats
-                    : Array.isArray(beforeFeats)
-                      ? beforeFeats
-                      : null;
-                if (tuple && typeof tuple[0] === 'string') {
-                    tag = tuple[0];
+
+            if (path.length === 2) {
+                if (section === 'features') {
+                    diffFeatureTupleArray(op.oldValue, op.newValue);
+                } else {
+                    diffFeatureRecordMap(section, op.oldValue, op.newValue);
                 }
+                return;
             }
-            features.push({
-                id: `feat:${section}:${tag}:${index}`,
-                kind: opKind(op),
+
+            if (section === 'features' && typeof path[2] === 'number') {
+                const beforeTuple = readJsonPathFromHandle(beforeHandle, [
+                    'features',
+                    'features',
+                    path[2]
+                ]);
+                const afterTuple = readJsonPathFromHandle(afterHandle, [
+                    'features',
+                    'features',
+                    path[2]
+                ]);
+                const tuple = Array.isArray(afterTuple)
+                    ? afterTuple
+                    : Array.isArray(beforeTuple)
+                      ? beforeTuple
+                      : null;
+                const tag =
+                    tuple && typeof tuple[0] === 'string'
+                        ? tuple[0]
+                        : String(path[2]);
+                const beforeCode = Array.isArray(beforeTuple)
+                    ? extractFeatureCode(beforeTuple[1])
+                    : extractFeatureCode(op.oldValue);
+                const afterCode = Array.isArray(afterTuple)
+                    ? extractFeatureCode(afterTuple[1])
+                    : extractFeatureCode(op.newValue);
+                pushFeatureItem(
+                    'features',
+                    tag,
+                    opKind(op),
+                    beforeCode,
+                    afterCode
+                );
+                return;
+            }
+
+            const entryKey =
+                typeof path[2] === 'string'
+                    ? path[2]
+                    : path.slice(2).join('.') || section;
+            const beforeEntry = readJsonPathFromHandle(beforeHandle, [
+                'features',
                 section,
-                tag,
-                beforeCode: extractFeatureCode(op.oldValue),
-                afterCode: extractFeatureCode(op.newValue),
-                operationIndices: [index]
-            });
+                entryKey
+            ]);
+            const afterEntry = readJsonPathFromHandle(afterHandle, [
+                'features',
+                section,
+                entryKey
+            ]);
+            const kind: FontDiffItemKind =
+                beforeEntry === undefined
+                    ? 'added'
+                    : afterEntry === undefined
+                      ? 'removed'
+                      : 'modified';
+            pushFeatureItem(
+                section,
+                entryKey,
+                kind,
+                beforeEntry === undefined
+                    ? ''
+                    : extractFeatureCode(beforeEntry),
+                afterEntry === undefined ? '' : extractFeatureCode(afterEntry)
+            );
             return;
         }
 
@@ -855,26 +1170,286 @@ export function computeFontDiff(
         });
     });
 
+    const renames: FontDiffRenameItem[] = [];
+    const renamedFromSet = new Set<string>();
+    const renamedOldToNew = new Map<string, string>();
+    const renamedToToFrom = new Map<string, string>();
+    for (const [from, to] of options?.renamedGlyphs ?? []) {
+        if (!from || !to || from === to) continue;
+        renames.push({ id: `rename:${from}->${to}`, from, to });
+        renamedFromSet.add(from);
+        renamedOldToNew.set(from, to);
+        renamedToToFrom.set(to, from);
+    }
+
+    const normalizeNodeForComparison = (node: unknown): unknown => {
+        if (!isPlainObject(node)) return node;
+        if (node.smooth === false) {
+            const copy = { ...node };
+            delete copy.smooth;
+            return copy;
+        }
+        return node;
+    };
+
+    const normalizeShapeForComparison = (
+        shape: unknown,
+        applyRenames: boolean
+    ): unknown => {
+        if (!isPlainObject(shape)) return shape;
+        if (Array.isArray(shape.nodes)) {
+            const normNodes = shape.nodes.map(normalizeNodeForComparison);
+            const copy: Record<string, unknown> = {
+                ...shape,
+                nodes: normNodes
+            };
+            if (
+                isPlainObject(copy.format_specific) &&
+                Object.keys(copy.format_specific).length === 0
+            ) {
+                delete copy.format_specific;
+            }
+            return copy;
+        }
+        if (typeof shape.reference === 'string') {
+            const copy: Record<string, unknown> = { ...shape };
+            if (applyRenames) {
+                const mapped = renamedOldToNew.get(shape.reference);
+                if (mapped && mapped !== shape.reference) {
+                    copy.reference = mapped;
+                }
+            }
+            if (
+                isPlainObject(copy.format_specific) &&
+                Object.keys(copy.format_specific).length === 0
+            ) {
+                delete copy.format_specific;
+            }
+            return copy;
+        }
+        return shape;
+    };
+
+    const normalizeMetricsKeyForRename = (raw: unknown): unknown => {
+        if (typeof raw !== 'string' || renamedOldToNew.size === 0) return raw;
+        const m = /^(=+)(?:\|)?([A-Za-z0-9_.-]+)(.*)$/.exec(raw.trim());
+        if (!m) return raw;
+        const mapped = renamedOldToNew.get(m[2]!);
+        if (!mapped) return raw;
+        const mirror = raw.trim().slice(m[1]!.length).startsWith('|')
+            ? '|'
+            : '';
+        return `${m[1]}${mirror}${mapped}${m[3]}`;
+    };
+
+    const normalizeLayerForComparison = (
+        layer: Record<string, unknown> | null,
+        applyRenames: boolean
+    ): Record<string, unknown> | null => {
+        if (!layer) return null;
+        const copy: Record<string, unknown> = { ...layer };
+        if (Array.isArray(copy.shapes)) {
+            copy.shapes = copy.shapes.map((s) =>
+                normalizeShapeForComparison(s, applyRenames)
+            );
+        }
+        if (Array.isArray(copy.anchors) && copy.anchors.length === 0) {
+            delete copy.anchors;
+        }
+        if (Array.isArray(copy.guides) && copy.guides.length === 0) {
+            delete copy.guides;
+        }
+        if (isPlainObject(copy.format_specific)) {
+            const fs: Record<string, unknown> = { ...copy.format_specific };
+            if (applyRenames) {
+                for (const mkKey of [
+                    'com.schriftgestalt.Glyphs.leftMetricsKey',
+                    'com.schriftgestalt.Glyphs.rightMetricsKey'
+                ]) {
+                    if (mkKey in fs) {
+                        fs[mkKey] = normalizeMetricsKeyForRename(fs[mkKey]);
+                    }
+                }
+            }
+            if (Object.keys(fs).length === 0) {
+                delete copy.format_specific;
+            } else {
+                copy.format_specific = fs;
+            }
+        }
+        return copy;
+    };
+
+    const diffFormatSpecificKeys = (
+        prefix: string,
+        beforeFs: unknown,
+        afterFs: unknown,
+        out: FontDiffFieldChange[]
+    ): void => {
+        const bObj = isPlainObject(beforeFs) ? beforeFs : {};
+        const aObj = isPlainObject(afterFs) ? afterFs : {};
+        const keys = Array.from(
+            new Set([...Object.keys(bObj), ...Object.keys(aObj)])
+        ).sort();
+        for (const k of keys) {
+            if (isDeepEqual(bObj[k], aObj[k])) continue;
+            out.push({
+                label: `${prefix}.${k}`,
+                beforeValue: bObj[k],
+                afterValue: aObj[k]
+            });
+        }
+    };
+
+    const collectDrawingMetadataChanges = (
+        bl: Record<string, unknown> | null,
+        al: Record<string, unknown> | null
+    ): FontDiffFieldChange[] => {
+        const out: FontDiffFieldChange[] = [];
+        if (!bl && !al) return out;
+        diffFormatSpecificKeys(
+            'drawing.format_specific',
+            bl?.format_specific,
+            al?.format_specific,
+            out
+        );
+        // Component-level format_specific (e.g. automatic alignment)
+        const bShapes = Array.isArray(bl?.shapes) ? bl!.shapes : [];
+        const aShapes = Array.isArray(al?.shapes) ? al!.shapes : [];
+        const maxLen = Math.max(bShapes.length, aShapes.length);
+        for (let i = 0; i < maxLen; i += 1) {
+            const bs = isPlainObject(bShapes[i]) ? bShapes[i] : null;
+            const as = isPlainObject(aShapes[i]) ? aShapes[i] : null;
+            if (!bs || !as) continue;
+            if (
+                typeof bs.reference === 'string' ||
+                typeof as.reference === 'string'
+            ) {
+                const refName =
+                    (typeof as.reference === 'string' && as.reference) ||
+                    (typeof bs.reference === 'string' && bs.reference) ||
+                    `#${i}`;
+                const bFs = isPlainObject(bs.format_specific)
+                    ? bs.format_specific
+                    : {};
+                const aFs = isPlainObject(as.format_specific)
+                    ? as.format_specific
+                    : {};
+                const alignKey = GLYPHS_COMPONENT_ALIGNMENT_KEY;
+                if (!isDeepEqual(bFs[alignKey], aFs[alignKey])) {
+                    const fmtAlign = (v: unknown) =>
+                        v === 1
+                            ? 'automatic (1)'
+                            : v === -1
+                              ? 'manual (-1)'
+                              : v === undefined
+                                ? 'unset (manual)'
+                                : String(v);
+                    out.push({
+                        label: `component “${refName}” alignment`,
+                        beforeValue: fmtAlign(bFs[alignKey]),
+                        afterValue: fmtAlign(aFs[alignKey])
+                    });
+                }
+                const otherKeys = Array.from(
+                    new Set([...Object.keys(bFs), ...Object.keys(aFs)])
+                )
+                    .filter((k) => k !== alignKey)
+                    .sort();
+                for (const k of otherKeys) {
+                    if (isDeepEqual(bFs[k], aFs[k])) continue;
+                    out.push({
+                        label: `component “${refName}”.${k}`,
+                        beforeValue: bFs[k],
+                        afterValue: aFs[k]
+                    });
+                }
+            }
+        }
+        return out;
+    };
+
+    const collectGlyphPropertyChanges = (
+        beforeGlyph: Record<string, unknown> | null,
+        afterGlyph: Record<string, unknown> | null,
+        changedProps: string[]
+    ): FontDiffFieldChange[] => {
+        const out: FontDiffFieldChange[] = [];
+        for (const prop of changedProps) {
+            const bv = beforeGlyph?.[prop];
+            const av = afterGlyph?.[prop];
+            if (prop === 'format_specific') {
+                const bObj = isPlainObject(bv) ? { ...bv } : {};
+                for (const mkKey of [
+                    'com.schriftgestalt.Glyphs.leftMetricsKey',
+                    'com.schriftgestalt.Glyphs.rightMetricsKey'
+                ]) {
+                    if (mkKey in bObj) {
+                        bObj[mkKey] = normalizeMetricsKeyForRename(bObj[mkKey]);
+                    }
+                }
+                diffFormatSpecificKeys('format_specific', bObj, av, out);
+            } else if (!isDeepEqual(bv, av)) {
+                out.push({
+                    label: prop,
+                    beforeValue: bv,
+                    afterValue: av
+                });
+            }
+        }
+        return out;
+    };
+
+    const formatDrawingTabLabel = (
+        layer: Record<string, unknown> | null,
+        lid: string,
+        stationId: string | null,
+        drawingKind: FontDiffDrawingKind
+    ): string | null => {
+        if (!stationId) {
+            const rawName =
+                typeof layer?.name === 'string' ? layer.name.trim() : '';
+            return rawName || lid;
+        }
+        const base = stationNames.get(stationId) ?? stationId;
+        if (drawingKind === 'station') return base;
+        if (drawingKind === 'background') return `${base} (Background)`;
+        const rawName =
+            typeof layer?.name === 'string' ? layer.name.trim() : '';
+        if (rawName && rawName !== base) {
+            return rawName.startsWith(base) ? rawName : `${base} · ${rawName}`;
+        }
+        return `${base} (Copy)`;
+    };
+
     const glyphs: FontDiffGlyphItem[] = [];
     let glyphsAdded = 0;
     let glyphsModified = 0;
     let glyphsRemoved = 0;
 
     for (const [name, bucket] of glyphOpsByName.entries()) {
-        const beforeGlyph = readGlyphRecordByName(beforeHandle, name);
+        if (renamedFromSet.has(name) && !renamedToToFrom.has(name)) {
+            continue;
+        }
+        const renamedFrom = renamedToToFrom.get(name) ?? null;
+        const beforeGlyph = readGlyphRecordByName(
+            beforeHandle,
+            renamedFrom ?? name
+        );
         const afterGlyph = readGlyphRecordByName(afterHandle, name);
         let kind: FontDiffItemKind = 'modified';
-        if (bucket.wholeOp?.op === 'add' || (!beforeGlyph && afterGlyph)) {
+        if (renamedFrom) {
+            kind = 'modified';
+        } else if (
+            bucket.wholeOp?.op === 'add' ||
+            (!beforeGlyph && afterGlyph)
+        ) {
             kind = 'added';
-            glyphsAdded += 1;
         } else if (
             bucket.wholeOp?.op === 'remove' ||
             (beforeGlyph && !afterGlyph)
         ) {
             kind = 'removed';
-            glyphsRemoved += 1;
-        } else {
-            glyphsModified += 1;
         }
 
         const beforeLayers = mapLayersById(beforeGlyph);
@@ -883,61 +1458,123 @@ export function computeFontDiff(
             ...beforeLayers.keys(),
             ...afterLayers.keys()
         ]);
-        const drawings: FontDiffDrawingSnapshot[] = [];
+        const changedEntries: Array<{
+            lid: string;
+            bl: Record<string, unknown> | null;
+            al: Record<string, unknown> | null;
+            stationId: string | null;
+            drawingKind: FontDiffDrawingKind;
+        }> = [];
         for (const lid of allLayerIds) {
             const bl = beforeLayers.get(lid) ?? null;
             const al = afterLayers.get(lid) ?? null;
-            if (bl && al && isDeepEqual(bl, al)) continue;
-            const dKind: FontDiffItemKind = !bl
-                ? 'added'
-                : !al
-                  ? 'removed'
-                  : 'modified';
+            const normBl = normalizeLayerForComparison(bl, true);
+            const normAl = normalizeLayerForComparison(al, false);
+            if (normBl && normAl && isDeepEqual(normBl, normAl)) continue;
             const stationId = extractStationId(al) ?? extractStationId(bl);
-            drawings.push({
-                drawingId: lid,
+            const refLayer = al ?? bl;
+            const isBackground = refLayer?.is_background === true;
+            const masterType = isPlainObject(refLayer?.master)
+                ? refLayer!.master.type
+                : null;
+            const drawingKind: FontDiffDrawingKind = isBackground
+                ? 'background'
+                : stationId !== null &&
+                    (lid === stationId || masterType === 'DefaultForMaster')
+                  ? 'station'
+                  : masterType === 'FreeFloating' || stationId === null
+                    ? 'free'
+                    : 'copy';
+            changedEntries.push({
+                lid,
+                bl,
+                al,
                 stationId,
-                stationName: stationId
-                    ? (stationNames.get(stationId) ?? stationId)
-                    : null,
-                kind: dKind,
-                beforeWidth: extractDrawingNumber(bl, 'width'),
-                afterWidth: extractDrawingNumber(al, 'width'),
-                beforeShapes: resolveRenderableShapes(
-                    beforeHandle,
-                    bl,
-                    stationId
-                ),
-                afterShapes: resolveRenderableShapes(
-                    afterHandle,
-                    al,
-                    stationId
-                ),
-                beforeAnchors: extractDrawingArray(bl, 'anchors'),
-                afterAnchors: extractDrawingArray(al, 'anchors'),
-                changedFields: classifyDrawingChanges(bl, al)
+                drawingKind
             });
         }
 
-        if (defaultStationId) {
-            const isDefault = (d: FontDiffDrawingSnapshot) =>
-                d.stationId === defaultStationId &&
-                d.drawingId === defaultStationId;
-            const isAtDefault = (d: FontDiffDrawingSnapshot) =>
-                d.stationId === defaultStationId;
-            drawings.sort(
-                (a, b) =>
-                    Number(isDefault(b)) - Number(isDefault(a)) ||
-                    Number(isAtDefault(b)) - Number(isAtDefault(a))
-            );
+        const changedProps = Array.from(bucket.properties).filter(
+            (prop) => !(renamedFrom && prop === 'name')
+        );
+        const propertyChanges = collectGlyphPropertyChanges(
+            beforeGlyph,
+            afterGlyph,
+            changedProps
+        );
+
+        // Skip glyphs whose only change was renaming or updating component references to renamed glyphs.
+        if (changedEntries.length === 0 && propertyChanges.length === 0) {
+            if (renamedFrom || renamedOldToNew.size > 0) {
+                continue;
+            }
         }
+
+        // Sort ALL station-bound default drawings FIRST (in font station order),
+        // then copies / free drawings, then background drawings.
+        const kindRank = (k: FontDiffDrawingKind): number =>
+            k === 'station' ? 0 : k === 'copy' ? 1 : k === 'free' ? 2 : 3;
+        changedEntries.sort((a, b) => {
+            const rankDiff = kindRank(a.drawingKind) - kindRank(b.drawingKind);
+            if (rankDiff !== 0) return rankDiff;
+            const ordA =
+                a.stationId != null
+                    ? (stationOrder.get(a.stationId) ?? Number.MAX_SAFE_INTEGER)
+                    : Number.MAX_SAFE_INTEGER;
+            const ordB =
+                b.stationId != null
+                    ? (stationOrder.get(b.stationId) ?? Number.MAX_SAFE_INTEGER)
+                    : Number.MAX_SAFE_INTEGER;
+            if (ordA !== ordB) return ordA - ordB;
+            return a.lid.localeCompare(b.lid);
+        });
+
+        const drawings: FontDiffDrawingSnapshot[] = changedEntries.map(
+            ({ lid, bl, al, stationId, drawingKind }) => {
+                const dKind: FontDiffItemKind = !bl
+                    ? 'added'
+                    : !al
+                      ? 'removed'
+                      : 'modified';
+                return {
+                    drawingId: lid,
+                    stationId,
+                    stationName: formatDrawingTabLabel(
+                        al ?? bl,
+                        lid,
+                        stationId,
+                        drawingKind
+                    ),
+                    drawingKind,
+                    kind: dKind,
+                    beforeWidth: extractDrawingNumber(bl, 'width'),
+                    afterWidth: extractDrawingNumber(al, 'width'),
+                    beforeShapes: options?.deferShapes
+                        ? []
+                        : resolveRenderableShapes(beforeHandle, bl, stationId),
+                    afterShapes: options?.deferShapes
+                        ? []
+                        : resolveRenderableShapes(afterHandle, al, stationId),
+                    beforeAnchors: extractDrawingArray(bl, 'anchors'),
+                    afterAnchors: extractDrawingArray(al, 'anchors'),
+                    changedFields: classifyDrawingChanges(bl, al),
+                    metadataChanges: collectDrawingMetadataChanges(bl, al)
+                };
+            }
+        );
+
+        if (kind === 'added') glyphsAdded += 1;
+        else if (kind === 'removed') glyphsRemoved += 1;
+        else glyphsModified += 1;
 
         glyphs.push({
             id: `glyph:${name}`,
             name,
+            beforeName: renamedFrom ?? undefined,
             kind,
             drawings,
-            changedProperties: Array.from(bucket.properties),
+            changedProperties: changedProps,
+            propertyChanges,
             operationIndices: bucket.opIndices
         });
     }
@@ -948,11 +1585,13 @@ export function computeFontDiff(
         isEmpty: false,
         metrics,
         defaultStationId,
+        renames,
         summary: {
             totalOperations: operations.length,
             glyphsAdded,
             glyphsModified,
             glyphsRemoved,
+            glyphsRenamed: renames.length,
             kerningChanged: kerning.length,
             featuresChanged: features.length,
             fontInfoChanged: fontInfo.length
@@ -968,6 +1607,10 @@ export function computeFontDiff(
 export function formatFontDiffBriefSummary(diff: FontDiff): string {
     if (diff.isEmpty) return 'No font changes';
     const parts: string[] = [];
+    const renamed = diff.summary.glyphsRenamed ?? diff.renames?.length ?? 0;
+    if (renamed > 0) {
+        parts.push(`${renamed} renamed`);
+    }
     const totalGlyphs =
         diff.summary.glyphsAdded +
         diff.summary.glyphsModified +
@@ -993,4 +1636,49 @@ export function formatFontDiffBriefSummary(diff: FontDiff): string {
     return parts.length > 0
         ? parts.join(', ')
         : `${diff.summary.totalOperations} changes`;
+}
+
+/**
+ * Lazily populate `beforeShapes` and `afterShapes` for one drawing snapshot
+ * when `computeFontDiff(..., { deferShapes: true })` was used.
+ */
+export function resolveDrawingShapesOnDemand(
+    beforeHandle: number,
+    afterHandle: number,
+    glyph: FontDiffGlyphItem,
+    drawing: FontDiffDrawingSnapshot
+): void {
+    if (drawing.beforeShapes.length > 0 || drawing.afterShapes.length > 0) {
+        return;
+    }
+    const prevNameCache = activeGlyphNameIndexCache;
+    const prevRecCache = activeGlyphRecordCache;
+    activeGlyphNameIndexCache = new Map();
+    activeGlyphRecordCache = new Map();
+    try {
+        const beforeGlyph = readGlyphRecordByName(
+            beforeHandle,
+            glyph.beforeName ?? glyph.name
+        );
+        const afterGlyph = readGlyphRecordByName(afterHandle, glyph.name);
+        const bl = mapLayersById(beforeGlyph).get(drawing.drawingId) ?? null;
+        const al = mapLayersById(afterGlyph).get(drawing.drawingId) ?? null;
+        if (bl) {
+            drawing.beforeShapes = resolveRenderableShapes(
+                beforeHandle,
+                bl,
+                drawing.stationId
+            );
+        }
+        if (al) {
+            drawing.afterShapes = resolveRenderableShapes(
+                afterHandle,
+                al,
+                drawing.stationId
+            );
+        }
+    } finally {
+        activeGlyphNameIndexCache = prevNameCache;
+        activeGlyphRecordCache = prevRecCache;
+    }
 }

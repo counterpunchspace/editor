@@ -36,7 +36,11 @@ import {
     runRustGetDrawingCompileBake,
     runRustMutatedGlyphsOp,
     runRustOutlineCompatibility,
+    runRustConvertToCounterpunch,
     runRustPreflightManualComponentConversion,
+    type RustConvertToCounterpunchInputs,
+    type RustConvertToCounterpunchOptions,
+    type RustConvertToCounterpunchResult,
     runRustResolveAutomaticKerningTerminal,
     runRustPlanAutomaticKerningGroups,
     runRustComputePropagateBaseKerningGroups,
@@ -13081,6 +13085,35 @@ export class Font extends ModelBase {
         return { convertedGlyphNames, compositeGlyphCount };
     }
     /**
+     * Run Convert to Counterpunch in pure Rust (glyph renames, automatic
+     * components, automatic kerning groups, and automatic OpenType features).
+     */
+    convertToCounterpunch(
+        options: RustConvertToCounterpunchOptions = {},
+        inputs: RustConvertToCounterpunchInputs = {}
+    ): RustConvertToCounterpunchResult {
+        assertModelMutationAllowed();
+        if (this._docHandle <= 0) {
+            throw new Error(
+                'Convert to Counterpunch requires a Rust-backed font document.'
+            );
+        }
+        const result = runRustConvertToCounterpunch(
+            this._docHandle,
+            options,
+            inputs
+        );
+        if (!result) {
+            throw new Error(
+                'Convert to Counterpunch failed: Rust backend unavailable.'
+            );
+        }
+        this._glyphWrappers = null;
+        this.invalidateGlyphNameIndex();
+        this.invalidateReverseComponentIndex();
+        return result;
+    }
+    /**
      * Collect glyphs whose metrics keys / automatic-offset edges depend on the
      * given source glyphs, whether or not their stored sidebearings currently
      * need updating. Used by cascading commit so live-already-synced
@@ -14250,16 +14283,18 @@ export class Font extends ModelBase {
             for (const d of Object.values(f.prefixes || {}))
                 onEntry(d as { code?: string }, rewriteFeatureCode);
         };
-        let changed = false;
-        visit(raw, (d, fn) => {
-            if (!changed && d.code && fn(d.code) !== d.code) changed = true;
-        });
-        if (!changed) return;
         const oldFeatures = raw;
         const features = cloneForHistory(raw);
+        let changed = false;
         visit(features, (d, fn) => {
-            if (d.code) d.code = fn(d.code);
+            if (!d.code) return;
+            const rewritten = fn(d.code);
+            if (rewritten !== d.code) {
+                d.code = rewritten;
+                changed = true;
+            }
         });
+        if (!changed) return;
         this._doc().features = features;
         try {
             recordAndMarkDirty(this, 'features', oldFeatures, features);

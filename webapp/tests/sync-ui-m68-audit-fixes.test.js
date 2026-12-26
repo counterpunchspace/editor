@@ -38,7 +38,10 @@ const {
 const {
     featureGeneratorEngine
 } = require('../js/skills/feature-generator-engine');
-const counterpunchGlyphRenames = require('../js/counterpunch-glyph-renames');
+const rustDocStore = require('../js/rust-doc-store');
+const fontDiffModel = require('../js/font-diff/font-diff-model');
+const { glyphDataIndex } = require('../js/glyph-data');
+const { skillManager } = require('../js/skills/skill-manager');
 const editRefusalNotice = require('../js/glyph-canvas/edit-refusal-notice');
 
 async function flushMicrotasks(turns = 8) {
@@ -336,29 +339,76 @@ describe('Cycle 68 SY-4: Convert to Counterpunch & enableAutomaticFeatures trans
         };
         const boom = new Error('component conversion failed');
         const font = {
-            preflightManualComponentConversion: jest.fn(() => ({
-                convertibleGlyphNames: ['aacute'],
-                compositeGlyphCount: 1
-            })),
-            renameGlyphs: jest.fn(),
-            convertMatchingManualComponentsToAutomatic: jest.fn(() => {
+            docHandle: 1,
+            convertToCounterpunch: jest.fn(() => {
                 throw boom;
-            }),
-            setCounterpunchManagesFeatures: jest.fn()
+            })
         };
         window.currentFontModel = font;
 
-        jest.spyOn(
-            counterpunchGlyphRenames,
-            'planGlyphRenamesForFont'
-        ).mockResolvedValue({
-            renames: new Map([['uni00E1', 'aacute']]),
-            skipped: []
-        });
+        jest.spyOn(glyphDataIndex, 'ensureReady').mockResolvedValue();
+        jest.spyOn(skillManager, 'ensureReady').mockResolvedValue();
+        jest.spyOn(skillManager, 'renameSuggestions').mockResolvedValue({});
+        jest.spyOn(skillManager, 'kerningGroups').mockResolvedValue({});
         jest.spyOn(featureGeneratorEngine, 'ensureReady').mockResolvedValue();
-        jest.spyOn(featureGeneratorEngine, 'previewTakeover').mockReturnValue(
-            null
+        jest.spyOn(
+            featureGeneratorEngine,
+            'generateBatchesForHandle'
+        ).mockReturnValue({ batches: [], diagnostics: [] });
+        jest.spyOn(rustDocStore, 'runRustGlyphFeatureSnapshot').mockReturnValue(
+            []
         );
+        jest.spyOn(
+            rustDocStore,
+            'runRustPlanCounterpunchGlyphRenames'
+        ).mockReturnValue({ renames: [['uni00E1', 'aacute']], skipped: [] });
+        jest.spyOn(rustDocStore, 'copyRustDoc').mockReturnValue(2);
+        jest.spyOn(rustDocStore, 'closeRustDoc').mockImplementation(() => {});
+        jest.spyOn(rustDocStore, 'getRustDocRevision').mockReturnValue(1);
+        jest.spyOn(
+            rustDocStore,
+            'runRustConvertToCounterpunch'
+        ).mockReturnValue({
+            renamed: [['uni00E1', 'aacute']],
+            skippedRenames: [],
+            convertedGlyphNames: ['aacute'],
+            compositeGlyphCount: 1,
+            kerningGroupChangeCount: 0,
+            migratedKerningPairCount: 0,
+            enabledManagedKerningGroups: false,
+            removedFeatureCount: 0,
+            keptFeatureCount: 0,
+            generatedFeatureCount: 0
+        });
+        jest.spyOn(rustDocStore, 'runRustApplyFeatureTakeover').mockReturnValue(
+            {
+                removedCount: 0,
+                keptCount: 0,
+                generatedCount: 0,
+                retainedKeys: []
+            }
+        );
+        jest.spyOn(fontDiffModel, 'computeFontDiff').mockReturnValue({
+            isEmpty: false,
+            summary: {
+                totalOperations: 1,
+                glyphsAdded: 0,
+                glyphsModified: 1,
+                glyphsRemoved: 0,
+                glyphsRenamed: 1,
+                kerningChanged: 0,
+                featuresChanged: 0,
+                fontInfoChanged: 0
+            },
+            renames: [
+                { id: 'rename:uni00E1->aacute', from: 'uni00E1', to: 'aacute' }
+            ],
+            glyphs: [],
+            kerning: [],
+            features: [],
+            fontInfo: [],
+            operations: []
+        });
 
         openConvertToCounterpunchDialog();
         await flushMicrotasks();
@@ -370,7 +420,7 @@ describe('Cycle 68 SY-4: Convert to Counterpunch & enableAutomaticFeatures trans
         convertBtn.click();
         await flushMicrotasks();
 
-        expect(font.renameGlyphs).toHaveBeenCalledTimes(1);
+        expect(font.convertToCounterpunch).toHaveBeenCalledTimes(1);
         expect(beginTransaction).toHaveBeenCalledTimes(1);
         expect(abortTransaction).toHaveBeenCalledTimes(1);
         expect(endTransaction).not.toHaveBeenCalled();
@@ -388,35 +438,78 @@ describe('Cycle 68 SY-4: Convert to Counterpunch & enableAutomaticFeatures trans
             isLocalSparseFont: () => false
         };
         const oldFont = {
-            preflightManualComponentConversion: jest.fn(() => ({
-                convertibleGlyphNames: ['aacute'],
-                compositeGlyphCount: 1
-            })),
-            renameGlyphs: jest.fn(),
-            convertMatchingManualComponentsToAutomatic: jest.fn(() => ({
-                convertedGlyphNames: new Set(['aacute']),
-                compositeGlyphCount: 1
-            })),
-            setCounterpunchManagesFeatures: jest.fn()
+            docHandle: 1,
+            convertToCounterpunch: jest.fn()
         };
         const newFont = {
-            renameGlyphs: jest.fn(),
-            convertMatchingManualComponentsToAutomatic: jest.fn(),
-            setCounterpunchManagesFeatures: jest.fn()
+            docHandle: 2,
+            convertToCounterpunch: jest.fn()
         };
         window.currentFontModel = oldFont;
 
-        jest.spyOn(
-            counterpunchGlyphRenames,
-            'planGlyphRenamesForFont'
-        ).mockResolvedValue({
-            renames: new Map([['uni00E1', 'aacute']]),
-            skipped: []
-        });
+        jest.spyOn(glyphDataIndex, 'ensureReady').mockResolvedValue();
+        jest.spyOn(skillManager, 'ensureReady').mockResolvedValue();
+        jest.spyOn(skillManager, 'renameSuggestions').mockResolvedValue({});
+        jest.spyOn(skillManager, 'kerningGroups').mockResolvedValue({});
         jest.spyOn(featureGeneratorEngine, 'ensureReady').mockResolvedValue();
-        jest.spyOn(featureGeneratorEngine, 'previewTakeover').mockReturnValue(
-            null
+        jest.spyOn(
+            featureGeneratorEngine,
+            'generateBatchesForHandle'
+        ).mockReturnValue({ batches: [], diagnostics: [] });
+        jest.spyOn(rustDocStore, 'runRustGlyphFeatureSnapshot').mockReturnValue(
+            []
         );
+        jest.spyOn(
+            rustDocStore,
+            'runRustPlanCounterpunchGlyphRenames'
+        ).mockReturnValue({ renames: [['uni00E1', 'aacute']], skipped: [] });
+        jest.spyOn(rustDocStore, 'copyRustDoc').mockReturnValue(3);
+        jest.spyOn(rustDocStore, 'closeRustDoc').mockImplementation(() => {});
+        jest.spyOn(rustDocStore, 'getRustDocRevision').mockReturnValue(1);
+        jest.spyOn(
+            rustDocStore,
+            'runRustConvertToCounterpunch'
+        ).mockReturnValue({
+            renamed: [['uni00E1', 'aacute']],
+            skippedRenames: [],
+            convertedGlyphNames: ['aacute'],
+            compositeGlyphCount: 1,
+            kerningGroupChangeCount: 0,
+            migratedKerningPairCount: 0,
+            enabledManagedKerningGroups: false,
+            removedFeatureCount: 0,
+            keptFeatureCount: 0,
+            generatedFeatureCount: 0
+        });
+        jest.spyOn(rustDocStore, 'runRustApplyFeatureTakeover').mockReturnValue(
+            {
+                removedCount: 0,
+                keptCount: 0,
+                generatedCount: 0,
+                retainedKeys: []
+            }
+        );
+        jest.spyOn(fontDiffModel, 'computeFontDiff').mockReturnValue({
+            isEmpty: false,
+            summary: {
+                totalOperations: 1,
+                glyphsAdded: 0,
+                glyphsModified: 1,
+                glyphsRemoved: 0,
+                glyphsRenamed: 1,
+                kerningChanged: 0,
+                featuresChanged: 0,
+                fontInfoChanged: 0
+            },
+            renames: [
+                { id: 'rename:uni00E1->aacute', from: 'uni00E1', to: 'aacute' }
+            ],
+            glyphs: [],
+            kerning: [],
+            features: [],
+            fontInfo: [],
+            operations: []
+        });
 
         openConvertToCounterpunchDialog();
         await flushMicrotasks();
@@ -430,11 +523,8 @@ describe('Cycle 68 SY-4: Convert to Counterpunch & enableAutomaticFeatures trans
         convertBtn.click();
         await flushMicrotasks();
 
-        expect(oldFont.renameGlyphs).not.toHaveBeenCalled();
-        expect(newFont.renameGlyphs).not.toHaveBeenCalled();
-        expect(
-            newFont.convertMatchingManualComponentsToAutomatic
-        ).not.toHaveBeenCalled();
+        expect(oldFont.convertToCounterpunch).not.toHaveBeenCalled();
+        expect(newFont.convertToCounterpunch).not.toHaveBeenCalled();
         expect(window.patchSyncEngine.beginTransaction).not.toHaveBeenCalled();
     });
 });

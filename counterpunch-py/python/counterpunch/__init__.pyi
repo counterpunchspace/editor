@@ -434,6 +434,19 @@ class Font:
     def collectComponentDependentGlyphs(self, seeds: Iterable[str]) -> set[str]: ...
     def preflightManualComponentConversion(self) -> dict[str, Any]: ...
     def convertMatchingManualComponentsToAutomatic(self) -> dict[str, Any]: ...
+    def convertToCounterpunch(
+        self,
+        *,
+        rename_glyphs: bool = True,
+        automatic_components: bool = True,
+        automatic_kerning_groups: bool = True,
+        kerning_groups_mode: Literal["fill-missing", "replace-all"] = "fill-missing",
+        automatic_features: bool = True,
+        codepoint_names: dict[int, str] | None = None,
+        extra_renames: dict[str, str] | None = None,
+        kerning_skill_hints: dict[str, dict[str, str]] | None = None,
+        generated_features: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]: ...
     def rebuildAutomaticCompositesForKerningGroupMembership(self, pair_side: str, glyph_names: Iterable[str]) -> set[str]: ...
     @property
     def counterpunchManagesKerningGroups(self) -> bool: ...

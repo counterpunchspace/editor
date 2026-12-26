@@ -537,6 +537,17 @@ class PyodideJSBackend:
         finally:
             self._invalidate_caches()
 
+    def convert_to_counterpunch(
+        self, options: dict[str, Any], inputs: dict[str, Any]
+    ) -> dict[str, Any]:
+        try:
+            res = self._js_font.convertToCounterpunch(
+                _to_js_value(options), _to_js_value(inputs)
+            )
+            return _to_py_json(res) or {}
+        finally:
+            self._invalidate_caches()
+
     def recompose_for_kerning_group_membership(self, pair_side: str, glyph_names: list[str]) -> set[str]:
         try:
             res = self._js_font.rebuildAutomaticCompositesForKerningGroupMembership(

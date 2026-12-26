@@ -1557,6 +1557,142 @@ export function runRustPreflightManualComponentConversion(handle: number): {
     }
 }
 
+export interface RustConvertToCounterpunchOptions {
+    renameGlyphs?: boolean;
+    automaticComponents?: boolean;
+    automaticKerningGroups?: boolean;
+    kerningGroupsMode?: 'fill-missing' | 'replace-all';
+    automaticFeatures?: boolean;
+}
+
+export interface RustGeneratedFeatureBlock {
+    block: string;
+    tag: string;
+    code: string;
+    placement?: string;
+}
+
+export interface RustGeneratedFeatureClass {
+    name: string;
+    code: string;
+    block: string;
+}
+
+export interface RustGeneratedFeatureBatch {
+    generatorId: string;
+    version: string;
+    capability: string;
+    blocks: RustGeneratedFeatureBlock[];
+    classes: RustGeneratedFeatureClass[];
+}
+
+export interface RustConvertToCounterpunchInputs {
+    codepointNames?: Record<string, string>;
+    extraRenames?: Record<string, string>;
+    kerningSkillHints?: Record<string, RustSkillKerningGroupHint>;
+    generatedFeatures?: RustGeneratedFeatureBatch[];
+}
+
+export interface RustSkippedGlyphRename {
+    name: string;
+    target: string;
+    reason: string;
+}
+
+export interface RustConvertToCounterpunchResult {
+    renamed: Array<[string, string]>;
+    skippedRenames: RustSkippedGlyphRename[];
+    convertedGlyphNames: string[];
+    compositeGlyphCount: number;
+    kerningGroupChangeCount: number;
+    migratedKerningPairCount: number;
+    enabledManagedKerningGroups: boolean;
+    removedFeatureCount: number;
+    keptFeatureCount: number;
+    generatedFeatureCount: number;
+}
+
+export interface RustGlyphFeatureSnapshotRow {
+    name: string;
+    codepoints: number[];
+    category: string;
+    components: string[];
+}
+
+export function runRustPlanCounterpunchGlyphRenames(
+    handle: number,
+    codepointNames: Record<string, string>,
+    extraRenames: Record<string, string> = {}
+): {
+    renames: Array<[string, string]>;
+    skipped: RustSkippedGlyphRename[];
+} | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_plan_counterpunch_glyph_renames !== 'function')
+        return null;
+    const raw = backend.doc_plan_counterpunch_glyph_renames(
+        handle,
+        JSON.stringify(codepointNames),
+        JSON.stringify(extraRenames)
+    );
+    if (!raw || raw === 'null') return null;
+    return JSON.parse(raw) as {
+        renames: Array<[string, string]>;
+        skipped: RustSkippedGlyphRename[];
+    };
+}
+
+export function runRustConvertToCounterpunch(
+    handle: number,
+    options: RustConvertToCounterpunchOptions,
+    inputs: RustConvertToCounterpunchInputs = {}
+): RustConvertToCounterpunchResult | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_convert_to_counterpunch !== 'function') return null;
+    const raw = backend.doc_convert_to_counterpunch(
+        handle,
+        JSON.stringify(options),
+        JSON.stringify(inputs)
+    );
+    if (!raw || raw === 'null') return null;
+    return JSON.parse(raw) as RustConvertToCounterpunchResult;
+}
+
+export function runRustApplyFeatureTakeover(
+    handle: number,
+    generated: RustGeneratedFeatureBatch[]
+): {
+    removedCount: number;
+    keptCount: number;
+    generatedCount: number;
+    retainedKeys: string[];
+} | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_apply_feature_takeover !== 'function') return null;
+    const raw = backend.doc_apply_feature_takeover(
+        handle,
+        JSON.stringify(generated)
+    );
+    if (!raw || raw === 'null') return null;
+    return JSON.parse(raw) as {
+        removedCount: number;
+        keptCount: number;
+        generatedCount: number;
+        retainedKeys: string[];
+    };
+}
+
+export function runRustGlyphFeatureSnapshot(
+    handle: number
+): RustGlyphFeatureSnapshotRow[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_glyph_feature_snapshot_json !== 'function')
+        return null;
+    const raw = backend.doc_glyph_feature_snapshot_json(handle);
+    if (!raw) return null;
+    return JSON.parse(raw) as RustGlyphFeatureSnapshotRow[];
+}
+
 export interface RustSkillKerningGroupHint {
     left?: string;
     right?: string;

@@ -2044,6 +2044,45 @@ impl SessionArena {
         ))
     }
 
+    /// Plan Counterpunch glyph renames in pure Rust.
+    pub fn plan_counterpunch_glyph_renames(
+        &self,
+        handle: FontHandle,
+        codepoint_names: &HashMap<u32, String>,
+        extra_renames: &HashMap<String, String>,
+    ) -> CoreResult<crate::convert::GlyphRenamePlan> {
+        let slot = self.slot(handle)?;
+        Ok(crate::convert::plan_counterpunch_glyph_renames(
+            &slot.layer,
+            codepoint_names,
+            extra_renames,
+        ))
+    }
+
+    /// Apply automatic OpenType feature & class takeover in pure Rust.
+    pub fn apply_feature_takeover(
+        &mut self,
+        handle: FontHandle,
+        generated: &[crate::convert::GeneratedFeatureBatch],
+    ) -> CoreResult<crate::convert::FeatureTakeoverResult> {
+        let slot = self.slot_mut_writable(handle, "apply_feature_takeover")?;
+        Ok(crate::convert::apply_feature_takeover_in_layer(
+            &mut slot.layer,
+            generated,
+        ))
+    }
+
+    /// Run the unified Convert to Counterpunch pipeline in pure Rust.
+    pub fn convert_to_counterpunch(
+        &mut self,
+        handle: FontHandle,
+        options: &crate::convert::ConvertToCounterpunchOptions,
+        inputs: &crate::convert::ConvertToCounterpunchInputs,
+    ) -> CoreResult<crate::convert::ConvertToCounterpunchResult> {
+        let slot = self.slot_mut_writable(handle, "convert_to_counterpunch")?;
+        crate::convert::convert_to_counterpunch(&mut slot.layer, options, inputs)
+    }
+
     /// Rename a kerning group and rewrite all referencing LTR/RTL kerning pairs.
     pub fn rename_kerning_group(
         &mut self,

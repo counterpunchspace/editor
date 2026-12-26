@@ -115,6 +115,10 @@ describe('Reusable FontDiff UI components', () => {
             '1 glyph, 1 kerning change, 1 feature'
         );
         expect(card.querySelectorAll('.font-diff-thumb-chip')).toHaveLength(1);
+        expect(card.querySelectorAll('.font-diff-cat-chip')).toHaveLength(3);
+
+        card.querySelector('[data-jump-category="features"]').click();
+        expect(onInspect).toHaveBeenCalledWith('feat:features:liga:2');
 
         card.querySelector('.font-diff-thumb-chip').click();
         expect(onInspect).toHaveBeenCalledWith('glyph:a');
@@ -171,15 +175,13 @@ describe('Reusable FontDiff UI components', () => {
             mounted.overlay.querySelector('.font-diff-metrics-bar').textContent
         ).toContain('500 → 620 (+120)');
 
-        // Switch to feature item
-        mounted.overlay
-            .querySelector('[data-entry-id="feat:features:liga:2"]')
-            .click();
+        // Switch to Features tab and verify code diff
+        mounted.overlay.querySelector('[data-diff-tab="features"]').click();
         expect(
             mounted.overlay.querySelector('.font-diff-code-viewer').textContent
         ).toContain('sub f i by f_i;');
 
-        // Filter tree
+        // Filter items in the active tab
         const filterInput = mounted.overlay.querySelector(
             '.font-diff-filter-input'
         );

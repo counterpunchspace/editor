@@ -118,6 +118,15 @@ class PyO3Backend:
     def convert_matching_manual_components_to_automatic(self) -> dict[str, Any]:
         return json.loads(_core.convert_matching_manual_components_to_automatic(self._handle))
 
+    def convert_to_counterpunch(
+        self, options: dict[str, Any], inputs: dict[str, Any]
+    ) -> dict[str, Any]:
+        return json.loads(
+            _core.convert_to_counterpunch(
+                self._handle, json.dumps(options), json.dumps(inputs)
+            )
+        )
+
     def recompose_for_kerning_group_membership(self, pair_side: str, glyph_names: list[str]) -> set[str]:
         _ = pair_side
         if not glyph_names:

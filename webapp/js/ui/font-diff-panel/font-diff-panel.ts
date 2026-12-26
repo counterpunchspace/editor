@@ -3,11 +3,13 @@ import type { FontDiffConflict } from '../../font-diff/font-diff-apply';
 import {
     formatFontDiffBriefSummary,
     type FontDiff,
+    type FontDiffDrawingSnapshot,
     type FontDiffFeatureItem,
     type FontDiffGlyphItem,
     type FontDiffItemKind,
     type FontDiffKerningItem,
-    type FontDiffPropertyItem
+    type FontDiffPropertyItem,
+    type FontDiffRenameItem
 } from '../../font-diff/font-diff-model';
 import { mountModalOverlay, type MountedModalOverlay } from '../confirm-dialog';
 import { escapeHtml } from '../escape-html';
@@ -16,6 +18,9 @@ import {
     renderGlyphTileSvg,
     type GlyphDiffRenderMode
 } from './glyph-outline-svg';
+
+export type FontDiffCategory =
+    'renames' | 'glyphs' | 'kerning' | 'features' | 'fontInfo';
 
 export interface FontDiffSummaryCardOptions {
     diff: FontDiff;
@@ -35,6 +40,7 @@ export interface OpenFontDiffPanelOptions {
     title?: string;
     conflicts?: readonly FontDiffConflict[];
     initialItemId?: string;
+    initialCategory?: FontDiffCategory;
     applyLabel?: string;
     onApply?: (options: {
         overwriteConflicts: boolean;
@@ -43,35 +49,29 @@ export interface OpenFontDiffPanelOptions {
     onClose?: () => void;
 }
 
-type DiffTreeEntry =
-    | {
-          category: 'glyphs';
-          id: string;
-          label: string;
-          kind: FontDiffItemKind;
-          item: FontDiffGlyphItem;
-      }
-    | {
-          category: 'kerning';
-          id: string;
-          label: string;
-          kind: FontDiffItemKind;
-          item: FontDiffKerningItem;
-      }
-    | {
-          category: 'features';
-          id: string;
-          label: string;
-          kind: FontDiffItemKind;
-          item: FontDiffFeatureItem;
-      }
-    | {
-          category: 'fontInfo';
-          id: string;
-          label: string;
-          kind: FontDiffItemKind;
-          item: FontDiffPropertyItem;
-      };
+export interface MountFontDiffViewOptions {
+    diff: FontDiff;
+    conflicts?: readonly FontDiffConflict[];
+    initialItemId?: string;
+    initialCategory?: FontDiffCategory;
+    hideEmptyTabs?: boolean;
+    onCategoryChange?: (category: FontDiffCategory) => void;
+    resolveDrawingShapes?: (
+        glyph: FontDiffGlyphItem,
+        drawing: FontDiffDrawingSnapshot
+    ) => void;
+}
+
+const CATEGORY_META: ReadonlyArray<{
+    key: FontDiffCategory;
+    label: string;
+}> = [
+    { key: 'renames', label: 'Renames' },
+    { key: 'glyphs', label: 'Glyphs' },
+    { key: 'kerning', label: 'Kerning' },
+    { key: 'features', label: 'Features' },
+    { key: 'fontInfo', label: 'Font Info' }
+];
 
 function kindBadgeHtml(kind: FontDiffItemKind): string {
     const label =
@@ -95,9 +95,135 @@ function formatJsonPreview(value: unknown): string {
     }
 }
 
+function formatExpandableValueHtml(value: unknown): string {
+    const full = formatJsonPreview(value);
+    const lines = full.split('\n');
+    const isLong = full.length > 160 || lines.length > 4;
+    if (!isLong) {
+        return `<pre class="font-diff-pre">${escapeHtml(full)}</pre>`;
+    }
+    const preview =
+        lines.length > 4
+            ? `${lines.slice(0, 4).join('\n')}\n…`
+            : `${full.slice(0, 160)}…`;
+    return `<div class="font-diff-expandable" data-expanded="false">
+        <pre class="font-diff-pre font-diff-pre-short">${escapeHtml(preview)}</pre>
+        <pre class="font-diff-pre font-diff-pre-full" hidden>${escapeHtml(full)}</pre>
+        <button type="button" class="font-diff-expand-btn">Show more (${full.length.toLocaleString()} chars)</button>
+    </div>`;
+}
+
+function bindSelectableList(
+    treeEl: HTMLElement,
+    onSelect: (id: string) => void
+): void {
+    const buttons = () =>
+        Array.from(
+            treeEl.querySelectorAll<HTMLButtonElement>('.font-diff-tree-item')
+        );
+    const selectButton = (btn: HTMLButtonElement, focusBtn: boolean) => {
+        const id = btn.dataset.entryId;
+        if (!id) return;
+        for (const b of buttons()) {
+            b.classList.toggle('is-selected', b === btn);
+        }
+        if (typeof btn.scrollIntoView === 'function') {
+            btn.scrollIntoView({ block: 'nearest' });
+        }
+        if (focusBtn) {
+            btn.focus({ preventScroll: true });
+        }
+        onSelect(id);
+    };
+
+    treeEl.addEventListener('click', (event) => {
+        const target = (
+            event.target as HTMLElement | null
+        )?.closest<HTMLButtonElement>('.font-diff-tree-item');
+        if (!target || !treeEl.contains(target)) return;
+        selectButton(target, false);
+    });
+
+    treeEl.addEventListener('keydown', (event) => {
+        if (
+            event.key !== 'ArrowDown' &&
+            event.key !== 'ArrowUp' &&
+            event.key !== 'Home' &&
+            event.key !== 'End'
+        ) {
+            return;
+        }
+        const list = buttons();
+        if (list.length === 0) return;
+        event.preventDefault();
+        const curIdx = list.findIndex((b) =>
+            b.classList.contains('is-selected')
+        );
+        let nextIdx = curIdx >= 0 ? curIdx : 0;
+        if (event.key === 'ArrowDown') {
+            nextIdx = Math.min(list.length - 1, nextIdx + 1);
+        } else if (event.key === 'ArrowUp') {
+            nextIdx = Math.max(0, nextIdx - 1);
+        } else if (event.key === 'Home') {
+            nextIdx = 0;
+        } else if (event.key === 'End') {
+            nextIdx = list.length - 1;
+        }
+        selectButton(list[nextIdx]!, true);
+    });
+}
+
+function categoryCount(diff: FontDiff, cat: FontDiffCategory): number {
+    switch (cat) {
+        case 'renames':
+            return diff.renames?.length ?? 0;
+        case 'glyphs':
+            return diff.glyphs.length;
+        case 'kerning':
+            return diff.kerning.length;
+        case 'features':
+            return diff.features.length;
+        case 'fontInfo':
+            return diff.fontInfo.length;
+    }
+}
+
+function firstItemIdForCategory(
+    diff: FontDiff,
+    cat: FontDiffCategory
+): string | undefined {
+    switch (cat) {
+        case 'renames':
+            return diff.renames?.[0]?.id;
+        case 'glyphs':
+            return diff.glyphs[0]?.id;
+        case 'kerning':
+            return diff.kerning[0]?.id;
+        case 'features':
+            return diff.features[0]?.id;
+        case 'fontInfo':
+            return diff.fontInfo[0]?.id;
+    }
+}
+
+function categoryForItemId(
+    diff: FontDiff,
+    itemId: string | undefined
+): FontDiffCategory | null {
+    if (!itemId) return null;
+    if (diff.renames?.some((r) => r.id === itemId)) return 'renames';
+    if (diff.glyphs.some((g) => g.id === itemId)) return 'glyphs';
+    if (diff.kerning.some((k) => k.id === itemId)) return 'kerning';
+    if (diff.features.some((f) => f.id === itemId)) return 'features';
+    if (diff.fontInfo.some((p) => p.id === itemId)) return 'fontInfo';
+    return null;
+}
+
 /**
  * Compact inline summary card (used at the end of sandboxed Assistant prompts
  * and reusable wherever a brief font-change preview is needed).
+ * Clicking any category chip or glyph thumbnail opens the large tabbed view
+ * directly on that category or item.
  */
 export function renderFontDiffSummaryCard(
     options: FontDiffSummaryCardOptions
@@ -120,6 +246,25 @@ export function renderFontDiffSummaryCard(
             : conflicts.length > 0
               ? `<span class="font-diff-status font-diff-status-conflict">${conflicts.length} ${conflicts.length === 1 ? 'conflict' : 'conflicts'}</span>`
               : '';
+
+    const activeChips = CATEGORY_META.map((m) => ({
+        ...m,
+        count: categoryCount(diff, m.key),
+        firstId: firstItemIdForCategory(diff, m.key)
+    })).filter((c) => c.count > 0);
+
+    const catChipsHtml =
+        activeChips.length > 0
+            ? `<div class="font-diff-cat-chips">${activeChips
+                  .map(
+                      (c) =>
+                          `<button type="button" class="font-diff-cat-chip" data-jump-category="${c.key}" data-jump-item-id="${escapeHtml(c.firstId ?? '')}">
+                              <span>${escapeHtml(c.label)}</span>
+                              <span class="font-diff-cat-chip-count">${c.count}</span>
+                          </button>`
+                  )
+                  .join('')}</div>`
+            : '';
 
     const previewGlyphs = diff.glyphs.slice(0, 8);
     const metrics = diff.metrics ?? null;
@@ -177,10 +322,19 @@ export function renderFontDiffSummaryCard(
             <span class="font-diff-summary-text">${escapeHtml(summaryText)}</span>
             ${statusBadge}
         </div>
+        ${catChipsHtml}
         ${thumbnailsHtml}
         ${actionsHtml}
     `;
 
+    card.querySelectorAll<HTMLButtonElement>('.font-diff-cat-chip').forEach(
+        (btn) => {
+            btn.addEventListener('click', () => {
+                const itemId = btn.dataset.jumpItemId || undefined;
+                options.onInspect(itemId);
+            });
+        }
+    );
     card.querySelector('.font-diff-inspect-btn')?.addEventListener(
         'click',
         () => {
@@ -190,7 +344,7 @@ export function renderFontDiffSummaryCard(
     card.querySelector('.font-diff-thumb-more')?.addEventListener(
         'click',
         () => {
-            options.onInspect();
+            options.onInspect(diff.glyphs[0]?.id);
         }
     );
     card.querySelectorAll<HTMLButtonElement>('.font-diff-thumb-chip').forEach(
@@ -219,49 +373,825 @@ export function renderFontDiffSummaryCard(
     return card;
 }
 
-function buildTreeEntries(diff: FontDiff): DiffTreeEntry[] {
-    const entries: DiffTreeEntry[] = [];
-    for (const item of diff.glyphs) {
-        entries.push({
-            category: 'glyphs',
-            id: item.id,
-            label: item.name,
-            kind: item.kind,
-            item
+/**
+ * Mount the interactive tabbed Font Diff viewer into any container
+ * (used by both `openFontDiffPanel` and Convert to Counterpunch).
+ */
+export function mountFontDiffView(
+    container: HTMLElement,
+    options: MountFontDiffViewOptions
+): void {
+    const { diff } = options;
+    const conflicts = options.conflicts ?? [];
+    const hideEmptyTabs = options.hideEmptyTabs !== false;
+    const conflictByItemId = new Map<string, FontDiffConflict[]>();
+    for (const c of conflicts) {
+        const list = conflictByItemId.get(c.itemId) ?? [];
+        list.push(c);
+        conflictByItemId.set(c.itemId, list);
+    }
+
+    const visibleTabs = CATEGORY_META.filter(
+        (m) => !hideEmptyTabs || categoryCount(diff, m.key) > 0
+    );
+    const tabsToShow = visibleTabs.length > 0 ? visibleTabs : CATEGORY_META;
+
+    const inferredCat =
+        categoryForItemId(diff, options.initialItemId) ??
+        (options.initialCategory &&
+        categoryCount(diff, options.initialCategory) > 0
+            ? options.initialCategory
+            : null) ??
+        tabsToShow.find((t) => categoryCount(diff, t.key) > 0)?.key ??
+        tabsToShow[0]!.key;
+
+    let activeCategory: FontDiffCategory = inferredCat;
+    let filterQuery = '';
+    let selectedGlyphId: string | null =
+        options.initialItemId &&
+        diff.glyphs.some((g) => g.id === options.initialItemId)
+            ? options.initialItemId
+            : (diff.glyphs[0]?.id ?? null);
+    let selectedDrawingIdx = 0;
+    let glyphRenderMode: GlyphDiffRenderMode = 'overlay';
+
+    const kernGroups = diff.kerning.filter((k) => k.entryType === 'group');
+    const kernPairs = diff.kerning.filter((k) => k.entryType === 'pair');
+    let kernSubMode: 'groups' | 'pairs' =
+        options.initialItemId &&
+        kernPairs.some((p) => p.id === options.initialItemId)
+            ? 'pairs'
+            : kernGroups.length > 0
+              ? 'groups'
+              : 'pairs';
+    let kernSideFilter: 'all' | 'lkg' | 'rkg' = 'all';
+    let selectedKernGroupId: string | null =
+        options.initialItemId &&
+        kernGroups.some((g) => g.id === options.initialItemId)
+            ? options.initialItemId
+            : (kernGroups[0]?.id ?? null);
+
+    let featureKindFilter: 'all' | FontDiffItemKind = 'all';
+    let selectedFeatureId: string | null =
+        options.initialItemId &&
+        diff.features.some((f) => f.id === options.initialItemId)
+            ? options.initialItemId
+            : (diff.features[0]?.id ?? null);
+
+    container.innerHTML = `
+        <div class="font-diff-tabbed-shell">
+            <div class="font-diff-tab-bar">
+                <div class="font-diff-cat-tabs" role="tablist">
+                    ${tabsToShow
+                        .map((t) => {
+                            const count = categoryCount(diff, t.key);
+                            const zeroCls = count === 0 ? ' is-zero' : '';
+                            return `<button type="button" class="font-diff-cat-tab${zeroCls}" role="tab" data-diff-tab="${t.key}">
+                                <span>${escapeHtml(t.label)}</span>
+                                <span class="font-diff-cat-tab-count">${count}</span>
+                            </button>`;
+                        })
+                        .join('')}
+                </div>
+                <input type="search" class="font-diff-filter-input" placeholder="Filter tab…" aria-label="Filter changes" />
+            </div>
+            <div class="font-diff-tab-panel"></div>
+        </div>
+    `;
+
+    const tabButtons = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('[data-diff-tab]')
+    );
+    const filterInput = container.querySelector<HTMLInputElement>(
+        '.font-diff-filter-input'
+    )!;
+    const panelEl = container.querySelector<HTMLElement>(
+        '.font-diff-tab-panel'
+    )!;
+
+    const syncTabButtons = () => {
+        for (const btn of tabButtons) {
+            const isActive = btn.dataset.diffTab === activeCategory;
+            btn.classList.toggle('is-active', isActive);
+            btn.setAttribute('aria-selected', String(isActive));
+        }
+    };
+
+    const conflictBannerFor = (itemId: string): string => {
+        const list = conflictByItemId.get(itemId);
+        if (!list?.length) return '';
+        return `<div class="font-diff-item-conflict">Conflict: ${escapeHtml(list[0]!.reason)}</div>`;
+    };
+
+    const conflictDotFor = (itemId: string): string =>
+        conflictByItemId.has(itemId)
+            ? '<span class="font-diff-conflict-dot" title="Conflicts with live font">!</span>'
+            : '';
+
+    const renderRenamesTab = (q: string) => {
+        const all: readonly FontDiffRenameItem[] = diff.renames ?? [];
+        if (all.length === 0) {
+            panelEl.innerHTML =
+                '<div class="font-diff-empty">No glyph renames.</div>';
+            return;
+        }
+        const filtered = q
+            ? all.filter(
+                  (r) =>
+                      r.from.toLowerCase().includes(q) ||
+                      r.to.toLowerCase().includes(q)
+              )
+            : all;
+        panelEl.innerHTML = `
+            <div class="font-diff-sub-bar">
+                <span class="font-diff-sub-meta">${filtered.length} ${filtered.length === 1 ? 'rename' : 'renames'}</span>
+            </div>
+            <div class="font-diff-table-scroll">
+                <table class="font-diff-table">
+                    <thead>
+                        <tr><th>Current Name</th><th></th><th>Counterpunch Name</th></tr>
+                    </thead>
+                    <tbody>
+                        ${filtered
+                            .map(
+                                (r) => `<tr>
+                                    <td><code>${escapeHtml(r.from)}</code></td>
+                                    <td class="font-diff-arrow-cell">→</td>
+                                    <td><code>${escapeHtml(r.to)}</code></td>
+                                </tr>`
+                            )
+                            .join('')}
+                    </tbody>
+                </table>
+            </div>
+        `;
+    };
+
+    const renderGlyphDetail = (
+        detailEl: HTMLElement,
+        g: FontDiffGlyphItem | undefined
+    ) => {
+        if (!g) {
+            detailEl.innerHTML =
+                '<div class="font-diff-empty">Select a glyph to inspect.</div>';
+            return;
+        }
+        const drawing = g.drawings[selectedDrawingIdx] ?? g.drawings[0] ?? null;
+        if (drawing) {
+            options.resolveDrawingShapes?.(g, drawing);
+        }
+        const hasStations = g.drawings.some(
+            (d) => (d.drawingKind ?? 'station') === 'station'
+        );
+        const hasAux = g.drawings.some(
+            (d) => (d.drawingKind ?? 'station') !== 'station'
+        );
+        let insertedAuxDivider = false;
+        const stationTabs =
+            g.drawings.length > 1
+                ? `<div class="font-diff-station-tabs">${g.drawings
+                      .map((d, idx) => {
+                          const isStation =
+                              (d.drawingKind ?? 'station') === 'station';
+                          let sep = '';
+                          if (
+                              hasStations &&
+                              hasAux &&
+                              !isStation &&
+                              !insertedAuxDivider
+                          ) {
+                              insertedAuxDivider = true;
+                              sep =
+                                  '<span class="font-diff-station-sep" aria-hidden="true"></span>';
+                          }
+                          const kindCls = isStation
+                              ? ' is-station'
+                              : ' is-auxiliary';
+                          const dot = isStation
+                              ? '<span class="font-diff-station-dot" title="Station drawing"></span>'
+                              : '';
+                          return `${sep}<button type="button" class="font-diff-tab${kindCls}${idx === selectedDrawingIdx ? ' is-active' : ''}" data-drawing-idx="${idx}">${dot}${escapeHtml(d.stationName ?? d.drawingId)}</button>`;
+                      })
+                      .join('')}</div>`
+                : '';
+        const hasShapes = Boolean(
+            drawing &&
+            (drawing.beforeShapes.length > 0 || drawing.afterShapes.length > 0)
+        );
+        const modeTabs = hasShapes
+            ? `<div class="font-diff-mode-tabs">
+                ${(['overlay', 'after', 'before'] as GlyphDiffRenderMode[])
+                    .map(
+                        (m) =>
+                            `<button type="button" class="font-diff-tab${m === glyphRenderMode ? ' is-active' : ''}" data-render-mode="${m}">${m[0]!.toUpperCase()}${m.slice(1)}</button>`
+                    )
+                    .join('')}
+            </div>`
+            : '';
+        const widthMeta =
+            !drawing || drawing.beforeWidth === drawing.afterWidth
+                ? ''
+                : `Width: ${drawing.beforeWidth ?? '—'} → ${drawing.afterWidth ?? '—'}${
+                      drawing.beforeWidth != null && drawing.afterWidth != null
+                          ? ` (${drawing.afterWidth - drawing.beforeWidth >= 0 ? '+' : ''}${drawing.afterWidth - drawing.beforeWidth})`
+                          : ''
+                  }`;
+        const svgHtml =
+            hasShapes && drawing
+                ? `<div class="font-diff-glyph-stage">${renderGlyphDiffSvg({
+                      beforeShapes: drawing.beforeShapes,
+                      afterShapes: drawing.afterShapes,
+                      beforeWidth: drawing.beforeWidth,
+                      afterWidth: drawing.afterWidth,
+                      beforeAnchors: drawing.beforeAnchors,
+                      afterAnchors: drawing.afterAnchors,
+                      mode: glyphRenderMode
+                  })}</div>`
+                : '';
+
+        const allMetaChanges = [
+            ...(drawing?.metadataChanges ?? []),
+            ...(g.propertyChanges ?? [])
+        ];
+        const metaChangesHtml =
+            allMetaChanges.length > 0
+                ? `<div class="font-diff-meta-changes">
+                    <table class="font-diff-table font-diff-info-table">
+                        <thead>
+                            <tr><th>Changed Data</th><th>Before</th><th>After</th></tr>
+                        </thead>
+                        <tbody>
+                            ${allMetaChanges
+                                .map(
+                                    (c) => `<tr>
+                                        <td><code>${escapeHtml(c.label)}</code></td>
+                                        <td>${formatExpandableValueHtml(c.beforeValue)}</td>
+                                        <td>${formatExpandableValueHtml(c.afterValue)}</td>
+                                    </tr>`
+                                )
+                                .join('')}
+                        </tbody>
+                    </table>
+                </div>`
+                : !hasShapes
+                  ? '<div class="font-diff-empty">No drawing geometry or metadata changes to display.</div>'
+                  : '';
+
+        detailEl.innerHTML = `
+            <div class="font-diff-detail-header">
+                <h4>${escapeHtml(g.name)} ${kindBadgeHtml(g.kind)}</h4>
+                ${modeTabs}
+            </div>
+            ${stationTabs}
+            <div class="font-diff-detail-panel">
+                ${conflictBannerFor(g.id)}
+                ${svgHtml}
+                ${
+                    widthMeta || (drawing && drawing.changedFields.length > 0)
+                        ? `<div class="font-diff-metrics-bar">
+                            <span>${escapeHtml(widthMeta)}</span>
+                            ${
+                                drawing && drawing.changedFields.length > 0
+                                    ? `<span>Changed: ${escapeHtml(drawing.changedFields.join(', '))}</span>`
+                                    : ''
+                            }
+                        </div>`
+                        : ''
+                }
+                ${metaChangesHtml}
+            </div>
+        `;
+
+        detailEl
+            .querySelectorAll<HTMLButtonElement>('.font-diff-expand-btn')
+            .forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const wrap = btn.closest<HTMLElement>(
+                        '.font-diff-expandable'
+                    );
+                    if (!wrap) return;
+                    const next = wrap.dataset.expanded !== 'true';
+                    wrap.dataset.expanded = String(next);
+                    const shortEl = wrap.querySelector<HTMLElement>(
+                        '.font-diff-pre-short'
+                    );
+                    const fullEl = wrap.querySelector<HTMLElement>(
+                        '.font-diff-pre-full'
+                    );
+                    if (shortEl) shortEl.hidden = next;
+                    if (fullEl) fullEl.hidden = !next;
+                    btn.textContent = next
+                        ? 'Show less'
+                        : `Show more (${(fullEl?.textContent?.length ?? 0).toLocaleString()} chars)`;
+                });
+            });
+
+        detailEl
+            .querySelectorAll<HTMLButtonElement>('[data-drawing-idx]')
+            .forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    selectedDrawingIdx = Number(btn.dataset.drawingIdx) || 0;
+                    renderGlyphDetail(detailEl, g);
+                });
+            });
+        detailEl
+            .querySelectorAll<HTMLButtonElement>('[data-render-mode]')
+            .forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    glyphRenderMode =
+                        (btn.dataset.renderMode as GlyphDiffRenderMode) ??
+                        'overlay';
+                    renderGlyphDetail(detailEl, g);
+                });
+            });
+    };
+
+    const renderGlyphsTab = (q: string) => {
+        if (diff.glyphs.length === 0) {
+            panelEl.innerHTML =
+                '<div class="font-diff-empty">No glyph changes.</div>';
+            return;
+        }
+        const filtered = q
+            ? diff.glyphs.filter((g) => g.name.toLowerCase().includes(q))
+            : diff.glyphs;
+        if (
+            !selectedGlyphId ||
+            !filtered.some((g) => g.id === selectedGlyphId)
+        ) {
+            selectedGlyphId = filtered[0]?.id ?? null;
+            selectedDrawingIdx = 0;
+        }
+        panelEl.innerHTML = `
+            <div class="font-diff-modal-body">
+                <aside class="font-diff-sidebar">
+                    <div class="font-diff-tree">
+                        ${
+                            filtered.length > 0
+                                ? filtered
+                                      .map((g) => {
+                                          const active =
+                                              g.id === selectedGlyphId
+                                                  ? ' is-selected'
+                                                  : '';
+                                          return `<button type="button" class="font-diff-tree-item${active}" data-entry-id="${escapeHtml(g.id)}">
+                                              <span class="font-diff-tree-label">${escapeHtml(g.name)}</span>
+                                              <span class="font-diff-tree-meta">${conflictDotFor(g.id)}${g.kind === 'modified' ? '' : kindBadgeHtml(g.kind)}</span>
+                                          </button>`;
+                                      })
+                                      .join('')
+                                : '<div class="font-diff-empty">No matching glyphs.</div>'
+                        }
+                    </div>
+                </aside>
+                <section class="font-diff-detail"></section>
+            </div>
+        `;
+
+        const detailEl =
+            panelEl.querySelector<HTMLElement>('.font-diff-detail')!;
+        const treeEl = panelEl.querySelector<HTMLElement>('.font-diff-tree')!;
+        const selected = filtered.find((g) => g.id === selectedGlyphId);
+        renderGlyphDetail(detailEl, selected);
+
+        bindSelectableList(treeEl, (id) => {
+            selectedGlyphId = id;
+            selectedDrawingIdx = 0;
+            renderGlyphDetail(
+                detailEl,
+                filtered.find((g) => g.id === selectedGlyphId)
+            );
+        });
+    };
+
+    const renderKerningGroupDetail = (
+        detailEl: HTMLElement,
+        k: FontDiffKerningItem | undefined
+    ) => {
+        if (!k) {
+            detailEl.innerHTML =
+                '<div class="font-diff-empty">Select a kerning group to inspect.</div>';
+            return;
+        }
+        const label = k.left || k.right;
+        const beforeList = Array.isArray(k.beforeValue)
+            ? (k.beforeValue as string[])
+            : [];
+        const afterList = Array.isArray(k.afterValue)
+            ? (k.afterValue as string[])
+            : [];
+        const beforeSet = new Set(beforeList);
+        const afterSet = new Set(afterList);
+        const added = afterList.filter((g) => !beforeSet.has(g));
+        const removed = beforeList.filter((g) => !afterSet.has(g));
+        const kept = afterList.length - added.length;
+        const sideLabel = k.left
+            ? 'Right Kerning Group (first side)'
+            : 'Left Kerning Group (second side)';
+        const chipsHtml = [
+            ...added.map(
+                (g) =>
+                    `<span class="font-diff-member-chip is-added">+ ${escapeHtml(g)}</span>`
+            ),
+            ...removed.map(
+                (g) =>
+                    `<span class="font-diff-member-chip is-removed">− ${escapeHtml(g)}</span>`
+            )
+        ].join('');
+
+        detailEl.innerHTML = `
+            <div class="font-diff-detail-header">
+                <h4>${escapeHtml(label)} ${kindBadgeHtml(k.kind)}</h4>
+                <span class="font-diff-modal-subtitle">${escapeHtml(sideLabel)}</span>
+            </div>
+            <div class="font-diff-detail-panel">
+                ${conflictBannerFor(k.id)}
+                <div class="font-diff-metrics-bar">
+                    <span>+${added.length} added</span>
+                    <span>−${removed.length} removed</span>
+                    <span>${kept} unchanged</span>
+                </div>
+                <div class="font-diff-member-chips">${chipsHtml || '<div class="font-diff-empty">No member changes.</div>'}</div>
+            </div>
+        `;
+    };
+
+    const renderKerningTab = (q: string) => {
+        if (diff.kerning.length === 0) {
+            panelEl.innerHTML =
+                '<div class="font-diff-empty">No kerning changes.</div>';
+            return;
+        }
+
+        const modeBarHtml = `
+            <div class="font-diff-sub-bar">
+                <div class="font-diff-seg-group">
+                    ${
+                        kernGroups.length > 0
+                            ? `<button type="button" class="font-diff-seg-btn${kernSubMode === 'groups' ? ' is-active' : ''}" data-kern-mode="groups">Groups (${kernGroups.length})</button>`
+                            : ''
+                    }
+                    ${
+                        kernPairs.length > 0
+                            ? `<button type="button" class="font-diff-seg-btn${kernSubMode === 'pairs' ? ' is-active' : ''}" data-kern-mode="pairs">Pairs (${kernPairs.length})</button>`
+                            : ''
+                    }
+                </div>
+                ${
+                    kernSubMode === 'groups' && kernGroups.length > 0
+                        ? `<div class="font-diff-seg-group">
+                            <button type="button" class="font-diff-seg-btn${kernSideFilter === 'all' ? ' is-active' : ''}" data-kern-side="all">All</button>
+                            <button type="button" class="font-diff-seg-btn${kernSideFilter === 'lkg' ? ' is-active' : ''}" data-kern-side="lkg">LKG</button>
+                            <button type="button" class="font-diff-seg-btn${kernSideFilter === 'rkg' ? ' is-active' : ''}" data-kern-side="rkg">RKG</button>
+                        </div>`
+                        : ''
+                }
+            </div>
+        `;
+
+        if (kernSubMode === 'pairs') {
+            const filtered = q
+                ? kernPairs.filter(
+                      (p) =>
+                          p.left.toLowerCase().includes(q) ||
+                          p.right.toLowerCase().includes(q) ||
+                          (p.stationName ?? '').toLowerCase().includes(q)
+                  )
+                : kernPairs;
+            panelEl.innerHTML = `
+                ${modeBarHtml}
+                <div class="font-diff-table-scroll">
+                    <table class="font-diff-table">
+                        <thead>
+                            <tr><th>Station</th><th>Left</th><th>Right</th><th>Before</th><th>After</th><th>Delta</th></tr>
+                        </thead>
+                        <tbody>
+                            ${filtered
+                                .map((p) => {
+                                    const delta =
+                                        typeof p.beforeValue === 'number' &&
+                                        typeof p.afterValue === 'number'
+                                            ? p.afterValue - p.beforeValue
+                                            : null;
+                                    return `<tr>
+                                        <td>${escapeHtml(p.stationName ?? 'All')}</td>
+                                        <td><code>${escapeHtml(p.left)}</code></td>
+                                        <td><code>${escapeHtml(p.right)}</code></td>
+                                        <td><code>${escapeHtml(formatJsonPreview(p.beforeValue))}</code></td>
+                                        <td><code>${escapeHtml(formatJsonPreview(p.afterValue))}</code></td>
+                                        <td>${delta == null ? kindBadgeHtml(p.kind) : `${delta >= 0 ? '+' : ''}${delta}`}</td>
+                                    </tr>`;
+                                })
+                                .join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        } else {
+            const sideFiltered = kernGroups.filter((g) => {
+                if (kernSideFilter === 'rkg') return Boolean(g.left);
+                if (kernSideFilter === 'lkg') return Boolean(g.right);
+                return true;
+            });
+            const filtered = q
+                ? sideFiltered.filter((g) =>
+                      (g.left || g.right).toLowerCase().includes(q)
+                  )
+                : sideFiltered;
+            if (
+                !selectedKernGroupId ||
+                !filtered.some((g) => g.id === selectedKernGroupId)
+            ) {
+                selectedKernGroupId = filtered[0]?.id ?? null;
+            }
+            panelEl.innerHTML = `
+                ${modeBarHtml}
+                <div class="font-diff-modal-body">
+                    <aside class="font-diff-sidebar">
+                        <div class="font-diff-tree">
+                            ${
+                                filtered.length > 0
+                                    ? filtered
+                                          .map((g) => {
+                                              const active =
+                                                  g.id === selectedKernGroupId
+                                                      ? ' is-selected'
+                                                      : '';
+                                              const label = g.left || g.right;
+                                              return `<button type="button" class="font-diff-tree-item${active}" data-entry-id="${escapeHtml(g.id)}">
+                                                  <span class="font-diff-tree-label">${escapeHtml(label)}</span>
+                                                  <span class="font-diff-tree-meta">${conflictDotFor(g.id)}${g.kind === 'modified' ? '' : kindBadgeHtml(g.kind)}</span>
+                                              </button>`;
+                                          })
+                                          .join('')
+                                    : '<div class="font-diff-empty">No matching kerning groups.</div>'
+                            }
+                        </div>
+                    </aside>
+                    <section class="font-diff-detail"></section>
+                </div>
+            `;
+            const detailEl =
+                panelEl.querySelector<HTMLElement>('.font-diff-detail')!;
+            const treeEl =
+                panelEl.querySelector<HTMLElement>('.font-diff-tree')!;
+            renderKerningGroupDetail(
+                detailEl,
+                filtered.find((g) => g.id === selectedKernGroupId)
+            );
+            bindSelectableList(treeEl, (id) => {
+                selectedKernGroupId = id;
+                renderKerningGroupDetail(
+                    detailEl,
+                    filtered.find((g) => g.id === selectedKernGroupId)
+                );
+            });
+        }
+
+        panelEl
+            .querySelectorAll<HTMLButtonElement>('[data-kern-mode]')
+            .forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    kernSubMode =
+                        btn.dataset.kernMode === 'pairs' ? 'pairs' : 'groups';
+                    renderKerningTab(q);
+                });
+            });
+        panelEl
+            .querySelectorAll<HTMLButtonElement>('[data-kern-side]')
+            .forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const s = btn.dataset.kernSide;
+                    kernSideFilter = s === 'lkg' || s === 'rkg' ? s : 'all';
+                    renderKerningTab(q);
+                });
+            });
+    };
+
+    const renderFeatureDetail = (
+        detailEl: HTMLElement,
+        f: FontDiffFeatureItem | undefined
+    ) => {
+        if (!f) {
+            detailEl.innerHTML =
+                '<div class="font-diff-empty">Select a feature block to inspect.</div>';
+            return;
+        }
+        const rows = createPythonLineDiffRows(f.beforeCode, f.afterCode);
+        const rowsHtml = rows
+            .map((row) => {
+                const prefix =
+                    row.type === 'added'
+                        ? '+'
+                        : row.type === 'removed'
+                          ? '−'
+                          : row.type === 'omitted'
+                            ? '…'
+                            : ' ';
+                return `<div class="font-diff-code-row font-diff-code-${row.type}"><span class="font-diff-code-prefix">${prefix}</span><code>${escapeHtml(row.text)}</code></div>`;
+            })
+            .join('');
+        detailEl.innerHTML = `
+            <div class="font-diff-detail-header">
+                <h4>${escapeHtml(f.section)}: ${escapeHtml(f.tag)} ${kindBadgeHtml(f.kind)}</h4>
+            </div>
+            <div class="font-diff-detail-panel">
+                ${conflictBannerFor(f.id)}
+                <div class="font-diff-code-viewer">${rowsHtml}</div>
+            </div>
+        `;
+    };
+
+    const renderFeaturesTab = (q: string) => {
+        if (diff.features.length === 0) {
+            panelEl.innerHTML =
+                '<div class="font-diff-empty">No OpenType feature changes.</div>';
+            return;
+        }
+        const addedCount = diff.features.filter(
+            (f) => f.kind === 'added'
+        ).length;
+        const editedCount = diff.features.filter(
+            (f) => f.kind === 'modified'
+        ).length;
+        const removedCount = diff.features.filter(
+            (f) => f.kind === 'removed'
+        ).length;
+
+        const kindFiltered =
+            featureKindFilter === 'all'
+                ? diff.features
+                : diff.features.filter((f) => f.kind === featureKindFilter);
+        const filtered = q
+            ? kindFiltered.filter((f) =>
+                  `${f.section}: ${f.tag}`.toLowerCase().includes(q)
+              )
+            : kindFiltered;
+        if (
+            !selectedFeatureId ||
+            !filtered.some((f) => f.id === selectedFeatureId)
+        ) {
+            selectedFeatureId = filtered[0]?.id ?? null;
+        }
+
+        panelEl.innerHTML = `
+            <div class="font-diff-sub-bar">
+                <div class="font-diff-seg-group">
+                    <button type="button" class="font-diff-seg-btn${featureKindFilter === 'all' ? ' is-active' : ''}" data-feat-kind="all">All (${diff.features.length})</button>
+                    ${addedCount > 0 ? `<button type="button" class="font-diff-seg-btn${featureKindFilter === 'added' ? ' is-active' : ''}" data-feat-kind="added">Added (${addedCount})</button>` : ''}
+                    ${editedCount > 0 ? `<button type="button" class="font-diff-seg-btn${featureKindFilter === 'modified' ? ' is-active' : ''}" data-feat-kind="modified">Edited (${editedCount})</button>` : ''}
+                    ${removedCount > 0 ? `<button type="button" class="font-diff-seg-btn${featureKindFilter === 'removed' ? ' is-active' : ''}" data-feat-kind="removed">Removed (${removedCount})</button>` : ''}
+                </div>
+            </div>
+            <div class="font-diff-modal-body">
+                <aside class="font-diff-sidebar">
+                    <div class="font-diff-tree">
+                        ${
+                            filtered.length > 0
+                                ? filtered
+                                      .map((f) => {
+                                          const active =
+                                              f.id === selectedFeatureId
+                                                  ? ' is-selected'
+                                                  : '';
+                                          return `<button type="button" class="font-diff-tree-item${active}" data-entry-id="${escapeHtml(f.id)}">
+                                              <span class="font-diff-tree-label">${escapeHtml(`${f.section}: ${f.tag}`)}</span>
+                                              <span class="font-diff-tree-meta">${conflictDotFor(f.id)}${f.kind === 'modified' ? '' : kindBadgeHtml(f.kind)}</span>
+                                          </button>`;
+                                      })
+                                      .join('')
+                                : '<div class="font-diff-empty">No matching feature blocks.</div>'
+                        }
+                    </div>
+                </aside>
+                <section class="font-diff-detail"></section>
+            </div>
+        `;
+
+        const detailEl =
+            panelEl.querySelector<HTMLElement>('.font-diff-detail')!;
+        const treeEl = panelEl.querySelector<HTMLElement>('.font-diff-tree')!;
+        renderFeatureDetail(
+            detailEl,
+            filtered.find((f) => f.id === selectedFeatureId)
+        );
+
+        panelEl
+            .querySelectorAll<HTMLButtonElement>('[data-feat-kind]')
+            .forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const k = btn.dataset.featKind;
+                    featureKindFilter =
+                        k === 'added' || k === 'modified' || k === 'removed'
+                            ? k
+                            : 'all';
+                    renderFeaturesTab(q);
+                });
+            });
+        bindSelectableList(treeEl, (id) => {
+            selectedFeatureId = id;
+            renderFeatureDetail(
+                detailEl,
+                filtered.find((f) => f.id === selectedFeatureId)
+            );
+        });
+    };
+
+    const renderFontInfoTab = (q: string) => {
+        if (diff.fontInfo.length === 0) {
+            panelEl.innerHTML =
+                '<div class="font-diff-empty">No font info changes.</div>';
+            return;
+        }
+        const filtered: FontDiffPropertyItem[] = q
+            ? diff.fontInfo.filter((p) => p.label.toLowerCase().includes(q))
+            : diff.fontInfo;
+        panelEl.innerHTML = `
+            <div class="font-diff-table-scroll">
+                <table class="font-diff-table font-diff-info-table">
+                    <thead>
+                        <tr><th>Property</th><th>Before</th><th>After</th></tr>
+                    </thead>
+                    <tbody>
+                        ${filtered
+                            .map(
+                                (p) => `<tr>
+                                    <td>${escapeHtml(p.label)} ${kindBadgeHtml(p.kind)}</td>
+                                    <td>${formatExpandableValueHtml(p.beforeValue)}</td>
+                                    <td>${formatExpandableValueHtml(p.afterValue)}</td>
+                                </tr>`
+                            )
+                            .join('')}
+                    </tbody>
+                </table>
+            </div>
+        `;
+        panelEl
+            .querySelectorAll<HTMLButtonElement>('.font-diff-expand-btn')
+            .forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const wrap = btn.closest<HTMLElement>(
+                        '.font-diff-expandable'
+                    );
+                    if (!wrap) return;
+                    const expanded = wrap.dataset.expanded === 'true';
+                    const next = !expanded;
+                    wrap.dataset.expanded = String(next);
+                    const shortEl = wrap.querySelector<HTMLElement>(
+                        '.font-diff-pre-short'
+                    );
+                    const fullEl = wrap.querySelector<HTMLElement>(
+                        '.font-diff-pre-full'
+                    );
+                    if (shortEl) shortEl.hidden = next;
+                    if (fullEl) fullEl.hidden = !next;
+                    btn.textContent = next
+                        ? 'Show less'
+                        : `Show more (${(fullEl?.textContent?.length ?? 0).toLocaleString()} chars)`;
+                });
+            });
+    };
+
+    const renderActiveTab = () => {
+        syncTabButtons();
+        const q = filterQuery.trim().toLowerCase();
+        switch (activeCategory) {
+            case 'renames':
+                renderRenamesTab(q);
+                break;
+            case 'glyphs':
+                renderGlyphsTab(q);
+                break;
+            case 'kerning':
+                renderKerningTab(q);
+                break;
+            case 'features':
+                renderFeaturesTab(q);
+                break;
+            case 'fontInfo':
+                renderFontInfoTab(q);
+                break;
+        }
+    };
+
+    for (const btn of tabButtons) {
+        btn.addEventListener('click', () => {
+            const next = btn.dataset.diffTab as FontDiffCategory | undefined;
+            if (!next || next === activeCategory) return;
+            activeCategory = next;
+            filterQuery = '';
+            filterInput.value = '';
+            options.onCategoryChange?.(next);
+            renderActiveTab();
         });
     }
-    for (const item of diff.kerning) {
-        const label =
-            item.entryType === 'group'
-                ? item.left || item.right
-                : `${item.left} / ${item.right}`;
-        entries.push({
-            category: 'kerning',
-            id: item.id,
-            label,
-            kind: item.kind,
-            item
-        });
-    }
-    for (const item of diff.features) {
-        entries.push({
-            category: 'features',
-            id: item.id,
-            label: `${item.section}: ${item.tag}`,
-            kind: item.kind,
-            item
-        });
-    }
-    for (const item of diff.fontInfo) {
-        entries.push({
-            category: 'fontInfo',
-            id: item.id,
-            label: item.label,
-            kind: item.kind,
-            item
-        });
-    }
-    return entries;
+
+    filterInput.addEventListener('input', () => {
+        filterQuery = filterInput.value;
+        renderActiveTab();
+    });
+
+    renderActiveTab();
 }
 
 /**
@@ -272,23 +1202,6 @@ export function openFontDiffPanel(
 ): MountedModalOverlay {
     const { diff } = options;
     const conflicts = options.conflicts ?? [];
-    const conflictByItemId = new Map<string, FontDiffConflict[]>();
-    for (const c of conflicts) {
-        const list = conflictByItemId.get(c.itemId) ?? [];
-        list.push(c);
-        conflictByItemId.set(c.itemId, list);
-    }
-
-    const entries = buildTreeEntries(diff);
-    let selectedId: string | null =
-        options.initialItemId &&
-        entries.some((e) => e.id === options.initialItemId)
-            ? options.initialItemId
-            : (entries[0]?.id ?? null);
-    let filterQuery = '';
-    let selectedDrawingIdx = 0;
-    let glyphRenderMode: GlyphDiffRenderMode = 'overlay';
-
     const title = options.title ?? 'Review Font Changes';
     const summaryText = formatFontDiffBriefSummary(diff);
     const hasConflicts = conflicts.length > 0;
@@ -316,13 +1229,7 @@ export function openFontDiffPanel(
                     </div>`
                     : ''
             }
-            <div class="font-diff-modal-body">
-                <aside class="font-diff-sidebar">
-                    <input type="search" class="font-diff-filter-input" placeholder="Filter changes…" aria-label="Filter changes" />
-                    <div class="font-diff-tree"></div>
-                </aside>
-                <section class="font-diff-detail"></section>
-            </div>
+            <div class="font-diff-mount-host"></div>
             </div>
             <div class="font-diff-modal-footer">
                 ${
@@ -350,260 +1257,15 @@ export function openFontDiffPanel(
         }
     });
 
-    const treeEl =
-        mounted.overlay.querySelector<HTMLElement>('.font-diff-tree')!;
-    const detailEl =
-        mounted.overlay.querySelector<HTMLElement>('.font-diff-detail')!;
-    const filterInput = mounted.overlay.querySelector<HTMLInputElement>(
-        '.font-diff-filter-input'
+    const mountHost = mounted.overlay.querySelector<HTMLElement>(
+        '.font-diff-mount-host'
     )!;
-
-    const renderTree = () => {
-        const q = filterQuery.trim().toLowerCase();
-        const filtered = q
-            ? entries.filter((e) => e.label.toLowerCase().includes(q))
-            : entries;
-        const groups: Array<{
-            key: DiffTreeEntry['category'];
-            title: string;
-        }> = [
-            { key: 'glyphs', title: 'Glyphs' },
-            { key: 'kerning', title: 'Kerning' },
-            { key: 'features', title: 'OpenType Features' },
-            { key: 'fontInfo', title: 'Font Info' }
-        ];
-
-        const htmlParts: string[] = [];
-        for (const group of groups) {
-            const groupItems = filtered.filter((e) => e.category === group.key);
-            if (groupItems.length === 0) continue;
-            htmlParts.push(
-                `<div class="font-diff-tree-group">
-                    <div class="font-diff-tree-group-title">${group.title} <span class="font-diff-tree-group-count">${groupItems.length}</span></div>
-                    ${groupItems
-                        .map((entry) => {
-                            const active =
-                                entry.id === selectedId ? ' is-selected' : '';
-                            const itemConflicts =
-                                conflictByItemId.get(entry.id) ?? [];
-                            const conflictDot =
-                                itemConflicts.length > 0
-                                    ? '<span class="font-diff-conflict-dot" title="Conflicts with live font">!</span>'
-                                    : '';
-                            return `<button type="button" class="font-diff-tree-item${active}" data-entry-id="${escapeHtml(entry.id)}">
-                                <span class="font-diff-tree-label">${escapeHtml(entry.label)}</span>
-                                <span class="font-diff-tree-meta">${conflictDot}${entry.kind === 'modified' ? '' : kindBadgeHtml(entry.kind)}</span>
-                            </button>`;
-                        })
-                        .join('')}
-                </div>`
-            );
-        }
-
-        treeEl.innerHTML =
-            htmlParts.length > 0
-                ? htmlParts.join('')
-                : '<div class="font-diff-empty">No matching changes.</div>';
-
-        treeEl
-            .querySelectorAll<HTMLButtonElement>('.font-diff-tree-item')
-            .forEach((btn) => {
-                btn.addEventListener('click', () => {
-                    selectedId = btn.dataset.entryId ?? null;
-                    selectedDrawingIdx = 0;
-                    renderTree();
-                    renderDetail();
-                });
-            });
-    };
-
-    const renderDetail = () => {
-        const entry = entries.find((e) => e.id === selectedId);
-        if (!entry) {
-            detailEl.innerHTML =
-                '<div class="font-diff-empty">Select a changed item to inspect.</div>';
-            return;
-        }
-
-        const itemConflicts = conflictByItemId.get(entry.id) ?? [];
-        const conflictNote =
-            itemConflicts.length > 0
-                ? `<div class="font-diff-item-conflict">Conflict: ${escapeHtml(itemConflicts[0]!.reason)}</div>`
-                : '';
-
-        if (entry.category === 'glyphs') {
-            const g = entry.item;
-            const drawing =
-                g.drawings[selectedDrawingIdx] ?? g.drawings[0] ?? null;
-            const stationTabs =
-                g.drawings.length > 1
-                    ? `<div class="font-diff-station-tabs">${g.drawings
-                          .map(
-                              (d, idx) =>
-                                  `<button type="button" class="font-diff-tab${idx === selectedDrawingIdx ? ' is-active' : ''}" data-drawing-idx="${idx}">${escapeHtml(d.stationName ?? d.drawingId)}</button>`
-                          )
-                          .join('')}</div>`
-                    : '';
-            const modeTabs = `<div class="font-diff-mode-tabs">
-                ${(['overlay', 'after', 'before'] as GlyphDiffRenderMode[])
-                    .map(
-                        (m) =>
-                            `<button type="button" class="font-diff-tab${m === glyphRenderMode ? ' is-active' : ''}" data-render-mode="${m}">${m[0]!.toUpperCase()}${m.slice(1)}</button>`
-                    )
-                    .join('')}
-            </div>`;
-            const widthMeta = !drawing
-                ? ''
-                : drawing.beforeWidth === drawing.afterWidth
-                  ? `Width: ${drawing.afterWidth ?? '—'}`
-                  : `Width: ${drawing.beforeWidth ?? '—'} → ${drawing.afterWidth ?? '—'}${
-                        drawing.beforeWidth != null &&
-                        drawing.afterWidth != null
-                            ? ` (${drawing.afterWidth - drawing.beforeWidth >= 0 ? '+' : ''}${drawing.afterWidth - drawing.beforeWidth})`
-                            : ''
-                    }`;
-            const svgHtml = drawing
-                ? renderGlyphDiffSvg({
-                      beforeShapes: drawing.beforeShapes,
-                      afterShapes: drawing.afterShapes,
-                      beforeWidth: drawing.beforeWidth,
-                      afterWidth: drawing.afterWidth,
-                      beforeAnchors: drawing.beforeAnchors,
-                      afterAnchors: drawing.afterAnchors,
-                      mode: glyphRenderMode
-                  })
-                : '<div class="font-diff-empty">No drawing geometry changes.</div>';
-            const propsHtml =
-                g.changedProperties.length > 0
-                    ? `<div class="font-diff-prop-list">Changed properties: ${escapeHtml(g.changedProperties.join(', '))}</div>`
-                    : '';
-
-            detailEl.innerHTML = `
-                <div class="font-diff-detail-header">
-                    <h4>${escapeHtml(g.name)} ${kindBadgeHtml(g.kind)}</h4>
-                    ${modeTabs}
-                </div>
-                ${stationTabs}
-                <div class="font-diff-detail-panel">
-                    ${conflictNote}
-                    <div class="font-diff-glyph-stage">${svgHtml}</div>
-                    <div class="font-diff-metrics-bar">
-                        <span>${escapeHtml(widthMeta)}</span>
-                        ${
-                            drawing && drawing.changedFields.length > 0
-                                ? `<span>Changed: ${escapeHtml(drawing.changedFields.join(', '))}</span>`
-                                : ''
-                        }
-                    </div>
-                    ${propsHtml}
-                </div>
-            `;
-
-            detailEl
-                .querySelectorAll<HTMLButtonElement>('[data-drawing-idx]')
-                .forEach((btn) => {
-                    btn.addEventListener('click', () => {
-                        selectedDrawingIdx =
-                            Number(btn.dataset.drawingIdx) || 0;
-                        renderDetail();
-                    });
-                });
-            detailEl
-                .querySelectorAll<HTMLButtonElement>('[data-render-mode]')
-                .forEach((btn) => {
-                    btn.addEventListener('click', () => {
-                        glyphRenderMode =
-                            (btn.dataset.renderMode as GlyphDiffRenderMode) ??
-                            'overlay';
-                        renderDetail();
-                    });
-                });
-            return;
-        }
-
-        if (entry.category === 'kerning') {
-            const k = entry.item;
-            const delta =
-                typeof k.beforeValue === 'number' &&
-                typeof k.afterValue === 'number'
-                    ? k.afterValue - k.beforeValue
-                    : null;
-            detailEl.innerHTML = `
-                <div class="font-diff-detail-header">
-                    <h4>${escapeHtml(entry.label)} ${kindBadgeHtml(k.kind)}</h4>
-                </div>
-                <div class="font-diff-detail-panel">
-                ${conflictNote}
-                <table class="font-diff-table">
-                    <thead>
-                        <tr><th>Station</th><th>Before</th><th>After</th><th>Delta</th></tr>
-                    </thead>
-                    <tbody>
-                        <tr>
-                            <td>${escapeHtml(k.stationName ?? 'All')}</td>
-                            <td>${escapeHtml(formatJsonPreview(k.beforeValue))}</td>
-                            <td>${escapeHtml(formatJsonPreview(k.afterValue))}</td>
-                            <td>${delta == null ? '—' : `${delta >= 0 ? '+' : ''}${delta}`}</td>
-                        </tr>
-                    </tbody>
-                </table>
-                </div>
-            `;
-            return;
-        }
-
-        if (entry.category === 'features') {
-            const f = entry.item;
-            const rows = createPythonLineDiffRows(f.beforeCode, f.afterCode);
-            const rowsHtml = rows
-                .map((row) => {
-                    const prefix =
-                        row.type === 'added'
-                            ? '+'
-                            : row.type === 'removed'
-                              ? '−'
-                              : row.type === 'omitted'
-                                ? '…'
-                                : ' ';
-                    return `<div class="font-diff-code-row font-diff-code-${row.type}"><span class="font-diff-code-prefix">${prefix}</span><code>${escapeHtml(row.text)}</code></div>`;
-                })
-                .join('');
-            detailEl.innerHTML = `
-                <div class="font-diff-detail-header">
-                    <h4>${escapeHtml(f.section)}: ${escapeHtml(f.tag)} ${kindBadgeHtml(f.kind)}</h4>
-                </div>
-                <div class="font-diff-detail-panel">
-                ${conflictNote}
-                <div class="font-diff-code-viewer">${rowsHtml}</div>
-                </div>
-            `;
-            return;
-        }
-
-        const p = entry.item;
-        detailEl.innerHTML = `
-            <div class="font-diff-detail-header">
-                <h4>${escapeHtml(p.label)} ${kindBadgeHtml(p.kind)}</h4>
-            </div>
-            <div class="font-diff-detail-panel">
-            ${conflictNote}
-            <div class="font-diff-kv-grid">
-                <div class="font-diff-kv-col">
-                    <div class="font-diff-kv-label">Before</div>
-                    <pre class="font-diff-pre">${escapeHtml(formatJsonPreview(p.beforeValue))}</pre>
-                </div>
-                <div class="font-diff-kv-col">
-                    <div class="font-diff-kv-label">After</div>
-                    <pre class="font-diff-pre">${escapeHtml(formatJsonPreview(p.afterValue))}</pre>
-                </div>
-            </div>
-            </div>
-        `;
-    };
-
-    filterInput.addEventListener('input', () => {
-        filterQuery = filterInput.value;
-        renderTree();
+    mountFontDiffView(mountHost, {
+        diff,
+        conflicts,
+        initialItemId: options.initialItemId,
+        initialCategory: options.initialCategory,
+        hideEmptyTabs: true
     });
 
     mounted.overlay
@@ -628,7 +1290,5 @@ export function openFontDiffPanel(
             mounted.close();
         });
 
-    renderTree();
-    renderDetail();
     return mounted;
 }

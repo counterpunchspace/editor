@@ -2263,6 +2263,41 @@ class Font(_ModelBase):
         """Convert eligible manual composites to automatic alignment."""
         return self._backend.convert_matching_manual_components_to_automatic()
 
+    def convertToCounterpunch(
+        self,
+        *,
+        rename_glyphs: bool = True,
+        automatic_components: bool = True,
+        automatic_kerning_groups: bool = True,
+        kerning_groups_mode: Literal["fill-missing", "replace-all"] = "fill-missing",
+        automatic_features: bool = True,
+        codepoint_names: dict[int, str] | None = None,
+        extra_renames: dict[str, str] | None = None,
+        kerning_skill_hints: dict[str, dict[str, str]] | None = None,
+        generated_features: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Run Convert to Counterpunch in pure Rust (glyph renames, automatic
+        components, automatic kerning groups with `kerning_groups_mode` set to
+        `'fill-missing'` or `'replace-all'`, and automatic OpenType features)."""
+        options: dict[str, Any] = {
+            "renameGlyphs": bool(rename_glyphs),
+            "automaticComponents": bool(automatic_components),
+            "automaticKerningGroups": bool(automatic_kerning_groups),
+            "kerningGroupsMode": str(kerning_groups_mode),
+            "automaticFeatures": bool(automatic_features),
+        }
+        inputs: dict[str, Any] = {
+            "codepointNames": {
+                str(int(k)): str(v) for k, v in (codepoint_names or {}).items()
+            },
+            "extraRenames": {
+                str(k): str(v) for k, v in (extra_renames or {}).items()
+            },
+            "kerningSkillHints": dict(kerning_skill_hints or {}),
+            "generatedFeatures": list(generated_features or []),
+        }
+        return self._backend.convert_to_counterpunch(options, inputs)
+
     def rebuildAutomaticCompositesForKerningGroupMembership(
         self, pair_side: str, glyph_names: Iterable[str]
     ) -> set[str]:

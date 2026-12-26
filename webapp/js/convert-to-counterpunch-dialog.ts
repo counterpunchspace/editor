@@ -1,34 +1,46 @@
 /**
  * Convert to Counterpunch — opt-in conversions of a font that came from
- * another editor: glyph names, implicit component alignment, and
- * Counterpunch-generated OpenType features.
+ * another editor: glyph names, implicit component alignment, automatic
+ * kerning groups, and Counterpunch-generated OpenType features.
+ *
+ * Runs the pure-Rust `convert_to_counterpunch` pipeline on an O(1) CoW clone
+ * of the font to preview exact changes in the visual Font Diff viewer,
+ * recalculating whenever options change.
  */
 
-import type { Instance as TippyInstance } from 'tippy.js';
 import { Logger } from './logger';
 import { runBridgeTransaction } from './bridge-transaction';
+import { glyphDataIndex } from './glyph-data';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
-import { attachOutcomePreviewTippy } from './tippy-utils';
+import { beginLoadingCursor, endLoadingCursor } from './loading-cursor';
 import { mountModalOverlay } from './ui/confirm-dialog';
+import { escapeHtml } from './ui/escape-html';
 import {
-    buildTakeoverPreviewHtml,
-    escapeHtml,
-    takeoverCounts
-} from './automatic-features-takeover';
+    computeFontDiff,
+    formatFontDiffBriefSummary,
+    resolveDrawingShapesOnDemand,
+    type FontDiff
+} from './font-diff/font-diff-model';
 import {
-    planGlyphRenamesForFont,
-    type GlyphRenamePlan
-} from './counterpunch-glyph-renames';
+    mountFontDiffView,
+    type FontDiffCategory
+} from './ui/font-diff-panel/font-diff-panel';
 import {
-    featureGeneratorEngine,
-    type TakeoverPreview
-} from './skills/feature-generator-engine';
-import {
-    planAutomaticKerningGroupsForFont,
-    type FontKerningGroupPreflight,
-    type KerningGroupAutoMode
-} from './skills/managed-kerning-groups';
-import { ccmpShellNames } from './skills/ccmp-shells';
+    closeRustDoc,
+    copyRustDoc,
+    getRustDocRevision,
+    retainRustDocHandle,
+    runRustApplyFeatureTakeover,
+    runRustConvertToCounterpunch,
+    runRustGlyphFeatureSnapshot,
+    runRustPlanCounterpunchGlyphRenames,
+    type RustConvertToCounterpunchResult,
+    type RustGeneratedFeatureBatch,
+    type RustSkillKerningGroupHint
+} from './rust-doc-store';
+import type { SyntheticChangeOperation } from './python-post-execution';
+import { featureGeneratorEngine } from './skills/feature-generator-engine';
+import type { KerningGroupAutoMode } from './skills/managed-kerning-groups';
 import { skillManager } from './skills/skill-manager';
 
 const console = new Logger('ConvertToCounterpunch');
@@ -87,295 +99,6 @@ export function formatConvertToCounterpunchSummary(
 
 type OptionId = 'rename' | 'components' | 'kerningGroups' | 'features';
 
-interface Preflights {
-    rename: GlyphRenamePlan | null;
-    components: {
-        convertibleGlyphNames: string[];
-        compositeGlyphCount: number;
-    } | null;
-    kerningGroups: {
-        fillMissing: FontKerningGroupPreflight;
-        replaceAll: FontKerningGroupPreflight;
-        alreadyManaged: boolean;
-    } | null;
-    features: TakeoverPreview | null;
-}
-
-const COMPONENTS_EXPLANATION =
-    'Glyphs.app usually does not store whether components are automatically aligned. A glyph turns automatic only when the composition engine can place every component (by anchors, as an unattached-letter ligature including kerning, or as a single non-mark component) and the result matches the existing positions and width in every drawing. Components that would move, or drawings whose advance would change, stay manual.';
-
-function table(headers: string[], rows: string[][]): string {
-    if (!rows.length) {
-        return '<div class="delete-glyphs-preview-empty">No items</div>';
-    }
-    const head = headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('');
-    const body = rows
-        .map(
-            (row) =>
-                `<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join('')}</tr>`
-        )
-        .join('');
-    return `<table class="delete-glyphs-preview-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
-}
-
-function renamePreviewHtml(plan: GlyphRenamePlan): string {
-    const renamed = table(
-        ['Current', 'Counterpunch'],
-        [...plan.renames].map(([from, to]) => [from, to])
-    );
-    const skipped = plan.skipped.length
-        ? `<p class="delete-glyphs-preview-legend">Skipped (${plan.skipped.length})</p>${table(
-              ['Glyph', 'Target', 'Reason'],
-              plan.skipped.map((s) => [s.name, s.target, s.reason])
-          )}`
-        : '';
-    return `<div class="delete-glyphs-preview">${renamed}${skipped}</div>`;
-}
-
-function componentsPreviewHtml(
-    result: NonNullable<Preflights['components']>
-): string {
-    const staying =
-        result.compositeGlyphCount - result.convertibleGlyphNames.length;
-    return `<div class="delete-glyphs-preview">
-        <p class="delete-glyphs-preview-legend">${escapeHtml(COMPONENTS_EXPLANATION)}</p>
-        ${table(
-            ['Glyphs turning automatic'],
-            result.convertibleGlyphNames.map((name) => [name])
-        )}
-        <p class="delete-glyphs-preview-legend">${staying} composite or already automatic glyph${staying === 1 ? '' : 's'} stay unchanged.</p>
-    </div>`;
-}
-
-function kerningGroupsPreviewHtml(
-    preflight: FontKerningGroupPreflight,
-    mode: KerningGroupAutoMode,
-    alreadyManaged: boolean
-): string {
-    const { plan } = preflight;
-    const modeNote =
-        mode === 'replace-all'
-            ? 'Replaces existing groups with Counterpunch’s skill and composite groups, migrates matching kerning pairs, and turns on automatic kerning groups.'
-            : 'Keeps existing kerning groups untouched, fills missing sides from writing-script skills and automatic composites, and turns on automatic kerning groups.';
-    const rows = plan.changes
-        .slice(0, 200)
-        .map((c) => [
-            c.glyph,
-            c.side === 'left' ? 'LKG' : 'RKG',
-            c.previousGroup ? `@${c.previousGroup}` : '—',
-            c.nextGroup ? `@${c.nextGroup}` : '—'
-        ]);
-    const truncated =
-        plan.changes.length > 200
-            ? `<p class="delete-glyphs-preview-legend">Showing first 200 of ${plan.changes.length} assignments.</p>`
-            : '';
-    const extraParts: string[] = [];
-    if (plan.keptCount > 0) {
-        extraParts.push(
-            `${plan.keptCount} existing side${plan.keptCount === 1 ? '' : 's'} unchanged`
-        );
-    }
-    if (plan.migratedPairCount > 0) {
-        extraParts.push(
-            `${plan.migratedPairCount} kerning pair${plan.migratedPairCount === 1 ? '' : 's'} migrated`
-        );
-    }
-    if (!alreadyManaged) {
-        extraParts.push('turns on Counterpunch-managed kerning groups');
-    }
-    const footer = extraParts.length
-        ? `<p class="delete-glyphs-preview-legend">${escapeHtml(extraParts.join(' · '))}.</p>`
-        : '';
-    return `<div class="delete-glyphs-preview">
-        <p class="delete-glyphs-preview-legend">${escapeHtml(modeNote)}</p>
-        ${table(['Glyph', 'Side', 'Current', 'Counterpunch'], rows)}
-        ${truncated}
-        ${footer}
-    </div>`;
-}
-
-async function computePreflights(): Promise<Preflights> {
-    const font = window.currentFontModel;
-    const result: Preflights = {
-        rename: null,
-        components: null,
-        kerningGroups: null,
-        features: null
-    };
-    if (!font) {
-        return result;
-    }
-    if (
-        window.fontManager?.usesLocalSparseHydration?.() ??
-        window.fontManager?.isLocalSparseFont?.()
-    ) {
-        await window.fontManager.hydrateAllLocalGlyphs?.();
-        if (window.currentFontModel !== font) {
-            return result;
-        }
-    }
-    result.components = font.preflightManualComponentConversion();
-    const [rename, features, fillMissing] = await Promise.all([
-        planGlyphRenamesForFont(font).catch((error) => {
-            console.warn('Rename preflight failed', error);
-            return null;
-        }),
-        featureGeneratorEngine
-            .ensureReady()
-            .then(() => featureGeneratorEngine.previewTakeover())
-            .catch((error) => {
-                console.warn('Feature preflight failed', error);
-                return null;
-            }),
-        planAutomaticKerningGroupsForFont(font, {
-            mode: 'fill-missing'
-        }).catch((error) => {
-            console.warn('Kerning group preflight failed', error);
-            return null;
-        })
-    ]);
-    if (window.currentFontModel !== font) {
-        return result;
-    }
-    result.rename = rename;
-    result.features = features;
-    if (fillMissing) {
-        const replaceAll = await planAutomaticKerningGroupsForFont(font, {
-            mode: 'replace-all',
-            cachedHints: fillMissing.skillHints
-        }).catch(() => null);
-        if (window.currentFontModel !== font) {
-            return result;
-        }
-        result.kerningGroups = {
-            fillMissing,
-            replaceAll: replaceAll ?? fillMissing,
-            alreadyManaged: font.counterpunchManagesKerningGroups
-        };
-    }
-    return result;
-}
-
-async function runConvertToCounterpunch(
-    selected: ReadonlySet<OptionId>,
-    kerningGroupsMode: KerningGroupAutoMode,
-    expectedFont?: typeof window.currentFontModel
-): Promise<void> {
-    const fontModel = window.currentFontModel;
-    if (!fontModel || (expectedFont && fontModel !== expectedFont)) {
-        return;
-    }
-    const summary: ConvertSummary = {};
-    try {
-        if (
-            window.fontManager?.usesLocalSparseHydration?.() ??
-            window.fontManager?.isLocalSparseFont?.()
-        ) {
-            await window.fontManager.hydrateAllLocalGlyphs?.();
-        }
-        if (selected.has('features')) {
-            await featureGeneratorEngine.ensureReady();
-        }
-        if (selected.has('kerningGroups')) {
-            await skillManager.ensureReady();
-        }
-        if (window.currentFontModel !== fontModel) {
-            return;
-        }
-        const renames =
-            selected.has('rename') && fontModel
-                ? (await planGlyphRenamesForFont(fontModel)).renames
-                : null;
-        if (window.currentFontModel !== fontModel) {
-            return;
-        }
-        // Compute post-rename skill hints ahead of the sync bridge transaction.
-        let kerningSkillHints: Record<
-            string,
-            { left?: string; right?: string }
-        > = {};
-        if (selected.has('kerningGroups')) {
-            const inputs = (fontModel.glyphs || []).map((g) => ({
-                name: renames?.get(g.name) ?? g.name,
-                codepoints: g.codepoints,
-                category:
-                    typeof g.category === 'string' ? g.category : undefined
-            }));
-            kerningSkillHints = await skillManager
-                .kerningGroups(inputs)
-                .catch(() => ({}));
-            if (window.currentFontModel !== fontModel) {
-                return;
-            }
-        }
-
-        runBridgeTransaction(
-            window.patchSyncEngine,
-            'Convert to Counterpunch',
-            null,
-            {
-                compileChangeSource: 'model-edit',
-                compileEditType: null
-            },
-            () => {
-                // Rename first so components, kerning groups, and generators see final names.
-                if (renames) {
-                    if (renames.size) {
-                        fontModel.renameGlyphs(renames);
-                    }
-                    summary.renamedCount = renames.size;
-                }
-                if (selected.has('components')) {
-                    const result =
-                        fontModel.convertMatchingManualComponentsToAutomatic({
-                            assignKerningGroups: false
-                        });
-                    summary.convertedCount = result.convertedGlyphNames.size;
-                    summary.compositeCount = result.compositeGlyphCount;
-                }
-                if (selected.has('kerningGroups')) {
-                    const wasManaged =
-                        fontModel.counterpunchManagesKerningGroups;
-                    const plan = fontModel.applyAutomaticKerningGroups(
-                        kerningSkillHints,
-                        {
-                            mode: kerningGroupsMode,
-                            skipGlyphs: ccmpShellNames(fontModel.features),
-                            enableManaged: true
-                        }
-                    );
-                    summary.kerningGroupChangeCount = plan.changes.length;
-                    summary.migratedKerningPairCount = plan.migratedPairCount;
-                    summary.enabledManagedKerningGroups = !wasManaged;
-                }
-                if (selected.has('features')) {
-                    const preview = featureGeneratorEngine.previewTakeover();
-                    fontModel.setCounterpunchManagesFeatures(true);
-                    if (preview && featureGeneratorEngine.applyTakeover()) {
-                        summary.replacedFeatureCount = preview.removed.length;
-                    }
-                }
-                console.log(formatConvertToCounterpunchSummary(summary));
-            }
-        );
-    } catch (error) {
-        if (window.currentFontModel === fontModel) {
-            reportRefusedEdit(error);
-        }
-        return;
-    }
-
-    void window.glyphCanvas?.outlineEditor?.fetchDrawingData?.(true);
-    window.glyphCanvas?.updatePropertyPanel?.();
-    window.glyphCanvas?.render?.();
-    window.glyphOverviewInstance?.updatePropertyPanel?.();
-
-    await window.showSystemNotification('Convert to Counterpunch', {
-        body: formatConvertToCounterpunchSummary(summary),
-        tag: 'convert-to-counterpunch'
-    });
-}
-
 const OPTION_ROWS: Array<{
     id: OptionId;
     title: string;
@@ -386,28 +109,28 @@ const OPTION_ROWS: Array<{
         id: 'rename',
         title: 'Rename glyphs',
         description:
-            'Give encoded glyphs Counterpunch names, normalize OpenType feature suffixes (such as .locl, .smcp, or .tnum), and fix legacy names such as fathatan-ar.',
+            'Give encoded glyphs Counterpunch names, normalize OpenType feature suffixes, and fix legacy names.',
         checked: true
     },
     {
         id: 'components',
         title: 'Automatic components',
         description:
-            'Mark components automatic where Counterpunch already places them exactly as they are.',
+            'Mark components automatic where Counterpunch already places them identically.',
         checked: true
     },
     {
         id: 'kerningGroups',
         title: 'Automatic kerning groups',
         description:
-            'Assign kerning groups from writing-script skills and automatic composites, and let Counterpunch keep them up to date.',
+            'Assign kerning groups from writing-script skills and automatic composites.',
         checked: true
     },
     {
         id: 'features',
-        title: 'Automatic OpenType features and classes',
+        title: 'Automatic OpenType features',
         description:
-            'Remove features and classes marked automatic and replace them with those generated by Counterpunch, which keeps them up to date.',
+            'Replace automatic features and classes with Counterpunch-generated ones.',
         checked: true
     }
 ];
@@ -458,13 +181,437 @@ function saveOptions(options: SavedConvertOptions): void {
     }
 }
 
+/** Yield one paint frame so the custom loading cursor paints before synchronous Rust/WASM work. */
+function nextPaintFrame(): Promise<void> {
+    if (
+        typeof requestAnimationFrame !== 'function' ||
+        (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent))
+    ) {
+        return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+        requestAnimationFrame(() => {
+            setTimeout(resolve, 0);
+        });
+    });
+}
+
+async function withVisibleLoadingCursor<T>(work: () => Promise<T>): Promise<T> {
+    beginLoadingCursor();
+    try {
+        await nextPaintFrame();
+        return await work();
+    } finally {
+        endLoadingCursor();
+    }
+}
+
+function buildCodepointNamesForHandle(handle: number): Record<string, string> {
+    const rows = runRustGlyphFeatureSnapshot(handle) ?? [];
+    const map: Record<string, string> = {};
+    for (const row of rows) {
+        if (row.codepoints.length === 1) {
+            const cp = row.codepoints[0]!;
+            const name = glyphDataIndex.getGlyphDataForUnicode([
+                cp
+            ])?.glyph_name;
+            if (name) {
+                map[String(cp)] = name;
+            }
+        }
+        // Also populate uniXXXX tokens used in ligature names.
+        for (const token of row.name.split('.')[0]!.split('_')) {
+            const match = /^uni([0-9A-Fa-f]{4,6})$/.exec(token);
+            if (!match) continue;
+            const cp = Number.parseInt(match[1]!, 16);
+            if (!map[String(cp)]) {
+                const name = glyphDataIndex.getGlyphDataForUnicode([
+                    cp
+                ])?.glyph_name;
+                if (name) map[String(cp)] = name;
+            }
+        }
+    }
+    return map;
+}
+
+interface SessionSkillCache {
+    codepointNames: Record<string, string>;
+    extraRenames: Record<string, string>;
+    kerningHintsByRenamed: Map<
+        boolean,
+        Record<string, RustSkillKerningGroupHint>
+    >;
+    featureBatchesByRenamed: Map<boolean, RustGeneratedFeatureBatch[]>;
+    plannedRenamesMap: Map<string, string>;
+}
+
+interface SpeculativePreview {
+    cloneHandle: number;
+    /** Keeps `FinalizationRegistry` from closing `cloneHandle` while the dialog is open. */
+    cloneLifetimeToken: object;
+    baseRevision: number;
+    selected: Set<OptionId>;
+    kerningGroupsMode: KerningGroupAutoMode;
+    result: RustConvertToCounterpunchResult;
+    featureBatches: RustGeneratedFeatureBatch[];
+    kerningHints: Record<string, RustSkillKerningGroupHint>;
+    diff: FontDiff;
+}
+
+function buildConvertSummary(
+    selected: ReadonlySet<OptionId>,
+    result: RustConvertToCounterpunchResult
+): ConvertSummary {
+    const summary: ConvertSummary = {};
+    if (selected.has('rename')) {
+        summary.renamedCount = result.renamed.length;
+    }
+    if (selected.has('components')) {
+        summary.convertedCount = result.convertedGlyphNames.length;
+        summary.compositeCount = result.compositeGlyphCount;
+    }
+    if (selected.has('kerningGroups')) {
+        summary.kerningGroupChangeCount = result.kerningGroupChangeCount;
+        summary.migratedKerningPairCount = result.migratedKerningPairCount;
+        summary.enabledManagedKerningGroups =
+            result.enabledManagedKerningGroups;
+    }
+    if (selected.has('features')) {
+        summary.replacedFeatureCount = result.removedFeatureCount;
+    }
+    return summary;
+}
+
+async function prepareSessionSkillCache(
+    liveHandle: number
+): Promise<SessionSkillCache> {
+    await Promise.all([
+        glyphDataIndex.ensureReady(),
+        skillManager.ensureReady().catch(() => undefined),
+        featureGeneratorEngine.ensureReady().catch(() => undefined)
+    ]);
+    const codepointNames = buildCodepointNamesForHandle(liveHandle);
+    const rows = runRustGlyphFeatureSnapshot(liveHandle) ?? [];
+    const basePlan = runRustPlanCounterpunchGlyphRenames(
+        liveHandle,
+        codepointNames,
+        {}
+    );
+    const baseRenamesObj: Record<string, string> = {};
+    for (const [from, to] of basePlan?.renames ?? []) {
+        baseRenamesObj[from] = to;
+    }
+    let extraRenames: Record<string, string> = {};
+    try {
+        extraRenames = await skillManager.renameSuggestions(
+            rows.map((r) => ({
+                name: r.name,
+                codepoints: r.codepoints,
+                components: r.components
+            })),
+            baseRenamesObj
+        );
+    } catch {
+        // Optional skill hook unavailable.
+    }
+    const finalPlan = runRustPlanCounterpunchGlyphRenames(
+        liveHandle,
+        codepointNames,
+        extraRenames
+    );
+    const plannedRenamesMap = new Map<string, string>(finalPlan?.renames ?? []);
+    return {
+        codepointNames,
+        extraRenames,
+        kerningHintsByRenamed: new Map(),
+        featureBatchesByRenamed: new Map(),
+        plannedRenamesMap
+    };
+}
+
+async function runSpeculativeConversion(
+    liveHandle: number,
+    selected: Set<OptionId>,
+    kerningGroupsMode: KerningGroupAutoMode,
+    cache: SessionSkillCache
+): Promise<SpeculativePreview> {
+    const willRename =
+        selected.has('rename') && cache.plannedRenamesMap.size > 0;
+
+    let kerningHints: Record<string, RustSkillKerningGroupHint> = {};
+    if (selected.has('kerningGroups')) {
+        const cached = cache.kerningHintsByRenamed.get(willRename);
+        if (cached) {
+            kerningHints = cached;
+        } else {
+            const rows = runRustGlyphFeatureSnapshot(liveHandle) ?? [];
+            const inputs = rows.map((r) => ({
+                name: willRename
+                    ? (cache.plannedRenamesMap.get(r.name) ?? r.name)
+                    : r.name,
+                codepoints: r.codepoints,
+                category: r.category
+            }));
+            kerningHints = await skillManager
+                .kerningGroups(inputs)
+                .catch(() => ({}));
+            cache.kerningHintsByRenamed.set(willRename, kerningHints);
+        }
+    }
+
+    const baseRevision = getRustDocRevision(liveHandle);
+    const cloneHandle = copyRustDoc(liveHandle);
+    const cloneLifetimeToken = retainRustDocHandle(cloneHandle);
+    try {
+        const result = runRustConvertToCounterpunch(
+            cloneHandle,
+            {
+                renameGlyphs: selected.has('rename'),
+                automaticComponents: selected.has('components'),
+                automaticKerningGroups: selected.has('kerningGroups'),
+                kerningGroupsMode,
+                automaticFeatures: false
+            },
+            {
+                codepointNames: cache.codepointNames,
+                extraRenames: cache.extraRenames,
+                kerningSkillHints: kerningHints
+            }
+        );
+        if (!result) {
+            throw new Error(
+                'Convert to Counterpunch failed: Rust backend unavailable.'
+            );
+        }
+
+        let featureBatches: RustGeneratedFeatureBatch[] = [];
+        if (selected.has('features')) {
+            const cachedBatches = cache.featureBatchesByRenamed.get(willRename);
+            if (cachedBatches) {
+                featureBatches = cachedBatches;
+            } else {
+                const generated =
+                    featureGeneratorEngine.generateBatchesForHandle(
+                        cloneHandle
+                    );
+                featureBatches = generated.batches;
+                cache.featureBatchesByRenamed.set(willRename, featureBatches);
+            }
+            const takeover = runRustApplyFeatureTakeover(
+                cloneHandle,
+                featureBatches
+            );
+            if (takeover) {
+                result.removedFeatureCount = takeover.removedCount;
+                result.keptFeatureCount = takeover.keptCount;
+                result.generatedFeatureCount = takeover.generatedCount;
+            }
+        }
+
+        const diff = computeFontDiff(liveHandle, cloneHandle, {
+            renamedGlyphs: result.renamed,
+            deferShapes: true
+        });
+
+        return {
+            cloneHandle,
+            cloneLifetimeToken,
+            baseRevision,
+            selected: new Set(selected),
+            kerningGroupsMode,
+            result,
+            featureBatches,
+            kerningHints,
+            diff
+        };
+    } catch (error) {
+        closeRustDoc(cloneHandle);
+        throw error;
+    }
+}
+
+/**
+ * Filter diff operations so glyph renames go through `bridge.renameGlyphs`
+ * (preserving cloud Y.Doc glyph IDs), while any additional edits to renamed
+ * glyphs apply as `set` operations on their new names.
+ */
+function partitionOperationsForBridgeCommit(
+    operations: readonly SyntheticChangeOperation[],
+    renamed: ReadonlyArray<[string, string]>
+): {
+    glyphRenames: Array<{ oldName: string; newName: string }>;
+    syntheticOps: SyntheticChangeOperation[];
+} {
+    if (renamed.length === 0) {
+        return { glyphRenames: [], syntheticOps: [...operations] };
+    }
+    const oldToNew = new Map<string, string>(renamed);
+    const newToOld = new Map<string, string>(
+        renamed.map(([oldName, newName]) => [newName, oldName])
+    );
+    const removedByName = new Map<string, SyntheticChangeOperation>();
+    for (const op of operations) {
+        if (
+            op.op === 'remove' &&
+            op.path.length === 2 &&
+            op.path[0] === 'glyphs' &&
+            typeof op.path[1] === 'string' &&
+            oldToNew.has(op.path[1])
+        ) {
+            removedByName.set(op.path[1], op);
+        }
+    }
+
+    const syntheticOps: SyntheticChangeOperation[] = [];
+    for (const op of operations) {
+        if (
+            op.path.length === 2 &&
+            op.path[0] === 'glyphs' &&
+            typeof op.path[1] === 'string'
+        ) {
+            const gname = op.path[1];
+            if (op.op === 'remove' && oldToNew.has(gname)) {
+                continue;
+            }
+            if (op.op === 'add' && newToOld.has(gname)) {
+                const oldName = newToOld.get(gname)!;
+                const oldRec = removedByName.get(oldName)?.oldValue;
+                syntheticOps.push({
+                    ...op,
+                    op: 'set',
+                    oldValue: oldRec,
+                    newValue: op.newValue
+                });
+                continue;
+            }
+        }
+        if (op.path.length === 1 && op.path[0] === 'glyphOrder') {
+            continue;
+        }
+        syntheticOps.push(op);
+    }
+
+    return {
+        glyphRenames: renamed.map(([oldName, newName]) => ({
+            oldName,
+            newName
+        })),
+        syntheticOps
+    };
+}
+
+async function commitPreviewToLiveFont(
+    preview: SpeculativePreview,
+    cache: SessionSkillCache,
+    expectedFont: NonNullable<typeof window.currentFontModel>
+): Promise<void> {
+    await withVisibleLoadingCursor(async () => {
+        const fontModel = window.currentFontModel;
+        if (!fontModel || fontModel !== expectedFont) {
+            return;
+        }
+        const liveHandle = fontModel.docHandle;
+        if (liveHandle <= 0 || preview.diff.isEmpty) {
+            return;
+        }
+
+        const summary = buildConvertSummary(preview.selected, preview.result);
+        const bridge = window.patchSyncEngine;
+
+        try {
+            runBridgeTransaction(
+                bridge,
+                'Convert to Counterpunch',
+                null,
+                {
+                    compileChangeSource: 'model-edit',
+                    compileEditType: null
+                },
+                () => {
+                    // Execute the exact same pure-Rust conversion on liveHandle.
+                    fontModel.convertToCounterpunch(
+                        {
+                            renameGlyphs: preview.selected.has('rename'),
+                            automaticComponents:
+                                preview.selected.has('components'),
+                            automaticKerningGroups:
+                                preview.selected.has('kerningGroups'),
+                            kerningGroupsMode: preview.kerningGroupsMode,
+                            automaticFeatures: false
+                        },
+                        {
+                            codepointNames: cache.codepointNames,
+                            extraRenames: cache.extraRenames,
+                            kerningSkillHints: preview.kerningHints
+                        }
+                    );
+                    if (preview.selected.has('features')) {
+                        runRustApplyFeatureTakeover(
+                            liveHandle,
+                            preview.featureBatches
+                        );
+                    }
+
+                    if (bridge) {
+                        const { glyphRenames, syntheticOps } =
+                            partitionOperationsForBridgeCommit(
+                                preview.diff.operations,
+                                preview.result.renamed
+                            );
+                        if (glyphRenames.length > 0) {
+                            bridge.renameGlyphs(
+                                glyphRenames,
+                                'Convert to Counterpunch'
+                            );
+                        }
+                        if (syntheticOps.length > 0) {
+                            bridge.applySyntheticChangeSet(
+                                'Convert to Counterpunch',
+                                syntheticOps,
+                                {
+                                    ignoreRecordingSuppression: true,
+                                    compileChangeSource: 'model-edit',
+                                    compileEditType: null
+                                }
+                            );
+                        }
+                    }
+                    if (preview.selected.has('features')) {
+                        window.dispatchEvent(
+                            new CustomEvent('generatedFeaturesChanged')
+                        );
+                    }
+                    console.log(formatConvertToCounterpunchSummary(summary));
+                }
+            );
+        } catch (error) {
+            if (window.currentFontModel === fontModel) {
+                reportRefusedEdit(error);
+            }
+            return;
+        }
+
+        void window.glyphCanvas?.outlineEditor?.fetchDrawingData?.(true);
+        window.glyphCanvas?.updatePropertyPanel?.();
+        window.glyphCanvas?.render?.();
+        window.glyphOverviewInstance?.updatePropertyPanel?.();
+
+        await window.showSystemNotification('Convert to Counterpunch', {
+            body: formatConvertToCounterpunchSummary(summary),
+            tag: 'convert-to-counterpunch'
+        });
+    });
+}
+
 let radioGroupCounter = 0;
 
 export function openConvertToCounterpunchDialog(): void {
-    const fontBefore = window.currentFontModel;
-    if (!window.fontManager?.currentFont || !fontBefore) {
+    const rawFont = window.currentFontModel;
+    if (!window.fontManager?.currentFont || !rawFont) {
         return;
     }
+    const fontBefore = rawFont;
 
     const saved = loadSavedOptions();
     const initialKgMode: KerningGroupAutoMode =
@@ -476,52 +623,63 @@ export function openConvertToCounterpunchDialog(): void {
         checked: saved[row.id] ?? row.checked
     }))
         .map((row) => {
-            const modeRadios =
+            const modeSelect =
                 row.id === 'kerningGroups'
-                    ? `<div class="convert-kg-modes" data-kg-modes>
-                        <label class="convert-kg-mode-option">
-                            <input type="radio" name="${kgRadioName}" value="fill-missing" ${initialKgMode === 'fill-missing' ? 'checked' : ''} disabled />
-                            <span>Fill missing groups only <span class="convert-kg-mode-hint">(keeps existing groups)</span></span>
-                        </label>
-                        <label class="convert-kg-mode-option">
-                            <input type="radio" name="${kgRadioName}" value="replace-all" ${initialKgMode === 'replace-all' ? 'checked' : ''} disabled />
-                            <span>Replace existing groups <span class="convert-kg-mode-hint">(migrates kerning pairs)</span></span>
-                        </label>
-                    </div>`
+                    ? `<select class="convert-kg-mode-select" name="${kgRadioName}" data-kg-mode aria-label="Kerning group mode">
+                        <option value="fill-missing" ${initialKgMode === 'fill-missing' ? 'selected' : ''}>Fill missing</option>
+                        <option value="replace-all" ${initialKgMode === 'replace-all' ? 'selected' : ''}>Replace existing</option>
+                    </select>`
                     : '';
             return `
-        <div class="confirm-dialog-option-row" data-row="${row.id}">
-            <div class="confirm-dialog-option-body">
-                <label class="confirm-dialog-option">
-                    <input type="checkbox" data-option="${row.id}" ${row.checked ? 'checked' : ''} disabled />
-                    <span class="confirm-dialog-option-text">
-                        <span class="confirm-dialog-option-title">${escapeHtml(row.title)}</span>
-                        <span class="confirm-dialog-option-description">${escapeHtml(row.description)}</span>
-                        <span class="confirm-dialog-option-count" data-count="${row.id}">Checking…</span>
+        <div class="convert-option-card${row.checked ? '' : ' is-off'}" data-row="${row.id}">
+            <label class="convert-option-label">
+                <input type="checkbox" data-option="${row.id}" ${row.checked ? 'checked' : ''} />
+                <span class="convert-option-text">
+                    <span class="convert-option-header-row">
+                        <span class="convert-option-title">${escapeHtml(row.title)}</span>
+                        ${modeSelect}
                     </span>
-                </label>
-                ${modeRadios}
-            </div>
-            <button type="button" class="confirm-dialog-info-btn material-symbols-outlined" data-preview="${row.id}" aria-label="Preview ${escapeHtml(row.title)}" hidden>info</button>
+                    <span class="convert-option-desc">${escapeHtml(row.description)}</span>
+                </span>
+            </label>
         </div>`;
         })
         .join('');
 
-    const tippies = new Map<OptionId, TippyInstance>();
+    let activePreview: SpeculativePreview | null = null;
+    let skillCache: SessionSkillCache | null = null;
+    let activeCategory: FontDiffCategory | undefined = undefined;
+    let previewSeq = 0;
+
+    const releaseActivePreview = () => {
+        if (activePreview) {
+            closeRustDoc(activePreview.cloneHandle);
+            activePreview = null;
+        }
+    };
+
     const { overlay, close } = mountModalOverlay({
         zIndex: '10002',
         innerHTML: `
-        <div class="info-popup confirm-dialog">
+        <div class="info-popup font-diff-modal convert-to-counterpunch-modal" role="dialog" aria-modal="true" aria-label="Convert to Counterpunch">
             <div class="info-popup-header">
-                <h3>Convert to Counterpunch</h3>
+                <div class="font-diff-modal-heading">
+                    <h3>Convert to Counterpunch</h3>
+                    <span class="font-diff-modal-subtitle" data-diff-subtitle>Calculating changes…</span>
+                </div>
                 <button type="button" class="info-popup-close confirm-dialog-close-btn" aria-label="Cancel">
                     <span class="material-symbols-outlined">close</span>
                 </button>
             </div>
-            <div class="info-popup-content confirm-dialog-content">
-                <p>Choose what to convert. Everything happens in one undo step.</p>
-                <div class="confirm-dialog-options">${rowsHtml}</div>
-                <div class="confirm-dialog-actions">
+            <div class="font-diff-modal-content">
+                <div class="convert-options-grid">${rowsHtml}</div>
+                <div class="font-diff-mount-host" data-diff-host>
+                    <div class="font-diff-empty">Calculating changes…</div>
+                </div>
+            </div>
+            <div class="font-diff-modal-footer">
+                <span class="font-diff-modal-subtitle">All changes apply in one undo step</span>
+                <div class="font-diff-footer-actions">
                     <button type="button" class="dialog-button" data-action="cancel">Cancel</button>
                     <button type="button" class="dialog-button dialog-button-primary" data-action="convert" disabled>Convert</button>
                 </div>
@@ -529,10 +687,8 @@ export function openConvertToCounterpunchDialog(): void {
         </div>
     `,
         onCleanup: () => {
-            for (const instance of tippies.values()) {
-                instance.destroy();
-            }
-            tippies.clear();
+            previewSeq += 1;
+            releaseActivePreview();
         },
         onDismiss: () => {}
     });
@@ -541,19 +697,17 @@ export function openConvertToCounterpunchDialog(): void {
         overlay.querySelector(
             `[data-option="${id}"]`
         ) as HTMLInputElement | null;
-    const kgRadios = () =>
-        Array.from(
-            overlay.querySelectorAll(`input[name="${kgRadioName}"]`)
-        ) as HTMLInputElement[];
-    const selectedKgMode = (): KerningGroupAutoMode => {
-        const checked = kgRadios().find((r) => r.checked);
-        return checked?.value === 'replace-all'
-            ? 'replace-all'
-            : 'fill-missing';
-    };
+    const kgSelect = () =>
+        overlay.querySelector('[data-kg-mode]') as HTMLSelectElement | null;
+    const selectedKgMode = (): KerningGroupAutoMode =>
+        kgSelect()?.value === 'replace-all' ? 'replace-all' : 'fill-missing';
     const convertButton = overlay.querySelector(
         '[data-action="convert"]'
     ) as HTMLButtonElement;
+    const subtitleEl = overlay.querySelector(
+        '[data-diff-subtitle]'
+    ) as HTMLElement;
+    const diffHost = overlay.querySelector('[data-diff-host]') as HTMLElement;
 
     function selected(): Set<OptionId> {
         return new Set(
@@ -563,190 +717,154 @@ export function openConvertToCounterpunchDialog(): void {
         );
     }
 
+    function syncKgRadiosEnabled() {
+        const enabled = Boolean(checkbox('kerningGroups')?.checked);
+        const sel = kgSelect();
+        if (sel) sel.disabled = !enabled;
+        for (const row of OPTION_ROWS) {
+            const pill = overlay.querySelector(`[data-row="${row.id}"]`);
+            pill?.classList.toggle('is-off', !checkbox(row.id)?.checked);
+        }
+    }
+
     function rememberChoices() {
-        // A disabled row has nothing to convert here; keep its saved choice.
-        const choice = (id: OptionId): boolean => {
-            const box = checkbox(id);
-            if (!box || box.disabled) {
-                return (
-                    saved[id] ?? OPTION_ROWS.find((r) => r.id === id)!.checked
-                );
-            }
-            return box.checked;
-        };
         const next: SavedConvertOptions = {
-            rename: choice('rename'),
-            components: choice('components'),
-            kerningGroups: choice('kerningGroups'),
+            rename: Boolean(checkbox('rename')?.checked),
+            components: Boolean(checkbox('components')?.checked),
+            kerningGroups: Boolean(checkbox('kerningGroups')?.checked),
             kerningGroupsMode: selectedKgMode(),
-            features: choice('features')
+            features: Boolean(checkbox('features')?.checked)
         };
         Object.assign(saved, next);
         saveOptions(next);
     }
 
-    function syncKgRadiosEnabled(preflightReady: boolean) {
-        const kgBox = checkbox('kerningGroups');
-        const enabled =
-            preflightReady &&
-            Boolean(kgBox && !kgBox.disabled && kgBox.checked);
-        for (const radio of kgRadios()) {
-            radio.disabled = !enabled;
-        }
-    }
-
-    function refreshConvertEnabled() {
-        convertButton.disabled = selected().size === 0;
-    }
-
-    function fillRow(
-        id: OptionId,
-        count: number,
-        label: string,
-        previewHtml: string
-    ) {
-        const box = checkbox(id);
-        const countEl = overlay.querySelector(`[data-count="${id}"]`);
-        const info = overlay.querySelector(
-            `[data-preview="${id}"]`
-        ) as HTMLElement | null;
-        if (!box || !countEl) {
-            return;
-        }
-        countEl.textContent = count === 0 ? 'Nothing to convert' : label;
-        if (count === 0) {
-            box.checked = false;
-            box.disabled = true;
-        } else {
-            box.disabled = false;
-        }
-        if (info) {
-            info.hidden = false;
-            const prev = tippies.get(id);
-            if (prev) {
-                prev.setContent(previewHtml);
-            } else {
-                tippies.set(id, attachOutcomePreviewTippy(info, previewHtml));
-            }
-        }
-    }
-
-    let cachedKgPreflight: Preflights['kerningGroups'] = null;
-
-    function updateKerningGroupsRow() {
-        if (!cachedKgPreflight) {
-            fillRow('kerningGroups', 0, '', '');
-            syncKgRadiosEnabled(false);
-            return;
-        }
-        const mode = selectedKgMode();
-        const active =
-            mode === 'replace-all'
-                ? cachedKgPreflight.replaceAll
-                : cachedKgPreflight.fillMissing;
-        const changes = active.plan.changes.length;
-        const migrated = active.plan.migratedPairCount;
-        const enablesManaged = !cachedKgPreflight.alreadyManaged;
-        const actionableCount = changes + (enablesManaged ? 1 : 0);
-        let label = '';
-        if (changes > 0) {
-            label = `${changes} ${changes === 1 ? 'assignment' : 'assignments'}`;
-            if (migrated > 0) {
-                label += `, ${migrated} ${migrated === 1 ? 'pair' : 'pairs'} migrated`;
-            }
-        } else if (enablesManaged) {
-            label = 'Enable automatic management (all groups already set)';
-        }
-        fillRow(
-            'kerningGroups',
-            actionableCount,
-            label,
-            kerningGroupsPreviewHtml(
-                active,
-                mode,
-                cachedKgPreflight.alreadyManaged
-            )
-        );
-        syncKgRadiosEnabled(true);
-    }
-
-    function convert() {
+    async function refreshPreview(): Promise<void> {
+        const seq = ++previewSeq;
+        syncKgRadiosEnabled();
         const chosen = selected();
         const kgMode = selectedKgMode();
-        close();
-        if (window.currentFontModel !== fontBefore) {
+
+        if (chosen.size === 0) {
+            releaseActivePreview();
+            subtitleEl.textContent = 'No options selected';
+            diffHost.innerHTML =
+                '<div class="font-diff-empty">Select at least one option to preview changes.</div>';
+            convertButton.disabled = true;
             return;
         }
-        void runConvertToCounterpunch(chosen, kgMode, fontBefore);
-    }
 
-    void computePreflights()
-        .then((pre) => {
-            if (!overlay.isConnected) {
-                return;
-            }
-            if (window.currentFontModel !== fontBefore) {
-                close();
-                return;
-            }
-            if (pre.rename) {
-                fillRow(
-                    'rename',
-                    pre.rename.renames.size,
-                    `${pre.rename.renames.size} to rename`,
-                    renamePreviewHtml(pre.rename)
+        convertButton.disabled = true;
+        subtitleEl.textContent = 'Calculating changes…';
+
+        try {
+            await withVisibleLoadingCursor(async () => {
+                if (
+                    window.fontManager?.usesLocalSparseHydration?.() ??
+                    window.fontManager?.isLocalSparseFont?.()
+                ) {
+                    await window.fontManager.hydrateAllLocalGlyphs?.();
+                }
+                if (!overlay.isConnected || seq !== previewSeq) {
+                    return;
+                }
+                if (window.currentFontModel !== fontBefore) {
+                    close();
+                    return;
+                }
+                const liveHandle = fontBefore.docHandle;
+                if (!skillCache) {
+                    skillCache = await prepareSessionSkillCache(liveHandle);
+                }
+                if (!overlay.isConnected || seq !== previewSeq) {
+                    return;
+                }
+                if (window.currentFontModel !== fontBefore) {
+                    close();
+                    return;
+                }
+                const preview = await runSpeculativeConversion(
+                    liveHandle,
+                    chosen,
+                    kgMode,
+                    skillCache
                 );
-            } else {
-                fillRow('rename', 0, '', '');
-            }
-            if (pre.components) {
-                const n = pre.components.convertibleGlyphNames.length;
-                fillRow(
-                    'components',
-                    n,
-                    `${n} of ${pre.components.compositeGlyphCount} composites`,
-                    componentsPreviewHtml(pre.components)
+                if (!overlay.isConnected || seq !== previewSeq) {
+                    closeRustDoc(preview.cloneHandle);
+                    return;
+                }
+                if (window.currentFontModel !== fontBefore) {
+                    closeRustDoc(preview.cloneHandle);
+                    close();
+                    return;
+                }
+                releaseActivePreview();
+                activePreview = preview;
+                subtitleEl.textContent = formatFontDiffBriefSummary(
+                    preview.diff
                 );
-            } else {
-                fillRow('components', 0, '', '');
-            }
-            cachedKgPreflight = pre.kerningGroups;
-            updateKerningGroupsRow();
-            if (pre.features) {
-                const counts = takeoverCounts(pre.features);
-                fillRow(
-                    'features',
-                    counts.removed + counts.generated,
-                    counts.summary,
-                    buildTakeoverPreviewHtml(pre.features)
-                );
-            } else {
-                fillRow('features', 0, '', '');
-            }
-            refreshConvertEnabled();
-            convertButton.focus();
-        })
-        .catch((error) => {
-            console.error('Convert to Counterpunch preflight failed', error);
-            if (!overlay.isConnected) {
+                mountFontDiffView(diffHost, {
+                    diff: preview.diff,
+                    initialCategory: activeCategory,
+                    hideEmptyTabs: false,
+                    onCategoryChange: (cat) => {
+                        activeCategory = cat;
+                    },
+                    resolveDrawingShapes: (glyph, drawing) => {
+                        resolveDrawingShapesOnDemand(
+                            liveHandle,
+                            preview.cloneHandle,
+                            glyph,
+                            drawing
+                        );
+                    }
+                });
+                convertButton.disabled = preview.diff.isEmpty;
+            });
+        } catch (error) {
+            console.error('Convert to Counterpunch preview failed', error);
+            if (!overlay.isConnected || seq !== previewSeq) {
                 return;
             }
             close();
             if (window.currentFontModel === fontBefore) {
                 reportRefusedEdit(error);
             }
-        });
+        }
+    }
+
+    function convert() {
+        const preview = activePreview;
+        const cache = skillCache;
+        if (!preview || !cache || preview.diff.isEmpty) {
+            return;
+        }
+        // Transfer ownership of the preview data before closing the overlay.
+        activePreview = null;
+        close();
+        try {
+            if (window.currentFontModel !== fontBefore) {
+                return;
+            }
+            void commitPreviewToLiveFont(preview, cache, fontBefore).finally(
+                () => {
+                    closeRustDoc(preview.cloneHandle);
+                }
+            );
+        } catch {
+            closeRustDoc(preview.cloneHandle);
+        }
+    }
 
     overlay.addEventListener('change', (event) => {
         const target = event.target as HTMLInputElement | null;
         if (
             target?.name === kgRadioName ||
-            target?.dataset.option === 'kerningGroups'
+            target?.dataset.option !== undefined
         ) {
-            updateKerningGroupsRow();
+            rememberChoices();
+            void refreshPreview();
         }
-        rememberChoices();
-        refreshConvertEnabled();
     });
 
     overlay.querySelectorAll('[data-action]').forEach((btn) => {
@@ -759,4 +877,7 @@ export function openConvertToCounterpunchDialog(): void {
             close();
         });
     });
+
+    syncKgRadiosEnabled();
+    void refreshPreview();
 }

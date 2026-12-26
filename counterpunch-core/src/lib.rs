@@ -5,6 +5,7 @@
 //!
 //! Target-agnostic: contains no `wasm-bindgen` and no `pyo3` bindings.
 
+pub mod convert;
 pub mod doc_store;
 pub mod expand_strokes;
 pub mod inktrap;

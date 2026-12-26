@@ -206,6 +206,11 @@ Preflight which manual composites can be converted to automatic alignment.
 #### `convertMatchingManualComponentsToAutomatic() -> dict[str, Any]`
 Convert eligible manual composites to automatic alignment.
 
+#### `convertToCounterpunch(*, rename_glyphs: bool = True, automatic_components: bool = True, automatic_kerning_groups: bool = True, kerning_groups_mode: Literal['fill-missing', 'replace-all'] = 'fill-missing', automatic_features: bool = True, codepoint_names: dict[int, str] | None = None, extra_renames: dict[str, str] | None = None, kerning_skill_hints: dict[str, dict[str, str]] | None = None, generated_features: list[dict[str, Any]] | None = None) -> dict[str, Any]`
+Run Convert to Counterpunch in pure Rust (glyph renames, automatic
+components, automatic kerning groups with `kerning_groups_mode` set to
+`'fill-missing'` or `'replace-all'`, and automatic OpenType features).
+
 #### `rebuildAutomaticCompositesForKerningGroupMembership(pair_side: str, glyph_names: Iterable[str]) -> set[str]`
 Rebuild automatic ligatures affected by a kerning-group membership change.
 

@@ -714,6 +714,18 @@ fn convert_matching_manual_components_to_automatic(handle: u32) -> PyResult<Stri
     .to_string())
 }
 
+#[pyfunction]
+fn convert_to_counterpunch(handle: u32, options_json: &str, inputs_json: &str) -> PyResult<String> {
+    let options: counterpunch_core::convert::ConvertToCounterpunchOptions =
+        serde_json::from_str(options_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let inputs: counterpunch_core::convert::ConvertToCounterpunchInputs =
+        serde_json::from_str(inputs_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let res = lock_arena()
+        .convert_to_counterpunch(FontHandle(handle), &options, &inputs)
+        .map_err(map_err)?;
+    serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 arena_pyfn!(
     #[pyo3(signature = (handle, station_id, pair_key, value=None))]
     fn set_kerning_pair(handle: u32, station_id: &str, pair_key: &str, value: Option<i16>) -> ()
@@ -980,6 +992,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         convert_matching_manual_components_to_automatic,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(convert_to_counterpunch, m)?)?;
     m.add_function(wrap_pyfunction!(set_kerning_pair, m)?)?;
     m.add_function(wrap_pyfunction!(set_kerning_rtl_pair, m)?)?;
     m.add_function(wrap_pyfunction!(set_kern_groups, m)?)?;

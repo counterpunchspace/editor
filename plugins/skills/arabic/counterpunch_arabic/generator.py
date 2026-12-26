@@ -608,14 +608,14 @@ def _field(obj: Any, key: str) -> Any:
         return None
     if isinstance(obj, dict):
         return obj.get(key)
+    value = getattr(obj, key, None)
+    if value is not None:
+        return value
     try:
         value = obj[key]
     except Exception:
-        try:
-            value = getattr(obj, key)
-        except Exception:
-            return None
-    return None if value is None else value
+        return None
+    return value
 
 
 def _text(value: Any) -> str:

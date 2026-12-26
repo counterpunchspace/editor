@@ -12,6 +12,12 @@ import {
     type GlyphFilterChange
 } from '../glyph-filter-events';
 import type { TransactionBufferedOperation } from '../patch-sync-engine';
+import { glyphDataIndex } from '../glyph-data';
+import {
+    getRustDocBackend,
+    runRustGlyphFeatureSnapshot,
+    type RustGeneratedFeatureBatch
+} from '../rust-doc-store';
 import { runBridgeTransaction } from '../bridge-transaction';
 import { withSuppressedModelRecording } from '../babelfont-model';
 import {
@@ -36,7 +42,8 @@ import { ENSURE_SKILLS } from './skill-registry';
 
 const console = new Logger('FeatureGenerators');
 
-const SKIP_LABELS = /^(Load font|Open font|Import font|Reload source)\b/;
+const SKIP_LABELS =
+    /^(Load font|Open font|Import font|Reload source|Convert to Counterpunch)\b/;
 
 export interface FeatureGeneratorInfo {
     generatorId: string;
@@ -407,9 +414,9 @@ class FeatureGeneratorEngine {
     }
 
     /** Replace every automatic block with generated output. Caller owns the transaction. */
-    applyTakeover(): boolean {
+    applyTakeover(existingPreview?: TakeoverPreview | null): boolean {
         const font = window.currentFontModel;
-        const preview = this.previewTakeover();
+        const preview = existingPreview ?? this.previewTakeover();
         if (!font || !preview) {
             return false;
         }
@@ -417,6 +424,179 @@ class FeatureGeneratorEngine {
         font.features = preview.features as typeof font.features;
         window.dispatchEvent(new CustomEvent('generatedFeaturesChanged'));
         return true;
+    }
+
+    /**
+     * Run all feature generators in a single Pyodide call against a plain-JSON
+     * snapshot read directly from Rust (`docHandle`) — zero per-glyph JsProxy
+     * crossings and zero live-model mutations.
+     */
+    generateBatchesForHandle(
+        docHandle: number,
+        baseFeatures?: FeaturesDocument
+    ): {
+        batches: RustGeneratedFeatureBatch[];
+        diagnostics: GeneratorDiagnostics[];
+    } {
+        if (!window.pyodide || !this.generators.length || docHandle <= 0) {
+            return { batches: [], diagnostics: [] };
+        }
+        const started = performance.now();
+        const glyphRows = runRustGlyphFeatureSnapshot(docHandle) ?? [];
+        const glyphsPayload = glyphRows.map((row) => {
+            const gd =
+                row.codepoints.length === 1
+                    ? glyphDataIndex.getGlyphDataForUnicode(row.codepoints)
+                    : undefined;
+            return {
+                name: row.name,
+                codepoints: row.codepoints,
+                glyphData: gd
+                    ? {
+                          script: gd.script || '',
+                          general_category: gd.general_category || '',
+                          lowercase: gd.lowercase || '',
+                          decomposition: gd.decomposition || '',
+                          combining_class: gd.combining_class || ''
+                      }
+                    : null,
+                drawings: row.components.length
+                    ? [
+                          {
+                              is_background: false,
+                              components: row.components.map((reference) => ({
+                                  reference
+                              }))
+                          }
+                      ]
+                    : []
+            };
+        });
+        let featuresDoc: FeaturesDocument = baseFeatures ?? {
+            classes: {},
+            prefixes: {},
+            features: []
+        };
+        if (!baseFeatures) {
+            try {
+                const raw = getRustDocBackend().doc_get_path_json?.(
+                    docHandle,
+                    JSON.stringify(['features'])
+                );
+                if (raw && raw !== 'null' && raw !== 'undefined') {
+                    featuresDoc = JSON.parse(raw) as FeaturesDocument;
+                }
+            } catch {
+                // Keep empty features fallback.
+            }
+        }
+        const ordered = [...this.generators].sort(
+            (left, right) =>
+                Number(Boolean(left.followsFeatures)) -
+                    Number(Boolean(right.followsFeatures)) ||
+                (left.followRank || 0) - (right.followRank || 0)
+        );
+        const generatorIds = ordered.map((g) => ({
+            generatorId: g.generatorId,
+            version: g.version,
+            capability: g.capability,
+            followsFeatures: Boolean(g.followsFeatures)
+        }));
+        const payload = {
+            glyphs: glyphsPayload,
+            features: featuresDoc,
+            generators: generatorIds,
+            batch: MANUAL_BATCH(),
+            languagesystemText: designerLanguageSystems(featuresDoc)
+        };
+        const rawResult = runHostPython(`
+import json, builtins
+from types import SimpleNamespace
+${ENSURE_FEATURE_GENERATORS}
+payload = json.loads(${JSON.stringify(JSON.stringify(payload))})
+class _Obj(SimpleNamespace):
+    def __getitem__(self, key):
+        return getattr(self, key)
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+def _wrap(v):
+    if isinstance(v, dict):
+        return _Obj(**{k: _wrap(val) for k, val in v.items()})
+    if isinstance(v, list):
+        return [_wrap(item) for item in v]
+    return v
+features_dict = payload['features'] or {'classes': {}, 'prefixes': {}, 'features': []}
+glyphs_ns = [_wrap(g) for g in payload['glyphs']]
+features_ns = _Obj(
+    classes=features_dict.get('classes') or {},
+    prefixes=features_dict.get('prefixes') or {},
+    features=list(features_dict.get('features') or []),
+)
+font = _Obj(glyphs=glyphs_ns, features=features_ns)
+batch = payload['batch']
+langs_text = payload['languagesystemText'] or ''
+out_batches = []
+out_diags = []
+ran = []
+for meta in payload['generators']:
+    gid = meta['generatorId']
+    gen = builtins._cp_feature_generators.get(gid)
+    if gen is None:
+        continue
+    managed_blocks = {}
+    for entry in (features_ns.features or []):
+        if not isinstance(entry, list) or len(entry) < 2:
+            continue
+        tag, code_obj = entry[0], entry[1] or {}
+        fs = code_obj.get('format_specific') if isinstance(code_obj, dict) else getattr(code_obj, 'format_specific', None)
+        stamp = fs.get('com.counterpunch.generator') if isinstance(fs, dict) else None
+        if isinstance(stamp, dict) and stamp.get('generator') == gid:
+            managed_blocks[tag] = code_obj.get('code') if isinstance(code_obj, dict) else (getattr(code_obj, 'code', '') or '')
+    context = {
+        'managed_blocks': managed_blocks,
+        'languagesystem_text': langs_text,
+    }
+    produced = gen.generate(batch, font, context) or {}
+    blocks = produced.get('blocks') or []
+    classes = produced.get('classes') or []
+    diags = produced.get('diagnostics') or []
+    ran.append(gid)
+    if diags:
+        out_diags.append({'generatorId': gid, 'messages': diags})
+    out_batches.append({
+        'generatorId': gid,
+        'version': meta['version'],
+        'capability': meta['capability'],
+        'blocks': blocks,
+        'classes': classes,
+    })
+    # Keep features_ns.features updated so followsFeatures generators (languagesystems, aalt)
+    # see newly generated blocks in the same single Pyodide call.
+    for blk in blocks:
+        if blk.get('placement') == 'prefix' or not str(blk.get('code') or '').strip():
+            continue
+        features_ns.features.append([blk.get('tag') or '', {
+            'code': blk.get('code') or '',
+            'automatic': True,
+            'format_specific': {'com.counterpunch.generator': {
+                'generator': gid,
+                'version': meta['version'],
+                'block': blk.get('block') or '',
+                'capability': meta['capability'],
+            }},
+        }])
+json.dumps({'batches': out_batches, 'diagnostics': out_diags, 'ran': ran})
+`);
+        const parsed = JSON.parse(String(rawResult)) as {
+            batches: RustGeneratedFeatureBatch[];
+            diagnostics: GeneratorDiagnostics[];
+            ran: string[];
+        };
+        this.record('manual', parsed.ran || [], [], undefined, started);
+        return {
+            batches: parsed.batches || [],
+            diagnostics: parsed.diagnostics || []
+        };
     }
 
     private runGenerators(
