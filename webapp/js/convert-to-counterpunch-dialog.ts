@@ -29,6 +29,7 @@ import {
     closeRustDoc,
     copyRustDoc,
     getRustDocRevision,
+    restoreRustDocFromHandle,
     retainRustDocHandle,
     runRustApplyFeatureTakeover,
     runRustConvertToCounterpunch,
@@ -563,7 +564,53 @@ function partitionOperationsForBridgeCommit(
     };
 }
 
-async function commitPreviewToLiveFont(
+async function ensureConvertibleFontReady(
+    fontModel: NonNullable<typeof window.currentFontModel>
+): Promise<void> {
+    if (
+        window.fontManager?.usesLocalSparseHydration?.() ??
+        window.fontManager?.isLocalSparseFont?.()
+    ) {
+        await window.fontManager.hydrateAllLocalGlyphs?.();
+    }
+
+    const bridge = window.patchSyncEngine;
+    if (bridge) {
+        if (typeof bridge.assertLocalWriteAllowed === 'function') {
+            bridge.assertLocalWriteAllowed('Convert to Counterpunch');
+        } else if (bridge.isReadOnly?.()) {
+            throw new Error(
+                'This font is read-only and cannot be converted right now.'
+            );
+        }
+    }
+
+    const gate = fontModel.getStationTopologyGate?.();
+    if (gate && !gate.allowed) {
+        throw new Error(
+            gate.reason ||
+                'Convert to Counterpunch requires all glyphs to be loaded.'
+        );
+    }
+
+    if (
+        bridge?.hasSparseWorkingSet?.() &&
+        typeof fontModel.getStationTopologyGate !== 'function'
+    ) {
+        const catalogIds = bridge.listLiveCatalogGlyphIds?.() ?? [];
+        const hasMissing = catalogIds.some(
+            (glyphId) =>
+                bridge.hasResidentGlyphDocument?.(`glyph:${glyphId}`) === false
+        );
+        if (hasMissing) {
+            throw new Error(
+                'Convert to Counterpunch requires all cloud glyphs to be loaded.'
+            );
+        }
+    }
+}
+
+export async function commitPreviewToLiveFont(
     preview: SpeculativePreview,
     cache: SessionSkillCache,
     expectedFont: NonNullable<typeof window.currentFontModel>
@@ -573,13 +620,40 @@ async function commitPreviewToLiveFont(
         if (!fontModel || fontModel !== expectedFont) {
             return;
         }
+        try {
+            await ensureConvertibleFontReady(fontModel);
+        } catch (error) {
+            if (window.currentFontModel === fontModel) {
+                reportRefusedEdit(error);
+            }
+            return;
+        }
+        if (window.currentFontModel !== fontModel) {
+            return;
+        }
         const liveHandle = fontModel.docHandle;
         if (liveHandle <= 0 || preview.diff.isEmpty) {
             return;
         }
 
-        const summary = buildConvertSummary(preview.selected, preview.result);
         const bridge = window.patchSyncEngine;
+        const preCommitHandle = copyRustDoc(liveHandle);
+        if (preCommitHandle <= 0) {
+            if (window.currentFontModel === fontModel) {
+                reportRefusedEdit(
+                    new Error(
+                        'Failed to snapshot font before Convert to Counterpunch.'
+                    )
+                );
+            }
+            return;
+        }
+
+        let mutatedLive = false;
+        let summary: ConvertSummary = buildConvertSummary(
+            preview.selected,
+            preview.result
+        );
 
         try {
             runBridgeTransaction(
@@ -592,7 +666,8 @@ async function commitPreviewToLiveFont(
                 },
                 () => {
                     // Execute the exact same pure-Rust conversion on liveHandle.
-                    fontModel.convertToCounterpunch(
+                    mutatedLive = true;
+                    const liveResult = fontModel.convertToCounterpunch(
                         {
                             renameGlyphs: preview.selected.has('rename'),
                             automaticComponents:
@@ -609,34 +684,53 @@ async function commitPreviewToLiveFont(
                         }
                     );
                     if (preview.selected.has('features')) {
-                        runRustApplyFeatureTakeover(
+                        const takeover = runRustApplyFeatureTakeover(
                             liveHandle,
                             preview.featureBatches
                         );
+                        if (takeover) {
+                            liveResult.removedFeatureCount =
+                                takeover.removedCount;
+                            liveResult.keptFeatureCount = takeover.keptCount;
+                            liveResult.generatedFeatureCount =
+                                takeover.generatedCount;
+                        }
                     }
 
+                    summary = buildConvertSummary(preview.selected, liveResult);
+
                     if (bridge) {
-                        const { glyphRenames, syntheticOps } =
-                            partitionOperationsForBridgeCommit(
-                                preview.diff.operations,
-                                preview.result.renamed
-                            );
-                        if (glyphRenames.length > 0) {
-                            bridge.renameGlyphs(
-                                glyphRenames,
-                                'Convert to Counterpunch'
-                            );
-                        }
-                        if (syntheticOps.length > 0) {
-                            bridge.applySyntheticChangeSet(
-                                'Convert to Counterpunch',
-                                syntheticOps,
-                                {
-                                    ignoreRecordingSuppression: true,
-                                    compileChangeSource: 'model-edit',
-                                    compileEditType: null
-                                }
-                            );
+                        const liveDiff = computeFontDiff(
+                            preCommitHandle,
+                            liveHandle,
+                            {
+                                renamedGlyphs: liveResult.renamed,
+                                deferShapes: true
+                            }
+                        );
+                        if (!liveDiff.isEmpty) {
+                            const { glyphRenames, syntheticOps } =
+                                partitionOperationsForBridgeCommit(
+                                    liveDiff.operations,
+                                    liveResult.renamed
+                                );
+                            if (glyphRenames.length > 0) {
+                                bridge.renameGlyphs(
+                                    glyphRenames,
+                                    'Convert to Counterpunch'
+                                );
+                            }
+                            if (syntheticOps.length > 0) {
+                                bridge.applySyntheticChangeSet(
+                                    'Convert to Counterpunch',
+                                    syntheticOps,
+                                    {
+                                        ignoreRecordingSuppression: true,
+                                        compileChangeSource: 'model-edit',
+                                        compileEditType: null
+                                    }
+                                );
+                            }
                         }
                     }
                     if (preview.selected.has('features')) {
@@ -648,10 +742,23 @@ async function commitPreviewToLiveFont(
                 }
             );
         } catch (error) {
+            if (mutatedLive) {
+                restoreRustDocFromHandle(liveHandle, preCommitHandle);
+                const mutableFont = fontModel as unknown as {
+                    _glyphWrappers?: unknown;
+                    invalidateGlyphNameIndex?: () => void;
+                    invalidateReverseComponentIndex?: () => void;
+                };
+                mutableFont._glyphWrappers = null;
+                mutableFont.invalidateGlyphNameIndex?.();
+                mutableFont.invalidateReverseComponentIndex?.();
+            }
             if (window.currentFontModel === fontModel) {
                 reportRefusedEdit(error);
             }
             return;
+        } finally {
+            closeRustDoc(preCommitHandle);
         }
 
         void window.glyphCanvas?.outlineEditor?.fetchDrawingData?.(true);
@@ -659,7 +766,7 @@ async function commitPreviewToLiveFont(
         window.glyphCanvas?.render?.();
         window.glyphOverviewInstance?.updatePropertyPanel?.();
 
-        await window.showSystemNotification('Convert to Counterpunch', {
+        await window.showSystemNotification?.('Convert to Counterpunch', {
             body: formatConvertToCounterpunchSummary(summary),
             tag: 'convert-to-counterpunch'
         });
@@ -821,12 +928,7 @@ export function openConvertToCounterpunchDialog(): void {
 
         try {
             await withVisibleLoadingCursor(async () => {
-                if (
-                    window.fontManager?.usesLocalSparseHydration?.() ??
-                    window.fontManager?.isLocalSparseFont?.()
-                ) {
-                    await window.fontManager.hydrateAllLocalGlyphs?.();
-                }
+                await ensureConvertibleFontReady(fontBefore);
                 if (!overlay.isConnected || seq !== previewSeq) {
                     return;
                 }
@@ -920,10 +1022,11 @@ export function openConvertToCounterpunchDialog(): void {
         // Transfer ownership of the preview data before closing the overlay.
         activePreview = null;
         close();
+        if (window.currentFontModel !== fontBefore) {
+            closeRustDoc(preview.cloneHandle);
+            return;
+        }
         try {
-            if (window.currentFontModel !== fontBefore) {
-                return;
-            }
             void commitPreviewToLiveFont(preview, cache, fontBefore).finally(
                 () => {
                     closeRustDoc(preview.cloneHandle);

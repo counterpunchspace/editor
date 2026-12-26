@@ -209,6 +209,7 @@ export function addTippyBackdropSupport(
     const originalOnShow = tippyInstance.props.onShow;
     const originalOnShown = tippyInstance.props.onShown;
     const originalOnHide = tippyInstance.props.onHide;
+    const originalOnDestroy = tippyInstance.props.onDestroy;
 
     if (options?.onEscape) {
         tippyEscapeHandlers.set(tippyInstance, options.onEscape);
@@ -221,8 +222,25 @@ export function addTippyBackdropSupport(
         }
     };
 
+    let backdropActive = false;
+    const cleanupBackdrop = (instance: any): boolean => {
+        const wasActive = backdropActive;
+        backdropActive = false;
+        backdrop.classList.remove('visible');
+        if (options?.targetElement && options?.activeClass) {
+            options.targetElement.classList.remove(options.activeClass);
+        }
+
+        removeFromVisibleStack(instance);
+
+        // Remove backdrop click handler
+        backdrop.removeEventListener('click', handleBackdropClick);
+        return wasActive;
+    };
+
     tippyInstance.setProps({
         onShow: (instance: any) => {
+            backdropActive = true;
             backdrop.classList.add('visible');
             if (options?.targetElement && options?.activeClass) {
                 options.targetElement.classList.add(options.activeClass);
@@ -240,19 +258,21 @@ export function addTippyBackdropSupport(
             if (originalOnShown) originalOnShown(instance);
         },
         onHide: (instance: any) => {
-            backdrop.classList.remove('visible');
-            if (options?.targetElement && options?.activeClass) {
-                options.targetElement.classList.remove(options.activeClass);
-            }
-
-            removeFromVisibleStack(instance);
-
-            // Remove backdrop click handler
-            backdrop.removeEventListener('click', handleBackdropClick);
+            cleanupBackdrop(instance);
 
             if (originalOnHide) originalOnHide(instance);
 
             scheduleFocusedViewRestoreAfterMenus();
+        },
+        onDestroy: (instance: any) => {
+            const wasActive = cleanupBackdrop(instance);
+            tippyEscapeHandlers.delete(instance);
+
+            if (originalOnDestroy) originalOnDestroy(instance);
+
+            if (wasActive) {
+                scheduleFocusedViewRestoreAfterMenus();
+            }
         }
     });
 }

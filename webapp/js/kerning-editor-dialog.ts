@@ -20,7 +20,7 @@ import {
 } from './glyph-canvas/kerning-group-widget';
 import {
     planAutomaticKerningGroupsForFont,
-    inspectGlyphKerningGroupStatus
+    inspectGlyphsKerningGroupStatus
 } from './skills/managed-kerning-groups';
 
 const console = new Logger('KerningEditorDialog');
@@ -570,6 +570,14 @@ export class KerningEditorDialog {
             )
             .map((g) => g.name);
 
+        const memberStatuses = managed
+            ? inspectGlyphsKerningGroupStatus(
+                  font,
+                  filteredEntries.flatMap((entry) => entry.members),
+                  side
+              )
+            : null;
+
         const groupRowsHtml = filteredEntries
             .map((entry) => {
                 const mergeOptions = allEntries
@@ -581,9 +589,7 @@ export class KerningEditorDialog {
                     .join('');
                 const chipsHtml = entry.members
                     .map((member) => {
-                        const status = managed
-                            ? inspectGlyphKerningGroupStatus(font, member, side)
-                            : null;
+                        const status = memberStatuses?.get(member) ?? null;
                         const autoCls =
                             status?.status === 'auto' ? ' is-auto' : '';
                         return `<span class="kerning-editor-member-chip${autoCls}" title="${escapeHtml(status?.sourceLabel || member)}">
@@ -702,7 +708,22 @@ export class KerningEditorDialog {
             input.style.width = '11rem';
             input.value = groupName;
             input.spellcheck = false;
+            let settled = false;
+            let renameEscapeBinding: ModalEscapeBinding | null = null;
+            const cleanup = () => {
+                renameEscapeBinding?.release();
+                renameEscapeBinding = null;
+            };
+            const cancel = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                this.renderActiveView({ preserveScroll: true });
+            };
             const commit = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
                 const next = input.value.trim().replace(/^@+/, '');
                 if (next && next !== groupName) {
                     const res = commitKerningGroupRename(
@@ -720,6 +741,9 @@ export class KerningEditorDialog {
                 }
                 this.renderActiveView({ preserveScroll: true });
             };
+            renameEscapeBinding = bindModalEscape(cancel, {
+                isOpen: () => !settled && input.isConnected
+            });
             input.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') {
                     e.preventDefault();
@@ -727,7 +751,7 @@ export class KerningEditorDialog {
                 } else if (e.key === 'Escape') {
                     e.preventDefault();
                     e.stopPropagation();
-                    this.renderActiveView({ preserveScroll: true });
+                    cancel();
                 }
             });
             input.addEventListener('blur', commit);

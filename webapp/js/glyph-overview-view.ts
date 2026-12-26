@@ -2274,13 +2274,19 @@ export class GlyphOverviewView {
         for (const previousId of previousIds) {
             if (nextIdSet.has(previousId)) continue;
             const tile = this.tiles.get(previousId);
+            const glyphName =
+                tile?.glyphName ?? this.glyphDataById.get(previousId)?.name;
             if (tile) {
                 this.intersectionObserver?.unobserve(tile.element);
                 tile.element.remove();
                 this.unregisterTile(previousId, tile);
             }
             this.pendingGlyphIds.delete(previousId);
-            this.latestGlyphRefreshGeneration.delete(previousId);
+            this.dirtyViewportTileIds.delete(previousId);
+            if (glyphName) {
+                this.latestGlyphRefreshGeneration.delete(glyphName);
+                this.linkedOverviewHydrationFailedAt.delete(glyphName);
+            }
             removedIds.push(previousId);
         }
         this.totalGlyphDatasetCount = nextGlyphs.length;

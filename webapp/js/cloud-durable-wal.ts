@@ -470,12 +470,12 @@ export class CloudDurableWal {
 
     private _removeRecord(key: string): boolean {
         this._ensureCountersSynced();
+        this._latestWriteVersion.delete(key);
         const previous = this._records.get(key);
         if (!previous) {
             return false;
         }
         this._records.delete(key);
-        this._latestWriteVersion.delete(key);
         this._adjustRecordCounters(previous, -1);
         this._trackedRecordCount = this._records.size;
         this._recordsByDoc = null;
@@ -484,6 +484,7 @@ export class CloudDurableWal {
 
     private _clearRecords(): void {
         this._records.clear();
+        this._latestWriteVersion.clear();
         this._pendingCount = 0;
         this._unacknowledgedCount = 0;
         this._pendingByDoc.clear();
@@ -1312,6 +1313,9 @@ export class CloudDurableWal {
             );
         } catch (error) {
             if (this._ackedKeys.has(stored.key)) {
+                if (this._latestWriteVersion.get(stored.key) === writeVersion) {
+                    this._latestWriteVersion.delete(stored.key);
+                }
                 return;
             }
             if (this._latestWriteVersion.get(stored.key) === writeVersion) {
@@ -1334,6 +1338,9 @@ export class CloudDurableWal {
         // IndexedDB so it is never replayed after a reload.
         await this._cleanupAckedWrittenKeys(writtenKeys);
         if (this._ackedKeys.has(stored.key)) {
+            if (this._latestWriteVersion.get(stored.key) === writeVersion) {
+                this._latestWriteVersion.delete(stored.key);
+            }
             const prevHealth = this.health;
             this._markPersisted(
                 rowsToWrite.filter((row) => row.key !== stored.key)

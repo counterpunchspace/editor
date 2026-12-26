@@ -631,6 +631,19 @@ export function copyRustDoc(handle: number): number {
     return getRustDocBackend().doc_copy(handle);
 }
 
+export function restoreRustDocFromHandle(
+    targetHandle: number,
+    sourceHandle: number
+): boolean {
+    if (targetHandle <= 0 || sourceHandle <= 0) return false;
+    const backend = getRustDocBackend();
+    const snapshotJson = backend.doc_to_json(sourceHandle);
+    if (!snapshotJson) return false;
+    glyphReadWindows.delete(targetHandle);
+    clearDocProxyCache(targetHandle);
+    return backend.doc_set_path_json(targetHandle, '[]', snapshotJson);
+}
+
 function clearDocProxyCache(handle: number): void {
     const cache = docProxyCaches.get(handle);
     if (!cache) return;

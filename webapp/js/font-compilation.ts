@@ -668,6 +668,16 @@ export type WorkerDocCacheState =
           reason?: unknown;
       };
 
+export type DocSyncQueueState =
+    | { kind: 'idle'; epoch: number }
+    | {
+          kind: 'syncing';
+          epoch: number;
+          pendingCount: number;
+          tail: Promise<void>;
+      }
+    | { kind: 'failed'; epoch: number; tail: Promise<void>; reason: unknown };
+
 export type WorkerRuntimeState =
     | { kind: 'uninitialized'; worker?: Worker }
     | {
@@ -715,10 +725,7 @@ export class FontCompilation {
     } | null;
     lastEditingSubsetKey: string | null;
     private _workerDocCacheState: WorkerDocCacheState;
-    private _docSyncEpoch: number;
-    private _docSyncPendingCount: number;
-    private _docSyncTail: Promise<void> | null;
-    private _docSyncFailedReason: unknown;
+    private _docSyncState: DocSyncQueueState;
     private _queuedWorkerDocumentReplaces: Map<
         string,
         QueuedWorkerDocumentReplace
@@ -747,10 +754,7 @@ export class FontCompilation {
             epoch: 0,
             replaceEpoch: 0
         };
-        this._docSyncEpoch = 0;
-        this._docSyncPendingCount = 0;
-        this._docSyncTail = null;
-        this._docSyncFailedReason = undefined;
+        this._docSyncState = { kind: 'idle', epoch: 0 };
         this._queuedWorkerDocumentReplaces = new Map();
         this._replaceFlush = null;
         this.compileFeatureOverlay = '';
@@ -1097,13 +1101,27 @@ export class FontCompilation {
         this._lastStoredFontFingerprint = null;
         this._storeFontJsonInFlight = null;
     }
+    get _docSyncEpoch(): number {
+        return this._docSyncState.epoch;
+    }
+    get _docSyncPendingCount(): number {
+        return this._docSyncState.kind === 'syncing'
+            ? this._docSyncState.pendingCount
+            : 0;
+    }
+    get _docSyncTail(): Promise<void> | null {
+        return this._docSyncState.kind === 'idle'
+            ? null
+            : this._docSyncState.tail;
+    }
+    get _docSyncFailedReason(): unknown {
+        return this._docSyncState.kind === 'failed'
+            ? this._docSyncState.reason
+            : undefined;
+    }
     /** Whether the tracked worker-document sync chain is latched in failure. */
     hasFailedWorkerDocumentSync(): boolean {
-        return (
-            this._docSyncPendingCount === 0 &&
-            this._docSyncTail !== null &&
-            this._docSyncFailedReason !== undefined
-        );
+        return this._docSyncState.kind === 'failed';
     }
     private clearLastStoredFontJsonFingerprint(): void {
         this._lastStoredFontFingerprint = null;
@@ -1154,7 +1172,10 @@ export class FontCompilation {
         }) => Promise<void>
     ): Promise<void> {
         const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
-        const previous = this._docSyncTail ?? Promise.resolve();
+        const previous =
+            this._docSyncState.kind === 'idle'
+                ? Promise.resolve()
+                : this._docSyncState.tail;
         this.incrementQueuedMirrorCount();
         let handedOffToSend = false;
         const releaseQueuedMirror = () => {
@@ -1478,16 +1499,20 @@ export class FontCompilation {
         return !!this.worker;
     }
     hasPendingWorkerDocumentSync(): boolean {
-        return this._docSyncPendingCount > 0;
+        return this._docSyncState.kind === 'syncing';
     }
     trackWorkerDocumentSync(syncPromise: Promise<unknown>): Promise<unknown> {
         const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
-        const sameEpoch = this._docSyncEpoch === epoch;
+        const prevState = this._docSyncState;
+        const sameEpoch = prevState.epoch === epoch;
         const sameEpochPrev =
-            sameEpoch && this._docSyncTail
-                ? this._docSyncTail.catch(() => undefined)
+            sameEpoch && prevState.kind !== 'idle'
+                ? prevState.tail.catch(() => undefined)
                 : Promise.resolve();
-        const nextCount = sameEpoch ? this._docSyncPendingCount + 1 : 1;
+        const nextCount =
+            sameEpoch && prevState.kind === 'syncing'
+                ? prevState.pendingCount + 1
+                : 1;
         let failureReason: unknown;
         const settledNext = Promise.resolve(syncPromise)
             .then(() => undefined)
@@ -1502,29 +1527,36 @@ export class FontCompilation {
         // itself must not surface as an unhandled rejection while nobody
         // waits on it (the failed sender recovers by reseeding).
         nextTail.catch(() => undefined);
-        this._docSyncEpoch = epoch;
-        this._docSyncPendingCount = nextCount;
-        this._docSyncTail = nextTail;
-        this._docSyncFailedReason = undefined;
+        this._docSyncState = {
+            kind: 'syncing',
+            epoch,
+            pendingCount: nextCount,
+            tail: nextTail
+        };
         const finishSync = (failed: boolean) => {
-            if (this._docSyncEpoch !== epoch || this._docSyncPendingCount === 0)
+            const cur = this._docSyncState;
+            if (cur.kind !== 'syncing' || cur.epoch !== epoch) return;
+            const remaining = Math.max(0, cur.pendingCount - 1);
+            if (remaining > 0) {
+                this._docSyncState = {
+                    kind: 'syncing',
+                    epoch,
+                    pendingCount: remaining,
+                    tail: cur.tail
+                };
                 return;
-            this._docSyncPendingCount = Math.max(
-                0,
-                this._docSyncPendingCount - 1
-            );
-            if (
-                this._docSyncPendingCount === 0 &&
-                this._docSyncTail === nextTail
-            ) {
-                if (failed) {
-                    this._docSyncFailedReason =
+            }
+            if (cur.tail === nextTail && failed) {
+                this._docSyncState = {
+                    kind: 'failed',
+                    epoch,
+                    tail: nextTail,
+                    reason:
                         failureReason ??
-                        new Error('Worker document sync failed');
-                } else {
-                    this._docSyncTail = null;
-                    this._docSyncFailedReason = undefined;
-                }
+                        new Error('Worker document sync failed')
+                };
+            } else {
+                this._docSyncState = { kind: 'idle', epoch };
             }
         };
         void nextTail.then(
@@ -1534,11 +1566,13 @@ export class FontCompilation {
         return syncPromise;
     }
     async awaitWorkerDocumentSync(): Promise<void> {
-        while (this._docSyncTail !== null) {
-            const tail = this._docSyncTail;
+        while (true) {
+            const before = this._docSyncState;
+            if (before.kind === 'idle') return;
+            const tail = before.tail;
             await tail;
-            if (this._docSyncTail === null || this._docSyncTail === tail)
-                return;
+            const after = this._docSyncState;
+            if (after.kind === 'idle' || after.tail === tail) return;
         }
     }
     /**
@@ -1571,7 +1605,7 @@ export class FontCompilation {
                 await Promise.resolve();
                 continue;
             }
-            if (this._docSyncPendingCount > 0) continue;
+            if (this._docSyncState.kind === 'syncing') continue;
             return;
         }
     }
@@ -1580,7 +1614,7 @@ export class FontCompilation {
     ): Promise<void> {
         await this.awaitWorkerDocumentReadyForCompile();
         while (
-            this._docSyncPendingCount > 0 ||
+            this._docSyncState.kind === 'syncing' ||
             this._queuedWorkerDocumentReplaces.size > 0 ||
             this.getCurrentEpochReplaceFlush() !== null
         )
@@ -1638,8 +1672,7 @@ export class FontCompilation {
     isWorkerDocReadySynchronously(): boolean {
         return (
             this._workerDocCacheState.kind === 'ready' &&
-            this._docSyncTail === null &&
-            this._docSyncPendingCount === 0 &&
+            this._docSyncState.kind === 'idle' &&
             this._queuedWorkerDocumentReplaces.size === 0 &&
             this.getCurrentEpochReplaceFlush() === null
         );
@@ -1655,7 +1688,9 @@ export class FontCompilation {
             this._inFlightSyncSharedFontCount > 0 &&
             this._inFlightSyncSharedFontCount ===
                 this._workerDocCacheState.inFlight &&
-            this._docSyncPendingCount === this._inFlightSyncSharedFontCount &&
+            this._docSyncState.kind === 'syncing' &&
+            this._docSyncState.pendingCount ===
+                this._inFlightSyncSharedFontCount &&
             this._queuedWorkerDocumentReplaces.size === 0 &&
             this.getCurrentEpochReplaceFlush() === null
         );
@@ -2666,10 +2701,7 @@ export class FontCompilation {
             epoch: nextEpoch,
             replaceEpoch: this._workerDocCacheState.replaceEpoch + 1
         };
-        this._docSyncEpoch = nextEpoch;
-        this._docSyncPendingCount = 0;
-        this._docSyncTail = null;
-        this._docSyncFailedReason = undefined;
+        this._docSyncState = { kind: 'idle', epoch: nextEpoch };
         this._inFlightSyncSharedFontCount = 0;
         this._lastStoredFontFingerprint = null;
         this._storeFontJsonInFlight = null;

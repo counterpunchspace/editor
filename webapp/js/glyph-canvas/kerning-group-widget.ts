@@ -4,7 +4,9 @@ import { runBridgeTransaction } from '../bridge-transaction';
 import { reportRefusedEdit } from './edit-refusal-notice';
 import {
     inspectGlyphKerningGroupStatus,
-    resetGlyphKerningGroupsToAuto
+    inspectGlyphsKerningGroupStatus,
+    resetGlyphKerningGroupsToAuto,
+    type GlyphKerningGroupInspection
 } from '../skills/managed-kerning-groups';
 import type { Font } from '../babelfont-model';
 import type { RustSkillKerningGroupHint } from '../rust-doc-store';
@@ -143,12 +145,18 @@ export function buildGroupKerningChips(
         groups?: Record<string, string[]>;
         fontModel?: Font | null;
         glyphNames?: string[];
+        inspections?: ReadonlyMap<string, GlyphKerningGroupInspection> | null;
     }
 ): KerningGroupChip[] {
     const fontModel = options?.fontModel;
     const managed = Boolean(fontModel?.counterpunchManagesKerningGroups);
     const glyphNames = options?.glyphNames ?? [];
     const groups = options?.groups;
+    const inspections =
+        options?.inspections ??
+        (managed && fontModel && glyphNames.length > 0
+            ? inspectGlyphsKerningGroupStatus(fontModel, glyphNames, pairSide)
+            : null);
 
     return groupNames.map((groupName) => {
         const members = Array.isArray(groups?.[groupName])
@@ -162,8 +170,10 @@ export function buildGroupKerningChips(
                 : glyphNames;
             const inspected = (
                 groupGlyphs.length > 0 ? groupGlyphs : glyphNames
-            ).map((g) =>
-                inspectGlyphKerningGroupStatus(fontModel, g, pairSide)
+            ).map(
+                (g) =>
+                    inspections?.get(g) ??
+                    inspectGlyphKerningGroupStatus(fontModel, g, pairSide)
             );
             const allAuto = inspected.every((s) => s.status === 'auto');
             const allManual = inspected.every((s) => s.status === 'manual');
@@ -200,15 +210,15 @@ export function buildEditViewKerningGroupSide(
 ): KerningGroupWidgetSide {
     const summary = summarizeKerningGroupsForGlyphs(groups, glyphNames);
     const managed = Boolean(fontModel?.counterpunchManagesKerningGroups);
+    const inspections =
+        managed && fontModel && glyphNames.length > 0
+            ? inspectGlyphsKerningGroupStatus(fontModel, glyphNames, pairSide)
+            : null;
     const hasManualOverride =
         managed &&
         Boolean(
-            fontModel &&
-            glyphNames.some(
-                (g) =>
-                    inspectGlyphKerningGroupStatus(fontModel, g, pairSide)
-                        .isManualOverride
-            )
+            inspections &&
+            glyphNames.some((g) => inspections.get(g)?.isManualOverride)
         );
     return {
         pairSide,
@@ -218,7 +228,8 @@ export function buildEditViewKerningGroupSide(
         chips: buildGroupKerningChips(pairSide, summary.groupNames, {
             groups,
             fontModel,
-            glyphNames
+            glyphNames,
+            inspections
         }),
         hasManualOverride
     };

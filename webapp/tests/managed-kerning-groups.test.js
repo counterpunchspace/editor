@@ -877,4 +877,38 @@ describe('Managed kerning groups end-to-end', () => {
             'Updated 6 kerning group assignments, migrated 4 kerning pairs, preserved 2 conflict exceptions, and ungrouped 10 tabular glyphs.'
         );
     });
+
+    test('PM-C1: collectSkillKerningGlyphInputs with onlyGlyphNames uses findGlyph without scanning font.glyphs', () => {
+        const targetGlyph = {
+            name: 'A',
+            codepoints: [65],
+            category: 'Base'
+        };
+        const glyphsGetter = jest.fn(() => {
+            throw new Error('should not iterate font.glyphs');
+        });
+        const findGlyph = jest.fn((name) =>
+            name === 'A' ? targetGlyph : undefined
+        );
+        const mockFont = {
+            docHandle: 0,
+            features: null,
+            findGlyph,
+            get glyphs() {
+                return glyphsGetter();
+            }
+        };
+
+        const inputs = collectSkillKerningGlyphInputs(
+            mockFont,
+            new Set(['A', 'missing'])
+        );
+
+        expect(findGlyph).toHaveBeenCalledWith('A');
+        expect(findGlyph).toHaveBeenCalledWith('missing');
+        expect(glyphsGetter).not.toHaveBeenCalled();
+        expect(inputs).toEqual([
+            { name: 'A', codepoints: [65], category: 'Base' }
+        ]);
+    });
 });

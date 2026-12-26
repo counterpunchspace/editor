@@ -9,6 +9,7 @@ import {
     type Font
 } from '../babelfont-model';
 import {
+    getRustDocMetaRevision,
     runRustComputePropagateBaseKerningGroups,
     runRustComputeReconcileKerningPairsForGroupChanges,
     runRustResolveAutomaticKerningTerminal,
@@ -17,7 +18,10 @@ import {
 } from '../rust-doc-store';
 import type { TransactionBufferedOperation } from '../patch-sync-engine';
 import { ccmpShellNames } from './ccmp-shells';
-import { extractKerningFeatureRoles } from './feature-code-reader';
+import {
+    extractKerningFeatureRoles,
+    type GlyphFeatureKerningRole
+} from './feature-code-reader';
 import { skillManager, type SkillKerningGlyphInput } from './skill-manager';
 
 const SKIP_LABELS =
@@ -49,17 +53,67 @@ function readDefaultZeroHint(font: Font): string | null {
     return typeof zero === 'string' ? zero : null;
 }
 
+type CachedFeatureRolesEntry = {
+    signature: string;
+    roles: Map<string, GlyphFeatureKerningRole>;
+};
+
+const featureRolesCache = new WeakMap<Font, CachedFeatureRolesEntry>();
+
+function computeKerningFeatureRolesSignature(
+    font: Font,
+    defaultZeroHint: string | null
+): string {
+    const zeroPart = defaultZeroHint ?? '';
+    const handle = font.docHandle;
+    if (typeof handle === 'number' && handle > 0) {
+        const metaRev = getRustDocMetaRevision(handle);
+        if (metaRev > 0) {
+            return `rev:${handle}:${metaRev}\0z:${zeroPart}`;
+        }
+    }
+    const features = font.features;
+    if (typeof features === 'string') {
+        return `str:${features}\0z:${zeroPart}`;
+    }
+    try {
+        return `json:${JSON.stringify(features ?? null)}\0z:${zeroPart}`;
+    } catch {
+        return `uncached:${Math.random()}`;
+    }
+}
+
+function getCachedKerningFeatureRoles(
+    font: Font
+): Map<string, GlyphFeatureKerningRole> {
+    const defaultZeroHint = readDefaultZeroHint(font);
+    const signature = computeKerningFeatureRolesSignature(
+        font,
+        defaultZeroHint
+    );
+    const cached = featureRolesCache.get(font);
+    if (cached && cached.signature === signature) {
+        return cached.roles;
+    }
+    const roles = extractKerningFeatureRoles(font.features, {
+        defaultZeroHint
+    });
+    featureRolesCache.set(font, { signature, roles });
+    return roles;
+}
+
 export function collectSkillKerningGlyphInputs(
     font: Font,
     onlyGlyphNames?: ReadonlySet<string> | null
 ): SkillKerningGlyphInput[] {
-    const rolesByGlyph = extractKerningFeatureRoles(font.features, {
-        defaultZeroHint: readDefaultZeroHint(font)
-    });
+    const rolesByGlyph = getCachedKerningFeatureRoles(font);
     const inputs: SkillKerningGlyphInput[] = [];
-    for (const glyph of font.glyphs || []) {
-        if (!glyph?.name) continue;
-        if (onlyGlyphNames && !onlyGlyphNames.has(glyph.name)) continue;
+    const pushGlyph = (glyph: {
+        name?: string;
+        codepoints?: number[];
+        category?: unknown;
+    }): void => {
+        if (!glyph?.name) return;
         const role = rolesByGlyph.get(glyph.name);
         const item: SkillKerningGlyphInput = {
             name: glyph.name,
@@ -71,6 +125,25 @@ export function collectSkillKerningGlyphInputs(
         if (role?.features?.length) item.features = role.features;
         if (role?.featureSource) item.featureSource = role.featureSource;
         inputs.push(item);
+    };
+
+    if (onlyGlyphNames) {
+        if (typeof font.findGlyph === 'function') {
+            for (const name of onlyGlyphNames) {
+                const glyph = font.findGlyph(name);
+                if (glyph) pushGlyph(glyph);
+            }
+            return inputs;
+        }
+        for (const glyph of font.glyphs || []) {
+            if (!glyph?.name || !onlyGlyphNames.has(glyph.name)) continue;
+            pushGlyph(glyph);
+        }
+        return inputs;
+    }
+
+    for (const glyph of font.glyphs || []) {
+        pushGlyph(glyph);
     }
     return inputs;
 }
@@ -267,6 +340,161 @@ export async function planAutomaticKerningGroupsForFont(
     return { plan, skillHints, skipGlyphs };
 }
 
+function buildGlyphToGroupMap(
+    groups: Record<string, string[]> | undefined
+): Map<string, string> {
+    const out = new Map<string, string>();
+    if (!groups) return out;
+    const sortedGroupNames = Object.keys(groups).sort((a, b) =>
+        a.localeCompare(b)
+    );
+    for (const groupName of sortedGroupNames) {
+        const members = groups[groupName];
+        if (!Array.isArray(members)) continue;
+        for (const member of members) {
+            if (typeof member === 'string' && member && !out.has(member)) {
+                out.set(member, groupName);
+            }
+        }
+    }
+    return out;
+}
+
+function resolveGlyphKerningGroupInspection(
+    font: Font,
+    glyphName: string,
+    glyph: ReturnType<Font['findGlyph']>,
+    glyphSide: 'left' | 'right',
+    groupLookup: (name: string) => string | null,
+    hints: Record<string, RustSkillKerningGroupHint>
+): GlyphKerningGroupInspection {
+    if (!glyph) {
+        return {
+            managed: true,
+            status: 'auto',
+            isManualOverride: false,
+            expectedGroup: null,
+            sourceLabel: null
+        };
+    }
+    const currentGroup = groupLookup(glyphName);
+
+    let expectedGroup: string | null = null;
+    let autoLabel = 'Automatic from skill';
+
+    const glyphHint = hints[glyph.name];
+    if (glyphHint?.exclude) {
+        expectedGroup = null;
+        autoLabel = 'Excluded (tabular)';
+    } else {
+        const hasAutoComposite = (glyph.drawings || []).some(
+            (d) => !d.is_background && d.isAutomaticAlignedDrawing()
+        );
+        let resolvedComposite = false;
+        if (hasAutoComposite && font.docHandle > 0) {
+            const terminal = runRustResolveAutomaticKerningTerminal(
+                font.docHandle,
+                glyphName,
+                undefined,
+                glyphSide
+            );
+            if (terminal && terminal !== glyphName) {
+                resolvedComposite = true;
+                expectedGroup = groupLookup(terminal);
+                autoLabel = `Automatic from “${terminal}”`;
+            }
+        }
+        if (!resolvedComposite) {
+            expectedGroup = normalizeHintGroup(glyphHint?.[glyphSide]);
+        }
+    }
+
+    if (currentGroup === expectedGroup) {
+        return {
+            managed: true,
+            status: 'auto',
+            isManualOverride: false,
+            expectedGroup,
+            sourceLabel: expectedGroup ? autoLabel : null
+        };
+    }
+    return {
+        managed: true,
+        status: 'manual',
+        isManualOverride: true,
+        expectedGroup,
+        sourceLabel: expectedGroup
+            ? `Manual override (automatic: @${expectedGroup})`
+            : 'Manual override'
+    };
+}
+
+/**
+ * Batch version of `inspectGlyphKerningGroupStatus` that computes feature
+ * roles, skill hints, and group memberships once for all requested glyphs.
+ */
+export function inspectGlyphsKerningGroupStatus(
+    font: Font | null | undefined,
+    glyphNames: Iterable<string>,
+    pairSide: 'first' | 'second'
+): Map<string, GlyphKerningGroupInspection> {
+    const results = new Map<string, GlyphKerningGroupInspection>();
+    const uniqueNames = new Set<string>();
+    for (const name of glyphNames) {
+        if (name) uniqueNames.add(name);
+    }
+    if (uniqueNames.size === 0) return results;
+
+    if (!font || !font.counterpunchManagesKerningGroups) {
+        for (const name of uniqueNames) {
+            results.set(name, {
+                managed: false,
+                status: 'manual',
+                isManualOverride: false,
+                expectedGroup: null,
+                sourceLabel: null
+            });
+        }
+        return results;
+    }
+
+    const glyphSide: 'left' | 'right' = pairSide === 'first' ? 'right' : 'left';
+    const groupMap =
+        pairSide === 'first' ? font.first_kern_groups : font.second_kern_groups;
+    const glyphToGroup = buildGlyphToGroupMap(groupMap);
+    const groupLookup = (name: string) => glyphToGroup.get(name) ?? null;
+
+    const foundGlyphs = new Map<string, ReturnType<Font['findGlyph']>>();
+    const presentNames = new Set<string>();
+    for (const name of uniqueNames) {
+        const glyph = font.findGlyph(name);
+        foundGlyphs.set(name, glyph);
+        if (glyph?.name) presentNames.add(glyph.name);
+    }
+
+    const hints =
+        presentNames.size > 0
+            ? skillManager.kerningGroupsSync(
+                  collectSkillKerningGlyphInputs(font, presentNames)
+              )
+            : {};
+
+    for (const name of uniqueNames) {
+        results.set(
+            name,
+            resolveGlyphKerningGroupInspection(
+                font,
+                name,
+                foundGlyphs.get(name),
+                glyphSide,
+                groupLookup,
+                hints
+            )
+        );
+    }
+    return results;
+}
+
 /**
  * Inspect whether a glyph’s side currently matches Counterpunch’s automatic
  * kerning group or has been manually changed. Derived purely from font data
@@ -299,59 +527,17 @@ export function inspectGlyphKerningGroupStatus(
     const glyphSide: 'left' | 'right' = pairSide === 'first' ? 'right' : 'left';
     const groupMap =
         pairSide === 'first' ? font.first_kern_groups : font.second_kern_groups;
-    const currentGroup = findGroupForGlyphInMap(groupMap, glyphName);
-
-    let expectedGroup: string | null = null;
-    let autoLabel = 'Automatic from skill';
-
     const hints = skillManager.kerningGroupsSync(
         collectSkillKerningGlyphInputs(font, new Set([glyph.name]))
     );
-    const glyphHint = hints[glyph.name];
-    if (glyphHint?.exclude) {
-        expectedGroup = null;
-        autoLabel = 'Excluded (tabular)';
-    } else {
-        const hasAutoComposite = (glyph.drawings || []).some(
-            (d) => !d.is_background && d.isAutomaticAlignedDrawing()
-        );
-        let resolvedComposite = false;
-        if (hasAutoComposite && font.docHandle > 0) {
-            const terminal = runRustResolveAutomaticKerningTerminal(
-                font.docHandle,
-                glyphName,
-                undefined,
-                glyphSide
-            );
-            if (terminal && terminal !== glyphName) {
-                resolvedComposite = true;
-                expectedGroup = findGroupForGlyphInMap(groupMap, terminal);
-                autoLabel = `Automatic from “${terminal}”`;
-            }
-        }
-        if (!resolvedComposite) {
-            expectedGroup = normalizeHintGroup(glyphHint?.[glyphSide]);
-        }
-    }
-
-    if (currentGroup === expectedGroup) {
-        return {
-            managed: true,
-            status: 'auto',
-            isManualOverride: false,
-            expectedGroup,
-            sourceLabel: expectedGroup ? autoLabel : null
-        };
-    }
-    return {
-        managed: true,
-        status: 'manual',
-        isManualOverride: true,
-        expectedGroup,
-        sourceLabel: expectedGroup
-            ? `Manual override (automatic: @${expectedGroup})`
-            : 'Manual override'
-    };
+    return resolveGlyphKerningGroupInspection(
+        font,
+        glyphName,
+        glyph,
+        glyphSide,
+        (name) => findGroupForGlyphInMap(groupMap, name),
+        hints
+    );
 }
 
 /**

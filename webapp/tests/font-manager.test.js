@@ -3456,10 +3456,7 @@ describe('FontManager boundary-crossing budget', () => {
         window.autoCompileManager = { checkAndSchedule: jest.fn() };
 
         fontCompilation.isInitialized = true;
-        fontCompilation._docSyncEpoch = 0;
-        fontCompilation._docSyncPendingCount = 0;
-        fontCompilation._docSyncTail = null;
-        fontCompilation._docSyncFailedReason = undefined;
+        fontCompilation._docSyncState = { kind: 'idle', epoch: 0 };
         fontCompilation.setWorkerCacheDocumentReady(true);
         sendMessageSpy = jest
             .spyOn(fontCompilation, 'sendMessage')
@@ -3501,10 +3498,7 @@ describe('FontManager boundary-crossing budget', () => {
         fontCompilation._storeFontJsonInFlight = null;
         fontManager.resetWorkerMirrorState();
         fontCompilation.setWorkerCacheDocumentReady(true);
-        fontCompilation._docSyncEpoch = 0;
-        fontCompilation._docSyncPendingCount = 0;
-        fontCompilation._docSyncTail = null;
-        fontCompilation._docSyncFailedReason = undefined;
+        fontCompilation._docSyncState = { kind: 'idle', epoch: 0 };
         delete window.autoCompileManager;
     });
 
@@ -3870,10 +3864,7 @@ describe('FontManager boundary-crossing budget', () => {
         delete window.patchSyncEngine;
         fontManager.resetWorkerMirrorState();
         fontCompilation.isInitialized = true;
-        fontCompilation._docSyncEpoch = 0;
-        fontCompilation._docSyncPendingCount = 0;
-        fontCompilation._docSyncTail = null;
-        fontCompilation._docSyncFailedReason = undefined;
+        fontCompilation._docSyncState = { kind: 'idle', epoch: 0 };
         seedWorkerYDocFromStateSpy.mockClear();
 
         let resolveSend;

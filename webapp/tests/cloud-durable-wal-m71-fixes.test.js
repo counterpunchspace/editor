@@ -297,4 +297,69 @@ describe('CloudDurableWal Cycle 71 fixes (CL-1)', () => {
         });
         expect(Array.from(loaded.updateBytes)).toEqual([1, 2, 3]);
     });
+
+    test('CT-2: ACK-before-IDB-put-completes cleans up _latestWriteVersion on resolve and reject', async () => {
+        const wal = track(new CloudDurableWal());
+        await wal.load('asset-1');
+
+        const origPut = wal._putRowsWithRetry.bind(wal);
+        const putGate = deferred();
+        const putStarted = deferred();
+        wal._putRowsWithRetry = async (rows, maxAttempts) => {
+            putStarted.resolve();
+            await putGate.promise;
+            return origPut(rows, maxAttempts);
+        };
+
+        const appendPromise = wal.append(
+            makeRecord('glyph:g1', 'tx-ack-early', [1, 2])
+        );
+        await putStarted.promise;
+        expect(wal._latestWriteVersion.size).toBe(1);
+
+        // ACK arrives while IDB put is still in flight (record not in _records yet).
+        await wal.acknowledge({
+            assetId: 'asset-1',
+            documentId: 'glyph:g1',
+            clientTransactionId: 'tx-ack-early'
+        });
+        expect(wal._latestWriteVersion.size).toBe(0);
+
+        putGate.resolve();
+        await appendPromise;
+        expect(wal._latestWriteVersion.size).toBe(0);
+
+        // Also verify rejection path after early ACK.
+        const failGate = deferred();
+        const failStarted = deferred();
+        wal._putRowsWithRetry = async () => {
+            failStarted.resolve();
+            await failGate.promise;
+            throw new Error('IDB failure');
+        };
+
+        const failAppend = wal.append(
+            makeRecord('glyph:g2', 'tx-ack-fail', [3, 4])
+        );
+        await failStarted.promise;
+        await wal.acknowledge({
+            assetId: 'asset-1',
+            documentId: 'glyph:g2',
+            clientTransactionId: 'tx-ack-fail'
+        });
+        failGate.resolve();
+        await failAppend;
+        expect(wal._latestWriteVersion.size).toBe(0);
+    });
+
+    test('CT-2: _clearRecords() clears _latestWriteVersion', async () => {
+        const wal = track(new CloudDurableWal());
+        await wal.load('asset-1');
+
+        await wal.append(makeRecord('glyph:g1', 'tx-clear', [7]));
+        expect(wal._latestWriteVersion.size).toBe(1);
+
+        wal._clearRecords();
+        expect(wal._latestWriteVersion.size).toBe(0);
+    });
 });

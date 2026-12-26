@@ -6256,22 +6256,6 @@ class FontInfoManager {
             };
             const readLocation = (): Record<string, number> | null => {
                 const nextLocation: Record<string, number> = {};
-                const nameRow = document.createElement('div');
-                nameRow.className = 'fontinfo-station-location-row';
-                const nameLabel = document.createElement('label');
-                nameLabel.className = 'fontinfo-station-location-label';
-                nameLabel.textContent = 'Name';
-                nameLabel.htmlFor = 'fontinfo-master-location-name';
-                const nameInput = document.createElement('input');
-                nameInput.type = 'text';
-                nameInput.id = 'fontinfo-master-location-name';
-                nameInput.dataset.stationNameInput = 'true';
-                nameInput.className =
-                    'localized-string-input localized-string-modal-input fontinfo-station-location-input';
-                nameInput.value = defaultStationName;
-                nameRow.appendChild(nameLabel);
-                nameRow.appendChild(nameInput);
-                rows.appendChild(nameRow);
                 for (const axis of axes) {
                     const input = inputs.get(axis.tag as string);
                     if (!input) continue;
@@ -6973,6 +6957,12 @@ class FontInfoManager {
                       ),
                 onInspect: async (inspectKind, model) => {
                     beginLoadingCursor();
+                    let loadingCursorActive = true;
+                    const releaseLoadingCursor = () => {
+                        if (!loadingCursorActive) return;
+                        loadingCursorActive = false;
+                        endLoadingCursor();
+                    };
                     let cloneHandle: number | null = null;
                     let cloneLifetimeToken: object | null = null;
                     const releaseClone = () => {
@@ -7070,7 +7060,7 @@ class FontInfoManager {
                         const diff = computeFontDiff(liveHandle, cloneHandle, {
                             deferShapes: true
                         });
-                        endLoadingCursor();
+                        releaseLoadingCursor();
                         const activeCloneHandle = cloneHandle;
                         return await new Promise<'apply' | 'close'>(
                             (resolveInspect) => {
@@ -7115,7 +7105,7 @@ class FontInfoManager {
                         reportRefusedEdit(error);
                         return 'close';
                     } finally {
-                        endLoadingCursor();
+                        releaseLoadingCursor();
                     }
                 }
             });

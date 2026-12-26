@@ -69,6 +69,44 @@ describe('tippy menu focus restore', () => {
         await Promise.resolve();
         expect(window.restoreFocusedViewDomFocus).toHaveBeenCalled();
     });
+
+    it('PM-6: cleans up visibleTippyStack, backdrop, activeClass, and click listener on destroy() while visible', async () => {
+        const { hasVisibleTippyMenus } = require('../js/tippy-utils');
+        const backdrop = document.createElement('div');
+        const targetElement = document.createElement('button');
+        const originalOnDestroy = jest.fn();
+        const instance = createInstance();
+        instance.props.onDestroy = originalOnDestroy;
+        instance.hide = jest.fn(instance.hide.bind(instance));
+        instance.destroy = function () {
+            this.props.onDestroy?.(this);
+        };
+
+        addTippyBackdropSupport(instance, backdrop, {
+            targetElement,
+            activeClass: 'menu-open'
+        });
+
+        show(instance);
+        expect(hasVisibleTippyMenus()).toBe(true);
+        expect(backdrop.classList.contains('visible')).toBe(true);
+        expect(targetElement.classList.contains('menu-open')).toBe(true);
+
+        // Destroy while still visible without calling hide().
+        instance.destroy();
+
+        expect(hasVisibleTippyMenus()).toBe(false);
+        expect(backdrop.classList.contains('visible')).toBe(false);
+        expect(targetElement.classList.contains('menu-open')).toBe(false);
+        expect(originalOnDestroy).toHaveBeenCalledWith(instance);
+
+        // Backdrop click listener must have been removed.
+        backdrop.click();
+        expect(instance.hide).not.toHaveBeenCalled();
+
+        await Promise.resolve();
+        expect(window.restoreFocusedViewDomFocus).toHaveBeenCalledTimes(1);
+    });
 });
 
 describe('pluginMenuSubmenuHtml', () => {
