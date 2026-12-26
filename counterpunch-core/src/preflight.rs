@@ -16,6 +16,218 @@ pub struct OutlineCompatibility {
     pub incompatible_drawing_ids: Vec<String>,
 }
 
+/// Batch outline-compatibility summary across all glyphs in a `FontLayer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchOutlineCompatibilitySummary {
+    pub incompatible_glyph_names: Vec<String>,
+    pub subtraction_glyph_names: Vec<String>,
+}
+
+fn glyph_tree_has_subtraction(
+    layer: &FontLayer,
+    glyph_name: &str,
+    memo: &mut HashMap<SmolStr, bool>,
+    visiting: &mut HashSet<SmolStr>,
+) -> bool {
+    if let Some(&cached) = memo.get(glyph_name) {
+        return cached;
+    }
+    let key = SmolStr::new(glyph_name);
+    if !visiting.insert(key.clone()) {
+        return false;
+    }
+    let mut found = false;
+    if let Some(glyph) = layer.get_glyph(glyph_name) {
+        'layers: for drawing in &glyph.layers {
+            if drawing.is_background {
+                continue;
+            }
+            for shape in &drawing.shapes {
+                match shape {
+                    Shape::Path(path) => {
+                        if path_has_subtraction_flag(&path.format_specific) {
+                            found = true;
+                            break 'layers;
+                        }
+                    }
+                    Shape::Component(comp) => {
+                        if glyph_tree_has_subtraction(layer, comp.reference.as_str(), memo, visiting)
+                        {
+                            found = true;
+                            break 'layers;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    visiting.remove(&key);
+    memo.insert(key, found);
+    found
+}
+
+/// Check outline compatibility for every glyph in `layer` in one Rust pass,
+/// returning all incompatible glyph names plus any multi-drawing glyphs whose
+/// outline/component tree contains a subtraction cutter.
+pub fn batch_outline_compatibility_summary(layer: &FontLayer) -> BatchOutlineCompatibilitySummary {
+    let inktrap_cfg = crate::inktrap::inktrap_config_from_format_specific(layer.format_specific());
+    let mut incompatible_glyph_names = Vec::new();
+    let mut subtraction_glyph_names = Vec::new();
+    let mut subtraction_memo: HashMap<SmolStr, bool> = HashMap::new();
+    let mut visiting: HashSet<SmolStr> = HashSet::new();
+
+    for name in layer.glyph_order() {
+        let Some(glyph) = layer.get_glyph(name.as_str()) else {
+            continue;
+        };
+        let compat = calculate_outline_compatibility_with_inktraps(glyph, inktrap_cfg.as_ref());
+        if !compat.compatible {
+            incompatible_glyph_names.push(glyph.name.to_string());
+        }
+        if compat.drawing_count > 1
+            && compat.reference_drawing_id.is_some()
+            && glyph_tree_has_subtraction(
+                layer,
+                glyph.name.as_str(),
+                &mut subtraction_memo,
+                &mut visiting,
+            )
+        {
+            subtraction_glyph_names.push(glyph.name.to_string());
+        }
+    }
+
+    BatchOutlineCompatibilitySummary {
+        incompatible_glyph_names,
+        subtraction_glyph_names,
+    }
+}
+
+struct QaContour {
+    points: Vec<(f64, f64)>,
+    area: f64,
+    x_min: f64,
+    y_min: f64,
+    x_max: f64,
+    y_max: f64,
+}
+
+fn qa_signed_area(points: &[(f64, f64)]) -> f64 {
+    let mut area = 0.0;
+    let n = points.len();
+    for i in 0..n {
+        let (ax, ay) = points[i];
+        let (bx, by) = points[(i + 1) % n];
+        area += ax * by - bx * ay;
+    }
+    area
+}
+
+fn qa_contains_point(polygon: &[(f64, f64)], px: f64, py: f64) -> bool {
+    let mut inside = false;
+    let n = polygon.len();
+    let mut prev = n - 1;
+    for i in 0..n {
+        let (ax, ay) = polygon[i];
+        let (bx, by) = polygon[prev];
+        if (ay > py) != (by > py) && px < ((bx - ax) * (py - ay)) / (by - ay) + ax {
+            inside = !inside;
+        }
+        prev = i;
+    }
+    inside
+}
+
+fn qa_is_nested_in(inner: &QaContour, outer: &QaContour) -> bool {
+    inner.x_min >= outer.x_min
+        && inner.x_max <= outer.x_max
+        && inner.y_min >= outer.y_min
+        && inner.y_max <= outer.y_max
+        && inner.area.abs() < outer.area.abs()
+        && inner
+            .points
+            .iter()
+            .all(|&(px, py)| qa_contains_point(&outer.points, px, py))
+}
+
+fn drawing_has_wrong_contour_direction(drawing: &babelfont::Layer) -> bool {
+    let mut contours: Vec<QaContour> = Vec::new();
+    for shape in &drawing.shapes {
+        let Shape::Path(path) = shape else {
+            continue;
+        };
+        if !path.closed || path.nodes.len() < 3 {
+            continue;
+        }
+        let mut points = Vec::with_capacity(path.nodes.len());
+        let mut x_min = f64::INFINITY;
+        let mut y_min = f64::INFINITY;
+        let mut x_max = f64::NEG_INFINITY;
+        let mut y_max = f64::NEG_INFINITY;
+        for node in &path.nodes {
+            let x = node.x;
+            let y = node.y;
+            points.push((x, y));
+            if x < x_min {
+                x_min = x;
+            }
+            if y < y_min {
+                y_min = y;
+            }
+            if x > x_max {
+                x_max = x;
+            }
+            if y > y_max {
+                y_max = y;
+            }
+        }
+        let area = qa_signed_area(&points);
+        if area != 0.0 {
+            contours.push(QaContour {
+                points,
+                area,
+                x_min,
+                y_min,
+                x_max,
+                y_max,
+            });
+        }
+    }
+    for (i, contour) in contours.iter().enumerate() {
+        let mut depth = 0usize;
+        for (j, other) in contours.iter().enumerate() {
+            if i != j && qa_is_nested_in(contour, other) {
+                depth += 1;
+            }
+        }
+        let ccw = contour.area > 0.0;
+        if ccw != (depth % 2 == 0) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return all glyph names in `layer` that have at least one foreground drawing
+/// with a closed contour running in the wrong direction.
+pub fn wrong_contour_direction_glyph_names(layer: &FontLayer) -> Vec<String> {
+    let mut result = Vec::new();
+    for name in layer.glyph_order() {
+        let Some(glyph) = layer.get_glyph(name.as_str()) else {
+            continue;
+        };
+        if glyph
+            .layers
+            .iter()
+            .any(|d| !d.is_background && drawing_has_wrong_contour_direction(d))
+        {
+            result.push(glyph.name.to_string());
+        }
+    }
+    result
+}
+
 /// Check whether all foreground drawings of `glyph` have compatible shape/path/node topology.
 pub fn calculate_outline_compatibility(glyph: &Glyph) -> OutlineCompatibility {
     calculate_outline_compatibility_with_inktraps(glyph, None)

@@ -1,4 +1,5 @@
 import type { Font, Glyph } from '../babelfont-model';
+import { runRustWrongContourDirectionGlyphs } from '../rust-doc-store';
 import {
     glyphsByNameMap,
     localNamesByIdentity,
@@ -227,6 +228,45 @@ export function glyphHasQaIssues(font: Font, glyphName: string): boolean {
         hasWrongContourDirection(glyph) ||
         labelsForGlyph(font, glyphName).length > 0
     );
+}
+
+/**
+ * Batch version of `glyphHasQaIssues` for the whole font. Uses the single-call
+ * Rust contour-direction check when available and evaluates corpus labels in
+ * one pass over `context.observations` without re-observing every glyph.
+ */
+export function glyphNamesWithQaIssues(
+    font: Font,
+    table: QaCorpusLookup | null = qaCorpusIndex.getTable(),
+    options: QaMatchOptions = {}
+): Set<string> {
+    const issueNames = new Set<string>();
+    const docHandle = (font as unknown as { _docHandle?: number })._docHandle;
+    const rustWrongDir =
+        typeof docHandle === 'number' && docHandle > 0
+            ? runRustWrongContourDirectionGlyphs(docHandle)
+            : null;
+    if (rustWrongDir !== null) {
+        for (const name of rustWrongDir) {
+            issueNames.add(name);
+        }
+    } else {
+        for (const glyph of font.glyphs || []) {
+            if (glyph?.name && hasWrongContourDirection(glyph)) {
+                issueNames.add(glyph.name);
+            }
+        }
+    }
+    const context = getMatchContext(font, table, options);
+    if (context) {
+        for (const observation of context.observations) {
+            if (issueNames.has(observation.glyphName)) continue;
+            if (labelsForObservation(observation, context).length > 0) {
+                issueNames.add(observation.glyphName);
+            }
+        }
+    }
+    return issueNames;
 }
 
 /** Whether a label comes from comparing with the corpus. */

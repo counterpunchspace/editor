@@ -705,6 +705,53 @@ class FontEditorSelectionBridgeTest(unittest.TestCase):
             self.fonteditor.ModelObjectProxy,
         )
 
+    def test_classify_filter_batch_handles_jsnull_flags_and_lazy_catalog_hydration(self):
+        glyph_a = FakeGlyph('A.init', [])
+        glyph_b = FakeGlyph('B', [])
+        ns_key = '__test_filter_batch_ns'
+        self.fonteditor.__dict__[ns_key] = {
+            'classify_glyph': lambda g: g.name.endswith('.init')
+        }
+        try:
+            # JsNull passed from JS for catalog_flags / resolve_glyph_data must not raise
+            results = self.fonteditor._cp_classify_filter_batch(
+                [glyph_a, glyph_b],
+                ['A.init', 'B'],
+                self.fonteditor.pyodide.ffi.JsNull(),
+                ns_key,
+                True,
+                self.fonteditor.pyodide.ffi.JsNull(),
+            )
+            self.assertEqual(results, {'A.init': True, 'B': False})
+
+            # Catalog-only glyph serves name without hydration
+            results_cat = self.fonteditor._cp_classify_filter_batch(
+                [glyph_a, glyph_b],
+                ['A.init', 'B'],
+                [True, True],
+                ns_key,
+                True,
+                None,
+            )
+            self.assertEqual(results_cat, {'A.init': True, 'B': False})
+
+            # Accessing drawings on a catalog-only glyph raises the hydration sentinel
+            self.fonteditor.__dict__[ns_key] = {
+                'classify_glyph': lambda g: len(g.drawings) > 0
+            }
+            with self.assertRaises(RuntimeError) as raised:
+                self.fonteditor._cp_classify_filter_batch(
+                    [glyph_a],
+                    ['A.init'],
+                    [True],
+                    ns_key,
+                    True,
+                    None,
+                )
+            self.assertIn('__CP_FILTER_NEEDS_HYDRATION__', str(raised.exception))
+        finally:
+            self.fonteditor.__dict__.pop(ns_key, None)
+
     def test_station_live_proxy_records_are_python_mappings(self):
         station = FakeStation({})
         self.assertFalse(isinstance(station.name, JsProxy))

@@ -61,6 +61,8 @@ import {
     type GlyphFilterCombineMode
 } from './glyph-filter-selection';
 import { QA_CORPUS_READY_EVENT } from './auto-qa/auto-qa-corpus';
+import { glyphNamesWithQaIssues } from './auto-qa/auto-qa-matcher';
+import { runRustBatchOutlineCompatibilitySummary } from './rust-doc-store';
 import {
     BUILTIN_JS_FILTER_KEYWORDS,
     classifyEncodedGlyph,
@@ -148,6 +150,7 @@ interface GlyphFilterPlugin {
 
 type FilterPyodide = {
     globals: {
+        get?: (name: string) => unknown;
         set: (name: string, value: unknown) => void;
         has?: (name: string) => boolean;
         delete?: (name: string) => void;
@@ -155,6 +158,8 @@ type FilterPyodide = {
     runPython?: (code: string) => unknown;
     _originalRunPython?: (code: string) => unknown;
 };
+
+const FILTER_NEEDS_HYDRATION_SENTINEL = '__CP_FILTER_NEEDS_HYDRATION__';
 
 const FILTER_SOURCE_LOAD_USER = [
     'globals()[__glyph_filter_namespace] = {}',
@@ -275,6 +280,9 @@ export class GlyphOverviewFilterManager {
         categories: Map<string, string>;
         scripts: Map<string, GlyphScripts>;
         catalogCodepoints: Map<string, number[]>;
+        overviewRecords: ReturnType<typeof listOverviewGlyphRecords>;
+        overviewGlyphs: ReadonlyArray<{ name: string }>;
+        hydratedCount: number;
     } | null = null;
     /** Active filters in click order; the last one owns the group legend. */
     private activeFilters: GlyphFilterPlugin[] = [];
@@ -307,8 +315,8 @@ export class GlyphOverviewFilterManager {
     private glyphCompatibilityByName: Map<string, boolean> = new Map();
     private glyphQaIssuesByName: Map<string, boolean> = new Map();
     private static readonly PYTHON_FILTER_SLICE_BUDGET_MS = 8;
-    private static readonly PYTHON_FILTER_INITIAL_BATCH_SIZE = 8;
-    private static readonly PYTHON_FILTER_MAX_BATCH_SIZE = 256;
+    private static readonly PYTHON_FILTER_INITIAL_BATCH_SIZE = 16;
+    private static readonly PYTHON_FILTER_MAX_BATCH_SIZE = 512;
     private qaFullRecheckTimer: ReturnType<typeof setTimeout> | null = null;
     constructor() {
         this.rootNode = this.buildEmptyTree();
@@ -788,8 +796,61 @@ export class GlyphOverviewFilterManager {
                 stateByName.set(glyph.name, readValue(glyph));
         }
     }
+    /**
+     * Resolve incompatible glyph names for the current font in one Rust pass
+     * (only falling back to JS `glyph.isCompatible` for multi-drawing glyphs
+     * whose tree contains a subtraction cutter, or when WASM is unavailable).
+     */
+    private resolveBatchIncompatibleGlyphNames(
+        glyphs: ReadonlyArray<{ name: string }>
+    ): Set<string> | null {
+        const font = window.currentFontModel;
+        const docHandle = (
+            font as unknown as { _docHandle?: number } | null | undefined
+        )?._docHandle;
+        if (typeof docHandle !== 'number' || docHandle <= 0) return null;
+        const summary = runRustBatchOutlineCompatibilitySummary(docHandle);
+        if (!summary) return null;
+        const incompatible = new Set<string>(summary.incompatibleGlyphNames);
+        if (summary.subtractionGlyphNames.length > 0) {
+            const byName = new Map<string, { isCompatible?: unknown }>();
+            for (const g of glyphs) {
+                byName.set(g.name, g as { isCompatible?: unknown });
+            }
+            for (const name of summary.subtractionGlyphNames) {
+                if (incompatible.has(name)) continue;
+                const glyph = byName.get(name) ?? font?.findGlyph?.(name);
+                if (glyph && !glyph.isCompatible) {
+                    incompatible.add(name);
+                }
+            }
+        }
+        return incompatible;
+    }
     /** Snapshot every glyph's `isCompatible` without emitting events. */
     seedGlyphCompatibilityState(): void {
+        const glyphs = window.currentFontModel?.glyphs;
+        if (!Array.isArray(glyphs)) {
+            this.glyphCompatibilityByName.clear();
+            return;
+        }
+        const namedGlyphs = glyphs.filter(
+            (g) => typeof g?.name === 'string' && g.name.length > 0
+        );
+        const batchIncompatible =
+            namedGlyphs.length > 16
+                ? this.resolveBatchIncompatibleGlyphNames(namedGlyphs)
+                : null;
+        if (batchIncompatible !== null) {
+            this.glyphCompatibilityByName.clear();
+            for (const glyph of namedGlyphs) {
+                this.glyphCompatibilityByName.set(
+                    glyph.name,
+                    !batchIncompatible.has(glyph.name)
+                );
+            }
+            return;
+        }
         this.seedGlyphBooleanState(this.glyphCompatibilityByName, (g) =>
             Boolean(g.isCompatible)
         );
@@ -890,6 +951,25 @@ export class GlyphOverviewFilterManager {
     }
     /** Snapshot every glyph's `hasQaIssues` without emitting events. */
     seedGlyphQaState(): void {
+        const font = window.currentFontModel;
+        const glyphs = font?.glyphs;
+        if (!font || !Array.isArray(glyphs)) {
+            this.glyphQaIssuesByName.clear();
+            return;
+        }
+        if (glyphs.length > 16 && typeof font.findGlyph === 'function') {
+            const issueNames = glyphNamesWithQaIssues(font);
+            this.glyphQaIssuesByName.clear();
+            for (const glyph of glyphs) {
+                if (typeof glyph?.name === 'string' && glyph.name) {
+                    this.glyphQaIssuesByName.set(
+                        glyph.name,
+                        issueNames.has(glyph.name)
+                    );
+                }
+            }
+            return;
+        }
         this.seedGlyphBooleanState(this.glyphQaIssuesByName, (g) =>
             Boolean(g.hasQaIssues)
         );
@@ -1035,7 +1115,10 @@ export class GlyphOverviewFilterManager {
     private getAllLoadedPlugins(): GlyphFilterPlugin[] {
         return [...this.plugins, ...this.userFilters];
     }
-    private invalidatePluginCache(plugin: GlyphFilterPlugin): void {
+    private invalidatePluginCache(
+        plugin: GlyphFilterPlugin,
+        updateDom: boolean = true
+    ): void {
         plugin.classifications.clear();
         plugin.lastResults = undefined;
         plugin.cachedDataVersion = undefined;
@@ -1044,7 +1127,7 @@ export class GlyphOverviewFilterManager {
         // Drop the displayed count so the sidebar shows "—" while a reload
         // runs (event-engine batches, font open, file-change re-run).
         plugin.glyphCount = undefined;
-        this.updatePluginCount(plugin);
+        if (updateDom) this.updatePluginCount(plugin);
     }
     private isCatalogOnlyBuiltinPlugin(plugin: GlyphFilterPlugin): boolean {
         return (
@@ -1053,6 +1136,18 @@ export class GlyphOverviewFilterManager {
             plugin.keyword === 'com.context.unencoded' ||
             plugin.unicodeCategories !== undefined ||
             plugin.unicodeScripts !== undefined
+        );
+    }
+    private isLocalSparseFont(): boolean {
+        const manager = window.fontManager as
+            | {
+                  isLocalSparseFont?: () => boolean;
+                  usesLocalSparseHydration?: () => boolean;
+              }
+            | undefined;
+        return Boolean(
+            manager?.usesLocalSparseHydration?.() ??
+            manager?.isLocalSparseFont?.()
         );
     }
     private async ensureLocalSparseGlyphsForPythonFilter(): Promise<void> {
@@ -1664,7 +1759,13 @@ export class GlyphOverviewFilterManager {
             );
         }
         await this.ensurePyodideLoaded();
-        await this.ensureLocalSparseGlyphsForPythonFilter();
+        const tryLazyCatalog =
+            this.isLocalSparseFont() &&
+            typeof (window.pyodide as FilterPyodide | undefined)?.globals
+                ?.get === 'function';
+        if (!tryLazyCatalog) {
+            await this.ensureLocalSparseGlyphsForPythonFilter();
+        }
         const plugin: GlyphFilterPlugin = {
             path: 'user',
             keyword: PREVIEW_FILTER_KEYWORD,
@@ -1681,12 +1782,38 @@ export class GlyphOverviewFilterManager {
         try {
             await Promise.race([
                 (async () => {
-                    const cancelled = await this.classifyGlyphsChunked(
-                        plugin,
-                        font.glyphs || [],
-                        () => timedOut
-                    );
-                    if (!cancelled) this.derivePluginResults(plugin);
+                    const initialGlyphs = tryLazyCatalog
+                        ? this.getCatalogOverviewGlyphs(true)
+                        : font.glyphs || [];
+                    try {
+                        const cancelled = await this.classifyGlyphsChunked(
+                            plugin,
+                            initialGlyphs,
+                            () => timedOut
+                        );
+                        if (!cancelled) this.derivePluginResults(plugin);
+                    } catch (error) {
+                        const message =
+                            error instanceof Error
+                                ? error.message
+                                : String(error);
+                        if (
+                            tryLazyCatalog &&
+                            message.includes(FILTER_NEEDS_HYDRATION_SENTINEL)
+                        ) {
+                            await this.ensureLocalSparseGlyphsForPythonFilter();
+                            if (timedOut) return;
+                            plugin.classifications.clear();
+                            const cancelled = await this.classifyGlyphsChunked(
+                                plugin,
+                                font.glyphs || [],
+                                () => timedOut
+                            );
+                            if (!cancelled) this.derivePluginResults(plugin);
+                        } else {
+                            throw error;
+                        }
+                    }
                 })(),
                 new Promise<never>((_, reject) => {
                     timeoutId = window.setTimeout(() => {
@@ -1736,7 +1863,10 @@ export class GlyphOverviewFilterManager {
             results.map((result) => [result.glyph_name, result])
         );
         const ordered: FilterResult[] = [];
-        for (const glyph of font.glyphs || []) {
+        const orderedSource = tryLazyCatalog
+            ? this.getCatalogOverviewGlyphs(true)
+            : font.glyphs || [];
+        for (const glyph of orderedSource) {
             const result = byName.get(glyph.name);
             if (result) ordered.push(result);
         }
@@ -2615,11 +2745,19 @@ export class GlyphOverviewFilterManager {
         const generation = this.openGeneration;
         const isCancelled = (): boolean =>
             generation !== this.openGeneration || shouldCancel?.() === true;
-        if (!this.isBuiltinJsPlugin(plugin)) {
+        const isPythonPlugin = !this.isBuiltinJsPlugin(plugin);
+        const tryLazyCatalogForPython =
+            isPythonPlugin &&
+            this.isLocalSparseFont() &&
+            typeof (window.pyodide as FilterPyodide | undefined)?.globals
+                ?.get === 'function';
+        if (isPythonPlugin) {
             await this.ensurePyodideLoaded();
             if (isCancelled()) return;
-            await this.ensureLocalSparseGlyphsForPythonFilter();
-            if (isCancelled()) return;
+            if (!tryLazyCatalogForPython) {
+                await this.ensureLocalSparseGlyphsForPythonFilter();
+                if (isCancelled()) return;
+            }
         }
         // Filters read `glyph.glyphData`; before the catalog loads it is
         // empty and every glyph would land in No Category. A failed load
@@ -2636,35 +2774,203 @@ export class GlyphOverviewFilterManager {
         const hydratedGlyphs = window.currentFontModel?.glyphs || [];
         let glyphs: ReadonlyArray<{ name?: string }> = hydratedGlyphs;
         if (this.isCatalogOnlyBuiltinPlugin(plugin)) {
-            const catalogRecords = listOverviewGlyphRecords({
-                fontJson: window.fontManager?.currentFont?.babelfontData,
-                hydratedGlyphs
-            });
-            if (
-                plugin.keyword === ALL_GLYPHS_FILTER_KEYWORD ||
-                catalogRecords.length > hydratedGlyphs.length
-            ) {
-                const hydratedByName = new Map<string, { name?: string }>();
-                for (const glyph of hydratedGlyphs) {
-                    if (typeof glyph?.name === 'string' && glyph.name)
-                        hydratedByName.set(glyph.name, glyph);
-                }
-                glyphs = catalogRecords.map(
-                    (record) => hydratedByName.get(record.name) ?? record
-                );
-            }
+            glyphs = this.getCatalogOverviewGlyphs(
+                plugin.keyword === ALL_GLYPHS_FILTER_KEYWORD
+            );
+        } else if (tryLazyCatalogForPython) {
+            glyphs = this.getCatalogOverviewGlyphs(true);
         }
         if (this.isBuiltinJsPlugin(plugin)) this.classifyGlyphs(plugin, glyphs);
         else {
-            const cancelled = await this.classifyGlyphsChunked(
-                plugin,
-                glyphs,
-                isCancelled
-            );
-            if (cancelled) return;
+            try {
+                const cancelled = await this.classifyGlyphsChunked(
+                    plugin,
+                    glyphs,
+                    isCancelled
+                );
+                if (cancelled) return;
+            } catch (error) {
+                const message =
+                    error instanceof Error ? error.message : String(error);
+                if (
+                    tryLazyCatalogForPython &&
+                    message.includes(FILTER_NEEDS_HYDRATION_SENTINEL)
+                ) {
+                    // Filter accessed a non-catalog glyph property (e.g.
+                    // drawings, anchors, width); hydrate remaining glyphs and
+                    // classify the full resident font.
+                    await this.ensureLocalSparseGlyphsForPythonFilter();
+                    if (isCancelled()) return;
+                    plugin.classifications.clear();
+                    const fullGlyphs = window.currentFontModel?.glyphs || [];
+                    const cancelled = await this.classifyGlyphsChunked(
+                        plugin,
+                        fullGlyphs,
+                        isCancelled
+                    );
+                    if (cancelled) return;
+                } else {
+                    throw error;
+                }
+            }
         }
         this.derivePluginResults(plugin);
         this.stampFilterCache(plugin);
+    }
+    /**
+     * Resolve overview glyph records merged with hydrated `Glyph` models once
+     * per font version so all ~185 catalog-only built-in filters share one
+     * catalog snapshot instead of re-reading `babelfontData.glyphCatalog`.
+     */
+    private getCatalogOverviewGlyphs(
+        preferCatalogOrder: boolean = false
+    ): ReadonlyArray<{ name: string }> {
+        const lookups = this.glyphDataLookups();
+        if (lookups) return lookups.overviewGlyphs;
+        const hydratedGlyphs = window.currentFontModel?.glyphs || [];
+        const catalogRecords = listOverviewGlyphRecords({
+            fontJson: window.fontManager?.currentFont?.babelfontData,
+            hydratedGlyphs
+        });
+        if (
+            preferCatalogOrder ||
+            catalogRecords.length > hydratedGlyphs.length
+        ) {
+            const hydratedByName = new Map<string, { name: string }>();
+            for (const glyph of hydratedGlyphs) {
+                if (typeof glyph?.name === 'string' && glyph.name)
+                    hydratedByName.set(glyph.name, glyph);
+            }
+            return catalogRecords.map(
+                (record) => hydratedByName.get(record.name) ?? record
+            );
+        }
+        return hydratedGlyphs.filter(
+            (glyph) => typeof glyph?.name === 'string' && glyph.name.length > 0
+        );
+    }
+    /**
+     * Classify all uncached catalog-only built-in filters (All Glyphs,
+     * Encoded/Unencoded, Categories, and Writing Scripts) in a single pass
+     * over the cached overview glyph list and update their sidebar badges in
+     * one DOM sweep.
+     */
+    private async rebuildCatalogBuiltinFilterCaches(
+        plugins: readonly GlyphFilterPlugin[],
+        generation: number
+    ): Promise<void> {
+        const dataVersion = this.getCurrentDataVersion();
+        const uncached = plugins.filter(
+            (plugin) =>
+                this.isCatalogOnlyBuiltinPlugin(plugin) &&
+                !this.canUseCachedFilterResults(plugin, dataVersion)
+        );
+        if (uncached.length === 0 || !window.currentFontModel) return;
+        const needsGlyphData = uncached.some(
+            (plugin) => plugin.keyword !== ALL_GLYPHS_FILTER_KEYWORD
+        );
+        if (needsGlyphData && !glyphDataIndex.isReady()) {
+            await glyphDataIndex.ensureReady().catch((error) => {
+                console.warn('Glyph Data unavailable for filters:', error);
+            });
+            if (generation !== this.openGeneration) return;
+        }
+        const glyphs = this.getCatalogOverviewGlyphs(true);
+        let allGlyphsPlugin: GlyphFilterPlugin | null = null;
+        let encodedPlugin: GlyphFilterPlugin | null = null;
+        let unencodedPlugin: GlyphFilterPlugin | null = null;
+        const categoryByCode = new Map<string, GlyphFilterPlugin[]>();
+        const scriptByKey = new Map<string, GlyphFilterPlugin[]>();
+        for (const plugin of uncached) {
+            plugin.classifications.clear();
+            if (plugin.keyword === ALL_GLYPHS_FILTER_KEYWORD) {
+                allGlyphsPlugin = plugin;
+            } else if (plugin.keyword === 'com.context.encoded') {
+                encodedPlugin = plugin;
+            } else if (plugin.keyword === 'com.context.unencoded') {
+                unencodedPlugin = plugin;
+            } else if (plugin.unicodeCategories !== undefined) {
+                for (const code of plugin.unicodeCategories) {
+                    let list = categoryByCode.get(code);
+                    if (!list) {
+                        list = [];
+                        categoryByCode.set(code, list);
+                    }
+                    list.push(plugin);
+                }
+            } else if (plugin.unicodeScripts !== undefined) {
+                for (const key of plugin.unicodeScripts) {
+                    let list = scriptByKey.get(key);
+                    if (!list) {
+                        list = [];
+                        scriptByKey.set(key, list);
+                    }
+                    list.push(plugin);
+                }
+            }
+        }
+        const checkCategories = categoryByCode.size > 0;
+        const checkScripts = scriptByKey.size > 0;
+        const emptyClassification: GlyphClassification = { groups: [] };
+        const matchedScripts = new Set<GlyphFilterPlugin>();
+        for (const glyph of glyphs) {
+            const name = glyph.name;
+            if (!name) continue;
+            if (allGlyphsPlugin) {
+                allGlyphsPlugin.classifications.set(name, emptyClassification);
+            }
+            if (encodedPlugin || unencodedPlugin) {
+                const codepoints = (glyph as { codepoints?: readonly number[] })
+                    .codepoints;
+                if (Array.isArray(codepoints) && codepoints.length > 0) {
+                    if (encodedPlugin) {
+                        const groups = classifyEncodedGlyph({ codepoints });
+                        if (groups) {
+                            encodedPlugin.classifications.set(name, { groups });
+                        }
+                    }
+                } else if (unencodedPlugin) {
+                    unencodedPlugin.classifications.set(
+                        name,
+                        emptyClassification
+                    );
+                }
+            }
+            if (checkCategories) {
+                const category = this.unicodeCategoryOf(glyph);
+                const matching = categoryByCode.get(category);
+                if (matching) {
+                    for (const plugin of matching) {
+                        plugin.classifications.set(name, emptyClassification);
+                    }
+                }
+            }
+            if (checkScripts) {
+                const { scripts, own } = this.unicodeScriptsOf(glyph);
+                matchedScripts.clear();
+                for (const script of scripts) {
+                    const matching = scriptByKey.get(script);
+                    if (!matching) continue;
+                    for (const plugin of matching) {
+                        if (matchedScripts.has(plugin)) continue;
+                        matchedScripts.add(plugin);
+                        plugin.classifications.set(name, {
+                            groups: [],
+                            own: plugin.unicodeScripts!.has(own)
+                        });
+                    }
+                }
+            }
+        }
+        for (const plugin of uncached) {
+            plugin.glyphCount = plugin.classifications.size;
+            plugin.hasError = false;
+            plugin.hasNoFilterFunction = false;
+            plugin.lastResults = undefined;
+            plugin.groups = {};
+            this.stampFilterCache(plugin);
+        }
+        this.batchUpdatePluginCounts(uncached);
     }
     private async applyCommittedChanges(
         plugin: GlyphFilterPlugin,
@@ -2729,24 +3035,41 @@ export class GlyphOverviewFilterManager {
         categories: Map<string, string>;
         scripts: Map<string, GlyphScripts>;
         catalogCodepoints: Map<string, number[]>;
+        overviewRecords: ReturnType<typeof listOverviewGlyphRecords>;
+        overviewGlyphs: ReadonlyArray<{ name: string }>;
+        hydratedCount: number;
     } | null {
         const version = this.getCurrentDataVersion();
         if (version === null) return null;
-        const key = `${this.openGeneration}:${version}:${glyphDataIndex.isReady()}`;
+        const hydratedGlyphs = window.currentFontModel?.glyphs || [];
+        const hydratedCount = hydratedGlyphs.length;
+        const key = `${this.openGeneration}:${version}:${glyphDataIndex.isReady()}:${hydratedCount}`;
         if (this.glyphDataCache?.key !== key) {
-            const catalogCodepoints = new Map<string, number[]>();
-            for (const record of listOverviewGlyphRecords({
+            const overviewRecords = listOverviewGlyphRecords({
                 fontJson: window.fontManager?.currentFont?.babelfontData,
-                hydratedGlyphs: window.currentFontModel?.glyphs || []
-            })) {
+                hydratedGlyphs
+            });
+            const catalogCodepoints = new Map<string, number[]>();
+            for (const record of overviewRecords) {
                 if (record.name && record.codepoints?.length)
                     catalogCodepoints.set(record.name, record.codepoints);
             }
+            const hydratedByName = new Map<string, { name: string }>();
+            for (const glyph of hydratedGlyphs) {
+                if (typeof glyph?.name === 'string' && glyph.name)
+                    hydratedByName.set(glyph.name, glyph);
+            }
+            const overviewGlyphs = overviewRecords.map(
+                (record) => hydratedByName.get(record.name) ?? record
+            );
             this.glyphDataCache = {
                 key,
                 categories: new Map(),
                 scripts: new Map(),
-                catalogCodepoints
+                catalogCodepoints,
+                overviewRecords,
+                overviewGlyphs,
+                hydratedCount
             };
         }
         return this.glyphDataCache;
@@ -2862,18 +3185,6 @@ export class GlyphOverviewFilterManager {
         return result;
     }
     private yieldToMainThread(): Promise<void> {
-        if (
-            typeof window !== 'undefined' &&
-            typeof window.requestAnimationFrame === 'function' &&
-            typeof document !== 'undefined' &&
-            document.visibilityState === 'visible'
-        ) {
-            return new Promise((resolve) => {
-                window.requestAnimationFrame(() => {
-                    window.setTimeout(resolve, 0);
-                });
-            });
-        }
         return new Promise((resolve) => {
             window.setTimeout(resolve, 0);
         });
@@ -2982,12 +3293,32 @@ export class GlyphOverviewFilterManager {
             return;
         }
         if (plugin.keyword === 'com.context.incompatible_outlines') {
+            const batchIncompatible =
+                namedGlyphs.length > 16
+                    ? this.resolveBatchIncompatibleGlyphNames(namedGlyphs)
+                    : null;
+            if (batchIncompatible !== null) {
+                classifyBy((glyph) =>
+                    batchIncompatible.has(glyph.name) ? [] : null
+                );
+                return;
+            }
             classifyBy((glyph) =>
                 !(glyph as { isCompatible?: unknown }).isCompatible ? [] : null
             );
             return;
         }
         if (plugin.keyword === 'com.context.auto_qa_issues') {
+            const font = window.currentFontModel;
+            if (
+                font &&
+                namedGlyphs.length > 16 &&
+                typeof font.findGlyph === 'function'
+            ) {
+                const issueNames = glyphNamesWithQaIssues(font);
+                classifyBy((glyph) => (issueNames.has(glyph.name) ? [] : null));
+                return;
+            }
             classifyBy((glyph) =>
                 (glyph as { hasQaIssues?: unknown }).hasQaIssues ? [] : null
             );
@@ -3015,6 +3346,48 @@ export class GlyphOverviewFilterManager {
         }
         this.ensureFilterSource(plugin);
         const pyodide = this.getFilterPyodide();
+        const batchRunner =
+            typeof pyodide.globals.get === 'function'
+                ? pyodide.globals.get('_cp_classify_filter_batch')
+                : undefined;
+        if (typeof batchRunner === 'function') {
+            const names = namedGlyphs.map((glyph) => glyph.name);
+            let hasCatalogOnly = false;
+            const catalogFlags = namedGlyphs.map((glyph) => {
+                const isCatalogOnly =
+                    (glyph as { hydrated?: boolean }).hydrated === false;
+                if (isCatalogOnly) hasCatalogOnly = true;
+                return isCatalogOnly;
+            });
+            try {
+                const rawResult = batchRunner(
+                    namedGlyphs,
+                    names,
+                    hasCatalogOnly ? catalogFlags : null,
+                    plugin.isUserFilter
+                        ? plugin.sourceNamespace
+                        : plugin.instance,
+                    plugin.isUserFilter === true,
+                    hasCatalogOnly
+                        ? (g: { name: string; codepoints?: number[] }) =>
+                              this.resolveGlyphDataForFilter(g)
+                        : null
+                );
+                const converted = this.toJsObject(rawResult);
+                for (const [glyphName, classification] of Object.entries(
+                    converted
+                )) {
+                    this.applyGlyphClassification(
+                        plugin,
+                        glyphName,
+                        classification
+                    );
+                }
+            } finally {
+                (batchRunner as { destroy?: () => void }).destroy?.();
+            }
+            return;
+        }
         pyodide.globals.set('__glyph_filter_glyphs', namedGlyphs);
         pyodide.globals.set(
             '__glyph_filter_is_user',
@@ -3288,6 +3661,24 @@ export class GlyphOverviewFilterManager {
         // Note: invalid colors result in empty string
         return tempEl.style.color !== '';
     }
+    private applyCountBadgeToElement(
+        item: Element,
+        plugin: GlyphFilterPlugin
+    ): void {
+        const count = item.querySelector('.glyph-filter-item-count');
+        if (!count) return;
+        if (plugin.hasError) {
+            count.innerHTML =
+                '<span class="material-symbols-outlined glyph-filter-error-icon">warning</span>';
+            count.classList.add('has-error');
+        } else if (plugin.hasNoFilterFunction) {
+            count.textContent = '—';
+            count.classList.remove('has-error');
+        } else {
+            count.textContent = String(plugin.glyphCount ?? '—');
+            count.classList.remove('has-error');
+        }
+    }
     /**
      * Update the glyph count display for a plugin
      */
@@ -3297,21 +3688,34 @@ export class GlyphOverviewFilterManager {
             `.glyph-filter-item[data-plugin-keyword="${plugin.keyword}"]`
         );
         if (!item) return;
-        const count = item.querySelector('.glyph-filter-item-count');
-        if (count) {
-            if (plugin.hasError) {
-                count.innerHTML =
-                    '<span class="material-symbols-outlined glyph-filter-error-icon">warning</span>';
-                count.classList.add('has-error');
-            } else if (plugin.hasNoFilterFunction) {
-                count.textContent = '—';
-                count.classList.remove('has-error');
-            } else {
-                count.textContent = String(plugin.glyphCount ?? '—');
-                count.classList.remove('has-error');
-            }
-        }
+        this.applyCountBadgeToElement(item, plugin);
         if (plugin.hideWhenEmpty) this.updateEmptyFilterVisibility(plugin);
+    }
+    /**
+     * Update sidebar count badges for many plugins in a single DOM sweep
+     * followed by one visibility pass (avoids O(N^2) DOM scans across the
+     * 174 writing-script filters).
+     */
+    private batchUpdatePluginCounts(
+        plugins: readonly GlyphFilterPlugin[]
+    ): void {
+        if (!this.sidebarContainer || plugins.length === 0) return;
+        const itemByKeyword = new Map<string, HTMLElement>();
+        this.sidebarContainer
+            .querySelectorAll<HTMLElement>(
+                '.glyph-filter-item[data-plugin-keyword]'
+            )
+            .forEach((item) => {
+                const kw = item.dataset.pluginKeyword;
+                if (kw) itemByKeyword.set(kw, item);
+            });
+        let anyHideWhenEmpty = false;
+        for (const plugin of plugins) {
+            const item = itemByKeyword.get(plugin.keyword);
+            if (item) this.applyCountBadgeToElement(item, plugin);
+            if (plugin.hideWhenEmpty) anyHideWhenEmpty = true;
+        }
+        if (anyHideWhenEmpty) this.updateEmptyFilterVisibility();
     }
     /**
      * Update the group legend section based on filter results
@@ -3484,10 +3888,15 @@ export class GlyphOverviewFilterManager {
         this.pluginRefreshInFlight = true;
         let deferredToBackground = false;
         try {
+            const invalidated: GlyphFilterPlugin[] = [];
             for (const plugin of this.getAllLoadedPlugins()) {
-                if (!this.canUseCachedFilterResults(plugin))
-                    this.invalidatePluginCache(plugin);
+                if (!this.canUseCachedFilterResults(plugin)) {
+                    this.invalidatePluginCache(plugin, false);
+                    invalidated.push(plugin);
+                }
             }
+            if (invalidated.length > 0)
+                this.batchUpdatePluginCounts(invalidated);
             for (const active of [...this.activeFilters]) {
                 if (generation !== this.openGeneration) return;
                 if (this.canUseCachedFilterResults(active))
@@ -3495,12 +3904,25 @@ export class GlyphOverviewFilterManager {
                 else await this.runFilter(active);
             }
             if (generation !== this.openGeneration) return;
+            // Populate all catalog-only built-in filter counts (Encoding,
+            // Categories, Writing Scripts) in a single ~5ms pass right away so
+            // the sidebar is immediately populated without waiting on a timer.
+            const nonActiveCatalogPlugins = this.getAllLoadedPlugins().filter(
+                (plugin) =>
+                    !this.isActive(plugin) &&
+                    this.isCatalogOnlyBuiltinPlugin(plugin)
+            );
+            if (nonActiveCatalogPlugins.length > 0) {
+                await this.rebuildCatalogBuiltinFilterCaches(
+                    nonActiveCatalogPlugins,
+                    generation
+                );
+            }
+            if (generation !== this.openGeneration) return;
             if (options.deferCounts) {
-                // Truly defer non-active filter badge counts until after the
-                // overview settles, scrolls the active glyph into view, and
-                // paints visible outlines (otherwise a short timer fires
-                // inside overview.postMutationSettle and stalls initial scroll
-                // for 2–3 seconds while non-active Python filters run).
+                // Defer the remaining non-catalog filters (outline
+                // compatibility, Auto QA, and Python filters) until after the
+                // browser paints the initial frame.
                 this.deferredCountRefreshScheduled = true;
                 deferredToBackground = true;
                 window.setTimeout(() => {
@@ -3519,7 +3941,7 @@ export class GlyphOverviewFilterManager {
                             this.finishOpenRecount(generation);
                         }
                     });
-                }, 600);
+                }, 0);
                 return;
             }
             await this.refreshNonActivePluginCounts(
@@ -3546,11 +3968,29 @@ export class GlyphOverviewFilterManager {
             this.scheduleRefreshRetry();
             return;
         }
-        // Run all built-in plugins and user filters to update counts
-        let sliceStart = performance.now();
-        for (const plugin of this.getAllLoadedPlugins()) {
+        const allPlugins = this.getAllLoadedPlugins();
+        const nonActiveCatalogPlugins = allPlugins.filter(
+            (plugin) =>
+                !this.isActive(plugin) &&
+                this.isCatalogOnlyBuiltinPlugin(plugin)
+        );
+        if (nonActiveCatalogPlugins.length > 0) {
+            await this.rebuildCatalogBuiltinFilterCaches(
+                nonActiveCatalogPlugins,
+                generation
+            );
             if (generation !== this.openGeneration) return;
-            if (this.isActive(plugin)) continue;
+        }
+        // Run remaining built-in plugins (compatibility, Auto QA) and Python
+        // plugins/user filters to update counts.
+        let sliceStart = performance.now();
+        for (const plugin of allPlugins) {
+            if (generation !== this.openGeneration) return;
+            if (
+                this.isActive(plugin) ||
+                this.isCatalogOnlyBuiltinPlugin(plugin)
+            )
+                continue;
             await this.runPluginForCount(
                 plugin,
                 snapshotJson,

@@ -572,7 +572,18 @@ class DrawingSelectionProxy(MutableSequence):
 
 
 class ModelObjectProxy:
-    def __init__(self, js_obj): object.__setattr__(self, '_js_obj', js_obj)
+    def __init__(self, js_obj, _cls=None):
+        object.__setattr__(self, '_js_obj', js_obj)
+        if _cls is not None:
+            object.__setattr__(self, '_cls', _cls)
+
+    def _get_cls(self):
+        cls = self.__dict__.get('_cls')
+        if cls is None:
+            cls = _infer_model_class_name(self._js_obj)
+            object.__setattr__(self, '_cls', cls)
+        return cls
+
     def __enter__(self): return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -583,7 +594,7 @@ class ModelObjectProxy:
         return False
 
     def __getattr__(self, name):
-        cls = _infer_model_class_name(self._js_obj)
+        cls = self._get_cls()
         if cls == 'Drawing' and name == 'selection': return DrawingSelectionProxy(self._js_obj)
         if cls == 'Font' and name == 'glyphs': return GlyphListProxy(getattr(self._js_obj, 'glyphs'), self._js_obj)
         del_method = _DELETABLE_LIST_ATTRS.get((cls, name))
@@ -600,6 +611,8 @@ class ModelObjectProxy:
             drawings = _wrap_js_value(getattr(self._js_obj, 'drawings', None), 'Glyph', 'drawings')
             return [a for d in (drawings or []) for a in (getattr(d, 'anchors', None) or [])]
         raw = getattr(self._js_obj, name)
+        if raw is None or type(raw) in (str, int, float, bool):
+            return raw
         if _is_js_function(raw):
             def method(*args, **kwargs):
                 if kwargs: raise TypeError('Keyword arguments are not supported')
@@ -608,7 +621,7 @@ class ModelObjectProxy:
         return _wrap_js_value(raw, cls, name)
 
     def __setattr__(self, name, value):
-        cls = _infer_model_class_name(self._js_obj)
+        cls = self._get_cls()
         if cls == 'Drawing' and name == 'selection':
             setattr(self._js_obj, name, _unwrap_drawing_selection_value(value))
             return
@@ -620,7 +633,7 @@ class ModelObjectProxy:
         setattr(self._js_obj, name, _unwrap_py_value(value))
 
     def _identity_key(self):
-        cls = _infer_model_class_name(self._js_obj)
+        cls = self._get_cls()
         if cls == 'Font': return ('Font', id(self._js_obj))
         if cls == 'Glyph': return ('Glyph', str(getattr(self._js_obj, 'name', '')))
         if cls in ('Station', 'Instance', 'Drawing'): return (cls, str(getattr(self._js_obj, 'id', '')))
@@ -636,22 +649,22 @@ class ModelObjectProxy:
     def __hash__(self): return hash(self._identity_key())
 
     def __len__(self):
-        cls = _infer_model_class_name(self._js_obj)
+        cls = self._get_cls()
         if cls == 'Path': return len(self.nodes)
         raise TypeError(f"object of type '{cls}' has no len()")
 
     def __iter__(self):
-        cls = _infer_model_class_name(self._js_obj)
+        cls = self._get_cls()
         if cls == 'Path': return iter(self.nodes)
         raise TypeError(f"'{cls}' object is not iterable")
 
     def __contains__(self, item):
-        cls = _infer_model_class_name(self._js_obj)
+        cls = self._get_cls()
         if cls == 'Path': return item in self.nodes
         raise TypeError(f"argument of type '{cls}' is not iterable")
 
     def __getitem__(self, key):
-        cls = _infer_model_class_name(self._js_obj)
+        cls = self._get_cls()
         if cls == 'Path' and isinstance(key, (int, slice)): return self.nodes[key]
         if cls == 'Drawing' and key == 'selection': return DrawingSelectionProxy(self._js_obj)
         return _wrap_js_value(_js_get(self._js_obj, key), cls, key if isinstance(key, str) else None)
@@ -675,14 +688,80 @@ def _cp_get_host_object():
     return js.window if hasattr(js, 'window') and type(js.window) is not pyodide.ffi.JsNull else js.self
 
 
+class _FilterGlyphProxy(ModelObjectProxy):
+    """Fast glyph proxy for overview filters: caches `name` as a native Python
+    `str` and `_cls = 'Glyph'` to avoid repeated JS FFI lookups. For unhydrated
+    sparse catalog records (`catalog_only=True`), serves `name`, `codepoints`,
+    and `glyphData` directly and raises `__CP_FILTER_NEEDS_HYDRATION__` if the
+    filter touches any other attribute (triggering on-demand full hydration)."""
+
+    def __init__(self, js_obj, name, catalog_only=False, resolve_glyph_data=None):
+        object.__setattr__(self, '_js_obj', js_obj)
+        object.__setattr__(self, '_cls', 'Glyph')
+        object.__setattr__(self, 'name', name)
+        object.__setattr__(self, '_catalog_only', catalog_only)
+        object.__setattr__(self, '_resolve_glyph_data', resolve_glyph_data)
+
+    def __getattr__(self, name):
+        if self.__dict__.get('_catalog_only'):
+            if name == 'codepoints':
+                raw_cp = getattr(self._js_obj, 'codepoints', None)
+                if raw_cp is None or _is_js_null_or_undefined(raw_cp):
+                    val = []
+                elif hasattr(raw_cp, 'to_py'):
+                    val = list(raw_cp.to_py())
+                else:
+                    val = list(raw_cp)
+                object.__setattr__(self, 'codepoints', val)
+                return val
+            if name == 'glyphData':
+                resolver = self.__dict__.get('_resolve_glyph_data')
+                raw_gd = resolver(self._js_obj) if callable(resolver) else getattr(self._js_obj, 'glyphData', None)
+                val = None if (raw_gd is None or _is_js_null_or_undefined(raw_gd)) else _wrap_js_value(raw_gd, 'Glyph', 'glyphData')
+                object.__setattr__(self, 'glyphData', val)
+                return val
+            raise RuntimeError('__CP_FILTER_NEEDS_HYDRATION__')
+        return ModelObjectProxy.__getattr__(self, name)
+
+
 def _cp_classify_filter_glyphs(glyphs, classify_fn):
     if not callable(classify_fn): raise ValueError('Missing classify_glyph(glyph).')
     results = {}
     for glyph in glyphs:
-        wrapped = _as_model_proxy(glyph)
-        name = getattr(wrapped, 'name', None)
-        if not name: continue
-        results[str(name)] = classify_fn(wrapped)
+        if isinstance(glyph, ModelObjectProxy) or _is_unified_model_obj(glyph):
+            wrapped = glyph
+            name = getattr(wrapped, 'name', None)
+            if not name: continue
+            name = str(name)
+        else:
+            raw_name = getattr(glyph, 'name', None)
+            if not raw_name or _is_js_null_or_undefined(raw_name): continue
+            name = str(raw_name)
+            wrapped = _FilterGlyphProxy(glyph, name)
+        results[name] = classify_fn(wrapped)
+    return results
+
+
+def _cp_classify_filter_batch(glyphs, names, catalog_flags, target, is_user, resolve_glyph_data=None):
+    if is_user:
+        ns = globals().get(target)
+        classify_fn = ns.get('classify_glyph') if isinstance(ns, dict) else None
+    else:
+        classify_fn = getattr(target, 'classify_glyph', None)
+    if not callable(classify_fn):
+        raise ValueError('Missing classify_glyph(glyph).')
+    results = {}
+    has_flags = catalog_flags is not None and not _is_js_null_or_undefined(catalog_flags)
+    if resolve_glyph_data is not None and _is_js_null_or_undefined(resolve_glyph_data):
+        resolve_glyph_data = None
+    n = len(names)
+    for i in range(n):
+        name = names[i]
+        if not name:
+            continue
+        catalog_only = bool(catalog_flags[i]) if has_flags else False
+        wrapped = _FilterGlyphProxy(glyphs[i], name, catalog_only=catalog_only, resolve_glyph_data=resolve_glyph_data)
+        results[name] = classify_fn(wrapped)
     return results
 
 

@@ -1,3 +1,5 @@
+import { snapshotRustDocProxy } from '../rust-doc-store';
+
 function generateStableId(): string {
     if (
         typeof crypto !== 'undefined' &&
@@ -568,18 +570,20 @@ export function catalogFromCoreJson(
     coreJson: Record<string, unknown>
 ): CloudOwnedFontData | null {
     const topCatalog = catalogEntriesFromUnknown(
-        coreJson[CORE_GLYPH_CATALOG_KEY]
-    );
-    const topIndex = codepointIndexFromUnknown(
-        coreJson[CORE_CODEPOINT_INDEX_KEY]
+        snapshotRustDocProxy(coreJson[CORE_GLYPH_CATALOG_KEY])
     );
     if (topCatalog) {
+        const topIndex = codepointIndexFromUnknown(
+            snapshotRustDocProxy(coreJson[CORE_CODEPOINT_INDEX_KEY])
+        );
         return {
             glyphCatalog: topCatalog,
             codepointIndex: topIndex
         };
     }
-    const formatSpecific = asRecord(coreJson.format_specific);
+    const formatSpecific = asRecord(
+        snapshotRustDocProxy(coreJson.format_specific)
+    );
     const nestedOwned = asRecord(formatSpecific?.[CLOUD_PLUGIN_OWNED_KEY]);
     const nestedCatalog = catalogEntriesFromUnknown(nestedOwned?.glyphCatalog);
     if (!nestedCatalog) {
@@ -589,6 +593,23 @@ export function catalogFromCoreJson(
         glyphCatalog: nestedCatalog,
         codepointIndex: codepointIndexFromUnknown(nestedOwned?.codepointIndex)
     };
+}
+
+/** Read only the live glyphCatalog entries (skipping codepointIndex). */
+function catalogEntriesFromCoreJson(
+    coreJson: Record<string, unknown>
+): Record<string, GlyphCatalogEntry> | null {
+    const topCatalog = catalogEntriesFromUnknown(
+        snapshotRustDocProxy(coreJson[CORE_GLYPH_CATALOG_KEY])
+    );
+    if (topCatalog) {
+        return topCatalog;
+    }
+    const formatSpecific = asRecord(
+        snapshotRustDocProxy(coreJson.format_specific)
+    );
+    const nestedOwned = asRecord(formatSpecific?.[CLOUD_PLUGIN_OWNED_KEY]);
+    return catalogEntriesFromUnknown(nestedOwned?.glyphCatalog);
 }
 
 export function stripOwnedFontData<T>(fontJson: T): T {
@@ -753,10 +774,10 @@ export function listOverviewGlyphRecords(options: {
             }
         }
     }
-    const owned = options.fontJson
-        ? catalogFromCoreJson(options.fontJson)
+    const glyphCatalog = options.fontJson
+        ? catalogEntriesFromCoreJson(options.fontJson)
         : null;
-    if (!owned) {
+    if (!glyphCatalog) {
         if (hydratedByName.size > 0) {
             return [...hydratedByName.entries()].map(([name, glyph]) => ({
                 id: name,
@@ -775,13 +796,12 @@ export function listOverviewGlyphRecords(options: {
         }));
     }
 
-    const liveEntries = Object.values(owned.glyphCatalog).filter(
+    const liveEntries = Object.values(glyphCatalog).filter(
         (entry) => entry.glyphId && entry.deleted !== true && entry.name
     );
     const byName = new Map(liveEntries.map((entry) => [entry.name, entry]));
-    const order = Array.isArray(options.fontJson?.glyphOrder)
-        ? options.fontJson.glyphOrder.map(String)
-        : [];
+    const rawOrder = snapshotRustDocProxy(options.fontJson?.glyphOrder);
+    const order = Array.isArray(rawOrder) ? rawOrder.map(String) : [];
     const seen = new Set<string>();
     const records: OverviewGlyphRecord[] = [];
     const pushEntry = (entry: GlyphCatalogEntry) => {

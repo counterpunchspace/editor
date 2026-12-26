@@ -15,6 +15,8 @@ export const RUST_DOC_PATH = Symbol.for('counterpunch.rustDocPath');
 const proxyLifetimeRetainer = new WeakMap<object, object>();
 
 export type RustDocBackend = typeof webWasm & {
+    doc_batch_outline_compatibility_summary?(handle: number): string;
+    doc_wrong_contour_direction_glyph_names?(handle: number): string;
     doc_meta_revision?(handle: number): number;
     doc_array_splice_discard?(
         handle: number,
@@ -1530,6 +1532,45 @@ export function runRustOutlineCompatibility(
             referenceDrawingId: parsed.reference_drawing_id ?? undefined,
             incompatibleDrawingIds: parsed.incompatible_drawing_ids
         };
+    } catch {
+        return null;
+    }
+}
+
+export function runRustBatchOutlineCompatibilitySummary(handle: number): {
+    incompatibleGlyphNames: string[];
+    subtractionGlyphNames: string[];
+} | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_batch_outline_compatibility_summary !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_batch_outline_compatibility_summary(handle);
+        if (!raw || raw === 'null') return null;
+        const parsed = JSON.parse(raw) as {
+            incompatible_glyph_names: string[];
+            subtraction_glyph_names: string[];
+        };
+        return {
+            incompatibleGlyphNames: parsed.incompatible_glyph_names ?? [],
+            subtractionGlyphNames: parsed.subtraction_glyph_names ?? []
+        };
+    } catch {
+        return null;
+    }
+}
+
+export function runRustWrongContourDirectionGlyphs(
+    handle: number
+): string[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_wrong_contour_direction_glyph_names !== 'function')
+        return null;
+    try {
+        const raw = backend.doc_wrong_contour_direction_glyph_names(handle);
+        if (!raw || raw === 'null') return null;
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? (parsed as string[]) : null;
     } catch {
         return null;
     }

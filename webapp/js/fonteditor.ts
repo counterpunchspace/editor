@@ -295,7 +295,7 @@ export function ensurePyodideReady(): Promise<unknown> {
                 'python.loadFonteditorModule'
             );
             const fonteditorModule = await fetch(
-                './py/fonteditor.py?rev=glyph-filter-batch-1'
+                './py/fonteditor.py?rev=glyph-filter-batch-3'
             );
             const fonteditorCode = await fonteditorModule.text();
             await runHostPythonAsync(fonteditorCode);

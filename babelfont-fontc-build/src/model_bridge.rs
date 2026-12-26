@@ -3903,6 +3903,24 @@ pub fn doc_calculate_outline_compatibility(
     })
 }
 
+/// Batch outline-compatibility summary for every glyph in the document in one Rust pass.
+#[wasm_bindgen]
+pub fn doc_batch_outline_compatibility_summary(handle: u32) -> Result<String, JsValue> {
+    with_doc_read_layer_result(handle, || "null".to_string(), |layer| {
+        let res = counterpunch_core::preflight::batch_outline_compatibility_summary(layer);
+        serde_json::to_string(&res).map_err(err_to_js)
+    })
+}
+
+/// Return all glyph names with at least one wrong-direction closed contour in one Rust pass.
+#[wasm_bindgen]
+pub fn doc_wrong_contour_direction_glyph_names(handle: u32) -> Result<String, JsValue> {
+    with_doc_read_layer_result(handle, || "null".to_string(), |layer| {
+        let res = counterpunch_core::preflight::wrong_contour_direction_glyph_names(layer);
+        serde_json::to_string(&res).map_err(err_to_js)
+    })
+}
+
 /// Preflight glyph deletions directly in Rust (`counterpunch_core::preflight`).
 #[wasm_bindgen]
 pub fn doc_preflight_delete_glyphs(
