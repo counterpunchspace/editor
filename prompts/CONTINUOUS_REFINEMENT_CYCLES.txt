@@ -81,7 +81,7 @@ So the user can work normally on `main` across `editor/`, `website/`, and `colla
 
 ### Fresh Start & Cycle 1 Kickoff
 
-- **Fresh bug ledger:** Start a brand-new `scratch/fix-ledger.md` in this conversation’s scratch directory (do **not** carry over the pre-rewrite JS-era ledger). Seed its header with the **Non-Negotiable Invariants** below and start fresh ID counters (`CT-1`, `PM-1`, `CW-1`, `FH-1`).
+- **Fresh bug ledger:** Start a brand-new `/Users/yanone/Code/Counterpunch/fix-ledger.md` at the workspace root (do **not** carry over the pre-rewrite JS-era ledger). Seed its header with the **Non-Negotiable Invariants** below and start fresh ID counters (`CT-1`, `PM-1`, `CW-1`, `FH-1`).
 - **Fresh chart & cycle counter:** Start a fresh `cycle-history-chart.html` at **Cycle 1** with seeds `1001`–`1004` (advance by `+1000` per cycle: `2001`–`2004` for Cycle 2, etc.).
 - **Cycle 1 calibration & reconnect spot-check:** Before running the first `4 × 375` sweep, run a `--steps 1` smoke (`1000`) to verify the unified `yrs` / `counterpunch-core` build end-to-end (including `counterpunch-py`), and spot-check prior `seed 14003` (`4008` `room-token-expired` reconnect on `catalog:0`/`catalog:2` causing a clock gap on swap-undo) once to confirm whether the unified `yrs` rewrite resolved it.
 
@@ -92,7 +92,7 @@ So the user can work normally on `main` across `editor/`, `website/`, and `colla
 Use native subagents (never `/swarm` unless the user explicitly invokes it) with reactive wakeups (never poll in a loop; use `schedule` with `TimerCondition` for watchdogs so timers cancel immediately on completion or failure):
 
 1. **Coordinator (you):** Orchestrates cycles, triages failures, updates `cycle-history-chart.html`, prints the Scoreboard after every completed cycle, and enforces all invariants and stopping-gate rules.
-2. **`fix-ledger` (persistent `self` subagent — never kill):** Maintains `scratch/fix-ledger.md` across cycles, records every commit SHA and ID (`CT-*` Collab/Sync/`yrs`/`counterpunch-py`, `PM-*` App/UI/OutlineEditor/Undo/Perf, `CW-*` Compile/Rust-Core/WASM/`harfrust`/`RustDocStore`, `FH-*` Fuzz/Harness), and prevents flip-flops against prior invariants.
+2. **`fix-ledger` (persistent `self` subagent — never kill):** Maintains `/Users/yanone/Code/Counterpunch/fix-ledger.md` across cycles, records every commit SHA and ID (`CT-*` Collab/Sync/`yrs`/`counterpunch-py`, `PM-*` App/UI/OutlineEditor/Undo/Perf, `CW-*` Compile/Rust-Core/WASM/`harfrust`/`RustDocStore`, `FH-*` Fuzz/Harness), and prevents flip-flops against prior invariants.
 3. **`verifier` (persistent `self` subagent — never kill):** Runs `--build-only` (when needed), `--steps 1` smoke (when needed), and **`4 × 375`-step fuzzing with adaptive 2-wide concurrency**. Reports per-seed wall time, `s/step`, edit counts, memory/swap telemetry, and immediate failure logs/paths.
 4. **Fresh Read-Only Auditors per Cycle (`research` subagents — strictly read-only, never edit/build/commit):**
    - **`Collab Auditor` (`CT-*`):** Audits `webapp/js/rust-yrs.ts`, `cloud-adapter*.ts`, `cloud-live-session.ts`, `cloud-durable-wal*.ts`, `filesystem-plugins/plugins/cloud-plugin*.ts`, `window-sync.ts`, `patch-sync-engine.ts`, `ydoc-integrity.ts`, `counterpunch-core/src/` (`ydoc.rs`, `ydoc_path.rs`, `session.rs`, `yrs` shard encoding & sync), and `counterpunch-py/` bidirectional `yrs` cloud sync.
