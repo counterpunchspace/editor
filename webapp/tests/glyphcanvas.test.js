@@ -6644,6 +6644,228 @@ describe('GlyphCanvas property panel metrics edits', () => {
             'requestRepaintAfterCompile',
             'markLiveOutlinePreviewPresented'
         ]);
+        expect(
+            canvas.outlineEditor.applyPendingLiveOutlineAdvanceSync
+        ).toHaveBeenCalledWith(100);
+    });
+
+    test('deferred outline advance sync is revision-scoped so lagging previews never steal newer deltas', () => {
+        const appliedDeltas = [];
+        canvas.textRunEditor.computePrecedingAdvanceDelta = jest.fn(
+            (advances) => {
+                const intrinsic =
+                    canvas.textRunEditor.intrinsicGlyphAdvances.get('h');
+                return Number.isFinite(advances.h) ? advances.h - intrinsic : 0;
+            }
+        );
+        canvas.textRunEditor.intrinsicGlyphAdvances = new Map([['h', 576]]);
+        canvas.textRunEditor.refreshGlyphAdvanceDeltasLive = jest.fn(
+            (deltas) => {
+                appliedDeltas.push({ ...deltas });
+                if (typeof deltas.h === 'number') {
+                    canvas.textRunEditor.intrinsicGlyphAdvances.set(
+                        'h',
+                        canvas.textRunEditor.intrinsicGlyphAdvances.get('h') +
+                            deltas.h
+                    );
+                }
+                return true;
+            }
+        );
+        canvas.viewportManager.scale = 1;
+        canvas.viewportManager.panX = 100;
+
+        const oe = canvas.outlineEditor;
+        oe.clearPendingLiveOutlineAdvanceSync();
+
+        // Two revisions in flight: rev 101 (-12) and rev 102 (-109).
+        oe.queuePendingLiveOutlineAdvanceSync({
+            targetRevision: 101,
+            glyphName: 'l',
+            glyphAdvanceDeltas: { h: -12 },
+            editedSide: null,
+            previousWidth: 225,
+            nextWidth: 225,
+            rightEdgeAnchorScreen: null
+        });
+        oe.queuePendingLiveOutlineAdvanceSync({
+            targetRevision: 102,
+            glyphName: 'l',
+            glyphAdvanceDeltas: { h: -109 },
+            editedSide: null,
+            previousWidth: 225,
+            nextWidth: 225,
+            rightEdgeAnchorScreen: null
+        });
+
+        // A stale compile (rev 100) must not consume either queued revision.
+        expect(oe.applyPendingLiveOutlineAdvanceSync(100)).toBe(false);
+        expect(appliedDeltas).toEqual([]);
+        expect(canvas.viewportManager.panX).toBe(100);
+
+        // Rev 101 applies only its own -12 delta and leaves rev 102 queued.
+        expect(oe.applyPendingLiveOutlineAdvanceSync(101)).toBe(true);
+        expect(appliedDeltas).toEqual([{ h: -12 }]);
+        expect(canvas.viewportManager.panX).toBe(112);
+
+        // Rev 102 applies its -109 delta and drains the queue to null.
+        expect(oe.applyPendingLiveOutlineAdvanceSync(102)).toBe(true);
+        expect(appliedDeltas).toEqual([{ h: -12 }, { h: -109 }]);
+        expect(canvas.viewportManager.panX).toBe(221);
+        expect(oe._pendingLiveOutlineAdvanceSync).toBeNull();
+
+        // If an intermediate revision is dropped/coalesced, the newer revision
+        // merges all deltas up to its revision atomically.
+        oe.queuePendingLiveOutlineAdvanceSync({
+            targetRevision: 103,
+            glyphName: 'l',
+            glyphAdvanceDeltas: { h: -10 },
+            editedSide: null,
+            previousWidth: 225,
+            nextWidth: 225,
+            rightEdgeAnchorScreen: null
+        });
+        oe.queuePendingLiveOutlineAdvanceSync({
+            targetRevision: 104,
+            glyphName: 'l',
+            glyphAdvanceDeltas: { h: -15 },
+            editedSide: null,
+            previousWidth: 225,
+            nextWidth: 225,
+            rightEdgeAnchorScreen: null
+        });
+        expect(oe.applyPendingLiveOutlineAdvanceSync(104)).toBe(true);
+        expect(appliedDeltas[2]).toEqual({ h: -25 });
+        expect(canvas.viewportManager.panX).toBe(246);
+        expect(oe._pendingLiveOutlineAdvanceSync).toBeNull();
+    });
+
+    test('deferred outline advance sync reads exact compiled advances from swapped hbFont when available', () => {
+        const appliedDeltas = [];
+        let compiledHAdvance = 576;
+        canvas.textRunEditor.hbFont = {
+            glyphHAdvance: jest.fn((gid) =>
+                gid === 4 ? compiledHAdvance : 225
+            ),
+            destroy: jest.fn()
+        };
+        canvas.textRunEditor.shapedGlyphs = [
+            { g: 4, ax: 576 },
+            { g: 5, ax: 225 }
+        ];
+        canvas.textRunEditor.glyphNameBuffer = ['h', 'l'];
+        canvas.textRunEditor.intrinsicGlyphAdvances = new Map([
+            ['h', 576],
+            ['l', 225]
+        ]);
+        canvas.textRunEditor.computePrecedingAdvanceDelta = jest.fn(
+            (advances) => {
+                const intrinsic =
+                    canvas.textRunEditor.intrinsicGlyphAdvances.get('h');
+                return Number.isFinite(advances.h) ? advances.h - intrinsic : 0;
+            }
+        );
+        canvas.textRunEditor.refreshGlyphAdvanceDeltasLive = jest.fn(
+            (deltas) => {
+                appliedDeltas.push({ ...deltas });
+                if (typeof deltas.h === 'number') {
+                    canvas.textRunEditor.intrinsicGlyphAdvances.set(
+                        'h',
+                        canvas.textRunEditor.intrinsicGlyphAdvances.get('h') +
+                            deltas.h
+                    );
+                }
+                return true;
+            }
+        );
+        canvas.viewportManager.scale = 1;
+        canvas.viewportManager.panX = 100;
+
+        const oe = canvas.outlineEditor;
+        oe.clearPendingLiveOutlineAdvanceSync();
+
+        // Simulate SharedArrayBuffer overlap: rev 101 was queued with -12 and
+        // rev 102 with -109, but the worker compiling rev 101 already read the
+        // newer snapshot (advance 455 = 576 - 121).
+        oe.queuePendingLiveOutlineAdvanceSync({
+            targetRevision: 101,
+            glyphName: 'l',
+            glyphAdvanceDeltas: { h: -12 },
+            editedSide: null,
+            previousWidth: 225,
+            nextWidth: 225,
+            rightEdgeAnchorScreen: null
+        });
+        oe.queuePendingLiveOutlineAdvanceSync({
+            targetRevision: 102,
+            glyphName: 'l',
+            glyphAdvanceDeltas: { h: -109 },
+            editedSide: null,
+            previousWidth: 225,
+            nextWidth: 225,
+            rightEdgeAnchorScreen: null
+        });
+
+        compiledHAdvance = 455;
+        expect(oe.applyPendingLiveOutlineAdvanceSync(101)).toBe(true);
+        expect(appliedDeltas).toEqual([{ h: -121 }]);
+        expect(canvas.viewportManager.panX).toBe(221);
+
+        // When rev 102 lands with the same compiled advance 455, no duplicate
+        // shift is applied.
+        expect(oe.applyPendingLiveOutlineAdvanceSync(102)).toBe(false);
+        expect(appliedDeltas).toEqual([{ h: -121 }]);
+        expect(canvas.viewportManager.panX).toBe(221);
+        expect(oe._pendingLiveOutlineAdvanceSync).toBeNull();
+    });
+
+    test('live outline drag refresh keeps previously affected dependents staged across vertical/no-change frames', async () => {
+        const fontManager = require('../js/font-manager').default;
+        const oe = canvas.outlineEditor;
+        oe.resetLiveOutlineRefreshState();
+        const draggingSpy = jest
+            .spyOn(oe, 'draggingSomething', 'get')
+            .mockReturnValue(true);
+        oe.getCurrentDrawingId = jest.fn(() => 'M1');
+        const stagedBatches = [];
+        oe.stageLivePreviewTargets = jest.fn(async (targets) => {
+            stagedBatches.push(targets.map((t) => t.glyphName));
+        });
+        const currentFontSpy = jest
+            .spyOn(fontManager, 'currentFont', 'get')
+            .mockReturnValue({
+                requestRecompileWithoutDataChange: jest.fn()
+            });
+
+        try {
+            // Frame 1: l and h both changed.
+            oe.queueLiveVisibleOutlineDependentRefresh(
+                'mouse-drag-outline',
+                new Set(['l', 'h'])
+            );
+            await oe.liveDragEditFunnel.drainAndClearQueued();
+
+            // Frame 2: only l changed (e.g. vertical move or h unchanged on this tick).
+            oe.queueLiveVisibleOutlineDependentRefresh(
+                'mouse-drag-outline',
+                new Set(['l'])
+            );
+            await oe.liveDragEditFunnel.drainAndClearQueued();
+
+            expect(stagedBatches).toEqual([
+                ['l', 'h'],
+                ['l', 'h']
+            ]);
+            expect(oe._liveOutlineRefreshGlyphNames).toEqual(
+                new Set(['l', 'h'])
+            );
+
+            oe.resetLiveOutlineRefreshState();
+            expect(oe._liveOutlineRefreshGlyphNames).toEqual(new Set());
+        } finally {
+            draggingSpy.mockRestore();
+            currentFontSpy.mockRestore();
+        }
     });
 
     test('anchor-only consume keeps the text-mode caret locked', async () => {

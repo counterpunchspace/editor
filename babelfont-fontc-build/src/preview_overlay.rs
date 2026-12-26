@@ -569,6 +569,19 @@ pub(crate) fn apply_preview_layer_updates_internal(
 
     {
         let mut preview_lock = lock_unpoisoned(&PREVIEW_OVERLAY);
+        let merged_overrides = if !is_compile_filter && !next_overrides.is_empty() {
+            if let Some(existing) = preview_lock.as_ref().filter(|overlay| {
+                overlay.base_font_cache_epoch == current_epoch && !overlay.is_compile_filter
+            }) {
+                let mut merged = existing.layer_overrides.clone();
+                merged.extend(next_overrides);
+                merged
+            } else {
+                next_overrides
+            }
+        } else {
+            next_overrides
+        };
         let next_generation = preview_lock
             .as_ref()
             .filter(|overlay| overlay.base_font_cache_epoch == current_epoch)
@@ -576,7 +589,7 @@ pub(crate) fn apply_preview_layer_updates_internal(
         *preview_lock = Some(PreviewOverlay {
             base_font_cache_epoch: current_epoch,
             generation: next_generation,
-            layer_overrides: next_overrides,
+            layer_overrides: merged_overrides,
             is_compile_filter,
         });
     }

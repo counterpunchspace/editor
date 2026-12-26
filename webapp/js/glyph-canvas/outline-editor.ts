@@ -1701,14 +1701,15 @@ export class OutlineEditor {
         }
     }
     private readonly _anchorPreviewGate = new CascadePreviewGate<MouseEvent>();
-    private _pendingLiveOutlineAdvanceSync: {
+    private _pendingLiveOutlineAdvanceSync: Array<{
+        targetRevision: number;
         glyphName: string;
         glyphAdvanceDeltas: Record<string, number>;
         editedSide: SidebearingSide | null;
         previousWidth: number;
         nextWidth: number;
         rightEdgeAnchorScreen: { x: number; y: number } | null;
-    } | null = null;
+    }> | null = null;
     /** Cached per-drag check for whether the edited glyph has visible cascade dependents. */
     private _outlineDragHasCascadeDependents: boolean | null = null;
     private readonly _outlinePreviewGate = new CascadePreviewGate<MouseEvent>();
@@ -5713,6 +5714,7 @@ export class OutlineEditor {
         this._outlinePreviewGate.reset();
     }
     private queuePendingLiveOutlineAdvanceSync(entry: {
+        targetRevision?: number;
         glyphName: string;
         glyphAdvanceDeltas: Record<string, number>;
         editedSide: SidebearingSide | null;
@@ -5726,58 +5728,178 @@ export class OutlineEditor {
         const hasWidthDelta =
             Math.abs(entry.nextWidth - entry.previousWidth) > 0.01;
         if (!hasDeltas && !hasWidthDelta) return;
-        if (!this._pendingLiveOutlineAdvanceSync) {
-            this._pendingLiveOutlineAdvanceSync = {
-                glyphName: entry.glyphName,
-                glyphAdvanceDeltas: { ...entry.glyphAdvanceDeltas },
-                editedSide: entry.editedSide,
-                previousWidth: entry.previousWidth,
-                nextWidth: entry.nextWidth,
-                rightEdgeAnchorScreen: entry.rightEdgeAnchorScreen
-            };
+        const targetRevision =
+            typeof entry.targetRevision === 'number' &&
+            Number.isFinite(entry.targetRevision) &&
+            entry.targetRevision > 0
+                ? entry.targetRevision
+                : Number(fontManager.currentFont?.compileRequestVersion ?? 0) +
+                  1;
+        const normalizedEntry = {
+            targetRevision,
+            glyphName: entry.glyphName,
+            glyphAdvanceDeltas: { ...entry.glyphAdvanceDeltas },
+            editedSide: entry.editedSide,
+            previousWidth: entry.previousWidth,
+            nextWidth: entry.nextWidth,
+            rightEdgeAnchorScreen: entry.rightEdgeAnchorScreen
+        };
+        if (
+            !this._pendingLiveOutlineAdvanceSync ||
+            this._pendingLiveOutlineAdvanceSync.length === 0
+        ) {
+            this._pendingLiveOutlineAdvanceSync = [normalizedEntry];
             return;
         }
-        const merged = this._pendingLiveOutlineAdvanceSync;
-        for (const [name, delta] of Object.entries(entry.glyphAdvanceDeltas)) {
-            if (!Number.isFinite(delta)) continue;
-            const next = (merged.glyphAdvanceDeltas[name] ?? 0) + delta;
-            if (Math.abs(next) <= 0.01) delete merged.glyphAdvanceDeltas[name];
-            else merged.glyphAdvanceDeltas[name] = next;
+        const last =
+            this._pendingLiveOutlineAdvanceSync[
+                this._pendingLiveOutlineAdvanceSync.length - 1
+            ];
+        if (last.targetRevision === targetRevision) {
+            for (const [name, delta] of Object.entries(
+                entry.glyphAdvanceDeltas
+            )) {
+                if (!Number.isFinite(delta)) continue;
+                const next = (last.glyphAdvanceDeltas[name] ?? 0) + delta;
+                if (Math.abs(next) <= 0.01)
+                    delete last.glyphAdvanceDeltas[name];
+                else last.glyphAdvanceDeltas[name] = next;
+            }
+            last.nextWidth = entry.nextWidth;
+            if (entry.editedSide) last.editedSide = entry.editedSide;
+            if (
+                last.rightEdgeAnchorScreen === null &&
+                entry.rightEdgeAnchorScreen !== null
+            )
+                last.rightEdgeAnchorScreen = entry.rightEdgeAnchorScreen;
+            return;
         }
-        merged.nextWidth = entry.nextWidth;
-        if (entry.editedSide) merged.editedSide = entry.editedSide;
-        if (
-            merged.rightEdgeAnchorScreen === null &&
-            entry.rightEdgeAnchorScreen !== null
-        )
-            merged.rightEdgeAnchorScreen = entry.rightEdgeAnchorScreen;
+        this._pendingLiveOutlineAdvanceSync.push(normalizedEntry);
     }
-    applyPendingLiveOutlineAdvanceSync(): boolean {
-        const pending = this._pendingLiveOutlineAdvanceSync;
-        if (!pending) return false;
-        this._pendingLiveOutlineAdvanceSync = null;
-        const refreshed = pending.editedSide
-            ? applyLiveSidebearingVisualSync(this.glyphCanvas, {
-                  glyphName: pending.glyphName,
-                  glyphAdvanceDeltas: pending.glyphAdvanceDeltas,
-                  side: pending.editedSide,
-                  previousWidth: pending.previousWidth,
-                  nextWidth: pending.nextWidth,
-                  render: false
-              }).advancesRefreshed
-            : Object.keys(pending.glyphAdvanceDeltas).length > 0 &&
-              refreshLiveGlyphAdvancesWithSelectedGlyphAnchor(
-                  this.glyphCanvas,
-                  pending.glyphAdvanceDeltas,
-                  { render: false }
-              );
+    private collectCompiledLiveAdvanceDeltas(): Record<string, number> | null {
+        const textRunEditor = this.glyphCanvas.textRunEditor;
+        const hbFont = textRunEditor?.hbFont;
+        const shapedGlyphs = textRunEditor?.shapedGlyphs;
+        const intrinsicGlyphAdvances = textRunEditor?.intrinsicGlyphAdvances;
         if (
-            pending.editedSide === 'left' &&
-            pending.rightEdgeAnchorScreen !== null
+            !hbFont ||
+            typeof hbFont.glyphHAdvance !== 'function' ||
+            !shapedGlyphs ||
+            shapedGlyphs.length === 0 ||
+            !intrinsicGlyphAdvances
         ) {
-            this.applyAdvanceRightEdgeScreenAnchor(
-                pending.rightEdgeAnchorScreen
-            );
+            return null;
+        }
+        const deltas: Record<string, number> = {};
+        const seenGlyphNames = new Set<string>();
+        for (let i = 0; i < shapedGlyphs.length; i++) {
+            const shaped = shapedGlyphs[i];
+            const glyphName =
+                shaped.explicitGlyphName || textRunEditor.glyphNameBuffer?.[i];
+            if (!glyphName || seenGlyphNames.has(glyphName)) continue;
+            seenGlyphNames.add(glyphName);
+            const previousIntrinsic = intrinsicGlyphAdvances.get(glyphName);
+            if (
+                typeof previousIntrinsic !== 'number' ||
+                !Number.isFinite(previousIntrinsic)
+            ) {
+                continue;
+            }
+            const compiledAdvance = hbFont.glyphHAdvance(shaped.g);
+            if (
+                typeof compiledAdvance !== 'number' ||
+                !Number.isFinite(compiledAdvance)
+            ) {
+                continue;
+            }
+            const delta = compiledAdvance - previousIntrinsic;
+            if (Math.abs(delta) > 0.01) {
+                deltas[glyphName] = delta;
+            }
+        }
+        return deltas;
+    }
+    applyPendingLiveOutlineAdvanceSync(incomingRevision?: number): boolean {
+        const queue = this._pendingLiveOutlineAdvanceSync;
+        const compiledDeltas = this.collectCompiledLiveAdvanceDeltas();
+        let ready: NonNullable<typeof queue> = [];
+        if (queue && queue.length > 0) {
+            if (
+                typeof incomingRevision === 'number' &&
+                Number.isFinite(incomingRevision)
+            ) {
+                const remaining: NonNullable<typeof queue> = [];
+                for (const item of queue) {
+                    if (item.targetRevision <= incomingRevision)
+                        ready.push(item);
+                    else remaining.push(item);
+                }
+                this._pendingLiveOutlineAdvanceSync =
+                    remaining.length > 0 ? remaining : null;
+            } else {
+                ready = queue;
+                this._pendingLiveOutlineAdvanceSync = null;
+            }
+        }
+        // When the swapped HarfBuzz preview font exposes glyphHAdvance, read
+        // advance deltas directly from that exact compiled binary so panX and
+        // shaped advances always match the swapped glyf outlines—even if a
+        // SharedArrayBuffer preview write overlapped an in-flight compile.
+        let effectiveDeltas: Record<string, number>;
+        let editedSide: SidebearingSide | null = null;
+        let rightEdgeAnchorScreen: { x: number; y: number } | null = null;
+        if (compiledDeltas !== null) {
+            effectiveDeltas = compiledDeltas;
+            for (const item of ready) {
+                if (item.editedSide) editedSide = item.editedSide;
+                if (
+                    rightEdgeAnchorScreen === null &&
+                    item.rightEdgeAnchorScreen !== null
+                )
+                    rightEdgeAnchorScreen = item.rightEdgeAnchorScreen;
+            }
+        } else {
+            if (ready.length === 0) return false;
+            effectiveDeltas = {};
+            for (const item of ready) {
+                for (const [name, delta] of Object.entries(
+                    item.glyphAdvanceDeltas
+                )) {
+                    if (!Number.isFinite(delta)) continue;
+                    const next = (effectiveDeltas[name] ?? 0) + delta;
+                    if (Math.abs(next) <= 0.01) delete effectiveDeltas[name];
+                    else effectiveDeltas[name] = next;
+                }
+                if (item.editedSide) editedSide = item.editedSide;
+                if (
+                    rightEdgeAnchorScreen === null &&
+                    item.rightEdgeAnchorScreen !== null
+                )
+                    rightEdgeAnchorScreen = item.rightEdgeAnchorScreen;
+            }
+        }
+        const hasDeltas = Object.keys(effectiveDeltas).length > 0;
+        if (!hasDeltas && !editedSide) return false;
+        const first = ready[0];
+        const last = ready[ready.length - 1];
+        const refreshed =
+            editedSide && first && last
+                ? applyLiveSidebearingVisualSync(this.glyphCanvas, {
+                      glyphName: last.glyphName,
+                      glyphAdvanceDeltas: effectiveDeltas,
+                      side: editedSide,
+                      previousWidth: first.previousWidth,
+                      nextWidth: last.nextWidth,
+                      render: false
+                  }).advancesRefreshed
+                : hasDeltas &&
+                  refreshLiveGlyphAdvancesWithSelectedGlyphAnchor(
+                      this.glyphCanvas,
+                      effectiveDeltas,
+                      { render: false }
+                  );
+        if (editedSide === 'left' && rightEdgeAnchorScreen !== null) {
+            this.applyAdvanceRightEdgeScreenAnchor(rightEdgeAnchorScreen);
         }
         return refreshed;
     }
@@ -5915,7 +6037,10 @@ export class OutlineEditor {
         this.armCascadePreviewFallbackTimer(
             this._outlinePreviewGate,
             (coalesced) => {
-                this.applyPendingLiveOutlineAdvanceSync();
+                // Keep queued advance/pan sync bound to its compiled revision:
+                // applying it before the matching preview blob lands shifts
+                // panX ahead of the compiled dependent outline and makes
+                // preceding metrics-key dependents jump on screen.
                 this.glyphCanvas.render();
                 this.drainCoalescedOutlineDragEvent(coalesced);
             }
@@ -5995,10 +6120,14 @@ export class OutlineEditor {
             run: async () => {
                 const currentFont = fontManager.currentFont;
                 const currentDrawingId = this.getCurrentDrawingId();
+                // Keep `_liveOutlineRefreshGlyphNames` cumulative for the
+                // active drag session (cleared in `resetLiveOutlineRefreshState`
+                // on drag end/cancel) so a frame that only moves `l` vertically
+                // or leaves a dependent unchanged never drops previously
+                // overlaid dependents or omits them on Escape abort.
                 const glyphNames = Array.from(
                     this._liveOutlineRefreshGlyphNames
                 );
-                this._liveOutlineRefreshGlyphNames = new Set();
                 if (!currentFont || glyphNames.length === 0) return false;
                 // `applyMetricsKeysToCurrentEditedDrawing` already wrote the
                 // edited drawing + recomposed dependents into `fontModel`
@@ -6156,8 +6285,22 @@ export class OutlineEditor {
     ): Promise<boolean> {
         const currentDrawingId = this.getCurrentDrawingId();
         const fallbackGlyphName = this.getCurrentGlyphModel()?.name;
+        const pendingCommit =
+            this._keyboardPreviewCommitState.kind === 'pending'
+                ? this._keyboardPreviewCommitState.commit
+                : null;
+        if (pendingCommit) {
+            if (!pendingCommit.affectedGlyphNames) {
+                pendingCommit.affectedGlyphNames = new Set();
+            }
+            this.mergeGlyphNames(
+                pendingCommit.affectedGlyphNames,
+                affectedGlyphNames
+            );
+        }
         const previewGlyphNames = Array.from(
             new Set([
+                ...(pendingCommit?.affectedGlyphNames ?? []),
                 ...affectedGlyphNames,
                 ...(fallbackGlyphName ? [fallbackGlyphName] : [])
             ])

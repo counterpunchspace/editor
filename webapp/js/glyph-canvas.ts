@@ -13026,9 +13026,14 @@ function setupFontLoadingListener() {
                             if (isLivePreview) {
                                 // Apply deferred cascading outline advance
                                 // deltas atomically right after swapFontBlob
-                                // and before painting, so outlines and advances
-                                // never tear across frames.
-                                gc.outlineEditor.applyPendingLiveOutlineAdvanceSync();
+                                // and before painting, scoped to incomingRevision
+                                // so a lagging preview never steals deltas queued
+                                // for a newer in-flight revision.
+                                gc.outlineEditor.applyPendingLiveOutlineAdvanceSync(
+                                    Number.isFinite(incomingRevision)
+                                        ? incomingRevision
+                                        : undefined
+                                );
                             } else
                                 gc.outlineEditor.clearPendingLiveOutlineAdvanceSync();
                             gc.requestRepaintAfterCompile({

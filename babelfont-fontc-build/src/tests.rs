@@ -8871,6 +8871,46 @@ fn m12_snapshot_active_preview_overlays_isolates_lanes_and_epochs() {
 }
 
 #[test]
+fn live_preview_layer_overlay_merges_within_same_epoch_and_clears_on_empty() {
+    reset_ydoc_set();
+    let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+    store_font_from_value(font_json).expect("store_font_from_value");
+
+    let epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
+    // Frame 1 modifies both A and B (e.g. edited glyph + metrics-key dependent).
+    apply_preview_layer_overlay(
+        r#"[{"glyphName":"A","layerId":"master-1","layerData":{"width":610}},{"glyphName":"B","layerId":"master-1","layerData":{"width":420}}]"#,
+        r#"{"changedGlyphs":["A","B"]}"#,
+    )
+    .expect("stage frame 1 overlay");
+    let snap1 = snapshot_active_preview_layer_overrides(epoch);
+    assert_eq!(snap1.len(), 2);
+
+    // Frame 2 modifies only A (e.g. vertical move or dependent unchanged on this tick).
+    // B must remain overlaid at 420 rather than reverting to pre-drag FONT_CACHE.
+    apply_preview_layer_overlay(
+        r#"[{"glyphName":"A","layerId":"master-1","layerData":{"width":615}}]"#,
+        r#"{"changedGlyphs":["A"]}"#,
+    )
+    .expect("stage frame 2 overlay");
+    let snap2 = snapshot_active_preview_layer_overrides(epoch);
+    assert_eq!(snap2.len(), 2);
+    assert!(snap2
+        .iter()
+        .any(|(t, _)| t.glyph_name == "A" && t.layer_id == "master-1"));
+    assert!(snap2
+        .iter()
+        .any(|(t, _)| t.glyph_name == "B" && t.layer_id == "master-1"));
+
+    // Empty batch still clears the entire layer overlay.
+    apply_preview_layer_overlay("[]", r#"{"changedGlyphs":[]}"#)
+        .expect("clear overlay");
+    assert!(snapshot_active_preview_layer_overrides(epoch).is_empty());
+
+    reset_ydoc_set();
+}
+
+#[test]
 fn m12_patch_seeded_glyph_shards_advances_subset_cache_epoch() {
     reset_ydoc_set();
     let font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
