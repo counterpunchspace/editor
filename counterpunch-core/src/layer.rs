@@ -505,6 +505,14 @@ impl FontLayer {
         self.resolve_field(|d| d.axes.as_deref(), |b| &b.axes)
     }
 
+    pub fn axes_mut(&mut self) -> &mut Vec<Axis> {
+        if self.delta.axes.is_none() {
+            let current = self.axes().to_vec();
+            self.delta.axes = Some(current);
+        }
+        self.delta.axes.as_mut().unwrap()
+    }
+
     pub fn instances(&self) -> &[Instance] {
         self.resolve_field(|d| d.instances.as_deref(), |b| &b.instances)
     }

@@ -9,6 +9,7 @@
  */
 
 import * as webWasm from '../wasm-dist/babelfont_fontc_web';
+import type { Babelfont } from './babelfont';
 
 export const RUST_DOC_HANDLE = Symbol.for('counterpunch.rustDocHandle');
 export const RUST_DOC_PATH = Symbol.for('counterpunch.rustDocPath');
@@ -1642,6 +1643,81 @@ export function runRustPlanCounterpunchGlyphRenames(
         renames: Array<[string, string]>;
         skipped: RustSkippedGlyphRename[];
     };
+}
+
+export interface RustAddStationRequest {
+    station?: Babelfont.Master;
+    location?: Record<string, number>;
+    metricTemplateStationId?: string;
+    stationId?: string;
+    stationName?: string;
+}
+
+export interface RustAddStationResult {
+    stationId: string;
+    stationName: string;
+    axesChanged: boolean;
+    addedDrawingCount: number;
+    promotedFreeDrawingCount: number;
+    recomposedGlyphCount: number;
+    changedGlyphs: string[];
+}
+
+export interface RustRemoveStationsResult {
+    removedStationIds: string[];
+    restoredFreeDrawingCount: number;
+    removedDrawingCount: number;
+    updatedBackgroundCount: number;
+    changedGlyphs: string[];
+}
+
+export interface RustReinterpolateStationResult {
+    stationId: string;
+    reinterpolatedDrawingCount: number;
+    recomposedGlyphCount: number;
+    changedGlyphs: string[];
+}
+
+export function runRustAddStation(
+    handle: number,
+    request: RustAddStationRequest
+): RustAddStationResult | null {
+    const backend = getRustDocBackend() as Record<string, unknown>;
+    const fn = backend.doc_add_station;
+    if (typeof fn !== 'function') return null;
+    const raw = (fn as (h: number, req: string) => string)(
+        handle,
+        JSON.stringify(request)
+    );
+    if (!raw || raw === 'null') return null;
+    return JSON.parse(raw) as RustAddStationResult;
+}
+
+export function runRustRemoveStations(
+    handle: number,
+    stationIds: string[]
+): RustRemoveStationsResult | null {
+    const backend = getRustDocBackend() as Record<string, unknown>;
+    const fn = backend.doc_remove_stations;
+    if (typeof fn !== 'function') return null;
+    const raw = (fn as (h: number, ids: string) => string)(
+        handle,
+        JSON.stringify(stationIds)
+    );
+    if (!raw || raw === 'null') return null;
+    return JSON.parse(raw) as RustRemoveStationsResult;
+}
+
+export function runRustReinterpolateStation(
+    handle: number,
+    stationId: string
+): RustReinterpolateStationResult | null {
+    const backend = getRustDocBackend() as Record<string, unknown>;
+    const fn = backend.doc_reinterpolate_station;
+    if (typeof fn !== 'function') return null;
+    const raw = (fn as (h: number, id: string) => string)(handle, stationId);
+    if (!raw || raw === 'null') return null;
+    return JSON.parse(raw) as RustReinterpolateStationResult;
 }
 
 export function runRustConvertToCounterpunch(

@@ -368,6 +368,10 @@
     margin-top: 16px;
 }
 
+.fontinfo-station-location-inspect {
+    margin-right: auto;
+}
+
 .dialog-button {
     border: 1px solid var(--border-primary);
     background-color: transparent;

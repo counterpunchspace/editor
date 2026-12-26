@@ -438,6 +438,14 @@ class Station(_FontChild):
         """RTL kerning pairs keyed by `'first:second'` or `('first', 'second')`."""
         return self._kerning_proxy("kerning_rtl", self._font._backend.set_kerning_rtl_pair)
 
+    def reinterpolateDrawings(self) -> dict[str, Any]:
+        """Reinterpolate every non-background drawing belonging to this station from the remaining stations."""
+        return self._font._backend.reinterpolate_station(self._id)
+
+    def delete(self) -> dict[str, Any]:
+        """Remove this station and its drawings from the parent font."""
+        return self._font.removeStation(self._id)
+
     def _identity_key(self) -> tuple[Any, ...]:
         return (self._font._backend.identity, self._id)
 
@@ -2219,6 +2227,35 @@ class Font(_ModelBase):
         return Glyph(self, name) if name is not None else None
 
     # ── Font mutations & queries ─────────────────────────────────────────────
+
+    def addStation(
+        self,
+        location: dict[str, float] | None = None,
+        *,
+        name: str | None = None,
+        metric_template_station_id: str | None = None,
+        station_id: str | None = None,
+    ) -> Station:
+        """Add a new station at `location` with interpolated drawings and automatic composite recomposition."""
+        request: dict[str, Any] = {}
+        if location is not None:
+            request["location"] = {str(k): float(v) for k, v in location.items()}
+        if name is not None:
+            request["stationName"] = str(name)
+        if metric_template_station_id is not None:
+            request["metricTemplateStationId"] = str(metric_template_station_id)
+        if station_id is not None:
+            request["stationId"] = str(station_id)
+        res = self._backend.add_station(request)
+        return Station(self, str(res["stationId"]))
+
+    def removeStations(self, station_ids: Iterable[str]) -> dict[str, Any]:
+        """Remove one or more stations, restoring former free drawings and relinking/removing backgrounds."""
+        return self._backend.remove_stations([str(sid) for sid in station_ids])
+
+    def removeStation(self, station_id: str) -> dict[str, Any]:
+        """Remove a single station by ID."""
+        return self.removeStations([station_id])
 
     def addGlyph(self, name: str, category: str = "Base", *, codepoints: list[int] | None = None) -> Glyph:
         """Add a new glyph to the font."""

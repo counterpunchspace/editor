@@ -58,6 +58,17 @@ import {
 import { beginLoadingCursor, endLoadingCursor } from './loading-cursor';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import {
+    computeFontDiff,
+    resolveDrawingShapesOnDemand
+} from './font-diff/font-diff-model';
+import { openFontDiffPanel } from './ui/font-diff-panel/font-diff-panel';
+import {
+    closeRustDoc,
+    copyRustDoc,
+    retainRustDocHandle,
+    runRustAddStation
+} from './rust-doc-store';
+import {
     attachCursorContextMenu,
     createBackdropTippyMenu,
     getTheme,
@@ -6171,16 +6182,20 @@ class FontInfoManager {
             ...normalizedLastLocation
         };
     }
-    private async promptForNewStationLocation(): Promise<Record<
-        string,
-        number
-    > | null> {
+    private async promptForNewStationLocation(): Promise<{
+        location: Record<string, number>;
+        name?: string;
+        station?: Babelfont.Master;
+    } | null> {
         const font = window.currentFontModel;
         const axes = plainRecords<Babelfont.Axis>(font?.axes).filter(
             (axis) => typeof axis?.tag === 'string'
         );
-        if (axes.length === 0) return {};
+        if (axes.length === 0) return { location: {} };
         const defaultLocation = this.getDefaultNewStationLocation() ?? {};
+        const defaultStationName = `Station ${(font?.stations?.length ?? 0) + 1}`;
+        const metricTemplateStationId =
+            font?.stations?.[this.selectedStationIndex]?.id;
         return await new Promise((resolve) => {
             const modal = document.createElement('div');
             modal.className =
@@ -6197,6 +6212,7 @@ class FontInfoManager {
                         </div>
                         <div class="fontinfo-station-location-rows"></div>
                         <div class="fontinfo-station-location-actions">
+                            <button type="button" class="dialog-button fontinfo-station-location-inspect">Inspect…</button>
                             <button type="button" class="dialog-button fontinfo-station-location-cancel">Cancel</button>
                             <button type="button" class="dialog-button dialog-button-primary fontinfo-station-location-create">Create</button>
                         </div>
@@ -6209,6 +6225,9 @@ class FontInfoManager {
             const closeButton = modal.querySelector(
                 '.matplotlib-modal-close'
             ) as HTMLButtonElement;
+            const inspectButton = modal.querySelector(
+                '.fontinfo-station-location-inspect'
+            ) as HTMLButtonElement;
             const cancelButton = modal.querySelector(
                 '.fontinfo-station-location-cancel'
             ) as HTMLButtonElement;
@@ -6216,15 +6235,41 @@ class FontInfoManager {
                 '.fontinfo-station-location-create'
             ) as HTMLButtonElement;
             const inputs = new Map<string, HTMLInputElement>();
-            const closeModal = (value: Record<string, number> | null): void => {
+            let activePreviewCleanup: (() => void) | null = null;
+            let inspecting = false;
+            const closeModal = (
+                value: {
+                    location: Record<string, number>;
+                    name?: string;
+                    station?: Babelfont.Master;
+                } | null
+            ): void => {
+                activePreviewCleanup?.();
+                activePreviewCleanup = null;
                 escapeBinding?.release();
                 escapeBinding = null;
                 document.removeEventListener('keydown', onKeyDown, true);
                 modal.remove();
                 resolve(value);
             };
-            const commit = (): void => {
+            const readLocation = (): Record<string, number> | null => {
                 const nextLocation: Record<string, number> = {};
+                const nameRow = document.createElement('div');
+                nameRow.className = 'fontinfo-station-location-row';
+                const nameLabel = document.createElement('label');
+                nameLabel.className = 'fontinfo-station-location-label';
+                nameLabel.textContent = 'Name';
+                nameLabel.htmlFor = 'fontinfo-master-location-name';
+                const nameInput = document.createElement('input');
+                nameInput.type = 'text';
+                nameInput.id = 'fontinfo-master-location-name';
+                nameInput.dataset.stationNameInput = 'true';
+                nameInput.className =
+                    'localized-string-input localized-string-modal-input fontinfo-station-location-input';
+                nameInput.value = defaultStationName;
+                nameRow.appendChild(nameLabel);
+                nameRow.appendChild(nameInput);
+                rows.appendChild(nameRow);
                 for (const axis of axes) {
                     const input = inputs.get(axis.tag as string);
                     if (!input) continue;
@@ -6234,22 +6279,164 @@ class FontInfoManager {
                     if (!Number.isFinite(parsedValue)) {
                         input.focus();
                         input.select();
-                        return;
+                        return null;
                     }
                     nextLocation[axis.tag as string] = parsedValue;
                 }
-                closeModal(nextLocation);
+                return nextLocation;
+            };
+            const readStationName = (): string =>
+                nameInput.value.trim() || defaultStationName;
+            const commit = (): void => {
+                const nextLocation = readLocation();
+                if (nextLocation === null) return;
+                closeModal({
+                    location: nextLocation,
+                    name: readStationName()
+                });
+            };
+            const inspect = async (): Promise<void> => {
+                if (inspecting || !font) return;
+                const nextLocation = readLocation();
+                if (nextLocation === null) return;
+                inspecting = true;
+                inspectButton.disabled = true;
+                createButton.disabled = true;
+                beginLoadingCursor();
+                let cloneHandle = 0;
+                // Keep the FinalizationRegistry lifetime token strongly referenced
+                // for as long as the preview panel is open; otherwise V8 GC of the
+                // temporary root view created inside `computeFontDiff` closes
+                // `cloneHandle` mid-inspection and lazy shape resolution returns [].
+                let cloneLifetimeToken: object | null = null;
+                const releaseClone = () => {
+                    if (cloneHandle > 0) {
+                        const h = cloneHandle;
+                        cloneHandle = 0;
+                        closeRustDoc(h);
+                    }
+                    cloneLifetimeToken = null;
+                };
+                try {
+                    await window.fontManager?.hydrateAllLocalGlyphs?.();
+                    if (
+                        !modal.isConnected ||
+                        window.currentFontModel !== font
+                    ) {
+                        return;
+                    }
+                    const gate = this.getStationTopologyGate();
+                    if (!gate.allowed) {
+                        throw new Error(
+                            gate.reason ||
+                                'Stations cannot be previewed or added until all glyphs are loaded.'
+                        );
+                    }
+                    const liveHandle = font.docHandle;
+                    if (liveHandle <= 0) {
+                        throw new Error(
+                            'Station preview is unavailable because the Rust font document is not loaded.'
+                        );
+                    }
+                    const candidateStation = font.buildStationRecordForAdd({
+                        location:
+                            Object.keys(nextLocation).length > 0
+                                ? nextLocation
+                                : undefined,
+                        metricTemplateStationId,
+                        name: readStationName()
+                    });
+                    cloneHandle = copyRustDoc(liveHandle);
+                    cloneLifetimeToken = retainRustDocHandle(cloneHandle);
+                    const rustResult = runRustAddStation(cloneHandle, {
+                        station: candidateStation
+                    });
+                    if (!rustResult) {
+                        throw new Error(
+                            'Station preview failed: Rust backend unavailable.'
+                        );
+                    }
+                    const diff = computeFontDiff(liveHandle, cloneHandle, {
+                        deferShapes: true
+                    });
+                    const previewHandle = cloneHandle;
+                    const finishPreview = () => {
+                        if (activePreviewCleanup === finishPreview) {
+                            activePreviewCleanup = null;
+                        }
+                        releaseClone();
+                    };
+                    activePreviewCleanup = finishPreview;
+                    openFontDiffPanel({
+                        diff,
+                        title: 'Preview New Station',
+                        initialCategory: 'stations',
+                        applyLabel: 'Create Station',
+                        resolveDrawingShapes: (glyph, drawing) => {
+                            if (cloneHandle > 0 && cloneLifetimeToken) {
+                                resolveDrawingShapesOnDemand(
+                                    liveHandle,
+                                    previewHandle,
+                                    glyph,
+                                    drawing
+                                );
+                            }
+                        },
+                        onApply: () => {
+                            finishPreview();
+                            closeModal({
+                                location: nextLocation,
+                                name: readStationName(),
+                                station: candidateStation
+                            });
+                        },
+                        onClose: () => {
+                            finishPreview();
+                        }
+                    });
+                } catch (err) {
+                    releaseClone();
+                    if (window.currentFontModel === font) {
+                        reportRefusedEdit(err);
+                    }
+                } finally {
+                    endLoadingCursor();
+                    inspecting = false;
+                    if (modal.isConnected) {
+                        inspectButton.disabled = false;
+                        createButton.disabled = false;
+                    }
+                }
             };
             let escapeBinding: ModalEscapeBinding | null = null;
             const onKeyDown = (event: KeyboardEvent): void => {
                 if (event.key === 'Enter') {
                     const target = event.target;
-                    if (target instanceof HTMLInputElement) {
+                    if (
+                        target instanceof HTMLInputElement &&
+                        modal.contains(target)
+                    ) {
                         event.preventDefault();
                         commit();
                     }
                 }
             };
+            const nameRow = document.createElement('div');
+            nameRow.className = 'fontinfo-station-location-row';
+            const nameLabel = document.createElement('label');
+            nameLabel.className = 'fontinfo-station-location-label';
+            nameLabel.textContent = 'Name';
+            nameLabel.htmlFor = 'fontinfo-master-location-name';
+            const nameInput = document.createElement('input');
+            nameInput.type = 'text';
+            nameInput.id = 'fontinfo-master-location-name';
+            nameInput.dataset.stationNameInput = 'true';
+            nameInput.className =
+                'localized-string-input localized-string-modal-input fontinfo-station-location-input';
+            nameInput.value = defaultStationName;
+            nameRow.appendChild(nameLabel);
+            nameRow.appendChild(nameInput);
+            rows.appendChild(nameRow);
             for (const axis of axes) {
                 const row = document.createElement('div');
                 row.className = 'fontinfo-station-location-row';
@@ -6280,6 +6467,9 @@ class FontInfoManager {
                 inputs.set(axis.tag as string, input);
             }
             closeButton.addEventListener('click', () => closeModal(null));
+            inspectButton.addEventListener('click', () => {
+                void inspect();
+            });
             cancelButton.addEventListener('click', () => closeModal(null));
             createButton.addEventListener('click', commit);
             modal.addEventListener('click', (event: MouseEvent) => {
@@ -6450,8 +6640,13 @@ class FontInfoManager {
         if (!font || typeof font.addStation !== 'function') return;
         this.addStationModalOpen = true;
         try {
-            const requestedLocation = await this.promptForNewStationLocation();
-            if (requestedLocation === null) return;
+            const promptResult = await this.promptForNewStationLocation();
+            if (promptResult === null) return;
+            const {
+                location: requestedLocation,
+                name: requestedName,
+                station: previewedStation
+            } = promptResult;
             if (window.currentFontModel !== font) return;
             const gate = this.getStationTopologyGate();
             if (!gate.allowed) {
@@ -6466,13 +6661,19 @@ class FontInfoManager {
             try {
                 const metricTemplateStationId =
                     font.stations?.[this.selectedStationIndex]?.id;
-                const createdStation = await font.addStation(undefined, {
-                    location:
-                        Object.keys(requestedLocation).length > 0
-                            ? requestedLocation
-                            : undefined,
-                    metricTemplateStationId
-                });
+                const createdStation = await font.addStation(
+                    previewedStation,
+                    previewedStation
+                        ? undefined
+                        : {
+                              location:
+                                  Object.keys(requestedLocation).length > 0
+                                      ? requestedLocation
+                                      : undefined,
+                              metricTemplateStationId,
+                              name: requestedName
+                          }
+                );
                 if (window.currentFontModel !== font) return;
                 const stationsAfter = font.stations ?? [];
                 const selectedStationIndex = createdStation

@@ -11,6 +11,7 @@ pub mod expand_strokes;
 pub mod inktrap;
 pub mod kerning_groups;
 pub mod pen;
+pub mod station_ops;
 pub mod error {
 // Error types for `counterpunch-core`.
 

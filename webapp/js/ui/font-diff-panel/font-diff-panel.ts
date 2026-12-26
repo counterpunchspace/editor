@@ -9,7 +9,8 @@ import {
     type FontDiffItemKind,
     type FontDiffKerningItem,
     type FontDiffPropertyItem,
-    type FontDiffRenameItem
+    type FontDiffRenameItem,
+    type FontDiffStationItem
 } from '../../font-diff/font-diff-model';
 import { mountModalOverlay, type MountedModalOverlay } from '../confirm-dialog';
 import { escapeHtml } from '../escape-html';
@@ -20,7 +21,7 @@ import {
 } from './glyph-outline-svg';
 
 export type FontDiffCategory =
-    'renames' | 'glyphs' | 'kerning' | 'features' | 'fontInfo';
+    'stations' | 'renames' | 'glyphs' | 'kerning' | 'features' | 'fontInfo';
 
 export interface FontDiffSummaryCardOptions {
     diff: FontDiff;
@@ -42,6 +43,10 @@ export interface OpenFontDiffPanelOptions {
     initialItemId?: string;
     initialCategory?: FontDiffCategory;
     applyLabel?: string;
+    resolveDrawingShapes?: (
+        glyph: FontDiffGlyphItem,
+        drawing: FontDiffDrawingSnapshot
+    ) => void;
     onApply?: (options: {
         overwriteConflicts: boolean;
     }) => void | Promise<void>;
@@ -66,6 +71,7 @@ const CATEGORY_META: ReadonlyArray<{
     key: FontDiffCategory;
     label: string;
 }> = [
+    { key: 'stations', label: 'Stations' },
     { key: 'renames', label: 'Renames' },
     { key: 'glyphs', label: 'Glyphs' },
     { key: 'kerning', label: 'Kerning' },
@@ -175,6 +181,8 @@ function bindSelectableList(
 
 function categoryCount(diff: FontDiff, cat: FontDiffCategory): number {
     switch (cat) {
+        case 'stations':
+            return diff.stations?.length ?? 0;
         case 'renames':
             return diff.renames?.length ?? 0;
         case 'glyphs':
@@ -193,6 +201,8 @@ function firstItemIdForCategory(
     cat: FontDiffCategory
 ): string | undefined {
     switch (cat) {
+        case 'stations':
+            return diff.stations?.[0]?.id;
         case 'renames':
             return diff.renames?.[0]?.id;
         case 'glyphs':
@@ -211,6 +221,7 @@ function categoryForItemId(
     itemId: string | undefined
 ): FontDiffCategory | null {
     if (!itemId) return null;
+    if (diff.stations?.some((s) => s.id === itemId)) return 'stations';
     if (diff.renames?.some((r) => r.id === itemId)) return 'renames';
     if (diff.glyphs.some((g) => g.id === itemId)) return 'glyphs';
     if (diff.kerning.some((k) => k.id === itemId)) return 'kerning';
@@ -407,6 +418,11 @@ export function mountFontDiffView(
 
     let activeCategory: FontDiffCategory = inferredCat;
     let filterQuery = '';
+    let selectedStationId: string | null =
+        options.initialItemId &&
+        (diff.stations ?? []).some((s) => s.id === options.initialItemId)
+            ? options.initialItemId
+            : (diff.stations?.[0]?.id ?? null);
     let selectedGlyphId: string | null =
         options.initialItemId &&
         diff.glyphs.some((g) => g.id === options.initialItemId)
@@ -488,6 +504,145 @@ export function mountFontDiffView(
             ? '<span class="font-diff-conflict-dot" title="Conflicts with live font">!</span>'
             : '';
 
+    const renderStationDetail = (
+        detailEl: HTMLElement,
+        s: FontDiffStationItem | undefined
+    ) => {
+        if (!s) {
+            detailEl.innerHTML =
+                '<div class="font-diff-empty">Select a station to inspect.</div>';
+            return;
+        }
+        const locMap =
+            s.kind === 'removed' ? s.beforeLocation : s.afterLocation;
+        const locTags = locMap ? Object.keys(locMap).sort() : [];
+        const locSummary =
+            locTags.length > 0
+                ? locTags.map((t) => `${t}: ${locMap![t]}`).join(' · ')
+                : '';
+        const rowsHtml =
+            s.fieldChanges.length > 0
+                ? `<div class="font-diff-meta-changes">
+                    <table class="font-diff-table font-diff-info-table">
+                        <thead>
+                            <tr><th>Field</th><th>Before</th><th>After</th></tr>
+                        </thead>
+                        <tbody>
+                            ${s.fieldChanges
+                                .map(
+                                    (c) => `<tr>
+                                        <td><code>${escapeHtml(c.label)}</code></td>
+                                        <td>${formatExpandableValueHtml(c.beforeValue)}</td>
+                                        <td>${formatExpandableValueHtml(c.afterValue)}</td>
+                                    </tr>`
+                                )
+                                .join('')}
+                        </tbody>
+                    </table>
+                </div>`
+                : '<div class="font-diff-empty">No station property changes to display.</div>';
+
+        detailEl.innerHTML = `
+            <div class="font-diff-detail-header">
+                <h4>${escapeHtml(s.name)} ${kindBadgeHtml(s.kind)}</h4>
+                <span class="font-diff-modal-subtitle"><code>${escapeHtml(s.stationId)}</code></span>
+            </div>
+            <div class="font-diff-detail-panel">
+                ${conflictBannerFor(s.id)}
+                ${
+                    locSummary
+                        ? `<div class="font-diff-metrics-bar"><span>Location: ${escapeHtml(locSummary)}</span></div>`
+                        : ''
+                }
+                ${rowsHtml}
+            </div>
+        `;
+        detailEl
+            .querySelectorAll<HTMLButtonElement>('.font-diff-expand-btn')
+            .forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const wrap = btn.closest<HTMLElement>(
+                        '.font-diff-expandable'
+                    );
+                    if (!wrap) return;
+                    const next = wrap.dataset.expanded !== 'true';
+                    wrap.dataset.expanded = String(next);
+                    const shortEl = wrap.querySelector<HTMLElement>(
+                        '.font-diff-pre-short'
+                    );
+                    const fullEl = wrap.querySelector<HTMLElement>(
+                        '.font-diff-pre-full'
+                    );
+                    if (shortEl) shortEl.hidden = next;
+                    if (fullEl) fullEl.hidden = !next;
+                    btn.textContent = next
+                        ? 'Show less'
+                        : `Show more (${(fullEl?.textContent?.length ?? 0).toLocaleString()} chars)`;
+                });
+            });
+    };
+
+    const renderStationsTab = (q: string) => {
+        const stations = diff.stations ?? [];
+        if (stations.length === 0) {
+            panelEl.innerHTML =
+                '<div class="font-diff-empty">No station changes.</div>';
+            return;
+        }
+        const filtered = q
+            ? stations.filter(
+                  (s) =>
+                      s.name.toLowerCase().includes(q) ||
+                      s.stationId.toLowerCase().includes(q)
+              )
+            : stations;
+        if (
+            !selectedStationId ||
+            !filtered.some((s) => s.id === selectedStationId)
+        ) {
+            selectedStationId = filtered[0]?.id ?? null;
+        }
+        panelEl.innerHTML = `
+            <div class="font-diff-modal-body">
+                <aside class="font-diff-sidebar">
+                    <div class="font-diff-tree">
+                        ${
+                            filtered.length > 0
+                                ? filtered
+                                      .map((s) => {
+                                          const active =
+                                              s.id === selectedStationId
+                                                  ? ' is-selected'
+                                                  : '';
+                                          return `<button type="button" class="font-diff-tree-item${active}" data-entry-id="${escapeHtml(s.id)}">
+                                              <span class="font-diff-tree-label">${escapeHtml(s.name)}</span>
+                                              <span class="font-diff-tree-meta">${conflictDotFor(s.id)}${kindBadgeHtml(s.kind)}</span>
+                                          </button>`;
+                                      })
+                                      .join('')
+                                : '<div class="font-diff-empty">No matching stations.</div>'
+                        }
+                    </div>
+                </aside>
+                <section class="font-diff-detail"></section>
+            </div>
+        `;
+        const detailEl =
+            panelEl.querySelector<HTMLElement>('.font-diff-detail')!;
+        const treeEl = panelEl.querySelector<HTMLElement>('.font-diff-tree')!;
+        renderStationDetail(
+            detailEl,
+            filtered.find((s) => s.id === selectedStationId)
+        );
+        bindSelectableList(treeEl, (id) => {
+            selectedStationId = id;
+            renderStationDetail(
+                detailEl,
+                filtered.find((s) => s.id === selectedStationId)
+            );
+        });
+    };
+
     const renderRenamesTab = (q: string) => {
         const all: readonly FontDiffRenameItem[] = diff.renames ?? [];
         if (all.length === 0) {
@@ -548,7 +703,7 @@ export function mountFontDiffView(
         );
         let insertedAuxDivider = false;
         const stationTabs =
-            g.drawings.length > 1
+            g.drawings.length > 0
                 ? `<div class="font-diff-station-tabs">${g.drawings
                       .map((d, idx) => {
                           const isStation =
@@ -570,7 +725,11 @@ export function mountFontDiffView(
                           const dot = isStation
                               ? '<span class="font-diff-station-dot" title="Station drawing"></span>'
                               : '';
-                          return `${sep}<button type="button" class="font-diff-tab${kindCls}${idx === selectedDrawingIdx ? ' is-active' : ''}" data-drawing-idx="${idx}">${dot}${escapeHtml(d.stationName ?? d.drawingId)}</button>`;
+                          const drawingBadge =
+                              d.kind !== 'modified'
+                                  ? ` ${kindBadgeHtml(d.kind)}`
+                                  : '';
+                          return `${sep}<button type="button" class="font-diff-tab${kindCls}${idx === selectedDrawingIdx ? ' is-active' : ''}" data-drawing-idx="${idx}">${dot}${escapeHtml(d.stationName ?? d.drawingId)}${drawingBadge}</button>`;
                       })
                       .join('')}</div>`
                 : '';
@@ -578,8 +737,16 @@ export function mountFontDiffView(
             drawing &&
             (drawing.beforeShapes.length > 0 || drawing.afterShapes.length > 0)
         );
-        const modeTabs = hasShapes
-            ? `<div class="font-diff-mode-tabs">
+        const effectiveRenderMode: GlyphDiffRenderMode =
+            drawing?.kind === 'added' && drawing.beforeShapes.length === 0
+                ? 'after'
+                : drawing?.kind === 'removed' &&
+                    drawing.afterShapes.length === 0
+                  ? 'before'
+                  : glyphRenderMode;
+        const modeTabs =
+            hasShapes && drawing?.kind === 'modified'
+                ? `<div class="font-diff-mode-tabs">
                 ${(['overlay', 'after', 'before'] as GlyphDiffRenderMode[])
                     .map(
                         (m) =>
@@ -587,15 +754,21 @@ export function mountFontDiffView(
                     )
                     .join('')}
             </div>`
-            : '';
-        const widthMeta =
-            !drawing || drawing.beforeWidth === drawing.afterWidth
-                ? ''
-                : `Width: ${drawing.beforeWidth ?? '—'} → ${drawing.afterWidth ?? '—'}${
-                      drawing.beforeWidth != null && drawing.afterWidth != null
-                          ? ` (${drawing.afterWidth - drawing.beforeWidth >= 0 ? '+' : ''}${drawing.afterWidth - drawing.beforeWidth})`
-                          : ''
-                  }`;
+                : '';
+        const widthMeta = !drawing
+            ? ''
+            : drawing.kind === 'added' && drawing.afterWidth != null
+              ? `Width: ${drawing.afterWidth}`
+              : drawing.kind === 'removed' && drawing.beforeWidth != null
+                ? `Width: ${drawing.beforeWidth}`
+                : drawing.beforeWidth === drawing.afterWidth
+                  ? ''
+                  : `Width: ${drawing.beforeWidth ?? '—'} → ${drawing.afterWidth ?? '—'}${
+                        drawing.beforeWidth != null &&
+                        drawing.afterWidth != null
+                            ? ` (${drawing.afterWidth - drawing.beforeWidth >= 0 ? '+' : ''}${drawing.afterWidth - drawing.beforeWidth})`
+                            : ''
+                    }`;
         const svgHtml =
             hasShapes && drawing
                 ? `<div class="font-diff-glyph-stage">${renderGlyphDiffSvg({
@@ -605,7 +778,7 @@ export function mountFontDiffView(
                       afterWidth: drawing.afterWidth,
                       beforeAnchors: drawing.beforeAnchors,
                       afterAnchors: drawing.afterAnchors,
-                      mode: glyphRenderMode
+                      mode: effectiveRenderMode
                   })}</div>`
                 : '';
 
@@ -613,6 +786,12 @@ export function mountFontDiffView(
             ...(drawing?.metadataChanges ?? []),
             ...(g.propertyChanges ?? [])
         ];
+        const emptyDrawingNote =
+            drawing?.kind === 'added'
+                ? `<div class="font-diff-empty">Added empty drawing${drawing.afterWidth != null ? ` (width ${drawing.afterWidth})` : ''}.</div>`
+                : drawing?.kind === 'removed'
+                  ? `<div class="font-diff-empty">Removed empty drawing${drawing.beforeWidth != null ? ` (width ${drawing.beforeWidth})` : ''}.</div>`
+                  : '<div class="font-diff-empty">No drawing geometry or metadata changes to display.</div>';
         const metaChangesHtml =
             allMetaChanges.length > 0
                 ? `<div class="font-diff-meta-changes">
@@ -634,7 +813,7 @@ export function mountFontDiffView(
                     </table>
                 </div>`
                 : !hasShapes
-                  ? '<div class="font-diff-empty">No drawing geometry or metadata changes to display.</div>'
+                  ? emptyDrawingNote
                   : '';
 
         detailEl.innerHTML = `
@@ -1156,6 +1335,9 @@ export function mountFontDiffView(
         syncTabButtons();
         const q = filterQuery.trim().toLowerCase();
         switch (activeCategory) {
+            case 'stations':
+                renderStationsTab(q);
+                break;
             case 'renames':
                 renderRenamesTab(q);
                 break;
@@ -1265,7 +1447,8 @@ export function openFontDiffPanel(
         conflicts,
         initialItemId: options.initialItemId,
         initialCategory: options.initialCategory,
-        hideEmptyTabs: true
+        hideEmptyTabs: true,
+        resolveDrawingShapes: options.resolveDrawingShapes
     });
 
     mounted.overlay

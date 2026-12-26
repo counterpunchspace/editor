@@ -269,6 +269,11 @@
 
 /* ── Font Diff modal ───────────────────────────────────────────────────────── */
 
+/* Sit above .matplotlib-modal (10001) when opened as an Inspect preview. */
+.info-popup-overlay[data-font-diff-panel='true'] {
+    z-index: 11000;
+}
+
 .info-popup.font-diff-modal {
     box-sizing: border-box;
     height: min(86vh, 820px);

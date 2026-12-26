@@ -11,7 +11,7 @@ A variable font isn’t a single fixed drawing — it’s a continuous range of 
 
 ## Working with axes in the Editor
 
-Set up your axes and stations in **Font Info** (`Cmd/Ctrl+Shift+I`) on the **Axes** and **Stations** tabs. Then use the axis sliders in the Editor sidebar to move through the designspace.
+Set up your axes and stations in **Font Info** (`Cmd/Ctrl+Shift+I`) on the **Axes** and **Stations** tabs. When adding a new station, adjust its designspace coordinates and click **Inspect…** to preview the new station, any axis range extensions, and every glyph’s interpolated or promoted drawings before creating it. Then use the axis sliders in the Editor sidebar to move through the designspace.
 
 ![Moving the weight slider from the Light station through the gray interpolated view to the Bold station](images/axes-interpolation.webp)
 

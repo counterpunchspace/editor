@@ -966,11 +966,13 @@ pub struct BatchMetadata {
     pub masters_operation: Option<BatchValueOperation>,
     pub axes_operation: Option<BatchValueOperation>,
     pub instances_operation: Option<BatchValueOperation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_complete: bool,
 }
 
 impl BatchMetadata {
     pub fn to_json(&self) -> JsonValue {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "changedGlyphs": self.changed_glyphs,
             "layerTargets": self.layer_targets.iter().map(|t| serde_json::json!({
                 "glyphName": t.glyph_name, "layerId": t.layer_id,
@@ -982,7 +984,13 @@ impl BatchMetadata {
             "mastersOperation": self.masters_operation.as_ref().map(BatchValueOperation::to_json),
             "axesOperation": self.axes_operation.as_ref().map(BatchValueOperation::to_json),
             "instancesOperation": self.instances_operation.as_ref().map(BatchValueOperation::to_json),
-        })
+        });
+        if self.rust_complete {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("rustComplete".to_string(), JsonValue::Bool(true));
+            }
+        }
+        obj
     }
 }
 
@@ -1411,6 +1419,7 @@ impl BatchChangeRecorder {
             masters_operation,
             axes_operation,
             instances_operation,
+            rust_complete: false,
         }
     }
 }
@@ -1527,6 +1536,7 @@ mod tests {
                 old_value: Some(serde_json::json!([])),
                 new_value: serde_json::json!([{"name": "Reg"}]),
             }),
+            rust_complete: false,
         };
         let serialized_val: JsonValue =
             serde_json::from_str(&crate::ydoc::to_json_string_presized(&meta).unwrap()).unwrap();

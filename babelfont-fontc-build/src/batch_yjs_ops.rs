@@ -2,7 +2,7 @@ use counterpunch_core::batch_ops::{
     apply_axis_copy_layers, apply_reinterpolated_layers, apply_remove_masters_layers,
     build_reinterpolated_layer_with_stub, collect_background_entries,
     collect_reinterpolation_targets, encode_glyph_edits, glyph_document_id,
-    interpolation_stub_font, layer_id_for_batch, layers_for_new_master_with_stub,
+    interpolation_stub_font, layer_id_for_batch,
     masters_for_core_storage, parse_add_master_batch_payload,
     regenerate_reinterpolation_targets, require_reinterpolation_target, stations_after_adding,
     stations_after_removing, AxisMasterCopyPlan, BatchChangeRecorder, BatchMetadata,
@@ -568,13 +568,47 @@ pub fn reinterpolate_master_layers_yjs(master_id: &str) -> Result<JsValue, JsVal
     if targets.is_empty() {
         return encode_empty_batch(Vec::new());
     }
-    let (core_clone, shard_packets, metadata) =
-        reinterpolate_targets_yjs(&font, targets, "reinterpolate_master_layers_yjs")?;
-    match (core_clone, shard_packets) {
-        (None, Some(packets)) => encode_result_packets(packets, metadata),
-        (Some((_, edits)), None) => encode_batch_outcome(&edits, None, metadata),
-        _ => unreachable!(),
+    let header = font.header();
+    let glyph_pairs: Vec<(String, &babelfont::Glyph)> = (0..font.glyph_count())
+        .filter_map(|idx| {
+            let glyph = font.glyph_at(idx)?;
+            let name = glyph.name.to_string();
+            (!name.is_empty()).then_some((name, glyph))
+        })
+        .collect();
+    let regenerated = counterpunch_core::station_ops::build_reinterpolated_station_drawings_batch(
+        &header.axes,
+        &header.masters,
+        master_id,
+        &glyph_pairs,
+        targets,
+    )
+    .map_err(|error| JsValue::from_str(&format!("reinterpolate_master_layers_yjs: {}", error)))?;
+
+    if has_any_glyph_shards() {
+        let by_glyph = group_by_glyph(regenerated, |(target, _)| target.glyph_name.as_str());
+        let (packets, agg) = stream_sharded_glyph_batch(
+            by_glyph,
+            "reinterpolate_master_layers_yjs",
+            "write",
+            |store, _, items, agg| {
+                let meta = apply_reinterpolated_layers(store, items, read_core_layer)
+                    .map_err(to_js_err)?;
+                agg.changed_glyphs.extend(meta.changed_glyphs);
+                agg.layer_targets.extend(meta.layer_targets);
+                agg.layer_operations.extend(meta.layer_operations);
+                Ok(())
+            },
+        )?;
+        return encode_result_packets(packets, agg.into_metadata(None, None, None));
     }
+
+    let (doc, edits) = clone_current_ydoc()?;
+    let mut store = GlyphWriteStore::core_from_doc(&doc).map_err(to_js_err)?;
+    let metadata =
+        apply_reinterpolated_layers(&mut store, regenerated, read_core_layer).map_err(to_js_err)?;
+    drop(store);
+    encode_batch_outcome(&edits, None, metadata)
 }
 
 fn build_reinterpolate_layer_batch(
@@ -658,8 +692,15 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
     let (new_master, interpolation_locations, next_axes) =
         parse_add_master_batch_payload(master_json).map_err(|error| JsValue::from_str(&error))?;
     let font = load_batch_font_ref()?;
-    let mut interpolation_stub =
-        interpolation_stub_font(font.header(), next_axes.as_ref()).map_err(to_js_err)?;
+    let effective_axes: Vec<babelfont::Axis> = match next_axes.as_ref() {
+        Some(axes_json) => serde::Deserialize::deserialize(axes_json).map_err(|error| {
+            JsValue::from_str(&format!(
+                "Failed to apply extended axes for add-master interpolation: {}",
+                error
+            ))
+        })?,
+        None => font.header().axes.clone(),
+    };
     let (clone_doc, edits) = clone_current_ydoc()?;
 
     // The station list comes from the cloned document, never from the
@@ -683,6 +724,25 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
             next,
         )
     };
+
+    // Compute all interpolated, promoted free drawings, and automatic-aligned
+    // composite drawings in ONE cached pure-Rust pass (no per-glyph stub font,
+    // no JS overlay clone, no second worker refine round-trip).
+    let glyph_refs: Vec<(String, &babelfont::Glyph)> = (0..font.glyph_count())
+        .filter_map(|idx| {
+            let glyph = font.glyph_at(idx)?;
+            let name = glyph.name.to_string();
+            (!name.is_empty() && !glyph.layers.is_empty()).then_some((name, glyph))
+        })
+        .collect();
+    let glyph_plans = counterpunch_core::station_ops::build_new_station_drawings_batch(
+        &effective_axes,
+        &font.header().masters,
+        &new_master,
+        &glyph_refs,
+        &interpolation_locations,
+    )
+    .map_err(to_js_err)?;
 
     let mut recorder = BatchChangeRecorder::default();
     let axes_operation = next_axes.as_ref().and_then(|axes_json| {
@@ -713,62 +773,62 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
         sync_masters_list(txn, font_map, &next_masters_json)
     })?;
 
-    let mut apply_glyph = |store: &mut GlyphWriteStore<'_>,
-                           glyph: &babelfont::Glyph,
-                           glyph_name: &str,
-                           recorder: &mut BatchChangeRecorder|
+    let apply_plan = |store: &mut GlyphWriteStore<'_>,
+                      plan: &counterpunch_core::station_ops::NewStationGlyphPlan,
+                      recorder: &mut BatchChangeRecorder|
      -> Result<(), JsValue> {
+        let glyph_name = plan.glyph_name.as_str();
         store.require_glyph(glyph_name).map_err(to_js_err)?;
-        let forced_location = interpolation_locations
-            .get(glyph_name)
-            .cloned()
-            .unwrap_or_else(|| new_master.location.clone());
-        for (layer_id, new_value) in layers_for_new_master_with_stub(
-            &mut interpolation_stub,
-            glyph,
-            &new_master,
-            forced_location,
-        )
-        .map_err(to_js_err)?
-        {
+        for (layer_id, layer) in &plan.added_layers {
+            let mut layer_json = serde_json::to_value(layer)
+                .map_err(|e| to_js_err(format!("Layer serialization failed: {}", e)))?;
+            if let Some(object) = layer_json.as_object_mut() {
+                object
+                    .entry("master")
+                    .or_insert_with(|| serde_json::json!({ "type": "FreeFloating" }));
+            }
             store
-                .upsert_and_record(recorder, glyph_name.to_string(), layer_id, None, new_value)
+                .upsert_and_record(
+                    recorder,
+                    glyph_name.to_string(),
+                    layer_id.clone(),
+                    None,
+                    layer_json,
+                )
                 .map_err(to_js_err)?;
+        }
+        if let Some(ref free_id) = plan.removed_free_layer_id {
+            let old_free = store
+                .read_layer(glyph_name, free_id, read_core_layer)
+                .map_err(to_js_err)?;
+            store
+                .remove_layer(glyph_name, free_id)
+                .map_err(to_js_err)?;
+            recorder.record(glyph_name.to_string(), free_id.clone(), old_free, None);
         }
         Ok(())
     };
 
     let (glyph_packets, recorder) = if has_any_glyph_shards() {
-        let items = (0..font.glyph_count()).filter_map(|idx| {
-            let glyph = font.glyph_at(idx)?;
-            let name = glyph.name.to_string();
-            // A glyph the worker holds no drawings for gets none at the new
-            // station; one with drawings must have its document loaded.
-            (!name.is_empty() && !glyph.layers.is_empty()).then_some((name, glyph))
-        });
+        let items = glyph_plans.iter().map(|p| (p.glyph_name.clone(), p));
         let (packets, rec) = stream_sharded_glyph_batch(
             items,
             "add_master_with_interpolated_layers_yjs",
             "write",
-            |store, name, glyph, rec| apply_glyph(store, glyph, name, rec),
+            |store, _name, plan, rec| apply_plan(store, plan, rec),
         )?;
         (Some(packets), rec)
     } else {
         let mut store = GlyphWriteStore::core_from_doc(&clone_doc).map_err(to_js_err)?;
-        for idx in 0..font.glyph_count() {
-            let Some(glyph) = font.glyph_at(idx) else {
-                continue;
-            };
-            let glyph_name = glyph.name.to_string();
-            if !glyph_name.is_empty() {
-                apply_glyph(&mut store, glyph, &glyph_name, &mut recorder)?;
-            }
+        for plan in &glyph_plans {
+            apply_plan(&mut store, plan, &mut recorder)?;
         }
         drop(store);
         (None, recorder)
     };
 
-    let metadata = recorder.into_metadata(masters_op, axes_operation, None);
+    let mut metadata = recorder.into_metadata(masters_op, axes_operation, None);
+    metadata.rust_complete = true;
     encode_batch_outcome(&edits, glyph_packets, metadata)
 }
 

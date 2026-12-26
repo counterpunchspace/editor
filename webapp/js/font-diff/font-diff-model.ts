@@ -85,8 +85,22 @@ export interface FontDiffRenameItem {
     to: string;
 }
 
+export interface FontDiffStationItem {
+    id: string;
+    stationId: string;
+    name: string;
+    kind: FontDiffItemKind;
+    beforeLocation: Record<string, number> | null;
+    afterLocation: Record<string, number> | null;
+    beforeMetrics: Record<string, number> | null;
+    afterMetrics: Record<string, number> | null;
+    fieldChanges: FontDiffFieldChange[];
+    operationIndices: number[];
+}
+
 export interface FontDiffSummaryCounts {
     totalOperations: number;
+    stationsChanged?: number;
     glyphsAdded: number;
     glyphsModified: number;
     glyphsRemoved: number;
@@ -109,6 +123,7 @@ export interface FontDiff {
     /** Default station metrics; glyph drawings are ordered default station first. */
     metrics?: FontDiffMetrics | null;
     defaultStationId?: string | null;
+    stations?: FontDiffStationItem[];
     renames?: FontDiffRenameItem[];
     glyphs: FontDiffGlyphItem[];
     kerning: FontDiffKerningItem[];
@@ -554,6 +569,22 @@ function classifyDrawingChanges(
     before: Record<string, unknown> | null,
     after: Record<string, unknown> | null
 ): string[] {
+    if (!before && after) {
+        const parts: string[] = ['added drawing'];
+        const shapes = Array.isArray(after.shapes) ? after.shapes : [];
+        if (shapes.length > 0) {
+            const onlyComponents = shapes.every(
+                (s) => isPlainObject(s) && typeof s.reference === 'string'
+            );
+            parts.push(onlyComponents ? 'components' : 'outlines');
+        }
+        const anchors = Array.isArray(after.anchors) ? after.anchors : [];
+        if (anchors.length > 0) parts.push('anchors');
+        return parts;
+    }
+    if (before && !after) {
+        return ['removed drawing'];
+    }
     if (!before || !after) return [];
     const changed: string[] = [];
     if (before.width !== after.width) changed.push('width');
@@ -733,6 +764,7 @@ function computeFontDiffInner(
             isEmpty: true,
             summary: {
                 totalOperations: 0,
+                stationsChanged: 0,
                 glyphsAdded: 0,
                 glyphsModified: 0,
                 glyphsRemoved: 0,
@@ -741,6 +773,7 @@ function computeFontDiffInner(
                 featuresChanged: 0,
                 fontInfoChanged: 0
             },
+            stations: [],
             renames: [],
             glyphs: [],
             kerning: [],
@@ -778,6 +811,7 @@ function computeFontDiffInner(
             wholeOp?: SyntheticChangeOperation;
         }
     >();
+    const stations: FontDiffStationItem[] = [];
     const kerning: FontDiffKerningItem[] = [];
     const features: FontDiffFeatureItem[] = [];
     const fontInfo: FontDiffPropertyItem[] = [];
@@ -881,8 +915,119 @@ function computeFontDiffInner(
                     afterById.set(m.id, m);
                 }
             }
-            let nonKerningChanged =
-                beforeMasters.length !== afterMasters.length;
+            const readNumberMap = (
+                raw: unknown
+            ): Record<string, number> | null => {
+                if (!isPlainObject(raw)) return null;
+                const out: Record<string, number> = {};
+                for (const [k, v] of Object.entries(raw)) {
+                    const n = finiteNumber(v);
+                    if (n !== null) out[k] = n;
+                }
+                return out;
+            };
+            const formatStationNameValue = (
+                raw: unknown
+            ): string | undefined => {
+                if (typeof raw === 'string') return raw;
+                if (isPlainObject(raw) && typeof raw.dflt === 'string') {
+                    return raw.dflt;
+                }
+                return undefined;
+            };
+            const buildStationFieldChanges = (
+                bm: Record<string, unknown> | undefined,
+                am: Record<string, unknown> | undefined
+            ): FontDiffFieldChange[] => {
+                const changes: FontDiffFieldChange[] = [];
+                const bName = formatStationNameValue(bm?.name);
+                const aName = formatStationNameValue(am?.name);
+                if (bName !== aName) {
+                    changes.push({
+                        label: 'Name',
+                        beforeValue: bName,
+                        afterValue: aName
+                    });
+                }
+                const bLoc = readNumberMap(bm?.location) ?? {};
+                const aLoc = readNumberMap(am?.location) ?? {};
+                const axisTags = Array.from(
+                    new Set([...Object.keys(bLoc), ...Object.keys(aLoc)])
+                ).sort();
+                for (const tag of axisTags) {
+                    if (bLoc[tag] !== aLoc[tag]) {
+                        changes.push({
+                            label: `Location · ${tag}`,
+                            beforeValue: bLoc[tag],
+                            afterValue: aLoc[tag]
+                        });
+                    }
+                }
+                const bMetrics = readNumberMap(bm?.metrics) ?? {};
+                const aMetrics = readNumberMap(am?.metrics) ?? {};
+                const metricKeys = Array.from(
+                    new Set([
+                        ...Object.keys(bMetrics),
+                        ...Object.keys(aMetrics)
+                    ])
+                ).sort();
+                for (const mk of metricKeys) {
+                    if (bMetrics[mk] !== aMetrics[mk]) {
+                        changes.push({
+                            label: `Metric · ${mk}`,
+                            beforeValue: bMetrics[mk],
+                            afterValue: aMetrics[mk]
+                        });
+                    }
+                }
+                const bGuides = Array.isArray(bm?.guides) ? bm.guides : [];
+                const aGuides = Array.isArray(am?.guides) ? am.guides : [];
+                if (!isDeepEqual(bGuides, aGuides)) {
+                    changes.push({
+                        label: 'Guides',
+                        beforeValue: bGuides.length > 0 ? bGuides : undefined,
+                        afterValue: aGuides.length > 0 ? aGuides : undefined
+                    });
+                }
+                if ((bm?.active ?? true) !== (am?.active ?? true)) {
+                    changes.push({
+                        label: 'Active',
+                        beforeValue: bm ? (bm.active ?? true) : undefined,
+                        afterValue: am ? (am.active ?? true) : undefined
+                    });
+                }
+                if (
+                    !isDeepEqual(
+                        bm?.custom_ot_values ?? null,
+                        am?.custom_ot_values ?? null
+                    )
+                ) {
+                    changes.push({
+                        label: 'Custom OpenType values',
+                        beforeValue: bm?.custom_ot_values,
+                        afterValue: am?.custom_ot_values
+                    });
+                }
+                const bFs = isPlainObject(bm?.format_specific)
+                    ? bm.format_specific
+                    : {};
+                const aFs = isPlainObject(am?.format_specific)
+                    ? am.format_specific
+                    : {};
+                for (const k of Array.from(
+                    new Set([...Object.keys(bFs), ...Object.keys(aFs)])
+                ).sort()) {
+                    if (!isDeepEqual(bFs[k], aFs[k])) {
+                        changes.push({
+                            label: `format_specific.${k}`,
+                            beforeValue: bFs[k],
+                            afterValue: aFs[k]
+                        });
+                    }
+                }
+                return changes;
+            };
+
             const allIds = new Set([...beforeById.keys(), ...afterById.keys()]);
             for (const sid of allIds) {
                 const bm = beforeById.get(sid);
@@ -920,22 +1065,34 @@ function computeFontDiffInner(
                         return copy;
                     };
                     if (!isDeepEqual(stripKern(bm), stripKern(am))) {
-                        nonKerningChanged = true;
+                        stations.push({
+                            id: `station:${sid}`,
+                            stationId: sid,
+                            name: sName,
+                            kind: 'modified',
+                            beforeLocation: readNumberMap(bm.location),
+                            afterLocation: readNumberMap(am.location),
+                            beforeMetrics: readNumberMap(bm.metrics),
+                            afterMetrics: readNumberMap(am.metrics),
+                            fieldChanges: buildStationFieldChanges(bm, am),
+                            operationIndices: [index]
+                        });
                     }
                 } else {
-                    nonKerningChanged = true;
+                    const kind: FontDiffItemKind = !bm ? 'added' : 'removed';
+                    stations.push({
+                        id: `station:${sid}`,
+                        stationId: sid,
+                        name: sName,
+                        kind,
+                        beforeLocation: bm ? readNumberMap(bm.location) : null,
+                        afterLocation: am ? readNumberMap(am.location) : null,
+                        beforeMetrics: bm ? readNumberMap(bm.metrics) : null,
+                        afterMetrics: am ? readNumberMap(am.metrics) : null,
+                        fieldChanges: buildStationFieldChanges(bm, am),
+                        operationIndices: [index]
+                    });
                 }
-            }
-            if (nonKerningChanged) {
-                fontInfo.push({
-                    id: `info:masters`,
-                    kind: opKind(op),
-                    label: 'Stations',
-                    path,
-                    beforeValue: op.oldValue,
-                    afterValue: op.newValue,
-                    operationIndices: [index]
-                });
             }
             return;
         }
@@ -1585,9 +1742,11 @@ function computeFontDiffInner(
         isEmpty: false,
         metrics,
         defaultStationId,
+        stations,
         renames,
         summary: {
             totalOperations: operations.length,
+            stationsChanged: stations.length,
             glyphsAdded,
             glyphsModified,
             glyphsRemoved,
@@ -1607,6 +1766,13 @@ function computeFontDiffInner(
 export function formatFontDiffBriefSummary(diff: FontDiff): string {
     if (diff.isEmpty) return 'No font changes';
     const parts: string[] = [];
+    const stationsChanged =
+        diff.summary.stationsChanged ?? diff.stations?.length ?? 0;
+    if (stationsChanged > 0) {
+        parts.push(
+            `${stationsChanged} ${stationsChanged === 1 ? 'station' : 'stations'}`
+        );
+    }
     const renamed = diff.summary.glyphsRenamed ?? diff.renames?.length ?? 0;
     if (renamed > 0) {
         parts.push(`${renamed} renamed`);

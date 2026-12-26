@@ -807,7 +807,7 @@ pub fn recompose_cascade_with_options(
     mutated
 }
 
-fn recompute_single_glyph_automatic_drawings(
+pub(crate) fn recompute_single_glyph_automatic_drawings(
     layer: &mut FontLayer,
     glyph_name: &str,
     station_filter: Option<&str>,

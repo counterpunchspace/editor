@@ -37,7 +37,14 @@ import {
     runRustMutatedGlyphsOp,
     runRustOutlineCompatibility,
     runRustConvertToCounterpunch,
+    runRustAddStation,
+    runRustRemoveStations,
+    runRustReinterpolateStation,
     runRustPreflightManualComponentConversion,
+    type RustAddStationRequest,
+    type RustAddStationResult,
+    type RustRemoveStationsResult,
+    type RustReinterpolateStationResult,
     type RustConvertToCounterpunchInputs,
     type RustConvertToCounterpunchOptions,
     type RustConvertToCounterpunchResult,
@@ -864,6 +871,7 @@ type AddStationInterpolationLocation = {
 type AddStationOptions = {
     location?: DesignspaceLocation;
     metricTemplateStationId?: string;
+    name?: string;
 };
 
 function getCurrentWindowFontModel(): Font | null {
@@ -13114,6 +13122,72 @@ export class Font extends ModelBase {
         return result;
     }
     /**
+     * Synchronously add a station in pure Rust on this font's RustDoc handle
+     * (used by Python/Pyodide and copy-on-write previews).
+     */
+    addStationSync(request: RustAddStationRequest = {}): RustAddStationResult {
+        assertModelMutationAllowed();
+        if (this._docHandle <= 0) {
+            throw new Error(
+                'Add Station requires a Rust-backed font document.'
+            );
+        }
+        const result = runRustAddStation(this._docHandle, request);
+        if (!result) {
+            throw new Error('Add Station failed: Rust backend unavailable.');
+        }
+        this._glyphWrappers = null;
+        this.invalidateGlyphNameIndex();
+        this.invalidateReverseComponentIndex();
+        return result;
+    }
+    /**
+     * Synchronously remove one or more stations in pure Rust on this font's
+     * RustDoc handle (used by Python/Pyodide and copy-on-write previews).
+     */
+    removeStationsSync(stationIds: string[]): RustRemoveStationsResult {
+        assertModelMutationAllowed();
+        if (this._docHandle <= 0) {
+            throw new Error(
+                'Remove Stations requires a Rust-backed font document.'
+            );
+        }
+        const result = runRustRemoveStations(this._docHandle, stationIds);
+        if (!result) {
+            throw new Error(
+                'Remove Stations failed: Rust backend unavailable.'
+            );
+        }
+        this._glyphWrappers = null;
+        this.invalidateGlyphNameIndex();
+        this.invalidateReverseComponentIndex();
+        return result;
+    }
+    /**
+     * Synchronously reinterpolate a station's drawings in pure Rust on this
+     * font's RustDoc handle (used by Python/Pyodide and copy-on-write previews).
+     */
+    reinterpolateStationSync(
+        stationId: string
+    ): RustReinterpolateStationResult {
+        assertModelMutationAllowed();
+        if (this._docHandle <= 0) {
+            throw new Error(
+                'Reinterpolate Station requires a Rust-backed font document.'
+            );
+        }
+        const result = runRustReinterpolateStation(this._docHandle, stationId);
+        if (!result) {
+            throw new Error(
+                'Reinterpolate Station failed: Rust backend unavailable.'
+            );
+        }
+        this._glyphWrappers = null;
+        this.invalidateGlyphNameIndex();
+        this.invalidateReverseComponentIndex();
+        return result;
+    }
+    /**
      * Collect glyphs whose metrics keys / automatic-offset edges depend on the
      * given source glyphs, whether or not their stored sidebearings currently
      * need updating. Used by cascading commit so live-already-synced
@@ -15016,6 +15090,9 @@ export class Font extends ModelBase {
         }
         return entries.length > 0 ? Object.fromEntries(entries) : undefined;
     }
+    buildStationRecordForAdd(options?: AddStationOptions): Babelfont.Master {
+        return this.clonePlainValue(this.buildDefaultStationRecord(options));
+    }
     private buildDefaultStationRecord(
         options?: AddStationOptions
     ): Babelfont.Master {
@@ -15034,9 +15111,11 @@ export class Font extends ModelBase {
                 typeof value === 'number' ? value : 0
             ])
         );
+        const trimmedName =
+            typeof options?.name === 'string' ? options.name.trim() : '';
         return {
             id: this.createModelRecordId('master'),
-            name: { dflt: `Station ${nextIndex}` },
+            name: { dflt: trimmedName || `Station ${nextIndex}` },
             location: options?.location
                 ? this.clonePlainValue(options.location)
                 : this.getNextStationLocation(),
@@ -15416,10 +15495,14 @@ export class Font extends ModelBase {
                         };
                     }
                 },
-                // A free drawing already at the new station's location becomes
-                // that station's drawing; an interpolated one beside it would
-                // put two drawings at one location, which no compile accepts.
+                // When the Rust worker batch already completed free-drawing
+                // promotion and automatic composite recomposition (`rustComplete`),
+                // skip the JS full-font clone and second worker refine pass.
                 collectOverrides: (metadata) => {
+                    if ((metadata as Unsafe)?.rustComplete) {
+                        freeDrawings = [];
+                        return [];
+                    }
                     freeDrawings = this.collectFreeDrawingsAtNewStation(
                         clonedStation,
                         metadata

@@ -803,6 +803,32 @@ fn apply_kerning_pair_cleanup(handle: u32) -> PyResult<String> {
 arena_pyfn!(fn set_station_metric(handle: u32, station_id: &str, metric_name: &str, value: i32) -> ());
 
 #[pyfunction]
+fn add_station(handle: u32, request_json: &str) -> PyResult<String> {
+    let req: counterpunch_core::station_ops::AddStationRequest =
+        serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let res = lock_arena()
+        .add_station(FontHandle(handle), &req)
+        .map_err(map_err)?;
+    serde_json::to_string(&res).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn remove_stations(handle: u32, station_ids: Vec<String>) -> PyResult<String> {
+    let res = lock_arena()
+        .remove_stations(FontHandle(handle), &station_ids)
+        .map_err(map_err)?;
+    serde_json::to_string(&res).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn reinterpolate_station(handle: u32, station_id: &str) -> PyResult<String> {
+    let res = lock_arena()
+        .reinterpolate_station(FontHandle(handle), station_id)
+        .map_err(map_err)?;
+    serde_json::to_string(&res).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
 fn add_feature_variation(handle: u32, glyph_name: &str, axis_rules_json: &str) -> PyResult<String> {
     let rules: Vec<serde_json::Value> =
         serde_json::from_str(axis_rules_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -1006,6 +1032,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plan_kerning_pair_cleanup, m)?)?;
     m.add_function(wrap_pyfunction!(apply_kerning_pair_cleanup, m)?)?;
     m.add_function(wrap_pyfunction!(set_station_metric, m)?)?;
+    m.add_function(wrap_pyfunction!(add_station, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_stations, m)?)?;
+    m.add_function(wrap_pyfunction!(reinterpolate_station, m)?)?;
     m.add_function(wrap_pyfunction!(add_feature_variation, m)?)?;
     m.add_function(wrap_pyfunction!(set_feature_variation_axis_rules, m)?)?;
     m.add_function(wrap_pyfunction!(remove_feature_variation, m)?)?;

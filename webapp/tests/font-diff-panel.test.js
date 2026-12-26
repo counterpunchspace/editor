@@ -230,4 +230,119 @@ describe('Reusable FontDiff UI components', () => {
                 .previewView
         ).toBe('overlay');
     });
+
+    test('openFontDiffPanel renders top-level Stations tab, added glyph drawings, and lazy resolveDrawingShapes', () => {
+        const resolveDrawingShapes = jest.fn((_glyph, drawing) => {
+            drawing.afterShapes = [
+                {
+                    closed: true,
+                    nodes: [
+                        { x: 0, y: 0, nodetype: 'Line' },
+                        { x: 300, y: 0, nodetype: 'Line' },
+                        { x: 300, y: 600, nodetype: 'Line' }
+                    ]
+                }
+            ];
+        });
+        const diff = {
+            isEmpty: false,
+            summary: {
+                totalOperations: 2,
+                stationsChanged: 1,
+                glyphsAdded: 0,
+                glyphsModified: 1,
+                glyphsRemoved: 0,
+                kerningChanged: 0,
+                featuresChanged: 0,
+                fontInfoChanged: 0
+            },
+            stations: [
+                {
+                    id: 'station:m-mid',
+                    stationId: 'm-mid',
+                    name: 'Regular',
+                    kind: 'added',
+                    beforeLocation: null,
+                    afterLocation: { wght: 500 },
+                    beforeMetrics: null,
+                    afterMetrics: { CapHeight: 700 },
+                    fieldChanges: [
+                        {
+                            label: 'Location · wght',
+                            beforeValue: undefined,
+                            afterValue: 500
+                        },
+                        {
+                            label: 'Metric · CapHeight',
+                            beforeValue: undefined,
+                            afterValue: 700
+                        }
+                    ],
+                    operationIndices: [0]
+                }
+            ],
+            glyphs: [
+                {
+                    id: 'glyph:A',
+                    name: 'A',
+                    kind: 'modified',
+                    drawings: [
+                        {
+                            drawingId: 'm-mid',
+                            stationId: 'm-mid',
+                            stationName: 'Regular',
+                            drawingKind: 'station',
+                            kind: 'added',
+                            beforeWidth: null,
+                            afterWidth: 600,
+                            beforeShapes: [],
+                            afterShapes: [],
+                            beforeAnchors: [],
+                            afterAnchors: [],
+                            changedFields: ['added drawing', 'outlines']
+                        }
+                    ],
+                    changedProperties: [],
+                    operationIndices: [1]
+                }
+            ],
+            kerning: [],
+            features: [],
+            fontInfo: [],
+            operations: []
+        };
+
+        const mounted = openFontDiffPanel({
+            diff,
+            title: 'Preview New Station',
+            initialCategory: 'stations',
+            resolveDrawingShapes
+        });
+
+        // Stations is a top-level tab and active initially
+        const stationsTab = mounted.overlay.querySelector(
+            '[data-diff-tab="stations"]'
+        );
+        expect(stationsTab).not.toBeNull();
+        expect(stationsTab.classList.contains('is-active')).toBe(true);
+        expect(mounted.overlay.textContent).toContain('Regular');
+        expect(mounted.overlay.textContent).toContain('Location: wght: 500');
+        expect(mounted.overlay.textContent).toContain('Metric · CapHeight');
+
+        // Switch to Glyphs tab: single added drawing still shows its tab with Added badge & resolves shapes lazily
+        mounted.overlay.querySelector('[data-diff-tab="glyphs"]').click();
+        expect(resolveDrawingShapes).toHaveBeenCalledTimes(1);
+        const drawingTab = mounted.overlay.querySelector(
+            '.font-diff-station-tabs .font-diff-tab'
+        );
+        expect(drawingTab).not.toBeNull();
+        expect(drawingTab.textContent).toContain('Regular');
+        expect(drawingTab.textContent).toContain('Added');
+        expect(
+            mounted.overlay.querySelector('.font-diff-glyph-svg')
+        ).not.toBeNull();
+        expect(
+            mounted.overlay.querySelector('.font-diff-metrics-bar').textContent
+        ).toContain('Width: 600');
+    });
 });

@@ -3472,7 +3472,14 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // Collect what each commit changed, so that saving a folder source
     // (.ufo, .glyphspackage) rewrites only those files. Glyphs reloaded from
     // their files already match them.
-    bridge.onCommittedChange((entries) => {
+    bridge.onCommittedChange((entries, context) => {
+        if (
+            context.uiBatch &&
+            context.origin === 'local' &&
+            context.uiBatch.index < context.uiBatch.count - 1
+        ) {
+            return;
+        }
         const tracker = window.fontManager?.currentFont?.folderSaveTracker;
         if (!tracker) return;
         tracker.recordEntries(
@@ -3516,6 +3523,27 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // YJS_ONLY: This funnel processes Yjs binary updates, not full
     // JSON. Entries carry workerReplayTargets for incremental drawing cache updates.
     bridge.onCommittedChange((allEntries, context) => {
+        // Consume and reset so a subsequent localOnly or rename-partial commit
+        // never inherits a stale (or previously rejected) worker forward.
+        const workerForward = latestWorkerForward;
+        latestWorkerForward = Promise.resolve();
+        // Local uiBatch packets all carry the exact same commit `allEntries`;
+        // only collect `workerForward` on intermediate packets and run
+        // filtering, AutoQA marking, and UI refresh once on the final packet.
+        if (
+            context.origin === 'local' &&
+            context.uiBatch &&
+            context.uiBatch.index < context.uiBatch.count - 1
+        ) {
+            takeCommittedUiRefresh(
+                [],
+                context.origin,
+                context.uiBatch,
+                workerForward,
+                undefined
+            );
+            return;
+        }
         // Font-deps packets and glyph-revision stamps are derived data:
         // nothing to refresh or compile. A revision stamp only announces a
         // glyph edit; the glyph’s own packet or its catch-up carries it, and
@@ -3540,10 +3568,6 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         );
         const skipped = allEntries.length > 0 && entries.length === 0;
         if (!skipped) markAutoQaGlyphsFromCommittedEntries(entries);
-        // Consume and reset so a subsequent localOnly or rename-partial commit
-        // never inherits a stale (or previously rejected) worker forward.
-        const workerForward = latestWorkerForward;
-        latestWorkerForward = Promise.resolve();
         const localUndoRedoContext =
             !skipped &&
             context.origin === 'local' &&

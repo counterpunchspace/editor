@@ -161,6 +161,15 @@ class PyO3Backend:
 
     # ── Station mutations ────────────────────────────────────────────────────
 
+    def add_station(self, request: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(_core.add_station(self._handle, json.dumps(request)))
+
+    def remove_stations(self, station_ids: list[str]) -> dict[str, Any]:
+        return json.loads(_core.remove_stations(self._handle, [str(s) for s in station_ids]))
+
+    def reinterpolate_station(self, station_id: str) -> dict[str, Any]:
+        return json.loads(_core.reinterpolate_station(self._handle, str(station_id)))
+
     def set_station_metric(self, station_id: str, metric_name: str, value: int) -> None:
         _core.set_station_metric(self._handle, station_id, metric_name, int(round(float(value))))
 

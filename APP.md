@@ -313,6 +313,13 @@ Here, undo, redo, and remote Yjs packets converge with forward GUI edits to be p
 
 ## Axes and Stations
 
+### Adding and removing stations
+
+**+ Station** in Font info opens the New Station Location dialog.
+
+- **Inspect…** clones the live Rust font document, runs the pure-Rust station addition (cached-model interpolation, axis extension, free-drawing promotion, and automatic composite recomposition) on the copy, and opens the shared Font Diff Panel with a top-level **Stations** tab and each glyph’s added or promoted drawings. Clicking **Create Station** in the preview panel commits the exact previewed station to the live font in one undo step; closing returns to the dialog without modifying the font.
+- Removing stations runs in pure Rust, restoring any former free drawings and relinking or removing background drawings atomically before updating the font.
+
 ### Adding an axis
 
 **+ Axis** in Font info opens the Add axis dialog. It adds the axis and, optionally, a copy of each existing station along it, as one undo step. Nothing is written until the user confirms.

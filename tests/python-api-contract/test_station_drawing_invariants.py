@@ -71,3 +71,34 @@ def test_component_dependency_queries(font: Any) -> None:
     assert "adieresis" in transitive
     assert "adieresis.dotbelow" in transitive
     assert "adieresis.offset" in transitive
+
+
+def test_add_reinterpolate_and_remove_station(font: Any) -> None:
+    glyph_a = font.findGlyph("a")
+    w_reg = glyph_a.findDrawingByStationId("m-reg").width
+    w_bold = glyph_a.findDrawingByStationId("m-bold").width
+    expected_mid = round((w_reg + w_bold) / 2.0)
+
+    med = font.addStation({"wght": 550}, name="Medium", station_id="m-med")
+    assert med.id == "m-med"
+    assert med.name.dflt == "Medium"
+    assert font.findStation("m-med") is not None
+    assert font.findStationByName("Medium") is not None
+
+    med_drawing = glyph_a.findDrawingByStationId("m-med")
+    assert med_drawing is not None
+    assert med_drawing.width == expected_mid
+
+    # Perturb width, then reinterpolate the station's drawings in pure Rust
+    med_drawing.width = 999
+    assert glyph_a.findDrawingByStationId("m-med").width == 999
+    reinterp = med.reinterpolateDrawings()
+    assert reinterp["stationId"] == "m-med"
+    assert reinterp["reinterpolatedDrawingCount"] >= 1
+    assert glyph_a.findDrawingByStationId("m-med").width == expected_mid
+
+    # Remove the station and verify cleanup
+    removed = med.delete()
+    assert removed["removedStationIds"] == ["m-med"]
+    assert font.findStation("m-med") is None
+    assert glyph_a.findDrawingByStationId("m-med") is None

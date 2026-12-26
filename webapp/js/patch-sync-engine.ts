@@ -502,6 +502,8 @@ type SharedLocalEmission = {
     /** First packet's envelope; later packets copy it with their sequence. */
     envelope?: CollaborationMessageEnvelope | null;
     forwardChanges?: DerivedForwardChange[];
+    /** Unwrapped emission entries shared across all packets in the batch. */
+    effectiveEntries?: ChangeLogEntry[];
     /** Entries that describe each packet; null keeps the full commit. */
     entriesByDocument: Map<string, ChangeLogEntry[]> | null;
 };
@@ -4219,6 +4221,7 @@ export class PatchSyncEngine {
         maxLive: number = PatchSyncEngine.MAX_LIVE_GLYPH_DOCS,
         protectGlyphId?: string
     ): number {
+        if (this._deferEvictSweepDepth > 0) return 0;
         if (this._liveGlyphLruOrder.size <= maxLive) return 0;
         const rawActiveGlyphName =
             typeof window !== 'undefined'
@@ -4243,9 +4246,12 @@ export class PatchSyncEngine {
             if (glyphId === activeGlyphId) continue;
             if (this._parkGlyphDoc(glyphId, protectGlyphId)) parked += 1;
         }
-        this._sweepTombstonedDormantShards();
+        if (this._deferEvictSweepDepth === 0) {
+            this._sweepTombstonedDormantShards();
+        }
         return parked;
     }
+    private _deferEvictSweepDepth = 0;
     /**
      * True when `mappedName` is still modeled in `font.glyphs` under `glyphId`
      * (CT-107 / CT-109: catalog tombstone arrived before the glyph:* delete).
@@ -8746,14 +8752,18 @@ export class PatchSyncEngine {
                 ? packets[0].entries
                 : null;
         const sharedEmission: SharedLocalEmission | undefined = sharedEntries
-            ? {
-                  entriesByDocument: isRenameBatch
-                      ? null
-                      : this._splitCommitEntriesByPacket(
-                            getEffectiveEmissionEntries(sharedEntries),
-                            packets.map((packet) => packet.documentId)
-                        )
-              }
+            ? (() => {
+                  const effective = getEffectiveEmissionEntries(sharedEntries);
+                  return {
+                      effectiveEntries: effective,
+                      entriesByDocument: isRenameBatch
+                          ? null
+                          : this._splitCommitEntriesByPacket(
+                                effective,
+                                packets.map((packet) => packet.documentId)
+                            )
+                  };
+              })()
             : undefined;
         let index = 0;
         try {
@@ -8899,8 +8909,10 @@ export class PatchSyncEngine {
         // Every packet carries an envelope: one without entries would skip
         // the device outbox and the room’s description checks. A document
         // that changed with no entries of its own is described whole.
+        const cachedEffective = shared?.effectiveEntries;
         if (
-            !getEffectiveEmissionEntries(changeLogEntries).length &&
+            !(cachedEffective ?? getEffectiveEmissionEntries(changeLogEntries))
+                .length &&
             !options?.envelopeEntries?.length &&
             !shared?.entriesByDocument?.get(documentId)?.length
         ) {
@@ -8913,7 +8925,8 @@ export class PatchSyncEngine {
         // semantic metadata shape as the original forward edit. Unwrap control
         // rows here so worker/cache/compile/broadcast consumers never need an
         // undo-specific path.
-        const emissionEntries = getEffectiveEmissionEntries(changeLogEntries);
+        const emissionEntries =
+            cachedEffective ?? getEffectiveEmissionEntries(changeLogEntries);
         // Entries describing this packet alone (multi-document commits);
         // otherwise every packet carries the commit's entries.
         const packetEntries =
@@ -16682,13 +16695,29 @@ export class PatchSyncEngine {
             ])
         ];
         for (const documentId of allTouchedDocIds) {
-            assertDocumentWritable(
-                this._requireDocForId(documentId),
-                documentId,
-                this._brokenScope
-            );
+            const glyphId = glyphIdFromDocumentId(documentId);
+            if (glyphId) {
+                const entry = this._glyphShards.get(glyphId);
+                if (!entry) {
+                    throw new Error(
+                        `[PatchSyncEngine] “${documentId}” is not loaded in this window`
+                    );
+                }
+                assertDocumentWritable(
+                    entry.kind === 'live' ? entry.doc : null,
+                    documentId,
+                    this._brokenScope
+                );
+            } else {
+                assertDocumentWritable(
+                    this._requireDocForId(documentId),
+                    documentId,
+                    this._brokenScope
+                );
+            }
         }
         this._pushApplyKind(ApplyKind.ManualEmit);
+        this._deferEvictSweepDepth += 1;
         try {
             // The worker's bytes never go out themselves: applying them here
             // queues exactly what they changed in this window's documents,
@@ -16795,6 +16824,13 @@ export class PatchSyncEngine {
                 });
             }
         } finally {
+            this._deferEvictSweepDepth = Math.max(
+                0,
+                this._deferEvictSweepDepth - 1
+            );
+            if (this._deferEvictSweepDepth === 0) {
+                this._evictIdleLiveGlyphDocs();
+            }
             this._popApplyKind();
         }
         this._flushStrandedOutboxes();

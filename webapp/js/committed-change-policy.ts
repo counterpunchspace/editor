@@ -1064,13 +1064,22 @@ function isBackgroundDrawingRootEntry(
     )
         return false;
     if (
-        fontModel?.findGlyph?.(segments[1])?.findDrawingById?.(segments[3])
-            ?.is_background === true
-    )
-        return true;
-    return (
         (isRecord(entry.oldValue) && entry.oldValue.is_background === true) ||
         (isRecord(entry.newValue) && entry.newValue.is_background === true)
+    )
+        return true;
+    // If both snapshots are present and explicitly non-background, avoid
+    // hitting the RustDoc proxy via `findGlyph().findDrawingById()`.
+    if (
+        (entry.oldValue === undefined || isRecord(entry.oldValue)) &&
+        (entry.newValue === undefined || isRecord(entry.newValue)) &&
+        (isRecord(entry.oldValue) || isRecord(entry.newValue))
+    ) {
+        return false;
+    }
+    return (
+        fontModel?.findGlyph?.(segments[1])?.findDrawingById?.(segments[3])
+            ?.is_background === true
     );
 }
 
@@ -1090,32 +1099,29 @@ export function entriesTouchOnlyBackgroundDrawings(
     const flatEntries = flattenCommittedSemanticEntries(entries);
     if (flatEntries.length === 0) return false;
     let hasBackgroundDrawingAddOrRemove = false;
+    let hasLayerOrder = false;
     for (const entry of flatEntries) {
         if (entry.glyphRenames?.length) return false;
         const path = typeof entry.path === 'string' ? entry.path : '';
         if (!path) return false;
-        const segments = getPathSegments(path);
-        if (isBackgroundDrawingRootEntry(entry, segments, fontModel)) {
-            hasBackgroundDrawingAddOrRemove = true;
-        }
-    }
-    for (const entry of flatEntries) {
-        const path = typeof entry.path === 'string' ? entry.path : '';
         const segments = getPathSegments(path);
         if (
             segments.length >= 4 &&
             segments[0] === 'glyphs' &&
             segments[2] === 'layers'
         ) {
+            if (isBackgroundDrawingRootEntry(entry, segments, fontModel)) {
+                hasBackgroundDrawingAddOrRemove = true;
+                continue;
+            }
+            if (segments.length === 5 && segments[4] === 'background_layer_id')
+                continue;
             if (
+                segments.length > 4 &&
                 fontModel
                     ?.findGlyph?.(segments[1])
                     ?.findDrawingById?.(segments[3])?.is_background === true
             )
-                continue;
-            if (isBackgroundDrawingRootEntry(entry, segments, fontModel))
-                continue;
-            if (segments.length === 5 && segments[4] === 'background_layer_id')
                 continue;
             return false;
         }
@@ -1124,10 +1130,11 @@ export function entriesTouchOnlyBackgroundDrawings(
             segments[0] === 'glyphs' &&
             segments[2] === 'layerOrder'
         ) {
-            if (hasBackgroundDrawingAddOrRemove) continue;
-            return false;
+            hasLayerOrder = true;
+            continue;
         }
         return false;
     }
+    if (hasLayerOrder && !hasBackgroundDrawingAddOrRemove) return false;
     return true;
 }

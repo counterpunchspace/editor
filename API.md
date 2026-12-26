@@ -179,6 +179,15 @@ Find a glyph by name.
 #### `findGlyphByCodepoint(codepoint: int) -> Glyph | None`
 Find a glyph by Unicode codepoint.
 
+#### `addStation(location: dict[str, float] | None = None, *, name: str | None = None, metric_template_station_id: str | None = None, station_id: str | None = None) -> Station`
+Add a new station at `location` with interpolated drawings and automatic composite recomposition.
+
+#### `removeStations(station_ids: Iterable[str]) -> dict[str, Any]`
+Remove one or more stations, restoring former free drawings and relinking/removing backgrounds.
+
+#### `removeStation(station_id: str) -> dict[str, Any]`
+Remove a single station by ID.
+
 #### `addGlyph(name: str, category: str = 'Base', *, codepoints: list[int] | None = None) -> Glyph`
 Add a new glyph to the font.
 
@@ -773,6 +782,12 @@ Add a new guide to this station.
 
 #### `removeGuide(index: int) -> None`
 Remove a guide at the specified index.
+
+#### `reinterpolateDrawings() -> dict[str, Any]`
+Reinterpolate every non-background drawing belonging to this station from the remaining stations.
+
+#### `delete() -> dict[str, Any]`
+Remove this station and its drawings from the parent font.
 
 ---
 

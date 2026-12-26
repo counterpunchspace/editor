@@ -2083,6 +2083,40 @@ impl SessionArena {
         crate::convert::convert_to_counterpunch(&mut slot.layer, options, inputs)
     }
 
+    /// Add a station (master) with cached-model interpolation, free-drawing
+    /// promotion, axis extension, and automatic composite recomposition in pure Rust.
+    pub fn add_station(
+        &mut self,
+        handle: FontHandle,
+        request: &crate::station_ops::AddStationRequest,
+    ) -> CoreResult<crate::station_ops::AddStationResult> {
+        let slot = self.slot_mut_writable(handle, "add_station")?;
+        crate::station_ops::add_station_in_layer(&mut slot.layer, request)
+    }
+
+    /// Remove one or more stations (masters) in pure Rust, restoring former
+    /// free drawings and relinking/removing background drawings atomically.
+    pub fn remove_stations(
+        &mut self,
+        handle: FontHandle,
+        station_ids: &[String],
+    ) -> CoreResult<crate::station_ops::RemoveStationsResult> {
+        let slot = self.slot_mut_writable(handle, "remove_stations")?;
+        crate::station_ops::remove_stations_in_layer(&mut slot.layer, station_ids)
+    }
+
+    /// Reinterpolate every non-background drawing belonging to `station_id`
+    /// from the remaining stations in pure Rust, preserving guides and
+    /// recomposing automatic composites.
+    pub fn reinterpolate_station(
+        &mut self,
+        handle: FontHandle,
+        station_id: &str,
+    ) -> CoreResult<crate::station_ops::ReinterpolateStationResult> {
+        let slot = self.slot_mut_writable(handle, "reinterpolate_station")?;
+        crate::station_ops::reinterpolate_station_in_layer(&mut slot.layer, station_id)
+    }
+
     /// Rename a kerning group and rewrite all referencing LTR/RTL kerning pairs.
     pub fn rename_kerning_group(
         &mut self,

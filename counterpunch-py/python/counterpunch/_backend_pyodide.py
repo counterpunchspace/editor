@@ -617,6 +617,27 @@ class PyodideJSBackend:
 
     # ── Station mutations ────────────────────────────────────────────────────
 
+    def add_station(self, request: dict[str, Any]) -> dict[str, Any]:
+        try:
+            res = self._js_font.addStationSync(_to_js_value(request))
+            return _to_py_json(res) or {}
+        finally:
+            self._invalidate_caches()
+
+    def remove_stations(self, station_ids: list[str]) -> dict[str, Any]:
+        try:
+            res = self._js_font.removeStationsSync(_to_js_value([str(s) for s in station_ids]))
+            return _to_py_json(res) or {}
+        finally:
+            self._invalidate_caches()
+
+    def reinterpolate_station(self, station_id: str) -> dict[str, Any]:
+        try:
+            res = self._js_font.reinterpolateStationSync(str(station_id))
+            return _to_py_json(res) or {}
+        finally:
+            self._invalidate_caches()
+
     def set_station_metric(self, station_id: str, metric_name: str, value: int) -> None:
         try:
             st = self._js_station(station_id)

@@ -614,6 +614,7 @@ export type RustBatchMetadata = {
         oldValue?: unknown;
         newValue: unknown;
     } | null;
+    rustComplete?: boolean;
 };
 
 export type RustBatchDocumentUpdate = {
@@ -2335,7 +2336,8 @@ class FontManager {
             layerOperations: drawingOperations,
             mastersOperation: stationsOperation,
             axesOperation,
-            instancesOperation
+            instancesOperation,
+            ...(rawMetadata.rustComplete === true ? { rustComplete: true } : {})
         };
     }
     private async requestRustBatchFromWorker(
