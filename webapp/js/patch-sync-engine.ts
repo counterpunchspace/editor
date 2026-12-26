@@ -15181,7 +15181,16 @@ export class PatchSyncEngine {
         for (const key of Object.keys(fontRecord)) {
             if (key === 'glyphs' || key === 'glyphOrder') continue;
             if (key === CORE_CODEPOINT_INDEX_KEY && this.roomLayout) continue;
-            if (!nextTopLevelKeys.has(key)) delete fontRecord[key];
+            if (!nextTopLevelKeys.has(key)) {
+                if (key === 'features' && isCollabTraceOn()) {
+                    recordCollabTrace('features-sync-op', [], {
+                        op: 'rehydrate-delete-features',
+                        handle: this._docHandle,
+                        roomLayout: Boolean(this.roomLayout)
+                    });
+                }
+                delete fontRecord[key];
+            }
         }
     }
     private _rehydrateEntireFontJsonFromYDoc(options?: {
@@ -15893,6 +15902,19 @@ export class PatchSyncEngine {
         }
         const fontRecord = this._docView() as Record<string, unknown>;
         const value = this._readTopLevelJsonFromY(key);
+        if (key === 'features' && isCollabTraceOn()) {
+            recordCollabTrace('features-sync-op', [], {
+                op: 'sync-top-level-features',
+                handle: this._docHandle,
+                roomLayout: Boolean(this.roomLayout),
+                valueKind:
+                    value === undefined
+                        ? 'undefined'
+                        : value === null
+                          ? 'null'
+                          : typeof value
+            });
+        }
         if (value === undefined) {
             if (key === CORE_CODEPOINT_INDEX_KEY && this.roomLayout) {
                 // Derived in memory from the catalog under layout 2.

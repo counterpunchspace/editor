@@ -10,6 +10,7 @@
 
 import * as webWasm from '../wasm-dist/babelfont_fontc_web';
 import type { Babelfont } from './babelfont';
+import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
 
 export const RUST_DOC_HANDLE = Symbol.for('counterpunch.rustDocHandle');
 export const RUST_DOC_PATH = Symbol.for('counterpunch.rustDocPath');
@@ -622,6 +623,22 @@ export function openRustDoc(input: string | Record<string, unknown>): number {
     const json =
         typeof input === 'string' ? input : JSON.stringify(input ?? {});
     const handle = backend.doc_open_json(json);
+    if (isCollabTraceOn()) {
+        const hasFeatures =
+            typeof input === 'string'
+                ? input.includes('"features"')
+                : Boolean(
+                      input &&
+                      typeof input === 'object' &&
+                      'features' in input &&
+                      (input as Record<string, unknown>).features != null
+                  );
+        recordCollabTrace('features-rustdoc-op', [], {
+            op: 'openRustDoc',
+            handle,
+            hasFeatures
+        });
+    }
     if (input && typeof input === 'object')
         plainObjectToHandle.set(input, handle);
     return handle;
@@ -3088,6 +3105,20 @@ function writeValueAtPath(
     path: (string | number)[],
     value: unknown
 ): boolean {
+    if (isCollabTraceOn() && (path.length === 0 || path[0] === 'features')) {
+        recordCollabTrace('features-rustdoc-op', [], {
+            op: 'writeValueAtPath',
+            handle,
+            path,
+            valueKind:
+                value === undefined
+                    ? 'undefined'
+                    : value === null
+                      ? 'null'
+                      : typeof value,
+            caller: (new Error().stack || '').split('\n').slice(1, 5)
+        });
+    }
     const prevRev = backend.doc_revision(handle);
     const deleteAndPatch = (): boolean => {
         invalidateProxySubtree(handle, path, true);
@@ -3624,6 +3655,17 @@ function createRustDocObjectProxy(
         deleteProperty(_t, prop) {
             if (typeof prop === 'symbol') return true;
             const childPath = [...basePath, prop];
+            if (
+                isCollabTraceOn() &&
+                (childPath.length === 0 || childPath[0] === 'features')
+            ) {
+                recordCollabTrace('features-rustdoc-op', [], {
+                    op: 'deleteProperty',
+                    handle,
+                    path: childPath,
+                    caller: (new Error().stack || '').split('\n').slice(1, 5)
+                });
+            }
             const prevRev = backend.doc_revision(handle);
             invalidateProxySubtree(handle, childPath, true);
             const ok = backend.doc_delete_path(handle, encodePath(childPath));
