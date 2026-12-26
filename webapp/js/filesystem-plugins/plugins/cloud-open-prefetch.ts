@@ -29,6 +29,7 @@ import {
 import { shouldAutoSparseHydrate } from '../cloud-shard-limits';
 
 export const SPECULATIVE_PREFETCH_TTL_MS = 45_000;
+export const STRUCTURAL_PACK_HEAD_START_MS = 25;
 
 export const PREFETCHED_LAYOUT_DOCUMENT_IDS = [
     FONT_FEATURES_DOCUMENT_ID,
@@ -144,6 +145,7 @@ export function startSpeculativeCloudOpenPrefetch(
     const controller =
         typeof AbortController !== 'undefined' ? new AbortController() : null;
     const startedAt = Date.now();
+    let aborted = false;
 
     // Start worker WASM compilation as soon as main-thread WASM is ready
     // rather than waiting for the structural `/pack` HTTP RTT too, so sparse
@@ -202,22 +204,65 @@ export function startSpeculativeCloudOpenPrefetch(
         }
     });
 
-    // Wait for the tiny 5-shard structural `/pack` to complete before starting
-    // the multi-lane glyph `/pack` prefetch. Firing glyph `/pack` requests
-    // earlier sends 2–5 concurrent requests to the single-threaded `font-core`
-    // DO (`fetchHubAccessEpochContext`) while `structuralPackPromise` is still
-    // reading `font-core`, starving structural hydration. Starting glyph
-    // `/pack` immediately upon `structuralPackPromise` resolution gives
-    // structural reads uncontended DO access while glyph downloads still
-    // overlap with WASM ready, `coreDecodeMs`, `openRustDoc`, and SHA-256
-    // hashing.
+    // Give the tiny 5-shard structural `/pack` a tight 25ms head start after
+    // `roomTokenPromise` resolves so its `font-core` DO read enters first
+    // without serializing the full structural `/pack` HTTP RTT before glyph
+    // `/pack` starts. Short-circuit immediately if `structuralPackPromise`
+    // settles sooner, and cancel cleanly on `abort()`.
     const bufferedGlyphBatches: SpeculativeGlyphBatch[] = [];
     let glyphBatchSubscriber: SpeculativeGlyphBatchSubscriber | null = null;
+    let structuralHeadStartTimer: ReturnType<typeof setTimeout> | null = null;
+    let resolveHeadStart: (() => void) | null = null;
+    let structuralSettled = false;
+    let structuralFailed = false;
+
+    const finishHeadStart = () => {
+        if (structuralHeadStartTimer !== null) {
+            clearTimeout(structuralHeadStartTimer);
+            structuralHeadStartTimer = null;
+        }
+        const resolve = resolveHeadStart;
+        resolveHeadStart = null;
+        resolve?.();
+    };
+
+    const structuralHeadStartPromise: Promise<void> = roomTokenPromise.then(
+        () => {
+            if (aborted || controller?.signal.aborted || structuralSettled) {
+                return;
+            }
+            return new Promise<void>((resolve) => {
+                resolveHeadStart = resolve;
+                structuralHeadStartTimer = setTimeout(
+                    finishHeadStart,
+                    STRUCTURAL_PACK_HEAD_START_MS
+                );
+            });
+        },
+        () => undefined
+    );
+
+    structuralPackPromise.then(
+        () => {
+            structuralSettled = true;
+            finishHeadStart();
+        },
+        () => {
+            structuralSettled = true;
+            structuralFailed = true;
+            finishHeadStart();
+        }
+    );
 
     const glyphPackPromise: Promise<SpeculativeGlyphPackResult | null> =
-        structuralPackPromise.then(
+        structuralHeadStartPromise.then(
             async () => {
-                if (controller?.signal.aborted || !roomTokenResult) {
+                if (
+                    aborted ||
+                    controller?.signal.aborted ||
+                    structuralFailed ||
+                    !roomTokenResult
+                ) {
                     return null;
                 }
                 const result = roomTokenResult;
@@ -249,6 +294,7 @@ export function startSpeculativeCloudOpenPrefetch(
                                 : {}),
                             onBatchReady: (batchShards) => {
                                 if (
+                                    aborted ||
                                     controller?.signal.aborted ||
                                     batchShards.size === 0
                                 ) {
@@ -333,6 +379,7 @@ export function startSpeculativeCloudOpenPrefetch(
             };
         },
         abort: () => {
+            aborted = true;
             glyphBatchSubscriber = null;
             bufferedGlyphBatches.length = 0;
             try {
@@ -340,6 +387,7 @@ export function startSpeculativeCloudOpenPrefetch(
             } catch {
                 // Ignore abort errors
             }
+            finishHeadStart();
         }
     };
     pendingPrefetch = entry;

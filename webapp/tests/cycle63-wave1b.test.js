@@ -326,7 +326,7 @@ describe('Cycle 62 Wave 2 regression: Component.transform omitted translation & 
     });
 });
 
-describe('Cycle 63 Wave 1B: cloud-open-prefetch waits for structuralPackPromise before launching glyph /pack', () => {
+describe('Cycle 63/64 Wave 1B: cloud-open-prefetch 25ms structural head-start stagger', () => {
     const originalFetch = global.fetch;
 
     afterEach(() => {
@@ -336,7 +336,7 @@ describe('Cycle 63 Wave 1B: cloud-open-prefetch waits for structuralPackPromise 
         consumeSpeculativeCloudOpenPrefetch('__cleanup__');
     });
 
-    test('does not launch glyph /pack while structuralPackPromise is in flight, then launches immediately upon resolution', async () => {
+    test('gives structuralPackPromise a 25ms head start, then overlaps glyph /pack while structural is still in flight', async () => {
         jest.useFakeTimers();
         const structuralGate = createDeferred();
         const hydrateCalls = [];
@@ -373,20 +373,23 @@ describe('Cycle 63 Wave 1B: cloud-open-prefetch waits for structuralPackPromise 
         expect(hydrateCalls).toHaveLength(1);
         expect(hydrateCalls[0]).toContain(FONT_CORE_DOCUMENT_ID);
 
-        // Even after advancing well past the old 50ms stagger, glyph pack must
-        // still wait so structuralPack has exclusive access to font-core DO.
-        jest.advanceTimersByTime(500);
+        // Just before the 25ms head start elapses, glyph pack still waits.
+        jest.advanceTimersByTime(24);
         await flushMicrotasks();
         expect(hydrateCalls).toHaveLength(1);
 
-        // The instant structuralPackPromise resolves, glyph pack launches.
-        structuralGate.resolve(
-            new Map([[FONT_CORE_DOCUMENT_ID, new Uint8Array([9])]])
-        );
+        // At 25ms, glyph pack launches in parallel while structuralPackPromise
+        // is still pending.
+        jest.advanceTimersByTime(1);
         const glyphResult = await entry.glyphPackPromise;
         expect(hydrateCalls).toHaveLength(2);
         expect(hydrateCalls[1]).toEqual(['glyph:g1', 'glyph:g2']);
         expect(glyphResult?.shards.size).toBe(2);
+
+        structuralGate.resolve(
+            new Map([[FONT_CORE_DOCUMENT_ID, new Uint8Array([9])]])
+        );
+        await entry.structuralPackPromise;
     });
 
     test('resolves glyphPackPromise to null without fetching glyphs when structuralPackPromise rejects', async () => {

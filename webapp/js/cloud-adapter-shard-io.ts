@@ -470,12 +470,19 @@ type ShardIoHydrateArgs = [
     cursor: CloudShardIoProgress
 ];
 
+export interface SaveGrantInFlight {
+    glyphCount: number;
+    promise: Promise<void>;
+    controller: AbortController | null;
+    activeCallers: number;
+}
+
 export interface CloudAdapterShardIoHost {
     _assetId: string;
     _websiteBaseUrl: string;
     _saveGrant: unknown;
     _saveGrantGlyphCount?: number;
-    _saveGrantInFlight?: { glyphCount: number; promise: Promise<void> } | null;
+    _saveGrantInFlight?: SaveGrantInFlight | null;
     _noteTransferActivity(activity: 'sending' | 'receiving'): void;
     _noteHydratedLogId?(documentId: string, logId: number | null): void;
     _ensureSaveGrant(glyphCount: number, signal?: AbortSignal): Promise<void>;
@@ -551,6 +558,74 @@ function isSaveGrantFresh(grant: unknown, now = Date.now()): boolean {
     return true;
 }
 
+function createAbortError(signal: AbortSignal): Error {
+    if (signal.reason instanceof Error) {
+        return signal.reason;
+    }
+    return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function awaitSaveGrantInFlight(
+    host: CloudAdapterShardIoHost,
+    inFlight: SaveGrantInFlight,
+    signal?: AbortSignal
+): Promise<void> {
+    throwIfAborted(signal);
+    inFlight.activeCallers += 1;
+    let released = false;
+    const release = (abortedByCaller: boolean) => {
+        if (released) return;
+        released = true;
+        inFlight.activeCallers = Math.max(0, inFlight.activeCallers - 1);
+        if (abortedByCaller && inFlight.activeCallers === 0) {
+            if (host._saveGrantInFlight === inFlight) {
+                host._saveGrantInFlight = null;
+            }
+            try {
+                inFlight.controller?.abort();
+            } catch {
+                // Ignore abort errors
+            }
+        }
+    };
+
+    if (!signal) {
+        return inFlight.promise.finally(() => release(false));
+    }
+
+    return new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            release(true);
+            reject(createAbortError(signal));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        inFlight.promise.then(
+            () => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', onAbort);
+                release(false);
+                if (signal.aborted) {
+                    reject(createAbortError(signal));
+                    return;
+                }
+                resolve();
+            },
+            (error) => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', onAbort);
+                release(false);
+                reject(error);
+            }
+        );
+    });
+}
+
 export const cloudAdapterShardIoMethods = {
     setSaveGrant(
         this: CloudAdapterShardIoHost,
@@ -581,11 +656,25 @@ export const cloudAdapterShardIoMethods = {
         }
         throwIfAborted(signal);
         const existingInFlight = this._saveGrantInFlight;
-        if (existingInFlight && existingInFlight.glyphCount >= glyphCount) {
-            await existingInFlight.promise;
-            throwIfAborted(signal);
+        if (
+            existingInFlight &&
+            existingInFlight.glyphCount >= glyphCount &&
+            !existingInFlight.controller?.signal.aborted
+        ) {
+            await awaitSaveGrantInFlight(this, existingInFlight, signal);
             return;
         }
+        const internalController =
+            typeof AbortController !== 'undefined'
+                ? new AbortController()
+                : null;
+        const inFlight: SaveGrantInFlight = {
+            glyphCount,
+            promise: Promise.resolve(),
+            controller: internalController,
+            activeCallers: 0
+        };
+        this._saveGrantInFlight = inFlight;
         const inFlightPromise = (async () => {
             try {
                 const response = await fetch(
@@ -598,7 +687,10 @@ export const cloudAdapterShardIoMethods = {
                             'Content-Type': 'application/json'
                         }),
                         body: JSON.stringify({ glyphCount }),
-                        signal: abortSignalWithTimeout(signal, 15_000)
+                        signal: abortSignalWithTimeout(
+                            internalController?.signal,
+                            15_000
+                        )
                     }
                 );
                 if (!response.ok) return;
@@ -609,20 +701,17 @@ export const cloudAdapterShardIoMethods = {
                     this._saveGrant = data.grant;
                     this._saveGrantGlyphCount = glyphCount;
                 }
-            } catch (error) {
-                if (signal?.aborted) throw error;
-                /* The room still accepts a per-pack authorize grant. */
+            } catch {
+                /* The room still accepts a per-pack authorize grant; each
+                   caller's own AbortSignal rejects independently. */
+            } finally {
+                if (this._saveGrantInFlight === inFlight) {
+                    this._saveGrantInFlight = null;
+                }
             }
         })();
-        const inFlight = { glyphCount, promise: inFlightPromise };
-        this._saveGrantInFlight = inFlight;
-        try {
-            await inFlightPromise;
-        } finally {
-            if (this._saveGrantInFlight === inFlight) {
-                this._saveGrantInFlight = null;
-            }
-        }
+        inFlight.promise = inFlightPromise;
+        await awaitSaveGrantInFlight(this, inFlight, signal);
     },
     async _runPackSlots<T, R>(
         batches: T[][],
