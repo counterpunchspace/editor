@@ -12,7 +12,7 @@ ydoc = ["dep:yrs"]
 shaping = ["dep:harfrust"]
 
 [dependencies]
-babelfont = { git = "https://github.com/yanone/babelfont-rs", rev = "35857efee51f0bf84aea6867c8ea9c8efccf6251" }
+babelfont = { git = "https://github.com/yanone/babelfont-rs", rev = "ab4dfc99bd32ff3abd3da19219065f1a1a398bb6" }
 fontdrasil = { version = "1.0.0" }
 indexmap = "2"
 kurbo = "0.13"
