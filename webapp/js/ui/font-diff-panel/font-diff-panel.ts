@@ -1,5 +1,11 @@
-import { createPythonLineDiffRows } from '../../assistant/chat-view';
 import type { FontDiffConflict } from '../../font-diff/font-diff-apply';
+import {
+    buildSideBySideLineDiff,
+    formatDiffValueForLines,
+    formatOpenTypeCodeForDiff,
+    renderSplitDiffHtml,
+    wireSplitDiffScrollSync
+} from './split-line-diff';
 import {
     formatFontDiffBriefSummary,
     type FontDiff,
@@ -1156,29 +1162,39 @@ export function mountFontDiffView(
                 '<div class="font-diff-empty">Select a feature block to inspect.</div>';
             return;
         }
-        const rows = createPythonLineDiffRows(f.beforeCode, f.afterCode);
-        const rowsHtml = rows
-            .map((row) => {
-                const prefix =
-                    row.type === 'added'
-                        ? '+'
-                        : row.type === 'removed'
-                          ? '−'
-                          : row.type === 'omitted'
-                            ? '…'
-                            : ' ';
-                return `<div class="font-diff-code-row font-diff-code-${row.type}"><span class="font-diff-code-prefix">${prefix}</span><code>${escapeHtml(row.text)}</code></div>`;
-            })
+        const beforeFormatted = formatOpenTypeCodeForDiff(
+            f.section,
+            f.beforeCode
+        );
+        const afterFormatted = formatOpenTypeCodeForDiff(
+            f.section,
+            f.afterCode
+        );
+        const splitDiff = buildSideBySideLineDiff(
+            beforeFormatted,
+            afterFormatted
+        );
+        const statsHtml = [
+            splitDiff.addedLines > 0
+                ? `<span class="font-diff-line-stat is-added">+${splitDiff.addedLines}</span>`
+                : '',
+            splitDiff.removedLines > 0
+                ? `<span class="font-diff-line-stat is-removed">−${splitDiff.removedLines}</span>`
+                : ''
+        ]
+            .filter(Boolean)
             .join('');
         detailEl.innerHTML = `
             <div class="font-diff-detail-header">
                 <h4>${escapeHtml(f.section)}: ${escapeHtml(f.tag)} ${kindBadgeHtml(f.kind)}</h4>
+                <div class="font-diff-line-stats">${statsHtml}</div>
             </div>
-            <div class="font-diff-detail-panel">
+            <div class="font-diff-detail-panel font-diff-detail-panel-split">
                 ${conflictBannerFor(f.id)}
-                <div class="font-diff-code-viewer">${rowsHtml}</div>
+                ${renderSplitDiffHtml(splitDiff, { beforeLabel: 'Before', afterLabel: 'After' })}
             </div>
         `;
+        wireSplitDiffScrollSync(detailEl);
     };
 
     const renderFeaturesTab = (q: string) => {
@@ -1285,48 +1301,110 @@ export function mountFontDiffView(
         const filtered: FontDiffPropertyItem[] = q
             ? diff.fontInfo.filter((p) => p.label.toLowerCase().includes(q))
             : diff.fontInfo;
+
+        const isScalarLine = (val: unknown): boolean => {
+            if (val === undefined || val === null) return true;
+            if (
+                typeof val === 'number' ||
+                typeof val === 'boolean' ||
+                (typeof val === 'string' &&
+                    !val.includes('\n') &&
+                    val.length <= 80)
+            ) {
+                return true;
+            }
+            return false;
+        };
+
+        const itemsHtml = filtered
+            .map((p, idx) => {
+                if (isScalarLine(p.beforeValue) && isScalarLine(p.afterValue)) {
+                    const beforeStr = formatJsonPreview(p.beforeValue);
+                    const afterStr = formatJsonPreview(p.afterValue);
+                    return `
+                        <div class="font-diff-info-card is-scalar">
+                            <div class="font-diff-info-card-header">
+                                <span class="font-diff-info-card-title">${escapeHtml(p.label)} ${kindBadgeHtml(p.kind)}</span>
+                                <span class="font-diff-info-scalar-values">
+                                    <code class="font-diff-scalar-before">${escapeHtml(beforeStr)}</code>
+                                    <span class="font-diff-scalar-arrow">→</span>
+                                    <code class="font-diff-scalar-after">${escapeHtml(afterStr)}</code>
+                                </span>
+                            </div>
+                        </div>
+                    `;
+                }
+
+                const beforeText = formatDiffValueForLines(p.beforeValue);
+                const afterText = formatDiffValueForLines(p.afterValue);
+                const splitDiff = buildSideBySideLineDiff(
+                    beforeText,
+                    afterText
+                );
+                const statsHtml = [
+                    splitDiff.addedLines > 0
+                        ? `<span class="font-diff-line-stat is-added">+${splitDiff.addedLines}</span>`
+                        : '',
+                    splitDiff.removedLines > 0
+                        ? `<span class="font-diff-line-stat is-removed">−${splitDiff.removedLines}</span>`
+                        : ''
+                ]
+                    .filter(Boolean)
+                    .join('');
+
+                return `
+                    <div class="font-diff-info-card" data-info-card="${idx}" data-expanded="false">
+                        <button type="button" class="font-diff-info-card-toggle" aria-expanded="false">
+                            <span class="font-diff-info-card-chevron" aria-hidden="true">▸</span>
+                            <span class="font-diff-info-card-title">${escapeHtml(p.label)} ${kindBadgeHtml(p.kind)}</span>
+                            <span class="font-diff-line-stats">${statsHtml}</span>
+                            <span class="font-diff-info-card-action">Show diff</span>
+                        </button>
+                        <div class="font-diff-info-card-body" hidden>
+                            ${renderSplitDiffHtml(splitDiff, {
+                                beforeLabel: 'Before',
+                                afterLabel: 'After',
+                                compact: true
+                            })}
+                        </div>
+                    </div>
+                `;
+            })
+            .join('');
+
         panelEl.innerHTML = `
-            <div class="font-diff-table-scroll">
-                <table class="font-diff-table font-diff-info-table">
-                    <thead>
-                        <tr><th>Property</th><th>Before</th><th>After</th></tr>
-                    </thead>
-                    <tbody>
-                        ${filtered
-                            .map(
-                                (p) => `<tr>
-                                    <td>${escapeHtml(p.label)} ${kindBadgeHtml(p.kind)}</td>
-                                    <td>${formatExpandableValueHtml(p.beforeValue)}</td>
-                                    <td>${formatExpandableValueHtml(p.afterValue)}</td>
-                                </tr>`
-                            )
-                            .join('')}
-                    </tbody>
-                </table>
+            <div class="font-diff-info-list">
+                ${itemsHtml || '<div class="font-diff-empty">No matching font info fields.</div>'}
             </div>
         `;
+
+        wireSplitDiffScrollSync(panelEl);
+
         panelEl
-            .querySelectorAll<HTMLButtonElement>('.font-diff-expand-btn')
+            .querySelectorAll<HTMLButtonElement>('.font-diff-info-card-toggle')
             .forEach((btn) => {
                 btn.addEventListener('click', () => {
-                    const wrap = btn.closest<HTMLElement>(
-                        '.font-diff-expandable'
+                    const card = btn.closest<HTMLElement>(
+                        '.font-diff-info-card'
                     );
-                    if (!wrap) return;
-                    const expanded = wrap.dataset.expanded === 'true';
-                    const next = !expanded;
-                    wrap.dataset.expanded = String(next);
-                    const shortEl = wrap.querySelector<HTMLElement>(
-                        '.font-diff-pre-short'
+                    if (!card) return;
+                    const next = card.dataset.expanded !== 'true';
+                    card.dataset.expanded = String(next);
+                    btn.setAttribute('aria-expanded', String(next));
+                    const chevron = btn.querySelector<HTMLElement>(
+                        '.font-diff-info-card-chevron'
                     );
-                    const fullEl = wrap.querySelector<HTMLElement>(
-                        '.font-diff-pre-full'
+                    const action = btn.querySelector<HTMLElement>(
+                        '.font-diff-info-card-action'
                     );
-                    if (shortEl) shortEl.hidden = next;
-                    if (fullEl) fullEl.hidden = !next;
-                    btn.textContent = next
-                        ? 'Show less'
-                        : `Show more (${(fullEl?.textContent?.length ?? 0).toLocaleString()} chars)`;
+                    const body = card.querySelector<HTMLElement>(
+                        '.font-diff-info-card-body'
+                    );
+                    if (chevron) chevron.textContent = next ? '▾' : '▸';
+                    if (action) {
+                        action.textContent = next ? 'Hide diff' : 'Show diff';
+                    }
+                    if (body) body.hidden = !next;
                 });
             });
     };

@@ -178,7 +178,7 @@ describe('Reusable FontDiff UI components', () => {
         // Switch to Features tab and verify code diff
         mounted.overlay.querySelector('[data-diff-tab="features"]').click();
         expect(
-            mounted.overlay.querySelector('.font-diff-code-viewer').textContent
+            mounted.overlay.querySelector('.font-diff-split').textContent
         ).toContain('sub f i by f_i;');
 
         // Filter items in the active tab
@@ -344,5 +344,148 @@ describe('Reusable FontDiff UI components', () => {
         expect(
             mounted.overlay.querySelector('.font-diff-metrics-bar').textContent
         ).toContain('Width: 600');
+    });
+
+    test('Font Info and OpenType Features render line-linked red/green split diff; Font Info expands both panes together', () => {
+        const diff = {
+            isEmpty: false,
+            summary: {
+                totalOperations: 2,
+                glyphsAdded: 0,
+                glyphsModified: 0,
+                glyphsRemoved: 0,
+                kerningChanged: 0,
+                featuresChanged: 1,
+                fontInfoChanged: 1
+            },
+            glyphs: [],
+            kerning: [],
+            features: [
+                {
+                    id: 'feature:liga',
+                    section: 'Feature',
+                    tag: 'liga',
+                    kind: 'modified',
+                    beforeCode: 'sub f i by fi;\nsub f l by fl;\n',
+                    afterCode:
+                        'sub f i by fi;\nsub f f by f_f;\nsub f l by fl;\n',
+                    operationIndices: [0]
+                }
+            ],
+            fontInfo: [
+                {
+                    id: 'info:axes',
+                    path: ['axes'],
+                    label: 'Axes (list)',
+                    kind: 'modified',
+                    beforeValue: [
+                        { tag: 'wght', min: 200, default: 400, max: 800 }
+                    ],
+                    afterValue: [
+                        { tag: 'wght', min: 200, default: 400, max: 800 },
+                        { tag: 'wdth', min: 100, default: 100, max: 125 }
+                    ],
+                    operationIndices: [1]
+                }
+            ],
+            operations: []
+        };
+
+        const mounted = openFontDiffPanel({
+            diff,
+            title: 'Split Diff Test',
+            initialCategory: 'fontInfo'
+        });
+
+        // Font Info structured field starts collapsed
+        const card = mounted.overlay.querySelector('.font-diff-info-card');
+        expect(card).not.toBeNull();
+        expect(card.dataset.expanded).toBe('false');
+        const body = card.querySelector('.font-diff-info-card-body');
+        expect(body.hidden).toBe(true);
+        expect(
+            card.querySelector('.font-diff-line-stat.is-added')
+        ).not.toBeNull();
+
+        // Clicking toggle expands both Before and After together in a split diff
+        card.querySelector('.font-diff-info-card-toggle').click();
+        expect(card.dataset.expanded).toBe('true');
+        expect(body.hidden).toBe(false);
+        const beforePane = card.querySelector('[data-split-pane="before"]');
+        const afterPane = card.querySelector('[data-split-pane="after"]');
+        expect(beforePane).not.toBeNull();
+        expect(afterPane).not.toBeNull();
+        expect(beforePane.querySelectorAll('.font-diff-split-row').length).toBe(
+            afterPane.querySelectorAll('.font-diff-split-row').length
+        );
+        expect(
+            afterPane.querySelectorAll('.font-diff-split-row.is-added').length
+        ).toBeGreaterThan(0);
+
+        // OpenType Features tab uses the exact same split diff view
+        mounted.overlay.querySelector('[data-diff-tab="features"]').click();
+        const featSplit = mounted.overlay.querySelector(
+            '.font-diff-detail [data-split-diff="true"]'
+        );
+        expect(featSplit).not.toBeNull();
+        const featBeforeRows = featSplit.querySelectorAll(
+            '[data-split-pane="before"] .font-diff-split-row'
+        );
+        const featAfterRows = featSplit.querySelectorAll(
+            '[data-split-pane="after"] .font-diff-split-row'
+        );
+        expect(featBeforeRows.length).toBe(featAfterRows.length);
+        expect(
+            featSplit.querySelectorAll(
+                '[data-split-pane="after"] .font-diff-split-row.is-added'
+            ).length
+        ).toBe(1);
+    });
+
+    test('Features tab breaks OpenType classes across lines before diffing', () => {
+        const diff = {
+            isEmpty: false,
+            summary: {
+                totalOperations: 1,
+                glyphsAdded: 0,
+                glyphsModified: 0,
+                glyphsRemoved: 0,
+                kerningChanged: 0,
+                featuresChanged: 1,
+                fontInfoChanged: 0
+            },
+            glyphs: [],
+            kerning: [],
+            features: [
+                {
+                    id: 'classes:AllLetters',
+                    section: 'classes',
+                    tag: 'AllLetters',
+                    kind: 'modified',
+                    beforeCode: 'a b c d',
+                    afterCode: 'a b b.alt c d e',
+                    operationIndices: [0]
+                }
+            ],
+            fontInfo: [],
+            operations: []
+        };
+
+        const mounted = openFontDiffPanel({
+            diff,
+            title: 'Class Diff Test',
+            initialCategory: 'features'
+        });
+        const added = [
+            ...mounted.overlay.querySelectorAll(
+                '[data-split-pane="after"] .font-diff-split-row.is-added .font-diff-split-code'
+            )
+        ].map((el) => el.textContent.trim());
+        expect(added).toEqual(['b.alt', 'e']);
+        expect(
+            mounted.overlay.querySelectorAll(
+                '[data-split-pane="before"] .font-diff-split-row.is-removed'
+            ).length
+        ).toBe(0);
     });
 });
