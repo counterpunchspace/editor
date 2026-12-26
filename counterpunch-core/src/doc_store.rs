@@ -1806,6 +1806,238 @@ impl RustDoc {
         Ok(out)
     }
 
+    /// Native single-pass scan of component references across all glyphs and layers.
+    /// Returns `(glyph_name, unique_component_refs, has_automatic_aligned_drawing)` only
+    /// for glyphs that contain at least one component, avoiding JS↔WASM proxy walks.
+    pub fn scan_component_graph(&self) -> Vec<(String, Vec<String>, bool)> {
+        let mut out: Vec<(String, Vec<String>, bool)> = Vec::new();
+        for slot in &self.glyphs {
+            if let Some(g_arc) = slot.as_typed_arc() {
+                let mut refs: Vec<String> = Vec::new();
+                let mut has_auto = false;
+                for layer in &g_arc.layers {
+                    if !has_auto
+                        && !layer.is_background
+                        && crate::recomposition::is_automatic_aligned_drawing(layer)
+                    {
+                        has_auto = true;
+                    }
+                    for shape in &layer.shapes {
+                        if let babelfont::Shape::Component(c) = shape {
+                            let r = c.reference.as_str();
+                            if !r.is_empty() && !refs.iter().any(|existing| existing == r) {
+                                refs.push(r.to_string());
+                            }
+                        }
+                    }
+                }
+                if !refs.is_empty() {
+                    out.push((g_arc.name.to_string(), refs, has_auto));
+                }
+            } else if let GlyphSlot::Raw(val) = slot {
+                let Some(g_name) = val.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(layers) = val.get("layers").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                let mut refs: Vec<String> = Vec::new();
+                let mut has_auto = false;
+                for layer in layers {
+                    let is_bg = layer
+                        .get("is_background")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let Some(shapes) = layer.get("shapes").and_then(|v| v.as_array()) else {
+                        continue;
+                    };
+                    let mut all_auto_components = !is_bg && !shapes.is_empty();
+                    for shape in shapes {
+                        let comp_obj = shape.get("Component").unwrap_or(shape);
+                        if let Some(r) = comp_obj
+                            .get("reference")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !refs.iter().any(|existing| existing == r) {
+                                refs.push(r.to_string());
+                            }
+                            if all_auto_components {
+                                let align = comp_obj
+                                    .get("format_specific")
+                                    .and_then(|fs| fs.get(crate::metrics::COMPONENT_ALIGNMENT_KEY));
+                                let is_auto = align
+                                    .and_then(|v| v.as_i64())
+                                    .is_some_and(|n| n == 1)
+                                    || align
+                                        .and_then(|v| v.as_f64())
+                                        .is_some_and(|n| (n - 1.0).abs() < 1e-9);
+                                if !is_auto {
+                                    all_auto_components = false;
+                                }
+                            }
+                        } else {
+                            all_auto_components = false;
+                        }
+                    }
+                    if all_auto_components {
+                        has_auto = true;
+                    }
+                }
+                if !refs.is_empty() {
+                    out.push((g_name.to_string(), refs, has_auto));
+                }
+            }
+        }
+        out
+    }
+
+    /// Native single-pass scan and parse of non-background drawings that carry effective
+    /// left or right metrics keys. Returns `(glyph_name, drawing_id, "left"|"right", ParsedMetricsKey)`
+    /// using `self.glyph_index` directly in Rust — avoiding JS wrapper allocation and
+    /// per-key JSON serialization of the font's glyph name set.
+    pub fn scan_metrics_key_entries(
+        &self,
+    ) -> Vec<(String, String, &'static str, crate::metrics::ParsedMetricsKey)> {
+        fn normalize_key(val: Option<&Value>) -> Option<String> {
+            let s = val?.as_str()?.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        }
+        fn local_to_public(s: &str) -> String {
+            if s.starts_with('=') {
+                format!("={s}")
+            } else {
+                format!("=={s}")
+            }
+        }
+        let mut out: Vec<(String, String, &'static str, crate::metrics::ParsedMetricsKey)> =
+            Vec::new();
+        for slot in &self.glyphs {
+            if let Some(g_arc) = slot.as_typed_arc() {
+                let glyph_left =
+                    normalize_key(g_arc.format_specific.get(crate::metrics::GLYPH_METRIC_LEFT_KEY));
+                let glyph_right = normalize_key(
+                    g_arc.format_specific.get(crate::metrics::GLYPH_METRIC_RIGHT_KEY),
+                );
+                for layer in &g_arc.layers {
+                    if layer.is_background {
+                        continue;
+                    }
+                    let Some(drawing_id) = layer.id.as_deref().filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    let left = normalize_key(
+                        layer
+                            .format_specific
+                            .get(crate::metrics::DRAWING_METRIC_LEFT_KEY),
+                    )
+                    .map(|s| local_to_public(&s))
+                    .or_else(|| glyph_left.clone());
+                    if let Some(ref raw) = left {
+                        if let Some(parsed) = crate::metrics::parse_metrics_key_with_glyphs(
+                            raw,
+                            |name| self.glyph_index.contains_key(name),
+                        ) {
+                            out.push((
+                                g_arc.name.to_string(),
+                                drawing_id.to_string(),
+                                "left",
+                                parsed,
+                            ));
+                        }
+                    }
+                    let right = normalize_key(
+                        layer
+                            .format_specific
+                            .get(crate::metrics::DRAWING_METRIC_RIGHT_KEY),
+                    )
+                    .map(|s| local_to_public(&s))
+                    .or_else(|| glyph_right.clone());
+                    if let Some(ref raw) = right {
+                        if let Some(parsed) = crate::metrics::parse_metrics_key_with_glyphs(
+                            raw,
+                            |name| self.glyph_index.contains_key(name),
+                        ) {
+                            out.push((
+                                g_arc.name.to_string(),
+                                drawing_id.to_string(),
+                                "right",
+                                parsed,
+                            ));
+                        }
+                    }
+                }
+            } else if let GlyphSlot::Raw(val) = slot {
+                let Some(g_name) = val.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let glyph_fs = val.get("format_specific").and_then(|v| v.as_object());
+                let glyph_left = normalize_key(
+                    glyph_fs.and_then(|fs| fs.get(crate::metrics::GLYPH_METRIC_LEFT_KEY)),
+                );
+                let glyph_right = normalize_key(
+                    glyph_fs.and_then(|fs| fs.get(crate::metrics::GLYPH_METRIC_RIGHT_KEY)),
+                );
+                let Some(layers) = val.get("layers").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for layer in layers {
+                    if layer
+                        .get("is_background")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let Some(drawing_id) = layer
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.is_empty())
+                    else {
+                        continue;
+                    };
+                    let layer_fs = layer.get("format_specific").and_then(|v| v.as_object());
+                    let left = normalize_key(
+                        layer_fs.and_then(|fs| fs.get(crate::metrics::DRAWING_METRIC_LEFT_KEY)),
+                    )
+                    .map(|s| local_to_public(&s))
+                    .or_else(|| glyph_left.clone());
+                    if let Some(ref raw) = left {
+                        if let Some(parsed) = crate::metrics::parse_metrics_key_with_glyphs(
+                            raw,
+                            |name| self.glyph_index.contains_key(name),
+                        ) {
+                            out.push((g_name.to_string(), drawing_id.to_string(), "left", parsed));
+                        }
+                    }
+                    let right = normalize_key(
+                        layer_fs.and_then(|fs| fs.get(crate::metrics::DRAWING_METRIC_RIGHT_KEY)),
+                    )
+                    .map(|s| local_to_public(&s))
+                    .or_else(|| glyph_right.clone());
+                    if let Some(ref raw) = right {
+                        if let Some(parsed) = crate::metrics::parse_metrics_key_with_glyphs(
+                            raw,
+                            |name| self.glyph_index.contains_key(name),
+                        ) {
+                            out.push((
+                                g_name.to_string(),
+                                drawing_id.to_string(),
+                                "right",
+                                parsed,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Invalidate cached dependency maps (call on structural/component/metrics-key writes).
     #[inline]
     pub fn bump_topology_revision(&mut self) {
@@ -10650,5 +10882,95 @@ mod tests {
         assert!(serialized["format_specific"]
             .get("com.counterpunch.drawingOffset")
             .is_none());
+    }
+
+    #[test]
+    fn scan_component_graph_and_metrics_key_entries_match_model_contract() {
+        use serde_json::json;
+        let mut font = json!({
+            "upm": 1000,
+            "axes": [],
+            "masters": [{ "id": "M1", "name": { "dflt": "Regular" }, "location": {} }],
+            "glyphs": [
+                {
+                    "name": "A",
+                    "layers": [
+                        {
+                            "id": "L_A",
+                            "width": 600,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": []
+                        }
+                    ]
+                },
+                {
+                    "name": "Aacute",
+                    "format_specific": { "metric_left": "A" },
+                    "layers": [
+                        {
+                            "id": "L_Aacute",
+                            "width": 600,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "format_specific": {
+                                "com.schriftgestalt.Glyphs.metricRight": "=A+10"
+                            },
+                            "shapes": [
+                                {
+                                    "reference": "A",
+                                    "transform": { "translation": [0.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "tcenter": [0.0, 0.0] },
+                                    "format_specific": { "com.schriftgestalt.Glyphs.alignment": 1 }
+                                },
+                                {
+                                    "reference": "acutecomb",
+                                    "transform": { "translation": [200.0, 0.0], "scale": [1.0, 1.0], "rotation": 0.0, "skew": [0.0, 0.0], "tcenter": [0.0, 0.0] },
+                                    "format_specific": { "com.schriftgestalt.Glyphs.alignment": 1 }
+                                }
+                            ]
+                        },
+                        {
+                            "id": "L_Aacute_bg",
+                            "width": 600,
+                            "is_background": true,
+                            "master": { "type": "AssociatedWithMaster", "master": "M1" },
+                            "shapes": []
+                        }
+                    ]
+                }
+            ]
+        });
+        let doc = RustDoc::from_value(font.take()).unwrap();
+
+        let graph = doc.scan_component_graph();
+        assert_eq!(graph.len(), 1);
+        assert_eq!(graph[0].0, "Aacute");
+        assert_eq!(graph[0].1, vec!["A".to_string(), "acutecomb".to_string()]);
+        assert!(graph[0].2, "Aacute should be flagged as automatic-aligned");
+
+        let keys = doc.scan_metrics_key_entries();
+        assert_eq!(keys.len(), 2, "background layer and unkeyed glyph A must be excluded");
+        assert_eq!(keys[0].0, "Aacute");
+        assert_eq!(keys[0].1, "L_Aacute");
+        assert_eq!(keys[0].2, "left");
+        assert_eq!(
+            keys[0].3,
+            crate::metrics::ParsedMetricsKey::GlyphRef {
+                glyph_name: Some("A".to_string()),
+                offset_y: None,
+                op: None,
+                opposite_side: false,
+            }
+        );
+        assert_eq!(keys[1].0, "Aacute");
+        assert_eq!(keys[1].1, "L_Aacute");
+        assert_eq!(keys[1].2, "right");
+        assert_eq!(
+            keys[1].3,
+            crate::metrics::ParsedMetricsKey::GlyphRef {
+                glyph_name: Some("A".to_string()),
+                offset_y: None,
+                op: Some((crate::metrics::MetricsOp::Add, 10.0)),
+                opposite_side: false,
+            }
+        );
     }
 }

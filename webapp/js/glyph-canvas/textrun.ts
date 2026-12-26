@@ -2245,13 +2245,46 @@ export class TextRunEditor {
      */
     swapFontBlob(
         fontData: Uint8Array,
-        options?: { skipRebuildNameToGid?: boolean }
+        options?: {
+            skipRebuildNameToGid?: boolean;
+            dirtyGlyphNames?: Iterable<string> | null;
+        }
     ): void {
+        const prevHbFont = this.hbFont;
+        const canSelectivelyInvalidate =
+            Boolean(options?.skipRebuildNameToGid) &&
+            options?.dirtyGlyphNames != null &&
+            this.editingFontNameToGid.size > 0 &&
+            this._hbGlyphOutlineCacheFont === prevHbFont &&
+            this._hbGlyphOutlineCache.size > 0;
         this.destroyHarfbuzz();
         this.invalidateExplicitGlyphOutlineCache();
         // Before HarfBuzz loads, keep the bytes; loadHarfBuzz reshapes them.
         if (!this.installHarfbuzzFont('primary', fontData, true)) {
             return;
+        }
+
+        if (canSelectivelyInvalidate && this.hbFont) {
+            // Live outline-only previews splice only dirty glyphs at stable GIDs.
+            // Keep unchanged glyphs' Path2D and bounds cached across drag frames.
+            const nextEpoch =
+                typeof this.hbFont.variationEpoch === 'number'
+                    ? this.hbFont.variationEpoch
+                    : 0;
+            if (this._hbGlyphOutlineCacheEpoch === nextEpoch) {
+                let allResolved = true;
+                for (const name of options!.dirtyGlyphNames!) {
+                    const gid = this.editingFontNameToGid.get(name);
+                    if (gid === undefined) {
+                        allResolved = false;
+                        break;
+                    }
+                    this._hbGlyphOutlineCache.delete(gid);
+                }
+                if (allResolved) {
+                    this._hbGlyphOutlineCacheFont = this.hbFont;
+                }
+            }
         }
 
         if (!(

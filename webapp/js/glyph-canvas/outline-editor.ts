@@ -1350,6 +1350,15 @@ export class OutlineEditor {
     private _sidebearingDragSessionState: SidebearingDragSessionState = {
         kind: 'idle'
     };
+    private _sidebearingImmediateFirstMoveReady: boolean = false;
+    private _dragDependencyScopeCache: {
+        glyphName: string;
+        topologyVersion: number;
+        visibleKey: string;
+        allowedGlyphNames: Set<string>;
+        advanceSnapshotGlyphNames: Set<string>;
+        hasVisibleOutlineCascade: boolean;
+    } | null = null;
     get sidebearingDragSessionState(): SidebearingDragSessionState {
         return this._sidebearingDragSessionState ?? { kind: 'idle' };
     }
@@ -1425,6 +1434,8 @@ export class OutlineEditor {
             options?.preservePendingBboxAnchor && state && state.kind !== 'idle'
                 ? state.pendingBboxCenterAnchorScreen
                 : null;
+        this._sidebearingImmediateFirstMoveReady = false;
+        this._dragDependencyScopeCache = null;
         this._sidebearingDragSessionState = preservedAnchor
             ? {
                   kind: 'settling',
@@ -1830,6 +1841,16 @@ export class OutlineEditor {
     private _cachedAnchorDragScopeVisibleKey: string = '';
     private _cachedAnchorDragScopeGlyphNames: Set<string> | null = null;
     private _liveOutlineRefreshGlyphNames: Set<string> = new Set();
+    getLiveDragPreviewGlyphNames(): Set<string> | null {
+        if (this.isDraggingSidebearing) {
+            const names = this._lastLiveSidebearingWidthGlyphNames;
+            return names && names.size > 0 ? names : null;
+        }
+        if (this._liveOutlineRefreshGlyphNames.size > 0) {
+            return this._liveOutlineRefreshGlyphNames;
+        }
+        return null;
+    }
     private _pointDragModifierState: PointDragModifierState = { kind: 'none' };
     get pointDragModifierState(): PointDragModifierState {
         return this._pointDragModifierState ?? { kind: 'none' };
@@ -1988,6 +2009,9 @@ export class OutlineEditor {
         }
     }
     _hasMoved: boolean = false;
+    get hasMovedDuringDrag(): boolean {
+        return this._hasMoved;
+    }
     private setInteractionFlag(
         kind: Exclude<OutlineInteractionKind, 'idle'>,
         active: boolean
@@ -5371,16 +5395,11 @@ export class OutlineEditor {
         // Force shape wrapper rebuild so setDirectSidebearing operates
         // on the current editing shapes (not stale cached wrappers).
         drawingModel.invalidateShapeCache();
-        const allowedGlyphNames = options?.useVisibleDragScope
-            ? new Set([
-                  ...this.getVisibleGlyphNamesForDragMetricsRefresh(glyphName),
-                  ...(typeof fontModel.findGlyphsUsingComponent === 'function'
-                      ? this.getCachedAnchorDragScopeGlyphNames(
-                            glyphName,
-                            fontModel
-                        )
-                      : [])
-              ])
+        const dragScope = options?.useVisibleDragScope
+            ? this.getOrBuildDragDependencyScope(glyphName, fontModel)
+            : null;
+        const allowedGlyphNames = dragScope
+            ? new Set(dragScope.allowedGlyphNames)
             : undefined;
         const stationId =
             typeof rawDrawing.master === 'object' && rawDrawing.master
@@ -5389,31 +5408,9 @@ export class OutlineEditor {
         // Seed advance snapshots ONLY from the edited glyph and its actual
         // transitive component + metrics-key dependents (never from every
         // unrelated visible glyph in a long paragraph).
-        const advanceSnapshotGlyphNames = new Set<string>([glyphName]);
-        for (const dependentGlyphName of fontModel.collectMetricsKeyDependentGlyphs?.(
-            [glyphName]
-        ) || [])
-            advanceSnapshotGlyphNames.add(dependentGlyphName);
-        const componentDependents =
-            typeof fontModel.collectComponentDependentGlyphs === 'function'
-                ? fontModel.collectComponentDependentGlyphs(
-                      advanceSnapshotGlyphNames,
-                      { includeSourceGlyphNames: false }
-                  )
-                : fontModel.findGlyphsUsingComponent?.(glyphName) || [];
-        let addedComponentDependent = false;
-        for (const dependentGlyphName of componentDependents) {
-            if (!advanceSnapshotGlyphNames.has(dependentGlyphName)) {
-                advanceSnapshotGlyphNames.add(dependentGlyphName);
-                addedComponentDependent = true;
-            }
-        }
-        if (addedComponentDependent) {
-            for (const dependentGlyphName of fontModel.collectMetricsKeyDependentGlyphs?.(
-                advanceSnapshotGlyphNames
-            ) || [])
-                advanceSnapshotGlyphNames.add(dependentGlyphName);
-        }
+        const advanceSnapshotGlyphNames = dragScope
+            ? dragScope.advanceSnapshotGlyphNames
+            : this.collectAdvanceSnapshotGlyphNames(glyphName, fontModel);
         const previousGlyphAdvances = this.collectLiveAdvanceWidths(
             advanceSnapshotGlyphNames,
             currentDrawingId,
@@ -5455,7 +5452,8 @@ export class OutlineEditor {
                         ...(changedGlyphNames
                             ? { changedGlyphNames }
                             : undefined),
-                        rebuiltGlyphNames
+                        rebuiltGlyphNames,
+                        skipWorkingDrawingSync: !changedGlyphNames
                     }
                 ))
                     affectedGlyphNames.add(affectedGlyphName);
@@ -5711,6 +5709,7 @@ export class OutlineEditor {
         this._liveOutlineRefreshGlyphNames = new Set();
         this._pendingLiveOutlineAdvanceSync = null;
         this._outlineDragHasCascadeDependents = null;
+        this._dragDependencyScopeCache = null;
         this._outlinePreviewGate.reset();
     }
     private queuePendingLiveOutlineAdvanceSync(entry: {
@@ -5906,6 +5905,78 @@ export class OutlineEditor {
     clearPendingLiveOutlineAdvanceSync(): void {
         this._pendingLiveOutlineAdvanceSync = null;
     }
+    private collectAdvanceSnapshotGlyphNames(
+        glyphName: string,
+        fontModel: NonNullable<typeof fontManager.currentFont>['fontModel']
+    ): Set<string> {
+        const advanceSnapshotGlyphNames = new Set<string>([glyphName]);
+        // `collectMetricsKeyDependentGlyphs` already traverses both direct
+        // metrics-key references and component dependents (automatic + manual
+        // pass-through) transitively, so a second pass is unnecessary.
+        for (const dependentGlyphName of fontModel.collectMetricsKeyDependentGlyphs?.(
+            [glyphName]
+        ) || [])
+            advanceSnapshotGlyphNames.add(dependentGlyphName);
+        const componentDependents =
+            typeof fontModel.collectComponentDependentGlyphs === 'function'
+                ? fontModel.collectComponentDependentGlyphs(
+                      advanceSnapshotGlyphNames,
+                      { includeSourceGlyphNames: false }
+                  )
+                : fontModel.findGlyphsUsingComponent?.(glyphName) || [];
+        for (const dependentGlyphName of componentDependents) {
+            advanceSnapshotGlyphNames.add(dependentGlyphName);
+        }
+        return advanceSnapshotGlyphNames;
+    }
+    private getOrBuildDragDependencyScope(
+        glyphName: string,
+        fontModel: NonNullable<typeof fontManager.currentFont>['fontModel']
+    ): NonNullable<OutlineEditor['_dragDependencyScopeCache']> {
+        const visibleGlyphNames = new Set(
+            this.getVisibleGlyphNamesForDragMetricsRefresh(glyphName)
+        );
+        const visibleKey = Array.from(visibleGlyphNames).join('\0');
+        const topologyVersion = fontModel.topologyVersion ?? -1;
+        const cached = this._dragDependencyScopeCache;
+        if (
+            cached &&
+            cached.glyphName === glyphName &&
+            cached.topologyVersion === topologyVersion &&
+            cached.visibleKey === visibleKey
+        ) {
+            return cached;
+        }
+        const anchorScope =
+            typeof fontModel.findGlyphsUsingComponent === 'function'
+                ? this.getCachedAnchorDragScopeGlyphNames(glyphName, fontModel)
+                : [];
+        const allowedGlyphNames = new Set<string>([
+            ...visibleGlyphNames,
+            ...anchorScope
+        ]);
+        const advanceSnapshotGlyphNames = this.collectAdvanceSnapshotGlyphNames(
+            glyphName,
+            fontModel
+        );
+        let hasVisibleOutlineCascade = false;
+        for (const dep of advanceSnapshotGlyphNames) {
+            if (dep !== glyphName && visibleGlyphNames.has(dep)) {
+                hasVisibleOutlineCascade = true;
+                break;
+            }
+        }
+        const built = {
+            glyphName,
+            topologyVersion,
+            visibleKey,
+            allowedGlyphNames,
+            advanceSnapshotGlyphNames,
+            hasVisibleOutlineCascade
+        };
+        this._dragDependencyScopeCache = built;
+        return built;
+    }
     private hasVisibleOutlineCascadeDependents(): boolean {
         if (this._outlineDragHasCascadeDependents !== null)
             return this._outlineDragHasCascadeDependents;
@@ -5919,35 +5990,9 @@ export class OutlineEditor {
             this._outlineDragHasCascadeDependents = false;
             return false;
         }
-        const visibleGlyphNames = new Set(
-            this.getVisibleGlyphNamesForDragMetricsRefresh(glyphName)
-        );
-        const metricsDeps = fontModel.collectMetricsKeyDependentGlyphs?.(
-            new Set([glyphName])
-        );
-        if (metricsDeps) {
-            for (const dep of metricsDeps) {
-                if (dep !== glyphName && visibleGlyphNames.has(dep)) {
-                    this._outlineDragHasCascadeDependents = true;
-                    return true;
-                }
-            }
-        }
-        const compDeps =
-            fontManager.getAutomaticCompositionDragScopeGlyphNames?.(
-                glyphName,
-                fontModel
-            );
-        if (compDeps) {
-            for (const dep of compDeps) {
-                if (dep !== glyphName && visibleGlyphNames.has(dep)) {
-                    this._outlineDragHasCascadeDependents = true;
-                    return true;
-                }
-            }
-        }
-        this._outlineDragHasCascadeDependents = false;
-        return false;
+        const scope = this.getOrBuildDragDependencyScope(glyphName, fontModel);
+        this._outlineDragHasCascadeDependents = scope.hasVisibleOutlineCascade;
+        return scope.hasVisibleOutlineCascade;
     }
     private armCascadePreviewFallbackTimer<T>(
         gate: CascadePreviewGate<T>,
@@ -7684,6 +7729,7 @@ export class OutlineEditor {
         allowedGlyphNames?: Set<string>;
         changedGlyphNames?: Iterable<string>;
         rebuiltGlyphNames?: Set<string>;
+        skipWorkingDrawingSync?: boolean;
     }): Set<string> {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const currentDrawingId = this.getCurrentDrawingId();
@@ -7723,9 +7769,15 @@ export class OutlineEditor {
         // the working copy into `drawingModel`, guard optional `anchors` /
         // `guides`, and wrap in `withSuppressedModelRecording` (matching
         // `rebuild()`).
-        this.syncWorkingDrawingDataToModel(currentDrawingData, drawingModel, {
-            reconcilePendingRemote: true
-        });
+        if (!options?.skipWorkingDrawingSync) {
+            this.syncWorkingDrawingDataToModel(
+                currentDrawingData,
+                drawingModel,
+                {
+                    reconcilePendingRemote: true
+                }
+            );
+        }
         const affectedGlyphNames = new Set<string>([glyphName]);
         const allowedGlyphNames = options?.allowedGlyphNames
             ? new Set(options.allowedGlyphNames)
@@ -13286,6 +13338,8 @@ export class OutlineEditor {
         this.glyphCanvas.lastMouseY = e.clientY;
         this.lastGlyphX = null;
         this.lastGlyphY = null;
+        this._sidebearingImmediateFirstMoveReady = false;
+        this._lastPropertyPanelUpdateTime = performance.now();
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
     }
@@ -15388,15 +15442,12 @@ export class OutlineEditor {
      * zero-movement clicks on overshoot points from snapping/committing.
      */
     seedDragBaseline(e: { clientX: number; clientY: number }): void {
-        if (
-            !this.canvas ||
-            !this.drawingData ||
-            this.lastGlyphX !== null ||
-            this.isDraggingSidebearing
-        )
+        if (!this.canvas || !this.drawingData || this.lastGlyphX !== null)
             return;
         const hasActiveDrag =
             (this.isDraggingGuide && this.selectedGuideHandle !== null) ||
+            (this.isDraggingSidebearing &&
+                this.selectedSidebearingHandle !== null) ||
             (this.isDraggingComponent && this.selectedComponents.length > 0) ||
             (this.isDraggingAnchor && this.selectedAnchors.length > 0) ||
             (this.isDraggingPoint && this.selectedPoints.length > 0) ||
@@ -15412,6 +15463,10 @@ export class OutlineEditor {
         this._shiftDragOriginY = rawPointer.glyphY;
         this.lastGlyphX = rawPointer.glyphX;
         this.lastGlyphY = rawPointer.glyphY;
+        if (this.isDraggingSidebearing) {
+            this._sidebearingPointerBaselineReady = true;
+            this._sidebearingImmediateFirstMoveReady = true;
+        }
         if (this.usesSharedSnapDrag()) {
             const snapTracking = this.ensurePointDragSnapTracking();
             snapTracking.startMouse = {
@@ -15474,6 +15529,15 @@ export class OutlineEditor {
                 this.lastGlyphX = baseline.glyphX;
                 this.lastGlyphY = baseline.glyphY;
                 this._sidebearingPointerBaselineReady = true;
+                return;
+            }
+            if (
+                this._sidebearingImmediateFirstMoveReady &&
+                this._sidebearingDragFrame === null &&
+                !this._sidebearingPreviewGate.isPending
+            ) {
+                this._sidebearingImmediateFirstMoveReady = false;
+                this.processSidebearingDragFrame();
                 return;
             }
             this.scheduleSidebearingDragFrame();
@@ -23146,32 +23210,16 @@ export class OutlineEditor {
                     ? (currentDrawingData.master as { master?: string })
                           .master || null
                     : null;
-            const advanceSnapshotGlyphNames = new Set<string>([glyphName]);
-            const pendingMetricsKeyGlyphNames = [glyphName];
-            while (pendingMetricsKeyGlyphNames.length > 0) {
-                const sourceGlyphName = pendingMetricsKeyGlyphNames.shift();
-                if (!sourceGlyphName) continue;
-                for (const dependentGlyphName of fontManager.currentFont?.fontModel?.collectMetricsKeyDependentGlyphs?.(
-                    new Set([sourceGlyphName])
-                ) || []) {
-                    if (advanceSnapshotGlyphNames.has(dependentGlyphName))
-                        continue;
-                    advanceSnapshotGlyphNames.add(dependentGlyphName);
-                    pendingMetricsKeyGlyphNames.push(dependentGlyphName);
-                }
-            }
-            // The post-recomposition width map also includes visible automatic
-            // composites. Snapshot that same scope before mutating the source;
-            // otherwise an unchanged composite width is mistaken for a delta.
             const fontModel = fontManager.currentFont?.fontModel;
-            if (fontModel?.collectComponentDependentGlyphs) {
-                for (const metricsGlyphName of advanceSnapshotGlyphNames) {
-                    for (const automaticGlyphName of fontManager.getAutomaticCompositionDragScopeGlyphNames?.(
-                        metricsGlyphName
-                    ) || [])
-                        advanceSnapshotGlyphNames.add(automaticGlyphName);
-                }
-            }
+            const advanceSnapshotGlyphNames = fontModel
+                ? this.isDraggingSidebearing
+                    ? this.getOrBuildDragDependencyScope(glyphName, fontModel)
+                          .advanceSnapshotGlyphNames
+                    : this.collectAdvanceSnapshotGlyphNames(
+                          glyphName,
+                          fontModel
+                      )
+                : new Set<string>([glyphName]);
             previousGlyphAdvances = this.collectLiveAdvanceWidths(
                 advanceSnapshotGlyphNames,
                 currentDrawingId,

@@ -1495,6 +1495,10 @@ class FontManager {
         text: string;
         subsetKey: string;
     } | null = null;
+    private _lastLiveDragSubsetCache: {
+        text: string;
+        subset: string[];
+    } | null = null;
     private localSparseHydrator: LocalSparseHydrator | null = null;
     private fontSessionEpoch = 0;
     private _editingCompileRunnerState: EditingCompileRunnerState = {
@@ -1589,6 +1593,7 @@ class FontManager {
         this._sparseHydrationSetVersion += 1;
         this._sparseTopologyVersion += 1;
         this._lastRecompileSparseHydration = null;
+        this._lastLiveDragSubsetCache = null;
         this._lastDerivedTextSubset = null;
         this._glyphResidencyCache = null;
     }
@@ -5988,41 +5993,75 @@ class FontManager {
         const textBuffer = this.resolveEditingTextForCompile(
             this.currentText || ''
         );
-        const sparseHydrationWork = this._ensureSparseHydrationForCompileFast();
-        if (sparseHydrationWork) await sparseHydrationWork;
-        if (isSupersededSession())
-            return Boolean(this.currentFont?.needsRecompile);
-        const rawSubsetCandidates: string[] = [
-            ...subsetGlyphs,
-            ...this.getLiveVisibleGlyphNames()
-        ];
-        if (textBuffer.length > 0) {
-            rawSubsetCandidates.push(
-                ...this.deriveCachedSubsetGlyphsFromText(textBuffer)
-            );
-        } else if (rawSubsetCandidates.length === 0) {
-            rawSubsetCandidates.push(
-                ...this.deriveCachedSubsetGlyphsFromText('Hamburgevons')
-            );
+        const isLiveDragPreview =
+            startCompileContext.dataFreshnessMode ===
+            'live-drag-worker-preview';
+        const cachedLiveSubset = this._lastLiveDragSubsetCache;
+        const canReuseLiveDragSubset =
+            isLiveDragPreview &&
+            cachedLiveSubset !== null &&
+            cachedLiveSubset.text === textBuffer &&
+            cachedLiveSubset.subset.length > 0 &&
+            (() => {
+                const fm = this.currentFont?.fontModel;
+                if (!fm) return false;
+                const liveVisible =
+                    this.getLiveVisibleGlyphNames({ includeSnapshot: false }) ||
+                    [];
+                return liveVisible.every((name) => Boolean(fm.findGlyph(name)));
+            })();
+        let finalSubsetForCompile: string[] | undefined;
+        if (canReuseLiveDragSubset) {
+            finalSubsetForCompile = cachedLiveSubset!.subset;
+            this._lastRecompileSparseHydration = {
+                topologyVersion: this._sparseTopologyVersion,
+                text: textBuffer,
+                subsetKey: finalSubsetForCompile.join('\u001f')
+            };
+        } else {
+            const sparseHydrationWork =
+                this._ensureSparseHydrationForCompileFast();
+            if (sparseHydrationWork) await sparseHydrationWork;
+            if (isSupersededSession())
+                return Boolean(this.currentFont?.needsRecompile);
+            const rawSubsetCandidates: string[] = [
+                ...subsetGlyphs,
+                ...this.getLiveVisibleGlyphNames()
+            ];
+            if (textBuffer.length > 0) {
+                rawSubsetCandidates.push(
+                    ...this.deriveCachedSubsetGlyphsFromText(textBuffer)
+                );
+            } else if (rawSubsetCandidates.length === 0) {
+                rawSubsetCandidates.push(
+                    ...this.deriveCachedSubsetGlyphsFromText('Hamburgevons')
+                );
+            }
+            subsetGlyphs = this.normalizeSubsetGlyphs(rawSubsetCandidates);
+            if (subsetGlyphs.length > 0) {
+                subsetGlyphs =
+                    this.constrainSubsetToHydratedGlyphs(subsetGlyphs);
+            } else if (!isOutlineIncrementalChange) {
+                subsetGlyphs = this.constrainSubsetToHydratedGlyphs(
+                    window.glyphCanvas?.textRunEditor?.glyphNameBuffer || []
+                );
+            }
+            finalSubsetForCompile =
+                subsetGlyphs.length > 0 ? subsetGlyphs : undefined;
+            this._lastRecompileSparseHydration = {
+                topologyVersion: this._sparseTopologyVersion,
+                text: textBuffer,
+                subsetKey: finalSubsetForCompile
+                    ? finalSubsetForCompile.join('\u001f')
+                    : ''
+            };
+            if (finalSubsetForCompile && finalSubsetForCompile.length > 0) {
+                this._lastLiveDragSubsetCache = {
+                    text: textBuffer,
+                    subset: finalSubsetForCompile
+                };
+            }
         }
-        subsetGlyphs = this.normalizeSubsetGlyphs(rawSubsetCandidates);
-        if (subsetGlyphs.length > 0) {
-            subsetGlyphs = this.constrainSubsetToHydratedGlyphs(subsetGlyphs);
-        } else if (!isOutlineIncrementalChange) {
-            subsetGlyphs = this.constrainSubsetToHydratedGlyphs(
-                window.glyphCanvas?.textRunEditor?.glyphNameBuffer || []
-            );
-        }
-        // Compile with current data
-        const finalSubsetForCompile =
-            subsetGlyphs.length > 0 ? subsetGlyphs : undefined;
-        this._lastRecompileSparseHydration = {
-            topologyVersion: this._sparseTopologyVersion,
-            text: textBuffer,
-            subsetKey: finalSubsetForCompile
-                ? finalSubsetForCompile.join('\u001f')
-                : ''
-        };
         await this.compileEditingFont(
             this.currentText,
             this.selectedFeatures,
@@ -8574,6 +8613,16 @@ async function releaseStartupGates(
         await overviewRender;
     }
     endLoadingCursor();
+    if (typeof window !== 'undefined') {
+        const openedFontModel = fontManager.currentFont?.fontModel;
+        if (openedFontModel) {
+            window.setTimeout(() => {
+                if (fontManager.currentFont?.fontModel === openedFontModel) {
+                    openedFontModel.warmDependencyCaches?.();
+                }
+            }, 0);
+        }
+    }
     if (session.spanId) timelineSpanEnd(session.spanId);
 }
 

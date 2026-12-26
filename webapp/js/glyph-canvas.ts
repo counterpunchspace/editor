@@ -3307,125 +3307,147 @@ class GlyphCanvas {
         // Refresh mouse position + hover targets at click time.
         // Double-click handling relies on hovered* state and can otherwise use stale values
         // when the pointer did not move just before the click.
-        const { rect } = this.updateMouseCanvasPositionAndHitTest(e);
-        // Priority: If Space key is pressed (or Space preview is active), pan immediately
-        if (
-            this.outlineEditor.spaceKeyPressed ||
-            this.outlineEditor.isPreviewMode
-        ) {
-            if (
-                this.previewSplit?.handleExpandedPreviewMouseDown(
-                    e,
-                    this.mouseY
-                )
-            ) {
-                return;
-            }
-            this.isDraggingCanvas = true;
-            this.lastMouseX = e.clientX;
-            this.lastMouseY = e.clientY;
-            this.canvas!.style.cursor = 'grabbing';
-            return;
+        // Suppress intermediate hit-test renders so mousedown coalesces into a
+        // single paint once click/drag handling settles.
+        const prevRenderSuppressed = this.renderSuppressed;
+        this.renderSuppressed = true;
+        let rect: DOMRect;
+        try {
+            ({ rect } = this.updateMouseCanvasPositionAndHitTest(e));
+        } finally {
+            this.renderSuppressed = prevRenderSuppressed;
         }
-        // Check for double-click
-        if (e.detail === 2) {
-            if (
-                !this.outlineEditor.active &&
-                this.resetParagraphWidthOnHandleDoubleClick()
-            ) {
-                return;
+        const flushDeferredHitTestRender = () => {
+            if (!prevRenderSuppressed && this.hasDeferredRenderRequest) {
+                this.render();
             }
-            // In outline editor mode with drawing selected
-            const doubleClickHandled = this.outlineEditor.onDoubleClick(e);
-            if (doubleClickHandled) {
-                return; // Skip single-click logic
-            }
-            // Double-click on glyph - select glyph (when not in edit mode)
-            if (
-                !this.outlineEditor.active &&
-                this.outlineEditor.hoveredGlyphIndex >= 0
-            ) {
-                this.textRunEditor!.selectGlyphByIndex(
-                    this.outlineEditor.hoveredGlyphIndex
-                );
-                return;
-            }
-        }
-        // Paragraph column width handles are canvas/view layout controls, so
-        // grab them before text clicks (and even for read-only viewers).
-        if (
-            !this.outlineEditor.active &&
-            e.button === 0 &&
-            !e.shiftKey &&
-            this.beginParagraphWidthHandleDrag(e)
-        )
-            return;
-        // Viewer / sparse-hidden-glyph lock: still allow double-click to
-        // select a glyph. Block only mutating click paths.
-        if (window.cloudPlugin?.canMutateCurrentAsset?.() === false) return;
-        // Let the measurement tool claim the click before edit-mode selection logic.
-        if (this.measurementTool.handleMouseDown(e.clientX, e.clientY, rect)) {
-            this.updateCursorStyle();
-            this.render();
-            return;
-        }
-        // The kerning handle on the text caret is grabbed before text clicks.
-        if (
-            !this.outlineEditor.active &&
-            e.button === 0 &&
-            !e.shiftKey &&
-            this.beginTextModeKerningHandleDrag(e)
-        )
-            return;
-        const releaseGenHolder = this.outlineEditor as unknown as {
-            _pointerReleaseGeneration?: number;
         };
-        const releaseGen = releaseGenHolder._pointerReleaseGeneration ?? 0;
-        await this.outlineEditor.onSingleClick(e);
-        if ((releaseGenHolder._pointerReleaseGeneration ?? 0) !== releaseGen)
-            return;
-        if (this.outlineEditor.draggingSomething) {
-            this.isDraggingCanvas = false;
-            return;
-        }
-        // Check if clicking on text to place caret / start selection (text mode only).
-        // Works over glyphs too — double-click still enters edit mode above.
-        // Skip modifier chords other than Shift (used to extend an existing selection).
-        if (
-            !this.outlineEditor.active &&
-            !e.ctrlKey &&
-            !e.metaKey &&
-            !e.altKey &&
-            e.detail < 2
-        ) {
-            const clickedPos = this.getClickedCursorPosition(e);
-            if (clickedPos !== null) {
-                this.startTextSelectionDrag(clickedPos, e.shiftKey);
-                this.render();
-                this.canvas!.style.cursor = 'text';
-                return; // Don't start canvas panning while selecting text
+        try {
+            // Priority: If Space key is pressed (or Space preview is active), pan immediately
+            if (
+                this.outlineEditor.spaceKeyPressed ||
+                this.outlineEditor.isPreviewMode
+            ) {
+                if (
+                    this.previewSplit?.handleExpandedPreviewMouseDown(
+                        e,
+                        this.mouseY
+                    )
+                ) {
+                    return;
+                }
+                this.isDraggingCanvas = true;
+                this.lastMouseX = e.clientX;
+                this.lastMouseY = e.clientY;
+                this.canvas!.style.cursor = 'grabbing';
+                return;
             }
-            // Click outside the text hit band clears any active selection.
-            if (this.textRunEditor?.hasSelection()) {
-                this.textRunEditor.clearSelection();
-                this.render();
+            // Check for double-click
+            if (e.detail === 2) {
+                if (
+                    !this.outlineEditor.active &&
+                    this.resetParagraphWidthOnHandleDoubleClick()
+                ) {
+                    return;
+                }
+                // In outline editor mode with drawing selected
+                const doubleClickHandled = this.outlineEditor.onDoubleClick(e);
+                if (doubleClickHandled) {
+                    return; // Skip single-click logic
+                }
+                // Double-click on glyph - select glyph (when not in edit mode)
+                if (
+                    !this.outlineEditor.active &&
+                    this.outlineEditor.hoveredGlyphIndex >= 0
+                ) {
+                    this.textRunEditor!.selectGlyphByIndex(
+                        this.outlineEditor.hoveredGlyphIndex
+                    );
+                    return;
+                }
             }
-        }
-        // Start canvas panning when Space key is pressed
-        if (this.outlineEditor.spaceKeyPressed) {
-            console.log(
-                'Starting canvas panning, spaceKeyPressed:',
-                this.outlineEditor.spaceKeyPressed
-            );
-            this.isDraggingCanvas = true;
-            this.lastMouseX = e.clientX;
-            this.lastMouseY = e.clientY;
-            this.canvas!.style.cursor = 'grabbing';
-        } else {
-            console.log(
-                'Not starting panning, spaceKeyPressed:',
-                this.outlineEditor.spaceKeyPressed
-            );
+            // Paragraph column width handles are canvas/view layout controls, so
+            // grab them before text clicks (and even for read-only viewers).
+            if (
+                !this.outlineEditor.active &&
+                e.button === 0 &&
+                !e.shiftKey &&
+                this.beginParagraphWidthHandleDrag(e)
+            )
+                return;
+            // Viewer / sparse-hidden-glyph lock: still allow double-click to
+            // select a glyph. Block only mutating click paths.
+            if (window.cloudPlugin?.canMutateCurrentAsset?.() === false) return;
+            // Let the measurement tool claim the click before edit-mode selection logic.
+            if (
+                this.measurementTool.handleMouseDown(e.clientX, e.clientY, rect)
+            ) {
+                this.updateCursorStyle();
+                this.render();
+                return;
+            }
+            // The kerning handle on the text caret is grabbed before text clicks.
+            if (
+                !this.outlineEditor.active &&
+                e.button === 0 &&
+                !e.shiftKey &&
+                this.beginTextModeKerningHandleDrag(e)
+            )
+                return;
+            const releaseGenHolder = this.outlineEditor as unknown as {
+                _pointerReleaseGeneration?: number;
+            };
+            const releaseGen = releaseGenHolder._pointerReleaseGeneration ?? 0;
+            await this.outlineEditor.onSingleClick(e);
+            if (
+                (releaseGenHolder._pointerReleaseGeneration ?? 0) !== releaseGen
+            )
+                return;
+            if (this.outlineEditor.draggingSomething) {
+                this.isDraggingCanvas = false;
+                return;
+            }
+            // Check if clicking on text to place caret / start selection (text mode only).
+            // Works over glyphs too — double-click still enters edit mode above.
+            // Skip modifier chords other than Shift (used to extend an existing selection).
+            if (
+                !this.outlineEditor.active &&
+                !e.ctrlKey &&
+                !e.metaKey &&
+                !e.altKey &&
+                e.detail < 2
+            ) {
+                const clickedPos = this.getClickedCursorPosition(e);
+                if (clickedPos !== null) {
+                    this.startTextSelectionDrag(clickedPos, e.shiftKey);
+                    this.render();
+                    this.canvas!.style.cursor = 'text';
+                    return; // Don't start canvas panning while selecting text
+                }
+                // Click outside the text hit band clears any active selection.
+                if (this.textRunEditor?.hasSelection()) {
+                    this.textRunEditor.clearSelection();
+                    this.render();
+                }
+            }
+            // Start canvas panning when Space key is pressed
+            if (this.outlineEditor.spaceKeyPressed) {
+                console.log(
+                    'Starting canvas panning, spaceKeyPressed:',
+                    this.outlineEditor.spaceKeyPressed
+                );
+                this.isDraggingCanvas = true;
+                this.lastMouseX = e.clientX;
+                this.lastMouseY = e.clientY;
+                this.canvas!.style.cursor = 'grabbing';
+            } else {
+                console.log(
+                    'Not starting panning, spaceKeyPressed:',
+                    this.outlineEditor.spaceKeyPressed
+                );
+            }
+        } finally {
+            flushDeferredHitTestRender();
         }
     }
     onMouseMove(e: MouseEvent): void {
@@ -10427,9 +10449,11 @@ class GlyphCanvas {
     private _computeOutlinePropertyPanelSignature(): string | null {
         if (
             !this.outlineEditor.active ||
-            this.outlineEditor.draggingSomething ||
+            (this.outlineEditor.draggingSomething &&
+                this.outlineEditor.hasMovedDuringDrag) ||
             this.outlineEditor.hasPendingKeyboardPreviewCommit?.() ||
-            this.outlineEditor.isLiveSidebearingInteractionActive?.()
+            (this.outlineEditor.isLiveSidebearingInteractionActive?.() &&
+                this.outlineEditor.hasMovedDuringDrag)
         )
             return null;
         const docHandle = getRustDocHandle(
@@ -10494,6 +10518,9 @@ class GlyphCanvas {
             return;
         }
         this._lastPropertyPanelSignature = nextSignature;
+        if (this.tryFastUpdateMetricsPropertyPanelDuringDrag()) {
+            return;
+        }
         destroyAutoQaTippy();
         const activeInputState = this.getActivePropertyInputState();
         this.propertyPanel.classList.remove(
@@ -11113,6 +11140,7 @@ class GlyphCanvas {
             : null;
         const glyphNames = glyphName ? [glyphName] : [];
         this.propertyPanel.classList.add('glyph-kerning-groups-panel');
+        this.propertyPanel.dataset.metricsDrawingId = drawing.id || '';
         renderKerningGroupWidget(this.propertyPanel, {
             startSide: buildEditViewKerningGroupSide(
                 'second',
@@ -11150,6 +11178,80 @@ class GlyphCanvas {
             (kerningShell ?? this.propertyPanel).appendChild(autoQaWidget);
         }
         this.restoreActivePropertyInput(activeInputState);
+    }
+    private tryFastUpdateMetricsPropertyPanelDuringDrag(): boolean {
+        if (
+            !this.propertyPanel ||
+            !this.outlineEditor.active ||
+            !this.outlineEditor.draggingSomething ||
+            !this.propertyPanel.classList.contains('glyph-kerning-groups-panel')
+        ) {
+            return false;
+        }
+        const oe = this.outlineEditor;
+        if (
+            this.hasExclusiveSelection('anchor') ||
+            this.hasExclusiveSelection('guide') ||
+            this.hasExclusiveSelection('component') ||
+            oe.selectedPoints.length > 0 ||
+            oe.selectedPenPoint !== null ||
+            (oe.selectedPenPointIds?.size ?? 0) > 0
+        ) {
+            return false;
+        }
+        const drawing = this.getCurrentEditingDrawingModel();
+        if (
+            !drawing ||
+            !drawing.id ||
+            this.propertyPanel.dataset.metricsDrawingId !== drawing.id
+        ) {
+            return false;
+        }
+        const leftInput = this.propertyPanel.querySelector(
+            'input[data-property-field="side-left"]'
+        ) as HTMLInputElement | null;
+        const rightInput = this.propertyPanel.querySelector(
+            'input[data-property-field="side-right"]'
+        ) as HTMLInputElement | null;
+        const widthDisplay = this.propertyPanel.querySelector(
+            '.glyph-property-display-value'
+        ) as HTMLElement | null;
+        if (!leftInput || !rightInput || !widthDisplay) return false;
+        const automaticDrawing = drawing.isAutomaticAlignedDrawing();
+        const updateSide = (
+            side: 'left' | 'right',
+            input: HTMLInputElement
+        ) => {
+            const resolution = drawing.resolveMetricsKey(side);
+            const storedMetricsKey =
+                (side === 'left'
+                    ? drawing.leftMetricsKey || drawing.parent()?.leftMetricsKey
+                    : drawing.rightMetricsKey ||
+                      drawing.parent()?.rightMetricsKey) || undefined;
+            const metricsKey = resolution.input
+                ? storedMetricsKey || resolution.input
+                : undefined;
+            const showAutoPlaceholder = !metricsKey && automaticDrawing;
+            const numericValue = side === 'left' ? drawing.lsb : drawing.rsb;
+            const displayedValue = showAutoPlaceholder
+                ? ''
+                : (metricsKey ?? String(numericValue));
+            if (document.activeElement !== input) {
+                input.value = displayedValue;
+            }
+            const valueLabel = input.parentElement?.querySelector(
+                '.glyph-property-value'
+            );
+            if (valueLabel) {
+                valueLabel.textContent = String(
+                    resolution.value ?? numericValue
+                );
+            }
+        };
+        updateSide('left', leftInput);
+        updateSide('right', rightInput);
+        widthDisplay.textContent = String(drawing.width);
+        return true;
     }
     private renderTextModePropertyPanel(
         activeInputState: ActivePropertyInputState | null
@@ -12969,7 +13071,10 @@ function setupFontLoadingListener() {
                         !isLivePreview && gc.hasPendingIdleViewLock();
                     const swapCompiledFontBytes = (
                         bytes: Uint8Array,
-                        swapOptions?: { skipRebuildNameToGid?: boolean }
+                        swapOptions?: {
+                            skipRebuildNameToGid?: boolean;
+                            dirtyGlyphNames?: Iterable<string> | null;
+                        }
                     ) => {
                         gc.fontBytes = bytes;
                         gc.axesManager!.fontBytes = bytes;
@@ -12988,8 +13093,13 @@ function setupFontLoadingListener() {
                     // Remote/inferred outline-only packets may still reshape
                     // here; that path must not become the local commit contract.
                     if (compilationMode === 'outline-only') {
+                        const liveDirtyGlyphNames = isLivePreview
+                            ? (gc.outlineEditor.getLiveDragPreviewGlyphNames?.() ??
+                              null)
+                            : null;
                         swapCompiledFontBytes(fontBytesArray, {
-                            skipRebuildNameToGid: true
+                            skipRebuildNameToGid: true,
+                            dirtyGlyphNames: liveDirtyGlyphNames
                         });
                         const didReshapeOutlineOnly =
                             detail?.dataFreshnessMode ===

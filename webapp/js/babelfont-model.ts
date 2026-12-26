@@ -12,6 +12,7 @@ import {
     getRustDocBackend,
     getRustDocHandle,
     getRustDocPath,
+    getRustDocRevision,
     getRustDocTopologyRevision,
     getRustMetaDeleteGlyphHits,
     getRustReferencingGlyphCandidates,
@@ -38,6 +39,8 @@ import {
     runRustPreflightManualComponentConversion,
     runRustRecomposeCascade,
     runRustRecomposeCascadeWithDiff,
+    scanRustComponentGraph,
+    scanRustMetricsKeyEntries,
     snapshotRustDocProxy,
     spliceArrayDiscard,
     unregisterRustDocForGC,
@@ -351,9 +354,9 @@ type MetricsKeyResolution = {
 };
 
 type MetricsKeyDependencyEntry = {
-    drawing: Drawing;
+    drawing?: Drawing;
     drawingId: string;
-    glyph: Glyph;
+    glyph?: Glyph;
     glyphName: string;
     side: SidebearingSide;
     parsed: ParsedMetricsKey;
@@ -12762,6 +12765,25 @@ export class Font extends ModelBase {
     }
     private _buildMetricsKeyDependencyEntries(): MetricsKeyDependencyEntry[] {
         const entries: MetricsKeyDependencyEntry[] = [];
+        if (this._docHandle > 0) {
+            const rustEntries = scanRustMetricsKeyEntries(this._docHandle);
+            if (rustEntries !== null) {
+                for (const [
+                    glyphName,
+                    drawingId,
+                    side,
+                    parsed
+                ] of rustEntries) {
+                    entries.push({
+                        drawingId,
+                        glyphName,
+                        side,
+                        parsed
+                    });
+                }
+                return entries;
+            }
+        }
         for (const glyph of this.glyphs)
             this._collectMetricsKeyEntriesForGlyph(glyph, entries);
         return entries;
@@ -13025,7 +13047,15 @@ export class Font extends ModelBase {
             this._getFullMetricsKeyDependencyLookup(dependencyEntries);
         const automaticOffsetEntriesByGlyph =
             fullLookup.automaticOffsetEntriesByGlyph;
+        const canUseAutoAlignedCache =
+            this._docHandle > 0 &&
+            this._autoAlignedCompositeGlyphs !== null &&
+            this._autoAlignedCompositeDocRev ===
+                getRustDocRevision(this._docHandle);
         const hasLiveAutomaticAlignedDrawing = (glyphName: string): boolean => {
+            if (canUseAutoAlignedCache) {
+                return this._autoAlignedCompositeGlyphs!.has(glyphName);
+            }
             const autoEntries = automaticOffsetEntriesByGlyph.get(glyphName);
             if (
                 autoEntries?.some((entry) =>
@@ -14021,9 +14051,41 @@ export class Font extends ModelBase {
      * Build or rebuild the reverse component index.
      * Maps componentGlyphName → Set of glyph names that reference it.
      */
+    private _autoAlignedCompositeGlyphs: Set<string> | null = null;
+    private _autoAlignedCompositeDocRev: number = -1;
     private _buildReverseComponentIndex(): Map<string, Set<string>> {
         const index = new Map<string, Set<string>>();
         const forward = new Map<string, Set<string>>();
+        if (this._docHandle > 0) {
+            const rustGraph = scanRustComponentGraph(this._docHandle);
+            if (rustGraph !== null) {
+                const autoGlyphs = new Set<string>();
+                for (const [glyphName, refs, hasAuto] of rustGraph) {
+                    if (hasAuto) autoGlyphs.add(glyphName);
+                    const fwdSet = new Set<string>(refs);
+                    forward.set(glyphName, fwdSet);
+                    for (const ref of refs) {
+                        let set = index.get(ref);
+                        if (!set) {
+                            set = new Set();
+                            index.set(ref, set);
+                        }
+                        set.add(glyphName);
+                    }
+                }
+                this._forwardComponentIndex = forward;
+                this._autoAlignedCompositeGlyphs = autoGlyphs;
+                this._autoAlignedCompositeDocRev = getRustDocRevision(
+                    this._docHandle
+                );
+                this._componentIndexTopologyRev = getRustDocTopologyRevision(
+                    this._docHandle
+                );
+                return index;
+            }
+        }
+        this._autoAlignedCompositeGlyphs = null;
+        this._autoAlignedCompositeDocRev = -1;
         for (const glyphData of this._doc().glyphs) {
             if (!glyphData.layers) continue;
             const glyphName = glyphData.name;
@@ -14081,6 +14143,16 @@ export class Font extends ModelBase {
     getForwardComponentIndex(): Map<string, Set<string>> {
         this._ensureReverseComponentIndex();
         return this._forwardComponentIndex!;
+    }
+    /**
+     * Pre-populate the reverse component index and metrics-key dependency
+     * graph off the critical path (e.g. idle after font open) so the first
+     * canvas drag never pays cold index-build latency.
+     */
+    warmDependencyCaches(): void {
+        this._ensureReverseComponentIndex();
+        this.collectMetricsKeyDependencyEntries();
+        this._getFullMetricsKeyDependencyLookup();
     }
     invalidateReverseComponentIndex(): void {
         this._topologyVersion += 1;

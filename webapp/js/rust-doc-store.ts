@@ -67,6 +67,8 @@ export type RustDocBackend = typeof webWasm & {
         handle: number,
         targetsJson: string
     ): string;
+    doc_scan_component_graph_json?(handle: number): string;
+    doc_scan_metrics_keys_json?(handle: number): string;
     doc_meta_delete_glyph_hits?(handle: number, namesJson: string): string;
     doc_enter_sandbox_write_guard?(allowedHandle: number, token: string): void;
     doc_exit_sandbox_write_guard?(token: string): void;
@@ -797,6 +799,59 @@ export function getRustReferencingGlyphCandidates(
         return new Set(
             parsed.filter((name): name is string => typeof name === 'string')
         );
+    } catch {
+        return null;
+    }
+}
+
+export type RustComponentGraphEntry = [
+    glyphName: string,
+    refs: string[],
+    hasAutoAlignedDrawing: boolean
+];
+
+export function scanRustComponentGraph(
+    handle: number
+): RustComponentGraphEntry[] | null {
+    if (handle <= 0) return null;
+    try {
+        const backend = getRustDocBackend();
+        if (typeof backend.doc_scan_component_graph_json !== 'function') {
+            return null;
+        }
+        const raw = backend.doc_scan_component_graph_json(handle);
+        if (typeof raw !== 'string') return null;
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed)
+            ? (parsed as RustComponentGraphEntry[])
+            : null;
+    } catch {
+        return null;
+    }
+}
+
+export type RustMetricsKeyScanEntry = [
+    glyphName: string,
+    drawingId: string,
+    side: 'left' | 'right',
+    parsed: ParsedMetricsKey
+];
+
+export function scanRustMetricsKeyEntries(
+    handle: number
+): RustMetricsKeyScanEntry[] | null {
+    if (handle <= 0) return null;
+    try {
+        const backend = getRustDocBackend();
+        if (typeof backend.doc_scan_metrics_keys_json !== 'function') {
+            return null;
+        }
+        const raw = backend.doc_scan_metrics_keys_json(handle);
+        if (typeof raw !== 'string') return null;
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed)
+            ? (parsed as RustMetricsKeyScanEntry[])
+            : null;
     } catch {
         return null;
     }

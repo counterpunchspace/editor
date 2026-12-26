@@ -1724,6 +1724,28 @@ pub fn doc_referencing_glyph_candidates_json(
     serde_json::to_string(&candidates).map_err(|e| err_to_js(e.to_string()))
 }
 
+/// Native single-pass scan of component references and automatic-aligned drawings.
+/// Returns JSON array of `[glyphName, [ref1, ...], hasAutoAlignedDrawing]`.
+#[wasm_bindgen]
+pub fn doc_scan_component_graph_json(handle: u32) -> Result<String, JsValue> {
+    let entries = with_doc(handle, |doc| doc.scan_component_graph()).unwrap_or_default();
+    serde_json::to_string(&entries).map_err(|e| err_to_js(e.to_string()))
+}
+
+/// Native single-pass scan and parse of non-background drawings carrying left/right metrics keys.
+/// Returns JSON array of `[glyphName, drawingId, "left"|"right", ParsedMetricsKey]`.
+#[wasm_bindgen]
+pub fn doc_scan_metrics_keys_json(handle: u32) -> Result<String, JsValue> {
+    let entries = with_doc(handle, |doc| doc.scan_metrics_key_entries()).unwrap_or_default();
+    let dto: Vec<(String, String, &'static str, serde_json::Value)> = entries
+        .into_iter()
+        .map(|(glyph_name, drawing_id, side, parsed)| {
+            (glyph_name, drawing_id, side, parsed_metrics_key_to_json(parsed))
+        })
+        .collect();
+    serde_json::to_string(&dto).map_err(|e| err_to_js(e.to_string()))
+}
+
 #[wasm_bindgen]
 pub fn doc_delete_path(handle: u32, path_json: &str) -> Result<bool, JsValue> {
     let segs = parse_path_segs(path_json)?;
@@ -4385,32 +4407,28 @@ pub fn doc_get_automatic_component_target_anchor_options(
     serde_json::to_string(&options).map_err(err_to_js)
 }
 
-/// Parse a Glyphs/Counterpunch metrics key using `counterpunch_core::metrics::parse_metrics_key_with_glyphs`.
-#[wasm_bindgen]
-pub fn core_parse_metrics_key(raw_key: &str, glyph_names_json: &str) -> Result<String, JsValue> {
-    let glyph_names: HashSet<String> = serde_json::from_str(glyph_names_json).map_err(err_to_js)?;
-    let parsed = counterpunch_core::metrics::parse_metrics_key_with_glyphs(raw_key, |name| {
-        glyph_names.contains(name)
-    });
-    let out = match parsed {
-        Some(counterpunch_core::metrics::ParsedMetricsKey::Absolute(value)) => serde_json::json!({
+fn parsed_metrics_key_to_json(
+    parsed: counterpunch_core::metrics::ParsedMetricsKey,
+) -> serde_json::Value {
+    match parsed {
+        counterpunch_core::metrics::ParsedMetricsKey::Absolute(value) => serde_json::json!({
             "kind": "constant",
             "value": value,
             "referencedGlyphNames": []
         }),
-        Some(counterpunch_core::metrics::ParsedMetricsKey::RelativeOffset(delta)) => {
+        counterpunch_core::metrics::ParsedMetricsKey::RelativeOffset(delta) => {
             serde_json::json!({
                 "kind": "automatic-offset",
                 "delta": delta,
                 "referencedGlyphNames": []
             })
         }
-        Some(counterpunch_core::metrics::ParsedMetricsKey::GlyphRef {
+        counterpunch_core::metrics::ParsedMetricsKey::GlyphRef {
             glyph_name,
             offset_y,
             op,
             opposite_side,
-        }) => {
+        } => {
             let referenced: Vec<&str> = glyph_name.as_deref().into_iter().collect();
             let operation = op.map(|(operator, value)| {
                 serde_json::json!({
@@ -4427,6 +4445,18 @@ pub fn core_parse_metrics_key(raw_key: &str, glyph_names_json: &str) -> Result<S
                 "referencedGlyphNames": referenced
             })
         }
+    }
+}
+
+/// Parse a Glyphs/Counterpunch metrics key using `counterpunch_core::metrics::parse_metrics_key_with_glyphs`.
+#[wasm_bindgen]
+pub fn core_parse_metrics_key(raw_key: &str, glyph_names_json: &str) -> Result<String, JsValue> {
+    let glyph_names: HashSet<String> = serde_json::from_str(glyph_names_json).map_err(err_to_js)?;
+    let parsed = counterpunch_core::metrics::parse_metrics_key_with_glyphs(raw_key, |name| {
+        glyph_names.contains(name)
+    });
+    let out = match parsed {
+        Some(p) => parsed_metrics_key_to_json(p),
         None => serde_json::json!({
             "error": format!("Invalid metrics key: {raw_key}")
         }),
