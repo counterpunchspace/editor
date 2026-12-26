@@ -5220,6 +5220,7 @@ export class PatchSyncEngine {
         const wasStateLoadedBefore =
             this._stateLoadedDocumentIds.has(documentId);
         const isGlyphDoc = documentId.startsWith('glyph:');
+        const isLayoutDoc = isLayoutDocumentId(documentId);
         const glyphIdBefore = isGlyphDoc
             ? documentId.slice('glyph:'.length)
             : null;
@@ -5233,6 +5234,11 @@ export class PatchSyncEngine {
             wasResidentGlyphBefore &&
             hadFontJsonBefore &&
             this._isGlyphModeledInFontJson(glyphIdBefore!, glyphNameHintBefore);
+        const layoutModeledBefore =
+            isLayoutDoc &&
+            wasStateLoadedBefore &&
+            hadFontJsonBefore &&
+            this._isLayoutDocumentModeledInFontJson(documentId);
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
@@ -5319,7 +5325,9 @@ export class PatchSyncEngine {
                 !didChange &&
                 wasStateLoadedBefore &&
                 hadFontJsonBefore &&
-                (!isGlyphDoc || (wasResidentGlyphBefore && glyphModeledBefore));
+                (!isGlyphDoc ||
+                    (wasResidentGlyphBefore && glyphModeledBefore)) &&
+                (!isLayoutDoc || layoutModeledBefore);
             if (!canSkipNoOpRebuild) {
                 if (documentId === FONT_CORE_DOCUMENT_ID) {
                     this._rehydrateEntireFontJsonFromYDoc({
@@ -5538,6 +5546,7 @@ export class PatchSyncEngine {
         // Only a glyph already held here counts: hydrating a glyph for the
         // first time is not anyone’s edit.
         const isGlyphDoc = documentId.startsWith('glyph:');
+        const isLayoutDoc = isLayoutDocumentId(documentId);
         const glyphIdBefore = isGlyphDoc
             ? documentId.slice('glyph:'.length)
             : null;
@@ -5552,6 +5561,10 @@ export class PatchSyncEngine {
             isGlyphDoc &&
             wasResidentBefore &&
             this._isGlyphModeledInFontJson(glyphIdBefore!, glyphNameBefore);
+        const layoutModeledBefore =
+            isLayoutDoc &&
+            wasResidentBefore &&
+            this._isLayoutDocumentModeledInFontJson(documentId);
         const liveDoc = wasResidentBefore ? this._docForId(documentId) : null;
         // Skip cloning the pre-catch-up snapshot when the incoming update
         // carries neither new structs nor deletes relative to `liveDoc` (PM-67).
@@ -5559,7 +5572,8 @@ export class PatchSyncEngine {
         if (
             wasResidentBefore &&
             liveDoc &&
-            (!isGlyphDoc || glyphModeledBefore)
+            (!isGlyphDoc || glyphModeledBefore) &&
+            (!isLayoutDoc || layoutModeledBefore)
         ) {
             try {
                 updateAddsState = parts.some(
@@ -5625,7 +5639,9 @@ export class PatchSyncEngine {
         // catch-up was a no-op: skip redundant full-document worker replacement
         // and snapshot diffing while still running the expectedRevision check.
         const canSkipNoOpCatchUp =
-            stateUnchanged && (!isGlyphDoc || glyphModeledBefore);
+            stateUnchanged &&
+            (!isGlyphDoc || glyphModeledBefore) &&
+            (!isLayoutDoc || layoutModeledBefore);
         if (!canSkipNoOpCatchUp) {
             // Catch-up brings in other people’s edits of a glyph that has no live
             // socket here; undo must not overwrite them.
@@ -7537,6 +7553,7 @@ export class PatchSyncEngine {
 
             let usedRustBatch = false;
             let skipFontModelRebuild = false;
+            let rehydratedDriftedLayout = false;
             if (
                 freshGlyphShards.length >= 8 &&
                 this._docHandle !== null &&
@@ -7556,11 +7573,17 @@ export class PatchSyncEngine {
                             // When `prehydrated` is active (which requires
                             // `otherGlyphShards.length === 0`), the prehydrated
                             // RustDoc was built from the exact adopted coreDoc +
-                            // layoutDocs, so rehydrating non-glyph top-level keys
-                            // again is redundant; `glyphOrder` alignment still
-                            // runs below when no fallback shards occur.
+                            // layoutDocs, so rehydrating all non-glyph top-level
+                            // keys again is redundant; still verify every loaded
+                            // layout room (`features`, `catalog:*`, `kerning:*`)
+                            // is materialized in RustDoc so prehydrated state can
+                            // never drift from adopted layout Y.Docs.
                             if (!prehydrated) {
                                 this._rehydrateEntireFontJsonFromYDoc();
+                            } else if (
+                                this._ensureLayoutDocsModeledInFontJson()
+                            ) {
+                                rehydratedDriftedLayout = true;
                             }
                         }
                         let catalog:
@@ -7772,7 +7795,10 @@ export class PatchSyncEngine {
                                     this._syncTopLevelFontKeyFromYDoc(
                                         'glyphOrder'
                                     );
-                                    if (!prehydratedHadMissingShards) {
+                                    if (
+                                        !prehydratedHadMissingShards &&
+                                        !rehydratedDriftedLayout
+                                    ) {
                                         skipFontModelRebuild = true;
                                     }
                                 }
@@ -16059,6 +16085,147 @@ export class PatchSyncEngine {
             if (byNameIndex >= 0 && !glyphs[byNameIndex]?.id) return true;
         }
         return false;
+    }
+    /**
+     * Check whether a loaded Room Layout 2 document (`features`, `catalog:*`,
+     * `kerning:*`) is already materialized in `_docView()`. Mirrors
+     * `_isGlyphModeledInFontJson` so no-op catch-ups and prehydrated opens
+     * never leave a layout shard populated in Y.Doc while missing/empty in
+     * the in-memory `RustDoc`.
+     */
+    private _isLayoutDocumentModeledInFontJson(documentId: string): boolean {
+        const fontRecord = this._docView() as Record<string, unknown> | null;
+        if (!fontRecord) return false;
+        const kind = layoutDocumentKind(documentId);
+        if (kind === 'features') {
+            const doc = this._layoutDocs.get(FONT_FEATURES_DOCUMENT_ID);
+            const yFeatures = doc?.getMap(FEATURES_ROOT_KEY)?.get('features');
+            const modelFeatures = fontRecord.features as
+                Record<string, unknown> | null | undefined;
+            if (!modelFeatures || typeof modelFeatures !== 'object')
+                return false;
+            if (yFeatures instanceof Y.Map) {
+                const yOrder = yFeatures.get('featureOrder');
+                const yById = yFeatures.get('featuresById');
+                const yFeaturesArr = yFeatures.get('features');
+                const yHasFeatures =
+                    (yOrder instanceof Y.Array &&
+                        yOrder.length > 0 &&
+                        yById instanceof Y.Map &&
+                        yById.size > 0) ||
+                    (yFeaturesArr instanceof Y.Array &&
+                        yFeaturesArr.length > 0);
+                if (
+                    yHasFeatures &&
+                    (!Array.isArray(modelFeatures.features) ||
+                        modelFeatures.features.length === 0)
+                ) {
+                    return false;
+                }
+                const yClasses = yFeatures.get('classes');
+                if (yClasses instanceof Y.Map && yClasses.size > 0) {
+                    const mClasses = modelFeatures.classes;
+                    if (
+                        !mClasses ||
+                        typeof mClasses !== 'object' ||
+                        Object.keys(mClasses as object).length === 0
+                    ) {
+                        return false;
+                    }
+                }
+                const yPrefixes = yFeatures.get('prefixes');
+                if (yPrefixes instanceof Y.Map && yPrefixes.size > 0) {
+                    const mPrefixes = modelFeatures.prefixes;
+                    if (
+                        !mPrefixes ||
+                        typeof mPrefixes !== 'object' ||
+                        Object.keys(mPrefixes as object).length === 0
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if (kind === 'catalog') {
+            const doc = this._layoutDocs.get(documentId);
+            const yCatalog = doc?.getMap(CATALOG_ROOT_KEY);
+            if (!yCatalog || yCatalog.size === 0) return true;
+            const modelCatalog = fontRecord[CORE_GLYPH_CATALOG_KEY];
+            if (
+                !modelCatalog ||
+                typeof modelCatalog !== 'object' ||
+                !(CORE_CODEPOINT_INDEX_KEY in fontRecord)
+            ) {
+                return false;
+            }
+            return Object.keys(modelCatalog as object).length > 0;
+        }
+        if (kind === 'kerning') {
+            const doc = this._layoutDocs.get(documentId);
+            const yKerning = doc?.getMap(KERNING_ROOT_KEY);
+            if (!yKerning || yKerning.size === 0) return true;
+            const masters = fontRecord.masters;
+            if (!Array.isArray(masters) || masters.length === 0) return false;
+            const liveStationIds = new Set<string>();
+            let anyStationHasKerning = false;
+            for (const station of masters as Array<Record<string, unknown>>) {
+                if (!station || typeof station !== 'object') continue;
+                const id = typeof station.id === 'string' ? station.id : '';
+                if (id) liveStationIds.add(id);
+                const l = station.kerning;
+                const r = station.kerning_rtl;
+                if (
+                    !l ||
+                    typeof l !== 'object' ||
+                    !r ||
+                    typeof r !== 'object'
+                ) {
+                    return false;
+                }
+                if (
+                    !anyStationHasKerning &&
+                    (Object.keys(l as object).length > 0 ||
+                        Object.keys(r as object).length > 0)
+                ) {
+                    anyStationHasKerning = true;
+                }
+            }
+            if (anyStationHasKerning) return true;
+            let hasPairForLiveStation = false;
+            yKerning.forEach((_value, key) => {
+                if (hasPairForLiveStation) return;
+                const parsed = parseKerningKey(key);
+                if (parsed && liveStationIds.has(parsed.masterId)) {
+                    hasPairForLiveStation = true;
+                }
+            });
+            return !hasPairForLiveStation;
+        }
+        return true;
+    }
+    /**
+     * Verify every loaded Room Layout 2 document (`features`, `catalog:*`,
+     * `kerning:*`) is reflected in `_docView()`, re-syncing only drifted
+     * top-level keys.
+     */
+    private _ensureLayoutDocsModeledInFontJson(): boolean {
+        if (!this._docView() || !this.roomLayout) return false;
+        const driftedKeys = new Set<string>();
+        for (const documentId of this._layoutDocs.keys()) {
+            if (!isLayoutDocumentId(documentId)) continue;
+            if (!this._isLayoutDocumentModeledInFontJson(documentId)) {
+                const topKey = layoutTopLevelKey(documentId);
+                if (topKey) driftedKeys.add(topKey);
+            }
+        }
+        if (driftedKeys.size === 0) return false;
+        for (const key of driftedKeys) {
+            this._syncTopLevelFontKeyFromYDoc(key, {
+                skipGlyphMaterialization: true
+            });
+        }
+        return true;
     }
     private _findFontJsonGlyphByName(
         glyphs: Unsafe[],

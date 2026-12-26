@@ -378,9 +378,10 @@ export function mergeLayoutDocumentsIntoFontJson(
     const features = layoutDocs.get(FONT_FEATURES_DOCUMENT_ID);
     if (features) {
         const value = features.getMap(FEATURES_ROOT_KEY).get('features');
-        if (value !== undefined) {
-            fontJson.features = fromYType(value);
-        }
+        fontJson.features =
+            value !== undefined
+                ? fromYType(value)
+                : { classes: {}, prefixes: {}, features: [] };
     }
     const catalog: Record<string, unknown> = {};
     let hasCatalog = false;
