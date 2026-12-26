@@ -31,18 +31,27 @@ export function canonicalizePackSeedGrant(payload) {
   return JSON.stringify(body);
 }
 
-export async function hmacSha256Hex(secret, message) {
-  const key = await crypto.subtle.importKey(
+const utf8Encoder = new TextEncoder();
+
+export async function importHmacKey(secret) {
+  return crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(String(secret || "")),
+    utf8Encoder.encode(String(secret || "")),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
+}
+
+export async function hmacSha256Hex(secretOrKey, message) {
+  const key =
+    typeof CryptoKey !== "undefined" && secretOrKey instanceof CryptoKey
+      ? secretOrKey
+      : await importHmacKey(secretOrKey);
   const signature = await crypto.subtle.sign(
     "HMAC",
     key,
-    new TextEncoder().encode(String(message || "")),
+    utf8Encoder.encode(String(message || "")),
   );
   return Array.from(new Uint8Array(signature), (byte) =>
     byte.toString(16).padStart(2, "0"),
@@ -159,16 +168,16 @@ export function canonicalizePackSeedReceipt(receipt) {
   ].join("\n");
 }
 
-export async function signPackSeedReceipt(receipt, secret) {
-  return hmacSha256Hex(secret, canonicalizePackSeedReceipt(receipt));
+export async function signPackSeedReceipt(receipt, secretOrKey) {
+  return hmacSha256Hex(secretOrKey, canonicalizePackSeedReceipt(receipt));
 }
 
-export async function verifyPackSeedReceipt(receipt, secret) {
+export async function verifyPackSeedReceipt(receipt, secretOrKey) {
   const signature = String(receipt?.signature || "");
-  if (!signature || !secret) {
+  if (!signature || !secretOrKey) {
     return false;
   }
-  const expectedSignature = await signPackSeedReceipt(receipt, secret);
+  const expectedSignature = await signPackSeedReceipt(receipt, secretOrKey);
   return timingSafeEqualHex(signature, expectedSignature);
 }
 
