@@ -1663,7 +1663,12 @@ export class PatchSyncEngine {
      * document state does not carry.
      */
     private _workerDocumentReplaceCallback:
-        ((documentId: string, state: YjsUpdate) => void) | null = null;
+        | ((
+              documentId: string,
+              state: YjsUpdate,
+              options?: { firstTimeHydration?: boolean }
+          ) => void)
+        | null = null;
     private _workerDocumentReplaceLazyState = false;
     private _workerDocumentUnloadCallback:
         ((documentIds: string[]) => void) | null = null;
@@ -5656,10 +5661,12 @@ export class PatchSyncEngine {
             this._workerDocumentReplaceCallback &&
             documentId !== FONT_DEPS_DOCUMENT_ID
         ) {
+            const firstTimeHydration = describedBefore === null;
             if (this._workerDocumentReplaceLazyState) {
                 this._workerDocumentReplaceCallback(
                     documentId,
-                    new Uint8Array(0)
+                    new Uint8Array(0),
+                    { firstTimeHydration }
                 );
             } else {
                 // Live WS catch-up is often a delta vs the HTTP-hydrated SV.
@@ -5669,7 +5676,8 @@ export class PatchSyncEngine {
                 if (workerState.length)
                     this._workerDocumentReplaceCallback(
                         documentId,
-                        workerState
+                        workerState,
+                        { firstTimeHydration }
                     );
             }
         }
@@ -16401,7 +16409,13 @@ export class PatchSyncEngine {
         this._yjsWorkerCallback = cb;
     }
     setWorkerDocumentReplaceCallback(
-        cb: ((documentId: string, state: YjsUpdate) => void) | null,
+        cb:
+            | ((
+                  documentId: string,
+                  state: YjsUpdate,
+                  options?: { firstTimeHydration?: boolean }
+              ) => void)
+            | null,
         options?: { lazyState?: boolean }
     ): void {
         this._workerDocumentReplaceCallback = cb;

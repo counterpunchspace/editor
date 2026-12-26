@@ -233,7 +233,9 @@ describe('Cycle 9 Wave 1 collab & memory fixes', () => {
         engine._notifyCatchUpDocumentApplied(docIdA, delta, null, 'A', false);
         expect(encodeSpy).not.toHaveBeenCalled();
         expect(lazyCb).toHaveBeenCalledTimes(1);
-        expect(lazyCb).toHaveBeenCalledWith(docIdA, new Uint8Array(0));
+        expect(lazyCb).toHaveBeenCalledWith(docIdA, new Uint8Array(0), {
+            firstTimeHydration: true
+        });
 
         // Default (non-lazy) still encodes eagerly.
         const eagerCb = jest.fn();

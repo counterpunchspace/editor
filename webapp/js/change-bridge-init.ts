@@ -2371,6 +2371,50 @@ function reapplyIdleViewLockAfterModelSync(applied: boolean): void {
 }
 
 /**
+ * Determine whether any newly hydrated glyph (from a first-time catch-up that
+ * skipped `_emitCatchUpCommittedChange`) affects the active editing font
+ * subset — either directly or as a transitive component dependency of an
+ * in-subset glyph — and therefore requires an editing font recompile.
+ */
+export function firstTimeHydratedGlyphsAffectEditingSubset(
+    glyphNames: Iterable<string>,
+    options?: {
+        fontModel?: Pick<Font, 'collectComponentDependentGlyphs'> | null;
+        visibleEditingGlyphs?: Iterable<string> | null;
+    }
+): boolean {
+    const seeds = new Set<string>();
+    for (const name of glyphNames) {
+        if (typeof name === 'string' && name.length > 0) seeds.add(name);
+    }
+    if (seeds.size === 0) return false;
+    const fontModel =
+        options?.fontModel ??
+        window.fontManager?.currentFont?.fontModel ??
+        window.currentFontModel;
+    const affected = new Set<string>(seeds);
+    if (typeof fontModel?.collectComponentDependentGlyphs === 'function') {
+        for (const dep of fontModel.collectComponentDependentGlyphs(seeds)) {
+            if (typeof dep === 'string' && dep.length > 0) affected.add(dep);
+        }
+    }
+    const visible = new Set<string>(
+        options?.visibleEditingGlyphs ??
+            window.fontManager?.getLiveVisibleGlyphNames?.() ??
+            []
+    );
+    if (visible.size === 0) {
+        // Non-subsetted editing font (or no snapshot yet): recompile if any
+        // resident composite depends on the newly hydrated glyph(s).
+        return affected.size > seeds.size;
+    }
+    for (const name of affected) {
+        if (visible.has(name)) return true;
+    }
+    return false;
+}
+
+/**
  * Refresh glyph overview tiles from a seed glyph set so local live edits
  * and committed local/remote change packets share the same invalidation
  * logic for dependent composites and fallback rendering.
@@ -3678,9 +3722,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // entries (the engine describes one without entries of its own as its
     // whole document), so none is held back.
     const pendingReplacedGlyphDocIds = new Set<string>();
+    const pendingFirstTimeHydratedGlyphDocIds = new Set<string>();
     let replacedGlyphOverviewRefreshScheduled = false;
     bridge.setWorkerDocumentReplaceCallback(
-        (documentId, state) => {
+        (documentId, state, replaceOptions) => {
             // Keep JS-side fused preview staging in lockstep with Rust's
             // replaceYdocDocuments rebuild, which clears PREVIEW_OVERLAY.
             window.fontManager?.clearPendingFusedPreviewOverlay?.();
@@ -3703,14 +3748,19 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             // component target such as an unexported helper) skips
             // `_emitCatchUpCommittedChange` because `describedBefore === null`.
             // Once the worker replace completes, invalidate overview tiles for the
-            // replaced glyph(s) and their transitive component dependents so
-            // composite tiles rendered before the helper hydrated never stay stale.
+            // replaced glyph(s) and their transitive component dependents, AND
+            // recompile the editing font when any newly hydrated glyph (or a
+            // transitive composite dependent) is in the active editing subset so
+            // composites compiled before the helper hydrated never stay stale.
             if (
                 documentId.startsWith('glyph:') &&
                 typeof fontCompilation.awaitWorkerDocumentReadyForCompile ===
                     'function'
             ) {
                 pendingReplacedGlyphDocIds.add(documentId);
+                if (replaceOptions?.firstTimeHydration) {
+                    pendingFirstTimeHydratedGlyphDocIds.add(documentId);
+                }
                 if (!replacedGlyphOverviewRefreshScheduled) {
                     replacedGlyphOverviewRefreshScheduled = true;
                     void fontCompilation
@@ -3719,10 +3769,15 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                             replacedGlyphOverviewRefreshScheduled = false;
                             if (window.patchSyncEngine !== bridge) {
                                 pendingReplacedGlyphDocIds.clear();
+                                pendingFirstTimeHydratedGlyphDocIds.clear();
                                 return;
                             }
                             const docIds = [...pendingReplacedGlyphDocIds];
                             pendingReplacedGlyphDocIds.clear();
+                            const firstTimeDocIds = [
+                                ...pendingFirstTimeHydratedGlyphDocIds
+                            ];
+                            pendingFirstTimeHydratedGlyphDocIds.clear();
                             const glyphNames: string[] = [];
                             for (const id of docIds) {
                                 const glyphName = bridge.glyphNameForId?.(
@@ -3736,10 +3791,41 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                                     { fallbackToFullRender: false }
                                 );
                             }
+                            const firstTimeGlyphNames: string[] = [];
+                            for (const id of firstTimeDocIds) {
+                                const glyphName = bridge.glyphNameForId?.(
+                                    id.slice('glyph:'.length)
+                                );
+                                if (glyphName)
+                                    firstTimeGlyphNames.push(glyphName);
+                            }
+                            if (
+                                firstTimeGlyphNames.length > 0 &&
+                                window.fontManager?.currentFont &&
+                                window.fontManager.sparseHydrationState
+                                    ?.kind !== 'hydrating' &&
+                                firstTimeHydratedGlyphsAffectEditingSubset(
+                                    firstTimeGlyphNames
+                                )
+                            ) {
+                                window.fontManager.bumpSparseTopologyVersion?.();
+                                enqueueCommittedChangeRefresh(() =>
+                                    requestCommittedEditingFontCompile(
+                                        CATCH_UP_COMPILE_SOURCE,
+                                        null,
+                                        {
+                                            triggerNow: true,
+                                            skipDeferredFull: true,
+                                            waitForCompletion: true
+                                        }
+                                    )
+                                ).catch(logRefreshFailure);
+                            }
                         })
                         .catch(() => {
                             replacedGlyphOverviewRefreshScheduled = false;
                             pendingReplacedGlyphDocIds.clear();
+                            pendingFirstTimeHydratedGlyphDocIds.clear();
                         });
                 }
             }
