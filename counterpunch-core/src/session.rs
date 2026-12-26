@@ -571,9 +571,16 @@ impl SessionArena {
         Ok(report)
     }
 
-    /// Drop a font handle in O(1).
+    /// Drop a font handle and compact any uniquely-owned ancestor layers on
+    /// surviving handles so dropped forks never leave unbounded parent chains.
     pub fn drop_font(&mut self, handle: FontHandle) -> bool {
-        self.fonts.remove(&handle).is_some()
+        let removed = self.fonts.remove(&handle).is_some();
+        if removed {
+            for slot in self.fonts.values_mut() {
+                slot.layer.compact_unique_parents();
+            }
+        }
+        removed
     }
 
     /// Inspect what changed in `handle` relative to its root base.
@@ -2072,6 +2079,26 @@ impl SessionArena {
         ))
     }
 
+    fn with_layer_mut_atomic<R>(
+        &mut self,
+        handle: FontHandle,
+        op_name: &str,
+        f: impl FnOnce(&mut FontLayer) -> CoreResult<R>,
+    ) -> CoreResult<R> {
+        let slot = self.slot_mut_writable(handle, op_name)?;
+        let prev_delta = slot.layer.delta.clone();
+        match f(&mut slot.layer) {
+            Ok(res) => {
+                slot.revision = slot.revision.wrapping_add(1);
+                Ok(res)
+            }
+            Err(err) => {
+                slot.layer.delta = prev_delta;
+                Err(err)
+            }
+        }
+    }
+
     /// Run the unified Convert to Counterpunch pipeline in pure Rust.
     pub fn convert_to_counterpunch(
         &mut self,
@@ -2079,8 +2106,9 @@ impl SessionArena {
         options: &crate::convert::ConvertToCounterpunchOptions,
         inputs: &crate::convert::ConvertToCounterpunchInputs,
     ) -> CoreResult<crate::convert::ConvertToCounterpunchResult> {
-        let slot = self.slot_mut_writable(handle, "convert_to_counterpunch")?;
-        crate::convert::convert_to_counterpunch(&mut slot.layer, options, inputs)
+        self.with_layer_mut_atomic(handle, "convert_to_counterpunch", |layer| {
+            crate::convert::convert_to_counterpunch(layer, options, inputs)
+        })
     }
 
     /// Add a station (master) with cached-model interpolation, free-drawing
@@ -2090,8 +2118,9 @@ impl SessionArena {
         handle: FontHandle,
         request: &crate::station_ops::AddStationRequest,
     ) -> CoreResult<crate::station_ops::AddStationResult> {
-        let slot = self.slot_mut_writable(handle, "add_station")?;
-        crate::station_ops::add_station_in_layer(&mut slot.layer, request)
+        self.with_layer_mut_atomic(handle, "add_station", |layer| {
+            crate::station_ops::add_station_in_layer(layer, request)
+        })
     }
 
     /// Remove one or more stations (masters) in pure Rust, restoring former
@@ -2101,8 +2130,9 @@ impl SessionArena {
         handle: FontHandle,
         station_ids: &[String],
     ) -> CoreResult<crate::station_ops::RemoveStationsResult> {
-        let slot = self.slot_mut_writable(handle, "remove_stations")?;
-        crate::station_ops::remove_stations_in_layer(&mut slot.layer, station_ids)
+        self.with_layer_mut_atomic(handle, "remove_stations", |layer| {
+            crate::station_ops::remove_stations_in_layer(layer, station_ids)
+        })
     }
 
     /// Reinterpolate every non-background drawing belonging to `station_id`
@@ -2113,8 +2143,9 @@ impl SessionArena {
         handle: FontHandle,
         station_id: &str,
     ) -> CoreResult<crate::station_ops::ReinterpolateStationResult> {
-        let slot = self.slot_mut_writable(handle, "reinterpolate_station")?;
-        crate::station_ops::reinterpolate_station_in_layer(&mut slot.layer, station_id)
+        self.with_layer_mut_atomic(handle, "reinterpolate_station", |layer| {
+            crate::station_ops::reinterpolate_station_in_layer(layer, station_id)
+        })
     }
 
     /// Add an axis (and optionally station/drawing/instance copies) in pure Rust.
@@ -2123,8 +2154,9 @@ impl SessionArena {
         handle: FontHandle,
         request: &crate::axis_ops::AddAxisRequest,
     ) -> CoreResult<crate::axis_ops::AddAxisResult> {
-        let slot = self.slot_mut_writable(handle, "add_axis")?;
-        crate::axis_ops::add_axis_in_layer(&mut slot.layer, request)
+        self.with_layer_mut_atomic(handle, "add_axis", |layer| {
+            crate::axis_ops::add_axis_in_layer(layer, request)
+        })
     }
 
     /// Rename a kerning group and rewrite all referencing LTR/RTL kerning pairs.

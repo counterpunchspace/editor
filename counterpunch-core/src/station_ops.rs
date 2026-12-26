@@ -255,6 +255,29 @@ impl FastStationInterpolator {
         override_target: Option<&DesignLocation>,
         excluded_layer_id: Option<&str>,
     ) -> Result<Layer, String> {
+        let excluded_index = excluded_layer_id.and_then(|excl| {
+            glyph
+                .layers
+                .iter()
+                .position(|layer| layer.id.as_deref() == Some(excl))
+        });
+        self.interpolate_layer_excluding_index(
+            glyph,
+            variation_rules,
+            override_target,
+            excluded_index,
+        )
+    }
+
+    /// Interpolate a layer while excluding a specific layer index (handling
+    /// unnamed `id: None` drawings accurately).
+    pub fn interpolate_layer_excluding_index(
+        &mut self,
+        glyph: &Glyph,
+        variation_rules: Option<&[JsonValue]>,
+        override_target: Option<&DesignLocation>,
+        excluded_layer_index: Option<usize>,
+    ) -> Result<Layer, String> {
         let glyph_name = glyph.name.as_str();
         let target_norm = self.resolve_target_norm(override_target)?;
 
@@ -262,14 +285,12 @@ impl FastStationInterpolator {
         let mut entries: Vec<(DesignLocation, Location<NormalizedSpace>, &Layer)> =
             Vec::with_capacity(glyph.layers.len());
 
-        for layer in &glyph.layers {
+        for (li, layer) in glyph.layers.iter().enumerate() {
             if layer.is_background {
                 continue;
             }
-            if let Some(excl) = excluded_layer_id {
-                if layer.id.as_deref() == Some(excl) {
-                    continue;
-                }
+            if excluded_layer_index == Some(li) {
+                continue;
             }
             if let Some(rules) = variation_rules {
                 if layer.feature_variation_rules().map(Vec::as_slice) != Some(rules) {
@@ -367,6 +388,17 @@ impl FastStationInterpolator {
         let first_layer = entries[0].2;
 
         // Validate shape compatibility and count packed slots.
+        for (_, _, layer) in &entries[1..] {
+            if layer.shapes.len() != first_layer.shapes.len() {
+                return Err(format!(
+                    "Glyph {}: layer {} has {} shapes, expected {}",
+                    glyph_name,
+                    layer.id.as_deref().unwrap_or("<unnamed>"),
+                    layer.shapes.len(),
+                    first_layer.shapes.len()
+                ));
+            }
+        }
         let mut path_indices: Vec<usize> = Vec::new();
         let mut comp_indices: Vec<usize> = Vec::new();
         let mut total_path_coords: usize = 0;
@@ -649,10 +681,13 @@ impl FastStationInterpolator {
         }
 
         // Interpolate feature-variation families.
-        let families = variation_families(glyph);
+        let families = crate::batch_ops::variation_families(glyph);
         for (idx, family) in families.iter().enumerate() {
             let rules = family[0].feature_variation_rules().map(Vec::as_slice);
-            let var_id = unused_layer_id(glyph, &format!("{}.variation-{}", station_id, idx + 1));
+            let var_id = crate::batch_ops::unused_layer_id(
+                glyph,
+                &format!("{}.variation-{}", station_id, idx + 1),
+            );
             let mut var_layer = self.interpolate_layer(glyph, rules, override_target)?;
             var_layer.id = Some(var_id);
             var_layer.master = LayerType::AssociatedWithMaster(station_id.to_string());
@@ -674,7 +709,8 @@ impl FastStationInterpolator {
 }
 
 fn paths_compatible(a: &Path, b: &Path) -> bool {
-    a.nodes.len() == b.nodes.len()
+    a.closed == b.closed
+        && a.nodes.len() == b.nodes.len()
         && a.nodes
             .iter()
             .zip(b.nodes.iter())
@@ -702,31 +738,6 @@ fn bake_offset_into_layer(layer: &mut Layer, offset: f64) {
         anchor.x += offset;
     }
     layer.offset = 0.0;
-}
-
-fn variation_families(glyph: &Glyph) -> Vec<Vec<&Layer>> {
-    let mut families: Vec<(&Vec<JsonValue>, Vec<&Layer>)> = Vec::new();
-    for layer in &glyph.layers {
-        let Some(rules) = layer.feature_variation_rules() else {
-            continue;
-        };
-        match families.iter_mut().find(|(known, _)| *known == rules) {
-            Some((_, layers)) => layers.push(layer),
-            None => families.push((rules, vec![layer])),
-        }
-    }
-    families.into_iter().map(|(_, layers)| layers).collect()
-}
-
-fn unused_layer_id(glyph: &Glyph, base: &str) -> String {
-    let taken = |id: &str| glyph.layers.iter().any(|l| l.id.as_deref() == Some(id));
-    let mut candidate = base.to_string();
-    let mut suffix = 2;
-    while taken(&candidate) {
-        candidate = format!("{base}-{suffix}");
-        suffix += 1;
-    }
-    candidate
 }
 
 fn design_location_to_json(loc: &DesignLocation) -> JsonValue {
@@ -935,7 +946,8 @@ pub fn add_station_in_layer(
         )));
     }
 
-    // Extend axes if the new station's designspace location lies outside declared ranges.
+    // Compute extended axes locally so a failed interpolation leaves `layer.axes` untouched.
+    let mut pending_axes: Option<Vec<Axis>> = None;
     let mut axes_changed = false;
     if !layer.axes().is_empty() && new_master.location.iter().next().is_some() {
         let axes_json: Vec<JsonValue> = layer
@@ -949,16 +961,21 @@ pub fn add_station_in_layer(
             if let Some(next_axes_val) = ext.get("axes") {
                 let next_axes: Vec<Axis> = serde_json::from_value(next_axes_val.clone())
                     .map_err(|e| CoreError::Serialization(e.to_string()))?;
-                *layer.axes_mut() = next_axes;
+                pending_axes = Some(next_axes);
                 axes_changed = true;
             }
         }
     }
 
-    // Precompute axes, normalized locations, and cached VariationModel before mutating stations.
-    let mut interpolator =
-        FastStationInterpolator::new(layer.axes(), layer.stations(), &new_master.location, true)
-            .map_err(CoreError::InvalidArgument)?;
+    // Precompute axes, normalized locations, and cached VariationModel before mutating anything.
+    let effective_axes = pending_axes.as_deref().unwrap_or_else(|| layer.axes());
+    let mut interpolator = FastStationInterpolator::new(
+        effective_axes,
+        layer.stations(),
+        &new_master.location,
+        true,
+    )
+    .map_err(CoreError::InvalidArgument)?;
 
     let station_id = new_master.id.clone();
     let station_name = new_master
@@ -999,7 +1016,10 @@ pub fn add_station_in_layer(
         updated_glyphs.push(next_glyph);
     }
 
-    // Commit station + glyphs into FontLayer.
+    // Commit axes + station + glyphs into FontLayer only after all interpolation succeeds.
+    if let Some(next_axes) = pending_axes {
+        *layer.axes_mut() = next_axes;
+    }
     layer.stations_mut().push(new_master);
     for glyph in updated_glyphs {
         layer.put_glyph(glyph, None);
@@ -1292,9 +1312,60 @@ pub fn build_new_station_drawings_batch(
     }
 
     if any_auto_composite {
-        // Build a minimal FontLayer containing only the stations + glyphs with
-        // their newly added drawings so `recompute_single_glyph_automatic_drawings`
-        // can resolve anchor/bounds/component alignment in pure Rust.
+        // Build a pruned temporary FontLayer containing ONLY `station_id` layers
+        // for automatic composites and their transitive component base glyphs.
+        let station_id = new_master.id.as_str();
+        let plan_idx_by_name: HashMap<String, usize> = plans
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.glyph_name.clone(), i))
+            .collect();
+        let glyph_by_name: HashMap<&str, &Glyph> = glyphs
+            .iter()
+            .map(|(name, g)| (name.as_str(), *g))
+            .collect();
+
+        let mut needed: HashSet<String> = HashSet::new();
+        let mut pending: Vec<String> = Vec::new();
+        for plan in &plans {
+            if plan
+                .added_layers
+                .iter()
+                .any(|(_, l)| is_automatic_aligned_drawing(l))
+            {
+                if needed.insert(plan.glyph_name.clone()) {
+                    pending.push(plan.glyph_name.clone());
+                }
+            }
+        }
+        while let Some(gname) = pending.pop() {
+            if let Some(&pidx) = plan_idx_by_name.get(gname.as_str()) {
+                for (_, l) in &plans[pidx].added_layers {
+                    for shape in &l.shapes {
+                        if let Shape::Component(c) = shape {
+                            if !c.reference.is_empty() && needed.insert(c.reference.to_string()) {
+                                pending.push(c.reference.to_string());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(g) = glyph_by_name.get(gname.as_str()) {
+                for l in &g.layers {
+                    if !l.is_background
+                        && crate::metrics::drawing_station_id(l) == Some(station_id)
+                    {
+                        for shape in &l.shapes {
+                            if let Shape::Component(c) = shape {
+                                if !c.reference.is_empty() && needed.insert(c.reference.to_string()) {
+                                    pending.push(c.reference.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut temp_font = babelfont::Font::new();
         temp_font.axes = axes.to_vec();
         temp_font.masters = existing_masters
@@ -1305,32 +1376,41 @@ pub fn build_new_station_drawings_batch(
             .masters
             .push(crate::batch_ops::clone_master_without_kerning(new_master));
 
-        let plan_idx_by_name: HashMap<String, usize> = plans
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.glyph_name.clone(), i))
-            .collect();
-
-        temp_font.glyphs.0.reserve(glyphs.len());
+        temp_font.glyphs.0.reserve(needed.len());
         for (glyph_name, glyph) in glyphs {
-            let mut g = (*glyph).clone();
-            if let Some(&pidx) = plan_idx_by_name.get(glyph_name.as_str()) {
-                let plan = &plans[pidx];
-                if let Some(ref free_id) = plan.removed_free_layer_id {
-                    g.layers.retain(|l| l.id.as_deref() != Some(free_id.as_str()));
-                }
-                for (_, l) in &plan.added_layers {
-                    g.layers.push(l.clone());
-                }
+            if !needed.contains(glyph_name.as_str()) {
+                continue;
             }
-            temp_font.glyphs.0.push(g);
+            let station_layers: Vec<Layer> = if let Some(&pidx) =
+                plan_idx_by_name.get(glyph_name.as_str())
+            {
+                plans[pidx]
+                    .added_layers
+                    .iter()
+                    .map(|(_, l)| l.clone())
+                    .collect()
+            } else {
+                glyph
+                    .layers
+                    .iter()
+                    .filter(|l| {
+                        !l.is_background
+                            && crate::metrics::drawing_station_id(l) == Some(station_id)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            temp_font.glyphs.0.push(crate::compile::clone_glyph_with(
+                glyph,
+                station_layers,
+                glyph.format_specific.clone(),
+            ));
         }
 
         let mut temp_layer =
             FontLayer::from_shared(Arc::new(crate::layer::SharedUnifiedFont::from_font(
                 temp_font,
             )));
-        let station_id = new_master.id.as_str();
         let auto_order = topo_sort_automatic_composites(&temp_layer, station_id);
         for gname in auto_order {
             if recompute_single_glyph_automatic_drawings(
@@ -1363,8 +1443,12 @@ fn apply_interpolated_geometry(existing: &Layer, interpolated: Layer) -> Layer {
     next.width = interpolated.width;
     next.shapes = interpolated.shapes;
     next.anchors = interpolated.anchors;
-    next.vertical_advance = interpolated.vertical_advance;
-    next.vertical_origin = interpolated.vertical_origin;
+    if interpolated.vertical_advance.is_some() {
+        next.vertical_advance = interpolated.vertical_advance;
+    }
+    if interpolated.vertical_origin.is_some() {
+        next.vertical_origin = interpolated.vertical_origin;
+    }
     next.offset = interpolated.offset;
     next
 }
@@ -1416,12 +1500,7 @@ pub fn reinterpolate_station_in_layer(
             let rules = existing.feature_variation_rules().map(Vec::as_slice);
             let override_loc = existing.location.as_ref();
             let interpolated = interpolator
-                .interpolate_layer_excluding(
-                    glyph,
-                    rules,
-                    override_loc,
-                    existing.id.as_deref(),
-                )
+                .interpolate_layer_excluding_index(glyph, rules, override_loc, Some(li))
                 .map_err(|e| {
                     CoreError::InvalidArgument(format!(
                         "Interpolate {}::{} failed: {}",
@@ -1516,6 +1595,46 @@ pub fn build_reinterpolated_station_drawings_batch(
     }
 
     if any_auto_composite {
+        let mut pair_indices_by_glyph: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut needed: HashSet<String> = HashSet::new();
+        let mut pending: Vec<String> = Vec::new();
+        for (idx, (target, merged)) in pairs.iter().enumerate() {
+            pair_indices_by_glyph
+                .entry(target.glyph_name.clone())
+                .or_default()
+                .push(idx);
+            if is_automatic_aligned_drawing(merged) && needed.insert(target.glyph_name.clone()) {
+                pending.push(target.glyph_name.clone());
+            }
+        }
+
+        while let Some(gname) = pending.pop() {
+            let Some(glyph) = glyph_by_name.get(gname.as_str()).copied() else {
+                continue;
+            };
+            let replaced = pair_indices_by_glyph.get(gname.as_str());
+            for l in &glyph.layers {
+                if l.is_background || crate::metrics::drawing_station_id(l) != Some(station_id) {
+                    continue;
+                }
+                let effective = replaced
+                    .and_then(|pidxs| {
+                        pidxs
+                            .iter()
+                            .find(|&&pidx| l.id.as_deref() == Some(pairs[pidx].0.layer_id.as_str()))
+                            .map(|&pidx| &pairs[pidx].1)
+                    })
+                    .unwrap_or(l);
+                for shape in &effective.shapes {
+                    if let Shape::Component(c) = shape {
+                        if !c.reference.is_empty() && needed.insert(c.reference.to_string()) {
+                            pending.push(c.reference.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
         let mut temp_font = babelfont::Font::new();
         temp_font.axes = axes.to_vec();
         temp_font.masters = masters
@@ -1523,30 +1642,32 @@ pub fn build_reinterpolated_station_drawings_batch(
             .map(crate::batch_ops::clone_master_without_kerning)
             .collect();
 
-        let mut pair_indices_by_glyph: HashMap<String, Vec<usize>> = HashMap::new();
-        for (idx, (target, _)) in pairs.iter().enumerate() {
-            pair_indices_by_glyph
-                .entry(target.glyph_name.clone())
-                .or_default()
-                .push(idx);
-        }
-
-        temp_font.glyphs.0.reserve(glyphs.len());
+        temp_font.glyphs.0.reserve(needed.len());
         for (gname, glyph) in glyphs {
-            let mut g = (*glyph).clone();
-            if let Some(pidxs) = pair_indices_by_glyph.get(gname.as_str()) {
-                for &pidx in pidxs {
-                    let (ref target, ref merged) = pairs[pidx];
-                    if let Some(slot) = g
-                        .layers
-                        .iter_mut()
-                        .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
-                    {
-                        *slot = merged.clone();
-                    }
+            if !needed.contains(gname.as_str()) {
+                continue;
+            }
+            let pidxs = pair_indices_by_glyph.get(gname.as_str());
+            let mut station_layers: Vec<Layer> = Vec::new();
+            for l in &glyph.layers {
+                if l.is_background || crate::metrics::drawing_station_id(l) != Some(station_id) {
+                    continue;
+                }
+                if let Some(pidx) = pidxs.and_then(|list| {
+                    list.iter()
+                        .copied()
+                        .find(|&i| l.id.as_deref() == Some(pairs[i].0.layer_id.as_str()))
+                }) {
+                    station_layers.push(pairs[pidx].1.clone());
+                } else {
+                    station_layers.push(l.clone());
                 }
             }
-            temp_font.glyphs.0.push(g);
+            temp_font.glyphs.0.push(crate::compile::clone_glyph_with(
+                glyph,
+                station_layers,
+                glyph.format_specific.clone(),
+            ));
         }
 
         let mut temp_layer =
@@ -1864,5 +1985,127 @@ mod tests {
         assert_eq!(mid_after.width, expected_width);
         assert_eq!(mid_after.guides.len(), 1);
         assert_eq!(mid_after.guides[0].name.as_deref(), Some("ref"));
+    }
+
+    #[test]
+    fn cw2_failed_extrapolated_add_station_leaves_axes_unchanged() {
+        let mut font = make_two_master_font();
+        // Make layer 1 incompatible with layer 0 (extra path) so interpolation fails.
+        font.glyphs.0[0].layers[1].shapes.push(Shape::Path(Path {
+            id: None,
+            nodes: vec![Node {
+                id: None,
+                x: 10.0,
+                y: 10.0,
+                nodetype: babelfont::NodeType::Line,
+                smooth: false,
+                format_specific: Default::default(),
+            }],
+            closed: true,
+            format_specific: Default::default(),
+        }));
+        let mut layer = FontLayer::from_shared(Arc::new(SharedUnifiedFont::from_font(font)));
+        let axes_before = layer.axes().to_vec();
+        let stations_before = layer.stations().len();
+
+        let err = add_station_in_layer(
+            &mut layer,
+            &AddStationRequest {
+                location: Some(HashMap::from([("wght".to_string(), 1000.0)])),
+                station_id: Some("m-black".to_string()),
+                station_name: Some("Black".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("incompatible shapes must fail add_station_in_layer");
+
+        assert!(err.to_string().contains("shapes"));
+        assert_eq!(layer.axes()[0].max, axes_before[0].max);
+        assert_eq!(layer.stations().len(), stations_before);
+    }
+
+    #[test]
+    fn cw3_shape_count_closed_mismatch_vertical_metrics_and_unnamed_exclusion() {
+        let mut font = make_two_master_font();
+        let make_box = |closed: bool| {
+            Shape::Path(Path {
+                id: None,
+                nodes: vec![
+                    Node {
+                        id: None,
+                        x: 0.0,
+                        y: 0.0,
+                        nodetype: babelfont::NodeType::Line,
+                        smooth: false,
+                        format_specific: Default::default(),
+                    },
+                    Node {
+                        id: None,
+                        x: 100.0,
+                        y: 0.0,
+                        nodetype: babelfont::NodeType::Line,
+                        smooth: false,
+                        format_specific: Default::default(),
+                    },
+                ],
+                closed,
+                format_specific: Default::default(),
+            })
+        };
+
+        // 1. Mismatched `closed` flag must fail interpolation.
+        font.glyphs.0[0].layers[0].shapes = vec![make_box(true)];
+        font.glyphs.0[0].layers[1].shapes = vec![make_box(false)];
+        let mut target_mid = DesignLocation::new();
+        target_mid.insert(Tag::new(b"wght"), DesignCoord::new(500.0));
+        let mut interp =
+            FastStationInterpolator::new(&font.axes, &font.masters, &target_mid, true).unwrap();
+        assert!(interp
+            .interpolate_layer(&font.glyphs.0[0], None, None)
+            .is_err());
+
+        // 2. Extra trailing shape on non-default layer must fail interpolation.
+        font.glyphs.0[0].layers[1].shapes = vec![make_box(true), make_box(true)];
+        assert!(interp
+            .interpolate_layer(&font.glyphs.0[0], None, None)
+            .is_err());
+
+        // 3. Compatible layers: reinterpolate preserves vertical metrics & excludes unnamed (`id: None`) drawing.
+        font.glyphs.0[0].layers[1].shapes = vec![make_box(true)];
+        let mut layer = FontLayer::from_shared(Arc::new(SharedUnifiedFont::from_font(font)));
+        add_station_in_layer(
+            &mut layer,
+            &AddStationRequest {
+                location: Some(HashMap::from([("wght".to_string(), 500.0)])),
+                station_id: Some("m-mid".to_string()),
+                station_name: Some("Regular".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("add mid station");
+
+        let mut g = layer.get_glyph("A").unwrap().clone();
+        let mid_idx = g
+            .layers
+            .iter()
+            .position(|l| l.id.as_deref() == Some("m-mid"))
+            .unwrap();
+        let expected_width = g.layers[mid_idx].width;
+        g.layers[mid_idx].id = None; // unnamed drawing!
+        g.layers[mid_idx].width = 999.0;
+        g.layers[mid_idx].vertical_advance = Some(1000.0);
+        g.layers[mid_idx].vertical_origin = Some(880.0);
+        layer.put_glyph(g, None);
+
+        let res = reinterpolate_station_in_layer(&mut layer, "m-mid").expect("reinterpolate");
+        assert_eq!(res.reinterpolated_drawing_count, 1);
+        let g_after = layer.get_glyph("A").unwrap();
+        let mid_after = &g_after.layers[mid_idx];
+        assert_eq!(
+            mid_after.width, expected_width,
+            "unnamed drawing must be excluded from its own interpolation"
+        );
+        assert_eq!(mid_after.vertical_advance, Some(1000.0));
+        assert_eq!(mid_after.vertical_origin, Some(880.0));
     }
 }

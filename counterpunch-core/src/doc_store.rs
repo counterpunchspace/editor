@@ -2403,6 +2403,25 @@ impl RustDoc {
         Ok((result, modified_glyphs))
     }
 
+    /// Fallible variant of [`Self::with_layer_mut`]: discards `layer.delta`
+    /// (leaving `self` untouched) when `f` returns `Err`.
+    pub fn with_layer_mut_result<R, E>(
+        &mut self,
+        f: impl FnOnce(&mut FontLayer) -> Result<R, E>,
+    ) -> Result<Result<(R, Vec<SmolStr>), E>, String> {
+        let shared = self.to_shared_unified_arc()?;
+        let mut layer = FontLayer::from_shared(Arc::clone(&shared));
+        let result = match f(&mut layer) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        if layer.delta.is_empty() {
+            return Ok(Ok((result, Vec::new())));
+        }
+        let modified_glyphs = self.apply_font_delta(layer.delta, shared);
+        Ok(Ok((result, modified_glyphs)))
+    }
+
     fn apply_font_delta(
         &mut self,
         delta: FontDelta,
@@ -2534,6 +2553,7 @@ impl RustDoc {
             header_changed = true;
             meta_changed = true;
         }
+        let mut reordered = false;
         if let Some(order) = delta.glyph_order {
             if !order.is_empty() && !self.glyphs.is_empty() {
                 let rank: HashMap<&str, usize> = order
@@ -2563,6 +2583,7 @@ impl RustDoc {
                     });
                     self.rebuild_glyph_index();
                     self.cached_shared = None;
+                    reordered = true;
                 }
             }
             let order_val = Value::Array(
@@ -2580,7 +2601,7 @@ impl RustDoc {
         }
 
         self.revision += 1;
-        if meta_changed || had_delete || had_insert || had_topology_change {
+        if meta_changed || had_delete || had_insert || had_topology_change || reordered {
             self.bump_topology_revision();
         }
         if meta_changed {
@@ -2590,7 +2611,7 @@ impl RustDoc {
                 self.cached_header = None;
             }
             self.cached_shared = None;
-        } else if !had_delete {
+        } else if !had_delete && !reordered {
             // CW-65: Drop `self.cached_shared` before unwrapping `prev_shared` so
             // `strong_count == 1` moves `Vec<Arc<Glyph>>` in place with zero clone.
             self.cached_shared = None;
@@ -11014,5 +11035,96 @@ mod tests {
                 opposite_side: false,
             }
         );
+    }
+
+    #[test]
+    fn cw2_with_layer_mut_result_discards_delta_on_err() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "axes": [],
+            "masters": [{"id": "m1", "name": {"dflt": "Regular"}, "location": {}, "metrics": {}}],
+            "glyphs": [
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{
+                        "id": "m1",
+                        "width": 500.0,
+                        "master": {"type": "DefaultForMaster", "master": "m1"},
+                        "shapes": [],
+                        "anchors": []
+                    }]
+                }
+            ]
+        });
+        let mut doc = RustDoc::from_value(font_json).expect("open doc");
+        let rev_before = doc.revision;
+        let res = doc
+            .with_layer_mut_result(|layer| -> Result<(), &'static str> {
+                if let Some(a) = layer.get_glyph_mut("A") {
+                    a.layers[0].width = 999.0;
+                }
+                Err("boom")
+            })
+            .expect("outer ok");
+        assert_eq!(res, Err("boom"));
+        assert_eq!(doc.revision, rev_before);
+        let a = doc.glyphs[0].as_typed_arc().expect("typed");
+        assert_eq!(a.layers[0].width, 500.0);
+    }
+
+    #[test]
+    fn cw4_glyph_order_resort_without_meta_glyph_order_updates_cached_shared() {
+        let font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "axes": [],
+            "masters": [{"id": "m1", "name": {"dflt": "Regular"}, "location": {}, "metrics": {}}],
+            "glyphs": [
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{"id": "m1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "m1"}, "shapes": [], "anchors": []}]
+                },
+                {
+                    "name": "B",
+                    "category": "Base",
+                    "exported": true,
+                    "layers": [{"id": "m1", "width": 500.0, "master": {"type": "DefaultForMaster", "master": "m1"}, "shapes": [], "anchors": []}]
+                }
+            ]
+        });
+        let mut doc = RustDoc::from_value(font_json).expect("open doc");
+        assert!(!doc.meta.contains_key("glyphOrder"));
+
+        // Warm `cached_shared` before reordering.
+        let shared_before = doc.to_shared_unified_arc().expect("shared before");
+        let names_before: Vec<&str> = shared_before
+            .glyphs
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(names_before, vec!["A", "B"]);
+        let topo_before = doc.topology_revision;
+
+        // Reorder via `with_layer_mut`.
+        doc.with_layer_mut(|layer| {
+            *layer.glyph_order_mut() = vec![SmolStr::new("B"), SmolStr::new("A")];
+        })
+        .expect("reorder");
+
+        assert!(doc.topology_revision > topo_before);
+        let shared_after = doc.to_shared_unified_arc().expect("shared after");
+        let names_after: Vec<&str> = shared_after
+            .glyphs
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(names_after, vec!["B", "A"]);
+        assert_eq!(shared_after.glyph_index.get("B"), Some(&0));
+        assert_eq!(shared_after.glyph_index.get("A"), Some(&1));
     }
 }

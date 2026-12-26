@@ -1141,7 +1141,7 @@ mod tests {
     use crate::interpolation::interpolate_glyph_layer;
     use babelfont::{Layer, LayerType, Master};
     use counterpunch_core::batch_ops::{
-        background_action, former_free_drawing, layer_copy_edits,
+        background_action, former_free_drawing, layer_copy_edits, layers_for_new_master_with_stub,
         merge_reinterpolated_layer, moved_background, owners_link,
         relinked_background, restore_free_drawing,
         target_location_for_layer, write_moved_background, BackgroundAction, BackgroundEntry,

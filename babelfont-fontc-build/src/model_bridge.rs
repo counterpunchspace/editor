@@ -4000,11 +4000,11 @@ pub fn doc_convert_to_counterpunch(
         serde_json::from_str(inputs_json).map_err(err_to_js)?;
     with_doc_mut_result(handle, || "null".to_string(), |doc| {
         let (res, _modified) = doc
-            .with_layer_mut(|layer| {
+            .with_layer_mut_result(|layer| {
                 counterpunch_core::convert::convert_to_counterpunch(layer, &options, &inputs)
             })
+            .map_err(err_to_js)?
             .map_err(err_to_js)?;
-        let res = res.map_err(err_to_js)?;
         serde_json::to_string(&res).map_err(err_to_js)
     })
 }
@@ -4017,9 +4017,11 @@ pub fn doc_add_station(handle: u32, request_json: &str) -> Result<String, JsValu
         serde_json::from_str(request_json).map_err(err_to_js)?;
     with_doc_mut_result(handle, || "null".to_string(), |doc| {
         let (res, _modified) = doc
-            .with_layer_mut(|layer| counterpunch_core::station_ops::add_station_in_layer(layer, &req))
+            .with_layer_mut_result(|layer| {
+                counterpunch_core::station_ops::add_station_in_layer(layer, &req)
+            })
+            .map_err(err_to_js)?
             .map_err(err_to_js)?;
-        let res = res.map_err(err_to_js)?;
         serde_json::to_string(&res).map_err(err_to_js)
     })
 }
@@ -4031,11 +4033,11 @@ pub fn doc_remove_stations(handle: u32, station_ids_json: &str) -> Result<String
     let station_ids: Vec<String> = serde_json::from_str(station_ids_json).map_err(err_to_js)?;
     with_doc_mut_result(handle, || "null".to_string(), |doc| {
         let (res, _modified) = doc
-            .with_layer_mut(|layer| {
+            .with_layer_mut_result(|layer| {
                 counterpunch_core::station_ops::remove_stations_in_layer(layer, &station_ids)
             })
+            .map_err(err_to_js)?
             .map_err(err_to_js)?;
-        let res = res.map_err(err_to_js)?;
         serde_json::to_string(&res).map_err(err_to_js)
     })
 }
@@ -4046,11 +4048,11 @@ pub fn doc_remove_stations(handle: u32, station_ids_json: &str) -> Result<String
 pub fn doc_reinterpolate_station(handle: u32, station_id: &str) -> Result<String, JsValue> {
     with_doc_mut_result(handle, || "null".to_string(), |doc| {
         let (res, _modified) = doc
-            .with_layer_mut(|layer| {
+            .with_layer_mut_result(|layer| {
                 counterpunch_core::station_ops::reinterpolate_station_in_layer(layer, station_id)
             })
+            .map_err(err_to_js)?
             .map_err(err_to_js)?;
-        let res = res.map_err(err_to_js)?;
         serde_json::to_string(&res).map_err(err_to_js)
     })
 }
@@ -4062,9 +4064,11 @@ pub fn doc_add_axis(handle: u32, request_json: &str) -> Result<String, JsValue> 
         serde_json::from_str(request_json).map_err(err_to_js)?;
     with_doc_mut_result(handle, || "null".to_string(), |doc| {
         let (res, _modified) = doc
-            .with_layer_mut(|layer| counterpunch_core::axis_ops::add_axis_in_layer(layer, &req))
+            .with_layer_mut_result(|layer| {
+                counterpunch_core::axis_ops::add_axis_in_layer(layer, &req)
+            })
+            .map_err(err_to_js)?
             .map_err(err_to_js)?;
-        let res = res.map_err(err_to_js)?;
         serde_json::to_string(&res).map_err(err_to_js)
     })
 }

@@ -1679,3 +1679,99 @@ def test_ct6_layer_scoped_glyph_push_envelope_and_fallback() -> None:
         assert fb_env["metadata"]["undoScope"] == "glyph"
     finally:
         font.close()
+
+
+def test_ct_c1_hydrate_all_shards_coalesces_initial_structural_pack() -> None:
+    """CT-C1: hydrate_all_shards prefetches :0 structural shards in one /pack and only fetches extra buckets."""
+    session = CloudSession(
+        asset_id="asset-ct-c1",
+        api_token="pat-secret",
+        api_url="https://example.test",
+        read_only=False,
+        room_token="tok",
+        room_url="https://rooms.example.test/rooms/asset-ct-c1",
+    )
+
+    # Case 1: only :0 structural buckets -> no second structural fetch_shard_updates call.
+    calls: list[list[str]] = []
+
+    def fake_fetch(shard_ids: list[str], **_kw):
+        calls.append(list(shard_ids))
+        return [(sid, f"bytes:{sid}".encode()) for sid in shard_ids]
+
+    with (
+        patch.object(session, "acquire_room_token"),
+        patch.object(session, "fetch_shard_updates", side_effect=fake_fetch),
+        patch(
+            "counterpunch.cloud._core.discover_cloud_core_shards",
+            return_value=json.dumps(
+                {
+                    "layout_shard_ids": ["features", "font-deps", "catalog:0", "kerning:0"],
+                    "glyph_shard_ids": ["glyph:g1"],
+                }
+            ),
+        ),
+        patch(
+            "counterpunch.cloud._core.discover_cloud_catalog_glyphs",
+            return_value=["glyph:g2"],
+        ),
+    ):
+        updates = session.hydrate_all_shards()
+
+    assert calls == [
+        ["font-core", "features", "font-deps", "catalog:0", "kerning:0"],
+        ["glyph:g1", "glyph:g2"],
+    ]
+    assert [sid for sid, _ in updates] == [
+        "font-core",
+        "features",
+        "font-deps",
+        "catalog:0",
+        "kerning:0",
+        "glyph:g1",
+        "glyph:g2",
+    ]
+
+    # Case 2: additional buckets beyond :0 -> follow-up structural call fetches only the extras.
+    calls.clear()
+    with (
+        patch.object(session, "acquire_room_token"),
+        patch.object(session, "fetch_shard_updates", side_effect=fake_fetch),
+        patch(
+            "counterpunch.cloud._core.discover_cloud_core_shards",
+            return_value=json.dumps(
+                {
+                    "layout_shard_ids": [
+                        "features",
+                        "font-deps",
+                        "catalog:0",
+                        "catalog:1",
+                        "kerning:0",
+                        "kerning:1",
+                    ],
+                    "glyph_shard_ids": [],
+                }
+            ),
+        ),
+        patch(
+            "counterpunch.cloud._core.discover_cloud_catalog_glyphs",
+            return_value=["glyph:g3"],
+        ),
+    ):
+        updates2 = session.hydrate_all_shards()
+
+    assert calls == [
+        ["font-core", "features", "font-deps", "catalog:0", "kerning:0"],
+        ["catalog:1", "kerning:1"],
+        ["glyph:g3"],
+    ]
+    assert [sid for sid, _ in updates2] == [
+        "font-core",
+        "features",
+        "font-deps",
+        "catalog:0",
+        "kerning:0",
+        "catalog:1",
+        "kerning:1",
+        "glyph:g3",
+    ]

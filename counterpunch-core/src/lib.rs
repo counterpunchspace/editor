@@ -755,6 +755,42 @@ mod tests {
     }
 
     #[test]
+    fn cw6_copy_mutate_drop_cycles_keep_parent_chain_bounded() {
+        let mut arena = SessionArena::new();
+        let live = arena
+            .open_json(&contract_fixture_json(), FontOpenOptions::live_editable(true))
+            .unwrap();
+
+        // Forking an empty delta must not add a FontParent::Layer wrapper.
+        let empty_clone = arena.copy_font(live, None).unwrap();
+        assert_eq!(arena.layer(live).unwrap().parent_chain_depth(), 0);
+        assert_eq!(arena.layer(empty_clone).unwrap().parent_chain_depth(), 0);
+        assert!(arena.drop_font(empty_clone));
+
+        // Repeated copy -> mutate -> drop cycles must compact uniquely-owned parents.
+        for i in 0..40 {
+            let trial = arena.copy_font(live, None).unwrap();
+            arena
+                .set_drawing_width(trial, "V", "V-reg", 500.0 + i as f64)
+                .unwrap();
+            arena
+                .set_drawing_width(live, "A", "A-reg", 600.0 + i as f64)
+                .unwrap();
+            if i % 2 == 0 {
+                arena.apply_delta(live, trial).unwrap();
+            }
+            assert!(arena.drop_font(trial));
+            assert_eq!(
+                arena.layer(live).unwrap().parent_chain_depth(),
+                0,
+                "parent chain leaked at iteration {i}"
+            );
+        }
+        assert!((drawing_width(&arena, live, "A", "A-reg") - 639.0).abs() < 1e-6);
+        assert!((drawing_width(&arena, live, "V", "V-reg") - 538.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn cw18_duplicate_glyph_remaps_bg_and_style_name_and_readonly_save() {
         let mut arena = SessionArena::new();
         let h = arena

@@ -530,11 +530,11 @@ fn collect_fea_lookups(features: &Features) -> HashMap<String, String> {
 fn flatten_inline_lookups(clean: &str) -> String {
     // Strip `lookup <name> {` headers and `} <name>;` trailers so inner statements
     // remain in order when splitting on `;`.
-    let mut out = String::with_capacity(clean.len());
     let bytes = clean.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if clean[i..].starts_with("lookup")
+        if bytes[i..].starts_with(b"lookup")
             && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
             && i + 6 < bytes.len()
             && bytes[i + 6].is_ascii_whitespace()
@@ -567,15 +567,15 @@ fn flatten_inline_lookups(clean: &str) -> String {
                 j += 1;
             }
             if j > name_start && j < bytes.len() && bytes[j] == b';' {
-                out.push(';');
+                out.push(b';');
                 i = j + 1;
                 continue;
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8(out).expect("flatten_inline_lookups preserves UTF-8")
 }
 
 fn expand_glyph_atom(atom: &str, classes: &HashMap<String, Vec<String>>) -> Vec<String> {
@@ -645,7 +645,7 @@ fn extract_simple_subs_from_statement(
             _ if !in_bracket
                 && i > 0
                 && bytes[i - 1].is_ascii_whitespace()
-                && rest[i..].starts_with("by")
+                && bytes[i..].starts_with(b"by")
                 && i + 2 < bytes.len()
                 && bytes[i + 2].is_ascii_whitespace() =>
             {
@@ -1322,7 +1322,7 @@ fn scan_fea_symbols(code: &str) -> (HashSet<String>, HashSet<String>, HashSet<St
             i = j;
             continue;
         }
-        if source[i..].starts_with("markClass")
+        if bytes[i..].starts_with(b"markClass")
             && (i == 0 || !is_fea_name_cont(bytes[i - 1]))
             && i + 9 < bytes.len()
             && !is_fea_name_cont(bytes[i + 9])
@@ -1340,7 +1340,7 @@ fn scan_fea_symbols(code: &str) -> (HashSet<String>, HashSet<String>, HashSet<St
                 }
             }
         }
-        if source[i..].starts_with("lookup")
+        if bytes[i..].starts_with(b"lookup")
             && (i == 0 || !is_fea_name_cont(bytes[i - 1]))
             && i + 6 < bytes.len()
             && bytes[i + 6].is_ascii_whitespace()
@@ -1879,5 +1879,35 @@ mod tests {
             layer.format_specific().get(AUTOMATIC_FEATURES_KEY),
             Some(&serde_json::Value::Bool(true))
         );
+    }
+
+    #[test]
+    fn cw1_non_ascii_utf8_fea_does_not_panic_or_mojibake() {
+        let fea = r#"
+featureNames {
+    name "Alternative É — 日本語";
+};
+lookup inner_alt {
+    sub a by a.alt;
+} inner_alt;
+markClass acutecomb <anchor 0 0> @MC_top;
+"#;
+        let flattened = flatten_inline_lookups(fea);
+        assert!(
+            flattened.contains("Alternative É — 日本語"),
+            "UTF-8 text must be preserved without mojibake: {flattened}"
+        );
+        assert!(flattened.contains("sub a by a.alt;"));
+
+        let subs = extract_simple_subs_from_statement(
+            r#"sub "É" by "é""#,
+            &HashMap::new(),
+        );
+        // Invalid glyph atom quotes -> empty, but must not panic on UTF-8 bytes.
+        assert!(subs.is_empty());
+
+        let (def_classes, def_lookups, _ref_classes, _ref_lookups) = scan_fea_symbols(fea);
+        assert!(def_classes.contains("MC_top"));
+        assert!(def_lookups.contains("inner_alt"));
     }
 }

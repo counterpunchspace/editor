@@ -232,6 +232,45 @@ impl FontDelta {
             self.version = Some(v);
         }
     }
+
+    fn merge_from_owned(&mut self, incoming: FontDelta) {
+        for (name, val) in incoming.glyphs {
+            self.glyphs.insert(name, val);
+        }
+        if incoming.glyph_order.is_some() {
+            self.glyph_order = incoming.glyph_order;
+        }
+        if incoming.stations.is_some() {
+            self.stations = incoming.stations;
+        }
+        if incoming.axes.is_some() {
+            self.axes = incoming.axes;
+        }
+        if incoming.instances.is_some() {
+            self.instances = incoming.instances;
+        }
+        if incoming.features.is_some() {
+            self.features = incoming.features;
+        }
+        if incoming.names.is_some() {
+            self.names = incoming.names;
+        }
+        if incoming.first_kern_groups.is_some() {
+            self.first_kern_groups = incoming.first_kern_groups;
+        }
+        if incoming.second_kern_groups.is_some() {
+            self.second_kern_groups = incoming.second_kern_groups;
+        }
+        if incoming.format_specific.is_some() {
+            self.format_specific = incoming.format_specific;
+        }
+        if incoming.upm.is_some() {
+            self.upm = incoming.upm;
+        }
+        if incoming.version.is_some() {
+            self.version = incoming.version;
+        }
+    }
 }
 
 /// Summary of files/sections dirty in a delta chain—used for sparse package saves
@@ -323,10 +362,69 @@ impl FontLayer {
         }
     }
 
+    /// Collapse any ancestor `FontParent::Layer` nodes that are uniquely owned
+    /// (`Arc::strong_count == 1`) into `self.delta`, keeping the overlay chain
+    /// bounded after sibling forks are dropped.
+    pub fn compact_unique_parents(&mut self) {
+        loop {
+            let is_unique_layer = matches!(
+                &self.parent,
+                FontParent::Layer(parent) if Arc::strong_count(parent) == 1
+            );
+            if !is_unique_layer {
+                break;
+            }
+            let placeholder = FontParent::Base(Arc::clone(self.root_shared()));
+            let prev_parent = std::mem::replace(&mut self.parent, placeholder);
+            match prev_parent {
+                FontParent::Layer(parent_arc) => match Arc::try_unwrap(parent_arc) {
+                    Ok(mut parent_layer) => {
+                        let child_delta = std::mem::take(&mut self.delta);
+                        parent_layer.delta.merge_from_owned(child_delta);
+                        self.delta = parent_layer.delta;
+                        self.parent = parent_layer.parent;
+                    }
+                    Err(parent_arc) => {
+                        self.parent = FontParent::Layer(parent_arc);
+                        break;
+                    }
+                },
+                base => {
+                    self.parent = base;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Number of frozen `FontParent::Layer` ancestors between `self` and `Base`.
+    pub fn parent_chain_depth(&self) -> usize {
+        let mut depth = 0;
+        let mut cursor = &self.parent;
+        while let FontParent::Layer(layer) = cursor {
+            depth += 1;
+            cursor = &layer.parent;
+        }
+        depth
+    }
+
     /// O(1) copy-on-write fork: freezes `self` into a shared parent `Arc<FontLayer>`
     /// and returns two independent child layers (one to replace `self` so future
     /// live mutations stay isolated, and one for the new clone).
-    pub fn fork_isolated(self) -> (Self, Self) {
+    pub fn fork_isolated(mut self) -> (Self, Self) {
+        self.compact_unique_parents();
+        if self.delta.is_empty() {
+            let parent = self.parent;
+            let live_continuation = Self {
+                parent: parent.clone(),
+                delta: FontDelta::default(),
+            };
+            let clone_branch = Self {
+                parent,
+                delta: FontDelta::default(),
+            };
+            return (live_continuation, clone_branch);
+        }
         let shared = Arc::new(self);
         let live_continuation = Self {
             parent: FontParent::Layer(Arc::clone(&shared)),
@@ -647,6 +745,7 @@ impl FontLayer {
     /// Apply a `FontDelta` onto `self` (used when promoting a speculative clone to live).
     pub fn apply_delta(&mut self, incoming: &FontDelta) {
         self.delta.merge_from(incoming);
+        self.compact_unique_parents();
     }
 
     /// Build a zero-copy `SharedUnifiedFont` view over this layer, sharing

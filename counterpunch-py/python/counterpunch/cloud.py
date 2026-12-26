@@ -643,26 +643,46 @@ class CloudSession:
         self.acquire_room_token()
         all_updates: list[tuple[str, bytes]] = []
         rep.update("Loading font metadata…", 0, 1)
-        core_updates = self.fetch_shard_updates(["font-core"])
-        if not core_updates:
+        initial_structural_shards = [
+            "font-core",
+            "features",
+            "font-deps",
+            "catalog:0",
+            "kerning:0",
+        ]
+        initial_updates = self.fetch_shard_updates(initial_structural_shards)
+        core_raws = [raw for sid, raw in initial_updates if sid == "font-core" and raw]
+        if not core_raws:
             raise RuntimeError(f"Cloud room '{self.asset_id}' has no 'font-core' shard")
-        all_updates.extend(core_updates)
 
-        core_raws = [raw for sid, raw in core_updates if sid == "font-core" and raw]
-        discovered = json.loads(_core.discover_cloud_core_shards(core_raws)) if core_raws else {}
+        discovered = json.loads(_core.discover_cloud_core_shards(core_raws))
         layout_ids: list[str] = list(dict.fromkeys(discovered.get("layout_shard_ids", [])))
         glyph_ids: list[str] = list(dict.fromkeys(discovered.get("glyph_shard_ids", [])))
 
-        if layout_ids:
-            rep.update("Loading layout shards…", 1, 1 + len(layout_ids))
-            layout_updates = self.fetch_shard_updates(layout_ids)
+        prefetched_set = set(initial_structural_shards)
+        layout_id_set = set(layout_ids)
+        all_updates.extend(
+            (sid, raw)
+            for sid, raw in initial_updates
+            if sid == "font-core" or sid in layout_id_set
+        )
+
+        remaining_layout_ids = [sid for sid in layout_ids if sid not in prefetched_set]
+        if remaining_layout_ids:
+            rep.update(
+                "Loading layout shards…",
+                1 + len(layout_ids) - len(remaining_layout_ids),
+                1 + len(layout_ids),
+            )
+            layout_updates = self.fetch_shard_updates(remaining_layout_ids)
             all_updates.extend(layout_updates)
-            catalog_docs = [
-                (sid, raw) for sid, raw in layout_updates if sid.startswith("catalog:")
-            ]
-            if catalog_docs:
-                cat_glyphs = _core.discover_cloud_catalog_glyphs(catalog_docs)
-                glyph_ids = list(dict.fromkeys(glyph_ids + cat_glyphs))
+
+        catalog_docs = [
+            (sid, raw) for sid, raw in all_updates if sid.startswith("catalog:") and raw
+        ]
+        if catalog_docs:
+            cat_glyphs = _core.discover_cloud_catalog_glyphs(catalog_docs)
+            glyph_ids = list(dict.fromkeys(glyph_ids + cat_glyphs))
 
         base_done = 1 + len(layout_ids)
         total_shards = base_done + len(glyph_ids)
