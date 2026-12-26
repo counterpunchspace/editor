@@ -77,7 +77,6 @@ pub(crate) const FLAG_EMIT_SMOOTH_FALSE: u8 = 1 << 2;
 pub(crate) const FLAG_EMIT_EXPORTED_TRUE: u8 = 1 << 3;
 pub(crate) const FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC: u8 = 1 << 4;
 pub(crate) const FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC: u8 = 1 << 5;
-pub(crate) const FLAG_EMIT_EXPLICIT_OFFSET: u8 = 1 << 6;
 
 #[cfg(feature = "ydoc")]
 use crate::ydoc::to_json_string_presized;
@@ -329,7 +328,7 @@ impl<'a> Serialize for TypedLayerSer<'a> {
         let emit_guides = !l.guides.is_empty() || (flags & FLAG_EMIT_EMPTY_GUIDES) != 0;
         let emit_smooth = (flags & FLAG_EMIT_SMOOTH_FALSE) != 0;
         let offset = crate::metrics::drawing_offset(l);
-        let emit_offset = offset != 0.0 || (flags & FLAG_EMIT_EXPLICIT_OFFSET) != 0;
+        let emit_offset = offset != 0.0;
         let emit_fs = !omit_fs
             && (!babelfont::FormatSpecific::is_empty(&l.format_specific)
                 || (flags & FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC) != 0);
@@ -644,6 +643,22 @@ fn update_layer_json_flags(lo: &Map<String, Value>, json_flags: &mut u8) -> bool
     false
 }
 
+fn strip_zero_layer_offset(layer: &mut Value) {
+    if let Some(lo) = layer.as_object_mut() {
+        if lo.get("offset").and_then(Value::as_f64) == Some(0.0) {
+            lo.remove("offset");
+        }
+    }
+}
+
+fn strip_zero_glyph_layer_offsets(obj: &mut Map<String, Value>) {
+    if let Some(layers) = obj.get_mut("layers").and_then(Value::as_array_mut) {
+        for layer in layers {
+            strip_zero_layer_offset(layer);
+        }
+    }
+}
+
 impl GlyphSlot {
     /// Ingest a JSON glyph into `GlyphSlot::Typed` whenever it is a valid
     /// `babelfont::Glyph` (preserving `id` and any extra top-level keys losslessly),
@@ -654,6 +669,7 @@ impl GlyphSlot {
         };
         // Require `name` and `category` so minimal unit-test mocks stay lossless Raw.
         if !obj.get("name").is_some_and(Value::is_string) || !obj.contains_key("category") {
+            strip_zero_glyph_layer_offsets(&mut obj);
             return Self::Raw(Arc::new(Value::Object(obj)));
         }
         // If any layer carries unknown keys or omits `shapes` (hand-crafted partial test mocks), keep Raw.
@@ -672,6 +688,7 @@ impl GlyphSlot {
                     || lo.keys().any(|k| !is_known_babelfont_layer_key(k))
                     || guides_have_legacy_shape(lo)
                 {
+                    strip_zero_glyph_layer_offsets(&mut obj);
                     return Self::Raw(Arc::new(Value::Object(obj)));
                 }
                 saw_any_node |= update_layer_json_flags(lo, &mut json_flags);
@@ -685,6 +702,7 @@ impl GlyphSlot {
             Some(Value::String(s)) => Some(s),
             Some(other) => {
                 obj.insert("id".to_string(), other);
+                strip_zero_glyph_layer_offsets(&mut obj);
                 return Self::Raw(Arc::new(Value::Object(obj)));
             }
             None => None,
@@ -715,9 +733,6 @@ impl GlyphSlot {
                     Some(lo) => {
                         let fs = lo.remove("format_specific");
                         let off = lo.remove("offset");
-                        if off.is_some() {
-                            json_flags |= FLAG_EMIT_EXPLICIT_OFFSET;
-                        }
                         (fs, off)
                     }
                     None => (None, None),
@@ -812,7 +827,9 @@ impl GlyphSlot {
                         lo.insert("format_specific".to_string(), fs_val);
                     }
                     if let Some(off_val) = off_opt {
-                        lo.insert("offset".to_string(), off_val);
+                        if off_val.as_f64() != Some(0.0) {
+                            lo.insert("offset".to_string(), off_val);
+                        }
                     }
                 }
             }
@@ -2282,7 +2299,6 @@ impl RustDoc {
                                     .filter(|v| v.is_finite())
                                 {
                                     crate::metrics::set_drawing_offset(&mut layer, off);
-                                    t.json_flags |= FLAG_EMIT_EXPLICIT_OFFSET;
                                 } else {
                                     crate::metrics::set_drawing_offset(&mut layer, 0.0);
                                 }
@@ -4552,7 +4568,6 @@ impl RustDoc {
                 if !crate::metrics::set_drawing_offset(layer, offset) {
                     return false;
                 }
-                t.json_flags |= FLAG_EMIT_EXPLICIT_OFFSET;
                 self.revision += 1;
                 true
             }
@@ -4562,7 +4577,11 @@ impl RustDoc {
                 else {
                     return false;
                 };
-                layer.insert("offset".to_string(), Value::Number(num));
+                if offset == 0.0 {
+                    layer.remove("offset");
+                } else {
+                    layer.insert("offset".to_string(), Value::Number(num));
+                }
                 self.revision += 1;
                 true
             }
@@ -5520,7 +5539,7 @@ fn get_typed_layer_path(layer: &babelfont::Layer, flags: u8, sub: &[PathSeg]) ->
         }
         "offset" if rest.is_empty() => {
             let off = crate::metrics::drawing_offset(layer);
-            if off != 0.0 || (flags & FLAG_EMIT_EXPLICIT_OFFSET) != 0 {
+            if off != 0.0 {
                 serde_json::Number::from_f64(off).map(Value::Number)
             } else {
                 None
@@ -5758,9 +5777,7 @@ fn typed_glyph_path_kind(t: &TypedGlyph, sub: &[PathSeg]) -> Option<u8> {
             match f.as_str() {
                 "width" => Some(4),
                 "offset" => Some(
-                    if crate::metrics::drawing_offset(layer) != 0.0
-                        || (t.json_flags & FLAG_EMIT_EXPLICIT_OFFSET) != 0
-                    {
+                    if crate::metrics::drawing_offset(layer) != 0.0 {
                         4
                     } else {
                         0
@@ -6148,7 +6165,31 @@ fn path_may_affect_topology(path: &[PathSeg]) -> bool {
 
 fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) -> bool {
     match slot {
-        GlyphSlot::Raw(v) => set_nested(Arc::make_mut(v), sub, value),
+        GlyphSlot::Raw(v) => match sub {
+            [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
+                if k == "layers" && f == "offset" =>
+            {
+                if value.as_f64() == Some(0.0) {
+                    let Some(layer) = Arc::make_mut(v)
+                        .get_mut("layers")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|arr| arr.get_mut(*l))
+                        .and_then(Value::as_object_mut)
+                    else {
+                        return false;
+                    };
+                    layer.remove("offset");
+                    true
+                } else {
+                    set_nested(Arc::make_mut(v), sub, value)
+                }
+            }
+            [PathSeg::Key(k), PathSeg::Index(_)] if k == "layers" => {
+                strip_zero_layer_offset(&mut value);
+                set_nested(Arc::make_mut(v), sub, value)
+            }
+            _ => set_nested(Arc::make_mut(v), sub, value),
+        },
         GlyphSlot::Typed(t) => {
             // Fast in-place typed mutations (zero JSON round-trip)
             match sub {
@@ -6252,9 +6293,6 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                                         if stashed_fs.is_some() {
                                             t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
                                         }
-                                        if stashed_offset.is_some() {
-                                            t.json_flags |= FLAG_EMIT_EXPLICIT_OFFSET;
-                                        }
                                         if let Some(g_mut) = Arc::get_mut(&mut t.glyph) {
                                             g_mut.layers[*l] = babelfont::Layer::default();
                                         } else {
@@ -6310,7 +6348,6 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) 
                                 if off.is_finite() {
                                     let layer = &mut Arc::make_mut(&mut t.glyph).layers[*l];
                                     if crate::metrics::set_drawing_offset(layer, off) {
-                                        t.json_flags |= FLAG_EMIT_EXPLICIT_OFFSET;
                                         return true;
                                     }
                                 }
@@ -6900,9 +6937,12 @@ fn delete_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg]) -> bool {
     }
 }
 
-fn push_glyph_slot_array(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> i32 {
+fn push_glyph_slot_array(slot: &mut GlyphSlot, sub: &[PathSeg], mut value: Value) -> i32 {
     match slot {
         GlyphSlot::Raw(v) => {
+            if matches!(sub, [PathSeg::Key(k)] if k == "layers") {
+                strip_zero_layer_offset(&mut value);
+            }
             let mut cur = Arc::make_mut(v);
             for seg in sub {
                 let Some(next) = step_mut(cur, seg) else {
@@ -6944,7 +6984,6 @@ fn push_glyph_slot_array(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) ->
                                 if layer.shapes.iter().all(is_non_opaque_shape) {
                                     if let Some(off_val) = offset_opt.and_then(Value::as_f64) {
                                         crate::metrics::set_drawing_offset(&mut layer, off_val);
-                                        t.json_flags |= FLAG_EMIT_EXPLICIT_OFFSET;
                                     }
                                     update_layer_json_flags(lo, &mut t.json_flags);
                                     let g = Arc::make_mut(&mut t.glyph);
@@ -7073,11 +7112,16 @@ fn splice_glyph_slot_array(
     sub: &[PathSeg],
     start: usize,
     delete_count: usize,
-    items: Vec<Value>,
+    mut items: Vec<Value>,
     collect_removed: bool,
 ) -> Option<Vec<Value>> {
     match slot {
         GlyphSlot::Raw(v) => {
+            if matches!(sub, [PathSeg::Key(k)] if k == "layers") {
+                for item in &mut items {
+                    strip_zero_layer_offset(item);
+                }
+            }
             let mut cur = Arc::make_mut(v);
             for seg in sub {
                 cur = step_mut(cur, seg)?;
@@ -7120,7 +7164,6 @@ fn splice_glyph_slot_array(
                             Ok(mut layer) if layer.shapes.iter().all(is_non_opaque_shape) => {
                                 if let Some(off_val) = offset_opt.and_then(Value::as_f64) {
                                     crate::metrics::set_drawing_offset(&mut layer, off_val);
-                                    flags_delta |= FLAG_EMIT_EXPLICIT_OFFSET;
                                 }
                                 update_layer_json_flags(lo, &mut flags_delta);
                                 parsed_layers.push(layer);
@@ -10945,6 +10988,123 @@ mod tests {
         assert!(serialized["format_specific"]
             .get("com.counterpunch.drawingOffset")
             .is_none());
+    }
+
+    #[test]
+    fn cw7_zero_offset_omitted_after_set_and_reset_on_modified_and_sibling_layers() {
+        use serde_json::json;
+
+        let font_json = json!({
+            "upm": 1000,
+            "axes": [],
+            "masters": [
+                { "id": "M1", "name": { "dflt": "Regular" }, "location": {} },
+                { "id": "M2", "name": { "dflt": "Bold" }, "location": {} }
+            ],
+            "glyphs": [
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "layers": [
+                        {
+                            "id": "L1",
+                            "width": 500,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": []
+                        },
+                        {
+                            "id": "L2",
+                            "width": 600,
+                            "master": { "type": "DefaultForMaster", "master": "M2" },
+                            "shapes": []
+                        }
+                    ]
+                },
+                {
+                    "name": "B_raw",
+                    "layers": [
+                        {
+                            "id": "L1_raw",
+                            "width": 500,
+                            "offset": 0,
+                            "shapes": []
+                        },
+                        {
+                            "id": "L2_raw",
+                            "width": 600,
+                            "shapes": []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let mut doc = RustDoc::from_value(font_json).unwrap();
+        assert!(matches!(doc.glyphs[0], GlyphSlot::Typed(_)));
+        assert!(matches!(doc.glyphs[1], GlyphSlot::Raw(_)));
+
+        // Typed glyph: set offset = 15.0 on L1 via drawing_set_offset.
+        // L1 emits "offset": 15.0; sibling L2 must omit "offset".
+        assert!(doc.drawing_set_offset(0, 0, 15.0));
+        let parsed: Value = serde_json::from_str(&doc.to_json_string().unwrap()).unwrap();
+        assert_eq!(parsed["glyphs"][0]["layers"][0].get("offset"), Some(&json!(15.0)));
+        assert!(
+            parsed["glyphs"][0]["layers"][1].get("offset").is_none(),
+            "sibling layer must not emit explicit offset: 0"
+        );
+
+        // Reset L1 offset back to 0.0 -> both L1 and sibling L2 omit "offset".
+        assert!(doc.drawing_set_offset(0, 0, 0.0));
+        let parsed: Value = serde_json::from_str(&doc.to_json_string().unwrap()).unwrap();
+        assert!(
+            parsed["glyphs"][0]["layers"][0].get("offset").is_none(),
+            "modified layer must omit offset after reset to 0.0"
+        );
+        assert!(
+            parsed["glyphs"][0]["layers"][1].get("offset").is_none(),
+            "sibling layer must omit offset after reset to 0.0"
+        );
+        let l0_off_path = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("offset".into()),
+        ];
+        assert!(doc.get_path(&l0_off_path).is_none());
+        assert_eq!(doc.get_path_kind(&l0_off_path), 0);
+
+        // Typed glyph: set_path to 15.0 then reset via set_path to 0.0.
+        assert!(doc.set_path(&l0_off_path, json!(15.0)));
+        assert_eq!(doc.get_path(&l0_off_path).as_deref(), Some(&json!(15.0)));
+        assert_eq!(doc.get_path_kind(&l0_off_path), 4);
+        assert!(doc.set_path(&l0_off_path, json!(0.0)));
+        let parsed: Value = serde_json::from_str(&doc.to_json_string().unwrap()).unwrap();
+        assert!(parsed["glyphs"][0]["layers"][0].get("offset").is_none());
+        assert!(parsed["glyphs"][0]["layers"][1].get("offset").is_none());
+
+        // Raw glyph: initial "offset": 0 was stripped on construction; drawing_set_offset & set_path omit 0.0.
+        let parsed_raw_init: Value = serde_json::from_str(&doc.to_json_string().unwrap()).unwrap();
+        assert!(parsed_raw_init["glyphs"][1]["layers"][0].get("offset").is_none());
+
+        assert!(doc.drawing_set_offset(1, 0, 15.0));
+        assert!(doc.drawing_set_offset(1, 0, 0.0));
+        let raw_off_path = [
+            PathSeg::Key("glyphs".into()),
+            PathSeg::Index(1),
+            PathSeg::Key("layers".into()),
+            PathSeg::Index(0),
+            PathSeg::Key("offset".into()),
+        ];
+        let parsed: Value = serde_json::from_str(&doc.to_json_string().unwrap()).unwrap();
+        assert!(parsed["glyphs"][1]["layers"][0].get("offset").is_none());
+        assert!(parsed["glyphs"][1]["layers"][1].get("offset").is_none());
+
+        assert!(doc.set_path(&raw_off_path, json!(15.0)));
+        assert!(doc.set_path(&raw_off_path, json!(0.0)));
+        let parsed: Value = serde_json::from_str(&doc.to_json_string().unwrap()).unwrap();
+        assert!(parsed["glyphs"][1]["layers"][0].get("offset").is_none());
+        assert!(parsed["glyphs"][1]["layers"][1].get("offset").is_none());
     }
 
     #[test]
