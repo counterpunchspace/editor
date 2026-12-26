@@ -29,6 +29,10 @@ const {
 const {
     featureGeneratorEngine
 } = require('../js/skills/feature-generator-engine');
+const rustDocStore = require('../js/rust-doc-store');
+const fontDiffModel = require('../js/font-diff/font-diff-model');
+const { glyphDataIndex } = require('../js/glyph-data');
+const { skillManager } = require('../js/skills/skill-manager');
 const editRefusalNotice = require('../js/glyph-canvas/edit-refusal-notice');
 require('../js/glyph-overview');
 
@@ -252,23 +256,115 @@ describe('SY-1: FontInfoManager refused-edit atomicity in commitMultipleFontPath
 });
 
 describe('SY-2: Convert to Counterpunch local sparse preflight hydration, font-switch guard, and refused-edit handling', () => {
-    test('computePreflights awaits hydrateAllLocalGlyphs on local sparse fonts so checkboxes and Convert button are enabled', async () => {
+    function stubRustConvertPreview({
+        isHydrated = () => true,
+        cloneHandle = 2
+    } = {}) {
+        jest.spyOn(glyphDataIndex, 'ensureReady').mockResolvedValue();
+        jest.spyOn(skillManager, 'ensureReady').mockResolvedValue();
+        jest.spyOn(skillManager, 'renameSuggestions').mockResolvedValue({});
+        jest.spyOn(skillManager, 'kerningGroups').mockResolvedValue({});
+        jest.spyOn(featureGeneratorEngine, 'ensureReady').mockResolvedValue();
+        jest.spyOn(
+            featureGeneratorEngine,
+            'generateBatchesForHandle'
+        ).mockReturnValue({ batches: [], diagnostics: [] });
+        jest.spyOn(rustDocStore, 'runRustGlyphFeatureSnapshot').mockReturnValue(
+            []
+        );
+        jest.spyOn(
+            rustDocStore,
+            'runRustPlanCounterpunchGlyphRenames'
+        ).mockReturnValue({ renames: [], skipped: [] });
+        jest.spyOn(rustDocStore, 'copyRustDoc').mockReturnValue(cloneHandle);
+        jest.spyOn(rustDocStore, 'closeRustDoc').mockImplementation(() => {});
+        jest.spyOn(rustDocStore, 'restoreRustDocFromHandle').mockImplementation(
+            () => {}
+        );
+        jest.spyOn(rustDocStore, 'getRustDocRevision').mockReturnValue(1);
+        jest.spyOn(
+            rustDocStore,
+            'runRustConvertToCounterpunch'
+        ).mockImplementation(() => ({
+            renamed: [],
+            skippedRenames: [],
+            convertedGlyphNames: isHydrated() ? ['Aacute'] : [],
+            compositeGlyphCount: isHydrated() ? 1 : 0,
+            kerningGroupChangeCount: 0,
+            migratedKerningPairCount: 0,
+            enabledManagedKerningGroups: false,
+            removedFeatureCount: 0,
+            keptFeatureCount: 0,
+            generatedFeatureCount: 0
+        }));
+        jest.spyOn(rustDocStore, 'runRustApplyFeatureTakeover').mockReturnValue(
+            {
+                removedCount: 0,
+                keptCount: 0,
+                generatedCount: 0,
+                retainedKeys: []
+            }
+        );
+        jest.spyOn(fontDiffModel, 'computeFontDiff').mockImplementation(() =>
+            isHydrated()
+                ? {
+                      isEmpty: false,
+                      summary: {
+                          totalOperations: 1,
+                          glyphsAdded: 0,
+                          glyphsModified: 1,
+                          glyphsRemoved: 0,
+                          glyphsRenamed: 0,
+                          kerningChanged: 0,
+                          featuresChanged: 0,
+                          fontInfoChanged: 0
+                      },
+                      renames: [],
+                      glyphs: [],
+                      kerning: [],
+                      features: [],
+                      fontInfo: [],
+                      operations: []
+                  }
+                : {
+                      isEmpty: true,
+                      summary: {
+                          totalOperations: 0,
+                          glyphsAdded: 0,
+                          glyphsModified: 0,
+                          glyphsRemoved: 0,
+                          glyphsRenamed: 0,
+                          kerningChanged: 0,
+                          featuresChanged: 0,
+                          fontInfoChanged: 0
+                      },
+                      renames: [],
+                      glyphs: [],
+                      kerning: [],
+                      features: [],
+                      fontInfo: [],
+                      operations: []
+                  }
+        );
+    }
+
+    test('openConvertToCounterpunchDialog awaits hydrateAllLocalGlyphs on local sparse fonts so checkboxes and Convert button are enabled', async () => {
         let hydrated = false;
         const fakeFont = {
+            docHandle: 1,
             glyphs: [],
-            preflightManualComponentConversion: jest.fn(() =>
-                hydrated
-                    ? {
-                          convertibleGlyphNames: ['Aacute'],
-                          compositeGlyphCount: 1
-                      }
-                    : { convertibleGlyphNames: [], compositeGlyphCount: 0 }
-            ),
-            convertMatchingManualComponentsToAutomatic: jest.fn(() => ({
-                convertedGlyphNames: new Set(['Aacute']),
-                compositeGlyphCount: 1
-            })),
-            setCounterpunchManagesFeatures: jest.fn()
+            convertToCounterpunch: jest.fn(() => ({
+                renamed: [],
+                skippedRenames: [],
+                convertedGlyphNames: ['Aacute'],
+                compositeGlyphCount: 1,
+                kerningGroupChangeCount: 0,
+                migratedKerningPairCount: 0,
+                enabledManagedKerningGroups: false,
+                removedFeatureCount: 0,
+                keptFeatureCount: 0,
+                generatedFeatureCount: 0
+            }))
         };
         window.currentFontModel = fakeFont;
 
@@ -280,10 +376,7 @@ describe('SY-2: Convert to Counterpunch local sparse preflight hydration, font-s
             isLocalSparseFont: () => true,
             hydrateAllLocalGlyphs
         };
-        jest.spyOn(featureGeneratorEngine, 'ensureReady').mockResolvedValue();
-        jest.spyOn(featureGeneratorEngine, 'previewTakeover').mockReturnValue(
-            null
-        );
+        stubRustConvertPreview({ isHydrated: () => hydrated });
 
         openConvertToCounterpunchDialog();
         await flushMicrotasks();
@@ -298,7 +391,7 @@ describe('SY-2: Convert to Counterpunch local sparse preflight hydration, font-s
         expect(convertBtn.disabled).toBe(false);
     });
 
-    test('runConvertToCounterpunch aborts on font switch during hydration and catches refused edits via reportRefusedEdit', async () => {
+    test('commitPreviewToLiveFont aborts on font switch during hydration and catches refused edits via reportRefusedEdit', async () => {
         const reportSpy = jest
             .spyOn(editRefusalNotice, 'reportRefusedEdit')
             .mockImplementation(() => {});
@@ -306,15 +399,11 @@ describe('SY-2: Convert to Counterpunch local sparse preflight hydration, font-s
         window.showSystemNotification = notifySpy;
 
         const fakeFont = {
+            docHandle: 1,
             glyphs: [],
-            preflightManualComponentConversion: jest.fn(() => ({
-                convertibleGlyphNames: ['Aacute'],
-                compositeGlyphCount: 1
-            })),
-            convertMatchingManualComponentsToAutomatic: jest.fn(() => {
+            convertToCounterpunch: jest.fn(() => {
                 throw new Error('Cloud asset is read-only');
-            }),
-            setCounterpunchManagesFeatures: jest.fn()
+            })
         };
         window.currentFontModel = fakeFont;
         window.fontManager = {
@@ -325,10 +414,7 @@ describe('SY-2: Convert to Counterpunch local sparse preflight hydration, font-s
             beginTransaction: jest.fn(),
             endTransaction: jest.fn()
         };
-        jest.spyOn(featureGeneratorEngine, 'ensureReady').mockResolvedValue();
-        jest.spyOn(featureGeneratorEngine, 'previewTakeover').mockReturnValue(
-            null
-        );
+        stubRustConvertPreview();
 
         openConvertToCounterpunchDialog();
         await flushMicrotasks();
@@ -349,16 +435,20 @@ describe('SY-2: Convert to Counterpunch local sparse preflight hydration, font-s
         });
         let callCount = 0;
         const fakeFont2 = {
+            docHandle: 1,
             glyphs: [],
-            preflightManualComponentConversion: jest.fn(() => ({
-                convertibleGlyphNames: ['Aacute'],
-                compositeGlyphCount: 1
-            })),
-            convertMatchingManualComponentsToAutomatic: jest.fn(() => ({
-                convertedGlyphNames: new Set(['Aacute']),
-                compositeGlyphCount: 1
-            })),
-            setCounterpunchManagesFeatures: jest.fn()
+            convertToCounterpunch: jest.fn(() => ({
+                renamed: [],
+                skippedRenames: [],
+                convertedGlyphNames: ['Aacute'],
+                compositeGlyphCount: 1,
+                kerningGroupChangeCount: 0,
+                migratedKerningPairCount: 0,
+                enabledManagedKerningGroups: false,
+                removedFeatureCount: 0,
+                keptFeatureCount: 0,
+                generatedFeatureCount: 0
+            }))
         };
         window.currentFontModel = fakeFont2;
         window.fontManager = {
@@ -379,15 +469,13 @@ describe('SY-2: Convert to Counterpunch local sparse preflight hydration, font-s
 
         const convertBtn2 = document.querySelector('[data-action="convert"]');
         convertBtn2.click();
-        // Switch fonts while runConvertToCounterpunch awaits hydrateAllLocalGlyphs
-        window.currentFontModel = { glyphs: [] };
+        // Switch fonts while commitPreviewToLiveFont awaits hydrateAllLocalGlyphs
+        window.currentFontModel = { docHandle: 99, glyphs: [] };
         resolveHydration();
         await flushMicrotasks();
 
         expect(window.patchSyncEngine.beginTransaction).not.toHaveBeenCalled();
-        expect(
-            fakeFont2.convertMatchingManualComponentsToAutomatic
-        ).not.toHaveBeenCalled();
+        expect(fakeFont2.convertToCounterpunch).not.toHaveBeenCalled();
     });
 });
 

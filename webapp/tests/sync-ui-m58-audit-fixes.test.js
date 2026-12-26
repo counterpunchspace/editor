@@ -338,26 +338,35 @@ describe('SY-4: Clipboard paste rollback & sparse catalog awareness + overview i
 });
 
 describe('SY-5: Convert to Counterpunch awaits async readiness/hydration before beginTransaction', () => {
-    test('runConvertToCounterpunch awaits hydrateAllLocalGlyphs and featureGeneratorEngine.ensureReady before beginTransaction', () => {
+    test('commitPreviewToLiveFont awaits ensureConvertibleFontReady (hydrateAllLocalGlyphs) and prepareSessionSkillCache awaits featureGeneratorEngine.ensureReady before beginTransaction', () => {
         const src = fs.readFileSync(
             path.join(__dirname, '../js/convert-to-counterpunch-dialog.ts'),
             'utf8'
         );
+        const readyMatch = src.match(
+            /async function ensureConvertibleFontReady[\s\S]*?\n\}/
+        );
+        expect(readyMatch).not.toBeNull();
+        expect(readyMatch[0]).toContain('hydrateAllLocalGlyphs');
+
+        const skillCacheMatch = src.match(
+            /async function prepareSessionSkillCache[\s\S]*?\n\}/
+        );
+        expect(skillCacheMatch).not.toBeNull();
+        expect(skillCacheMatch[0]).toContain(
+            'featureGeneratorEngine.ensureReady()'
+        );
+
         const fnMatch = src.match(
-            /async function runConvertToCounterpunch[\s\S]*?runBridgeTransaction\([\s\S]*?\n        \);/
+            /export async function commitPreviewToLiveFont[\s\S]*?runBridgeTransaction\([\s\S]*?\n            \);/
         );
         expect(fnMatch).not.toBeNull();
         const body = fnMatch[0];
         const beginIdx = body.indexOf('runBridgeTransaction(');
-        const hydrateIdx = body.indexOf('hydrateAllLocalGlyphs');
-        const ensureReadyIdx = body.indexOf(
-            'featureGeneratorEngine.ensureReady()'
-        );
+        const readyIdx = body.indexOf('await ensureConvertibleFontReady(');
         expect(beginIdx).toBeGreaterThan(-1);
-        expect(hydrateIdx).toBeGreaterThan(-1);
-        expect(ensureReadyIdx).toBeGreaterThan(-1);
-        expect(hydrateIdx).toBeLessThan(beginIdx);
-        expect(ensureReadyIdx).toBeLessThan(beginIdx);
+        expect(readyIdx).toBeGreaterThan(-1);
+        expect(readyIdx).toBeLessThan(beginIdx);
         // No await inside the open transaction block
         const insideTxn = body.slice(beginIdx);
         expect(insideTxn).not.toMatch(/\bawait\b/);

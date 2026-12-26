@@ -39,7 +39,7 @@ function deferred() {
     return { promise, resolve, reject };
 }
 
-async function flushMicrotasks(turns = 10) {
+async function flushMicrotasks(turns = 20) {
     for (let i = 0; i < turns; i += 1) {
         await Promise.resolve();
     }
@@ -285,6 +285,9 @@ describe('Cycle 83 AP-2: Convert to Counterpunch preflight and convert rejection
         ).mockReturnValue({ renames: [['oldA', 'A']], skipped: [] });
         jest.spyOn(rustDocStore, 'copyRustDoc').mockReturnValue(2);
         jest.spyOn(rustDocStore, 'closeRustDoc').mockImplementation(() => {});
+        const restoreSpy = jest
+            .spyOn(rustDocStore, 'restoreRustDocFromHandle')
+            .mockImplementation(() => {});
         jest.spyOn(rustDocStore, 'getRustDocRevision').mockReturnValue(1);
         jest.spyOn(
             rustDocStore,
@@ -352,6 +355,7 @@ describe('Cycle 83 AP-2: Convert to Counterpunch preflight and convert rejection
         await flushMicrotasks();
 
         expect(unhandledRejections).toHaveLength(0);
+        expect(restoreSpy).toHaveBeenCalledWith(1, 2);
         expect(reportSpy).toHaveBeenCalledWith(error);
     });
 });

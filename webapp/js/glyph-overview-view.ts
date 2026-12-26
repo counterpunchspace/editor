@@ -2282,10 +2282,10 @@ export class GlyphOverviewView {
                 this.unregisterTile(previousId, tile);
             }
             this.pendingGlyphIds.delete(previousId);
-            this.dirtyViewportTileIds.delete(previousId);
+            this.dirtyViewportTileIds?.delete(previousId);
             if (glyphName) {
                 this.latestGlyphRefreshGeneration.delete(glyphName);
-                this.linkedOverviewHydrationFailedAt.delete(glyphName);
+                this.linkedOverviewHydrationFailedAt?.delete(glyphName);
             }
             removedIds.push(previousId);
         }

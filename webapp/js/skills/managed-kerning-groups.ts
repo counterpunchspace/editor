@@ -3,11 +3,8 @@
  * kerning-group planning/propagation, and the property panel status view.
  */
 
-import {
-    cloneJsonValue,
-    withSuppressedModelRecording,
-    type Font
-} from '../babelfont-model';
+import type { Font } from '../babelfont-model';
+import { cloneJsonValue, withSuppressedModelRecording } from '../model-helpers';
 import {
     getRustDocMetaRevision,
     runRustComputePropagateBaseKerningGroups,

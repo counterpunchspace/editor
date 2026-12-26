@@ -1,8 +1,5 @@
-import {
-    withDeferredAutomaticKerningGroups,
-    type Font,
-    type Glyph
-} from '../babelfont-model';
+import type { Font, Glyph } from '../babelfont-model';
+import { withDeferredAutomaticKerningGroups } from '../model-helpers';
 import {
     runBridgeTransaction,
     type BridgeTransactionHost

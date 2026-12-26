@@ -44,7 +44,7 @@ const { glyphDataIndex } = require('../js/glyph-data');
 const { skillManager } = require('../js/skills/skill-manager');
 const editRefusalNotice = require('../js/glyph-canvas/edit-refusal-notice');
 
-async function flushMicrotasks(turns = 8) {
+async function flushMicrotasks(turns = 20) {
     for (let i = 0; i < turns; i += 1) {
         await Promise.resolve();
     }
@@ -364,6 +364,9 @@ describe('Cycle 68 SY-4: Convert to Counterpunch & enableAutomaticFeatures trans
         ).mockReturnValue({ renames: [['uni00E1', 'aacute']], skipped: [] });
         jest.spyOn(rustDocStore, 'copyRustDoc').mockReturnValue(2);
         jest.spyOn(rustDocStore, 'closeRustDoc').mockImplementation(() => {});
+        const restoreSpy = jest
+            .spyOn(rustDocStore, 'restoreRustDocFromHandle')
+            .mockImplementation(() => {});
         jest.spyOn(rustDocStore, 'getRustDocRevision').mockReturnValue(1);
         jest.spyOn(
             rustDocStore,
@@ -421,6 +424,7 @@ describe('Cycle 68 SY-4: Convert to Counterpunch & enableAutomaticFeatures trans
         await flushMicrotasks();
 
         expect(font.convertToCounterpunch).toHaveBeenCalledTimes(1);
+        expect(restoreSpy).toHaveBeenCalledWith(1, 2);
         expect(beginTransaction).toHaveBeenCalledTimes(1);
         expect(abortTransaction).toHaveBeenCalledTimes(1);
         expect(endTransaction).not.toHaveBeenCalled();

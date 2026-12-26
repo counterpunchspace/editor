@@ -409,7 +409,10 @@ export class KerningEditorDialog {
                 font?.counterpunchManagesKerningGroups
             );
         }
-        if (this.cleanupButton && font) {
+        if (
+            this.cleanupButton &&
+            typeof font?.planKerningPairCleanup === 'function'
+        ) {
             const plan = font.planKerningPairCleanup();
             const total = plan.promotedCount + plan.removedRedundantCount;
             this.cleanupButton.disabled = total === 0;

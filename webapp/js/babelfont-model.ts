@@ -2,6 +2,20 @@ import {
     sparseRenameBlockedMessage,
     sparseRenameBlockers
 } from './sparse-rename';
+import {
+    CLONE_FALLBACK,
+    cloneJsonValue,
+    clonePlainJsonFast,
+    isAutomaticKerningGroupsDeferred,
+    isGlobalModelRecordingSuppressed,
+    withDeferredAutomaticKerningGroups,
+    withSuppressedModelRecording
+} from './model-helpers';
+export {
+    cloneJsonValue,
+    withDeferredAutomaticKerningGroups,
+    withSuppressedModelRecording
+};
 import { type RustCompileOptions } from './rust-kernel';
 import {
     closeRustDoc,
@@ -425,7 +439,6 @@ if (typeof window !== 'undefined') {
 }
 
 const METRIC_UPDATE_EPSILON = 0.01;
-let suppressModelRecordingDepth = 0;
 let suppressMetricsKeyRecomputeDepth = 0;
 
 type ComputedAnchorMap = Record<string, { x: number; y: number }>;
@@ -729,21 +742,6 @@ function assignAutomaticCompositeKerningGroupsForSide(
     return true;
 }
 
-let suppressAutomaticKerningGroupsDepth = 0;
-
-/**
- * Defer automatic composite kerning-group assignment until a batch of
- * component additions finishes (avoids orphan single-member groups on ligatures).
- */
-export function withDeferredAutomaticKerningGroups<T>(fn: () => T): T {
-    suppressAutomaticKerningGroupsDepth++;
-    try {
-        return fn();
-    } finally {
-        suppressAutomaticKerningGroupsDepth--;
-    }
-}
-
 function isAutomaticSidebearingOverrideKey(value: string | undefined): boolean {
     const normalizedValue = normalizeMetricsKeyValue(value);
     return Boolean(normalizedValue && /^==?[+-]/.test(normalizedValue));
@@ -759,15 +757,6 @@ export function computeDrawingFingerprintFromJson(
             JSON.stringify({ shapes: rec.shapes, anchors: rec.anchors })
         ) ?? null
     );
-}
-
-export function withSuppressedModelRecording<T>(fn: () => T): T {
-    suppressModelRecordingDepth++;
-    try {
-        return fn();
-    } finally {
-        suppressModelRecordingDepth--;
-    }
 }
 
 export function withSuppressedMetricsKeyRecompute<T>(fn: () => T): T {
@@ -881,103 +870,6 @@ function getCurrentWindowFontModel(): Font | null {
     if (typeof window === 'undefined') return null;
     const currentFontModel = (window as Unsafe).currentFontModel;
     return currentFontModel instanceof Font ? currentFontModel : null;
-}
-
-const CLONE_FALLBACK = Symbol('cloneFallback');
-
-function clonePlainJsonFast(
-    value: unknown,
-    active: Set<object>,
-    key = '',
-    allowToJson = true
-): unknown {
-    if (
-        value === null ||
-        value === undefined ||
-        typeof value === 'boolean' ||
-        typeof value === 'string'
-    )
-        return value;
-    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-    if (typeof value === 'function' || typeof value === 'symbol')
-        return undefined;
-    if (typeof value !== 'object') {
-        // bigint or other non-JSON primitive: let caller fall back.
-        return CLONE_FALLBACK;
-    }
-    if (getRustDocHandle(value) !== null) return snapshotRustDocProxy(value);
-    if (active.has(value)) return CLONE_FALLBACK;
-    if (
-        allowToJson &&
-        typeof (value as { toJSON?: unknown }).toJSON === 'function'
-    ) {
-        active.add(value);
-        let serialized: unknown;
-        try {
-            serialized = (value as { toJSON: (k: string) => unknown }).toJSON(
-                key
-            );
-        } catch {
-            active.delete(value);
-            return CLONE_FALLBACK;
-        }
-        const cloned =
-            serialized === value
-                ? CLONE_FALLBACK
-                : clonePlainJsonFast(serialized, active, key, false);
-        active.delete(value);
-        return cloned;
-    }
-    if (Array.isArray(value)) {
-        active.add(value);
-        const len = value.length;
-        const out = new Array<unknown>(len);
-        for (let i = 0; i < len; i += 1) {
-            const item = clonePlainJsonFast(value[i], active, String(i));
-            if (item === CLONE_FALLBACK) {
-                active.delete(value);
-                return CLONE_FALLBACK;
-            }
-            out[i] = item === undefined ? null : item;
-        }
-        active.delete(value);
-        return out;
-    }
-    const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) return CLONE_FALLBACK;
-    active.add(value);
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record);
-    const out: Record<string, unknown> = {};
-    for (let i = 0; i < keys.length; i += 1) {
-        const propKey = keys[i];
-        const cloned = clonePlainJsonFast(record[propKey], active, propKey);
-        if (cloned === CLONE_FALLBACK) {
-            active.delete(value);
-            return CLONE_FALLBACK;
-        }
-        if (cloned !== undefined) out[propKey] = cloned;
-    }
-    active.delete(value);
-    return out;
-}
-
-export function cloneJsonValue<T>(value: T): T {
-    if (
-        value === null ||
-        value === undefined ||
-        typeof value === 'boolean' ||
-        typeof value === 'string'
-    )
-        return value;
-    if (typeof value === 'number')
-        return (Number.isFinite(value) ? value : null) as T;
-    if (typeof value === 'object' && getRustDocHandle(value) !== null) {
-        return snapshotRustDocProxy(value);
-    }
-    const fast = clonePlainJsonFast(value, new Set<object>());
-    if (fast !== CLONE_FALLBACK && fast !== undefined) return fast as T;
-    return JSON.parse(JSON.stringify(value)) as T;
 }
 
 export function isDeepEqual(a: unknown, b: unknown): boolean {
@@ -2000,7 +1892,7 @@ function applyRustDrawingCascadeDiffResult(
 
 function canUseDirectRustCascade(owner?: ModelBase): boolean {
     if (suppressMetricsKeyRecomputeDepth > 0) return false;
-    if (suppressModelRecordingDepth > 0) return true;
+    if (isGlobalModelRecordingSuppressed()) return true;
     if (owner && !isModelTrackChangesEnabled(owner)) return true;
     const bridge = getPatchSyncEngine() as {
         _suppressRecording?: boolean;
@@ -2043,7 +1935,7 @@ function runDirectRustCascadeOnDrawing(
 
 function isModelRecordingSuppressed(owner?: ModelBase): boolean {
     return (
-        suppressModelRecordingDepth > 0 ||
+        isGlobalModelRecordingSuppressed() ||
         Boolean(owner && !isModelTrackChangesEnabled(owner))
     );
 }
@@ -2221,7 +2113,7 @@ function recomputeMetricsKeysForModelDrawing(
         !drawing ||
         drawing.is_background ||
         suppressMetricsKeyRecomputeDepth > 0 ||
-        suppressModelRecordingDepth > 0 ||
+        isGlobalModelRecordingSuppressed() ||
         bridge?._suppressRecording ||
         bridge?._isSyncing
     )
@@ -3549,7 +3441,7 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
         const path = this.parent();
         if (path instanceof Path) {
             if (
-                suppressModelRecordingDepth > 0 ||
+                isGlobalModelRecordingSuppressed() ||
                 !isModelTrackChangesEnabled(this)
             ) {
                 this.data[field] = value;
@@ -3608,7 +3500,7 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
         const path = this.parent();
         if (path instanceof Path) {
             if (
-                suppressModelRecordingDepth > 0 ||
+                isGlobalModelRecordingSuppressed() ||
                 !isModelTrackChangesEnabled(this)
             ) {
                 applyMutation();
@@ -3810,7 +3702,7 @@ export class Node extends SelectableArrayElementBase<Babelfont.Node, Path> {
                     null,
                     () => {
                         if (
-                            suppressModelRecordingDepth > 0 ||
+                            isGlobalModelRecordingSuppressed() ||
                             !isModelTrackChangesEnabled(this)
                         ) {
                             applyMutation();
@@ -6300,7 +6192,7 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
                 : value;
         if (
             drawing &&
-            suppressModelRecordingDepth === 0 &&
+            !isGlobalModelRecordingSuppressed() &&
             canUseDirectRustCascade(this) &&
             runDirectRustCascadeOnDrawing(drawing, (addr) =>
                 runRustMutatedGlyphsOp(
@@ -6321,7 +6213,7 @@ export class Anchor extends SelectableArrayElementBase<AnchorData, Drawing> {
         const addr =
             !bridge?.inTransaction &&
             drawing &&
-            suppressModelRecordingDepth === 0 &&
+            !isGlobalModelRecordingSuppressed() &&
             suppressMetricsKeyRecomputeDepth === 0 &&
             !(drawing as unknown as { _virtualBackgroundOwner?: unknown })
                 ._virtualBackgroundOwner
@@ -6569,7 +6461,7 @@ export class Guide extends SelectableArrayElementBase<
         const drawing = getDrawingForSelectableObject(this);
         drawing?.invalidateLayoutCache();
         if (
-            suppressModelRecordingDepth > 0 ||
+            isGlobalModelRecordingSuppressed() ||
             !isModelTrackChangesEnabled(this)
         )
             recomputeMetricsKeysForSelectableObject(this);
@@ -7450,7 +7342,7 @@ export class Drawing extends ArrayElementBase {
      * Preserves any existing group already set on the composite.
      */
     assignAutomaticCompositeKerningGroups(): boolean {
-        if (suppressAutomaticKerningGroupsDepth > 0) return false;
+        if (isAutomaticKerningGroupsDeferred()) return false;
         if (!this.isAutomaticAlignedDrawing()) return false;
         const font = this.getFont();
         const glyph = this.parent() as Glyph | undefined;
@@ -11699,7 +11591,7 @@ export class Station extends ArrayElementBase {
         const oldFlat = flattenKerningMap(this.data.kerning);
         const nextFlat = flattenKerningMap(value);
         this._setDataProp('kerning', nextFlat as Unsafe);
-        if (suppressModelRecordingDepth === 0) {
+        if (!isGlobalModelRecordingSuppressed()) {
             const host = this.parent() as
                 | {
                       rebuildAutomaticCompositesForKerningPair?: (
@@ -13496,9 +13388,9 @@ export class Font extends ModelBase {
         const old = this._setDataProp(
             prop,
             value,
-            suppressModelRecordingDepth === 0
+            !isGlobalModelRecordingSuppressed()
         );
-        if (suppressModelRecordingDepth === 0) {
+        if (!isGlobalModelRecordingSuppressed()) {
             const changed = collectChangedKerningGroupMembers(old, value);
             if (changed.size > 0) {
                 this.rebuildAutomaticCompositesForKerningGroupMembership(

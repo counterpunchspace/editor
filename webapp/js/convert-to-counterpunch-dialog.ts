@@ -743,7 +743,14 @@ export async function commitPreviewToLiveFont(
             );
         } catch (error) {
             if (mutatedLive) {
-                restoreRustDocFromHandle(liveHandle, preCommitHandle);
+                try {
+                    restoreRustDocFromHandle(liveHandle, preCommitHandle);
+                } catch (restoreError) {
+                    console.error(
+                        'Failed to restore font after failed Convert to Counterpunch',
+                        restoreError
+                    );
+                }
                 const mutableFont = fontModel as unknown as {
                     _glyphWrappers?: unknown;
                     invalidateGlyphNameIndex?: () => void;
@@ -1027,11 +1034,16 @@ export function openConvertToCounterpunchDialog(): void {
             return;
         }
         try {
-            void commitPreviewToLiveFont(preview, cache, fontBefore).finally(
-                () => {
+            void commitPreviewToLiveFont(preview, cache, fontBefore)
+                .catch((error) => {
+                    console.error(
+                        'Convert to Counterpunch commit failed',
+                        error
+                    );
+                })
+                .finally(() => {
                     closeRustDoc(preview.cloneHandle);
-                }
-            );
+                });
         } catch {
             closeRustDoc(preview.cloneHandle);
         }
