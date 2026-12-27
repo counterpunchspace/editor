@@ -5,6 +5,7 @@ import './critical-error-handler';
 import { getSessionTokenFromCookie, isSafariUserAgent } from './state-manager'; // Initialize state manager early
 import { Logger } from './logger';
 import { timelineMark } from './perf-timeline';
+import { registerStartupEventLogging } from './startup-event-log';
 import { ensureRustKernelReady } from './rust-kernel';
 import {
     parseCloudAssetIdFromFileParam,
@@ -28,73 +29,6 @@ try {
     }
 } catch {
     // Non-fatal: cloud-plugin-open also starts WASM initialization and fetches.
-}
-
-function summarizeStartupEvent(
-    eventName: string,
-    event: Event
-): Record<string, unknown> {
-    const detail = (event as CustomEvent<Record<string, unknown> | undefined>)
-        .detail;
-
-    if (!detail || typeof detail !== 'object') {
-        return {};
-    }
-
-    if (eventName === 'fontLoaded') {
-        return {
-            path: detail.path ?? null,
-            sourcePluginId:
-                (
-                    detail.sourcePlugin as { getId?: () => string } | undefined
-                )?.getId?.() ??
-                (detail.sourcePlugin as { id?: string } | undefined)?.id ??
-                null
-        };
-    }
-
-    if (eventName === 'fontOpenLifecycle') {
-        return {
-            openSessionId: detail.openSessionId ?? null,
-            phase: detail.phase ?? null,
-            reason: detail.reason ?? null,
-            path: detail.path ?? null,
-            sourcePluginId: detail.sourcePluginId ?? null,
-            canvasReady: detail.canvasReady ?? null,
-            startupFinalizeStarted: detail.startupFinalizeStarted ?? null
-        };
-    }
-
-    if (eventName === 'editingFontCompiled') {
-        return {
-            changeVersion: detail.changeVersion ?? null,
-            duration: detail.duration ?? null,
-            error: detail.error ?? null
-        };
-    }
-
-    return { ...detail };
-}
-
-function registerStartupEventLogging(): void {
-    const startupEvents = [
-        'unsupportedBrowserContinue',
-        'fontLoaded',
-        'fontOpenLifecycle',
-        'fontModelReady',
-        'canvasInitialReady',
-        'editingFontCompiled',
-        'fontReady'
-    ];
-
-    for (const eventName of startupEvents) {
-        window.addEventListener(eventName, (event: Event) => {
-            globalThis.console.log(
-                `[StartupEvent] ${eventName}`,
-                summarizeStartupEvent(eventName, event)
-            );
-        });
-    }
 }
 
 registerStartupEventLogging();
