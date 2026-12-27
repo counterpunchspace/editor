@@ -105,10 +105,10 @@ describe('Cycle 57 Compile Pipeline Audit Fixes (CM-1, CM-2)', () => {
         font.folderSource = makeFolderSourceStub();
         font.hasUnsavedChanges = true;
 
+        window.fontManager.currentFont = font;
         const savePromise = font.save();
-        // Flush microtasks so saveFolderSource reaches its first await.
-        await Promise.resolve();
-        await Promise.resolve();
+        // Let saveFolderSource reach the wait for the worker.
+        await new Promise((resolve) => setTimeout(resolve, 0));
 
         expect(
             fontCompilation.awaitWorkerDocumentReadyForCompile
@@ -185,6 +185,7 @@ describe('Cycle 57 Compile Pipeline Audit Fixes (CM-1, CM-2)', () => {
         );
         glyphsFont.glyphsSaveVersion = 4;
         glyphsFont.hasUnsavedChanges = true;
+        window.fontManager.currentFont = glyphsFont;
         await glyphsFont.save();
 
         expect(sent[0]).toEqual({
@@ -203,6 +204,7 @@ describe('Cycle 57 Compile Pipeline Audit Fixes (CM-1, CM-2)', () => {
         pkgFont.folderSource = makeFolderSourceStub();
         pkgFont.glyphsSaveVersion = 4;
         pkgFont.hasUnsavedChanges = true;
+        window.fontManager.currentFont = pkgFont;
         await pkgFont.save();
 
         expect(sent[1].op).toBe('save_cached_font_source_entries');
