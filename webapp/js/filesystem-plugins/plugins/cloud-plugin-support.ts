@@ -2,6 +2,7 @@
  * Shared helpers extracted from cloud-plugin.ts
  * (open pipeline, save-as, and live orchestration support).
  */
+import { flushPendingEdits } from '../../pending-edits';
 import { assertEncodableDocumentSet } from '../../cloud-document-encode-gate';
 import {
     abortSignalWithTimeout,
@@ -1007,28 +1008,6 @@ export function encodedShardByteLength(shards: EncodedShard[]): number {
     return shards.reduce((sum, shard) => sum + shard.bytes.byteLength, 0);
 }
 
-export async function flushPendingCloudSaveMutations(): Promise<void> {
-    const glyphCanvas = (
-        window as Window & {
-            glyphCanvas?: {
-                flushLiveKerningPreview?: () => void;
-                editorTabs?: {
-                    flushToFont?: (options?: {
-                        markDirty?: boolean;
-                        force?: boolean;
-                    }) => boolean;
-                };
-                outlineEditor?: {
-                    flushPendingKeyboardPreviewCommit?: () => Promise<void>;
-                };
-            };
-        }
-    ).glyphCanvas;
-    glyphCanvas?.flushLiveKerningPreview?.();
-    glyphCanvas?.editorTabs?.flushToFont?.({ force: true });
-    await glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
-}
-
 export async function waitForCloudSaveBridge(
     timeoutMs = 15000
 ): Promise<PatchSyncEngine> {
@@ -1088,7 +1067,7 @@ export async function captureCloudSaveSeedState(
         typeof performance !== 'undefined' && performance.now
             ? performance.now()
             : Date.now();
-    await flushPendingCloudSaveMutations();
+    await flushPendingEdits();
     const liveBridge = window.patchSyncEngine;
     const bridge =
         preferredBridge && liveBridge === preferredBridge
@@ -1321,7 +1300,7 @@ export async function recaptureCloudSaveSeedIfBridgeChanged(
 }
 
 export async function waitForCloudSaveReady(): Promise<PatchSyncEngine> {
-    await flushPendingCloudSaveMutations();
+    await flushPendingEdits();
     const bridge = await waitForCloudSaveBridge();
     assertCloudBridgeStateCanBeSaved(bridge);
     return bridge;

@@ -6,16 +6,14 @@
  *   detached station (e.g. on font switch or destroy).
  * - `stageLiveKerningPreview() === false` transitions cleanly back to
  *   `awaiting-commit` without leaking a fallback timer.
- * - `flushPendingCloudSaveMutations()` flushes live kerning previews alongside
+ * - `flushPendingEdits()` flushes live kerning previews alongside
  *   keyboard outline preview commits.
  */
 
 const { GlyphCanvas } = require('../js/glyph-canvas');
 const fontManagerModule = require('../js/font-manager');
 const fontManager = fontManagerModule.default ?? fontManagerModule.fontManager;
-const {
-    flushPendingCloudSaveMutations
-} = require('../js/filesystem-plugins/plugins/cloud-plugin-support');
+const { flushPendingEdits } = require('../js/pending-edits');
 
 function createLiveKerningHarness({ stageResult = true } = {}) {
     const writes = [];
@@ -147,7 +145,7 @@ describe('GlyphCanvas live kerning preview explicit state machine', () => {
         }
     });
 
-    test('flushPendingCloudSaveMutations flushes live kerning preview before keyboard outline preview', async () => {
+    test('flushPendingEdits flushes live kerning preview before keyboard outline preview', async () => {
         const order = [];
         const prevGlyphCanvas = window.glyphCanvas;
         window.glyphCanvas = {
@@ -161,7 +159,7 @@ describe('GlyphCanvas live kerning preview explicit state machine', () => {
             }
         };
         try {
-            await flushPendingCloudSaveMutations();
+            await flushPendingEdits();
             expect(order).toEqual(['kerning', 'outline']);
         } finally {
             window.glyphCanvas = prevGlyphCanvas;

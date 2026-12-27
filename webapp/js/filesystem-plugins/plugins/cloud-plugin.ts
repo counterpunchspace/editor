@@ -24,6 +24,7 @@ import {
     writeKeptRowsIntoSession
 } from './cloud-plugin-session-rows';
 import { showNotice } from '../../font-windows/dialogs';
+import { flushPendingEdits } from '../../pending-edits';
 import type { FileSystemAdapter } from '../../file-system-adapter';
 import {
     FilesystemPlugin,
@@ -155,7 +156,6 @@ import {
     formatCloudStatusTooltipHtml,
     getCloudFontJsonFromBridge,
     captureCloudSaveSeedState,
-    flushPendingCloudSaveMutations,
     waitForCloudSaveReady,
     type CloudPreparedSeedShards,
     type CloudSaveSeedCapture,
@@ -187,7 +187,6 @@ export {
     glyphIdsFromCoreJson,
     catalogEntriesFromCoreJson,
     estimateCloudTransferTimeoutMs,
-    flushPendingCloudSaveMutations,
     captureCloudSaveSeedState,
     recaptureCloudSaveSeedIfBridgeChanged
 } from './cloud-plugin-support';
@@ -2367,13 +2366,11 @@ export class CloudPlugin extends FilesystemPlugin {
         // Overlap local mutation flush + sparse glyph hydration with cloud
         // eligibility & size-policy preflight so network RTT doesn't serialize
         // behind local WASM hydration.
-        const localPrepPromise = flushPendingCloudSaveMutations().then(
-            async () => {
-                if (needsLocalSparseHydrate) {
-                    await window.fontManager?.hydrateAllLocalGlyphs?.();
-                }
+        const localPrepPromise = flushPendingEdits().then(async () => {
+            if (needsLocalSparseHydrate) {
+                await window.fontManager?.hydrateAllLocalGlyphs?.();
             }
-        );
+        });
         const policyPreflightPromise =
             typeof this._ensureCloudSizePolicy === 'function'
                 ? this._ensureCloudSizePolicy().catch(() => null)

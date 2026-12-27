@@ -14,9 +14,7 @@
 const { OutlineEditor } = require('../js/glyph-canvas/outline-editor');
 const { GlyphCanvas } = require('../js/glyph-canvas');
 const fontManager = require('../js/font-manager').default;
-const {
-    flushPendingCloudSaveMutations
-} = require('../js/filesystem-plugins/plugins/cloud-plugin-support');
+const { flushPendingEdits } = require('../js/pending-edits');
 
 function createDeferred() {
     let resolve;
@@ -178,7 +176,7 @@ describe('PM-429: flushPendingKeyboardPreviewCommit awaits _activeDragCommitProm
         ).not.toHaveBeenCalled();
     });
 
-    test('flushPendingCloudSaveMutations waits for in-flight drag commit via flushPendingKeyboardPreviewCommit', async () => {
+    test('flushPendingEdits waits for in-flight drag commit via flushPendingKeyboardPreviewCommit', async () => {
         const dragCommit = createDeferred();
         const editor = Object.create(OutlineEditor.prototype);
         editor._activeDragCommitPromise = dragCommit.promise;
@@ -198,7 +196,7 @@ describe('PM-429: flushPendingKeyboardPreviewCommit awaits _activeDragCommitProm
                 outlineEditor: editor
             };
             let settled = false;
-            const p = flushPendingCloudSaveMutations().then(() => {
+            const p = flushPendingEdits().then(() => {
                 settled = true;
             });
             await flushMicrotasks();

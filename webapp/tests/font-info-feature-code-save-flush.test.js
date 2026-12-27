@@ -16,10 +16,6 @@ jest.mock('../js/loading-cursor', () => {
     };
 });
 
-jest.mock('../js/filesystem-plugins/plugins/cloud-plugin-support', () => ({
-    flushPendingCloudSaveMutations: jest.fn(async () => {})
-}));
-
 /** A minimal jQuery stand-in so save-button.ts initializes cleanly. */
 function jqueryStub() {
     const chain = new Proxy(function () {}, {

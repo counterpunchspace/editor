@@ -457,6 +457,69 @@ describe('Save As to the cloud: finalize is the commit point', () => {
         expect(plugin.getAssetPendingSyncCount(SAVED)).toBe(0);
     });
 
+    describe('edits still pending when the font is read for the upload', () => {
+        let previousCanvas;
+        beforeEach(() => {
+            previousCanvas = window.glyphCanvas;
+        });
+        afterEach(() => {
+            window.glyphCanvas = previousCanvas;
+        });
+
+        /**
+         * A kerning value typed last. Its glyphs load first, so its commit
+         * takes a moment.
+         */
+        function typeKerning() {
+            let pending = true;
+            window.glyphCanvas = {
+                flushLiveKerningPreview: () => {
+                    if (!pending) return undefined;
+                    pending = false;
+                    return new Promise((resolve) =>
+                        setTimeout(resolve, 20)
+                    ).then(() => {
+                        json.masters[0].kerning['A:V'] = -77;
+                        bridge.recordChange(
+                            ['masters', 0, 'kerning'],
+                            'A:V',
+                            -50,
+                            -77
+                        );
+                    });
+                }
+            };
+        }
+
+        test('Save As uploads a kerning value typed just before', async () => {
+            openCloudFont(false);
+            const session = newSession();
+            jest.spyOn(plugin, '_attachLiveSession').mockImplementation(
+                async () => {
+                    plugin._liveSession = session;
+                    plugin._writeKeptRows(session, SAVED);
+                }
+            );
+            typeKerning();
+
+            await expect(plugin.handleSaveAs('Copy')).resolves.toBe(true);
+
+            expect(openFromRooms(session.relayed).masters[0].kerning).toEqual({
+                'A:V': -77
+            });
+        });
+
+        test('a save waits until a kerning value typed just before is in the font', async () => {
+            openCloudFont(false);
+            typeKerning();
+            const engine = await plugin.waitForSaveReady();
+            expect(
+                JSON.parse(JSON.stringify(engine.getFontJsonSnapshot()))
+                    .masters[0].kerning
+            ).toEqual({ 'A:V': -77 });
+        });
+    });
+
     test('CT-48: Cancel during “Finalizing…” does not report a saved font as cancelled', async () => {
         openCloudFont(false);
         plugin._finalizePendingAsset.mockImplementation(async () => {
