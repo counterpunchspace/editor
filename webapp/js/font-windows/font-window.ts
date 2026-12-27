@@ -27,6 +27,7 @@ import {
     type FontWindowDialog
 } from './dialogs';
 import { holdLoadingScreen } from './loading-hold';
+import { reannounceWindow } from './window-registry';
 import { announcePendingOpens, type PendingOpen } from './pending-opens';
 import {
     FONT_FORMATS,
@@ -496,6 +497,8 @@ handover.addEventListener(
         if (!dirty) {
             markHandingOver();
             window.close();
+        } else {
+            reannounceWindow();
         }
     }
 );

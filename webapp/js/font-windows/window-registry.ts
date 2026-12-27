@@ -174,7 +174,10 @@ function prune(): void {
         }
     }
     for (const [name, win] of setAsideWindows) {
-        if (!isAlive(win, name)) setAsideWindows.delete(name);
+        if (!isAlive(win, name)) {
+            setAsideWindows.delete(name);
+            if (unlinked.delete(name)) changed = true;
+        }
     }
     if (changed) emitChange();
 }
@@ -255,7 +258,9 @@ function isChannelMessage(data: unknown): data is ChannelMessage {
 channel.onmessage = ({ data }) => {
     if (!isChannelMessage(data) || data.instance === api.instance) return;
     if (data.type === 'bye') {
-        unlinked.delete(data.name);
+        if (unlinked.get(data.name)?.instance === data.instance) {
+            unlinked.delete(data.name);
+        }
         setTimeout(prune, 300);
         emitChange();
         return;
@@ -422,6 +427,14 @@ export function fontWindows(): Window[] {
     return [...peers.entries()]
         .filter(([name]) => name.startsWith(FONT_WINDOW_PREFIX))
         .map(([, win]) => win);
+}
+
+/** Re-announce this window on the broadcast channel (e.g., after refusing a takeover). */
+export function reannounceWindow(): void {
+    channel.postMessage({
+        type: 'changed',
+        ...announcement()
+    } satisfies ChannelMessage);
 }
 
 /** Font windows that announced themselves but can't be reached from here. */
