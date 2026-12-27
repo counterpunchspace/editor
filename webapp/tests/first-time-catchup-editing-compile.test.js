@@ -137,14 +137,14 @@ describe('First-time glyph catch-up hydration triggers editing font recompile', 
     });
 
     test('change-bridge-init schedules an editing recompile when first-time hydrated helper is referenced by an in-subset composite', async () => {
-        let capturedReplaceCallback = null;
-        const setReplaceSpy = jest
+        let capturedCatchUpCallback = null;
+        const setCatchUpSpy = jest
             .spyOn(
                 PatchSyncEngine.prototype,
-                'setWorkerDocumentReplaceCallback'
+                'setCatchUpReconciliationCallback'
             )
             .mockImplementation(function (cb) {
-                capturedReplaceCallback = cb;
+                capturedCatchUpCallback = cb;
             });
         const scheduleReplaceSpy = jest
             .spyOn(fontCompilation, 'scheduleReplaceWorkerDocument')
@@ -224,7 +224,7 @@ describe('First-time glyph catch-up hydration triggers editing font recompile', 
                 })
             );
 
-            expect(typeof capturedReplaceCallback).toBe('function');
+            expect(typeof capturedCatchUpCallback).toBe('function');
             const bridge = window.patchSyncEngine;
             const helperDocId = bridge.documentIdForPath([
                 'glyphs',
@@ -234,40 +234,56 @@ describe('First-time glyph catch-up hydration triggers editing font recompile', 
                 'glyphs',
                 'unrelated'
             ]);
+            const makeEvent = (documentId, glyphName, firstTimeHydration) => ({
+                documentId,
+                kind: 'glyph',
+                update: new Uint8Array(0),
+                firstTimeHydration,
+                topology: {
+                    glyphAdded: firstTimeHydration ? [glyphName] : [],
+                    glyphRemoved: [],
+                    glyphOrderChanged: false,
+                    layoutKeysChanged: []
+                },
+                affectedGlyphNames: [glyphName],
+                pythonRebasePaths: [],
+                committedEntries: [],
+                fromCollaborator: false
+            });
 
             // 1. First-time hydration of an in-subset composite's helper MUST recompile.
-            capturedReplaceCallback(helperDocId, new Uint8Array(0), {
-                firstTimeHydration: true
-            });
+            capturedCatchUpCallback(
+                makeEvent(helperDocId, 'fuzz.unexp_helper', true)
+            );
             await new Promise((r) => setTimeout(r, 20));
             expect(bumpSparseTopologyVersion).toHaveBeenCalledTimes(1);
             expect(requestRecompileWithoutDataChange).toHaveBeenCalledTimes(1);
             expect(forceTrigger).toHaveBeenCalledTimes(1);
 
             // 2. First-time hydration of an unrelated off-subset glyph MUST NOT recompile.
-            capturedReplaceCallback(unrelatedDocId, new Uint8Array(0), {
-                firstTimeHydration: true
-            });
+            capturedCatchUpCallback(
+                makeEvent(unrelatedDocId, 'unrelated', true)
+            );
             await new Promise((r) => setTimeout(r, 20));
             expect(requestRecompileWithoutDataChange).toHaveBeenCalledTimes(1);
 
             // 3. First-time hydration while sparseHydrationState is 'hydrating' MUST NOT double-compile.
             mockFontManager.sparseHydrationState = { kind: 'hydrating' };
-            capturedReplaceCallback(helperDocId, new Uint8Array(0), {
-                firstTimeHydration: true
-            });
+            capturedCatchUpCallback(
+                makeEvent(helperDocId, 'fuzz.unexp_helper', true)
+            );
             await new Promise((r) => setTimeout(r, 20));
             expect(requestRecompileWithoutDataChange).toHaveBeenCalledTimes(1);
 
             // 4. Already-resident catch-up (firstTimeHydration: false) MUST NOT duplicate compile.
             mockFontManager.sparseHydrationState = { kind: 'idle' };
-            capturedReplaceCallback(helperDocId, new Uint8Array(0), {
-                firstTimeHydration: false
-            });
+            capturedCatchUpCallback(
+                makeEvent(helperDocId, 'fuzz.unexp_helper', false)
+            );
             await new Promise((r) => setTimeout(r, 20));
             expect(requestRecompileWithoutDataChange).toHaveBeenCalledTimes(1);
         } finally {
-            setReplaceSpy.mockRestore();
+            setCatchUpSpy.mockRestore();
             scheduleReplaceSpy.mockRestore();
             awaitReadySpy.mockRestore();
             window.fontManager = originalFontManager;

@@ -541,6 +541,29 @@ export type YjsWorkerCallback = (
     }
 ) => void;
 
+export type CatchUpReconciliationTopology = {
+    glyphAdded: string[];
+    glyphRemoved: string[];
+    glyphOrderChanged: boolean;
+    layoutKeysChanged: string[];
+};
+
+export type CatchUpReconciliationEvent = {
+    documentId: string;
+    kind: 'core' | 'layout' | 'glyph';
+    update: YjsUpdate;
+    firstTimeHydration: boolean;
+    topology: CatchUpReconciliationTopology;
+    affectedGlyphNames: string[];
+    pythonRebasePaths: string[];
+    committedEntries: ChangeLogEntry[];
+    fromCollaborator: boolean;
+};
+
+export type CatchUpReconciliationCallback = (
+    event: CatchUpReconciliationEvent
+) => void;
+
 export type CommittedChangeListener = (
     entries: ChangeLogEntry[],
     context: {
@@ -1679,6 +1702,8 @@ export class PatchSyncEngine {
           ) => void)
         | null = null;
     private _workerDocumentReplaceLazyState = false;
+    private _catchUpReconciliationCallback: CatchUpReconciliationCallback | null =
+        null;
     private _workerDocumentUnloadCallback:
         ((documentIds: string[]) => void) | null = null;
     /** Flag: suppress Y.Doc sync (during initFromJson) */
@@ -5523,12 +5548,14 @@ export class PatchSyncEngine {
             const describedBefore = hadGlyphDataBefore
                 ? this._readCatchUpDescription(documentId)
                 : null;
+            const modeledBefore = this._readModeledGlyphNamesAndOrder();
             const glyphNameBefore =
                 this._glyphNameById.get(glyphId) ??
                 (typeof glyphMapBefore.get('name') === 'string'
                     ? (glyphMapBefore.get('name') as string)
                     : null);
             let hasGlyphDataAfter = false;
+            let didMutateModel = false;
             this._pushApplyKind(ApplyKind.Remote);
             try {
                 applyUpdatesWithIntegrity(
@@ -5555,18 +5582,21 @@ export class PatchSyncEngine {
                         glyphNameBefore
                     );
                     this._emitAfterSync();
+                    didMutateModel = true;
                 }
             } finally {
                 this._popApplyKind();
             }
-            if (hadGlyphDataBefore && !hasGlyphDataAfter) {
-                this._notifyCatchUpDocumentApplied(
+            if ((hadGlyphDataBefore || didMutateModel) && !hasGlyphDataAfter) {
+                this._reconcileCatchUpDocument({
                     documentId,
-                    parts[0],
+                    update: parts[0],
                     describedBefore,
-                    glyphNameBefore,
-                    true
-                );
+                    fallbackGlyphName: glyphNameBefore,
+                    fallbackWhenEmptyDescribed: true,
+                    glyphOrderBefore: modeledBefore.glyphOrder,
+                    glyphNamesBefore: modeledBefore.glyphNames
+                });
             }
             return !hasGlyphDataAfter;
         }
@@ -5612,6 +5642,9 @@ export class PatchSyncEngine {
         }
         const describedBefore = updateAddsState
             ? this._readCatchUpDescription(documentId)
+            : null;
+        const modeledBefore = updateAddsState
+            ? this._readModeledGlyphNamesAndOrder()
             : null;
         this.beginDeferredAfterSync();
         let checkpointResult: { didChange: boolean };
@@ -5676,15 +5709,17 @@ export class PatchSyncEngine {
                 isGlyphDoc && wasResidentBefore && checkpointResult.didChange
                     ? (this._glyphNameById.get(
                           documentId.slice('glyph:'.length)
-                      ) ?? null)
-                    : null;
-            this._notifyCatchUpDocumentApplied(
+                      ) ?? glyphNameBefore)
+                    : glyphNameBefore;
+            this._reconcileCatchUpDocument({
                 documentId,
-                parts[0],
+                update: parts[0],
                 describedBefore,
-                touchedGlyphName,
-                false
-            );
+                fallbackGlyphName: touchedGlyphName,
+                fallbackWhenEmptyDescribed: false,
+                glyphOrderBefore: modeledBefore?.glyphOrder ?? null,
+                glyphNamesBefore: modeledBefore?.glyphNames ?? null
+            });
         }
         if (
             expectedRevision &&
@@ -5693,6 +5728,27 @@ export class PatchSyncEngine {
             return false;
         return true;
     }
+    private _readModeledGlyphNamesAndOrder(): {
+        glyphOrder: string[] | null;
+        glyphNames: Set<string>;
+    } {
+        const fontRecord = this._docView() as Record<string, unknown> | null;
+        const glyphOrder = Array.isArray(fontRecord?.glyphOrder)
+            ? fontRecord.glyphOrder.map(String)
+            : null;
+        const glyphNames = new Set<string>();
+        const glyphs = Array.isArray(fontRecord?.glyphs)
+            ? (fontRecord.glyphs as Array<{ name?: unknown }>)
+            : null;
+        if (glyphs) {
+            for (const g of glyphs) {
+                if (typeof g?.name === 'string' && g.name) {
+                    glyphNames.add(g.name);
+                }
+            }
+        }
+        return { glyphOrder, glyphNames };
+    }
     private _notifyCatchUpDocumentApplied(
         documentId: string,
         update: YjsUpdate,
@@ -5700,58 +5756,313 @@ export class PatchSyncEngine {
         fallbackGlyphName: string | null,
         fallbackWhenEmptyDescribed: boolean
     ): void {
-        if (
-            this._workerDocumentReplaceCallback &&
-            documentId !== FONT_DEPS_DOCUMENT_ID
-        ) {
-            const firstTimeHydration = describedBefore === null;
-            const deletedGlyphCatchUp =
-                documentId.startsWith('glyph:') &&
-                !this._glyphNameById.has(documentId.slice('glyph:'.length));
-            const replaceOpts = deletedGlyphCatchUp
-                ? { firstTimeHydration, deletedGlyphCatchUp: true }
-                : { firstTimeHydration };
-            if (this._workerDocumentReplaceLazyState) {
-                this._workerDocumentReplaceCallback(
-                    documentId,
-                    new Uint8Array(0),
-                    replaceOpts
-                );
-            } else {
-                // Live WS catch-up is often a delta vs the HTTP-hydrated SV.
-                // Worker replace seeds an empty Yrs doc, so it must receive a
-                // full encodeStateAsUpdate of the merged JS shard.
-                const workerState = this.encodeDocumentState(documentId);
-                if (workerState.length)
-                    this._workerDocumentReplaceCallback(
-                        documentId,
-                        workerState,
-                        replaceOpts
-                    );
+        this._reconcileCatchUpDocument({
+            documentId,
+            update,
+            describedBefore,
+            fallbackGlyphName,
+            fallbackWhenEmptyDescribed
+        });
+    }
+    private _reconcileCatchUpDocument(params: {
+        documentId: string;
+        update: YjsUpdate;
+        describedBefore: CatchUpDescription | null;
+        fallbackGlyphName: string | null;
+        fallbackWhenEmptyDescribed: boolean;
+        glyphOrderBefore?: string[] | null;
+        glyphNamesBefore?: ReadonlySet<string> | null;
+    }): CatchUpReconciliationEvent {
+        const {
+            documentId,
+            update,
+            describedBefore,
+            fallbackGlyphName,
+            fallbackWhenEmptyDescribed,
+            glyphOrderBefore,
+            glyphNamesBefore
+        } = params;
+        const kind: 'core' | 'layout' | 'glyph' =
+            documentId === FONT_CORE_DOCUMENT_ID
+                ? 'core'
+                : isLayoutDocumentId(documentId)
+                  ? 'layout'
+                  : 'glyph';
+        const firstTimeHydration = describedBefore === null;
+
+        // (a) Reconcile RustDoc + glyphOrder via the canonical projection helper.
+        const fontRecord = this._docView() as Record<string, unknown> | null;
+        if (fontRecord) {
+            if (
+                kind === 'layout' &&
+                this.roomLayout &&
+                !this._isLayoutDocumentModeledInFontJson(documentId)
+            ) {
+                const topKey = layoutTopLevelKey(documentId);
+                if (topKey) {
+                    this._syncTopLevelFontKeyFromYDoc(topKey);
+                }
+            }
+            const projectedOrder = this._projectLogicalTopLevelFromYDoc({
+                keys: [],
+                includeGlyphOrder: true
+            });
+            if (
+                projectedOrder.materializeGlyphOrder &&
+                projectedOrder.orderedGlyphNames &&
+                !isDeepEqual(
+                    fontRecord.glyphOrder,
+                    projectedOrder.orderedGlyphNames
+                )
+            ) {
+                fontRecord.glyphOrder = [...projectedOrder.orderedGlyphNames];
+            }
+            if (
+                projectedOrder.orderedGlyphNames &&
+                Array.isArray(fontRecord.glyphs) &&
+                fontRecord.glyphs.length > 1
+            ) {
+                const orderIdx = new Map<string, number>();
+                for (
+                    let i = 0;
+                    i < projectedOrder.orderedGlyphNames.length;
+                    i += 1
+                ) {
+                    orderIdx.set(projectedOrder.orderedGlyphNames[i]!, i);
+                }
+                let lastIdx = -1;
+                let outOfOrder = false;
+                for (const g of fontRecord.glyphs as Array<{
+                    name?: unknown;
+                }>) {
+                    const name = typeof g?.name === 'string' ? g.name : '';
+                    const idx = orderIdx.get(name);
+                    if (idx === undefined || idx <= lastIdx) {
+                        outOfOrder = true;
+                        break;
+                    }
+                    lastIdx = idx;
+                }
+                if (outOfOrder) {
+                    this._syncAllGlyphsFromYDoc(false, {
+                        preserveDormantExisting: true,
+                        preserveLiveExisting: true
+                    });
+                }
             }
         }
-        const described = describedBefore
-            ? this._emitCatchUpCommittedChange(
-                  documentId,
-                  update,
-                  describedBefore
-              )
-            : null;
-        if (described && described.length) {
+
+        const committedEntries = describedBefore
+            ? this._diffCatchUpCommittedEntries(documentId, describedBefore)
+            : [];
+        if (committedEntries.length > 0) {
             // Guard exactly what changed (glyph, core, or layout rooms).
             this._noteCollaboratorTouches(
-                described.flatMap(conflictTouchPathsForEntry),
-                described
+                committedEntries.flatMap(conflictTouchPathsForEntry),
+                committedEntries
             );
         } else if (
             fallbackGlyphName &&
-            (described === null || fallbackWhenEmptyDescribed)
+            (describedBefore === null || fallbackWhenEmptyDescribed)
         ) {
             // Whole-glyph fallback only when the change could not be described.
             this._noteCollaboratorTouches([
                 joinPathWithGlyphSeparator(['glyphs', fallbackGlyphName])
             ]);
         }
+
+        const modeledAfter = this._readModeledGlyphNamesAndOrder();
+        const glyphAddedSet = new Set<string>();
+        const glyphRemovedSet = new Set<string>();
+        const layoutKeysChangedSet = new Set<string>();
+        const affectedGlyphNamesSet = new Set<string>();
+        const pythonRebasePathsSet = new Set<string>();
+
+        let glyphOrderChanged = false;
+        if (
+            glyphOrderBefore !== undefined &&
+            glyphOrderBefore !== null &&
+            modeledAfter.glyphOrder !== null &&
+            !isDeepEqual(glyphOrderBefore, modeledAfter.glyphOrder)
+        ) {
+            glyphOrderChanged = true;
+            pythonRebasePathsSet.add('glyphOrder');
+        }
+
+        if (kind === 'glyph') {
+            const glyphId = glyphIdFromDocumentId(documentId);
+            const currentGlyphName = glyphId
+                ? (this._glyphNameById.get(glyphId) ?? null)
+                : null;
+            const beforeGlyphName =
+                describedBefore?.kind === 'glyph' &&
+                typeof describedBefore.snapshot.name === 'string' &&
+                describedBefore.snapshot.name
+                    ? describedBefore.snapshot.name
+                    : fallbackGlyphName;
+            if (!currentGlyphName) {
+                const removedName = beforeGlyphName ?? glyphId ?? documentId;
+                glyphRemovedSet.add(removedName);
+                if (beforeGlyphName) {
+                    affectedGlyphNamesSet.add(beforeGlyphName);
+                    pythonRebasePathsSet.add(
+                        joinPathWithGlyphSeparator(['glyphs', beforeGlyphName])
+                    );
+                }
+            } else {
+                affectedGlyphNamesSet.add(currentGlyphName);
+                pythonRebasePathsSet.add(
+                    joinPathWithGlyphSeparator(['glyphs', currentGlyphName])
+                );
+                if (firstTimeHydration) {
+                    glyphAddedSet.add(currentGlyphName);
+                }
+                if (beforeGlyphName && beforeGlyphName !== currentGlyphName) {
+                    glyphRemovedSet.add(beforeGlyphName);
+                    glyphAddedSet.add(currentGlyphName);
+                    affectedGlyphNamesSet.add(beforeGlyphName);
+                    pythonRebasePathsSet.add(
+                        joinPathWithGlyphSeparator(['glyphs', beforeGlyphName])
+                    );
+                }
+            }
+        } else if (kind === 'layout') {
+            const topKey = layoutTopLevelKey(documentId);
+            if (topKey) {
+                layoutKeysChangedSet.add(topKey);
+                pythonRebasePathsSet.add(topKey);
+                if (topKey === CORE_GLYPH_CATALOG_KEY) {
+                    pythonRebasePathsSet.add(CORE_CODEPOINT_INDEX_KEY);
+                }
+            }
+            if (glyphNamesBefore) {
+                for (const name of glyphNamesBefore) {
+                    if (!modeledAfter.glyphNames.has(name)) {
+                        glyphRemovedSet.add(name);
+                        affectedGlyphNamesSet.add(name);
+                        pythonRebasePathsSet.add(
+                            joinPathWithGlyphSeparator(['glyphs', name])
+                        );
+                    }
+                }
+                for (const name of modeledAfter.glyphNames) {
+                    if (!glyphNamesBefore.has(name)) {
+                        glyphAddedSet.add(name);
+                        affectedGlyphNamesSet.add(name);
+                        pythonRebasePathsSet.add(
+                            joinPathWithGlyphSeparator(['glyphs', name])
+                        );
+                    }
+                }
+            }
+        } else {
+            pythonRebasePathsSet.add('');
+            if (glyphNamesBefore) {
+                for (const name of glyphNamesBefore) {
+                    if (!modeledAfter.glyphNames.has(name)) {
+                        glyphRemovedSet.add(name);
+                        affectedGlyphNamesSet.add(name);
+                    }
+                }
+                for (const name of modeledAfter.glyphNames) {
+                    if (!glyphNamesBefore.has(name)) {
+                        glyphAddedSet.add(name);
+                        affectedGlyphNamesSet.add(name);
+                    }
+                }
+            }
+            for (const entry of committedEntries) {
+                const seg0 = getPathSegments(String(entry.path || ''))[0];
+                if (
+                    seg0 === 'features' ||
+                    seg0 === 'masters' ||
+                    seg0 === CORE_GLYPH_CATALOG_KEY
+                ) {
+                    layoutKeysChangedSet.add(seg0);
+                } else if (seg0 === 'glyphOrder') {
+                    glyphOrderChanged = true;
+                }
+            }
+        }
+
+        for (const entry of committedEntries) {
+            const path = String(entry.path || '');
+            if (path) pythonRebasePathsSet.add(path);
+        }
+
+        const pythonRebasePaths = [...pythonRebasePathsSet];
+        // (b) Unconditionally rebase any active Python execution baseline.
+        if (pythonRebasePaths.length > 0) {
+            this._rebaseActivePythonBaseline(pythonRebasePaths);
+        }
+
+        const fromCollaborator =
+            kind === 'glyph' &&
+            !window.windowRole?.isLinkedWindow?.() &&
+            committedEntries.length > 0;
+        const event: CatchUpReconciliationEvent = {
+            documentId,
+            kind,
+            update,
+            firstTimeHydration,
+            topology: {
+                glyphAdded: [...glyphAddedSet],
+                glyphRemoved: [...glyphRemovedSet],
+                glyphOrderChanged,
+                layoutKeysChanged: [...layoutKeysChangedSet]
+            },
+            affectedGlyphNames: [...affectedGlyphNamesSet],
+            pythonRebasePaths,
+            committedEntries,
+            fromCollaborator
+        };
+
+        // (c) Emit one CatchUpReconciliationEvent before notifying committed
+        // listeners so worker shard replacement is scheduled before refresh.
+        if (documentId !== FONT_DEPS_DOCUMENT_ID) {
+            if (this._catchUpReconciliationCallback) {
+                this._catchUpReconciliationCallback(event);
+            } else if (this._workerDocumentReplaceCallback) {
+                const deletedGlyphCatchUp =
+                    kind === 'glyph' &&
+                    !this._glyphNameById.has(documentId.slice('glyph:'.length));
+                const replaceOpts = deletedGlyphCatchUp
+                    ? { firstTimeHydration, deletedGlyphCatchUp: true }
+                    : { firstTimeHydration };
+                if (this._workerDocumentReplaceLazyState) {
+                    this._workerDocumentReplaceCallback(
+                        documentId,
+                        new Uint8Array(0),
+                        replaceOpts
+                    );
+                } else {
+                    // Live WS catch-up is often a delta vs the HTTP-hydrated SV.
+                    // Worker replace seeds an empty Yrs doc, so it must receive a
+                    // full encodeStateAsUpdate of the merged JS shard.
+                    const workerState = this.encodeDocumentState(documentId);
+                    if (workerState.length) {
+                        this._workerDocumentReplaceCallback(
+                            documentId,
+                            workerState,
+                            replaceOpts
+                        );
+                    }
+                }
+            }
+        }
+
+        if (committedEntries.length > 0) {
+            for (const cb of this._committedChangeListeners) {
+                cb(committedEntries, {
+                    origin: 'remote',
+                    update,
+                    documentId,
+                    ...(fromCollaborator ? { fromCollaborator } : {})
+                });
+            }
+        }
+
+        return event;
     }
     /**
      * What a catch-up may change, read before it applies: the glyph of a
@@ -5851,15 +6162,11 @@ export class PatchSyncEngine {
         return this._readCoreSnapshot(null, clone);
     }
     /**
-     * A catch-up is a checkpoint, not a packet, but for this window it is a
-     * collaborator’s edit like any other: it must reach the committed funnel
-     * so the canvas, the overview (with dependents) and the editing compile
-     * see it. The entries describe what the checkpoint changed here; they are
-     * not recorded in history.
+     * Diff a catch-up against its pre-apply snapshot to produce the synthetic
+     * committed-change entries describing what changed in this window.
      */
-    private _emitCatchUpCommittedChange(
+    private _diffCatchUpCommittedEntries(
         documentId: string,
-        update: YjsUpdate,
         before: CatchUpDescription
     ): ChangeLogEntry[] {
         let beforeRoot: Record<string, unknown>;
@@ -5883,7 +6190,7 @@ export class PatchSyncEngine {
         }
         const timestamp = Date.now();
         const historyItemId = `catch-up-${documentId}-${timestamp}`;
-        const entries = diffFontDataToPatchPairs(beforeRoot, afterRoot).flatMap(
+        return diffFontDataToPatchPairs(beforeRoot, afterRoot).flatMap(
             ({ forward, inverse }) => {
                 const path = forward.path;
                 if (
@@ -5929,24 +6236,6 @@ export class PatchSyncEngine {
                 ];
             }
         );
-        if (!entries.length) return entries;
-        // A glyph catch-up brings writes this window did not make. Like a
-        // live collaborator packet, its drawings are cascade sources: a
-        // composite stored by a concurrent writer from an older view of
-        // them must be recomposed. Only in the window that caught up: a
-        // linked window gets the main window's relay, and the main window's
-        // recomposition, not one from its own view.
-        const fromCollaborator =
-            before.kind === 'glyph' && !window.windowRole?.isLinkedWindow?.();
-        for (const cb of this._committedChangeListeners) {
-            cb(entries, {
-                origin: 'remote',
-                update,
-                documentId,
-                ...(fromCollaborator ? { fromCollaborator } : {})
-            });
-        }
-        return entries;
     }
     /** True when the catalog says the glyph was deleted. */
     isDeletedGlyphDocument(documentId: string): boolean {
@@ -6564,14 +6853,20 @@ export class PatchSyncEngine {
      * refreshed, so seed lookup would miss a glyph the catalog already names.
      */
     refreshOwnedCatalogFromYDoc(): void {
-        if (this.roomLayout) {
-            this._syncTopLevelFontKeyFromYDoc(CORE_GLYPH_CATALOG_KEY);
-            return;
-        }
-        if (this.fontMap.get(CORE_GLYPH_CATALOG_KEY) === undefined) return;
+        const projected = this._projectLogicalTopLevelFromYDoc({
+            keys: this.roomLayout
+                ? [CORE_GLYPH_CATALOG_KEY]
+                : [CORE_GLYPH_CATALOG_KEY, CORE_CODEPOINT_INDEX_KEY],
+            includeGlyphOrder: false
+        });
+        if (!projected.presentKeys.has(CORE_GLYPH_CATALOG_KEY)) return;
         this._syncTopLevelFontKeyFromYDoc(CORE_GLYPH_CATALOG_KEY);
-        if (this.fontMap.get(CORE_CODEPOINT_INDEX_KEY) !== undefined)
+        if (
+            !this.roomLayout &&
+            projected.presentKeys.has(CORE_CODEPOINT_INDEX_KEY)
+        ) {
             this._syncTopLevelFontKeyFromYDoc(CORE_CODEPOINT_INDEX_KEY);
+        }
     }
     syncCloudOwnedProjection(
         owned: CloudOwnedFontData,
@@ -15292,9 +15587,12 @@ export class PatchSyncEngine {
         if (!this._docView()) return;
         this._invalidateFontJsonGlyphIndex();
         const fontRecord = this._docView() as Record<string, unknown>;
-        const nextTopLevelKeys = this._logicalTopLevelKeys();
-        for (const key of nextTopLevelKeys) {
+        const projected = this._projectLogicalTopLevelFromYDoc({
+            includeGlyphOrder: false
+        });
+        for (const key of projected.presentKeys) {
             if (key === 'glyphs' || key === 'glyphOrder') continue;
+            if (key === CORE_CODEPOINT_INDEX_KEY && this.roomLayout) continue;
             this._syncTopLevelFontKeyFromYDoc(key, {
                 skipGlyphMaterialization: true
             });
@@ -15302,7 +15600,7 @@ export class PatchSyncEngine {
         for (const key of Object.keys(fontRecord)) {
             if (key === 'glyphs' || key === 'glyphOrder') continue;
             if (key === CORE_CODEPOINT_INDEX_KEY && this.roomLayout) continue;
-            if (!nextTopLevelKeys.has(key)) {
+            if (!projected.presentKeys.has(key)) {
                 if (key === 'features' && isCollabTraceOn()) {
                     recordCollabTrace('features-sync-op', [], {
                         op: 'rehydrate-delete-features',
@@ -15313,7 +15611,7 @@ export class PatchSyncEngine {
                 delete fontRecord[key];
             }
         }
-        const rebasedKeys = [...nextTopLevelKeys].filter(
+        const rebasedKeys = [...projected.presentKeys].filter(
             (key) => key !== 'glyphs' && key !== 'glyphOrder'
         );
         if (rebasedKeys.length > 0) {
@@ -15337,7 +15635,6 @@ export class PatchSyncEngine {
                 docView,
                 paths
             );
-            return;
         }
         if (pythonBaseline.beforeRustDocHandle != null) {
             const beforeRoot = createRustDocRootView(
@@ -15513,38 +15810,149 @@ export class PatchSyncEngine {
         }
         return orderedGlyphNames;
     }
+    private _shouldMaterializeGlyphOrder(
+        projected?: Record<string, unknown> | null
+    ): boolean {
+        const liveFontRecord = this._docView() as Record<
+            string,
+            unknown
+        > | null;
+        return (
+            (projected != null && CORE_GLYPH_CATALOG_KEY in projected) ||
+            (liveFontRecord !== null &&
+                (CORE_GLYPH_CATALOG_KEY in liveFontRecord ||
+                    Array.isArray(liveFontRecord.glyphOrder))) ||
+            this.hasSparseWorkingSet()
+        );
+    }
+    /**
+     * Single canonical projection of logical top-level font keys from Y.Doc
+     * (assembling Room Layout 2 `features`, `glyphCatalog`, derived
+     * `codepointIndex`, `masters` + `kerning`/`kerning_rtl`, and canonical
+     * `glyphOrder`).
+     */
+    private _projectLogicalTopLevelFromYDoc(options?: {
+        keys?: Iterable<string>;
+        includeGlyphOrder?: boolean;
+        dropGlyphIds?: ReadonlySet<string>;
+    }): {
+        values: Record<string, unknown>;
+        presentKeys: Set<string>;
+        orderedGlyphNames?: string[];
+        materializeGlyphOrder: boolean;
+    } {
+        const requestedKeys = new Set<string>();
+        if (options?.keys !== undefined) {
+            for (const key of options.keys) {
+                if (key === 'glyphs' || key === 'glyphOrder') continue;
+                requestedKeys.add(key);
+            }
+            if (this.roomLayout && requestedKeys.has(CORE_GLYPH_CATALOG_KEY)) {
+                requestedKeys.add(CORE_CODEPOINT_INDEX_KEY);
+            }
+        } else {
+            for (const key of this._logicalTopLevelKeys()) {
+                if (key === 'glyphs' || key === 'glyphOrder') continue;
+                requestedKeys.add(key);
+            }
+        }
+        const values: Record<string, unknown> = {};
+        const presentKeys = new Set<string>();
+        if (requestedKeys.has(CORE_GLYPH_CATALOG_KEY)) {
+            const catalogValue = this._readTopLevelJsonFromY(
+                CORE_GLYPH_CATALOG_KEY
+            );
+            if (catalogValue !== undefined) {
+                values[CORE_GLYPH_CATALOG_KEY] = catalogValue;
+                presentKeys.add(CORE_GLYPH_CATALOG_KEY);
+            }
+        }
+        for (const key of requestedKeys) {
+            if (key === CORE_GLYPH_CATALOG_KEY) continue;
+            if (key === CORE_CODEPOINT_INDEX_KEY && this.roomLayout) {
+                const catalog = presentKeys.has(CORE_GLYPH_CATALOG_KEY)
+                    ? values[CORE_GLYPH_CATALOG_KEY]
+                    : this._readCatalogJson();
+                values[CORE_CODEPOINT_INDEX_KEY] = codepointIndexFromCatalog(
+                    catalog as Record<string, unknown>
+                );
+                presentKeys.add(CORE_CODEPOINT_INDEX_KEY);
+                continue;
+            }
+            const value = this._readTopLevelJsonFromY(key);
+            if (value !== undefined) {
+                values[key] = value;
+                presentKeys.add(key);
+            }
+        }
+        const materializeGlyphOrder = this._shouldMaterializeGlyphOrder(values);
+        let orderedGlyphNames: string[] | undefined;
+        if (options?.includeGlyphOrder) {
+            const liveFontRecord = this._docView() as Record<
+                string,
+                unknown
+            > | null;
+            const liveCatalog =
+                (presentKeys.has(CORE_GLYPH_CATALOG_KEY)
+                    ? catalogFromCoreJson(values)?.glyphCatalog
+                    : undefined) ??
+                (liveFontRecord
+                    ? catalogFromCoreJson(liveFontRecord)?.glyphCatalog
+                    : undefined);
+            orderedGlyphNames = this._orderedGlyphNamesFromYDoc(
+                liveCatalog,
+                options.dropGlyphIds
+            );
+            if (materializeGlyphOrder) {
+                values.glyphOrder = [...orderedGlyphNames];
+                presentKeys.add('glyphOrder');
+            }
+        }
+        return {
+            values,
+            presentKeys,
+            orderedGlyphNames,
+            materializeGlyphOrder
+        };
+    }
+    private _readCanonicalYDocFontSnapshot(options?: {
+        includeGlyphs?: boolean;
+        keys?: Iterable<string>;
+    }): Record<string, unknown> {
+        const includeGlyphs = options?.includeGlyphs !== false;
+        const explicitKeys =
+            options?.keys !== undefined ? [...options.keys] : undefined;
+        const includeGlyphOrder =
+            includeGlyphs ||
+            !explicitKeys ||
+            explicitKeys.includes('glyphOrder');
+        const projected = this._projectLogicalTopLevelFromYDoc({
+            keys: explicitKeys,
+            includeGlyphOrder
+        });
+        const snapshot: Record<string, unknown> = { ...projected.values };
+        if (includeGlyphs) {
+            const orderedGlyphNames =
+                projected.orderedGlyphNames ??
+                this._orderedGlyphNamesFromYDoc(
+                    catalogFromCoreJson(snapshot)?.glyphCatalog
+                );
+            const glyphs: Unsafe[] = [];
+            for (const glyphName of orderedGlyphNames) {
+                const glyphSnapshot =
+                    this._readNormalizedGlyphSnapshotFromYDoc(glyphName);
+                if (glyphSnapshot) glyphs.push(glyphSnapshot);
+            }
+            snapshot.glyphs = glyphs;
+        }
+        return snapshot;
+    }
     /** Build a canonical font JSON snapshot from the current Y.Doc state. */
     captureYDocFontJson(): Record<string, unknown> {
         return this._captureYDocFontJson();
     }
     private _captureYDocFontJson(): Record<string, unknown> {
-        const snapshot: Record<string, unknown> = {};
-        for (const key of this._logicalTopLevelKeys()) {
-            if (key === 'glyphs' || key === 'glyphOrder') continue;
-            const value = this._readTopLevelJsonFromY(key);
-            if (value !== undefined) snapshot[key] = value;
-        }
-        const liveCatalog = catalogFromCoreJson(snapshot)?.glyphCatalog;
-        const orderedGlyphNames = this._orderedGlyphNamesFromYDoc(liveCatalog);
-        const liveFontRecord = this._docView() as Record<
-            string,
-            unknown
-        > | null;
-        if (
-            CORE_GLYPH_CATALOG_KEY in snapshot ||
-            Array.isArray(liveFontRecord?.glyphOrder) ||
-            this.hasSparseWorkingSet()
-        ) {
-            snapshot.glyphOrder = [...orderedGlyphNames];
-        }
-        const glyphs: Unsafe[] = [];
-        for (const glyphName of orderedGlyphNames) {
-            const glyphSnapshot =
-                this._readNormalizedGlyphSnapshotFromYDoc(glyphName);
-            if (glyphSnapshot) glyphs.push(glyphSnapshot);
-        }
-        snapshot.glyphs = glyphs;
-        return snapshot;
+        return this._readCanonicalYDocFontSnapshot({ includeGlyphs: true });
     }
     private _assignJsonObjectInPlace(
         target: Record<string, unknown>,
@@ -15715,11 +16123,7 @@ export class PatchSyncEngine {
             liveCatalog,
             dropGlyphIds
         );
-        if (
-            CORE_GLYPH_CATALOG_KEY in fontRecord ||
-            Array.isArray(fontRecord.glyphOrder) ||
-            this.hasSparseWorkingSet()
-        ) {
+        if (this._shouldMaterializeGlyphOrder(fontRecord)) {
             fontRecord.glyphOrder = [...orderedGlyphNames];
         }
         const reconstructed: Array<{
@@ -16094,11 +16498,7 @@ export class PatchSyncEngine {
                         }
                     }
                     if (matches) {
-                        if (
-                            CORE_GLYPH_CATALOG_KEY in fontRecord ||
-                            Array.isArray(fontRecord.glyphOrder) ||
-                            this.hasSparseWorkingSet()
-                        ) {
+                        if (this._shouldMaterializeGlyphOrder(fontRecord)) {
                             fontRecord.glyphOrder = [...orderedGlyphNames];
                         }
                         return false;
@@ -16116,7 +16516,13 @@ export class PatchSyncEngine {
             return false;
         }
         const fontRecord = this._docView() as Record<string, unknown>;
-        const value = this._readTopLevelJsonFromY(key);
+        const projected = this._projectLogicalTopLevelFromYDoc({
+            keys: [key],
+            includeGlyphOrder: false
+        });
+        const value = projected.presentKeys.has(key)
+            ? projected.values[key]
+            : undefined;
         if (key === 'features' && isCollabTraceOn()) {
             recordCollabTrace('features-sync-op', [], {
                 op: 'sync-top-level-features',
@@ -16139,11 +16545,14 @@ export class PatchSyncEngine {
             return false;
         }
         fontRecord[key] = value;
-        if (key === CORE_GLYPH_CATALOG_KEY && this.roomLayout) {
+        if (
+            key === CORE_GLYPH_CATALOG_KEY &&
+            this.roomLayout &&
+            projected.presentKeys.has(CORE_CODEPOINT_INDEX_KEY)
+        ) {
             // The index is derived from the catalog under layout 2.
-            fontRecord[CORE_CODEPOINT_INDEX_KEY] = codepointIndexFromCatalog(
-                value as Record<string, unknown>
-            );
+            fontRecord[CORE_CODEPOINT_INDEX_KEY] =
+                projected.values[CORE_CODEPOINT_INDEX_KEY];
         }
         let catalogMutatedGlyphs = false;
         if (key === CORE_GLYPH_CATALOG_KEY) {
@@ -16325,135 +16734,51 @@ export class PatchSyncEngine {
     }
     /**
      * Check whether a loaded Room Layout 2 document (`features`, `catalog:*`,
-     * `kerning:*`) is already materialized in `_docView()`. Mirrors
-     * `_isGlyphModeledInFontJson` so no-op catch-ups and prehydrated opens
-     * never leave a layout shard populated in Y.Doc while missing/empty in
-     * the in-memory `RustDoc`.
+     * `kerning:*`) matches the canonical Y.Doc projection in `_docView()`.
      */
     private _isLayoutDocumentModeledInFontJson(documentId: string): boolean {
         const fontRecord = this._docView() as Record<string, unknown> | null;
-        if (!fontRecord) return false;
-        const kind = layoutDocumentKind(documentId);
-        if (kind === 'features') {
-            const doc = this._layoutDocs.get(FONT_FEATURES_DOCUMENT_ID);
-            const yFeatures = doc?.getMap(FEATURES_ROOT_KEY)?.get('features');
-            const modelFeatures = fontRecord.features as
-                Record<string, unknown> | null | undefined;
-            if (!modelFeatures || typeof modelFeatures !== 'object')
-                return false;
-            if (yFeatures instanceof Y.Map) {
-                const yOrder = yFeatures.get('featureOrder');
-                const yById = yFeatures.get('featuresById');
-                const yFeaturesArr = yFeatures.get('features');
-                const yHasFeatures =
-                    (yOrder instanceof Y.Array &&
-                        yOrder.length > 0 &&
-                        yById instanceof Y.Map &&
-                        yById.size > 0) ||
-                    (yFeaturesArr instanceof Y.Array &&
-                        yFeaturesArr.length > 0);
-                if (
-                    yHasFeatures &&
-                    (!Array.isArray(modelFeatures.features) ||
-                        modelFeatures.features.length === 0)
-                ) {
-                    return false;
-                }
-                const yClasses = yFeatures.get('classes');
-                if (yClasses instanceof Y.Map && yClasses.size > 0) {
-                    const mClasses = modelFeatures.classes;
-                    if (
-                        !mClasses ||
-                        typeof mClasses !== 'object' ||
-                        Object.keys(mClasses as object).length === 0
-                    ) {
-                        return false;
-                    }
-                }
-                const yPrefixes = yFeatures.get('prefixes');
-                if (yPrefixes instanceof Y.Map && yPrefixes.size > 0) {
-                    const mPrefixes = modelFeatures.prefixes;
-                    if (
-                        !mPrefixes ||
-                        typeof mPrefixes !== 'object' ||
-                        Object.keys(mPrefixes as object).length === 0
-                    ) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-        if (kind === 'catalog') {
-            const doc = this._layoutDocs.get(documentId);
-            const yCatalog = doc?.getMap(CATALOG_ROOT_KEY);
-            if (!yCatalog || yCatalog.size === 0) return true;
-            const modelCatalog = fontRecord[CORE_GLYPH_CATALOG_KEY];
-            if (
-                !modelCatalog ||
-                typeof modelCatalog !== 'object' ||
-                !(CORE_CODEPOINT_INDEX_KEY in fontRecord)
-            ) {
+        if (!fontRecord || !this.roomLayout) return false;
+        const topKey = layoutTopLevelKey(documentId);
+        if (!topKey) return true;
+        const projected = this._projectLogicalTopLevelFromYDoc({
+            keys: [topKey],
+            includeGlyphOrder: false
+        });
+        for (const key of projected.presentKeys) {
+            if (!isDeepEqual(fontRecord[key], projected.values[key])) {
                 return false;
             }
-            return Object.keys(modelCatalog as object).length > 0;
-        }
-        if (kind === 'kerning') {
-            const doc = this._layoutDocs.get(documentId);
-            const yKerning = doc?.getMap(KERNING_ROOT_KEY);
-            if (!yKerning || yKerning.size === 0) return true;
-            const masters = fontRecord.masters;
-            if (!Array.isArray(masters) || masters.length === 0) return false;
-            const liveStationIds = new Set<string>();
-            let anyStationHasKerning = false;
-            for (const station of masters as Array<Record<string, unknown>>) {
-                if (!station || typeof station !== 'object') continue;
-                const id = typeof station.id === 'string' ? station.id : '';
-                if (id) liveStationIds.add(id);
-                const l = station.kerning;
-                const r = station.kerning_rtl;
-                if (
-                    !l ||
-                    typeof l !== 'object' ||
-                    !r ||
-                    typeof r !== 'object'
-                ) {
-                    return false;
-                }
-                if (
-                    !anyStationHasKerning &&
-                    (Object.keys(l as object).length > 0 ||
-                        Object.keys(r as object).length > 0)
-                ) {
-                    anyStationHasKerning = true;
-                }
-            }
-            if (anyStationHasKerning) return true;
-            let hasPairForLiveStation = false;
-            yKerning.forEach((_value, key) => {
-                if (hasPairForLiveStation) return;
-                const parsed = parseKerningKey(key);
-                if (parsed && liveStationIds.has(parsed.masterId)) {
-                    hasPairForLiveStation = true;
-                }
-            });
-            return !hasPairForLiveStation;
         }
         return true;
     }
     /**
      * Verify every loaded Room Layout 2 document (`features`, `catalog:*`,
-     * `kerning:*`) is reflected in `_docView()`, re-syncing only drifted
-     * top-level keys.
+     * `kerning:*`) matches the canonical Y.Doc projection in `_docView()`,
+     * re-syncing only drifted top-level keys.
      */
     private _ensureLayoutDocsModeledInFontJson(): boolean {
-        if (!this._docView() || !this.roomLayout) return false;
-        const driftedKeys = new Set<string>();
+        const fontRecord = this._docView() as Record<string, unknown> | null;
+        if (!fontRecord || !this.roomLayout) return false;
+        const topKeys = new Set<string>();
         for (const documentId of this._layoutDocs.keys()) {
             if (!isLayoutDocumentId(documentId)) continue;
-            if (!this._isLayoutDocumentModeledInFontJson(documentId)) {
-                const topKey = layoutTopLevelKey(documentId);
-                if (topKey) driftedKeys.add(topKey);
+            const topKey = layoutTopLevelKey(documentId);
+            if (topKey) topKeys.add(topKey);
+        }
+        if (topKeys.size === 0) return false;
+        const projected = this._projectLogicalTopLevelFromYDoc({
+            keys: topKeys,
+            includeGlyphOrder: false
+        });
+        const driftedKeys = new Set<string>();
+        for (const key of projected.presentKeys) {
+            if (!isDeepEqual(fontRecord[key], projected.values[key])) {
+                driftedKeys.add(
+                    key === CORE_CODEPOINT_INDEX_KEY
+                        ? CORE_GLYPH_CATALOG_KEY
+                        : key
+                );
             }
         }
         if (driftedKeys.size === 0) return false;
@@ -16829,6 +17154,11 @@ export class PatchSyncEngine {
         this._workerDocumentReplaceLazyState = Boolean(
             cb && options?.lazyState
         );
+    }
+    setCatchUpReconciliationCallback(
+        cb: CatchUpReconciliationCallback | null
+    ): void {
+        this._catchUpReconciliationCallback = cb;
     }
     setWorkerDocumentUnloadCallback(
         cb: ((documentIds: string[]) => void) | null

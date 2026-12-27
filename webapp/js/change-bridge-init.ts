@@ -3721,128 +3721,145 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // order: every packet is forwarded as it comes. Every packet carries
     // entries (the engine describes one without entries of its own as its
     // whole document), so none is held back.
-    const pendingReplacedGlyphDocIds = new Set<string>();
-    const pendingFirstTimeHydratedGlyphDocIds = new Set<string>();
-    let pendingDeletedGlyphCatchUp = false;
-    let replacedGlyphOverviewRefreshScheduled = false;
-    bridge.setWorkerDocumentReplaceCallback(
-        (documentId, state, replaceOptions) => {
-            // Keep JS-side fused preview staging in lockstep with Rust's
-            // replaceYdocDocuments rebuild, which clears PREVIEW_OVERLAY.
-            window.fontManager?.clearPendingFusedPreviewOverlay?.();
-            // Read the document when the replace runs, not now: updates forwarded
-            // in between must not be overwritten by this older snapshot.
-            const readCurrent = () => bridge.encodeDocumentState(documentId);
-            fontCompilation.scheduleReplaceWorkerDocument(
+    const scheduleWorkerDocumentReplace = (
+        documentId: string,
+        state: Uint8Array
+    ) => {
+        // Keep JS-side fused preview staging in lockstep with Rust's
+        // replaceYdocDocuments rebuild, which clears PREVIEW_OVERLAY.
+        window.fontManager?.clearPendingFusedPreviewOverlay?.();
+        // Read the document when the replace runs, not now: updates forwarded
+        // in between must not be overwritten by this older snapshot.
+        const readCurrent = () => bridge.encodeDocumentState(documentId);
+        fontCompilation.scheduleReplaceWorkerDocument(
+            documentId,
+            state,
+            readCurrent
+        );
+        if (fullFontCompilation.hasSeededWorkerDocuments()) {
+            fullFontCompilation.scheduleReplaceWorkerDocument(
                 documentId,
-                state,
+                state.length ? state.slice() : new Uint8Array(0),
                 readCurrent
             );
-            if (fullFontCompilation.hasSeededWorkerDocuments()) {
-                fullFontCompilation.scheduleReplaceWorkerDocument(
-                    documentId,
-                    state.length ? state.slice() : new Uint8Array(0),
-                    readCurrent
-                );
+        }
+    };
+    bridge.setWorkerDocumentReplaceCallback(scheduleWorkerDocumentReplace, {
+        lazyState: true
+    });
+    const pendingCatchUp = {
+        overviewGlyphNames: new Set<string>(),
+        firstTimeGlyphNames: new Set<string>(),
+        glyphRemoved: false,
+        glyphOrderChanged: false,
+        layoutKeysRequireRecompile: false,
+        scheduled: false
+    };
+    const resetPendingCatchUp = () => {
+        pendingCatchUp.overviewGlyphNames.clear();
+        pendingCatchUp.firstTimeGlyphNames.clear();
+        pendingCatchUp.glyphRemoved = false;
+        pendingCatchUp.glyphOrderChanged = false;
+        pendingCatchUp.layoutKeysRequireRecompile = false;
+        pendingCatchUp.scheduled = false;
+    };
+    bridge.setCatchUpReconciliationCallback((event) => {
+        scheduleWorkerDocumentReplace(event.documentId, new Uint8Array(0));
+        if (
+            typeof fontCompilation.awaitWorkerDocumentReadyForCompile !==
+            'function'
+        ) {
+            return;
+        }
+        if (event.kind === 'glyph') {
+            for (const name of event.affectedGlyphNames) {
+                if (name) pendingCatchUp.overviewGlyphNames.add(name);
             }
-            // PM-69 / CT-3 / CT-11: First-time glyph catch-up hydration and
-            // out-of-order glyph deletion catch-ups (where `font-core`
-            // `glyphOrder` removed the glyph before the shard deletion landed)
-            // can skip `_emitCatchUpCommittedChange`. Once the worker replace
-            // completes, refresh overview tiles and recompile the editing font
-            // so the compiled TTF never retains a deleted glyph or stale
-            // composite.
-            if (
-                documentId.startsWith('glyph:') &&
-                typeof fontCompilation.awaitWorkerDocumentReadyForCompile ===
-                    'function'
-            ) {
-                pendingReplacedGlyphDocIds.add(documentId);
-                if (replaceOptions?.firstTimeHydration) {
-                    pendingFirstTimeHydratedGlyphDocIds.add(documentId);
+            const glyphName = bridge.glyphNameForId?.(
+                event.documentId.slice('glyph:'.length)
+            );
+            if (glyphName) pendingCatchUp.overviewGlyphNames.add(glyphName);
+            if (event.firstTimeHydration) {
+                for (const name of event.affectedGlyphNames) {
+                    if (name) pendingCatchUp.firstTimeGlyphNames.add(name);
                 }
-                if (replaceOptions?.deletedGlyphCatchUp) {
-                    pendingDeletedGlyphCatchUp = true;
-                }
-                if (!replacedGlyphOverviewRefreshScheduled) {
-                    replacedGlyphOverviewRefreshScheduled = true;
-                    void fontCompilation
-                        .awaitWorkerDocumentReadyForCompile()
-                        .then(() => {
-                            replacedGlyphOverviewRefreshScheduled = false;
-                            if (window.patchSyncEngine !== bridge) {
-                                pendingReplacedGlyphDocIds.clear();
-                                pendingFirstTimeHydratedGlyphDocIds.clear();
-                                pendingDeletedGlyphCatchUp = false;
-                                return;
-                            }
-                            const docIds = [...pendingReplacedGlyphDocIds];
-                            pendingReplacedGlyphDocIds.clear();
-                            const firstTimeDocIds = [
-                                ...pendingFirstTimeHydratedGlyphDocIds
-                            ];
-                            pendingFirstTimeHydratedGlyphDocIds.clear();
-                            const hadDeletedGlyphCatchUp =
-                                pendingDeletedGlyphCatchUp;
-                            pendingDeletedGlyphCatchUp = false;
-                            const glyphNames: string[] = [];
-                            for (const id of docIds) {
-                                const glyphName = bridge.glyphNameForId?.(
-                                    id.slice('glyph:'.length)
-                                );
-                                if (glyphName) glyphNames.push(glyphName);
-                            }
-                            if (glyphNames.length > 0) {
-                                void refreshGlyphOverviewFromGlyphNames(
-                                    glyphNames,
-                                    { fallbackToFullRender: false }
-                                );
-                            }
-                            const firstTimeGlyphNames: string[] = [];
-                            for (const id of firstTimeDocIds) {
-                                const glyphName = bridge.glyphNameForId?.(
-                                    id.slice('glyph:'.length)
-                                );
-                                if (glyphName)
-                                    firstTimeGlyphNames.push(glyphName);
-                            }
-                            const needsRecompile =
-                                hadDeletedGlyphCatchUp ||
-                                (firstTimeGlyphNames.length > 0 &&
-                                    firstTimeHydratedGlyphsAffectEditingSubset(
-                                        firstTimeGlyphNames
-                                    ));
-                            if (
-                                needsRecompile &&
-                                window.fontManager?.currentFont &&
-                                window.fontManager.sparseHydrationState
-                                    ?.kind !== 'hydrating'
-                            ) {
-                                window.fontManager.bumpSparseTopologyVersion?.();
-                                enqueueCommittedChangeRefresh(() =>
-                                    requestCommittedEditingFontCompile(
-                                        CATCH_UP_COMPILE_SOURCE,
-                                        null,
-                                        {
-                                            triggerNow: true,
-                                            skipDeferredFull: true,
-                                            waitForCompletion: true
-                                        }
-                                    )
-                                ).catch(logRefreshFailure);
-                            }
-                        })
-                        .catch(() => {
-                            replacedGlyphOverviewRefreshScheduled = false;
-                            pendingReplacedGlyphDocIds.clear();
-                            pendingFirstTimeHydratedGlyphDocIds.clear();
-                            pendingDeletedGlyphCatchUp = false;
-                        });
-                }
+                if (glyphName)
+                    pendingCatchUp.firstTimeGlyphNames.add(glyphName);
             }
-        },
-        { lazyState: true }
-    );
+        }
+        if (event.topology.glyphRemoved.length > 0) {
+            pendingCatchUp.glyphRemoved = true;
+        }
+        if (event.topology.glyphOrderChanged) {
+            pendingCatchUp.glyphOrderChanged = true;
+        }
+        if (
+            event.topology.layoutKeysChanged.includes('features') ||
+            event.topology.layoutKeysChanged.includes('masters')
+        ) {
+            pendingCatchUp.layoutKeysRequireRecompile = true;
+        }
+        const needsFollowUp =
+            pendingCatchUp.overviewGlyphNames.size > 0 ||
+            pendingCatchUp.glyphRemoved ||
+            pendingCatchUp.glyphOrderChanged ||
+            pendingCatchUp.layoutKeysRequireRecompile;
+        if (!needsFollowUp || pendingCatchUp.scheduled) return;
+        pendingCatchUp.scheduled = true;
+        void fontCompilation
+            .awaitWorkerDocumentReadyForCompile()
+            .then(() => {
+                if (window.patchSyncEngine !== bridge) {
+                    resetPendingCatchUp();
+                    return;
+                }
+                const overviewGlyphNames = [
+                    ...pendingCatchUp.overviewGlyphNames
+                ];
+                const firstTimeGlyphNames = [
+                    ...pendingCatchUp.firstTimeGlyphNames
+                ];
+                const needsRecompile =
+                    pendingCatchUp.glyphRemoved ||
+                    pendingCatchUp.glyphOrderChanged ||
+                    pendingCatchUp.layoutKeysRequireRecompile ||
+                    (firstTimeGlyphNames.length > 0 &&
+                        firstTimeHydratedGlyphsAffectEditingSubset(
+                            firstTimeGlyphNames
+                        ));
+                resetPendingCatchUp();
+                return enqueueCommittedChangeRefresh(async () => {
+                    if (window.patchSyncEngine !== bridge) return;
+                    if (overviewGlyphNames.length > 0) {
+                        void refreshGlyphOverviewFromGlyphNames(
+                            overviewGlyphNames,
+                            { fallbackToFullRender: false }
+                        );
+                    }
+                    if (
+                        needsRecompile &&
+                        window.fontManager?.currentFont &&
+                        window.fontManager.sparseHydrationState?.kind !==
+                            'hydrating'
+                    ) {
+                        window.fontManager.bumpSparseTopologyVersion?.();
+                        await requestCommittedEditingFontCompile(
+                            CATCH_UP_COMPILE_SOURCE,
+                            null,
+                            {
+                                triggerNow: true,
+                                skipDeferredFull: true,
+                                waitForCompletion: true
+                            }
+                        );
+                    }
+                });
+            })
+            .catch((error) => {
+                resetPendingCatchUp();
+                logRefreshFailure(error);
+            });
+    });
     bridge.setWorkerDocumentUnloadCallback((documentIds) => {
         if (!documentIds.length) return;
         (window as any).fontManager?.invalidateSparseHydrationCoverage?.();
