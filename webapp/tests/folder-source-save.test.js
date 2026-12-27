@@ -1026,6 +1026,173 @@ describe('saves that meet other changes', () => {
         }
     });
 
+    describe('PM-19: a reload that meets an edit', () => {
+        let compile;
+        let cacheUpdate;
+
+        beforeEach(() => {
+            compile = jest
+                .spyOn(fontManager, 'compileEditingFont')
+                .mockResolvedValue(undefined);
+            cacheUpdate = jest
+                .spyOn(fontManager, 'awaitWorkerCacheUpdate')
+                .mockResolvedValue(undefined);
+        });
+
+        afterEach(() => {
+            compile.mockRestore();
+            cacheUpdate.mockRestore();
+        });
+
+        const STAMP = {
+            compileChangeSource: 'sidebearing-drag',
+            compileEditType: 'sidebearing'
+        };
+
+        /** `editWidth`, recorded by the engine as an edit in the editor is. */
+        function recordedEdit(font, name) {
+            const { id, width } = font.babelfontData.glyphs.find(
+                (g) => g.name === name
+            ).layers[0];
+            const edited = editWidth(font, name, 10);
+            const bridge = window.patchSyncEngine;
+            bridge.beginTransaction('Width', null, STAMP);
+            bridge.recordChange(
+                ['glyphs', name, 'layers', id],
+                'width',
+                width,
+                edited
+            );
+            bridge.endTransaction();
+            return edited;
+        }
+
+        /** A single-file font on a bridge, whose file now has 2000 units. */
+        async function openChangedFile() {
+            const opened = await openSingleFile();
+            const { font, files, file } = opened;
+            const bridge = new ChangeBridge('reload-meets-edit');
+            bridge.initFromJson(font.babelfontData);
+            font.babelfontData = bridge.getDocView();
+            window.patchSyncEngine = bridge;
+            files.set(
+                file,
+                new TextEncoder().encode(
+                    textOf(files, file).replace(/"upm": ?1000/, '"upm":2000')
+                )
+            );
+            return { ...opened, bridge };
+        }
+
+        const upm = () => window.patchSyncEngine.getFontJsonSnapshot().upm;
+
+        async function until(condition) {
+            for (let i = 0; i < 100 && !condition(); i++)
+                await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+
+        /** Run `action` while the changed source is being read. */
+        function whileReading(action) {
+            const read = fontManager.loadBabelfontJsonFromSource;
+            jest.spyOn(
+                fontManager,
+                'loadBabelfontJsonFromSource'
+            ).mockImplementationOnce(async (...args) => {
+                const json = await read.apply(fontManager, args);
+                action();
+                return json;
+            });
+        }
+
+        afterEach(() => {
+            fontManager.loadBabelfontJsonFromSource.mockRestore?.();
+        });
+
+        test('runs once the edit is committed, not while it is open', async () => {
+            const { file, bridge } = await openChangedFile();
+            const read = jest.spyOn(fontManager, 'loadBabelfontJsonFromSource');
+            bridge.beginTransaction('Drag', null, STAMP);
+            await fontManager.handleExternalSourceChanges([file]);
+            await new Promise((resolve) => setTimeout(resolve, 700));
+            expect(upm()).toBe(1000);
+            // The source is not read again and again during a long drag.
+            expect(read).toHaveBeenCalledTimes(1);
+
+            bridge.endTransaction();
+            await until(() => upm() === 2000);
+            expect(upm()).toBe(2000);
+        });
+
+        test.each([
+            ['keeps the edit', false],
+            ['takes the disk version', true]
+        ])('asks about the edit first: %s', async (_name, takeDisk) => {
+            const { font, file, written } = await openChangedFile();
+            showProceedDialog.mockResolvedValue(takeDisk);
+            let edited;
+            whileReading(() => (edited = recordedEdit(font, 'A')));
+            await fontManager.handleExternalSourceChanges([file]);
+            expect(showProceedDialog).not.toHaveBeenCalled();
+            expect(upm()).toBe(1000);
+            expect(font.hasUnsavedChanges).toBe(true);
+
+            await until(() => showProceedDialog.mock.calls.length > 0);
+            await until(() => fontManager.externalReloadState.kind === 'idle');
+            expect(showProceedDialog).toHaveBeenCalledTimes(1);
+            expect(upm()).toBe(takeDisk ? 2000 : 1000);
+            expect(font.hasUnsavedChanges).toBe(!takeDisk);
+            if (!takeDisk) {
+                await font.save();
+                expect(showProceedDialog).toHaveBeenCalledTimes(1);
+                expect(written).toHaveLength(1);
+                expect(
+                    font.babelfontData.glyphs.find((g) => g.name === 'A')
+                        .layers[0].width
+                ).toBe(edited);
+            }
+        });
+
+        test('a changed glyph file does not replace an edit made while it loads', async () => {
+            const { font, files, root } = await openPackage();
+            const bridge = new ChangeBridge('glyph-reload-meets-edit');
+            bridge.initFromJson(font.babelfontData);
+            font.babelfontData = bridge.getDocView();
+            window.patchSyncEngine = bridge;
+            const file = `${root}/glyphs/A_.glyph`;
+            files.set(
+                file,
+                new TextEncoder().encode(
+                    textOf(files, file).replace(
+                        /width = (\d+);/,
+                        (_m, w) => `width = ${+w + 7};`
+                    )
+                )
+            );
+            showProceedDialog.mockResolvedValue(false);
+            let edited;
+            const hydrate = jest
+                .spyOn(fontManager, 'ensureLocalGlyphsHydrated')
+                .mockImplementationOnce(async () => {
+                    edited = recordedEdit(font, 'A');
+                });
+            try {
+                await fontManager.handleExternalSourceChanges([file]);
+                await until(() => showProceedDialog.mock.calls.length > 0);
+                await until(
+                    () => fontManager.externalReloadState.kind === 'idle'
+                );
+            } finally {
+                hydrate.mockRestore();
+            }
+            expect(
+                font.babelfontData.glyphs.find((g) => g.name === 'A').layers[0]
+                    .width
+            ).toBe(edited);
+            expect(showProceedDialog).toHaveBeenCalledTimes(1);
+            expect(font.folderSaveTracker.isGlyphDirty('A')).toBe(true);
+        });
+    });
+
     test('PM-16: a failed deletion does not block the next saves', async () => {
         const { font, files, root, plugin } = await openPackage();
         for (const name of ['zz1', 'zz2']) {

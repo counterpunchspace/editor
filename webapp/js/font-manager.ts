@@ -1633,6 +1633,8 @@ class FontManager {
         generation: 0,
         retryTimer: null
     };
+    /** Changed files whose reload met an edit; `retryTimer` tries them again. */
+    private _retryPaths = new Set<string>();
     pendingBabelfontJsonSyncAfterDrag: boolean;
     workerCacheUpdatePromise: Promise<void> | null = null;
     /**
@@ -1669,6 +1671,7 @@ class FontManager {
         return this._externalReloadState.kind === 'reloading-whole-source';
     }
     private resetExternalReloadState(): void {
+        this._retryPaths.clear();
         if (this._externalReloadState.retryTimer !== null) {
             clearTimeout(this._externalReloadState.retryTimer);
         }
@@ -3156,14 +3159,46 @@ class FontManager {
         }
         const kept = await this.reloadWholeSourceUnlessKeepingLocal(
             font,
+            changedPaths,
             isSupersededSession
         );
         // The next save replaces the file without asking again.
         if (kept && diskHash) font.sourceFileHash = diskHash;
     }
+    /**
+     * Handle `paths` again once no edit is open: their reload met an edit, and
+     * the font now may have unsaved changes to ask about.
+     */
+    private retryExternalSourceChanges(
+        paths: string[],
+        isSupersededSession: () => boolean
+    ): void {
+        for (const path of paths) this._retryPaths.add(path);
+        if (this._externalReloadState.retryTimer !== null)
+            clearTimeout(this._externalReloadState.retryTimer);
+        const retryTimer = setTimeout(() => {
+            this._externalReloadState = {
+                ...this._externalReloadState,
+                retryTimer: null
+            };
+            if (!isSupersededSession() && window.patchSyncEngine?.txDepth) {
+                this.retryExternalSourceChanges([], isSupersededSession);
+                return;
+            }
+            const waiting = [...this._retryPaths];
+            this._retryPaths.clear();
+            if (isSupersededSession()) return;
+            void this.handleExternalSourceChanges(waiting);
+        }, 250);
+        this._externalReloadState = {
+            ...this._externalReloadState,
+            retryTimer
+        };
+    }
     /** Resolves true when the user keeps their changes over the source's. */
     private async reloadWholeSourceUnlessKeepingLocal(
         font: OpenedFont,
+        changedPaths: string[],
         isSupersededSession: () => boolean = this.createSessionFence()
     ): Promise<boolean> {
         if (isSupersededSession()) return false;
@@ -3180,7 +3215,11 @@ class FontManager {
             if (isSupersededSession()) return false;
             if (!shouldReload) return true;
         }
-        await this.reloadCurrentFontFromSource({ preserveUiState: true });
+        const reloaded = await this.reloadCurrentFontFromSource({
+            preserveUiState: true
+        });
+        if (!reloaded && !isSupersededSession())
+            this.retryExternalSourceChanges(changedPaths, isSupersededSession);
         return false;
     }
     private async applyFolderSourceChanges(
@@ -3234,6 +3273,7 @@ class FontManager {
         if (isSupersededSession()) return;
         const kept = await this.reloadWholeSourceUnlessKeepingLocal(
             font,
+            changedPaths,
             isSupersededSession
         );
         if (!kept) return;
@@ -3368,6 +3408,8 @@ class FontManager {
             }
             glyphs = loaded.glyphs;
         }
+        // An edit from here on is not covered by the question below.
+        const { changeVersion } = font;
         const locallyEdited = glyphs
             .map((glyph) => glyph.name)
             .filter((name) => font.folderSaveTracker.isGlyphDirty(name));
@@ -3397,39 +3439,20 @@ class FontManager {
         await this.ensureLocalGlyphsHydrated(glyphs.map((g) => g.name));
         if (isSupersededSession()) return true;
         const wasClean = !font.hasUnsavedChanges;
-        const result = bridge.applyExternalGlyphReload(
-            canonicalizeImportedGlyphs(glyphs, stations) as unknown as Array<
-                Record<string, unknown>
-            >
-        );
-        if (result.status === 'stale') {
-            // Mid-transaction or sync: try again shortly, fenced by both
-            // session and external-reload generation.
-            const reloadGeneration = this._externalReloadState.generation;
-            if (this._externalReloadState.retryTimer !== null) {
-                clearTimeout(this._externalReloadState.retryTimer);
-            }
-            const retryPaths = changed.map(({ path }) =>
-                joinSourcePath(sourceRoot, path)
+        const result =
+            font.changeVersion === changeVersion
+                ? bridge.applyExternalGlyphReload(
+                      canonicalizeImportedGlyphs(
+                          glyphs,
+                          stations
+                      ) as unknown as Array<Record<string, unknown>>
+                  )
+                : null;
+        if (!result || result.status === 'stale') {
+            this.retryExternalSourceChanges(
+                changed.map(({ path }) => joinSourcePath(sourceRoot, path)),
+                isSupersededSession
             );
-            const timer = setTimeout(() => {
-                if (this._externalReloadState.retryTimer === timer) {
-                    this._externalReloadState = {
-                        ...this._externalReloadState,
-                        retryTimer: null
-                    };
-                }
-                if (
-                    !isSupersededSession() &&
-                    this._externalReloadState.generation === reloadGeneration
-                ) {
-                    void this.handleExternalSourceChanges(retryPaths);
-                }
-            }, 250);
-            this._externalReloadState = {
-                ...this._externalReloadState,
-                retryTimer: timer
-            };
             return true;
         }
         for (const { path, bytes } of changed) state.record(path, bytes);
@@ -3463,6 +3486,7 @@ class FontManager {
         const bridge = window.patchSyncEngine;
         const reloadGeneration = this._externalReloadState.generation;
         const prevReloadState = this._externalReloadState;
+        const { changeVersion } = previousOpenedFont;
         const enteredFromProcessing =
             prevReloadState.kind === 'processing-changes';
         this._externalReloadState = {
@@ -3491,6 +3515,9 @@ class FontManager {
                 snapshot
             );
             if (isSupersededSession()) return false;
+            // An edit made while the source was read must not be replaced.
+            if (previousOpenedFont.changeVersion !== changeVersion)
+                return false;
             const canonicalImport = canonicalizeImportedFontJson(babelfontJson);
             this.recordFullFontCrossing();
             let reloadedFont = previousOpenedFont;

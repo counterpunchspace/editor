@@ -64,6 +64,8 @@ Before a save, an export, an update reload, a move into another window and the �
 
 A save compares a file on this computer with what Counterpunch last read or wrote there. If another app changed the file since, it asks before it overwrites the file; Cancel leaves the file and the unsaved changes as they are. If a folder save fails part way, the next save writes only what is still missing. A file that is already gone counts as deleted.
 
+A reload from disk never replaces an edit made while the file was being read, and doesn’t run in the middle of one. It waits until the edit is committed, then starts again from the file and asks whether to keep the unsaved change or take the version on disk.
+
 An action that replaces the open font (a new font, a tour) goes on only if the font was saved or the user chose to discard the changes. A save that failed or was cancelled stops it.
 
 Save in a linked window (Window → Open In New Window) saves through the font's main window, which holds the file, a folder source's layout and the access to them; the linked window is clean afterwards only if the main window's save succeeded. While the main window can't be reached, the linked window saves as it would on its own.
