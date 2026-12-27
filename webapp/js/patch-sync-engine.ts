@@ -1672,7 +1672,10 @@ export class PatchSyncEngine {
         | ((
               documentId: string,
               state: YjsUpdate,
-              options?: { firstTimeHydration?: boolean }
+              options?: {
+                  firstTimeHydration?: boolean;
+                  deletedGlyphCatchUp?: boolean;
+              }
           ) => void)
         | null = null;
     private _workerDocumentReplaceLazyState = false;
@@ -5702,11 +5705,17 @@ export class PatchSyncEngine {
             documentId !== FONT_DEPS_DOCUMENT_ID
         ) {
             const firstTimeHydration = describedBefore === null;
+            const deletedGlyphCatchUp =
+                documentId.startsWith('glyph:') &&
+                !this._glyphNameById.has(documentId.slice('glyph:'.length));
+            const replaceOpts = deletedGlyphCatchUp
+                ? { firstTimeHydration, deletedGlyphCatchUp: true }
+                : { firstTimeHydration };
             if (this._workerDocumentReplaceLazyState) {
                 this._workerDocumentReplaceCallback(
                     documentId,
                     new Uint8Array(0),
-                    { firstTimeHydration }
+                    replaceOpts
                 );
             } else {
                 // Live WS catch-up is often a delta vs the HTTP-hydrated SV.
@@ -5717,7 +5726,7 @@ export class PatchSyncEngine {
                     this._workerDocumentReplaceCallback(
                         documentId,
                         workerState,
-                        { firstTimeHydration }
+                        replaceOpts
                     );
             }
         }
@@ -16808,7 +16817,10 @@ export class PatchSyncEngine {
             | ((
                   documentId: string,
                   state: YjsUpdate,
-                  options?: { firstTimeHydration?: boolean }
+                  options?: {
+                      firstTimeHydration?: boolean;
+                      deletedGlyphCatchUp?: boolean;
+                  }
               ) => void)
             | null,
         options?: { lazyState?: boolean }

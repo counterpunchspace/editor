@@ -3723,6 +3723,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // whole document), so none is held back.
     const pendingReplacedGlyphDocIds = new Set<string>();
     const pendingFirstTimeHydratedGlyphDocIds = new Set<string>();
+    let pendingDeletedGlyphCatchUp = false;
     let replacedGlyphOverviewRefreshScheduled = false;
     bridge.setWorkerDocumentReplaceCallback(
         (documentId, state, replaceOptions) => {
@@ -3744,14 +3745,13 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                     readCurrent
                 );
             }
-            // PM-69: First-time glyph catch-up hydration (e.g. a newly added
-            // component target such as an unexported helper) skips
-            // `_emitCatchUpCommittedChange` because `describedBefore === null`.
-            // Once the worker replace completes, invalidate overview tiles for the
-            // replaced glyph(s) and their transitive component dependents, AND
-            // recompile the editing font when any newly hydrated glyph (or a
-            // transitive composite dependent) is in the active editing subset so
-            // composites compiled before the helper hydrated never stay stale.
+            // PM-69 / CT-3 / CT-11: First-time glyph catch-up hydration and
+            // out-of-order glyph deletion catch-ups (where `font-core`
+            // `glyphOrder` removed the glyph before the shard deletion landed)
+            // can skip `_emitCatchUpCommittedChange`. Once the worker replace
+            // completes, refresh overview tiles and recompile the editing font
+            // so the compiled TTF never retains a deleted glyph or stale
+            // composite.
             if (
                 documentId.startsWith('glyph:') &&
                 typeof fontCompilation.awaitWorkerDocumentReadyForCompile ===
@@ -3760,6 +3760,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 pendingReplacedGlyphDocIds.add(documentId);
                 if (replaceOptions?.firstTimeHydration) {
                     pendingFirstTimeHydratedGlyphDocIds.add(documentId);
+                }
+                if (replaceOptions?.deletedGlyphCatchUp) {
+                    pendingDeletedGlyphCatchUp = true;
                 }
                 if (!replacedGlyphOverviewRefreshScheduled) {
                     replacedGlyphOverviewRefreshScheduled = true;
@@ -3770,6 +3773,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                             if (window.patchSyncEngine !== bridge) {
                                 pendingReplacedGlyphDocIds.clear();
                                 pendingFirstTimeHydratedGlyphDocIds.clear();
+                                pendingDeletedGlyphCatchUp = false;
                                 return;
                             }
                             const docIds = [...pendingReplacedGlyphDocIds];
@@ -3778,6 +3782,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                                 ...pendingFirstTimeHydratedGlyphDocIds
                             ];
                             pendingFirstTimeHydratedGlyphDocIds.clear();
+                            const hadDeletedGlyphCatchUp =
+                                pendingDeletedGlyphCatchUp;
+                            pendingDeletedGlyphCatchUp = false;
                             const glyphNames: string[] = [];
                             for (const id of docIds) {
                                 const glyphName = bridge.glyphNameForId?.(
@@ -3799,14 +3806,17 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                                 if (glyphName)
                                     firstTimeGlyphNames.push(glyphName);
                             }
+                            const needsRecompile =
+                                hadDeletedGlyphCatchUp ||
+                                (firstTimeGlyphNames.length > 0 &&
+                                    firstTimeHydratedGlyphsAffectEditingSubset(
+                                        firstTimeGlyphNames
+                                    ));
                             if (
-                                firstTimeGlyphNames.length > 0 &&
+                                needsRecompile &&
                                 window.fontManager?.currentFont &&
                                 window.fontManager.sparseHydrationState
-                                    ?.kind !== 'hydrating' &&
-                                firstTimeHydratedGlyphsAffectEditingSubset(
-                                    firstTimeGlyphNames
-                                )
+                                    ?.kind !== 'hydrating'
                             ) {
                                 window.fontManager.bumpSparseTopologyVersion?.();
                                 enqueueCommittedChangeRefresh(() =>
@@ -3826,6 +3836,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                             replacedGlyphOverviewRefreshScheduled = false;
                             pendingReplacedGlyphDocIds.clear();
                             pendingFirstTimeHydratedGlyphDocIds.clear();
+                            pendingDeletedGlyphCatchUp = false;
                         });
                 }
             }
