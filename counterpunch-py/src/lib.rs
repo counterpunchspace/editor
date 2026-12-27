@@ -11,7 +11,7 @@ use counterpunch_core::compile::{
 };
 use counterpunch_core::preflight::analyze_opentype_code;
 use counterpunch_core::recomposition::is_component_automatic;
-use counterpunch_core::shaping::shape_ttf_bytes;
+use counterpunch_core::shaping::{shape_ttf_bytes, shape_ttf_bytes_ex};
 use counterpunch_core::{CoreError, FontHandle, FontOpenOptions, SessionArena};
 use indexmap::IndexMap;
 use pyo3::exceptions::{PyKeyError, PyPermissionError, PyRuntimeError, PyValueError};
@@ -83,6 +83,13 @@ macro_rules! arena_pyfn {
 }
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
+
+#[pyfunction]
+#[pyo3(signature = (family_name=None, upm=1000, automatics=true))]
+fn create_new_font(family_name: Option<&str>, upm: u16, automatics: bool) -> u32 {
+    let opts = FontOpenOptions::live_editable(automatics);
+    lock_arena().create_new_font(family_name, upm, opts).0
+}
 
 #[pyfunction]
 fn open_path(path: &str, automatics: bool, read_only: bool) -> PyResult<u32> {
@@ -314,18 +321,26 @@ fn compile_font<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (ttf_bytes, text, variations=None, features=None))]
+#[pyo3(signature = (ttf_bytes, text, variations=None, features=None, direction=None, script=None, language=None))]
 fn shape_ttf(
     ttf_bytes: &[u8],
     text: &str,
     variations: Option<Vec<(String, f32)>>,
     features: Option<Vec<String>>,
+    direction: Option<&str>,
+    script: Option<&str>,
+    language: Option<&str>,
 ) -> PyResult<String> {
     let vars_owned = variations.unwrap_or_default();
     let var_refs: Vec<(&str, f32)> = vars_owned.iter().map(|(t, v)| (t.as_str(), *v)).collect();
     let feats_owned = features.unwrap_or_default();
     let feat_refs: Vec<&str> = feats_owned.iter().map(String::as_str).collect();
-    let shaped = shape_ttf_bytes(ttf_bytes, text, &var_refs, &feat_refs).map_err(map_err)?;
+    let shaped = if direction.is_some() || script.is_some() || language.is_some() {
+        shape_ttf_bytes_ex(ttf_bytes, text, &var_refs, &feat_refs, direction, script, language)
+            .map_err(map_err)?
+    } else {
+        shape_ttf_bytes(ttf_bytes, text, &var_refs, &feat_refs).map_err(map_err)?
+    };
     serde_json::to_string(&shaped).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
@@ -340,6 +355,9 @@ fn font_summary_json(handle: u32) -> PyResult<String> {
     Ok(serde_json::json!({
         "upm": layer.upm(),
         "version": layer.version(),
+        "note": layer.note(),
+        "date": layer.date().to_rfc3339(),
+        "custom_ot_values": layer.custom_ot_values(),
         "glyph_order": layer.glyph_order(),
         "axes": layer.axes(),
         "stations": layer.stations(),
@@ -353,7 +371,547 @@ fn font_summary_json(handle: u32) -> PyResult<String> {
     .to_string())
 }
 
-arena_pyfn!(fn set_font_name(handle: u32, field: &str, lang: &str, value: String) -> ());
+#[pyfunction]
+#[pyo3(signature = (handle, field, lang, value=None))]
+fn set_font_name(handle: u32, field: &str, lang: &str, value: Option<String>) -> PyResult<()> {
+    lock_arena()
+        .set_font_name(FontHandle(handle), field, lang, value)
+        .map_err(map_err)
+}
+
+arena_pyfn!(fn set_upm(handle: u32, upm: u16) -> ());
+arena_pyfn!(fn set_version(handle: u32, major: u16, minor: u16) -> ());
+arena_pyfn!(fn set_note(handle: u32, note: Option<String>) -> ());
+arena_pyfn!(fn set_date(handle: u32, iso_date: &str) -> ());
+
+#[pyfunction]
+#[pyo3(signature = (handle, key, value_json=None))]
+fn set_custom_ot_value(handle: u32, key: &str, value_json: Option<&str>) -> PyResult<()> {
+    let parsed = match value_json {
+        Some(raw) => Some(
+            serde_json::from_str::<serde_json::Value>(raw)
+                .map_err(|e| PyValueError::new_err(format!("Invalid JSON: {e}")))?,
+        ),
+        None => None,
+    };
+    lock_arena()
+        .set_custom_ot_value(FontHandle(handle), key, parsed)
+        .map_err(map_err)
+}
+
+arena_pyfn!(fn remove_axis(handle: u32, tag_or_id: &str) -> ());
+
+#[pyfunction]
+fn reorder_axes(handle: u32, tags_or_ids: Vec<String>) -> PyResult<()> {
+    lock_arena()
+        .reorder_axes(FontHandle(handle), &tags_or_ids)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, tag_or_id, name_json=None, tag=None, min=None, default=None, max=None, hidden=None, map_json=None))]
+#[allow(clippy::too_many_arguments)]
+fn update_axis(
+    handle: u32,
+    tag_or_id: &str,
+    name_json: Option<&str>,
+    tag: Option<String>,
+    min: Option<f64>,
+    default: Option<f64>,
+    max: Option<f64>,
+    hidden: Option<bool>,
+    map_json: Option<&str>,
+) -> PyResult<()> {
+    let name = match name_json {
+        Some(raw) => Some(
+            serde_json::from_str::<babelfont::I18NDictionary>(raw)
+                .map_err(|e| PyValueError::new_err(format!("Invalid name JSON: {e}")))?,
+        ),
+        None => None,
+    };
+    let map = match map_json {
+        Some("null") => Some(None),
+        Some(raw) => Some(Some(
+            serde_json::from_str::<Vec<(f64, f64)>>(raw)
+                .map_err(|e| PyValueError::new_err(format!("Invalid map JSON: {e}")))?,
+        )),
+        None => None,
+    };
+    let update = counterpunch_core::model_ops::AxisUpdate {
+        name,
+        tag,
+        min,
+        default,
+        max,
+        hidden,
+        map,
+    };
+    lock_arena()
+        .update_axis(FontHandle(handle), tag_or_id, update)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, station_id, lang, value=None))]
+fn set_station_name(
+    handle: u32,
+    station_id: &str,
+    lang: &str,
+    value: Option<String>,
+) -> PyResult<()> {
+    lock_arena()
+        .set_station_name(FontHandle(handle), station_id, lang, value)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+fn set_station_location(
+    handle: u32,
+    station_id: &str,
+    location: Vec<(String, f64)>,
+) -> PyResult<()> {
+    lock_arena()
+        .set_station_location(FontHandle(handle), station_id, &location)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+fn reorder_stations(handle: u32, station_ids: Vec<String>) -> PyResult<()> {
+    lock_arena()
+        .reorder_stations(FontHandle(handle), &station_ids)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, name_json, location, linked_style=None, requested_id=None))]
+fn add_instance(
+    handle: u32,
+    name_json: &str,
+    location: Vec<(String, f64)>,
+    linked_style: Option<String>,
+    requested_id: Option<String>,
+) -> PyResult<String> {
+    let name: babelfont::I18NDictionary = serde_json::from_str(name_json)
+        .map_err(|e| PyValueError::new_err(format!("Invalid name JSON: {e}")))?;
+    lock_arena()
+        .add_instance(FontHandle(handle), name, &location, linked_style, requested_id)
+        .map_err(map_err)
+}
+
+arena_pyfn!(fn remove_instance(handle: u32, instance_id: &str) -> ());
+
+#[pyfunction]
+fn reorder_instances(handle: u32, instance_ids: Vec<String>) -> PyResult<()> {
+    lock_arena()
+        .reorder_instances(FontHandle(handle), &instance_ids)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, instance_id, name_json=None, location=None, linked_style_json=None))]
+fn update_instance(
+    handle: u32,
+    instance_id: &str,
+    name_json: Option<&str>,
+    location: Option<Vec<(String, f64)>>,
+    linked_style_json: Option<&str>,
+) -> PyResult<()> {
+    let name = match name_json {
+        Some(raw) => Some(
+            serde_json::from_str::<babelfont::I18NDictionary>(raw)
+                .map_err(|e| PyValueError::new_err(format!("Invalid name JSON: {e}")))?,
+        ),
+        None => None,
+    };
+    let linked_style = match linked_style_json {
+        Some("null") => Some(None),
+        Some(raw) => Some(Some(
+            serde_json::from_str::<String>(raw)
+                .map_err(|e| PyValueError::new_err(format!("Invalid linked_style JSON: {e}")))?,
+        )),
+        None => None,
+    };
+    lock_arena()
+        .update_instance(
+            FontHandle(handle),
+            instance_id,
+            name,
+            location.as_deref(),
+            linked_style,
+        )
+        .map_err(map_err)
+}
+
+arena_pyfn!(fn counterpunch_manages_features(handle: u32) -> bool);
+arena_pyfn!(fn set_counterpunch_manages_features(handle: u32, enabled: bool) -> ());
+arena_pyfn!(fn set_feature_class(handle: u32, name: &str, code: String, automatic: bool) -> ());
+arena_pyfn!(fn remove_feature_class(handle: u32, name: &str) -> ());
+arena_pyfn!(fn rename_feature_class(handle: u32, old_name: &str, new_name: &str) -> ());
+arena_pyfn!(fn set_feature_prefix(handle: u32, name: &str, code: String, automatic: bool) -> ());
+arena_pyfn!(fn remove_feature_prefix(handle: u32, name: &str) -> ());
+arena_pyfn!(fn rename_feature_prefix(handle: u32, old_name: &str, new_name: &str) -> ());
+
+#[pyfunction]
+#[pyo3(signature = (handle, tag, code, automatic=false, index=None))]
+fn add_feature(
+    handle: u32,
+    tag: &str,
+    code: String,
+    automatic: bool,
+    index: Option<usize>,
+) -> PyResult<usize> {
+    lock_arena()
+        .add_feature(FontHandle(handle), tag, code, automatic, index)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, index, tag=None, code=None, automatic=None))]
+fn set_feature(
+    handle: u32,
+    index: usize,
+    tag: Option<String>,
+    code: Option<String>,
+    automatic: Option<bool>,
+) -> PyResult<()> {
+    lock_arena()
+        .set_feature(FontHandle(handle), index, tag, code, automatic)
+        .map_err(map_err)
+}
+
+arena_pyfn!(fn remove_feature(handle: u32, index: usize) -> ());
+
+#[pyfunction]
+fn reorder_features(handle: u32, indices: Vec<usize>) -> PyResult<()> {
+    lock_arena()
+        .reorder_features(FontHandle(handle), &indices)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, station_id, first, second, rtl=false))]
+fn resolve_kerning_pair(
+    handle: u32,
+    station_id: &str,
+    first: &str,
+    second: &str,
+    rtl: bool,
+) -> PyResult<Option<f64>> {
+    lock_arena()
+        .resolve_kerning_pair(FontHandle(handle), station_id, first, second, rtl)
+        .map_err(map_err)
+}
+
+arena_pyfn!(fn delete_kerning_group(handle: u32, is_first: bool, group_name: &str) -> usize);
+
+#[pyfunction]
+#[pyo3(signature = (handle, mode="fill-missing", hints_json=None))]
+fn plan_automatic_kerning_groups(
+    handle: u32,
+    mode: &str,
+    hints_json: Option<&str>,
+) -> PyResult<String> {
+    let parsed_mode = match mode {
+        "replace-all" => counterpunch_core::kerning_groups::KerningGroupAutoMode::ReplaceAll,
+        _ => counterpunch_core::kerning_groups::KerningGroupAutoMode::FillMissing,
+    };
+    let hints: std::collections::HashMap<
+        SmolStr,
+        counterpunch_core::kerning_groups::SkillKerningGroupHint,
+    > = match hints_json {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| PyValueError::new_err(format!("Invalid hints JSON: {e}")))?,
+        None => Default::default(),
+    };
+    let empty_skip = std::collections::HashSet::new();
+    let plan = lock_arena()
+        .plan_automatic_kerning_groups(
+            FontHandle(handle),
+            &hints,
+            parsed_mode,
+            &empty_skip,
+            None,
+            None,
+        )
+        .map_err(map_err)?;
+    serde_json::to_string(&plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, mode="fill-missing", hints_json=None, enable_managed=true))]
+fn apply_automatic_kerning_groups(
+    handle: u32,
+    mode: &str,
+    hints_json: Option<&str>,
+    enable_managed: bool,
+) -> PyResult<String> {
+    let parsed_mode = match mode {
+        "replace-all" => counterpunch_core::kerning_groups::KerningGroupAutoMode::ReplaceAll,
+        _ => counterpunch_core::kerning_groups::KerningGroupAutoMode::FillMissing,
+    };
+    let hints: std::collections::HashMap<
+        SmolStr,
+        counterpunch_core::kerning_groups::SkillKerningGroupHint,
+    > = match hints_json {
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| PyValueError::new_err(format!("Invalid hints JSON: {e}")))?,
+        None => Default::default(),
+    };
+    let empty_skip = std::collections::HashSet::new();
+    let plan = lock_arena()
+        .apply_automatic_kerning_groups(
+            FontHandle(handle),
+            &hints,
+            parsed_mode,
+            &empty_skip,
+            None,
+            None,
+            enable_managed,
+        )
+        .map_err(map_err)?;
+    serde_json::to_string(&plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, glyph_name, category=None, exported=None, production_name_json=None))]
+fn set_glyph_metadata(
+    handle: u32,
+    glyph_name: &str,
+    category: Option<&str>,
+    exported: Option<bool>,
+    production_name_json: Option<&str>,
+) -> PyResult<()> {
+    let parsed_cat = category.map(parse_category);
+    let parsed_pn = match production_name_json {
+        Some("null") => Some(None),
+        Some(raw) => Some(Some(
+            serde_json::from_str::<String>(raw)
+                .map_err(|e| PyValueError::new_err(format!("Invalid production_name JSON: {e}")))?,
+        )),
+        None => None,
+    };
+    lock_arena()
+        .set_glyph_metadata(FontHandle(handle), glyph_name, parsed_cat, exported, parsed_pn)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, glyph_name, is_left, key=None))]
+fn set_glyph_metrics_key(
+    handle: u32,
+    glyph_name: &str,
+    is_left: bool,
+    key: Option<String>,
+) -> PyResult<()> {
+    lock_arena()
+        .set_glyph_metrics_key(FontHandle(handle), glyph_name, is_left, key)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, glyph_name, drawing_id, is_left, key=None))]
+fn set_drawing_metrics_key(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    is_left: bool,
+    key: Option<String>,
+) -> PyResult<()> {
+    lock_arena()
+        .set_drawing_metrics_key(FontHandle(handle), glyph_name, drawing_id, is_left, key)
+        .map_err(map_err)
+}
+
+arena_pyfn!(fn resolve_drawing_metrics_key(handle: u32, glyph_name: &str, drawing_id: &str, is_left: bool) -> Option<f64>);
+
+#[pyfunction]
+#[pyo3(signature = (handle, station_id, guide_index, x=None, y=None, angle=None, name_json=None, color_json=None))]
+#[allow(clippy::too_many_arguments)]
+fn update_station_guide(
+    handle: u32,
+    station_id: &str,
+    guide_index: usize,
+    x: Option<f64>,
+    y: Option<f64>,
+    angle: Option<f64>,
+    name_json: Option<&str>,
+    color_json: Option<&str>,
+) -> PyResult<()> {
+    let name = match name_json {
+        Some("null") => Some(None),
+        Some(raw) => Some(Some(
+            serde_json::from_str::<String>(raw)
+                .map_err(|e| PyValueError::new_err(format!("Invalid name JSON: {e}")))?,
+        )),
+        None => None,
+    };
+    let color = match color_json {
+        Some("null") => Some(None),
+        Some(raw) => Some(Some(
+            serde_json::from_str::<serde_json::Value>(raw)
+                .map_err(|e| PyValueError::new_err(format!("Invalid color JSON: {e}")))?,
+        )),
+        None => None,
+    };
+    lock_arena()
+        .update_station_guide(FontHandle(handle), station_id, guide_index, x, y, angle, name, color)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, glyph_name, drawing_id, guide_index, x=None, y=None, angle=None, name_json=None, color_json=None))]
+#[allow(clippy::too_many_arguments)]
+fn update_drawing_guide(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    guide_index: usize,
+    x: Option<f64>,
+    y: Option<f64>,
+    angle: Option<f64>,
+    name_json: Option<&str>,
+    color_json: Option<&str>,
+) -> PyResult<()> {
+    let name = match name_json {
+        Some("null") => Some(None),
+        Some(raw) => Some(Some(
+            serde_json::from_str::<String>(raw)
+                .map_err(|e| PyValueError::new_err(format!("Invalid name JSON: {e}")))?,
+        )),
+        None => None,
+    };
+    let color = match color_json {
+        Some("null") => Some(None),
+        Some(raw) => Some(Some(
+            serde_json::from_str::<serde_json::Value>(raw)
+                .map_err(|e| PyValueError::new_err(format!("Invalid color JSON: {e}")))?,
+        )),
+        None => None,
+    };
+    lock_arena()
+        .update_drawing_guide(
+            FontHandle(handle),
+            glyph_name,
+            drawing_id,
+            guide_index,
+            x,
+            y,
+            angle,
+            name,
+            color,
+        )
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, glyph_name, drawing_id, shape_index, anchor=None))]
+fn set_component_anchor(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    shape_index: usize,
+    anchor: Option<String>,
+) -> PyResult<()> {
+    lock_arena()
+        .set_component_anchor(FontHandle(handle), glyph_name, drawing_id, shape_index, anchor)
+        .map_err(map_err)
+}
+
+arena_pyfn!(fn set_path_closed(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, closed: bool) -> ());
+
+#[pyfunction]
+#[pyo3(signature = (handle, glyph_name, drawing_id, shape_index, node_index, nodetype=None, smooth=None))]
+fn set_node_attributes(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    shape_index: usize,
+    node_index: usize,
+    nodetype: Option<&str>,
+    smooth: Option<bool>,
+) -> PyResult<()> {
+    let parsed_nt = match nodetype {
+        Some(raw) => Some(parse_nodetype(raw)?),
+        None => None,
+    };
+    lock_arena()
+        .set_node_attributes(
+            FontHandle(handle),
+            glyph_name,
+            drawing_id,
+            shape_index,
+            node_index,
+            parsed_nt,
+            smooth,
+        )
+        .map_err(map_err)
+}
+
+arena_pyfn!(fn reverse_path(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize) -> ());
+arena_pyfn!(fn set_path_start_node(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, node_index: usize) -> ());
+
+#[pyfunction]
+fn transform_path(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    shape_index: usize,
+    affine: [f64; 6],
+) -> PyResult<()> {
+    lock_arena()
+        .transform_path(FontHandle(handle), glyph_name, drawing_id, shape_index, affine)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+fn transform_drawing(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    affine: [f64; 6],
+) -> PyResult<()> {
+    lock_arena()
+        .transform_drawing(FontHandle(handle), glyph_name, drawing_id, affine)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (handle, glyph_name, drawing_id, op_name, shape_indices=None))]
+fn apply_drawing_boolean(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    op_name: &str,
+    shape_indices: Option<Vec<usize>>,
+) -> PyResult<usize> {
+    lock_arena()
+        .apply_drawing_boolean(
+            FontHandle(handle),
+            glyph_name,
+            drawing_id,
+            op_name,
+            shape_indices.as_deref(),
+        )
+        .map_err(map_err)
+}
+
+#[pyfunction]
+fn interpolate_glyph_drawing(
+    handle: u32,
+    glyph_name: &str,
+    location: Vec<(String, f64)>,
+) -> PyResult<String> {
+    let layer = lock_arena()
+        .interpolate_glyph_drawing(FontHandle(handle), glyph_name, &location)
+        .map_err(map_err)?;
+    serde_json::to_string(&layer).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+arena_pyfn!(fn reinterpolate_drawing(handle: u32, glyph_name: &str, drawing_id: &str) -> ());
+arena_pyfn!(fn drawing_sidebearings_at_height(handle: u32, glyph_name: &str, drawing_id: &str, y: f64) -> Option<(f64, f64)>);
+arena_pyfn!(fn drawing_intersections_on_line(handle: u32, glyph_name: &str, drawing_id: &str, x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<(f64, f64)>);
+arena_pyfn!(fn incompatible_glyph_names(handle: u32) -> Vec<String>);
+arena_pyfn!(fn wrong_contour_direction_glyph_names(handle: u32) -> Vec<String>);
 
 #[pyfunction]
 fn get_plugin_setting(handle: u32, plugin_id: &str, setting_id: &str) -> PyResult<Option<String>> {
@@ -800,7 +1358,18 @@ fn apply_kerning_pair_cleanup(handle: u32) -> PyResult<String> {
     serde_json::to_string(&res).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-arena_pyfn!(fn set_station_metric(handle: u32, station_id: &str, metric_name: &str, value: i32) -> ());
+#[pyfunction]
+#[pyo3(signature = (handle, station_id, metric_name, value=None))]
+fn set_station_metric(
+    handle: u32,
+    station_id: &str,
+    metric_name: &str,
+    value: Option<i32>,
+) -> PyResult<()> {
+    lock_arena()
+        .set_station_metric(FontHandle(handle), station_id, metric_name, value)
+        .map_err(map_err)
+}
 
 #[pyfunction]
 fn add_station(handle: u32, request_json: &str) -> PyResult<String> {
@@ -949,6 +1518,7 @@ fn parse_cpk1_seed_response_py(
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(create_new_font, m)?)?;
     m.add_function(wrap_pyfunction!(open_path, m)?)?;
     m.add_function(wrap_pyfunction!(open_json, m)?)?;
     m.add_function(wrap_pyfunction!(open_cloud_document_set, m)?)?;
@@ -973,6 +1543,57 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(font_revision, m)?)?;
     m.add_function(wrap_pyfunction!(font_summary_json, m)?)?;
     m.add_function(wrap_pyfunction!(set_font_name, m)?)?;
+    m.add_function(wrap_pyfunction!(set_upm, m)?)?;
+    m.add_function(wrap_pyfunction!(set_version, m)?)?;
+    m.add_function(wrap_pyfunction!(set_note, m)?)?;
+    m.add_function(wrap_pyfunction!(set_date, m)?)?;
+    m.add_function(wrap_pyfunction!(set_custom_ot_value, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_axis, m)?)?;
+    m.add_function(wrap_pyfunction!(reorder_axes, m)?)?;
+    m.add_function(wrap_pyfunction!(update_axis, m)?)?;
+    m.add_function(wrap_pyfunction!(set_station_name, m)?)?;
+    m.add_function(wrap_pyfunction!(set_station_location, m)?)?;
+    m.add_function(wrap_pyfunction!(reorder_stations, m)?)?;
+    m.add_function(wrap_pyfunction!(add_instance, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_instance, m)?)?;
+    m.add_function(wrap_pyfunction!(reorder_instances, m)?)?;
+    m.add_function(wrap_pyfunction!(update_instance, m)?)?;
+    m.add_function(wrap_pyfunction!(counterpunch_manages_features, m)?)?;
+    m.add_function(wrap_pyfunction!(set_counterpunch_manages_features, m)?)?;
+    m.add_function(wrap_pyfunction!(set_feature_class, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_feature_class, m)?)?;
+    m.add_function(wrap_pyfunction!(rename_feature_class, m)?)?;
+    m.add_function(wrap_pyfunction!(set_feature_prefix, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_feature_prefix, m)?)?;
+    m.add_function(wrap_pyfunction!(rename_feature_prefix, m)?)?;
+    m.add_function(wrap_pyfunction!(add_feature, m)?)?;
+    m.add_function(wrap_pyfunction!(set_feature, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_feature, m)?)?;
+    m.add_function(wrap_pyfunction!(reorder_features, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_kerning_pair, m)?)?;
+    m.add_function(wrap_pyfunction!(delete_kerning_group, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_automatic_kerning_groups, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_automatic_kerning_groups, m)?)?;
+    m.add_function(wrap_pyfunction!(set_glyph_metadata, m)?)?;
+    m.add_function(wrap_pyfunction!(set_glyph_metrics_key, m)?)?;
+    m.add_function(wrap_pyfunction!(set_drawing_metrics_key, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_drawing_metrics_key, m)?)?;
+    m.add_function(wrap_pyfunction!(update_station_guide, m)?)?;
+    m.add_function(wrap_pyfunction!(update_drawing_guide, m)?)?;
+    m.add_function(wrap_pyfunction!(set_component_anchor, m)?)?;
+    m.add_function(wrap_pyfunction!(set_path_closed, m)?)?;
+    m.add_function(wrap_pyfunction!(set_node_attributes, m)?)?;
+    m.add_function(wrap_pyfunction!(reverse_path, m)?)?;
+    m.add_function(wrap_pyfunction!(set_path_start_node, m)?)?;
+    m.add_function(wrap_pyfunction!(transform_path, m)?)?;
+    m.add_function(wrap_pyfunction!(transform_drawing, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_drawing_boolean, m)?)?;
+    m.add_function(wrap_pyfunction!(interpolate_glyph_drawing, m)?)?;
+    m.add_function(wrap_pyfunction!(reinterpolate_drawing, m)?)?;
+    m.add_function(wrap_pyfunction!(drawing_sidebearings_at_height, m)?)?;
+    m.add_function(wrap_pyfunction!(drawing_intersections_on_line, m)?)?;
+    m.add_function(wrap_pyfunction!(incompatible_glyph_names, m)?)?;
+    m.add_function(wrap_pyfunction!(wrong_contour_direction_glyph_names, m)?)?;
     m.add_function(wrap_pyfunction!(get_plugin_setting, m)?)?;
     m.add_function(wrap_pyfunction!(set_plugin_setting, m)?)?;
     m.add_function(wrap_pyfunction!(find_glyph_by_codepoint, m)?)?;

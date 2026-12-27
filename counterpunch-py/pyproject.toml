@@ -46,4 +46,4 @@ manifest-path = "Cargo.toml"
 python-source = "python"
 module-name = "counterpunch._core"
 features = ["extension-module"]
-include = ["LICENSE", "README.md", "python/counterpunch/py.typed", "python/counterpunch/__init__.pyi"]
+include = ["LICENSE", "README.md", "python/counterpunch/py.typed", "python/counterpunch/__init__.pyi", "python/counterpunch/data/glyph-data.json.gz"]

@@ -68,12 +68,16 @@ font = Font.open("MyFont.glyphspackage", automatics=True)
 
 #### Read/Write Properties
 
+- **`upm`** (`Any`)
+- **`version`** (`Any`)
+- **`note`** (`Any`)
+- **`date`** (`Any`)
 - **`first_kern_groups`** (`Any`)
 - **`second_kern_groups`** (`Any`)
 
 #### Read-Only Properties
 
-- **`upm`** (`Any`)
+- **`custom_ot_values`** (`_AttrDictProxy`): Font-wide OpenType table overrides (`OS/2`, `head`, `hhea`, `post`, `CFF`).
 - **`names`** (`Any`)
 - **`features`** (`Any`)
 - **`axes`** (`Any`)
@@ -81,8 +85,12 @@ font = Font.open("MyFont.glyphspackage", automatics=True)
 - **`instances`** (`Any`)
 - **`glyphs`** (`Any`)
 - **`counterpunchManagesKerningGroups`** (`bool`): Whether Counterpunch manages automatic kerning groups on this font.
+- **`counterpunchManagesFeatures`** (`bool`): Whether Counterpunch manages automatic OpenType features on this font.
 
 ### Methods
+
+#### `@classmethod new(family_name: str | None = None, *, upm: int = 1000, automatics: bool = True) -> Font`
+Create a blank `Font` matching GUI File → New (1000 UPM, Regular station, `.notdef`, `space`).
 
 #### `@classmethod open(path: str | FsPath, *, automatics: bool, read_only: bool = False) -> Font`
 Open a local font source (`.babelfont`, `.glyphs`, `.glyphspackage`, `.ufo`, `.designspace`, `.vfj`, `.ttf`/`.otf`).
@@ -143,7 +151,7 @@ Expand all stroked paths in the font into closed contours.
 #### `compile(*, subset: Iterable[str] | None = None, skip_features: bool = False, produce_varc_table: bool = False, feature_overlay: str | None = None, compile_filters: Iterable[Any] | None = None) -> bytes`
 Compile this font to binary TTF bytes via `fontc`.
 
-#### `shape(text: str, *, location: dict[str, float] | None = None, features: Iterable[str] | None = None, subset: Iterable[str] | None = None, skip_features: bool = False) -> list[ShapedGlyph]`
+#### `shape(text: str, *, location: dict[str, float] | None = None, features: Iterable[str] | None = None, subset: Iterable[str] | None = None, skip_features: bool = False, direction: str | None = None, script: str | None = None, language: str | None = None) -> list[ShapedGlyph]`
 Compile and shape `text` using pure-Rust `harfrust`.
 
 #### `findAxisByTag(tag: str) -> Axis | None`
@@ -187,6 +195,24 @@ Remove one or more stations, restoring former free drawings and relinking/removi
 
 #### `removeStation(station_id: str) -> dict[str, Any]`
 Remove a single station by ID.
+
+#### `reorderStations(station_ids: Iterable[str]) -> None`
+Reorder stations to match `station_ids`.
+
+#### `removeAxis(tag_or_id: str) -> None`
+Remove an axis by tag or ID, cleaning up locations and feature-variation rules.
+
+#### `reorderAxes(tags_or_ids: Iterable[str]) -> None`
+Reorder axes by tag or ID permutation, remapping feature-variation rules.
+
+#### `addInstance(name: str | dict[str, str], location: dict[str, float] | None = None, *, linked_style: str | None = None, instance_id: str | None = None) -> Instance`
+Add a named instance to the font.
+
+#### `removeInstance(instance_id: str) -> None`
+Remove a named instance by ID.
+
+#### `reorderInstances(instance_ids: Iterable[str]) -> None`
+Reorder named instances to match `instance_ids`.
 
 #### `addAxis(tag: str, name: str | None = None, *, min: float | None = None, default: float | None = None, max: float | None = None, map: list[tuple[float, float]] | None = None, existing_value: float = 0.0, copies: list[dict[str, Any]] | None = None, copy_kerning: bool = True, copy_free_drawings: bool = True, copy_instances: bool = False) -> Axis`
 Add an axis (and optionally copy existing stations, drawings, and instances) in pure Rust.
@@ -235,6 +261,27 @@ Rename a kerning group (`'first'` or `'second'`) and update all referencing pair
 #### `mergeKerningGroups(pair_side: str, source_name: str, target_name: str) -> dict[str, Any]`
 Merge `source_name` kerning group into `target_name` and migrate non-conflicting pairs.
 
+#### `deleteKerningGroup(pair_side: str, group_name: str) -> int`
+Delete a kerning group (`'first'` or `'second'`) and remove all referencing pairs across all stations.
+
+#### `planAutomaticKerningGroups(*, mode: Literal['fill-missing', 'replace-all'] = 'fill-missing', hints: dict[str, dict[str, str]] | None = None) -> dict[str, Any]`
+Preflight automatic kerning group assignments across the font.
+
+#### `applyAutomaticKerningGroups(*, mode: Literal['fill-missing', 'replace-all'] = 'fill-missing', hints: dict[str, dict[str, str]] | None = None, enable_managed: bool = True) -> dict[str, Any]`
+Assign automatic kerning groups across the font.
+
+#### `setCounterpunchManagesFeatures(enabled: bool) -> None`
+Enable or disable Counterpunch-managed automatic OpenType features.
+
+#### `incompatibleGlyphs() -> list[str]`
+Return names of all glyphs with incompatible outlines across stations.
+
+#### `wrongContourDirectionGlyphs() -> list[str]`
+Return names of all glyphs with wrong contour winding direction.
+
+#### `qaIssues() -> dict[str, list[dict[str, Any]]]`
+Return a mapping of glyph names to their QA warning messages.
+
 #### `planKerningPairCleanup() -> dict[str, Any]`
 Preflight kerning-pair promotion and redundant-exception cleanup.
 
@@ -263,9 +310,21 @@ glyph = font.findGlyph("A")  # or font.glyphs["A"] / font.glyphs[0]
 
 ### Properties
 
+#### Read/Write Properties
+
+- **`category`** (`Any`)
+- **`exported`** (`Any`)
+- **`production_name`** (`Any`)
+- **`leftMetricsKey`** (`Any`)
+- **`rightMetricsKey`** (`Any`)
+
 #### Read-Only Properties
 
 - **`name`** (`str`)
+- **`isCompatible`** (`bool`): Whether this glyph’s main drawings are outline-compatible across stations.
+- **`glyphData`** (`dict[str, Any] | None`): Unicode and naming metadata for this glyph (lazy-loaded from bundled glyph data).
+- **`qa`** (`list[dict[str, Any]]`): Read-only quality-assurance messages for this glyph.
+- **`hasQaIssues`** (`bool`): Whether QA checks report any issues for this glyph.
 - **`codepoints`** (`_CodepointsProxy`): Live list of Unicode codepoints assigned to this glyph.
 - **`drawings`** (`Sequence[Drawing]`): Foreground drawings of this glyph.
 - **`anchors`** (`Sequence[Anchor]`): All anchors across all drawings of this glyph.
@@ -275,6 +334,9 @@ glyph = font.findGlyph("A")  # or font.glyphs["A"] / font.glyphs[0]
 
 #### `parent() -> Font`
 Return the parent `Font`.
+
+#### `interpolate(location: dict[str, float]) -> dict[str, Any]`
+Interpolate this glyph at a designspace `location` and return the resulting drawing JSON.
 
 #### `findFeatureVariation(name: str) -> FeatureVariationGlyph | None`
 Find a feature-variation family on this glyph by name or family ID.
@@ -365,6 +427,8 @@ drawing = glyph.findDrawingByStationId(station.id)  # or glyph.drawings[0]
 - **`width`** (`Any`)
 - **`lsb`** (`Any`)
 - **`rsb`** (`Any`)
+- **`leftMetricsKey`** (`Any`)
+- **`rightMetricsKey`** (`Any`)
 
 #### Read-Only Properties
 
@@ -382,6 +446,39 @@ drawing = glyph.findDrawingByStationId(station.id)  # or glyph.drawings[0]
 
 #### `parent() -> Glyph`
 Return the owning `Glyph`.
+
+#### `resolveMetricsKey(side: Literal['left', 'right'] = 'left') -> float | None`
+Resolve the effective metrics key (`=H`, `==+10`, etc.) for this drawing on `side`.
+
+#### `getSidebearingsAtHeight(y: float) -> tuple[float, float] | None`
+Measure `(lsb, rsb)` of this drawing along the horizontal line at height `y`.
+
+#### `getIntersectionsOnLine(x1: float, y1: float, x2: float, y2: float) -> list[tuple[float, float]]`
+Return all `(x, y)` contour intersections along the segment `(x1, y1)` → `(x2, y2)`.
+
+#### `transform(affine: Sequence[float]) -> None`
+Apply a 2D affine matrix `[xx, xy, yx, yy, dx, dy]` to all shapes and anchors of this drawing.
+
+#### `translate(dx: float, dy: float) -> None`
+Translate all shapes and anchors of this drawing by `(dx, dy)`.
+
+#### `scale(sx: float, sy: float | None = None, *, origin: tuple[float, float] = (0.0, 0.0)) -> None`
+Scale all shapes and anchors of this drawing about `origin`.
+
+#### `rotate(degrees: float, *, origin: tuple[float, float] = (0.0, 0.0)) -> None`
+Rotate all shapes and anchors of this drawing counter-clockwise by `degrees` about `origin`.
+
+#### `flip(*, horizontal: bool = True, vertical: bool = False, origin: tuple[float, float] = (0.0, 0.0)) -> None`
+Mirror all shapes and anchors of this drawing horizontally and/or vertically about `origin`.
+
+#### `booleanOp(op: Literal['union', 'difference', 'intersection', 'xor'], shape_indices: Iterable[int] | None = None) -> int`
+Run a destructive boolean operation on this drawing’s paths and return the resulting path count.
+
+#### `removeOverlaps(shape_indices: Iterable[int] | None = None) -> int`
+Remove path overlaps on this drawing via boolean union.
+
+#### `reinterpolate() -> None`
+Reinterpolate this drawing from the glyph’s sibling station drawings.
 
 #### `getBoundingBox(include_anchors: bool = False) -> dict[str, float] | None`
 Return the canonical bounding box dict or ``None`` for an empty drawing.
@@ -477,15 +574,36 @@ path = drawing.paths[0]
 
 #### Read/Write Properties
 
+- **`closed`** (`Any`)
 - **`boolean`** (`PathBoolean`): Non-destructive FIP001 boolean settings for this path.
 - **`stroke`** (`PathStroke`): Live Glyphs 3 stroke settings for this path.
 
 #### Read-Only Properties
 
-- **`closed`** (`bool`)
 - **`nodes`** (`_DeletableSequence[Node]`): Nodes belonging to this path.
 
 ### Methods
+
+#### `reverse() -> None`
+Reverse the contour direction of this path.
+
+#### `setStartNode(index: int) -> None`
+Rotate this closed path so the on-curve node at `index` becomes index 0.
+
+#### `transform(affine: Sequence[float]) -> None`
+Apply a 2D affine matrix `[xx, xy, yx, yy, dx, dy]` to all nodes of this path.
+
+#### `translate(dx: float, dy: float) -> None`
+Translate all nodes of this path by `(dx, dy)`.
+
+#### `scale(sx: float, sy: float | None = None, *, origin: tuple[float, float] = (0.0, 0.0)) -> None`
+Scale this path about `origin`.
+
+#### `rotate(degrees: float, *, origin: tuple[float, float] = (0.0, 0.0)) -> None`
+Rotate this path counter-clockwise by `degrees` about `origin`.
+
+#### `flip(*, horizontal: bool = True, vertical: bool = False, origin: tuple[float, float] = (0.0, 0.0)) -> None`
+Mirror this path horizontally and/or vertically about `origin`.
 
 #### `parent() -> Shape`
 Return the wrapping `Shape`.
@@ -582,12 +700,12 @@ node = path.nodes[0]
 
 - **`x`** (`Any`)
 - **`y`** (`Any`)
+- **`nodetype`** (`Any`)
+- **`smooth`** (`Any`)
 
 #### Read-Only Properties
 
 - **`id`** (`Any`)
-- **`nodetype`** (`str`)
-- **`smooth`** (`bool`)
 - **`penPoints`** (`list[PenPoint]`): Glyphs 4 pen points attached to this node and its incoming segment, sorted by `t`.
 - **`penPoint`** (`PenPoint | None`): The pen point sitting directly on this node (`t == 1.0`), if any.
 
@@ -656,6 +774,7 @@ component = drawing.components[0]
 
 - **`reference`** (`Any`)
 - **`automaticAlignment`** (`Any`)
+- **`anchor`** (`Any`)
 
 #### Read-Only Properties
 
@@ -710,12 +829,15 @@ guide = drawing.findGuide("x-height")  # or station.findGuide("x-height")
 
 ### Properties
 
-#### Read-Only Properties
+#### Read/Write Properties
 
-- **`id`** (`str | None`)
 - **`name`** (`str | None`)
 - **`pos`** (`dict[str, Any] | None`)
 - **`color`** (`dict[str, Any] | None`)
+
+#### Read-Only Properties
+
+- **`id`** (`str | None`)
 
 ### Methods
 
@@ -735,19 +857,27 @@ axis = font.findAxisByTag("wght")  # or font.findAxisByName("Weight")
 
 ### Properties
 
+#### Read/Write Properties
+
+- **`tag`** (`str`)
+- **`name`** (`_AttrDictProxy`)
+- **`min`** (`float | None`)
+- **`default`** (`float | None`)
+- **`max`** (`float | None`)
+- **`hidden`** (`bool`)
+- **`map`** (`list[tuple[float, float]] | None`)
+
 #### Read-Only Properties
 
 - **`id`** (`str`)
-- **`tag`** (`str`)
-- **`name`** (`dict`)
-- **`min`** (`float`)
-- **`default`** (`float`)
-- **`max`** (`float`)
 
 ### Methods
 
 #### `parent() -> Font`
 Return the parent `Font`.
+
+#### `delete() -> None`
+Remove this axis from the parent font.
 
 ---
 
@@ -762,11 +892,14 @@ station = font.findStationByName("Regular")  # or font.findStation(id)
 
 ### Properties
 
+#### Read/Write Properties
+
+- **`location`** (`_AttrDictProxy`): Designspace coordinates of this station.
+
 #### Read-Only Properties
 
 - **`id`** (`str`)
 - **`name`** (`_AttrDictProxy`): Localized station name (`station.name.dflt`).
-- **`location`** (`dict`)
 - **`metrics`** (`_AttrDictProxy`): Per-station vertical metrics (e.g. `XHeight`, `CapHeight`, `Ascender`, `Descender`).
 - **`guides`** (`_DeletableSequence[Guide]`): Guidelines attached to this station.
 - **`kerning`** (`_AttrDictProxy`): LTR kerning pairs keyed by `'left:right'` or `('left', 'right')`.
@@ -776,6 +909,9 @@ station = font.findStationByName("Regular")  # or font.findStation(id)
 
 #### `parent() -> Font`
 Return the parent `Font`.
+
+#### `resolveKerning(first: str, second: str, *, rtl: bool = False) -> float | None`
+Resolve the effective kerning value for `(first, second)` on this station, falling back to `@group` pairs.
 
 #### `findGuide(guide_name: str) -> Guide | None`
 Find a guide on this station by name.
@@ -805,16 +941,23 @@ instance = font.findInstanceByName("Bold")  # or font.instances[0]
 
 ### Properties
 
+#### Read/Write Properties
+
+- **`name`** (`_AttrDictProxy`)
+- **`location`** (`_AttrDictProxy`)
+- **`linked_style`** (`str | None`)
+
 #### Read-Only Properties
 
 - **`id`** (`str`)
-- **`name`** (`dict`)
-- **`location`** (`dict`)
 
 ### Methods
 
 #### `parent() -> Font`
 Return the parent `Font`.
+
+#### `delete() -> None`
+Remove this named instance from the parent font.
 
 ---
 

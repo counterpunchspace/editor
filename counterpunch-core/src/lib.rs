@@ -10,6 +10,7 @@ pub mod doc_store;
 pub mod expand_strokes;
 pub mod inktrap;
 pub mod kerning_groups;
+pub mod model_ops;
 pub mod pen;
 pub mod axis_ops;
 pub mod station_ops;
@@ -808,7 +809,7 @@ mod tests {
 
         // 2. set_font_name accepts both `style_name` and `typographic_subfamily`
         arena
-            .set_font_name(h, "typographic_subfamily", "dflt", "Medium".into())
+            .set_font_name(h, "typographic_subfamily", "dflt", Some("Medium".into()))
             .unwrap();
         assert_eq!(
             arena
@@ -821,7 +822,7 @@ mod tests {
             Some("Medium")
         );
         arena
-            .set_font_name(h, "style_name", "dflt", "Bold".into())
+            .set_font_name(h, "style_name", "dflt", Some("Bold".into()))
             .unwrap();
         assert_eq!(
             arena
