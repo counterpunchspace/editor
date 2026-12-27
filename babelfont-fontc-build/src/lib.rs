@@ -8902,6 +8902,8 @@ pub fn filtered_boolean_fingerprints(glyph_name: &str) -> Result<JsValue, JsValu
 pub fn clear_font_cache() {
     LOCAL_SPARSE_BACKED_FONT.store(false, Ordering::Relaxed);
     crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
+    crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(None);
+    crate::preview_overlay::LAST_STAGED_SHARED_PREVIEW_GEN.store(0, Ordering::Release);
     *lock_unpoisoned(&FONT_CACHE) = None;
     *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
     lock_unpoisoned(&PENDING_SHARD_PREV_NAMES).clear();
