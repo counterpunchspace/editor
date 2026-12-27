@@ -18,7 +18,11 @@ export interface LocalizedStringEditorOptions {
     placeholder?: string;
     /** A lasting note under the field. */
     note?: string;
-    onCommit: (nextValue: Babelfont.I18NDictionary) => void;
+    /** `previousValue` is what the edit started from. */
+    onCommit: (
+        nextValue: Babelfont.I18NDictionary,
+        previousValue: Babelfont.I18NDictionary
+    ) => void;
 }
 
 export interface LocalizedStringEditorHandle {
@@ -69,6 +73,24 @@ export function areLocalizedStringValuesEqual(
     return leftKeys.every(
         (key) => normalizedLeft[key] === normalizedRight[key]
     );
+}
+
+/**
+ * Apply only the localizations an edit changed to the live value, which a
+ * collaborator may have changed since the editor was filled.
+ */
+export function applyLocalizedStringEdit(
+    live: Babelfont.I18NDictionary | null | undefined,
+    previous: Babelfont.I18NDictionary,
+    next: Babelfont.I18NDictionary
+): Babelfont.I18NDictionary {
+    const merged = normalizeLocalizedStringValue(live);
+    for (const locale of Object.keys({ ...previous, ...next })) {
+        if (previous[locale] === next[locale]) continue;
+        if (next[locale] === undefined) delete merged[locale];
+        else merged[locale] = next[locale];
+    }
+    return merged;
 }
 
 export function getLocalizedStringPrimarySelection(
@@ -160,6 +182,7 @@ export function createLocalizedStringEditor(
     }
 
     let currentValue = normalizeLocalizedStringValue(options.value);
+    let renderedText = '';
     let modalEl: HTMLElement | null = null;
     let modalOpen = false;
     let escapeBinding: ModalEscapeBinding | null = null;
@@ -167,8 +190,9 @@ export function createLocalizedStringEditor(
     const commitNormalized = (nextValue: Babelfont.I18NDictionary): void => {
         const normalized = normalizeLocalizedStringValue(nextValue);
         if (!areLocalizedStringValuesEqual(currentValue, normalized)) {
+            const previousValue = currentValue;
             currentValue = normalized;
-            options.onCommit(normalized);
+            options.onCommit(normalized, previousValue);
         }
     };
 
@@ -180,6 +204,7 @@ export function createLocalizedStringEditor(
         );
 
         input.value = selection.value;
+        renderedText = input.value;
         localesButton.textContent = `Localizations (${selection.availableLocaleCount})`;
         helper.textContent = selection.isFallback
             ? `Editing ${selectionLabel} because ${defaultLabel} is not defined.`
@@ -187,6 +212,9 @@ export function createLocalizedStringEditor(
     };
 
     const commitInline = (): void => {
+        // An input drops line breaks, so untouched text can differ from the
+        // stored text.
+        if (input.value === renderedText) return;
         const selection = getLocalizedStringPrimarySelection(currentValue);
         const nextValue = normalizeLocalizedStringValue(currentValue);
         if (input.value.length > 0) {

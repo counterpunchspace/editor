@@ -783,6 +783,9 @@ export class AxisMapEditor {
 
         let lastCommittedValue = input.value;
         const commit = (): void => {
+            if (input.value === lastCommittedValue) return;
+            // Committing rebuilds the list, which blurs this input again.
+            lastCommittedValue = input.value;
             const normalizedValue = options.onCommit(input.value);
             lastCommittedValue = normalizedValue;
             input.value = normalizedValue;

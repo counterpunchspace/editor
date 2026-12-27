@@ -78,9 +78,11 @@ import {
 } from './tippy-utils';
 import {
     areLocalizedStringValuesEqual,
+    applyLocalizedStringEdit,
     createLocalizedStringEditor,
     normalizeLocalizedStringValue,
-    type LocalizedStringEditorHandle
+    type LocalizedStringEditorHandle,
+    type LocalizedStringEditorOptions
 } from './localized-string-editor';
 import { designspaceToUserspace, userspaceToDesignspace } from './locations';
 import type { DesignspaceLocation, UserspaceLocation } from './locations';
@@ -200,6 +202,12 @@ type FontInfoTab =
     | 'custom_ot_values'
     | 'features'
     | 'compile_filters';
+type TrackedRecord = {
+    /** Station or instance id, or axis tag. */
+    key: string | undefined;
+    /** Run `commit` with the record’s index now, or not if it is gone. */
+    withIndex: (commit: (index: number) => void) => void;
+};
 type SyncableFontInfoTab = Exclude<FontInfoTab, 'compile_filters'>;
 const SYNCABLE_FONT_INFO_TABS: readonly SyncableFontInfoTab[] = [
     'general',
@@ -373,6 +381,11 @@ export class RecordListDragController {
             fromIndex: this.state.fromIndex,
             dropTarget: { index: targetIndex, placement }
         };
+    }
+    /** Forget a drag whose list was rebuilt: its indices name other records. */
+    cancelDrag(): void {
+        this.clearDropIndicator();
+        this.state = { kind: 'idle' };
     }
     clearDropIndicator(): void {
         if (this.state.kind === 'dragging' && this.state.dropTarget !== null) {
@@ -1387,6 +1400,51 @@ class FontInfoManager {
             (options?.requireCurrentTab === false || this.currentTab === tab)
         )
             requestAnimationFrame(refresh);
+    }
+    /** Show the remote changes that a focused field held back. */
+    private refreshTabAfterEditing(): void {
+        const tab = this.currentTab;
+        if (tab === 'compile_filters' || tab === 'features') return;
+        this.schedulePendingTabRefresh(tab, () => {
+            if (this.hasPendingModelSyncRefresh(tab))
+                this.refreshVisibleTab(tab);
+        });
+    }
+    /**
+     * Whether the font open now is still open later. A remote sync may replace
+     * the model object, so this compares the opened font.
+     */
+    private trackOpenFont(): () => boolean {
+        const openedFont = window.fontManager?.currentFont;
+        return () => window.fontManager?.currentFont === openedFont;
+    }
+    /**
+     * Follow a rendered record by its id (an axis by its tag), because a
+     * collaborator can move or delete records while a field has focus.
+     */
+    private trackRecord(
+        kind: 'station' | 'instance' | 'axis',
+        index: number
+    ): TrackedRecord {
+        const isFontOpen = this.trackOpenFont();
+        const keyOf = (i: number): string | undefined =>
+            kind === 'axis'
+                ? this.getRecord(kind, i)?.tag
+                : this.getRecord(kind, i)?.id;
+        const tracked: TrackedRecord = {
+            key: keyOf(index),
+            withIndex: (commit) => {
+                if (!isFontOpen()) return;
+                const count = this.getRecords(kind).length;
+                let i = index;
+                if (tracked.key !== undefined && keyOf(i) !== tracked.key) {
+                    i = 0;
+                    while (i < count && keyOf(i) !== tracked.key) i += 1;
+                }
+                if (i < count) commit(i);
+            }
+        };
+        return tracked;
     }
     private markTabFresh(tab: SyncableFontInfoTab): void {
         this.tabSyncState.set(tab, 'fresh');
@@ -3790,7 +3848,13 @@ class FontInfoManager {
     ): void {
         if (this.currentTab !== tab || !window.currentFontModel) return;
         const config = this.getRefreshableTabConfig(tab);
-        if (!config || (!options.force && config.isEditing())) return;
+        if (!config) return;
+        if (config.isEditing()) {
+            if (!options.force) return;
+            // Rendering removes the focused field. Commit it first, so that
+            // the new fields show its value.
+            (document.activeElement as HTMLElement | null)?.blur();
+        }
         this.preserveFontInfoScrollPosition(config.render);
         this.markTabFresh(config.tab);
     }
@@ -4118,17 +4182,25 @@ class FontInfoManager {
             input.blur();
         });
     }
+    /**
+     * Commit a field only when its text was edited: an untouched field can
+     * show an older value than the one a collaborator set since. `onCommit`
+     * returns the text to show, or null to refuse the edit.
+     */
     private bindTrackedFieldCommit(
         input: HTMLInputElement | HTMLTextAreaElement,
-        onCommit: (rawValue: string, lastCommittedValue: string) => string
+        onCommit: (rawValue: string) => string | null
     ): void {
+        const isFontOpen = this.trackOpenFont();
         let lastCommittedValue = input.value;
         this.bindFieldCommitKeydown(
             input,
             () => {
-                const nextValue = onCommit(input.value, lastCommittedValue);
-                lastCommittedValue = nextValue;
-                input.value = nextValue;
+                if (input.value !== lastCommittedValue && isFontOpen()) {
+                    input.value = onCommit(input.value) ?? lastCommittedValue;
+                    lastCommittedValue = input.value;
+                }
+                this.refreshTabAfterEditing();
             },
             () => {
                 input.value = lastCommittedValue;
@@ -4142,7 +4214,7 @@ class FontInfoManager {
         inputType?: 'text' | 'number' | 'datetime-local';
         placeholder?: string;
         helperText?: string;
-        onCommit: (rawValue: string) => string;
+        onCommit: (rawValue: string) => string | null;
         step?: string;
         min?: string;
         dataField?: string;
@@ -4167,7 +4239,7 @@ class FontInfoManager {
         wrapper.appendChild(input);
         if (options.helperText)
             wrapper.appendChild(this.createHelperText(options.helperText));
-        this.bindTrackedFieldCommit(input, (raw) => options.onCommit(raw));
+        this.bindTrackedFieldCommit(input, options.onCommit);
         return wrapper;
     }
     private createCreatedFieldEditor(date?: Date | string): HTMLElement {
@@ -4196,9 +4268,16 @@ class FontInfoManager {
                 'Written to head.created. Shown in your local time and stored as UTC. Now stamps the current date and time.'
             )
         );
+        const isFontOpen = this.trackOpenFont();
         this.bindFieldCommitKeydown(
             input,
             () => {
+                // The field shows minutes only, so writing back an untouched
+                // date would drop its seconds.
+                if (input.value === lastCommittedValue || !isFontOpen()) {
+                    this.refreshTabAfterEditing();
+                    return;
+                }
                 const nextValue = parseDateTimeLocalInput(input.value);
                 if (!nextValue) {
                     input.value = lastCommittedValue;
@@ -4238,7 +4317,21 @@ class FontInfoManager {
         };
         let lastCommittedVersion = cloneVersionValue(version);
         setInputsFromVersion(lastCommittedVersion);
+        const isFontOpen = this.trackOpenFont();
         const commit = (): void => {
+            const [lastMajor, lastMinor] = (lastCommittedVersion ?? []).map(
+                String
+            );
+            const majorEdited = majorInput.value !== (lastMajor ?? '');
+            const minorEdited = minorInput.value !== (lastMinor ?? '');
+            if ((!majorEdited && !minorEdited) || !isFontOpen()) {
+                this.refreshTabAfterEditing();
+                return;
+            }
+            // A collaborator may have changed the other part meanwhile.
+            const live = window.currentFontModel?.version;
+            if (live && !majorEdited) majorInput.value = String(live[0]);
+            if (live && !minorEdited) minorInput.value = String(live[1]);
             const nextMajor = parseIntegerInput(majorInput.value);
             const nextMinor = parseIntegerInput(minorInput.value);
             if (
@@ -4285,8 +4378,7 @@ class FontInfoManager {
                     'Units per em, written to head.unitsPerEm. Most fonts use 1000.',
                 onCommit: (rawValue) => {
                     const nextValue = parseIntegerInput(rawValue);
-                    if (typeof nextValue !== 'number')
-                        return String(window.currentFontModel?.upm ?? font.upm);
+                    if (typeof nextValue !== 'number') return null;
                     this.commitRootFontFieldValue('upm', nextValue);
                     return String(nextValue);
                 }
@@ -4319,6 +4411,7 @@ class FontInfoManager {
         this.namesFieldsContainer.innerHTML = '';
         this.namesFieldEditors.clear();
         const context = this.buildNameFallbackContext();
+        const isFontOpen = this.trackOpenFont();
         FONT_NAME_GROUPS.forEach((group) => {
             const { section: groupEl, fields: fieldsEl } =
                 this.createFontInfoSection(group.title, group.description);
@@ -4330,10 +4423,22 @@ class FontInfoManager {
                     multiline: field.multiline,
                     placeholder: field.placeholder?.(context),
                     note: field.note?.(context),
-                    onCommit: (nextValue) =>
-                        this.commitNameFieldValue(field.key, nextValue)
+                    onCommit: (nextValue, previousValue) => {
+                        if (!isFontOpen()) return;
+                        this.commitNameFieldValue(
+                            field.key,
+                            applyLocalizedStringEdit(
+                                window.currentFontModel?.names?.[field.key],
+                                previousValue,
+                                nextValue
+                            )
+                        );
+                    }
                 });
                 editor.element.setAttribute('data-name-field', field.key);
+                editor.element.addEventListener('focusout', () =>
+                    this.refreshTabAfterEditing()
+                );
                 fieldsEl.appendChild(editor.element);
                 this.namesFieldEditors.set(field.key, editor);
             });
@@ -4595,23 +4700,14 @@ class FontInfoManager {
                         let nextValue: unknown;
                         if (field.kind === 'integer') {
                             const parsedValue = parseIntegerInput(rawValue);
-                            if (parsedValue === null) {
-                                return currentValue === undefined ||
-                                    currentValue === null
-                                    ? ''
-                                    : String(currentValue);
-                            }
+                            if (parsedValue === null) return null;
                             nextValue = parsedValue;
                         } else if (field.kind === 'number-list') {
                             const parsedValue = parseNumberListInput(
                                 rawValue,
                                 field.exactLength
                             );
-                            if (parsedValue === null) {
-                                return formatNumberListValue(
-                                    currentValue as number[] | undefined
-                                );
-                            }
+                            if (parsedValue === null) return null;
                             nextValue = parsedValue;
                         } else {
                             nextValue =
@@ -4630,7 +4726,8 @@ class FontInfoManager {
                             : String(nextValue);
                     }
                 });
-                if (field.bits) this.appendBitFieldOptions(editor, field.bits);
+                if (field.bits)
+                    this.appendBitFieldOptions(editor, field.bits, field.key);
                 fieldsEl.appendChild(editor);
             });
             options.container.appendChild(groupEl);
@@ -4642,7 +4739,8 @@ class FontInfoManager {
      */
     private appendBitFieldOptions(
         editor: HTMLElement,
-        bits: Array<[number, string]>
+        bits: Array<[number, string]>,
+        key: CustomOTFieldKey
     ): void {
         const input = editor.querySelector('.localized-string-input');
         if (!(input instanceof HTMLInputElement)) return;
@@ -4664,7 +4762,10 @@ class FontInfoManager {
             const checkbox = document.createElement('input');
             checkbox.type = 'checkbox';
             checkbox.addEventListener('change', () => {
-                const value = currentValue();
+                // Change this bit only: a collaborator may have set others.
+                const value =
+                    Number(window.currentFontModel?.custom_ot_values?.[key]) ||
+                    0;
                 input.value = String(
                     checkbox.checked ? value | (1 << bit) : value & ~(1 << bit)
                 );
@@ -4740,11 +4841,15 @@ class FontInfoManager {
                 helperText: describe(currentValue),
                 onCommit: (rawValue) => {
                     const parsedValue = parseNumericInput(rawValue);
-                    if (parsedValue === null) {
-                        return currentValue === undefined
-                            ? ''
-                            : String(currentValue);
-                    }
+                    if (parsedValue === null) return null;
+                    // The axis was removed or renamed while the field had focus.
+                    if (
+                        axis &&
+                        !this.getRecords('axis').some(
+                            (item) => item.tag === axisTag
+                        )
+                    )
+                        return null;
                     options.onCommit(axisTag, parsedValue);
                     const helper = editor.querySelector(
                         '.localized-string-helper'
@@ -4813,10 +4918,9 @@ class FontInfoManager {
         input.value = options.value === undefined ? '' : String(options.value);
         if (options.placeholder) input.placeholder = options.placeholder;
         input.disabled = Boolean(options.disabled);
-        this.bindTrackedFieldCommit(input, (raw, prev) => {
-            if (raw === prev) return prev;
+        this.bindTrackedFieldCommit(input, (raw) => {
             const parsedValue = parseNumericInput(raw);
-            if (parsedValue === null) return prev;
+            if (parsedValue === null) return null;
             options.onCommit(parsedValue);
             return parsedValue === undefined ? '' : String(parsedValue);
         });
@@ -4907,12 +5011,15 @@ class FontInfoManager {
         const upm = Number(font?.upm) || 1000;
         const metrics: Record<string, number> = { ...initialMetrics };
         const prefix = `masters.${stationIndex}.metrics`;
+        const tracked = this.trackRecord('station', stationIndex);
         const afterCommitHooks: Array<() => void> = [];
         const setMetrics = (
             label: string,
             changes: Array<{ key: string; value: number | undefined }>
         ): void => {
-            this.commitStationMetricChanges(stationIndex, label, changes);
+            tracked.withIndex((index) =>
+                this.commitStationMetricChanges(index, label, changes)
+            );
             for (const change of changes) {
                 if (change.value === undefined) delete metrics[change.key];
                 else metrics[change.key] = change.value;
@@ -5232,7 +5339,7 @@ class FontInfoManager {
         description?: string;
         value: Babelfont.I18NDictionary | undefined;
         dataField: string;
-        onCommit: (nextValue: Babelfont.I18NDictionary) => void;
+        onCommit: LocalizedStringEditorOptions['onCommit'];
     }): { section: HTMLElement; fields: HTMLElement } {
         const identity = this.createFontInfoSection(
             'Identity',
@@ -5244,6 +5351,9 @@ class FontInfoManager {
             onCommit: options.onCommit
         });
         nameEditor.element.setAttribute('data-font-field', options.dataField);
+        nameEditor.element.addEventListener('focusout', () =>
+            this.refreshTabAfterEditing()
+        );
         identity.fields.appendChild(nameEditor.element);
         return identity;
     }
@@ -5264,12 +5374,23 @@ class FontInfoManager {
         identityDescription?: string
     ) {
         const fieldPrefix = kind === 'station' ? 'masters' : 'instances';
+        const tracked = this.trackRecord(kind, selectedIndex);
         const identity = this.createIdentityNameSection({
             description: identityDescription,
             value: record.name,
             dataField: `${fieldPrefix}.${selectedIndex}.name`,
-            onCommit: (nextValue) =>
-                this.commitRecordNameFieldValue(kind, selectedIndex, nextValue)
+            onCommit: (nextValue, previousValue) =>
+                tracked.withIndex((index) =>
+                    this.commitRecordNameFieldValue(
+                        kind,
+                        index,
+                        applyLocalizedStringEdit(
+                            this.getRecord(kind, index).name,
+                            previousValue,
+                            nextValue
+                        )
+                    )
+                )
         });
         detail.appendChild(identity.section);
         this.appendLocationSection({
@@ -5278,11 +5399,13 @@ class FontInfoManager {
             dataFieldPrefix: `${fieldPrefix}.${selectedIndex}.location`,
             location: cloneNumericRecord(record.location),
             onCommit: (axisTag, nextValue) =>
-                this.commitRecordLocationValue(
-                    kind,
-                    selectedIndex,
-                    axisTag,
-                    nextValue
+                tracked.withIndex((index) =>
+                    this.commitRecordLocationValue(
+                        kind,
+                        index,
+                        axisTag,
+                        nextValue
+                    )
                 )
         });
     }
@@ -5317,6 +5440,7 @@ class FontInfoManager {
         ) => void;
     }): void {
         if (!options.container) return;
+        options.dragController.cancelDrag();
         options.container.innerHTML = '';
         const { records } = options;
         let selectedIndex = options.getSelectedIndex();
@@ -5559,6 +5683,7 @@ class FontInfoManager {
                     },
                     'The variable font lists each instance as a named instance under this name, in one language.'
                 );
+                const tracked = this.trackRecord('instance', selectedIndex);
                 const linking = this.createFontInfoSection(
                     'Style linking',
                     'Kept in the source and in Glyphs files. The compiler does not use it: compiled names and style flags come from the default station.'
@@ -5575,10 +5700,12 @@ class FontInfoManager {
                                 rawValue.trim().length > 0
                                     ? rawValue.trim()
                                     : undefined;
-                            this.commitInstanceFieldValue(
-                                selectedIndex,
-                                'linked_style',
-                                nextValue
+                            tracked.withIndex((index) =>
+                                this.commitInstanceFieldValue(
+                                    index,
+                                    'linked_style',
+                                    nextValue
+                                )
                             );
                             return nextValue ?? '';
                         }
@@ -5608,11 +5735,21 @@ class FontInfoManager {
             onRemove: () => this.removeSelectedAxisRecord(),
             onRerender: () => this.renderAxesContent(),
             renderDetail: (detail, selectedAxis, axisIndex) => {
+                const tracked = this.trackRecord('axis', axisIndex);
                 const identity = this.createIdentityNameSection({
                     value: selectedAxis.name,
                     dataField: `axes.${axisIndex}.name`,
-                    onCommit: (nextValue) =>
-                        this.commitAxisNameFieldValue(axisIndex, nextValue)
+                    onCommit: (nextValue, previousValue) =>
+                        tracked.withIndex((index) =>
+                            this.commitAxisNameFieldValue(
+                                index,
+                                applyLocalizedStringEdit(
+                                    this.getRecord('axis', index).name,
+                                    previousValue,
+                                    nextValue
+                                )
+                            )
+                        )
                 });
                 identity.fields.appendChild(
                     this.createSimpleFieldEditor({
@@ -5623,7 +5760,17 @@ class FontInfoManager {
                             'Four-character OpenType axis tag, e.g. wght.',
                         onCommit: (rawValue) => {
                             const trimmed = rawValue.trim().slice(0, 4);
-                            this.commitAxisTagFieldValue(axisIndex, trimmed);
+                            tracked.withIndex(async (index) => {
+                                await this.commitAxisTagFieldValue(
+                                    index,
+                                    trimmed
+                                );
+                                if (
+                                    this.getRecord('axis', index)?.tag ===
+                                    trimmed
+                                )
+                                    tracked.key = trimmed;
+                            });
                             return trimmed;
                         }
                     })
@@ -5682,21 +5829,22 @@ class FontInfoManager {
                                     space === 'user'
                                         ? `axes.${axisIndex}.${field}`
                                         : `axes.${axisIndex}.map.${field}`,
-                                onCommit: (nextValue) => {
-                                    if (space === 'design') {
-                                        this.commitAxisDesignspaceMapValue(
-                                            axisIndex,
-                                            field,
-                                            nextValue
-                                        );
-                                    } else if (nextValue !== undefined) {
-                                        this.commitAxisRangeValue(
-                                            axisIndex,
-                                            field,
-                                            nextValue
-                                        );
-                                    }
-                                }
+                                onCommit: (nextValue) =>
+                                    tracked.withIndex((index) => {
+                                        if (space === 'design') {
+                                            this.commitAxisDesignspaceMapValue(
+                                                index,
+                                                field,
+                                                nextValue
+                                            );
+                                        } else if (nextValue !== undefined) {
+                                            this.commitAxisRangeValue(
+                                                index,
+                                                field,
+                                                nextValue
+                                            );
+                                        }
+                                    })
                             })
                         );
                         row.appendChild(cell);
@@ -5719,14 +5867,18 @@ class FontInfoManager {
                         helperText:
                             'Sets the hidden flag in the fvar table, so apps don’t show a slider for this axis.',
                         onCommit: (checked) =>
-                            this.commitAxisHiddenValue(axisIndex, checked)
+                            tracked.withIndex((index) =>
+                                this.commitAxisHiddenValue(index, checked)
+                            )
                     })
                 );
                 detail.appendChild(optionsSection.section);
                 const mapEditor = new AxisMapEditor({
                     axis: selectedAxis,
                     onCommit: (nextMap) =>
-                        this.commitAxisMapValue(axisIndex, nextMap)
+                        tracked.withIndex((index) =>
+                            this.commitAxisMapValue(index, nextMap)
+                        )
                 });
                 detail.appendChild(mapEditor.element);
             }
@@ -5994,9 +6146,21 @@ class FontInfoManager {
             // Best-effort rollback when endTransaction rejects.
         }
     }
-    private getRecord(kind: 'station' | 'instance', index: number): any {
-        const font = window.currentFontModel as any;
-        return (kind === 'station' ? font?.stations : font?.instances)?.[index];
+    private getRecords(kind: 'station' | 'instance' | 'axis'): readonly any[] {
+        const font = window.currentFontModel;
+        return (
+            (kind === 'station'
+                ? font?.stations
+                : kind === 'instance'
+                  ? font?.instances
+                  : font?.axes) ?? []
+        );
+    }
+    private getRecord(
+        kind: 'station' | 'instance' | 'axis',
+        index: number
+    ): any {
+        return this.getRecords(kind)[index];
     }
     private commitRecordNameFieldValue(
         kind: 'station' | 'instance',
@@ -7402,6 +7566,11 @@ class FontInfoManager {
         ).then(() => window.currentFontModel === fontBefore);
     }
     private async removeSelectedAxisRecord() {
+        const selectedTags = new Set(
+            [...this.selectedAxisIndices].map(
+                (index) => this.getRecord('axis', index)?.tag
+            )
+        );
         const hydration = this.hydrateLocalSparseFontIfNeeded();
         if (hydration && !(await hydration)) return;
         const font = window.currentFontModel ?? undefined;
@@ -7409,7 +7578,9 @@ class FontInfoManager {
         if (axes.length === 0 || !this.assertAxisTopologyAllowed()) return;
         this.confirmRemoveSelectedRecords({
             records: axes,
-            selectedIndices: this.selectedAxisIndices,
+            selectedIndices: new Set(
+                [...axes.keys()].filter((i) => selectedTags.has(axes[i].tag))
+            ),
             singularLabel: 'axis',
             pluralLabel: 'axes',
             fallbackPrefix: 'Axis',
@@ -7499,8 +7670,15 @@ class FontInfoManager {
         });
     }
     private async reorderAxesList(fromIndex: number, insertionIndex: number) {
+        const axisOrder = () =>
+            this.getRecordListStructureSignature(
+                window.currentFontModel?.axes,
+                'tag'
+            );
+        const orderBefore = axisOrder();
         const hydration = this.hydrateLocalSparseFontIfNeeded();
         if (hydration && !(await hydration)) return;
+        if (axisOrder() !== orderBefore) return;
         if (!this.assertAxisTopologyAllowed()) return;
         this.reorderClonedRecords(
             window.currentFontModel?.axes,
@@ -7597,12 +7775,12 @@ class FontInfoManager {
         axisIndex: number,
         nextValue: string
     ) {
+        const previousValue = this.getRecord('axis', axisIndex)?.tag;
         const hydration = this.hydrateLocalSparseFontIfNeeded();
         if (hydration && !(await hydration)) return;
         const font = window.currentFontModel ?? undefined;
         const axis = font?.axes?.[axisIndex];
-        if (!axis) return;
-        const previousValue = axis.tag;
+        if (!axis || axis.tag !== previousValue) return;
         if (previousValue === nextValue) return;
         if (!this.assertAxisTopologyAllowed()) {
             this.forceRefreshVisibleAxesContent();

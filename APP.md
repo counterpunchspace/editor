@@ -103,6 +103,8 @@ For normal editing there are no escape hatches: no full babelfont JSON resend, n
 
 Full-document transport is reserved for bootstrap from external sources only, such as opening or importing a font into a fresh Rust worker state. Once a document is open and editing has begun, steady-state document convergence must remain incremental-only.
 
+**Edit fields.** A field in Font info or in the property panel commits only text the user edited, and writes it to the station, instance, axis, glyph or drawing it showed when the edit began. A collaborator can change, move or delete that record while the field has focus, and the user can switch glyphs while the commit waits. Leaving an untouched field writes nothing, and an edit whose record or font is gone is dropped. Localized names merge per language.
+
 ### Cloud sync vs. local window sync
 
 Font data is a **document set**: `font-core`, `font-deps`, and one Y.Doc per
