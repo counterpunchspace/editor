@@ -1930,6 +1930,11 @@ export class CloudAdapter {
                 this._unsentRowsAwaitingRoomState = waiting;
             }
         });
+        if (this._documentId === FONT_CORE_DOCUMENT_ID) {
+            this._bridge?.carryOverLayout1Edits?.(
+                ordered.flatMap((row) => row.collaborationMessage ?? [])
+            );
+        }
     }
     /**
      * Put every unacknowledged packet back into the queue in order: what was

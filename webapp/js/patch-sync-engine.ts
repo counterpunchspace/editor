@@ -208,6 +208,7 @@ import {
     collaborationMessageKey,
     createChangeLogEntriesFromCollaborationMessageEnvelope,
     createCollaborationMessageEnvelopeFromChangeLogEntries,
+    type CollaborationChangeDescriptor,
     resolveNamespacedHistoryItemId,
     type CollaborationMessageEnvelope,
     type DerivedForwardChange
@@ -874,6 +875,10 @@ const GLYPH_EDIT_ORIGIN = 'glyph-edit';
 const CLOUD_REMOTE_ORIGIN = 'cloud-remote';
 /** Edits carried over from a rebase's old rooms; sent explicitly. */
 const LAYOUT_FORWARD_ORIGIN = 'layout-forward';
+/** What room layout 1 kept in font-core and layout 2 keeps in its own rooms. */
+const LAYOUT_1_KERNING_PATH = /^masters\.(\d+)\.(kerning|kerning_rtl)\.(.+)$/;
+const LAYOUT_1_MOVED_PATH =
+    /^(masters\.\d+\.kerning(_rtl)?|features|glyphCatalog)(\.|$)/;
 
 /**
  * Origins of updates that came from somewhere else: the room, a peer, a
@@ -2741,6 +2746,193 @@ export class PatchSyncEngine {
             this._onDirty?.();
         }
         return written;
+    }
+    /** Layout 1 edits whose new room is not loaded here yet, in order. */
+    private _layout1EditsAwaitingRooms: CollaborationChangeDescriptor[] = [];
+    /**
+     * Carry unsent font-core edits made in room layout 1 into the layout 2
+     * rooms. Another window moved the font meanwhile, so their own updates
+     * land in content font-core deleted. The row names each kerning pair and
+     * feature field it set, with the old and new value: the new value is
+     * written where the new room still holds the old one. A value edited
+     * there since stays, and a row replayed twice writes once. Edits whose
+     * room is not loaded yet wait for it.
+     */
+    carryOverLayout1Edits(
+        messages: ReadonlyArray<CollaborationMessageEnvelope>
+    ): void {
+        const layout = this.roomLayout;
+        if (!layout || this._destroyed || this._readOnlyReason !== null) return;
+        const changes = this._layout1EditsAwaitingRooms;
+        for (const message of messages) {
+            // An undo or redo carries no values: they are those of the edit
+            // it names, taken back or made again.
+            const { historyAction, targetHistoryItemId } =
+                message.metadata ?? {};
+            const target =
+                historyAction === 'undo' || historyAction === 'redo'
+                    ? messages.find(
+                          (other) =>
+                              other.metadata?.historyAction === 'change' &&
+                              other.metadata.historyItemId ===
+                                  targetHistoryItemId
+                      )
+                    : undefined;
+            const made = (target ?? message).changes ?? [];
+            const undone = !!target && historyAction === 'undo';
+            for (const change of undone ? [...made].reverse() : made) {
+                if (!LAYOUT_1_MOVED_PATH.test(change.path)) continue;
+                changes.push(
+                    undone
+                        ? {
+                              ...change,
+                              replayOldValue: change.replayNewValue,
+                              replayNewValue: change.replayOldValue
+                          }
+                        : change
+                );
+            }
+        }
+        if (!changes.length) return;
+        this._layout1EditsAwaitingRooms = [];
+        let written = 0;
+        const kept: string[] = [];
+        const touchedKeys = new Set<string>();
+        for (const change of changes) {
+            if (
+                change.path.startsWith('features') &&
+                !this._stateLoadedDocumentIds.has(FONT_FEATURES_DOCUMENT_ID)
+            ) {
+                this._layout1EditsAwaitingRooms.push(change);
+                continue;
+            }
+            const target = this._layout1EditTarget(layout, change);
+            if (!target) {
+                kept.push(change.path);
+                continue;
+            }
+            const { documentId, root, path } = target;
+            if (!this._stateLoadedDocumentIds.has(documentId)) {
+                this._layout1EditsAwaitingRooms.push(change);
+                continue;
+            }
+            const now = yValueJson(getYPath(root, path));
+            const next = change.replayNewValue;
+            if (stableJson(now) === stableJson(next)) continue;
+            if (
+                stableJson(now) !== stableJson(change.replayOldValue) ||
+                // An object value: the row does not carry it.
+                (next === undefined &&
+                    change.op !== 'remove' &&
+                    documentId === FONT_FEATURES_DOCUMENT_ID)
+            ) {
+                kept.push(change.path);
+                continue;
+            }
+            const doc = this._ensureLayoutDoc(documentId);
+            assertDocumentWritable(doc, documentId, this._brokenScope);
+            this._transactOrMarkBroken(
+                doc,
+                documentId,
+                () => {
+                    if (next === undefined) deleteYPath(root, path);
+                    else setYPath(root, path, next);
+                },
+                LAYOUT_FORWARD_ORIGIN
+            );
+            written += 1;
+            const topKey = layoutTopLevelKey(documentId);
+            touchedKeys.add(topKey);
+            this._emitLocalUpdate(
+                this._takeOutbox(documentId),
+                [
+                    this._createSyntheticLogEntry({
+                        transactionLabel: 'Room layout',
+                        path: topKey,
+                        compileChangeSource: 'cloud-room-layout'
+                    })
+                ],
+                documentId,
+                { skipCollaborationLog: true }
+            );
+        }
+        recordCollabTrace('layout1-edits-carried-over', [], {
+            written,
+            waiting: this._layout1EditsAwaitingRooms.length,
+            kept
+        });
+        if (written) {
+            for (const key of touchedKeys)
+                this._syncTopLevelFontKeyFromYDoc(key);
+            this._emitAfterSync();
+            this._onDirty?.();
+        }
+    }
+    /** Where layout 2 stores what a layout 1 font-core path names. */
+    private _layout1EditTarget(
+        layout: RoomLayout,
+        { path, replayOldValue }: CollaborationChangeDescriptor
+    ): {
+        documentId: string;
+        root: Y.Map<unknown>;
+        path: Array<string | number>;
+    } | null {
+        const [, stationIndex, field, pair] =
+            LAYOUT_1_KERNING_PATH.exec(path) ?? [];
+        if (!pair) {
+            if (!path.startsWith('features.')) return null;
+            const root = this._featuresRoot();
+            const segments = path
+                .split('.')
+                .map((part) => (/^\d+$/.test(part) ? Number(part) : part));
+            // The move gave every feature a new id, so the row’s id names
+            // nothing. The feature is the only one that still holds the old
+            // value; with none or several, there is no telling.
+            if (segments[1] === 'features' && segments.length > 3) {
+                const listed = yValueJson(
+                    getYPath(root, ['features', 'features'])
+                );
+                const holding = (Array.isArray(listed) ? listed : []).flatMap(
+                    (_entry, index) => {
+                        const at = [
+                            'features',
+                            'features',
+                            index,
+                            ...segments.slice(3)
+                        ];
+                        return typeof replayOldValue === 'string' &&
+                            yValueJson(getYPath(root, at)) === replayOldValue
+                            ? [at]
+                            : [];
+                    }
+                );
+                if (holding.length !== 1) return null;
+                return {
+                    documentId: FONT_FEATURES_DOCUMENT_ID,
+                    root,
+                    path: holding[0]
+                };
+            }
+            return {
+                documentId: FONT_FEATURES_DOCUMENT_ID,
+                root,
+                path: segments
+            };
+        }
+        const stations = this.fontMap.get('masters');
+        const station =
+            stations instanceof Y.Array
+                ? stations.get(Number(stationIndex))
+                : null;
+        const stationId = station instanceof Y.Map ? station.get('id') : null;
+        const direction = kerningFieldDirection(field);
+        if (typeof stationId !== 'string' || !direction) return null;
+        const documentId = kerningRoomFor(layout, pair);
+        return {
+            documentId,
+            root: this._ensureLayoutDoc(documentId).getMap(KERNING_ROOT_KEY),
+            path: [kerningKey(stationId, direction, pair)]
+        };
     }
     /**
      * Forget moves older than `cutoff`: their old rooms are no longer read
@@ -11303,6 +11495,8 @@ export class PatchSyncEngine {
         );
         this._documentsLoadedPendingNotice.clear();
         if (this._destroyed || !documentIds.length) return;
+        if (this._layout1EditsAwaitingRooms.length)
+            this.carryOverLayout1Edits([]);
         const errors: unknown[] = [];
         for (const documentId of documentIds) {
             for (const listener of [...this._documentLoadedListeners]) {
