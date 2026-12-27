@@ -811,6 +811,7 @@ def _apply_edit(
             group_val = int(round(float(managed_kg.get("group_value", -35))))
             promote_val = int(round(float(managed_kg.get("promote_value", -15))))
 
+            prev_managed = bool(font.counterpunchManagesKerningGroups)
             font.setCounterpunchManagesKerningGroups(True)
             # Seed two disjoint first-side groups without clobbering existing groups.
             seed_members = {src_glyph, dst_glyph}
@@ -852,6 +853,7 @@ def _apply_edit(
                 "groupPair": f"@{dst_group}:{redundant_right}",
                 "promotedPair": f"@{dst_group}:{promote_right}",
             }
+            font.setCounterpunchManagesKerningGroups(prev_managed)
         ltr = params.get("ltr")
         if ltr is not None:
             left, right, val = str(ltr[0]), str(ltr[1]), int(round(float(ltr[2])))
