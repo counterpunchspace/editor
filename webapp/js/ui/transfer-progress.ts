@@ -44,6 +44,12 @@ export type TransferProgressSession = {
     readonly kind: TransferProgressKind;
     readonly signal: AbortSignal;
     update: (patch: TransferProgressUpdate) => void;
+    /**
+     * Call right before the step that can’t be taken back. Throws when the
+     * user cancelled before it; afterwards Cancel and Escape do nothing, and
+     * the transfer reports what really happened, never “cancelled”.
+     */
+    commit: () => void;
     get completed(): number;
     get total(): number;
 };
@@ -92,6 +98,7 @@ export async function runWithTransferProgress<T>(
     let message = options.message;
     let closed = false;
     let cancelling = false;
+    let committed = false;
     let paintRafId: number | null = null;
     let paintQueued = false;
     let lastUpdatePaintAt = -Infinity;
@@ -200,7 +207,7 @@ export async function runWithTransferProgress<T>(
     }
 
     function requestCancel(): void {
-        if (cancelling || closed) {
+        if (cancelling || committed || closed) {
             return;
         }
         cancelling = true;
@@ -265,6 +272,11 @@ export async function runWithTransferProgress<T>(
                 completed === 0 ||
                 (total > 0 && completed >= total);
             schedulePaint(immediate);
+        },
+        commit() {
+            throwIfAborted(controller.signal);
+            committed = true;
+            cancelBtn.disabled = true;
         },
         get completed() {
             return completed;

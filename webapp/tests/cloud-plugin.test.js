@@ -548,6 +548,21 @@ describe('CloudPlugin.openAsset', () => {
         expect(fontLoadedEvent).toBeUndefined();
     });
 
+    test('CT-48: Cancel while “Connecting…” does not report an opened font as cancelled', async () => {
+        mockConnectDirect.mockImplementationOnce(() => {
+            document
+                .querySelector(
+                    '.transfer-progress-overlay [data-action="cancel"]'
+                )
+                .click();
+        });
+
+        await expect(plugin.handleOpenPath('cloud://asset-1')).resolves.toBe(
+            true
+        );
+        expect(plugin.activeAssetId).toBe('asset-1');
+    });
+
     test('skips redundant HTTP bootstrap when attaching the live room after cloud open', async () => {
         await expect(plugin.openAsset('asset-1')).resolves.toBeUndefined();
 

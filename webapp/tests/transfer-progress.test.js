@@ -63,4 +63,54 @@ describe('transfer progress dialog', () => {
         expect(isTransferCancelled(new TransferCancelledError())).toBe(true);
         expect(document.querySelector('.transfer-progress-overlay')).toBeNull();
     });
+
+    test('CT-48: Cancel after commit does nothing, and the outcome is what happened', async () => {
+        const result = await runWithTransferProgress({
+            kind: 'seed',
+            message: 'Finalizing…',
+            work: async (session) => {
+                session.commit();
+                const cancel = document.querySelector('[data-action="cancel"]');
+                expect(cancel.disabled).toBe(true);
+                cancel.disabled = false;
+                cancel.click();
+                document.dispatchEvent(
+                    new KeyboardEvent('keydown', {
+                        key: 'Escape',
+                        bubbles: true
+                    })
+                );
+                expect(session.signal.aborted).toBe(false);
+                return 'saved';
+            }
+        });
+        expect(result).toBe('saved');
+    });
+
+    test('CT-48: Cancel before commit stops the work at commit', async () => {
+        const afterCommit = jest.fn();
+        const pending = runWithTransferProgress({
+            kind: 'seed',
+            message: 'Finalizing…',
+            work: async (session) => {
+                document.querySelector('[data-action="cancel"]').click();
+                session.commit();
+                afterCommit();
+            }
+        });
+        await expect(pending).rejects.toBeInstanceOf(TransferCancelledError);
+        expect(afterCommit).not.toHaveBeenCalled();
+    });
+
+    test('CT-48: a failure after commit is reported as that failure', async () => {
+        const pending = runWithTransferProgress({
+            kind: 'load',
+            message: 'Connecting…',
+            work: async (session) => {
+                session.commit();
+                throw new Error('cloud sync timed out');
+            }
+        });
+        await expect(pending).rejects.toThrow('cloud sync timed out');
+    });
 });

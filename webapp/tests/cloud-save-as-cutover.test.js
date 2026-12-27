@@ -300,6 +300,33 @@ describe('Save As to the cloud: finalize is the commit point', () => {
         expect(plugin.getAssetPendingSyncCount(SAVED)).toBe(0);
     });
 
+    test('CT-48: Cancel during “Finalizing…” does not report a saved font as cancelled', async () => {
+        openCloudFont(false);
+        plugin._finalizePendingAsset.mockImplementation(async () => {
+            document.querySelector('[data-action="cancel"]').click();
+        });
+        jest.spyOn(plugin, '_attachLiveSession').mockResolvedValue(undefined);
+
+        await expect(plugin.handleSaveAs('Copy')).resolves.toBe(true);
+
+        expect(window.fontManager.currentFont.path).toBe(SAVED);
+        expect(plugin._abortPendingAsset).not.toHaveBeenCalled();
+    });
+
+    test('CT-48: Cancel during the upload keeps the original font and never finalizes', async () => {
+        const session = openCloudFont(false);
+        duringSeed = () => {
+            document.querySelector('[data-action="cancel"]').click();
+        };
+
+        await expect(plugin.handleSaveAs('Copy')).resolves.toBe(false);
+
+        expect(plugin._finalizePendingAsset).not.toHaveBeenCalled();
+        expect(plugin._abortPendingAsset).toHaveBeenCalledWith(SAVED);
+        expect(plugin._liveSession).toBe(session);
+        expect(window.fontManager.currentFont.path).toBe('asset-a');
+    });
+
     test('CT-47: an edit to a cloud font without a session counts as unsent', async () => {
         openCloudFont(false);
         plugin._disconnectCurrent();

@@ -1410,6 +1410,9 @@ export const cloudPluginOpenMethods = {
                         const validateT0 = nowMs();
                         try {
                             validateCloudExportForFontOpen(hydratedFontJson);
+                            // The font on screen is replaced from here on:
+                            // Cancel can’t bring it back (CT-48).
+                            session.commit();
                         } catch (error) {
                             disposePrehydratedRustDoc();
                             destroyPredecodedShardDocs(openedShards);

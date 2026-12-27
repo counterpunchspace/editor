@@ -374,6 +374,9 @@ export const cloudPluginSaveAsMethods = {
                         total: seed.shards.length,
                         message: 'Finalizing…'
                     });
+                    // The website may finalize even when its answer is lost
+                    // or late: from here Cancel can’t undo the save (CT-48).
+                    session.commit();
                     const finalizeStartedAt = performance.now();
                     await this._finalizePendingAsset(assetId, {
                         shards: seed.shards,
