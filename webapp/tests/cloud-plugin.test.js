@@ -1372,7 +1372,7 @@ describe('CloudPlugin.openAsset', () => {
         expect(global.fetch).not.toHaveBeenCalled();
     });
 
-    test('saveAs rejects when the direct live-room attach fails', async () => {
+    test('CT-47: a disk font whose first attach fails is saved, and connects again', async () => {
         window.patchSyncEngine = {
             encodeDocumentSet: jest.fn(() => [
                 { documentId: 'font-core', bytes: new Uint8Array(2) }
@@ -1475,17 +1475,19 @@ describe('CloudPlugin.openAsset', () => {
             });
         });
 
-        await expect(plugin.saveAs('Save Source')).rejects.toThrow(
-            'cloud sync timed out'
-        );
+        jest.spyOn(plugin, '_finalizePendingAsset').mockResolvedValue();
+        jest.spyOn(plugin, 'connectToRoom').mockResolvedValue();
+
+        await expect(plugin.saveAs('Save Source')).resolves.toBe('asset-save');
 
         // 1 seed hydrator + font-core + font-deps (connected concurrently under bootstrapMode: 'skip').
         expect(mockDisconnect).toHaveBeenCalledTimes(3);
-        expect(plugin.activeAssetId).toBeNull();
-        expect(window.fontManager.currentFont.path).toBe(
-            '/user/Save Source.babelfont'
-        );
-        expect(abortCalls).toHaveLength(1);
+        expect(plugin.activeAssetId).toBe('asset-save');
+        expect(plugin._liveSession).toBeNull();
+        expect(window.fontManager.currentFont.path).toBe('asset-save');
+        expect(plugin.hasConnectionProblem('asset-save')).toBe(true);
+        // The finalized asset is the user’s font now.
+        expect(abortCalls).toHaveLength(0);
     });
 
     test('saveAs returns only after the direct live-room attach reaches connected', async () => {
@@ -5005,6 +5007,7 @@ describe('relayPeerWindowUpdateToCloud never drops a linked-window edit', () => 
             _attachingSession: null,
             _activeAssetId: 'asset-1',
             _lastSessionAssetId: null,
+            _emitConnectionStatus: () => {},
             ...fields
         });
     }
@@ -5119,6 +5122,7 @@ describe('outbox rows while a reconnect leaves no session', () => {
             _attachingSession: null,
             _activeAssetId: 'asset-1',
             _lastSessionAssetId: null,
+            _emitConnectionStatus: () => {},
             ...fields
         });
     }
@@ -6133,10 +6137,13 @@ describe('CloudPlugin Phase B hardening', () => {
             .mockImplementation(async () => {
                 events.push('attach');
                 plugin._liveSession = newLiveSession;
+                plugin._writeKeptRows(newLiveSession, 'new-asset');
             });
         const finalizeSpy = jest
             .spyOn(plugin, '_finalizePendingAsset')
-            .mockResolvedValue(undefined);
+            .mockImplementation(async () => {
+                events.push('finalize');
+            });
         jest.spyOn(plugin, '_cacheAssetRole').mockImplementation(() => {});
         jest.spyOn(plugin, '_fetchAssetLimits').mockResolvedValue(null);
         jest.spyOn(
@@ -6247,8 +6254,9 @@ describe('CloudPlugin Phase B hardening', () => {
 
             expect(events).toEqual([
                 'seed:font-core,glyph:A',
-                'disconnect-existing',
                 'seed:glyph:B',
+                'finalize',
+                'disconnect-existing',
                 'attach',
                 'relay:font-core',
                 'relay:glyph:A'
@@ -6286,8 +6294,8 @@ describe('CloudPlugin Phase B hardening', () => {
                 'new-asset',
                 expect.objectContaining({
                     shards: [
-                        { documentId: 'font-core', bytes: coreBytes },
-                        { documentId: 'glyph:A', bytes: glyphBytes },
+                        { documentId: 'font-core', bytes: initialCoreBytes },
+                        { documentId: 'glyph:A', bytes: initialGlyphBytes },
                         { documentId: 'glyph:B', bytes: newGlyphBytes }
                     ],
                     receipts: [
@@ -6743,6 +6751,7 @@ describe('CloudPlugin Phase B hardening', () => {
         jest.spyOn(plugin, '_attachLiveSession').mockImplementation(
             async () => {
                 plugin._liveSession = newLiveSession;
+                plugin._writeKeptRows(newLiveSession, 'new-font-b');
             }
         );
         jest.spyOn(plugin, '_finalizePendingAsset').mockResolvedValue(

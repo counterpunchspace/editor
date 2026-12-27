@@ -3,7 +3,8 @@
  */
 
 const {
-    seedDocumentSetWithProgress,
+    loadDocumentSetWithProgress,
+    shardIoOptionsFromSession,
     isTransferCancelled
 } = require('../js/filesystem-plugins/cancellable-shard-transfer.ts');
 const { TransferCancelledError } = require('../js/ui/transfer-progress.ts');
@@ -13,53 +14,34 @@ describe('cancellable shard transfer', () => {
         document.body.innerHTML = '';
     });
 
-    test('passes abort signal and progress into seedDocumentSet', async () => {
-        const seeder = {
-            seedDocumentSet: jest.fn(async (_t, _u, _s, _g, options) => {
+    test('passes abort signal and progress into the shard I/O', async () => {
+        await loadDocumentSetWithProgress({
+            total: 2,
+            work: async (session) => {
+                const options = shardIoOptionsFromSession(session);
                 expect(options.signal).toBeInstanceOf(AbortSignal);
-                await options.onProgress({
+                options.onProgress({
                     completed: 1,
                     total: 2,
                     bytesCompleted: 10,
                     bytesTotal: 20,
                     shardId: 'font-core'
                 });
-                return { coreCheckpointLogId: 0, attestations: [] };
-            })
-        };
-        await seedDocumentSetWithProgress({
-            seeder,
-            token: 't',
-            roomUrl: 'http://127.0.0.1:8787/room/asset-1',
-            shards: [
-                { documentId: 'font-core', bytes: new Uint8Array([1]) },
-                { documentId: 'font-deps', bytes: new Uint8Array([2]) }
-            ],
-            glyphCount: 1
+                expect(session.completed).toBe(1);
+            }
         });
-        expect(seeder.seedDocumentSet).toHaveBeenCalled();
     });
 
-    test('cancel does not locally discard shards; website abort owns rollback', async () => {
-        const seeder = {
-            seedDocumentSet: jest.fn(async (_t, _u, _s, _g, _n, options) => {
-                return new Promise((_resolve, reject) => {
-                    options.signal.addEventListener('abort', () => {
-                        reject(options.signal.reason);
+    test('cancel rejects the transfer as cancelled', async () => {
+        const pending = loadDocumentSetWithProgress({
+            work: (session) =>
+                new Promise((_resolve, reject) => {
+                    const { signal } = shardIoOptionsFromSession(session);
+                    signal.addEventListener('abort', () => {
+                        reject(signal.reason);
                     });
-                });
-            })
-        };
-        const pending = seedDocumentSetWithProgress({
-            seeder,
-            token: 't',
-            roomUrl: 'http://127.0.0.1:8787/room/asset-1',
-            shards: [
-                { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) }
-            ],
-            glyphCount: 1
+                })
         });
-        await Promise.resolve();
         await Promise.resolve();
         document.querySelector('[data-action="cancel"]').click();
         await expect(pending).rejects.toBeInstanceOf(TransferCancelledError);

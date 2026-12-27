@@ -56,7 +56,15 @@ Saving to GitHub prompts to sign in on demand if the user is signed out or the t
 
 Save As asks for a name, a writable format and where to save: this computer, the cloud, GitHub or browser storage. It starts where the font lives; a new font starts at the last destination used, else this computer. The cloud follows the same eligibility as the rest of the editor. Saving over a font that is open in another window is refused.
 
+Save As to the cloud uploads a detached copy, then finalizes the new asset, and only then moves the open font to it. Until the finalize succeeds the original font keeps its cloud session, its read-only state and its documents, so a failure or Cancel changes nothing. After it, the font is the new asset: if its first session does not attach, the editor keeps retrying, and edits made since the upload stay counted as unsent until they reach the new rooms.
+
 Every save, of any font to any place, shows the busy cursor while it runs, from after any location picker until it has finished or failed. A save that fails shows its reason in a notice at the bottom of the window.
+
+Before a save, an export, an update reload, a move into another window and the “unsaved changes” question, `flushPendingEdits()` (`webapp/js/pending-edits.ts`) puts every edit still on its way into the font: the text in the focused field, feature code, kerning, tabs and arrow-key moves. A save writes the font as it was when the save began. An edit made while it writes stays unsaved, and a second Save waits for the first and then writes it.
+
+A save compares a file on this computer with what Counterpunch last read or wrote there. If another app changed the file since, it asks before it overwrites the file; Cancel leaves the file and the unsaved changes as they are. If a folder save fails part way, the next save writes only what is still missing. A file that is already gone counts as deleted.
+
+An action that replaces the open font (a new font, a tour) goes on only if the font was saved or the user chose to discard the changes. A save that failed or was cancelled stops it.
 
 Save in a linked window (Window → Open In New Window) saves through the font's main window, which holds the file, a folder source's layout and the access to them; the linked window is clean afterwards only if the main window's save succeeded. While the main window can't be reached, the linked window saves as it would on its own.
 

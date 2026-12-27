@@ -3668,6 +3668,7 @@ export class PatchSyncEngine {
         shards: ReadonlyArray<EncodedShard>;
         owned: CloudOwnedFontData;
         fontJson: Record<string, unknown>;
+        prebuiltDeps?: FontDepsIndex | null;
     }): void {
         const wasLayout1 = !this.roomLayout;
         const preApplyFeatures = wasLayout1
@@ -3798,9 +3799,13 @@ export class PatchSyncEngine {
         }
         this.syncCloudOwnedProjection(options.owned);
         const existingDeps = readFontDepsIndex(this.depsDoc.getMap('deps'));
-        const desiredDeps = buildFontDepsIndex(options.fontJson);
+        const desiredDeps =
+            options.prebuiltDeps ?? buildFontDepsIndex(options.fontJson);
         if (!this._isDeepEqual(existingDeps, desiredDeps))
-            this.syncCompleteFontDepsFromLoadedGlyphs(options.fontJson);
+            this.syncCompleteFontDepsFromLoadedGlyphs(
+                options.fontJson,
+                options.prebuiltDeps
+            );
     }
     /**
      * Send the core half of adoptRoomLayout once the layout rooms are seeded:

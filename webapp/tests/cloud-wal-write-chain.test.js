@@ -223,6 +223,7 @@ describe('the plugin hands rows to the session in call order', () => {
             _attachingSession: null,
             _activeAssetId: 'asset-1',
             _lastSessionAssetId: null,
+            _emitConnectionStatus: () => {},
             ...fields
         });
     }
@@ -340,6 +341,7 @@ describe('relayPeerWindowUpdateToCloud reports durability', () => {
             _attachingSession: null,
             _activeAssetId: 'asset-1',
             _lastSessionAssetId: null,
+            _emitConnectionStatus: () => {},
             ...fields
         });
     }
@@ -510,7 +512,8 @@ describe('a relay waiting only behind kept rows is not reported as failed', () =
             _liveSession: null,
             _attachingSession: null,
             _activeAssetId: 'asset-1',
-            _lastSessionAssetId: null
+            _lastSessionAssetId: null,
+            _emitConnectionStatus: () => {}
         });
         await CloudPlugin.prototype.persistOutgoingCloudUpdate
             .call(plugin, new Uint8Array([1]), { id: 'kept' }, 'glyph:a')

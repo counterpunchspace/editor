@@ -1072,7 +1072,18 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         return fromState(this._assetConnectionState.get(assetId));
     }
+    /**
+     * Edits of `assetId` that have not reached the cloud. Rows kept in memory
+     * because no session is there count too: a cloud font without its session
+     * never looks saved while it holds an edit (CT-47).
+     */
     getAssetPendingSyncCount(assetId: string): number {
+        return (
+            this._sessionPendingSyncCount(assetId) +
+            keptSessionRowCount(this, assetId)
+        );
+    }
+    private _sessionPendingSyncCount(assetId: string): number {
         return this._resolveAssetMetric(
             assetId,
             this._relayedState.kind === 'active'
@@ -1418,6 +1429,7 @@ export class CloudPlugin extends FilesystemPlugin {
             documentId,
             write
         }) as Promise<T>;
+        if (assetId) this._emitConnectionStatus(assetId);
         if (route.kind === 'no-session')
             return Promise.reject(new CloudSessionMissingError(documentId));
         if (assetId) this._writeKeptRows(route.session, assetId);
@@ -1428,6 +1440,7 @@ export class CloudPlugin extends FilesystemPlugin {
     }
     /** Write the rows kept while there was no session into `session`. */
     private _writeKeptRows(session: CloudLiveSession, assetId: string): void {
+        if (!keptSessionRowCount(this, assetId)) return;
         void writeKeptRowsIntoSession<CloudLiveSession>(
             this,
             session,
@@ -1448,7 +1461,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     );
                 }
             }
-        );
+        ).then(() => this._emitConnectionStatus(assetId));
     }
     private _routeOutboxWrite<T>(
         documentId: string,
@@ -2164,6 +2177,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 // storage failure leaves it in the WAL's memory.
                 () => false
             );
+            if (assetId) this._emitConnectionStatus(assetId);
             if (session) {
                 // The connection is back: it waits only behind the rows
                 // kept before it, written by the same flush. Not a failure.
@@ -2291,11 +2305,13 @@ export class CloudPlugin extends FilesystemPlugin {
             preNormChangeVersion === seed.changeVersion &&
             sameOptionalBytes(seed.coreStateVector, preNormCoreStateVector);
         const fontJson = this._currentFontJson() ?? seed.fontJson;
-        const owned = applyCloudOwnedData(fontJson);
+        const { owned, prebuiltDeps } =
+            this._buildCloudOwnedAndDepsForSeed(fontJson);
         liveBridge.adoptPreparedSeedShards({
             shards: seed.shards,
             owned,
-            fontJson
+            fontJson,
+            prebuiltDeps
         });
         if (wasUnchangedBeforeNormalization) {
             seed.normalizedNonGlyphOnly = true;
@@ -2370,53 +2386,34 @@ export class CloudPlugin extends FilesystemPlugin {
         gatePromise.catch(() => {});
         const blocker = await blockerPromise;
         if (blocker) throw new Error(blocker.title);
-        const hasLiveCloudSession = Boolean(
-            this._liveSession || this._attachingSession
-        );
         let clonedRustHandle: number | null = null;
         let fontJson: Record<string, unknown>;
-        if (hasLiveCloudSession) {
-            const rawRustHandle = getRustDocHandle(rawFontJson);
-            if (rawRustHandle !== null) {
-                clonedRustHandle = copyRustDoc(rawRustHandle);
-                fontJson = createRustDocRootView(clonedRustHandle) as Record<
+        const rawRustHandle = getRustDocHandle(rawFontJson);
+        if (rawRustHandle !== null) {
+            clonedRustHandle = copyRustDoc(rawRustHandle);
+            fontJson = createRustDocRootView(clonedRustHandle) as Record<
+                string,
+                unknown
+            >;
+        } else {
+            try {
+                fontJson = (
+                    typeof structuredClone === 'function'
+                        ? structuredClone(rawFontJson)
+                        : cloneJsonValue(rawFontJson)
+                ) as Record<string, unknown>;
+            } catch {
+                fontJson = cloneJsonValue(rawFontJson) as Record<
                     string,
                     unknown
                 >;
-            } else {
-                try {
-                    fontJson = (
-                        typeof structuredClone === 'function'
-                            ? structuredClone(rawFontJson)
-                            : cloneJsonValue(rawFontJson)
-                    ) as Record<string, unknown>;
-                } catch {
-                    fontJson = cloneJsonValue(rawFontJson) as Record<
-                        string,
-                        unknown
-                    >;
-                }
             }
-        } else {
-            fontJson = rawFontJson;
         }
         try {
             const { owned, prebuiltDeps } =
                 this._buildCloudOwnedAndDepsForSeed(fontJson);
             const incomplete = incompleteCloudSeedReason(fontJson);
             if (incomplete) throw new Error(incomplete);
-            if (!hasLiveCloudSession) {
-                const wroteDeps =
-                    window.patchSyncEngine?.syncCompleteFontDepsFromLoadedGlyphs?.(
-                        fontJson,
-                        prebuiltDeps
-                    );
-                if (wroteDeps === false) {
-                    throw new Error(
-                        'Cloud seed blocked: font-deps could not be rebuilt from loaded glyphs.'
-                    );
-                }
-            }
             const gate = await gatePromise;
             if (!gate.allowed) {
                 throw new Error(
@@ -2426,49 +2423,33 @@ export class CloudPlugin extends FilesystemPlugin {
             const layoutCounts = roomLayoutCounts(fontJson);
             const targetLayout = chooseRoomLayout(layoutCounts);
             const bridge = window.patchSyncEngine;
+            // Build Room Layout 2 / normalized seed shards on a detached clone:
+            // cancelling or failing Save As must change nothing in the open
+            // font, whether it lives in the cloud (CT-361), on disk or in the
+            // browser (CT-47). The live engine takes the layout over once the
+            // new asset is finalized.
             let shards: EncodedShard[];
-            if (hasLiveCloudSession) {
-                // While Cloud Font A is still connected, build Room Layout 2 /
-                // normalized seed shards on a detached clone so cancelling or
-                // failing Save As before cutover never mutates Cloud Font A's
-                // live PatchSyncEngine (CT-361).
-                if (typeof bridge?.prepareDetachedSeedShards === 'function') {
-                    const detached = bridge.prepareDetachedSeedShards({
-                        owned,
-                        fontJson,
-                        layout: targetLayout,
-                        alreadyDetached: true,
-                        prebuiltDeps
-                    });
-                    if (!detached.wroteDeps) {
-                        throw new Error(
-                            'Cloud seed blocked: font-deps could not be rebuilt from loaded glyphs.'
-                        );
-                    }
-                    shards = detached.shards;
-                } else {
-                    shards =
-                        typeof bridge?.encodeDocumentSetForSeed === 'function'
-                            ? (bridge.encodeDocumentSetForSeed({
-                                  copyBytes: false
-                              }) ?? [])
-                            : (bridge?.encodeDocumentSet?.() ?? []);
-                }
-            } else {
-                // New cloud fonts use room layout 2: adopt the layout before
-                // syncing the cloud-owned catalog so catalog entries write once
-                // directly into catalog:N instead of writing + deleting in core.
-                // Note: `seedDocumentSetFromRustDocInRust` creates fresh Yjs
-                // clientIDs that would diverge from `bridge`'s live Yjs state
-                // vectors on room attach, so we encode from `bridge` directly
-                // after fast Rust catalog/deps construction above.
-                bridge?.adoptRoomLayout?.(targetLayout, {
-                    seedsWholeAsset: true
+            if (typeof bridge?.prepareDetachedSeedShards === 'function') {
+                const detached = bridge.prepareDetachedSeedShards({
+                    owned,
+                    fontJson,
+                    layout: targetLayout,
+                    alreadyDetached: true,
+                    prebuiltDeps
                 });
-                bridge?.syncCloudOwnedProjection?.(owned);
+                if (!detached.wroteDeps) {
+                    throw new Error(
+                        'Cloud seed blocked: font-deps could not be rebuilt from loaded glyphs.'
+                    );
+                }
+                shards = detached.shards;
+            } else {
                 shards =
-                    bridge?.encodeDocumentSetForSeed?.({ copyBytes: false }) ??
-                    [];
+                    typeof bridge?.encodeDocumentSetForSeed === 'function'
+                        ? (bridge.encodeDocumentSetForSeed({
+                              copyBytes: false
+                          }) ?? [])
+                        : (bridge?.encodeDocumentSet?.() ?? []);
             }
             // Every part must fit what the cloud can store and compact.
             const problems = findRoomsThatDoNotFit(shards, {
@@ -2485,9 +2466,7 @@ export class CloudPlugin extends FilesystemPlugin {
                     changeVersion:
                         window.fontManager?.currentFont?.changeVersion,
                     coreStateVector: encodeCoreDocStateVector(bridge),
-                    ...(hasLiveCloudSession
-                        ? { deferredNormalization: true }
-                        : {})
+                    deferredNormalization: true
                 };
             }
         } finally {
@@ -4648,7 +4627,7 @@ export class CloudPlugin extends FilesystemPlugin {
         const pending =
             this._liveSession?.pendingSyncCount ??
             (this._activeAssetId
-                ? this.getAssetPendingSyncCount(this._activeAssetId)
+                ? this._sessionPendingSyncCount(this._activeAssetId)
                 : 0);
         const prevSlot = this._sessionSlot;
         this._sessionSlot = { kind: 'disconnected' };

@@ -273,7 +273,7 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
     });
 
     describe('#2100.6: CloudPlugin.saveAs sets _activeAssetId before _attachLiveSession', () => {
-        test('_activeAssetId is already set during _attachLiveSession and cleared on failure', async () => {
+        test('_activeAssetId is already set during _attachLiveSession and stays when it fails after finalize (CT-47)', async () => {
             const seenAssetIdDuringAttach = [];
             const host = {
                 _websiteBaseUrl: 'https://example.test',
@@ -310,7 +310,9 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                 _finalizePendingAsset: jest.fn(),
                 _cacheAssetRole: jest.fn(),
                 _fetchAssetLimits: jest.fn().mockResolvedValue(null),
-                _finalizeCurrentFontAsSavedCloudAsset: jest.fn()
+                _finalizeCurrentFontAsSavedCloudAsset: jest.fn(),
+                _updateConnectionStatus: jest.fn(),
+                connectToRoom: jest.fn().mockResolvedValue(undefined)
             };
 
             const origFetch = global.fetch;
@@ -320,14 +322,6 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                 json: async () => ({ id: 'new-asset', role: 'owner' }),
                 text: async () =>
                     JSON.stringify({ id: 'new-asset', role: 'owner' })
-            });
-            const transferMod = require('../js/filesystem-plugins/cancellable-shard-transfer');
-            jest.spyOn(
-                transferMod,
-                'seedDocumentSetWithProgress'
-            ).mockResolvedValue({
-                coreCheckpointLogId: 1,
-                attestations: []
             });
             const { CloudAdapter } = require('../js/cloud-adapter');
             jest.spyOn(
@@ -361,9 +355,12 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
             try {
                 await expect(
                     cloudPluginSaveAsMethods.saveAs.call(host, 'MyFont')
-                ).rejects.toThrow('attach failed');
+                ).resolves.toBe('new-asset');
                 expect(seenAssetIdDuringAttach).toEqual(['new-asset']);
-                expect(host._activeAssetId).toBeNull();
+                expect(host._activeAssetId).toBe('new-asset');
+                expect(host._abortPendingAsset).not.toHaveBeenCalled();
+                window.dispatchEvent(new Event('online'));
+                expect(host.connectToRoom).toHaveBeenCalledWith('new-asset');
             } finally {
                 global.fetch = origFetch;
             }
