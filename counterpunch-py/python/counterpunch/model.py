@@ -68,9 +68,11 @@ from counterpunch._types import (
     KerningGroupRenameResult,
     KerningPairCleanupPlan,
     KerningPairSide,
+    KerningSkillHint,
     ManualConversionPreflight,
     MetricsSide,
     NodeType,
+    OpenTypeCodeAnalysis,
     OutlineCompatibilityReport,
     PathStrokeOptions,
     PenPointOptions,
@@ -79,6 +81,7 @@ from counterpunch._types import (
     QaMessage,
     ReinterpolateStationResult,
     RemoveStationsResult,
+    ShapingDirection,
     SparseSavePlan,
     StationRef,
     StrokeCapStyle,
@@ -157,8 +160,15 @@ class _FontChild(_ModelBase):
 class FontNames:
     """Live view over `font.names` (OpenType name table).
 
-    Access any OpenType name field as an attribute or key (`font.names.family_name["dflt"] = "MySans"`),
-    and delete localizations with `del font.names.designer["de"]`.
+    Access any OpenType name field as an attribute or key, using `"dflt"` as the default language key
+    (or any BCP-47 tag such as `"de"`, `"fr"`). Delete a localization with `del font.names.designer["de"]`.
+
+    Valid field names:
+    `copyright`, `family_name`, `preferred_subfamily_name`, `unique_id`, `full_name`, `version`,
+    `postscript_name`, `trademark`, `manufacturer`, `designer`, `description`, `manufacturer_url`,
+    `designer_url`, `license`, `license_url`, `typographic_family`, `typographic_subfamily`
+    (alias: `style_name`), `compatible_full_name`, `sample_text`, `postscript_cid_name`,
+    `wws_family_name`, `wws_subfamily_name`, `variations_postscript_name_prefix`.
     """
 
     def __init__(self, font: Font) -> None:
@@ -414,6 +424,7 @@ class Axis(_FontChild):
 
     @property
     def tag(self) -> str:
+        """4-character OpenType axis tag (e.g. `'wght'`, `'wdth'`). Renaming rewrites station/instance/drawing locations."""
         return str(self._data()["tag"])
 
     @tag.setter
@@ -431,8 +442,9 @@ class Axis(_FontChild):
         self._font._backend.update_axis(self._tag, name=cur)
 
     @property
-    def name(self) -> _AttrDictProxy:
-        return _AttrDictProxy(
+    def name(self) -> dict[str, str]:
+        """Localized axis name dict (e.g. `axis.name["dflt"] = "Weight"`)."""
+        return _AttrDictProxy(  # type: ignore[return-value]
             read_fn=lambda: self._data().get("name") or {},
             write_fn=lambda lang, val: self._set_name_lang(lang, str(val)),
             delete_fn=lambda lang: self._set_name_lang(lang, None),
@@ -445,6 +457,7 @@ class Axis(_FontChild):
 
     @property
     def min(self) -> float | None:
+        """Minimum axis value in **userspace** coordinates."""
         val = self._data().get("min")
         return None if val is None else float(val)
 
@@ -454,6 +467,7 @@ class Axis(_FontChild):
 
     @property
     def default(self) -> float | None:
+        """Default axis value in **userspace** coordinates."""
         val = self._data().get("default")
         return None if val is None else float(val)
 
@@ -463,6 +477,7 @@ class Axis(_FontChild):
 
     @property
     def max(self) -> float | None:
+        """Maximum axis value in **userspace** coordinates."""
         val = self._data().get("max")
         return None if val is None else float(val)
 
@@ -472,6 +487,7 @@ class Axis(_FontChild):
 
     @property
     def hidden(self) -> bool:
+        """Whether this axis is hidden in user-facing font menus."""
         return bool(self._data().get("hidden", False))
 
     @hidden.setter
@@ -480,6 +496,7 @@ class Axis(_FontChild):
 
     @property
     def map(self) -> list[tuple[float, float]] | None:
+        """Optional piecewise-linear `[(userspace, designspace), ...]` axis mapping (`avar`)."""
         raw = self._data().get("map")
         if raw is None:
             return None
@@ -619,10 +636,10 @@ class Station(_FontChild):
         return self._id
 
     @property
-    def name(self) -> _AttrDictProxy:
-        """Localized station name (`station.name.dflt`)."""
+    def name(self) -> dict[str, str]:
+        """Live localized station name dict (mutated in-place: `station.name["dflt"] = "Bold"`, `del station.name["de"]`)."""
         setter = getattr(self._font._backend, "set_station_name", None)
-        return _AttrDictProxy(
+        return _AttrDictProxy(  # type: ignore[return-value]
             read_fn=lambda: self._data().get("name") or {},
             write_fn=(lambda lang, val: setter(self._id, lang, str(val))) if callable(setter) else None,
             delete_fn=(lambda lang: setter(self._id, lang, None)) if callable(setter) else None,
@@ -634,9 +651,9 @@ class Station(_FontChild):
         self.location = cur
 
     @property
-    def location(self) -> _AttrDictProxy:
-        """Designspace coordinates of this station."""
-        return _AttrDictProxy(
+    def location(self) -> dict[str, float]:
+        """Designspace coordinates of this station (e.g. `{"wght": 700.0}`)."""
+        return _AttrDictProxy(  # type: ignore[return-value]
             read_fn=lambda: self._data().get("location") or {},
             write_fn=self._set_location_coord,
         )
@@ -648,9 +665,9 @@ class Station(_FontChild):
         )
 
     @property
-    def metrics(self) -> _AttrDictProxy:
-        """Per-station vertical metrics (e.g. `XHeight`, `CapHeight`, `Ascender`, `Descender`)."""
-        return _AttrDictProxy(
+    def metrics(self) -> dict[str, int]:
+        """Live per-station vertical metrics dict (mutated in-place: `station.metrics["XHeight"] = 520`, `del station.metrics["CapHeight"]`). Standard keys: `XHeight`, `CapHeight`, `Ascender`, `Descender`, `ItalicAngle`, `HheaAscender`, `HheaDescender`, `HheaLineGap`, `TypoAscender`, `TypoDescender`, `TypoLineGap`, `WinAscent`, `WinDescent`, `UnderlinePosition`, `UnderlineThickness`, `StrikeoutPosition`, `StrikeoutSize`."""
+        return _AttrDictProxy(  # type: ignore[return-value]
             read_fn=lambda: self._data().get("metrics") or {},
             write_fn=lambda k, v: self._font._backend.set_station_metric(self._id, k, int(round(float(v)))),
             delete_fn=lambda k: self._font._backend.set_station_metric(self._id, k, None),
@@ -714,14 +731,14 @@ class Station(_FontChild):
         )
 
     @property
-    def kerning(self) -> _AttrDictProxy:
-        """LTR kerning pairs keyed by `'left:right'` or `('left', 'right')`."""
-        return self._kerning_proxy("kerning", self._font._backend.set_kerning_pair)
+    def kerning(self) -> dict[str, int]:
+        """Live LTR kerning pairs dict mutated in-place (`station.kerning["A:V"] = -40` or `station.kerning[("A", "V")] = -40`; `del station.kerning["A:V"]`; prefix groups with `@`)."""
+        return self._kerning_proxy("kerning", self._font._backend.set_kerning_pair)  # type: ignore[return-value]
 
     @property
-    def kerning_rtl(self) -> _AttrDictProxy:
-        """RTL kerning pairs keyed by `'first:second'` or `('first', 'second')`."""
-        return self._kerning_proxy("kerning_rtl", self._font._backend.set_kerning_rtl_pair)
+    def kerning_rtl(self) -> dict[str, int]:
+        """Live RTL kerning pairs dict mutated in-place (`station.kerning_rtl["reh-ar:alef-ar"] = -60`; `del` to remove; prefix groups with `@`)."""
+        return self._kerning_proxy("kerning_rtl", self._font._backend.set_kerning_rtl_pair)  # type: ignore[return-value]
 
     def reinterpolateDrawings(self) -> ReinterpolateStationResult:
         """Reinterpolate every non-background drawing belonging to this station from the remaining stations."""
@@ -770,8 +787,9 @@ class Instance(_FontChild):
         self._font._backend.update_instance(self._id, name=cur)
 
     @property
-    def name(self) -> _AttrDictProxy:
-        return _AttrDictProxy(
+    def name(self) -> dict[str, str]:
+        """Localized instance name dict (e.g. `instance.name["dflt"] = "Bold"`)."""
+        return _AttrDictProxy(  # type: ignore[return-value]
             read_fn=lambda: self._data().get("name") or {},
             write_fn=lambda lang, val: self._set_name_lang(lang, str(val)),
             delete_fn=lambda lang: self._set_name_lang(lang, None),
@@ -788,8 +806,9 @@ class Instance(_FontChild):
         self.location = cur
 
     @property
-    def location(self) -> _AttrDictProxy:
-        return _AttrDictProxy(
+    def location(self) -> dict[str, float]:
+        """Designspace coordinates of this named instance (e.g. `{"wght": 700.0}`)."""
+        return _AttrDictProxy(  # type: ignore[return-value]
             read_fn=lambda: self._data().get("location") or {},
             write_fn=self._set_location_coord,
         )
@@ -1098,6 +1117,7 @@ class PenPoint:
 
     @property
     def t(self) -> float:
+        """Curve parameter along the node’s incoming segment in `0.0..1.0` (`1.0` sits directly on the node)."""
         r = self._read()
         return float(r["t"]) if r is not None else 0.0
 
@@ -1107,6 +1127,7 @@ class PenPoint:
 
     @property
     def width(self) -> float | None:
+        """Stroke width in font units at this pen point."""
         r = self._read()
         return float(r["width"]) if r is not None and "width" in r else None
 
@@ -1116,6 +1137,7 @@ class PenPoint:
 
     @property
     def height(self) -> float | None:
+        """Optional calligraphic nib height in font units."""
         r = self._read()
         return float(r["height"]) if r is not None and "height" in r else None
 
@@ -1125,6 +1147,7 @@ class PenPoint:
 
     @property
     def angle(self) -> float:
+        """Nib angle in **degrees**."""
         r = self._read()
         return float(r["angle"]) if r is not None and "angle" in r else 0.0
 
@@ -1134,6 +1157,7 @@ class PenPoint:
 
     @property
     def position(self) -> float | None:
+        """Stroke alignment across the skeleton (`0.0` = left/inside, `0.5` = center, `1.0` = right/outside)."""
         r = self._read()
         return float(r["strokePos"]) if r is not None and "strokePos" in r else None
 
@@ -1143,6 +1167,7 @@ class PenPoint:
 
     @property
     def progIn(self) -> float:
+        """Incoming width-transition progression exponent (default `1.0` = linear)."""
         r = self._read()
         return float(r["progIn"]) if r is not None and "progIn" in r else 1.0
 
@@ -1152,6 +1177,7 @@ class PenPoint:
 
     @property
     def progOut(self) -> float:
+        """Outgoing width-transition progression exponent (default `1.0` = linear)."""
         r = self._read()
         return float(r["progOut"]) if r is not None and "progOut" in r else 1.0
 
@@ -1348,6 +1374,7 @@ class PathStroke:
 
     @property
     def position(self) -> float:
+        """Stroke alignment across the skeleton (`0.0` = left/inside, `0.5` = center, `1.0` = right/outside)."""
         raw = self._attr().get("strokePos")
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             return float(raw)
@@ -1358,27 +1385,30 @@ class PathStroke:
         self._apply({"strokePos": float(value)})
 
     @property
-    def capStart(self) -> str:
-        return _cap_code_to_name(self._attr().get("lineCapStart", 0))
+    def capStart(self) -> StrokeCapStyle:
+        """Start cap style (`'butt'`, `'round'`, `'roundInscribed'`, `'square'`)."""
+        return _cap_code_to_name(self._attr().get("lineCapStart", 0))  # type: ignore[return-value]
 
     @capStart.setter
-    def capStart(self, value: str | int) -> None:
+    def capStart(self, value: StrokeCapStyle | int) -> None:
         self._apply({"lineCapStart": _cap_name_to_code(value)})
 
     @property
-    def capEnd(self) -> str:
-        return _cap_code_to_name(self._attr().get("lineCapEnd", 0))
+    def capEnd(self) -> StrokeCapStyle:
+        """End cap style (`'butt'`, `'round'`, `'roundInscribed'`, `'square'`)."""
+        return _cap_code_to_name(self._attr().get("lineCapEnd", 0))  # type: ignore[return-value]
 
     @capEnd.setter
-    def capEnd(self, value: str | int) -> None:
+    def capEnd(self, value: StrokeCapStyle | int) -> None:
         self._apply({"lineCapEnd": _cap_name_to_code(value)})
 
     @property
-    def join(self) -> str:
-        return _join_code_to_name(self._attr().get("lineJoin", 0))
+    def join(self) -> StrokeJoinStyle:
+        """Corner join style (`'miter'`, `'round'`, `'bevel'`)."""
+        return _join_code_to_name(self._attr().get("lineJoin", 0))  # type: ignore[return-value]
 
     @join.setter
-    def join(self, value: str | int) -> None:
+    def join(self, value: StrokeJoinStyle | int) -> None:
         self._apply({"lineJoin": _join_name_to_code(value)})
 
     def set(
@@ -1480,7 +1510,8 @@ class PathBoolean:
         )
 
     @property
-    def operation(self) -> str | None:
+    def operation(self) -> Literal["subtraction"] | None:
+        """Active non-destructive FIP001 boolean operation (`'subtraction'` or `None`)."""
         return "subtraction" if self.isSubtraction else None
 
     @operation.setter
@@ -1544,7 +1575,7 @@ class Path(_ShapeProxy):
         )
 
     def transform(self, affine: Sequence[float]) -> None:
-        """Apply a 2D affine matrix `[xx, xy, yx, yy, dx, dy]` to all nodes of this path."""
+        """Apply a 2D affine matrix `[xx, xy, yx, yy, dx, dy]` to all nodes of this path (`x' = xx*x + yx*y + dx`, `y' = xy*x + yy*y + dy`)."""
         if len(affine) != 6:
             raise ValueError("affine must be a 6-element sequence [xx, xy, yx, yy, dx, dy]")
         self._font._backend.transform_path(
@@ -1649,16 +1680,26 @@ class Path(_ShapeProxy):
     def __contains__(self, value: object) -> bool:
         return value in self.nodes
 
-    def insertNode(self, index: int, x: float, y: float, nodetype: str = "Line", smooth: bool = False) -> Node:
-        """Insert a node at the specified index."""
+    def insertNode(self, index: int, x: float, y: float, nodetype: NodeType = "Line", smooth: bool = False) -> Node:
+        """Insert a node at `index`. For cubic curves, place two `'OffCurve'` nodes before the target `'Curve'` node."""
         self._font._backend.insert_node(
             self._glyph_name, self._drawing_id, self._shape_index,
             int(index), float(x), float(y), nodetype, bool(smooth),
         )
         return Node(self._font, self._glyph_name, self._drawing_id, self._shape_index, int(index))
 
-    def appendNode(self, x: float, y: float, nodetype: str = "Line", smooth: bool = False) -> Node:
-        """Append a node to the end of the path."""
+    def appendNode(self, x: float, y: float, nodetype: NodeType = "Line", smooth: bool = False) -> Node:
+        """Append a node to the end of the path.
+
+        Example:
+            ```python
+            p = drawing.addPath(closed=True)
+            p.appendNode(0, 0, "Line")
+            p.appendNode(50, 0, "OffCurve")
+            p.appendNode(100, 50, "OffCurve")
+            p.appendNode(100, 100, "Curve", smooth=True)
+            ```
+        """
         idx = len(self)
         return self.insertNode(idx, x, y, nodetype, smooth)
 
@@ -1900,9 +1941,9 @@ class Drawing(_FontChild):
         self.location = cur
 
     @property
-    def location(self) -> _AttrDictProxy:
-        """Designspace coordinates of this drawing (for free drawings)."""
-        return _AttrDictProxy(
+    def location(self) -> dict[str, float]:
+        """Designspace coordinates of this drawing (for free drawings, e.g. `{"wght": 550.0}`)."""
+        return _AttrDictProxy(  # type: ignore[return-value]
             read_fn=lambda: self._data().get("location") or {},
             write_fn=self._set_location_coord,
         )
@@ -1987,7 +2028,7 @@ class Drawing(_FontChild):
         )
 
     def transform(self, affine: Sequence[float]) -> None:
-        """Apply a 2D affine matrix `[xx, xy, yx, yy, dx, dy]` to all shapes and anchors of this drawing."""
+        """Apply a 2D affine matrix `[xx, xy, yx, yy, dx, dy]` to all shapes and anchors of this drawing (`x' = xx*x + yx*y + dx`, `y' = xy*x + yy*y + dy`)."""
         if len(affine) != 6:
             raise ValueError("affine must be a 6-element sequence [xx, xy, yx, yy, dx, dy]")
         self._font._backend.transform_drawing(
@@ -2031,10 +2072,10 @@ class Drawing(_FontChild):
 
     def booleanOp(
         self,
-        op: Literal["union", "difference", "intersection", "xor"],
+        op: BooleanOperation,
         shape_indices: Iterable[int] | None = None,
     ) -> int:
-        """Run a destructive boolean operation on this drawing’s paths and return the resulting path count."""
+        """Run a destructive boolean operation on this drawing’s paths (all paths when `shape_indices` is `None`) and return the resulting path count."""
         idxs = None if shape_indices is None else [int(i) for i in shape_indices]
         return self._font._backend.apply_drawing_boolean(self._glyph_name, self._id, str(op), idxs)
 
@@ -2785,21 +2826,25 @@ class Font(_ModelBase):
         )
 
     def cloud_shard_ids(self) -> list[str]:
+        """Return all Y.Doc shard IDs loaded in this cloud font session."""
         from counterpunch import _core
 
         return list(_core.cloud_shard_ids(self._handle))
 
     def apply_cloud_updates(self, updates: Iterable[tuple[str, bytes]]) -> None:
+        """Apply raw `(shard_id, yjs_update_bytes)` cloud updates to this font."""
         from counterpunch import _core
 
         _core.apply_cloud_remote_updates(self._handle, [(str(s), bytes(r)) for s, r in updates])
 
     def export_cloud_updates(self) -> list[tuple[str, bytes]]:
+        """Export pending local edits as `(shard_id, yjs_update_bytes)` pairs."""
         from counterpunch import _core
 
         return [(sid, bytes(raw)) for sid, raw in _core.export_cloud_push_updates(self._handle)]
 
     def commit_cloud_push(self) -> None:
+        """Mark all exported cloud updates as acknowledged by the room."""
         from counterpunch import _core
 
         _core.commit_cloud_push(self._handle)
@@ -2972,11 +3017,20 @@ class Font(_ModelBase):
         features: Iterable[str] | None = None,
         subset: Iterable[str] | None = None,
         skip_features: bool = False,
-        direction: str | None = None,
+        direction: ShapingDirection | None = None,
         script: str | None = None,
         language: str | None = None,
     ) -> list[ShapedGlyph]:
-        """Compile and shape `text` using pure-Rust `harfrust`."""
+        """Compile and shape `text` using pure-Rust `harfrust`.
+
+        `script` takes an ISO 15924 tag (e.g. `'Latn'`, `'Arab'`), `language` takes a BCP-47 tag
+        (e.g. `'en'`, `'ar'`), and `features` takes OpenType feature tags (e.g. `['smcp', '-liga']`).
+
+        Example:
+            ```python
+            shaped = font.shape("Hello", location={"wght": 700}, direction="ltr", script="Latn", language="en")
+            ```
+        """
         ttf_bytes = self.compile(subset=subset, skip_features=skip_features)
         raw = self._backend.shape_ttf(
             ttf_bytes,
@@ -3036,9 +3090,9 @@ class Font(_ModelBase):
         self._backend.set_date(str(value))
 
     @property
-    def custom_ot_values(self) -> _AttrDictProxy:
-        """Font-wide OpenType table overrides (`OS/2`, `head`, `hhea`, `post`, `CFF`)."""
-        return _AttrDictProxy(
+    def custom_ot_values(self) -> dict[str, JsonValue]:
+        """Live font-wide OpenType table overrides dict mutated in-place (`font.custom_ot_values["os2_vendor_id"] = "CPCH"`, `del font.custom_ot_values["os2_vendor_id"]`). Uses Babelfont snake_case keys such as `os2_vendor_id`, `os2_weight_class`, `os2_width_class`, `os2_fs_selection`, `post_italic_angle`, `hhea_ascender`."""
+        return _AttrDictProxy(  # type: ignore[return-value]
             read_fn=lambda: self._summary().get("custom_ot_values") or {},
             write_fn=lambda k, v: self._backend.set_custom_ot_value(str(k), v),
             delete_fn=lambda k: self._backend.set_custom_ot_value(str(k), None),
@@ -3274,8 +3328,14 @@ class Font(_ModelBase):
         res = self._backend.add_axis(request)
         return Axis(self, str(res["axisTag"]))
 
-    def addGlyph(self, name: str, category: str = "Base", *, codepoints: list[int] | None = None) -> Glyph:
-        """Add a new glyph to the font."""
+    def addGlyph(
+        self,
+        name: str,
+        category: GlyphCategory | str = "Base",
+        *,
+        codepoints: list[int] | None = None,
+    ) -> Glyph:
+        """Add a new glyph to the font. `codepoints` are integer Unicode values (e.g. `[0x0041]`, not `'U+0041'`)."""
         self._backend.add_glyph(str(name), str(category), list(codepoints or []))
         return Glyph(self, str(name))
 
@@ -3327,7 +3387,7 @@ class Font(_ModelBase):
         automatic_features: bool = True,
         codepoint_names: dict[int, str] | None = None,
         extra_renames: dict[str, str] | None = None,
-        kerning_skill_hints: dict[str, dict[str, str]] | None = None,
+        kerning_skill_hints: dict[str, KerningSkillHint] | None = None,
         generated_features: list[GeneratedFeatureSpec] | None = None,
     ) -> ConvertToCounterpunchResult:
         """Run Convert to Counterpunch in pure Rust (glyph renames, automatic
@@ -3363,7 +3423,7 @@ class Font(_ModelBase):
         return self._backend.convert_to_counterpunch(options, inputs)
 
     def rebuildAutomaticCompositesForKerningGroupMembership(
-        self, pair_side: str, glyph_names: Iterable[str]
+        self, pair_side: KerningPairSide, glyph_names: Iterable[str]
     ) -> set[str]:
         """Rebuild automatic ligatures affected by a kerning-group membership change."""
         return self._backend.recompose_for_kerning_group_membership(pair_side, [str(n) for n in glyph_names])
@@ -3397,7 +3457,7 @@ class Font(_ModelBase):
         self,
         *,
         mode: KerningGroupAutoMode = "fill-missing",
-        hints: dict[str, dict[str, str]] | None = None,
+        hints: dict[str, KerningSkillHint] | None = None,
     ) -> KerningGroupPlan:
         """Preflight automatic kerning group assignments across the font."""
         return self._backend.plan_automatic_kerning_groups(str(mode), hints)
@@ -3406,7 +3466,7 @@ class Font(_ModelBase):
         self,
         *,
         mode: KerningGroupAutoMode = "fill-missing",
-        hints: dict[str, dict[str, str]] | None = None,
+        hints: dict[str, KerningSkillHint] | None = None,
         enable_managed: bool = True,
     ) -> KerningGroupPlan:
         """Assign automatic kerning groups across the font."""
@@ -3477,7 +3537,7 @@ class Font(_ModelBase):
         """Write a font-stored plugin setting."""
         self._backend.set_plugin_setting(str(plugin_id), str(setting_id), value)
 
-    def analyzeOpenTypeCode(self, code: str) -> dict[str, bool]:
+    def analyzeOpenTypeCode(self, code: str) -> OpenTypeCodeAnalysis:
         """Analyze OpenType feature code for GSUB/GPOS rules."""
         return self._backend.analyze_opentype_code(str(code))
 

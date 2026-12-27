@@ -37,6 +37,7 @@ CLASS_ORDER = [
     "Axis",
     "Station",
     "Instance",
+    "ShapedGlyph",
 ]
 
 ACCESS_SNIPPETS: dict[str, str] = {
@@ -67,7 +68,32 @@ ACCESS_SNIPPETS: dict[str, str] = {
     "Axis": 'axis = font.findAxisByTag("wght")  # or font.findAxisByName("Weight")',
     "Station": 'station = font.findStationByName("Regular")  # or font.findStation(id)',
     "Instance": 'instance = font.findInstanceByName("Bold")  # or font.instances[0]',
+    "ShapedGlyph": 'shaped = font.shape("Hello")  # list[ShapedGlyph]',
 }
+
+
+def _clean_doc(doc: str) -> str:
+    """Dedent indented code blocks under `Example:` so Markdown renders fenced blocks properly."""
+    if not doc:
+        return ""
+    out_lines: list[str] = []
+    in_example = False
+    for line in doc.splitlines():
+        if line.strip() == "Example:":
+            in_example = True
+            out_lines.append("**Example:**")
+            continue
+        if in_example:
+            if line.startswith("    "):
+                out_lines.append(line[4:])
+                continue
+            elif line.strip() == "":
+                out_lines.append("")
+                continue
+            else:
+                in_example = False
+        out_lines.append(line)
+    return "\n".join(out_lines)
 
 
 def _clean_type(text: str) -> str:
@@ -144,6 +170,15 @@ def _parse_class(cls_node: ast.ClassDef) -> dict:
                     alias = dict(target)
                     alias["name"] = name
                     methods.append(alias)
+        elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+            name = item.target.id
+            if not name.startswith("_"):
+                props[name] = {
+                    "name": name,
+                    "type": _unparse(item.annotation),
+                    "rw": False,
+                    "doc": "",
+                }
         elif isinstance(item, ast.FunctionDef):
             name = item.name
             if name.startswith("_"):
@@ -246,6 +281,14 @@ def generate() -> str:
             "",
             "All objects in the hierarchy are live facades over the underlying font document—mutations take effect immediately. Every object supports `parent()` for navigating up to the root `Font`, value equality (`==`), hashing, and clean `repr()`/`str()` output.",
             "",
+            "### Conventions & Units",
+            "",
+            "- **Font coordinates & metrics:** Font units, Y-up.",
+            "- **Userspace vs. designspace:** `Axis.min`, `Axis.default`, and `Axis.max` are in **userspace**; `Station.location`, `Instance.location`, `Drawing.location`, and `AxisRule` are in **designspace**; `Axis.map` pairs are `(userspace, designspace)`.",
+            "- **Angles:** `ComponentTransform.rotation` and `skew` are in **radians**; `Guide.pos[\"angle\"]`, `Path.rotate(degrees)`, `Drawing.rotate(degrees)`, and `PenPoint.angle` are in **degrees**.",
+            "- **Colors:** `GuideColor` channels (`r`, `g`, `b`, `a`) are integers in `0..255`.",
+            "- **Live dicts:** Dict-like properties (`font.names.*`, `font.custom_ot_values`, `station.name`, `station.metrics`, `station.kerning`, `station.kerning_rtl`) are mutated in-place (`d[k] = v`, `del d[k]`) even when the property itself cannot be reassigned.",
+            "",
             "### Addressing Named Objects",
             "",
             "Every named collection provides `find*` helpers so you never need to scan lists manually:",
@@ -274,7 +317,7 @@ def generate() -> str:
         lines.append(f"## {cls_name}")
         lines.append("")
         if info["doc"]:
-            lines.append(info["doc"])
+            lines.append(_clean_doc(info["doc"]))
             lines.append("")
         snippet = ACCESS_SNIPPETS.get(cls_name)
         if snippet:
@@ -307,7 +350,7 @@ def generate() -> str:
                 prefix = "@classmethod " if m["classmethod"] else ""
                 lines.append(f"#### `{prefix}{m['name']}({m['args']}) -> {m['returns']}`")
                 if m["doc"]:
-                    lines.append(m["doc"])
+                    lines.append(_clean_doc(m["doc"]))
                 lines.append("")
 
         lines.extend(["---", ""])
@@ -324,7 +367,7 @@ def generate() -> str:
             lines.append(f"### {td['name']}")
             lines.append("")
             if td["doc"]:
-                lines.append(td["doc"])
+                lines.append(_clean_doc(td["doc"]))
                 lines.append("")
             if td["fields"]:
                 lines.extend(["| Field | Type |", "| --- | --- |"])

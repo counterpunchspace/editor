@@ -27,12 +27,13 @@ NodeType = Literal[
 
 GlyphCategory = Literal["Base", "Mark", "Ligature", "Unknown"]
 
-StrokeCapStyle = Literal["butt", "round", "square", "triangle", "circle"]
+StrokeCapStyle = Literal["butt", "round", "roundInscribed", "square"]
 StrokeJoinStyle = Literal["round", "miter", "bevel"]
 BooleanOperation = Literal["union", "difference", "intersection", "xor"]
 KerningPairSide = Literal["first", "second"]
 MetricsSide = Literal["left", "right"]
 KerningGroupAutoMode = Literal["fill-missing", "replace-all"]
+ShapingDirection = Literal["ltr", "rtl", "ttb", "btt"]
 
 ProgressCallback = Union[bool, Callable[[str, int, int], None]]
 CompileFilterSpec = Union[str, Callable[["Font"], None]]  # type: ignore[name-defined]
@@ -242,7 +243,33 @@ class FeatureVariationDrawingEntry(TypedDict):
     """
 
     familyId: str
-    drawing: object
+    drawing: "Drawing"  # type: ignore[name-defined]
+
+
+class KerningSkillHint(TypedDict, total=False):
+    """Per-glyph kerning group hint passed to `planAutomaticKerningGroups`, `applyAutomaticKerningGroups`, or `convertToCounterpunch`.
+
+    Example:
+        ```python
+        {"first": "A", "second": "A"}
+        ```
+    """
+
+    first: str
+    second: str
+
+
+class OpenTypeCodeAnalysis(TypedDict):
+    """Result returned by `font.analyzeOpenTypeCode(code)`.
+
+    Example:
+        ```python
+        {"hasGSUB": True, "hasGPOS": False}
+        ```
+    """
+
+    hasGSUB: bool
+    hasGPOS: bool
 
 
 class FeatureCodeBlock(TypedDict, total=False):
