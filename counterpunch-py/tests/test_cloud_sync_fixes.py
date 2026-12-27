@@ -1789,3 +1789,37 @@ def test_ct_c1_hydrate_all_shards_coalesces_initial_structural_pack() -> None:
         "kerning:1",
         "glyph:g3",
     ]
+
+
+def test_ct40_push_follows_a_room_that_moved_to_layout2() -> None:
+    """A push first looks where the room keeps its kerning now, and writes there."""
+    font = cp.Font.from_cloud_snapshot(_load_v0_4_4_docs())
+    with cp.Font.from_json_string(font.toJSONString()) as copy:
+        moved = dict(_core.export_cloud_seed_document_set(copy._handle, False))
+    fetched: list[list[str]] = []
+    pushed: list[str] = []
+
+    class MovedRoom:
+        def fetch_shard_updates(self, shard_ids: list[str]) -> list[tuple[str, bytes]]:
+            fetched.append(list(shard_ids))
+            # This room has no features shard.
+            return [(sid, moved[sid]) for sid in shard_ids if sid in moved and sid != "features"]
+
+        def push_shard_update(self, shard_id: str, update_bytes: bytes) -> dict[str, object]:
+            pushed.append(shard_id)
+            return {"ok": True}
+
+    try:
+        font._cloud_context = {"session": MovedRoom(), "read_only": False}
+        assert font.push() == {"pushed_shards": []}
+        assert fetched == []  # Nothing to send, nothing to ask.
+
+        station = font.stations[0]
+        station.kerning["A:B"] = -77
+        font.push()
+        assert fetched[0] == ["font-core"]
+        assert fetched[1] == ["features", "catalog:0", "kerning:0"]
+        assert "kerning:0" in pushed
+        assert font.stations[0].kerning["A:B"] == -77
+    finally:
+        font.close()

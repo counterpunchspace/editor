@@ -1953,6 +1953,31 @@ class Font(_ModelBase):
 
         _core.commit_cloud_push(self._handle)
 
+    def _fetch_layout_shards(self, session: Any, shard_ids: list[str]) -> list[tuple[str, bytes]]:
+        """Fetch Room Layout 2 shards, with empty bytes for those the room doesn’t have."""
+        updates = self._fetch_session_updates(session, shard_ids)
+        found = {sid for sid, _ in updates}
+        return updates + [(sid, b"") for sid in shard_ids if sid not in found]
+
+    def _follow_room_layout(self, session: Any) -> None:
+        """Load the shards of a layout the room moved to since the last pull.
+
+        Edits pushed to the old layout would be lost.
+        """
+        core = _require_core()
+        if not core.cloud_dirty_shard_ids(self._handle):
+            return
+        updates = self._fetch_session_updates(session, ["font-core"])
+        core_raws = [raw for sid, raw in updates if sid == "font-core" and raw]
+        if not core_raws:
+            return
+        loaded = set(core.cloud_shard_ids(self._handle))
+        layout_ids = json.loads(core.discover_cloud_core_shards(core_raws)).get("layout_shard_ids", [])
+        missing = [sid for sid in dict.fromkeys(layout_ids) if sid not in loaded]
+        if missing:
+            updates.extend(self._fetch_layout_shards(session, missing))
+            core.apply_cloud_remote_updates(self._handle, updates)
+
     def pull(self, shard_ids: Iterable[str] | None = None) -> list[str]:
         """Pull incremental remote updates from the connected Counterpunch Cloud room."""
         core = _require_core()
@@ -1979,7 +2004,7 @@ class Font(_ModelBase):
             layout_ids = [lid for lid in active_layout_ids if lid not in fetched_sids]
             glyph_ids = list(dict.fromkeys(discovered.get("glyph_shard_ids", [])))
             if layout_ids:
-                extra = self._fetch_session_updates(session, layout_ids)
+                extra = self._fetch_layout_shards(session, layout_ids)
                 updates.extend(extra)
                 fetched_sids.update(sid for sid, _ in extra)
             catalog_docs = [
@@ -2018,6 +2043,7 @@ class Font(_ModelBase):
             )
         except (TypeError, ValueError):
             accepts_glyph_meta = False
+        self._follow_room_layout(session)
         pushed: list[str] = []
         for shard_id, raw_update, glyph_meta in _core.export_cloud_push_updates_with_meta(
             self._handle

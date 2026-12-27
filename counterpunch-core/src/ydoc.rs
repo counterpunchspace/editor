@@ -236,6 +236,15 @@ pub struct GlyphSyncReport {
     pub root_changed: bool,
 }
 
+/// CT-40: What a move to Layout 2 takes out of `font-core` (features, kerning,
+/// glyph catalog), as `layout1_parts` reads it.
+struct Layout1Edits {
+    /// Without this session’s unsent edits.
+    base: JsonValue,
+    /// With them, from when the room moved until its new shards are loaded.
+    ours: Option<JsonValue>,
+}
+
 /// Persistent per-font cloud room state holding live `yrs::Doc` shards so
 /// Counterpunch Python can hydrate, receive concurrent remote updates, and
 /// encode minimal incremental Yjs v1 diffs on `font.push()`.
@@ -251,6 +260,9 @@ pub struct CloudRoomState {
     /// CT-6: Accumulated per-glyph-shard layer/root mutation metadata for
     /// uncommitted `glyph:*` shards so retries preserve exact layer scopes.
     pending_glyph_push_meta: HashMap<String, GlyphShardPushMeta>,
+    /// Set from the first Layout 1 edit until a pull shows the room still on
+    /// Layout 1 after the edits were sent.
+    layout1_edits: Option<Layout1Edits>,
 }
 
 impl CloudRoomState {
@@ -328,6 +340,7 @@ impl CloudRoomState {
             room_layout,
             pending_base_sv: HashMap::new(),
             pending_glyph_push_meta: HashMap::new(),
+            layout1_edits: None,
         };
         let font = state.hydrate_font()?;
         Ok((state, font))
@@ -606,6 +619,7 @@ impl CloudRoomState {
             room_layout: Some(layout),
             pending_base_sv: HashMap::new(),
             pending_glyph_push_meta: HashMap::new(),
+            layout1_edits: None,
         };
         Ok((state, shards))
     }
@@ -1011,6 +1025,7 @@ impl CloudRoomState {
             room_layout: Some(layout),
             pending_base_sv: HashMap::new(),
             pending_glyph_push_meta: HashMap::new(),
+            layout1_edits: None,
         };
         Ok((Some(state), shards))
     }
@@ -1019,6 +1034,14 @@ impl CloudRoomState {
     /// (CRDT merge) and re-hydrate the merged `babelfont::Font`.
     pub fn apply_remote_updates(&mut self, updates: &[(&str, &[u8])]) -> CoreResult<Font> {
         let old_layout = self.room_layout.clone();
+        let pulls_core = updates
+            .iter()
+            .any(|(id, bytes)| *id == "font-core" && !bytes.is_empty());
+        let core_is_sent = !self.pending_base_sv.contains_key("font-core");
+        let layout1_ours = match &self.layout1_edits {
+            Some(Layout1Edits { ours: None, .. }) => Some(self.layout1_parts()?),
+            _ => None,
+        };
         for &(doc_id, bytes) in updates {
             if bytes.is_empty() && doc_id.starts_with("glyph:") {
                 continue;
@@ -1054,6 +1077,21 @@ impl CloudRoomState {
         }
         if let Some(core_doc) = self.docs.get("font-core") {
             self.room_layout = parse_room_layout_from_doc(&core_doc.transact());
+        }
+        if pulls_core && core_is_sent && self.room_layout.is_none() {
+            self.layout1_edits = None;
+        } else if let Some(ours) = layout1_ours {
+            let now = match self.room_layout {
+                None => Some(self.layout1_parts()?),
+                Some(_) => None,
+            };
+            if let Some(edits) = self.layout1_edits.as_mut() {
+                match now {
+                    // Take in what other windows changed.
+                    Some(now) => edits.base = merge_edits(&now, &ours, &edits.base),
+                    None => edits.ours = Some(ours),
+                }
+            }
         }
         // CT-9 / CT-15: When room_layout rebased (e.g. kerningBase or catalogBase changed),
         // migrate any uncommitted local kerning/catalog edits from retired shards in
@@ -1167,7 +1205,124 @@ impl CloudRoomState {
                 true
             });
         }
+        self.move_layout1_edits()?;
         self.hydrate_font()
+    }
+
+    fn layout1_parts(&self) -> CoreResult<JsonValue> {
+        let mut header = self.stored_header()?;
+        let txn = self.docs["font-core"].transact();
+        let catalog = txn
+            .get_map("font")
+            .and_then(|font| font.get(&txn, "glyphCatalog"))
+            .map(|catalog| yval_to_json(&txn, catalog));
+        Ok(serde_json::json!({
+            "features": header.remove("features"),
+            "masters": header.remove("masters"),
+            "glyphCatalog": catalog,
+        }))
+    }
+
+    /// CT-40: Write unsent Layout 1 edits into the shards the room moved to,
+    /// once all of them are here. Where another window changed the same value
+    /// there since, that one stays, as in the browser’s `carryOverLayout1Edits`.
+    fn move_layout1_edits(&mut self) -> CoreResult<()> {
+        let Some(layout) = self.room_layout.clone() else {
+            return Ok(());
+        };
+        let loaded = |id: &String| self.docs.contains_key(id);
+        if !layout.all_asset_shard_ids().iter().all(loaded) {
+            return Ok(());
+        }
+        let Some(Layout1Edits {
+            base,
+            ours: Some(ours),
+        }) = self.layout1_edits.take()
+        else {
+            return Ok(());
+        };
+        let theirs = self.stored_header()?.remove("features").unwrap_or_default();
+        let features = match theirs {
+            JsonValue::Null => ours["features"].clone(),
+            _ => merge_edits(&theirs, &base["features"], &ours["features"]),
+        };
+        if features != theirs {
+            self.write_layout2_features(&features)?;
+        }
+        self.write_layout2_kerning(&layout, &base, &ours, true)?;
+        let base = &base["glyphCatalog"];
+        for (gid, entry) in ours["glyphCatalog"].as_object().into_iter().flatten() {
+            if base.get(gid) == Some(entry) {
+                continue;
+            }
+            self.mutate_shard_tracked(layout.catalog_doc_id(gid), true, |txn| {
+                let catalog = txn.get_or_insert_map("catalog");
+                let stored = catalog.get(txn, gid).map(|entry| yval_to_json(txn, entry));
+                let stored = stored.unwrap_or_default();
+                match merge_edits(&stored, &base[gid.as_str()], entry) {
+                    JsonValue::Object(next) => {
+                        write_catalog_entry(txn, &catalog, gid, &stored, next)
+                    }
+                    _ => Ok(()),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    fn write_layout2_features(&mut self, features: &JsonValue) -> CoreResult<bool> {
+        self.mutate_shard_tracked("features".to_string(), true, |txn| {
+            let root = txn.get_or_insert_map("font");
+            let map = get_or_insert_child_map(txn, &root, "features");
+            sync_features_into_ymap(txn, &map, features);
+            Ok(())
+        })
+    }
+
+    /// Write the pairs that differ between two font headers; with
+    /// `only_unchanged`, only where the room still holds the value in `base`.
+    fn write_layout2_kerning(
+        &mut self,
+        layout: &RoomLayout,
+        base: &JsonValue,
+        ours: &JsonValue,
+        only_unchanged: bool,
+    ) -> CoreResult<()> {
+        let held = kerning_by_key(base);
+        let desired = kerning_by_key(ours);
+        let mut edits: HashMap<String, Vec<(&String, Option<i64>)>> = HashMap::new();
+        for key in held.keys().filter(|key| !desired.contains_key(*key)) {
+            edits
+                .entry(kerning_doc_id(layout, key))
+                .or_default()
+                .push((key, None));
+        }
+        for (key, value) in desired.iter().filter(|(key, v)| held.get(*key) != Some(v)) {
+            edits
+                .entry(kerning_doc_id(layout, key))
+                .or_default()
+                .push((key, Some(*value)));
+        }
+        for (kdoc_id, edits) in edits {
+            self.mutate_shard_tracked(kdoc_id, true, |txn| {
+                let kmap = txn.get_or_insert_map("kerning");
+                for (key, value) in edits {
+                    let stored = kmap.get(txn, key).map(|v| yval_to_json(txn, v));
+                    let stored = stored.as_ref().and_then(kerning_value);
+                    if only_unchanged && stored.as_ref() != held.get(key) {
+                        continue;
+                    }
+                    match value {
+                        Some(v) => set_if_changed_any(txn, &kmap, key, Any::Number(v as f64)),
+                        None => {
+                            kmap.remove(txn, key);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Whether there are uncommitted staged push updates awaiting confirmation.
@@ -1466,6 +1621,13 @@ impl CloudRoomState {
         core_dirty: bool,
     ) -> CoreResult<()> {
         let mut touched_core = core_dirty || !removed_glyphs.is_empty();
+        if self.room_layout.is_none()
+            && self.layout1_edits.is_none()
+            && (touched_core || !dirty_glyphs.is_empty())
+        {
+            let base = self.layout1_parts()?;
+            self.layout1_edits = Some(Layout1Edits { base, ours: None });
+        }
         let mut catalog_glyphs: Vec<(String, String)> = Vec::new(); // (glyph_id, glyph_name) for added + dirty glyphs
         let mut removed_shard_ids: Vec<String> = Vec::new();
 
@@ -1612,46 +1774,11 @@ impl CloudRoomState {
                     .get("features")
                     .filter(|v| Some(*v) != stored.get("features"));
                 if let Some(feat_val) = feat_val {
-                    self.mutate_shard_tracked("features".to_string(), true, |txn| {
-                        let root = txn.get_or_insert_map("font");
-                        let fmap = get_or_insert_child_map(txn, &root, "features");
-                        sync_features_into_ymap(txn, &fmap, feat_val);
-                        Ok(())
-                    })?;
+                    self.write_layout2_features(feat_val)?;
                 }
 
                 // Room Layout 2: sync `kerning:<n>` shards
-                let held = kerning_by_key(&base);
-                let desired = kerning_by_key(&ours);
-                let mut edits: HashMap<String, Vec<(&String, Option<i64>)>> = HashMap::new();
-                for key in held.keys().filter(|key| !desired.contains_key(*key)) {
-                    edits
-                        .entry(kerning_doc_id(&layout, key))
-                        .or_default()
-                        .push((key, None));
-                }
-                for (key, value) in desired.iter().filter(|(key, v)| held.get(*key) != Some(v)) {
-                    edits
-                        .entry(kerning_doc_id(&layout, key))
-                        .or_default()
-                        .push((key, Some(*value)));
-                }
-                for (kdoc_id, edits) in edits {
-                    self.mutate_shard_tracked(kdoc_id, true, |txn| {
-                        let kmap = txn.get_or_insert_map("kerning");
-                        for (key, value) in edits {
-                            match value {
-                                Some(v) => {
-                                    set_if_changed_any(txn, &kmap, key, Any::Number(v as f64))
-                                }
-                                None => {
-                                    kmap.remove(txn, key);
-                                }
-                            }
-                        }
-                        Ok(())
-                    })?;
-                }
+                self.write_layout2_kerning(&layout, &base, &ours, false)?;
             }
 
             // Sync `font-core` (in Layout 2, `sync_core_font_into_ymap` strips
@@ -4511,6 +4638,11 @@ pub fn sync_features_into_ymap(
     }
 }
 
+/// A stored kerning value as the model reads it.
+fn kerning_value(stored: &JsonValue) -> Option<i64> {
+    Some((stored.as_f64()? + 0.5).floor() as i64)
+}
+
 /// Every kerning pair of a font header by its Layout 2 key, `<station>|<l|r>|<pair>`.
 fn kerning_by_key(header: &JsonValue) -> HashMap<String, i64> {
     let mut out = HashMap::new();
@@ -4521,7 +4653,7 @@ fn kerning_by_key(header: &JsonValue) -> HashMap<String, i64> {
         }
         for (field, dir) in [("kerning", 'l'), ("kerning_rtl", 'r')] {
             for (pair, value) in station[field].as_object().into_iter().flatten() {
-                if let Some(value) = value.as_i64() {
+                if let Some(value) = kerning_value(value) {
                     out.insert(format!("{id}|{dir}|{pair}"), value);
                 }
             }
@@ -8027,14 +8159,8 @@ mod stage4b_tests {
         let theirs = two
             .encode_push_updates(&font_two, &dirty, &[], false)
             .unwrap();
-        fn refs(updates: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
-            updates
-                .iter()
-                .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
-                .collect()
-        }
-        one.apply_remote_updates(&refs(&theirs)).unwrap();
-        two.apply_remote_updates(&refs(&ours)).unwrap();
+        one.apply_remote_updates(&as_refs(&theirs)).unwrap();
+        two.apply_remote_updates(&as_refs(&ours)).unwrap();
         let expected = serde_json::json!({
             "edges": { &a: { &b: "metrics-key" } },
             "sourceRevision": { &a: "0", &b: "0" }
@@ -8045,6 +8171,192 @@ mod stage4b_tests {
             root_json(&one, "catalog:0", "catalog"),
             root_json(&two, "catalog:0", "catalog")
         );
+    }
+
+    /// `two_glyph_room` as a Layout 1 room, and what its other windows send
+    /// when a browser moves it to Layout 2.
+    fn layout1_room() -> (Vec<(String, Vec<u8>)>, Vec<(String, Vec<u8>)>) {
+        let (state, shards) = two_glyph_room();
+        let (glyphs, layout2): (Vec<_>, Vec<_>) = shards
+            .into_iter()
+            .partition(|(id, _)| id.starts_with("glyph:") || id == "font-deps");
+        let mut core = JsonValue::Object(state.stored_header().unwrap());
+        core["glyphCatalog"] = root_json(&state, "catalog:0", "catalog");
+        let doc = Doc::new();
+        {
+            let mut txn = doc.transact_mut();
+            let font = txn.get_or_insert_map("font");
+            for (key, value) in core.as_object().unwrap() {
+                insert_json_as_ytype(&mut txn, &font, key, value);
+            }
+        }
+        let mut before = glyphs;
+        before.push(("font-core".to_string(), encode_ydoc_state(&doc)));
+        {
+            let mut txn = doc.transact_mut();
+            let layout = txn.get_or_insert_map("layout");
+            for (key, value) in [
+                ("version", 2.0),
+                ("catalogBuckets", 1.0),
+                ("kerningBuckets", 1.0),
+            ] {
+                layout.insert(&mut txn, key, Any::Number(value));
+            }
+            let font = txn.get_or_insert_map("font");
+            font.remove(&mut txn, "features");
+            font.remove(&mut txn, "glyphCatalog");
+            let Some(Value::YArray(stations)) = font.get(&txn, "masters") else {
+                panic!("no masters")
+            };
+            for i in 0..stations.len(&txn) {
+                if let Some(Value::YMap(station)) = stations.get(&txn, i) {
+                    station.remove(&mut txn, "kerning");
+                }
+            }
+        }
+        let mut moved = vec![("font-core".to_string(), encode_ydoc_state(&doc))];
+        moved.extend(layout2.into_iter().filter(|(id, _)| id != "font-core"));
+        (before, moved)
+    }
+
+    fn as_refs(updates: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
+        updates
+            .iter()
+            .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
+            .collect()
+    }
+
+    #[test]
+    fn ct40_unsent_layout1_edits_follow_the_room_to_layout2() {
+        // The layout can arrive before its shards do.
+        for core_first in [false, true] {
+            let (before, mut moved) = layout1_room();
+            {
+                // A pair and a class that another window added after the move.
+                let (mut peer, mut font) = {
+                    let mut all = as_refs(&before);
+                    all.extend(as_refs(&moved));
+                    CloudRoomState::from_document_set(&all).unwrap()
+                };
+                font.masters[0]
+                    .kerning
+                    .insert(("A".into(), "B".into()), -33);
+                font.features
+                    .classes
+                    .insert("Y".into(), font.features.classes["X"].clone());
+                let sent = peer.encode_push_updates(&font, &[], &[], true).unwrap();
+                moved.extend(sent);
+            }
+            let (mut state, mut font) =
+                CloudRoomState::from_document_set(&as_refs(&before)).unwrap();
+            assert!(state.room_layout.is_none());
+            assert_eq!(font.masters[0].kerning[&("A".into(), "A".into())], -20);
+            let a = glyph_id(&state, "A");
+
+            // An edit sent on Layout 1 is part of the room, not of this move.
+            font.note = Some("sent".into());
+            state.encode_push_updates(&font, &[], &[], true).unwrap();
+            state.commit_push();
+
+            font.masters[0].kerning.clear();
+            font.masters[1]
+                .kerning
+                .insert(("B".into(), "A".into()), -77);
+            font.features.features[0].1.code = "# edited".into();
+            font.glyphs.get_mut("A").unwrap().codepoints = vec![65, 913];
+            state
+                .stage_local_edits(&font, &["A".to_string()], &[], true)
+                .unwrap();
+            if core_first {
+                let (core, rest) = moved.split_at(1);
+                state.apply_remote_updates(&as_refs(core)).unwrap();
+                moved = rest.to_vec();
+            }
+            let merged = state.apply_remote_updates(&as_refs(&moved)).unwrap();
+
+            let pairs = |station: usize| -> Vec<(String, i16)> {
+                let kerning = &merged.masters[station].kerning;
+                kerning
+                    .iter()
+                    .map(|((l, r), v)| (format!("{l}:{r}"), *v))
+                    .collect()
+            };
+            assert_eq!(pairs(0), [("A:B".to_string(), -33)]);
+            assert_eq!(pairs(1), [("B:A".to_string(), -77)]);
+            assert_eq!(merged.features.features[0].1.code, "# edited");
+            assert!(merged.features.classes.contains_key("Y"));
+            let ids: HashSet<String> = state.pending_push_shard_ids().into_iter().collect();
+            for id in ["kerning:0", "features", "catalog:0"] {
+                assert!(ids.contains(id), "{id} not in {ids:?}");
+            }
+            let entry = &root_json(&state, "catalog:0", "catalog")[&a];
+            assert_eq!(
+                entry["codepoints"],
+                serde_json::json!({ "65": true, "913": true })
+            );
+
+            // What is sent now is all another window needs.
+            let sent = state.encode_push_updates(&merged, &[], &[], false).unwrap();
+            state.commit_push();
+            let (mut peer_before, mut peer_moved) = (before, moved);
+            peer_before.append(&mut peer_moved);
+            peer_before.extend(sent);
+            let (_, peer) = CloudRoomState::from_document_set(&as_refs(&peer_before)).unwrap();
+            assert_eq!(peer.masters[1].kerning, merged.masters[1].kerning);
+            assert_eq!(peer.features.features[0].1.code, "# edited");
+        }
+    }
+
+    #[test]
+    fn ct40_edits_sent_to_layout1_just_after_the_move_are_not_lost() {
+        let (before, mut moved) = layout1_room();
+        let (mut state, mut font) = CloudRoomState::from_document_set(&as_refs(&before)).unwrap();
+        font.masters[0]
+            .kerning
+            .insert(("A".into(), "A".into()), -50);
+        font.masters[1]
+            .kerning
+            .insert(("B".into(), "A".into()), -77);
+        moved.extend({
+            let mut all = as_refs(&before);
+            all.extend(as_refs(&moved));
+            let (mut peer, mut font) = CloudRoomState::from_document_set(&all).unwrap();
+            font.masters[0]
+                .kerning
+                .insert(("A".into(), "A".into()), -60);
+            peer.encode_push_updates(&font, &[], &[], true).unwrap()
+        });
+        state.encode_push_updates(&font, &[], &[], true).unwrap();
+        state.commit_push();
+        let merged = state.apply_remote_updates(&as_refs(&moved)).unwrap();
+        assert_eq!(merged.masters[1].kerning[&("B".into(), "A".into())], -77);
+        // The value another window set in the new shard is newer.
+        assert_eq!(merged.masters[0].kerning[&("A".into(), "A".into())], -60);
+        assert_eq!(state.pending_push_shard_ids(), ["kerning:0"]);
+    }
+
+    #[test]
+    fn ct40_layout1_edits_of_others_are_not_moved_as_ours() {
+        let (before, moved) = layout1_room();
+        let open = || CloudRoomState::from_document_set(&as_refs(&before)).unwrap();
+        let (mut state, mut font) = open();
+        font.masters[1]
+            .kerning
+            .insert(("B".into(), "A".into()), -77);
+        state.stage_local_edits(&font, &[], &[], true).unwrap();
+        // Another window’s Layout 1 edit, which a later one undid before the move.
+        let (mut peer, mut peer_font) = open();
+        peer_font.masters[0]
+            .kerning
+            .insert(("A".into(), "B".into()), -5);
+        let sent = peer
+            .encode_push_updates(&peer_font, &[], &[], true)
+            .unwrap();
+        state.apply_remote_updates(&as_refs(&sent)).unwrap();
+        let merged = state.apply_remote_updates(&as_refs(&moved)).unwrap();
+        assert_eq!(merged.masters[1].kerning.len(), 1);
+        assert_eq!(merged.masters[0].kerning.len(), 1);
+        assert_eq!(merged.masters[0].kerning[&("A".into(), "A".into())], -20);
     }
 
     #[test]
