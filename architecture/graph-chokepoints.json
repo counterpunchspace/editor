@@ -16,7 +16,7 @@
             "description": "Steady-state Rust worker document updates enter through the bridge-owned forwarding boundary.",
             "query": "MATCH (caller)-[:CodeRelation {type:'CALLS'}]->(sink:Method {name:'forwardWorkerYjsUpdate'}) WHERE sink.filePath = 'webapp/js/font-manager.ts' AND NOT caller.filePath STARTS WITH 'webapp/tests/' RETURN caller.name AS caller_name, caller.filePath AS caller_path",
             "allowedCallers": [
-                "webapp/js/change-bridge-init.ts::initializeBridge"
+                "webapp/js/change-bridge-init.ts::emitWorkerYjsUpdate"
             ]
         },
         {

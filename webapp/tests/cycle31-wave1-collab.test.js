@@ -136,6 +136,7 @@ describe('Cycle 31 Wave 1 — Collab, Memory & Overview TS fixes', () => {
         view.detachLinesVirtualization = () => {};
         view.applyOverviewTileLayout = () => {};
         view.visibleGlyphIds = ['g-a', 'g-b', 'g-c'];
+        view.glyphDataById = new Map();
         view.tiles = new Map([
             ['g-a', { element: elA }],
             ['g-b', { element: elB }],

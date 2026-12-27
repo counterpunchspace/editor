@@ -120,11 +120,13 @@ describe('Mega-Round 32 compile-pipeline regressions', () => {
             expect(rawRunPythonAsync).not.toHaveBeenCalled();
             expect(runHostPythonAsync).toHaveBeenNthCalledWith(
                 1,
-                '_cp_compile_filter_setup("de.yanone.harakat")'
+                '_cp_compile_filter_setup("de.yanone.harakat")',
+                { allowModelMutation: true }
             );
             expect(runHostPythonAsync).toHaveBeenNthCalledWith(
                 2,
-                '_cp_compile_filter_takedown("de.yanone.harakat")'
+                '_cp_compile_filter_takedown("de.yanone.harakat")',
+                { allowModelMutation: true }
             );
             delete window.pyodide;
         });

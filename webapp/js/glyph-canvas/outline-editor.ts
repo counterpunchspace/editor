@@ -10402,7 +10402,11 @@ export class OutlineEditor {
                   }
             : exactNormalized;
         if (mergedExactNormalized) {
-            delete mergedExactNormalized.__preferExactComponentTransforms;
+            // The mark describes the shapes loaded now, never those before
+            // them: a save needs it to keep the compile shift out of the font.
+            if (preferExactComponentTransforms)
+                mergedExactNormalized.__preferExactComponentTransforms = true;
+            else delete mergedExactNormalized.__preferExactComponentTransforms;
         }
         if (
             mergedExactNormalized &&
