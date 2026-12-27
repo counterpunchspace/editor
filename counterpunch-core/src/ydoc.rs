@@ -3398,6 +3398,94 @@ fn normalize_core_font_json(obj: &mut JsonMap<String, JsonValue>) {
     }
 }
 
+/// Round the numbers at `path` below `value` into `min..=max`; `*` stands for
+/// every item. Rounds halves up, like the browser’s `Math.round`.
+fn round_integers(value: &mut JsonValue, path: &[&str], min: f64, max: f64) {
+    match (path, value) {
+        ([], number) => {
+            if let Some(v) = number.as_f64() {
+                *number = JsonValue::from((v + 0.5).floor().clamp(min, max) as i64);
+            }
+        }
+        (["*", rest @ ..], JsonValue::Array(items)) => {
+            items
+                .iter_mut()
+                .for_each(|item| round_integers(item, rest, min, max));
+        }
+        (["*", rest @ ..], JsonValue::Object(fields)) => {
+            fields
+                .values_mut()
+                .for_each(|item| round_integers(item, rest, min, max));
+        }
+        ([key, rest @ ..], JsonValue::Object(fields)) => {
+            if let Some(item) = fields.get_mut(*key) {
+                round_integers(item, rest, min, max);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// CT-41: The browser stores plain numbers where Babelfont has integers, and
+/// one fraction would make the whole room unreadable.
+fn round_header_integers(header: &mut JsonValue) {
+    const U16: (f64, f64) = (0.0, u16::MAX as f64);
+    const I32: (f64, f64) = (i32::MIN as f64, i32::MAX as f64);
+    const KERN: (f64, f64) = (i16::MIN as f64, i16::MAX as f64);
+    for (path, (min, max)) in [
+        (&["upm"][..], U16),
+        (&["version", "*"], U16),
+        (&["masters", "*", "metrics", "*"], I32),
+        (&["masters", "*", "kerning", "*"], KERN),
+        (&["masters", "*", "kerning_rtl", "*"], KERN),
+        (&["masters", "*", "guides", "*", "color", "*"], I32),
+    ] {
+        round_integers(header, path, min, max);
+    }
+    for (key, max) in [
+        ("head_flags", u16::MAX as u32),
+        ("head_lowest_rec_ppem", u16::MAX as u32),
+        ("os2_us_weight_class", u16::MAX as u32),
+        ("os2_us_width_class", u16::MAX as u32),
+        ("os2_fs_type", u16::MAX as u32),
+        ("os2_family_class", u16::MAX as u32),
+        ("os2_fs_selection", u16::MAX as u32),
+        ("os2_unicode_range1", u32::MAX),
+        ("os2_unicode_range2", u32::MAX),
+        ("os2_unicode_range3", u32::MAX),
+        ("os2_unicode_range4", u32::MAX),
+        ("os2_code_page_range1", u32::MAX),
+        ("os2_code_page_range2", u32::MAX),
+    ] {
+        round_integers(header, &["custom_ot_values", key], 0.0, max as f64);
+        round_integers(
+            header,
+            &["masters", "*", "custom_ot_values", key],
+            0.0,
+            max as f64,
+        );
+    }
+    for path in [
+        &["custom_ot_values", "os2_panose", "*"][..],
+        &["masters", "*", "custom_ot_values", "os2_panose", "*"],
+    ] {
+        round_integers(header, path, 0.0, u8::MAX as f64);
+    }
+}
+
+fn round_glyph_integers(glyph: &mut JsonValue) {
+    let (min, max) = (i32::MIN as f64, i32::MAX as f64);
+    round_integers(glyph, &["codepoints", "*"], 0.0, u32::MAX as f64);
+    round_integers(glyph, &["layers", "*", "layer_index"], min, max);
+    round_integers(glyph, &["layers", "*", "color", "*"], min, max);
+    round_integers(
+        glyph,
+        &["layers", "*", "guides", "*", "color", "*"],
+        min,
+        max,
+    );
+}
+
 /// Read a header from `stored_header` (with or without `glyphs`) into the
 /// typed model, filling in the keys Babelfont requires.
 fn font_from_stored(mut header: JsonMap<String, JsonValue>) -> CoreResult<Font> {
@@ -3421,7 +3509,12 @@ fn font_from_stored(mut header: JsonMap<String, JsonValue>) -> CoreResult<Font> 
     ] {
         header.entry(key.to_string()).or_insert(default);
     }
-    serde_json::from_value(JsonValue::Object(header))
+    let mut font = JsonValue::Object(header);
+    round_header_integers(&mut font);
+    for glyph in font["glyphs"].as_array_mut().into_iter().flatten() {
+        round_glyph_integers(glyph);
+    }
+    serde_json::from_value(font)
         .map_err(|e| CoreError::Hydration(format!("Failed to deserialize hydrated font: {e}")))
 }
 
@@ -3726,7 +3819,9 @@ pub fn sync_glyph_json_into_ymap_tracked(
     // only writes what this session edited.
     let stored = reconstruct_glyph_json(txn, glyph_map)?;
     let merged;
-    let glyph_json = match serde_json::from_value::<babelfont::Glyph>(stored.clone()) {
+    let mut readable = stored.clone();
+    round_glyph_integers(&mut readable);
+    let glyph_json = match serde_json::from_value::<babelfont::Glyph>(readable) {
         Ok(read) => {
             let base = serde_json::to_value(&read).map_err(|e| {
                 CoreError::Hydration(format!("Failed to serialize glyph '{}': {e}", read.name))
@@ -7539,6 +7634,88 @@ mod stage4b_tests {
         assert_eq!(root_json(&state, "font-core", "font"), before);
         let ids: Vec<&str> = updates.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["kerning:0"]);
+    }
+
+    #[test]
+    fn ct41_a_fraction_in_an_integer_field_does_not_lock_the_room() {
+        let color = serde_json::json!({ "r": 1.5, "g": 2.4, "b": -0.6, "a": 255.2 });
+        let core: Vec<(Vec<&str>, JsonValue)> = vec![
+            (vec!["upm"], serde_json::json!(1000.4)),
+            (vec!["version"], serde_json::json!([1.2, 0.5])),
+            (
+                vec!["masters", "metrics", "Ascender"],
+                serde_json::json!(799.5),
+            ),
+            (vec!["masters", "guides", "color"], color.clone()),
+            (
+                vec!["masters", "custom_ot_values"],
+                serde_json::json!({ "os2_us_weight_class": 400.5, "os2_unicode_range1": 1.2,
+                    "os2_panose": [2.2, 0, 5.5, 3, 0, 0, 0, 2, 0, 4] }),
+            ),
+            (
+                vec!["custom_ot_values"],
+                serde_json::json!({ "head_flags": 3.4, "os2_fs_type": -2, "os2_code_page_range2": 7.7 }),
+            ),
+        ];
+        let glyph: Vec<(Vec<&str>, JsonValue)> = vec![
+            (vec!["layers", "m1", "layer_index"], serde_json::json!(1.5)),
+            (vec!["layers", "m1", "color"], color.clone()),
+            (vec!["layers", "m1", "guidesById", "gm1", "color"], color),
+        ];
+        let (state, _) = two_glyph_room();
+        let shard = state.shard_id_for_glyph("A").unwrap();
+        for (doc_id, root, edits) in [
+            ("font-core", "font", core),
+            (shard.as_str(), "glyph", glyph),
+        ] {
+            for (path, value) in edits {
+                browser_set(&state, doc_id, root, &path, value);
+            }
+        }
+        browser_set(
+            &state,
+            "kerning:0",
+            "kerning",
+            &["m1|l|A:A"],
+            serde_json::json!(-20.5),
+        );
+        browser_set(
+            &state,
+            "kerning:0",
+            "kerning",
+            &["m1|r|A:B"],
+            serde_json::json!(1e6),
+        );
+
+        let (mut state, mut font) = reopen(&state);
+        assert_eq!((font.upm, font.version), (1000, (1, 1)));
+        let station = &font.masters[0];
+        assert_eq!(station.metrics.values().copied().collect::<Vec<_>>(), [800]);
+        assert_eq!(station.kerning[&("A".into(), "A".into())], -20);
+        assert_eq!(station.kerning_rtl[&("A".into(), "B".into())], i16::MAX);
+        assert_eq!(station.custom_ot_values.os2_us_weight_class, Some(401));
+        assert_eq!(font.custom_ot_values.os2_fs_type, Some(0));
+        let drawing = &font.glyphs.get("A").unwrap().layers[0];
+        assert_eq!(drawing.layer_index, Some(2));
+        let color = drawing.color.as_ref().unwrap();
+        assert_eq!((color.r, color.g, color.b, color.a), (2, 2, -1, 255));
+
+        // Opening the room and editing something else keeps the stored fractions.
+        let before = root_json(&state, "kerning:0", "kerning");
+        font.masters[0].kerning.insert(("B".into(), "A".into()), -7);
+        font.glyphs.get_mut("A").unwrap().layers[1].width = 501.0;
+        let updates = state
+            .encode_push_updates_with_meta(&font, &["A".to_string()], &[], true)
+            .unwrap();
+        let ids: Vec<&str> = updates.iter().map(|u| u.shard_id.as_str()).collect();
+        assert_eq!(ids, [shard.as_str(), "kerning:0"]);
+        assert_eq!(
+            updates[0].glyph_meta.as_ref().unwrap().changed_layer_ids,
+            ["m2"]
+        );
+        let mut expected = before;
+        expected["m1|l|B:A"] = (-7).into();
+        assert_eq!(root_json(&state, "kerning:0", "kerning"), expected);
     }
 
     #[test]
