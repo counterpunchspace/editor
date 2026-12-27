@@ -238,6 +238,163 @@ describe('Save As to the cloud: finalize is the commit point', () => {
         );
     });
 
+    describe('CT-47: finalize without a readable answer', () => {
+        let server;
+        const answer = (status, body) => ({
+            ok: status < 400,
+            status,
+            json: async () => body,
+            text: async () => JSON.stringify(body)
+        });
+
+        /** The website’s asset routes; `finalize` answers each attempt. */
+        beforeEach(() => {
+            server = { state: 'pending', finalize: [], calls: [] };
+            plugin._finalizePendingAsset.mockRestore();
+            plugin._abortPendingAsset.mockRestore();
+            plugin._finalizeRetryDelaysMs = [0, 0];
+            jest.spyOn(
+                CloudAdapter.prototype,
+                'seedDocumentSet'
+            ).mockImplementation(async (_token, _roomUrl, shards) => {
+                seededShards.push(...shards);
+                return {
+                    coreCheckpointLogId: null,
+                    attestations: shards.map((shard, index) => ({
+                        shardId: shard.documentId,
+                        checkpointLogId: index + 1,
+                        checkpointSha256: 'sha',
+                        byteLength: shard.bytes.byteLength
+                    }))
+                };
+            });
+            global.fetch = jest.fn(async (url, options) => {
+                const route = String(url).split(`/${SAVED}`)[1];
+                if (route === undefined)
+                    return answer(201, {
+                        asset: { id: SAVED, name: 'Copy', role: 'owner' }
+                    });
+                if (route !== '/seed-grant') server.calls.push(route || 'get');
+                if (server.offline) throw new TypeError('Failed to fetch');
+                if (route === '/finalize')
+                    return (
+                        server.finalize.shift() ??
+                        (() => {
+                            if (server.state !== 'pending')
+                                return answer(409, {
+                                    error: 'Asset is not pending bootstrap'
+                                });
+                            server.state = 'active';
+                            return answer(200, { success: true });
+                        })
+                    )();
+                if (route === '/abort') {
+                    if (server.state === 'pending') server.state = 'purged';
+                    return answer(200, {
+                        success: true,
+                        lifecycleState: server.state
+                    });
+                }
+                if (options?.method && options.method !== 'GET')
+                    throw new Error(`unexpected ${options.method}`);
+                return server.state === 'active'
+                    ? answer(200, { asset: { id: SAVED } })
+                    : answer(404, { error: 'Not found' });
+            });
+            openFont('/user/Source.babelfont');
+            const session = newSession();
+            jest.spyOn(plugin, '_attachLiveSession').mockImplementation(
+                async () => {
+                    plugin._liveSession = session;
+                }
+            );
+        });
+
+        const finalizedButLost = () => {
+            server.state = 'active';
+            throw new TypeError('Failed to fetch');
+        };
+
+        test('the asset was finalized: the save goes on', async () => {
+            server.finalize = [finalizedButLost];
+
+            await expect(plugin.handleSaveAs('Copy')).resolves.toBe(true);
+
+            expect(server.calls).toEqual(['/finalize', 'get']);
+            expect(window.fontManager.currentFont.path).toBe(SAVED);
+        });
+
+        test('the server refuses a second finalize: the first one counts', async () => {
+            // The first attempt still ran when the state was read.
+            server.finalize = [
+                () => answer(503, {}),
+                () => {
+                    server.state = 'active';
+                    return answer(409, {
+                        error: 'Asset is not pending bootstrap'
+                    });
+                }
+            ];
+
+            await expect(plugin.handleSaveAs('Copy')).resolves.toBe(true);
+            expect(server.calls).toEqual([
+                '/finalize',
+                'get',
+                '/finalize',
+                'get'
+            ]);
+        });
+
+        test('the asset was not finalized: it is finalized again', async () => {
+            server.finalize = [
+                () => {
+                    throw new TypeError('Failed to fetch');
+                }
+            ];
+
+            await expect(plugin.handleSaveAs('Copy')).resolves.toBe(true);
+            expect(server.calls).toEqual(['/finalize', 'get', '/finalize']);
+        });
+
+        test('it was finalized after the last look: the rollback finds out', async () => {
+            const lost = () => answer(503, {});
+            server.finalize = [lost, lost, lost];
+            const fetch = global.fetch;
+            global.fetch = jest.fn(async (url, options) => {
+                if (String(url).endsWith('/abort')) server.state = 'active';
+                return await fetch(url, options);
+            });
+
+            await expect(plugin.handleSaveAs('Copy')).resolves.toBe(true);
+            expect(window.fontManager.currentFont.path).toBe(SAVED);
+        });
+
+        test('a refusal fails at once and rolls back', async () => {
+            server.finalize = [
+                () => answer(409, { error: 'Glyph limit reached' })
+            ];
+
+            await expect(plugin.handleSaveAs('Copy')).rejects.toThrow(
+                'Glyph limit reached'
+            );
+            expect(server.calls).toEqual(['/finalize', 'get', '/abort']);
+            expect(server.state).toBe('purged');
+        });
+
+        test('nothing can be found out: the font stays as it was and the message says so', async () => {
+            const before = stateOf(bridge);
+            server.offline = true;
+
+            await expect(plugin.handleSaveAs('Copy')).rejects.toThrow(
+                /couldn’t find out whether the save finished/
+            );
+            expect(stateOf(bridge)).toEqual(before);
+            expect(window.fontManager.currentFont.path).toBe(
+                '/user/Source.babelfont'
+            );
+        });
+    });
+
     test('CT-47: a saved disk font shares the rooms’ state and relays nothing', async () => {
         openFont('/user/Source.babelfont');
         const session = newSession();

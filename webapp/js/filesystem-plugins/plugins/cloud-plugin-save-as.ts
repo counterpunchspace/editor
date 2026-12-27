@@ -71,7 +71,7 @@ interface CloudPluginSaveAsHost extends CloudPendingAssetHost {
     _applyDeferredSeedNormalizationAfterDisconnect?(
         seed: CloudSaveSeedCapture
     ): void;
-    _abortPendingAsset(assetId: string): Promise<void>;
+    _abortPendingAsset(assetId: string): Promise<'active' | 'aborted'>;
     _attachLiveSession(options: {
         assetId: string;
         token: string;
@@ -385,16 +385,20 @@ export const cloudPluginSaveAsMethods = {
                     });
                     finalizeMs = performance.now() - finalizeStartedAt;
                 } catch (error) {
-                    await this._abortPendingAsset(assetId).catch(
-                        (abortError) => {
-                            console.warn(
-                                '[CloudPlugin]',
-                                'Failed to abort pending cloud asset:',
-                                abortError
-                            );
-                        }
-                    );
-                    throw error;
+                    const rolledBack = await this._abortPendingAsset(
+                        assetId
+                    ).catch((abortError) => {
+                        console.warn(
+                            '[CloudPlugin]',
+                            'Failed to abort pending cloud asset:',
+                            abortError
+                        );
+                    });
+                    // Finalized after all, after the last look at its state.
+                    if (rolledBack !== 'active') throw error;
+                    recordCollabTrace('save-as-finalized-at-rollback', [], {
+                        assetId
+                    });
                 } finally {
                     seeder.disconnect();
                 }

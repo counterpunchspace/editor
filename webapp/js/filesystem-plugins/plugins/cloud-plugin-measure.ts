@@ -30,7 +30,7 @@ interface CloudPluginMeasureHost extends CloudPendingAssetHost {
             glyphCount: number;
         }
     ): Promise<void>;
-    _abortPendingAsset(assetId: string): Promise<void>;
+    _abortPendingAsset(assetId: string): Promise<'active' | 'aborted'>;
 }
 
 export const cloudPluginMeasureMethods = {

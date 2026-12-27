@@ -5390,6 +5390,14 @@ export class CloudPlugin extends FilesystemPlugin {
             roomUrl: data.roomUrl
         };
     }
+    /** Waits before asking again when finalizing gets no clear answer. */
+    private _finalizeRetryDelaysMs = [1_000, 3_000, 8_000];
+    /**
+     * Finalize the new asset. When the answer is lost, unclear, or says it is
+     * no longer pending, the website may have finalized it all the same: its
+     * state decides, and while it is still pending, finalize is sent again.
+     * The website finalizes an asset once, however often it is asked.
+     */
     private async _finalizePendingAsset(
         assetId: string,
         seed?: {
@@ -5411,34 +5419,86 @@ export class CloudPlugin extends FilesystemPlugin {
                 'Cloud seed finalize requires core and deps write receipts'
             );
         }
-        const resp = await fetchCloudWebsite(
-            this._websiteBaseUrl,
-            `/api/cloud/assets/${encodeURIComponent(assetId)}/finalize`,
-            {
-                method: 'POST',
-                cache: 'no-store',
-                timeoutMs: 30_000,
-                body: {
-                    glyphCount:
-                        seed?.glyphCount ??
-                        listGlyphRecords(this._currentFontJson() || {}).length,
-                    coreRevision: coreReceipt.checkpointSha256,
-                    depsRevision: depsReceipt.checkpointSha256,
-                    shardIds: shards.length
-                        ? shards.map((shard) => shard.documentId)
-                        : receipts.map((receipt) => receipt.shardId),
-                    receipts
-                }
+        const body = {
+            glyphCount:
+                seed?.glyphCount ??
+                listGlyphRecords(this._currentFontJson() || {}).length,
+            coreRevision: coreReceipt.checkpointSha256,
+            depsRevision: depsReceipt.checkpointSha256,
+            shardIds: shards.length
+                ? shards.map((shard) => shard.documentId)
+                : receipts.map((receipt) => receipt.shardId),
+            receipts
+        };
+        for (let attempt = 0; ; attempt += 1) {
+            let failure: Error;
+            let refused = false;
+            try {
+                const resp = await fetchCloudWebsite(
+                    this._websiteBaseUrl,
+                    `/api/cloud/assets/${encodeURIComponent(assetId)}/finalize`,
+                    {
+                        method: 'POST',
+                        cache: 'no-store',
+                        timeoutMs: 30_000,
+                        body
+                    }
+                );
+                if (resp.ok) return;
+                const failBody = await resp.text().catch(() => '');
+                failure = new Error(
+                    `finalize request failed: ${resp.status} ${failBody}`
+                );
+                refused =
+                    resp.status < 500 &&
+                    resp.status !== 408 &&
+                    resp.status !== 429;
+            } catch (error) {
+                failure =
+                    error instanceof Error ? error : new Error(String(error));
             }
-        );
-        if (!resp.ok) {
-            const failBody = await resp.text().catch(() => '');
-            throw new Error(
-                `finalize request failed: ${resp.status} ${failBody}`
+            const active = await this._isAssetActive(assetId);
+            recordCollabTrace('save-as-finalize-unclear', [], {
+                assetId,
+                attempt,
+                active,
+                refused,
+                detail: failure.message
+            });
+            if (active) return;
+            if (refused && active === false) throw failure;
+            if (attempt >= this._finalizeRetryDelaysMs.length) {
+                throw active === false
+                    ? failure
+                    : new Error(
+                          'Counterpunch couldn’t find out whether the save finished, because the server can’t be reached. This font is unchanged. If the new font shows up in your cloud fonts, it is complete.'
+                      );
+            }
+            await new Promise((resolve) =>
+                setTimeout(resolve, this._finalizeRetryDelaysMs[attempt])
             );
         }
     }
-    private async _abortPendingAsset(assetId: string): Promise<void> {
+    /** Whether an asset is finalized; null when the website can’t say. */
+    private async _isAssetActive(assetId: string): Promise<boolean | null> {
+        try {
+            const resp = await fetchCloudWebsite(
+                this._websiteBaseUrl,
+                `/api/cloud/assets/${encodeURIComponent(assetId)}`,
+                { cache: 'no-store', timeoutMs: 15_000 }
+            );
+            return resp.ok ? true : resp.status === 404 ? false : null;
+        } catch {
+            return null;
+        }
+    }
+    /**
+     * Roll a pending asset back. The website leaves a finalized one alone
+     * and says so: then the result is `active`.
+     */
+    private async _abortPendingAsset(
+        assetId: string
+    ): Promise<'active' | 'aborted'> {
         const resp = await fetchCloudWebsite(
             this._websiteBaseUrl,
             `/api/cloud/assets/${encodeURIComponent(assetId)}/abort`,
@@ -5448,9 +5508,13 @@ export class CloudPlugin extends FilesystemPlugin {
                 body: { reason: 'bootstrap_failed' }
             }
         );
-        if (resp.status === 404 || resp.ok) {
+        if (resp.status === 404) return 'aborted';
+        if (resp.ok) {
             // One attempt. A partial purge finishes via resumeAbandonedCloudPurges.
-            return;
+            const data: { lifecycleState?: string } = await resp
+                .json()
+                .catch(() => ({}));
+            return data.lifecycleState === 'active' ? 'active' : 'aborted';
         }
         const body = await resp.text().catch(() => '');
         throw new Error(`abort request failed: ${resp.status} ${body}`);
