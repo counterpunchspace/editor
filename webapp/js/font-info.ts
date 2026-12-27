@@ -84,6 +84,7 @@ import {
     type LocalizedStringEditorHandle,
     type LocalizedStringEditorOptions
 } from './localized-string-editor';
+import { trackOpenFont } from './edit-target';
 import { designspaceToUserspace, userspaceToDesignspace } from './locations';
 import type { DesignspaceLocation, UserspaceLocation } from './locations';
 import { openAddAxisDialog } from './add-axis-dialog';
@@ -1411,14 +1412,6 @@ class FontInfoManager {
         });
     }
     /**
-     * Whether the font open now is still open later. A remote sync may replace
-     * the model object, so this compares the opened font.
-     */
-    private trackOpenFont(): () => boolean {
-        const openedFont = window.fontManager?.currentFont;
-        return () => window.fontManager?.currentFont === openedFont;
-    }
-    /**
      * Follow a rendered record by its id (an axis by its tag), because a
      * collaborator can move or delete records while a field has focus.
      */
@@ -1426,7 +1419,7 @@ class FontInfoManager {
         kind: 'station' | 'instance' | 'axis',
         index: number
     ): TrackedRecord {
-        const isFontOpen = this.trackOpenFont();
+        const isFontOpen = trackOpenFont();
         const keyOf = (i: number): string | undefined =>
             kind === 'axis'
                 ? this.getRecord(kind, i)?.tag
@@ -4191,7 +4184,7 @@ class FontInfoManager {
         input: HTMLInputElement | HTMLTextAreaElement,
         onCommit: (rawValue: string) => string | null
     ): void {
-        const isFontOpen = this.trackOpenFont();
+        const isFontOpen = trackOpenFont();
         let lastCommittedValue = input.value;
         this.bindFieldCommitKeydown(
             input,
@@ -4268,7 +4261,7 @@ class FontInfoManager {
                 'Written to head.created. Shown in your local time and stored as UTC. Now stamps the current date and time.'
             )
         );
-        const isFontOpen = this.trackOpenFont();
+        const isFontOpen = trackOpenFont();
         this.bindFieldCommitKeydown(
             input,
             () => {
@@ -4317,7 +4310,7 @@ class FontInfoManager {
         };
         let lastCommittedVersion = cloneVersionValue(version);
         setInputsFromVersion(lastCommittedVersion);
-        const isFontOpen = this.trackOpenFont();
+        const isFontOpen = trackOpenFont();
         const commit = (): void => {
             const [lastMajor, lastMinor] = (lastCommittedVersion ?? []).map(
                 String
@@ -4411,7 +4404,7 @@ class FontInfoManager {
         this.namesFieldsContainer.innerHTML = '';
         this.namesFieldEditors.clear();
         const context = this.buildNameFallbackContext();
-        const isFontOpen = this.trackOpenFont();
+        const isFontOpen = trackOpenFont();
         FONT_NAME_GROUPS.forEach((group) => {
             const { section: groupEl, fields: fieldsEl } =
                 this.createFontInfoSection(group.title, group.description);

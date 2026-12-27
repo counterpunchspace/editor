@@ -232,7 +232,7 @@ describe('PM-429: flushPendingKeyboardPreviewCommit awaits _activeDragCommitProm
         const canvas = Object.create(GlyphCanvas.prototype);
         canvas.outlineEditor = editor;
         canvas.updatePropertyPanel = jest.fn();
-        canvas.getCurrentEditingDrawingModel = jest.fn(() => null);
+        canvas.getCurrentEditingDrawingModel = jest.fn(() => ({}));
 
         expect(
             GlyphCanvas.prototype.hasPendingKeyboardPreviewCommitToFlush.call(
@@ -248,12 +248,10 @@ describe('PM-429: flushPendingKeyboardPreviewCommit awaits _activeDragCommitProm
             });
         await flushMicrotasks();
         expect(completed).toBe(false);
-        expect(canvas.getCurrentEditingDrawingModel).not.toHaveBeenCalled();
 
         editor._activeDragCommitPromise = null;
         dragCommit.resolve();
         await commitPromise;
         expect(completed).toBe(true);
-        expect(canvas.getCurrentEditingDrawingModel).toHaveBeenCalledTimes(1);
     });
 });

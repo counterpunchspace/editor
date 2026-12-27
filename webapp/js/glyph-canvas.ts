@@ -146,6 +146,7 @@ import {
 } from './clipboard';
 import { attachCursorContextMenu } from './tippy-utils';
 import { syncModelSidebearingEditToCanvas } from './sidebearing-utils';
+import { trackOpenFont } from './edit-target';
 import { getUndoRedoContext } from './undo-redo-context';
 import { mountModalOverlay } from './ui/confirm-dialog';
 import { getCommittedChangeRefreshPromise } from './change-bridge-init';
@@ -5989,8 +5990,11 @@ class GlyphCanvas {
         if (!glyph) return null;
         return glyph.findDrawingById(drawingId) || null;
     }
-    private getSelectedComponentModels(drawing: Drawing): Component[] {
-        const componentIndices = this.outlineEditor.selectedComponents;
+    private getSelectedComponentModels(
+        drawing: Drawing,
+        componentIndices: readonly number[] = this.outlineEditor
+            .selectedComponents
+    ): Component[] {
         if (componentIndices.length === 0) return [];
         const components: Component[] = [];
         for (const componentIndex of componentIndices) {
@@ -5999,8 +6003,10 @@ class GlyphCanvas {
         }
         return components;
     }
-    private getSelectedAnchorModels(drawing: Drawing): Anchor[] {
-        const anchorIndices = this.outlineEditor.selectedAnchors;
+    private getSelectedAnchorModels(
+        drawing: Drawing,
+        anchorIndices: readonly number[] = this.outlineEditor.selectedAnchors
+    ): Anchor[] {
         if (anchorIndices.length === 0) return [];
         const anchors: Anchor[] = [];
         for (const anchorIndex of anchorIndices) {
@@ -6172,10 +6178,12 @@ class GlyphCanvas {
             onConfirm: (glyphNames) => {
                 const reference = glyphNames[0];
                 if (reference) {
-                    void this.commitComponentReferenceChange(
-                        drawing,
-                        component,
-                        reference
+                    this.trackPropertyCommit(
+                        this.commitComponentReferenceChange(
+                            drawing,
+                            component,
+                            reference
+                        )
                     );
                 }
             },
@@ -6208,6 +6216,58 @@ class GlyphCanvas {
             );
         if (flushPromise) await flushPromise;
     }
+    /**
+     * Remember the drawing an edit is for. After an await, the function finds
+     * it again, or returns null once it or its font is gone: the user may be
+     * on another glyph, and a remote sync may have rebuilt the model.
+     */
+    private trackDrawing(drawing: Drawing): () => Drawing | null {
+        const fontModel = window.currentFontModel;
+        const isFontOpen = trackOpenFont();
+        const drawingId = drawing.id;
+        const glyphName = drawing.parent?.()?.name;
+        return () => {
+            const isSameModel = window.currentFontModel === fontModel;
+            if (!isFontOpen()) return null;
+            const liveModel = fontManager.currentFont?.fontModel;
+            if (liveModel && glyphName && drawingId)
+                return (
+                    liveModel
+                        .resolveGlyphView(glyphName)
+                        ?.findDrawingById(drawingId) ?? null
+                );
+            return isSameModel ? drawing : null;
+        };
+    }
+    private isEditingDrawing(drawing: Drawing): boolean {
+        const active = this.getCurrentEditingDrawingModel();
+        return (
+            active?.id === drawing.id &&
+            active?.parent()?.name === drawing.parent()?.name
+        );
+    }
+    private propertyCommits?: Set<Promise<void>>;
+    private trackPropertyCommit(commit: Promise<void> | void): void {
+        if (!commit) return;
+        const commits = (this.propertyCommits ??= new Set());
+        const tracked = commit
+            .catch((error: unknown) =>
+                console.error('Property panel edit failed:', error)
+            )
+            .finally(() => commits.delete(tracked));
+        commits.add(tracked);
+    }
+    /**
+     * Resolves once every property panel edit and paced kerning write is in
+     * the font. Returns undefined when nothing is waiting.
+     */
+    flushPendingPropertyEdits(): Promise<void> | undefined {
+        this.textModeKerningWrites.flush();
+        if (!this.propertyCommits?.size) return undefined;
+        return Promise.all(this.propertyCommits).then(() =>
+            this.textModeKerningWrites.flush()
+        );
+    }
     private shouldHandleEditorCanvasKeyEvent(e: KeyboardEvent): boolean {
         if (!isViewFocused('view-editor')) {
             // View activation via keyboard can leave the canvas focused
@@ -6226,15 +6286,18 @@ class GlyphCanvas {
     }): Drawing | null | Promise<Drawing | null> {
         if (options?.skipIfDragging && this.outlineEditor.draggingSomething)
             return null;
+        const drawing = this.getCurrentEditingDrawingModel();
         const flushPromise =
             GlyphCanvas.prototype.flushPendingKeyboardPreviewIfNeeded.call(
                 this
             );
-        const finish = (): Drawing | null =>
+        if (!flushPromise || !drawing) return drawing;
+        const resolve = GlyphCanvas.prototype.trackDrawing.call(this, drawing);
+        return flushPromise.then(() =>
             options?.skipIfDragging && this.outlineEditor.draggingSomething
                 ? null
-                : this.getCurrentEditingDrawingModel();
-        return flushPromise ? flushPromise.then(finish) : finish();
+                : resolve()
+        );
     }
     private async awaitPreparedPropertyPanelDrawing(options?: {
         skipIfDragging?: boolean;
@@ -6253,7 +6316,15 @@ class GlyphCanvas {
         component: Component,
         reference: string
     ): Promise<void> {
+        const resolveDrawing = this.trackDrawing(drawing);
+        const selectedComponents = [...this.outlineEditor.selectedComponents];
         await GlyphCanvas.prototype.awaitPendingKeyboardPreviewFlush.call(this);
+        const liveDrawing = resolveDrawing();
+        if (!liveDrawing) {
+            this.updatePropertyPanel();
+            return;
+        }
+        drawing = liveDrawing;
         if (!reference || component.reference === reference) {
             this.updatePropertyPanel();
             return;
@@ -6263,14 +6334,13 @@ class GlyphCanvas {
         const componentIndex = drawing.shapes?.findIndex(
             (shape) => shape.isComponent() && shape.asComponent() === component
         );
-        const selectedComponentIndex =
-            this.outlineEditor.selectedComponents.find((shapeIndex) => {
-                const shape = drawing.shapes?.[shapeIndex];
-                if (!shape?.isComponent()) return false;
-                return component.id
-                    ? shape.asComponent().id === component.id
-                    : shape.asComponent().reference === component.reference;
-            });
+        const selectedComponentIndex = selectedComponents.find((shapeIndex) => {
+            const shape = drawing.shapes?.[shapeIndex];
+            if (!shape?.isComponent()) return false;
+            return component.id
+                ? shape.asComponent().id === component.id
+                : shape.asComponent().reference === component.reference;
+        });
         const targetComponentIndex =
             componentIndex !== undefined && componentIndex >= 0
                 ? componentIndex
@@ -6313,7 +6383,9 @@ class GlyphCanvas {
             onConfirm: (glyphNames) => {
                 const reference = glyphNames[0];
                 if (reference)
-                    void this.addComponentToDrawing(drawing, reference);
+                    this.trackPropertyCommit(
+                        this.addComponentToDrawing(drawing, reference)
+                    );
             },
             onClose: () => this.focusCanvasNextTick()
         });
@@ -6427,6 +6499,7 @@ class GlyphCanvas {
             }
         );
         if (!tx) return;
+        if (!this.isEditingDrawing(drawing)) return;
         const guideIndex = (drawing.guides?.length ?? 1) - 1;
         this.clearOutlineSelection();
         this.outlineEditor.selectedGuideHandle =
@@ -6709,8 +6782,19 @@ class GlyphCanvas {
         label: string,
         mutate: () => void
     ): Promise<void> {
+        const drawing = this.getCurrentEditingDrawingModel();
+        const resolveDrawing = drawing && this.trackDrawing(drawing);
+        const fontModel = fontManager.currentFont?.fontModel;
         await GlyphCanvas.prototype.awaitPendingKeyboardPreviewFlush.call(this);
         if (this.outlineEditor.draggingSomething) return;
+        // `mutate` holds a guide of this model, so a rebuilt one is no use.
+        if (
+            fontManager.currentFont?.fontModel !== fontModel ||
+            (resolveDrawing && !resolveDrawing())
+        ) {
+            this.updatePropertyPanel();
+            return;
+        }
         const tx = this.runDrawingPropertyPanelTransaction(
             label,
             'keyboard-guide',
@@ -6815,6 +6899,8 @@ class GlyphCanvas {
                     drawing.addGuide(pos, name, color);
                     newIndex = (drawing.guides?.length ?? 1) - 1;
                 }
+                if (this.getGuideOwningDrawingModel()?.id !== drawing.id)
+                    return;
                 this.outlineEditor.selectedPoints = [];
                 this.outlineEditor.selectedAnchors = [];
                 this.outlineEditor.selectedComponents = [];
@@ -6829,13 +6915,13 @@ class GlyphCanvas {
     private async commitAnchorNamePropertyPanelValue(
         value: string
     ): Promise<void> {
+        const selectedIndices = [...this.outlineEditor.selectedAnchors];
         const drawing =
             await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
                 this,
                 { skipIfDragging: true }
             );
         if (!drawing) return;
-        const selectedIndices = [...this.outlineEditor.selectedAnchors];
         if (selectedIndices.length !== 1) {
             this.updatePropertyPanel();
             return;
@@ -6958,12 +7044,16 @@ class GlyphCanvas {
         field: AnchorPositionField,
         value: string
     ): Promise<void> {
+        const selectedIndices = [...this.outlineEditor.selectedAnchors];
         await this.commitNumericPropertyPanelEdit(
             value,
             'Set anchor position',
             'keyboard-anchor',
             (drawing, numericValue) => {
-                const selectedAnchors = this.getSelectedAnchorModels(drawing);
+                const selectedAnchors = this.getSelectedAnchorModels(
+                    drawing,
+                    selectedIndices
+                );
                 if (selectedAnchors.length === 0) return null;
                 let changed = false;
                 for (const anchor of selectedAnchors) {
@@ -6986,13 +7076,16 @@ class GlyphCanvas {
         field: ComponentTransformField,
         value: string
     ): Promise<void> {
+        const selectedIndices = [...this.outlineEditor.selectedComponents];
         await this.commitNumericPropertyPanelEdit(
             value,
             'Set component transform',
             'keyboard-outline',
             (drawing, numericValue) => {
-                const selectedComponents =
-                    this.getSelectedComponentModels(drawing);
+                const selectedComponents = this.getSelectedComponentModels(
+                    drawing,
+                    selectedIndices
+                );
                 if (selectedComponents.length === 0) return null;
                 if (
                     (field === 'translateX' || field === 'translateY') &&
@@ -7026,6 +7119,7 @@ class GlyphCanvas {
     private async commitComponentAutoAlignmentPropertyPanelValue(
         checked: boolean
     ): Promise<void> {
+        const componentIndices = [...this.outlineEditor.selectedComponents];
         const currentDrawing =
             await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
                 this
@@ -7033,7 +7127,6 @@ class GlyphCanvas {
         if (!currentDrawing) return;
         const glyph = currentDrawing.parent();
         if (!glyph) return;
-        const componentIndices = this.outlineEditor.selectedComponents;
         if (componentIndices.length === 0) return;
         await this.commitAndFinalizeDrawingMutation({
             label: 'Set component automatic alignment',
@@ -7063,13 +7156,16 @@ class GlyphCanvas {
     private async commitComponentAnchorPropertyPanelValue(
         value: string
     ): Promise<void> {
+        const selectedIndices = [...this.outlineEditor.selectedComponents];
         const currentDrawing =
             await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
                 this
             );
         if (!currentDrawing) return;
-        const selectedComponents =
-            this.getSelectedComponentModels(currentDrawing);
+        const selectedComponents = this.getSelectedComponentModels(
+            currentDrawing,
+            selectedIndices
+        );
         if (selectedComponents.length !== 1) return;
         const component = selectedComponents[0];
         const nextAnchor = value.trim() || undefined;
@@ -7119,12 +7215,18 @@ class GlyphCanvas {
         side: 'left' | 'right',
         value: string
     ): Promise<void> {
-        const fontBefore = window.currentFontModel;
+        const targetDrawing = this.getCurrentEditingDrawingModel();
+        if (!targetDrawing) return;
+        const resolveDrawing = GlyphCanvas.prototype.trackDrawing.call(
+            this,
+            targetDrawing
+        );
         const flushPromise =
             GlyphCanvas.prototype.flushPendingKeyboardPreviewIfNeeded.call(
                 this
             );
         if (flushPromise) await flushPromise;
+        let waited = Boolean(flushPromise);
         const trimmedValue = value.trim();
         if (trimmedValue && !isPlainNumericInputValue(trimmedValue)) {
             if (
@@ -7136,25 +7238,32 @@ class GlyphCanvas {
                         trimmedValue
                     ) ?? [];
                 if (missing.length > 0) {
+                    waited = true;
                     await window.fontManager.ensureSparseHydration({
                         glyphNames: missing,
                         purpose: 'ui'
                     });
                 }
-            } else if (
-                window.cloudPlugin?.prepareMetricsKeyInput &&
-                !(await window.cloudPlugin.prepareMetricsKeyInput(trimmedValue))
-            ) {
-                this.updatePropertyPanel();
-                return;
+            } else if (window.cloudPlugin?.prepareMetricsKeyInput) {
+                waited = true;
+                if (
+                    !(await window.cloudPlugin.prepareMetricsKeyInput(
+                        trimmedValue
+                    ))
+                ) {
+                    this.updatePropertyPanel();
+                    return;
+                }
             }
         }
-        if (window.currentFontModel !== fontBefore) {
+        const drawing = waited ? resolveDrawing() : targetDrawing;
+        if (!drawing) {
             this.updatePropertyPanel();
             return;
         }
-        const drawing = this.getCurrentEditingDrawingModel();
-        if (!drawing) return;
+        // The user may be on another glyph by now. The edit still goes to its
+        // own drawing, but the canvas shows another one.
+        const isActive = !waited || this.isEditingDrawing(drawing);
         if (
             drawing.isAutomaticAlignedDrawing() &&
             trimmedValue &&
@@ -7163,7 +7272,7 @@ class GlyphCanvas {
             this.refreshAfterPropertyPanelEdit();
             return;
         }
-        if (isPlainNumericInputValue(trimmedValue)) {
+        if (isActive && isPlainNumericInputValue(trimmedValue)) {
             let appliedNumeric = false;
             try {
                 appliedNumeric = this.outlineEditor.setSidebearingValue(
@@ -7213,13 +7322,15 @@ class GlyphCanvas {
                 : null) ?? this.getCurrentGlyphName();
         const usesIncrementalDrawingRefresh =
             resolution.updateScope === 'layer';
-        const { advancesRefreshed } = syncModelSidebearingEditToCanvas(this, {
-            layer: drawing,
-            glyphName,
-            side,
-            previousWidth,
-            render: false
-        });
+        const advancesRefreshed =
+            isActive &&
+            syncModelSidebearingEditToCanvas(this, {
+                layer: drawing,
+                glyphName,
+                side,
+                previousWidth,
+                render: false
+            }).advancesRefreshed;
         this.updatePropertyPanel();
         if (!advancesRefreshed) this.render();
         this.outlineEditor.performHitDetection(null);
@@ -7256,7 +7367,9 @@ class GlyphCanvas {
                 await window.fontManager?.refreshGlyphsAfterModelBatch?.(
                     affectedGlyphNames,
                     usesIncrementalDrawingRefresh
-                        ? this.outlineEditor.selectedDrawingId
+                        ? isActive
+                            ? this.outlineEditor.selectedDrawingId
+                            : drawing.id
                         : undefined
                 );
             }
@@ -8317,12 +8430,28 @@ class GlyphCanvas {
             this.refreshPropertyPanelForTextModeKerning(focusCanvas);
             return;
         }
-        await this.ensureSparseKerningBlockersHydrated(
+        const isFontOpen = trackOpenFont();
+        const hydrated = await this.ensureSparseKerningBlockersHydrated(
             context.station.id || '',
             context.selectedFirstKey,
             context.selectedSecondKey,
             context.isRTL
         );
+        if (hydrated) {
+            // The font may have closed, or lost the station, meanwhile.
+            const station =
+                isFontOpen() && context.station.id
+                    ? fontManager.currentFont?.fontModel?.findStation(
+                          context.station.id
+                      )
+                    : null;
+            if (!station) {
+                this.clearTextModeKerningDraft();
+                this.updatePropertyPanel();
+                return;
+            }
+            context = { ...context, station };
+        }
         // Write now when no kerning compile is pending; otherwise the pacer
         // writes the latest value once it lands. The compile that follows
         // shows the value at every instance of the pair in the text.
@@ -8411,6 +8540,15 @@ class GlyphCanvas {
     }
     private async nudgeTextModeKerningValue(delta: number): Promise<void> {
         let context = this.getCurrentTextModeKerningContext();
+        const isFontOpen = trackOpenFont();
+        const targetOf = (c: TextModeKerningContext): string =>
+            [c.station?.id, c.isRTL, c.firstGlyphName, c.secondGlyphName].join(
+                ':'
+            );
+        const target = targetOf(context);
+        // The caret or the font may move while glyphs load.
+        const isSameTarget = (): boolean =>
+            isFontOpen() && targetOf(context) === target;
         if (
             (window.fontManager?.usesLocalSparseHydration?.() ??
                 window.fontManager?.isLocalSparseFont?.()) &&
@@ -8424,6 +8562,7 @@ class GlyphCanvas {
                 context.secondGlyphName
             ]);
             context = this.getCurrentTextModeKerningContext();
+            if (!isSameTarget()) return;
         }
         if (!this.isReadyTextModeKerningContext(context)) return;
         if (
@@ -8435,7 +8574,8 @@ class GlyphCanvas {
             )
         ) {
             context = this.getCurrentTextModeKerningContext();
-            if (!this.isReadyTextModeKerningContext(context)) return;
+            if (!isSameTarget() || !this.isReadyTextModeKerningContext(context))
+                return;
         }
         // A nudge while the previous one compiles adds to the value that
         // is waiting, so no step of a held key is lost.
@@ -9385,7 +9525,7 @@ class GlyphCanvas {
                 delete input.dataset.skipNextPropertyCommit;
                 return;
             }
-            void onCommit(input.value);
+            this.trackPropertyCommit(onCommit(input.value));
         });
         input.addEventListener('keydown', (event) => {
             if (this.handlePropertyInputUndoRedo(event)) return;
@@ -9399,7 +9539,7 @@ class GlyphCanvas {
                 event.preventDefault();
                 this.restoreCanvasFocusAfterPropertyCommit = true;
                 input.dataset.skipNextPropertyCommit = 'true';
-                void onCommit(input.value);
+                this.trackPropertyCommit(onCommit(input.value));
                 input.blur();
             }
         });
@@ -10710,7 +10850,9 @@ class GlyphCanvas {
                             this.updatePropertyPanel();
                             return;
                         }
-                        void this.commitGuideGlobalPropertyPanelValue(checked);
+                        this.trackPropertyCommit(
+                            this.commitGuideGlobalPropertyPanelValue(checked)
+                        );
                     }
                 })
             );
@@ -11031,8 +11173,10 @@ class GlyphCanvas {
                     checked: alignmentState === true,
                     indeterminate: alignmentState === 'mixed',
                     onChange: (checked) => {
-                        void this.commitComponentAutoAlignmentPropertyPanelValue(
-                            checked
+                        this.trackPropertyCommit(
+                            this.commitComponentAutoAlignmentPropertyPanelValue(
+                                checked
+                            )
                         );
                         this.canvas!.focus();
                     }
@@ -11085,8 +11229,10 @@ class GlyphCanvas {
                 );
                 anchorSelect.value = selectedComponents[0].anchor || '';
                 anchorSelect.addEventListener('change', () => {
-                    void this.commitComponentAnchorPropertyPanelValue(
-                        anchorSelect.value
+                    this.trackPropertyCommit(
+                        this.commitComponentAnchorPropertyPanelValue(
+                            anchorSelect.value
+                        )
                     );
                 });
                 anchorWrapper.append(anchorLabel, anchorSelect);
@@ -11447,11 +11593,13 @@ class GlyphCanvas {
                     delete input.dataset.skipNextPropertyCommit;
                     return;
                 }
-                void this.commitTextModeKerningValue(
-                    input.value,
-                    context,
-                    true,
-                    { flushImmediately: true }
+                this.trackPropertyCommit(
+                    this.commitTextModeKerningValue(
+                        input.value,
+                        context,
+                        true,
+                        { flushImmediately: true }
+                    )
                 );
             };
             input.addEventListener('change', commitIfNotSkipped);
@@ -11460,10 +11608,12 @@ class GlyphCanvas {
                 if (event.key === 'Enter') {
                     event.preventDefault();
                     input.dataset.skipNextPropertyCommit = 'true';
-                    void this.commitTextModeKerningValue(
-                        input.value,
-                        context,
-                        true
+                    this.trackPropertyCommit(
+                        this.commitTextModeKerningValue(
+                            input.value,
+                            context,
+                            true
+                        )
                     );
                     input.blur();
                 }

@@ -6,6 +6,7 @@
 // - selection handling
 
 import { Logger } from '../logger';
+import { trackOpenFont } from '../edit-target';
 import { isSandboxWriteGuardActive } from '../rust-doc-store';
 import { isViewFocused } from '../undo-redo-context';
 import {
@@ -1355,8 +1356,17 @@ export class TextRunEditor {
             return;
         }
 
+        const { textBuffer, selectionStart, selectionEnd } = this;
         // Copy first
         await this.copySelection();
+        // Only delete what was copied.
+        if (
+            this.textBuffer !== textBuffer ||
+            this.selectionStart !== selectionStart ||
+            this.selectionEnd !== selectionEnd
+        ) {
+            return;
+        }
 
         // Then delete
         this.deleteSelectedTextRange('[TextRun] Cutting selection:');
@@ -1368,6 +1378,7 @@ export class TextRunEditor {
             return;
         }
 
+        const isFontOpen = trackOpenFont();
         try {
             // Async read so Fontra tagged MIME is visible (readText alone is not).
             const payloads = await readClipboardPayloadsAsync();
@@ -1395,7 +1406,7 @@ export class TextRunEditor {
                 );
                 return;
             }
-            if (!text) {
+            if (!text || !isFontOpen()) {
                 return;
             }
             window.glyphCanvas?.rememberClipboardPasteKind?.('text');
@@ -2379,16 +2390,20 @@ export class TextRunEditor {
 
         // Debounce save to font object via Python (not time-critical;
         // localStorage already captures the text buffer immediately)
-        if (this.saveTextBufferToFontTimer) {
-            clearTimeout(this.saveTextBufferToFontTimer);
-        }
-        this.saveTextBufferToFontTimer = setTimeout(() => {
-            this.saveTextBufferToFontTimer = null;
-            this.saveTextBufferToFont();
-        }, 1000);
+        this.scheduleTextBufferSaveToFont(1000);
 
         // Trigger font recompilation (debounced)
         this.call('textchanged');
+    }
+
+    private scheduleTextBufferSaveToFont(delayMs: number): void {
+        clearTimeout(this.saveTextBufferToFontTimer);
+        const isFontOpen = trackOpenFont();
+        this.saveTextBufferToFontTimer = setTimeout(() => {
+            this.saveTextBufferToFontTimer = null;
+            // This text belongs to the font it was typed in.
+            if (isFontOpen()) void this.saveTextBufferToFont();
+        }, delayMs);
     }
 
     // Save text buffer to font.format_specific
@@ -2396,13 +2411,7 @@ export class TextRunEditor {
         // Defer background persistence if an async sandboxed Assistant script
         // is momentarily holding the Rust sandbox write guard.
         if (isSandboxWriteGuardActive()) {
-            if (this.saveTextBufferToFontTimer) {
-                clearTimeout(this.saveTextBufferToFontTimer);
-            }
-            this.saveTextBufferToFontTimer = setTimeout(() => {
-                this.saveTextBufferToFontTimer = null;
-                this.saveTextBufferToFont();
-            }, 250);
+            this.scheduleTextBufferSaveToFont(250);
             return;
         }
         const textToSave = this.textBuffer || '';

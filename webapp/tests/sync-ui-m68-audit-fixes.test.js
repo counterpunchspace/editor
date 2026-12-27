@@ -173,7 +173,7 @@ describe('Cycle 68 SY-2: LocalizedStringEditor modal preserves unsaved edits and
         inputsAfterAdd[1].value = 'Localized Name';
         modal.querySelector('.localized-string-save-btn').click();
 
-        expect(onCommit).toHaveBeenCalledWith({
+        expect(onCommit.mock.calls[0][0]).toEqual({
             dflt: 'Edited Name',
             [addedLocale]: 'Localized Name'
         });
@@ -211,7 +211,9 @@ describe('Cycle 68 SY-2: LocalizedStringEditor modal preserves unsaved edits and
         expect(remainingInputs[0].value).toBe('Updated Default');
 
         modal.querySelector('.localized-string-save-btn').click();
-        expect(onCommit).toHaveBeenCalledWith({ dflt: 'Updated Default' });
+        expect(onCommit.mock.calls[0][0]).toEqual({
+            dflt: 'Updated Default'
+        });
     });
 });
 

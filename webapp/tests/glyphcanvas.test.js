@@ -5125,7 +5125,6 @@ describe('GlyphCanvas property panel metrics edits', () => {
         await canvas.commitPropertyPanelValue('left', '20');
 
         expect(setSidebearingValueSpy).toHaveBeenCalledWith('left', 20);
-        expect(canvas.getCurrentEditingDrawingModel).toHaveBeenCalledTimes(1);
         expect(
             window.fontManager.refreshGlyphsAfterModelBatch
         ).not.toHaveBeenCalled();

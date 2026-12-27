@@ -5,6 +5,7 @@
  */
 
 import type { Font } from './babelfont-model';
+import { trackOpenFont } from './edit-target';
 import { openConvertToCounterpunchDialog } from './convert-to-counterpunch-dialog';
 import { glyphDataIndex } from './glyph-data';
 import { normalizeAffineTransform } from './glyph-path-geometry';
@@ -347,16 +348,18 @@ async function addCodepointsAndNamesToFont(
     extraGlyphNames: readonly string[],
     output: CompositionOutput,
     label: string
-): Promise<number> {
+): Promise<void> {
+    const isFontOpen = trackOpenFont();
     const plan = await buildCompositionPlanForLanguages(
         font,
         codepoints,
         extraGlyphNames,
         output
     );
-    if (!plan) return 0;
-    applyCompositionPlan(font, plan, label);
-    return plan.create.length;
+    if (!isFontOpen()) throw new Error('Another font was opened.');
+    // A remote sync may have replaced the model meanwhile.
+    if (plan)
+        applyCompositionPlan(window.currentFontModel ?? font, plan, label);
 }
 
 export class ManageLanguagesDialog {
@@ -436,11 +439,16 @@ export class ManageLanguagesDialog {
             );
         }
 
+        const isFontOpen = trackOpenFont();
         try {
             const [catalog, previews] = await Promise.all([
                 loadLanguagesCatalog(),
                 loadLanguagesPreviews()
             ]);
+            if (!isFontOpen()) {
+                this.close();
+                return;
+            }
             this.catalog = catalog;
             this.previews = previews;
             this.byId.clear();
@@ -449,7 +457,10 @@ export class ManageLanguagesDialog {
                     this.byId.set(l.id, l);
                 }
             }
-            this.state = readBackLanguagesState(font, catalog);
+            this.state = readBackLanguagesState(
+                window.currentFontModel ?? font,
+                catalog
+            );
             this.search = '';
             this.skillSearch = '';
             this.reviewOpen = false;
@@ -1720,7 +1731,10 @@ export class ManageLanguagesDialog {
                 this.state.compositionOutput,
                 `Add missing ${SKILL_BY_KEY[k].name} characters`
             );
-            this.state = readBackLanguagesState(font, this.catalog);
+            this.state = readBackLanguagesState(
+                window.currentFontModel ?? font,
+                this.catalog
+            );
             this.state.skill = k;
             await refreshLanguageNotifications();
         } catch (error) {
