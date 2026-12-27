@@ -366,6 +366,28 @@ export function readFontDepsIndex(depsMap: Y.Map<unknown>): FontDepsIndex {
     return { edges, sourceRevision };
 }
 
+/** Component names of a glyph that is not loaded, from font-deps and catalog. */
+export function componentNamesFromDeps(
+    depsMap: Y.Map<unknown>,
+    fontJson: Record<string, unknown>,
+    glyphName: string
+): string[] {
+    const catalog = catalogEntriesForDepsParse(fontJson);
+    const entry = catalog.find(({ name }) => name === glyphName);
+    if (!entry) return [];
+    const componentIds = new Set(entry.componentIds);
+    const edges = depsMap.get('edges');
+    const targets = edges instanceof Y.Map ? edges.get(entry.glyphId) : null;
+    if (targets instanceof Y.Map)
+        targets.forEach((kind, targetId) => {
+            if (kind !== 'metrics-key') componentIds.add(targetId);
+        });
+    if (!componentIds.size) return [];
+    return catalog
+        .filter(({ glyphId }) => componentIds.has(glyphId))
+        .map(({ name }) => name);
+}
+
 function buildCatalogMaps(catalog: Array<{ glyphId: string; name: string }>): {
     nameToId: Map<string, string>;
     idToName: Map<string, string>;

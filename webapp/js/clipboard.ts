@@ -21,7 +21,16 @@
 
 import { Logger } from './logger';
 import { getHighestVisibleVerticalMetricValue } from './glyph-canvas/vertical-metrics';
-import type { Font, Glyph, Drawing, Station, Path } from './babelfont-model';
+import { ComponentCycleError } from './component-cycle';
+import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
+import type {
+    Component,
+    Font,
+    Glyph,
+    Drawing,
+    Station,
+    Path
+} from './babelfont-model';
 import type { Babelfont } from './babelfont';
 import type {
     PasteFeatureVariation,
@@ -1069,9 +1078,19 @@ function applyNonPathObjectsToDrawings(
             component.y
         ];
         for (const drawing of targetDrawings) {
-            const added = drawing.addComponent(component.reference, [
-                ...transform
-            ]);
+            let added: Component;
+            try {
+                added = drawing.addComponent(component.reference, [
+                    ...transform
+                ]);
+            } catch (error) {
+                if (!(error instanceof ComponentCycleError)) throw error;
+                if (!result.skippedComponents.includes(component.reference)) {
+                    result.skippedComponents.push(component.reference);
+                    reportRefusedEdit(error);
+                }
+                continue;
+            }
             if (component.alignment === 1 && !drawing.is_background) {
                 added.automaticAlignment = true;
             }
@@ -1081,8 +1100,8 @@ function applyNonPathObjectsToDrawings(
             if (component.format_specific !== undefined) {
                 added.format_specific = component.format_specific;
             }
+            result.addedComponentCount += 1;
         }
-        result.addedComponentCount += targetDrawings.length;
     }
 
     if (options.includeAnchorsAndGuides === false) {

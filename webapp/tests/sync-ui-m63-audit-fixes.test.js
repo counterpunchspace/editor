@@ -378,7 +378,7 @@ describe('SY-2: GlyphCanvas kerning refusal pacer recovery & component reference
         canvas.finalizeDrawingPropertyPanelMutation = jest.fn();
 
         await expect(
-            canvas.commitComponentReferenceChange(drawing, component, 'B')
+            canvas.commitComponentReferenceChange(drawing, component, 'C')
         ).resolves.toBeUndefined();
 
         expect(reportSpy).toHaveBeenCalledTimes(1);

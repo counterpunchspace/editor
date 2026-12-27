@@ -137,6 +137,9 @@ import {
     strokeJoinNameToCode
 } from './path-stroke';
 import { runBridgeTransaction } from './bridge-transaction';
+import { assertNoComponentCycle } from './component-cycle';
+import { collectGlyphComponentNames } from './filesystem-plugins/cloud-glyph-catalog';
+import { componentNamesFromDeps } from './filesystem-plugins/cloud-font-deps';
 import {
     readPathPenData,
     syncPenPointsForNodeMutation,
@@ -5676,6 +5679,14 @@ export class Component extends SelectableArrayElementBase<
         return this.data.reference;
     }
     set reference(value: string) {
+        assertModelMutationAllowed();
+        const shape = this.parent();
+        const drawing = shape instanceof Shape ? shape.parent() : null;
+        if (drawing instanceof Drawing) drawing._assertNoComponentCycle(value);
+        this._setReference(value);
+    }
+    /** @internal Set the reference unchecked: a rename passes through states that look like loops. */
+    _setReference(value: string): void {
         this._setDataProp('reference', value);
         // Invalidate reverse component index when component reference changes
         const shape = this.parent();
@@ -8673,6 +8684,7 @@ export class Drawing extends ArrayElementBase {
      */
     addShape(shape: Babelfont.Shape): Shape {
         assertModelMutationAllowed();
+        if ('reference' in shape) this._assertNoComponentCycle(shape.reference);
         return this.withFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
             if (
@@ -8895,6 +8907,17 @@ export class Drawing extends ArrayElementBase {
         const shape = this.shapes?.[shapeIndex];
         return shape?.isPath() ? shapeIndex : null;
     }
+    /** @internal Throws when a component `reference` here would make a loop. */
+    _assertNoComponentCycle(reference: string): void {
+        const glyph = this.parent();
+        if (!(glyph instanceof Glyph)) return;
+        const font = glyph.parent() as Font | null;
+        assertNoComponentCycle(
+            glyph.name,
+            reference,
+            (name) => font?._componentNamesOf(name) ?? []
+        );
+    }
     private _insertShapeRecordAt(
         index: number,
         shape: Babelfont.Shape,
@@ -8928,6 +8951,7 @@ export class Drawing extends ArrayElementBase {
      */
     insertShapeAt(index: number, shape: Babelfont.Shape): Shape {
         assertModelMutationAllowed();
+        if ('reference' in shape) this._assertNoComponentCycle(shape.reference);
         return this.withFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
             return this._insertShapeRecordAt(index, shape, shape);
@@ -10977,7 +11001,7 @@ export class Glyph extends ArrayElementBase {
                 const currentReference = component.reference;
                 const reference = replaceName(currentReference);
                 if (reference !== currentReference)
-                    component.reference = reference;
+                    component._setReference(reference);
             }
         }
     }
@@ -14676,6 +14700,26 @@ export class Font extends ModelBase {
         if (!this._reverseComponentIndex)
             this._reverseComponentIndex = this._buildReverseComponentIndex();
         return this._reverseComponentIndex;
+    }
+    /**
+     * @internal Glyphs that `glyphName` uses directly as components. Reads the
+     * one glyph, because a script that adds glyphs would rebuild the whole
+     * component index for each of them. For a glyph that is not loaded, the
+     * font’s dependency data has the answer.
+     */
+    _componentNamesOf(glyphName: string): string[] {
+        const glyph = this.findGlyph(glyphName);
+        if (glyph)
+            return collectGlyphComponentNames(
+                (glyph as Unsafe).data as Record<string, unknown>
+            );
+        const engine = getPatchSyncEngine();
+        if (!engine?.hasSparseWorkingSet?.()) return [];
+        return componentNamesFromDeps(
+            engine.depsDoc.getMap('deps'),
+            this._doc() as Unsafe,
+            glyphName
+        );
     }
     getForwardComponentIndex(): Map<string, Set<string>> {
         this._ensureReverseComponentIndex();

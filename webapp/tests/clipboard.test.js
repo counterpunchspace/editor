@@ -2640,9 +2640,13 @@ describe('drawing.offset preservation in clipboard copy/paste', () => {
                 serializePathForClipboard(sourceDrawing.shapes[0].asPath())
             ],
             components: [
-                serializeComponentForClipboard(
-                    sourceDrawing.shapes[1].asComponent()
-                )
+                {
+                    ...serializeComponentForClipboard(
+                        sourceDrawing.shapes[1].asComponent()
+                    ),
+                    // It references A, and A can’t be a component of itself.
+                    reference: 'base'
+                }
             ],
             anchors: [serializeAnchorForClipboard(sourceDrawing.anchors[0])],
             guides: [],
@@ -2664,7 +2668,7 @@ describe('drawing.offset preservation in clipboard copy/paste', () => {
             linkedDrawings: [linkedTarget],
             drawingWidth: 500,
             verticalMetrics: { ascender: 800, descender: -200 },
-            glyphExists: (name) => !!font.findGlyph(name)
+            glyphExists: () => true
         });
 
         // Active target (offset = +100): visual 150/180/220, stored 50/80/120.
