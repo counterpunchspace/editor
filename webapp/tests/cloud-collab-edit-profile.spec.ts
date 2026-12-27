@@ -1,0 +1,525 @@
+import { test, expect } from './fixtures';
+import { type CDPSession, type Page } from '@playwright/test';
+import {
+    waitForCanvasReady,
+    waitForOpenSessionReady,
+    openMemoryFont
+} from './helpers/snapshot-helper';
+import {
+    waitForBridgeReady,
+    installJsonCanonicalizer
+} from './helpers/change-bridge-cross-window';
+import {
+    attachCloudCollabCookies,
+    bootstrapCloudCollabSession,
+    cleanupCloudCollabUsers,
+    makeCloudCollabEmails
+} from './helpers/cloud-collab-session';
+import {
+    CLOUD_TEST_FONT,
+    CLOUD_TEST_FONT_URL,
+    LOCAL_EDITOR_ORIGIN,
+    LOCAL_ROOM_ORIGIN,
+    LOCAL_WEBSITE_ORIGIN,
+    assertServiceReachable,
+    collectPageErrors,
+    editorHrefWithTestMode,
+    gotoEditorPage,
+    saveCurrentFontToCloud,
+    waitForCloudLiveIdle
+} from './helpers/cloud-collab-e2e';
+
+type CpuProfileNode = {
+    id: number;
+    callFrame?: {
+        functionName?: string;
+        url?: string;
+    };
+    children?: number[];
+};
+
+type CpuProfile = {
+    nodes?: CpuProfileNode[];
+    samples?: number[];
+    timeDeltas?: number[];
+};
+
+function sumActiveProfileMs(profile: CpuProfile | null | undefined): {
+    totalMs: number;
+    roomMs: number;
+    validatorMs: number;
+    compactorMs: number;
+} {
+    if (!profile?.nodes?.length || !profile.samples?.length) {
+        return { totalMs: 0, roomMs: 0, validatorMs: 0, compactorMs: 0 };
+    }
+    const nodeById = new Map<number, CpuProfileNode>();
+    for (const n of profile.nodes) nodeById.set(n.id, n);
+    const deltas = profile.timeDeltas ?? [];
+    let totalUs = 0;
+    let roomUs = 0;
+    let validatorUs = 0;
+    let compactorUs = 0;
+    for (let i = 0; i < profile.samples.length; i += 1) {
+        const node = nodeById.get(profile.samples[i]!);
+        const fn = node?.callFrame?.functionName ?? '';
+        const url = (node?.callFrame?.url ?? '').toLowerCase();
+        if (fn === '(idle)' || fn === '(program)' || fn === '(root)') continue;
+        const dt = Math.max(0, Number(deltas[i] ?? 0));
+        totalUs += dt;
+        if (url.includes('validator')) {
+            validatorUs += dt;
+        } else if (url.includes('compactor')) {
+            compactorUs += dt;
+        } else {
+            roomUs += dt;
+        }
+    }
+    return {
+        totalMs: totalUs / 1000,
+        roomMs: roomUs / 1000,
+        validatorMs: validatorUs / 1000,
+        compactorMs: compactorUs / 1000
+    };
+}
+
+class WorkerdInspectorClient {
+    private ws: WebSocket | null = null;
+    private nextId = 1;
+    private pending = new Map<
+        number,
+        { resolve: (v: any) => void; reject: (e: Error) => void }
+    >();
+
+    async connect(inspectorJsonUrl: string): Promise<boolean> {
+        try {
+            const res = await fetch(inspectorJsonUrl);
+            if (!res.ok) return false;
+            const targets = (await res.json()) as Array<{
+                webSocketDebuggerUrl?: string;
+            }>;
+            const wsUrl = targets?.[0]?.webSocketDebuggerUrl;
+            if (!wsUrl) return false;
+            await new Promise<void>((resolve, reject) => {
+                const ws = new WebSocket(wsUrl);
+                this.ws = ws;
+                const timer = setTimeout(
+                    () => reject(new Error('inspector connect timeout')),
+                    5000
+                );
+                ws.addEventListener('open', () => {
+                    clearTimeout(timer);
+                    resolve();
+                });
+                ws.addEventListener('error', () => {
+                    clearTimeout(timer);
+                    reject(new Error('inspector ws error'));
+                });
+                ws.addEventListener('message', (ev) => {
+                    try {
+                        const msg = JSON.parse(String(ev.data));
+                        if (typeof msg.id === 'number') {
+                            const p = this.pending.get(msg.id);
+                            if (p) {
+                                this.pending.delete(msg.id);
+                                if (msg.error) {
+                                    p.reject(
+                                        new Error(
+                                            msg.error.message || 'CDP error'
+                                        )
+                                    );
+                                } else {
+                                    p.resolve(msg.result);
+                                }
+                            }
+                        }
+                    } catch {
+                        // ignore non-JSON frames
+                    }
+                });
+            });
+            await this.send('Profiler.enable');
+            await this.send('Profiler.setSamplingInterval', { interval: 250 });
+            await this.send('Profiler.start');
+            return true;
+        } catch {
+            this.close();
+            return false;
+        }
+    }
+
+    private send(method: string, params: Record<string, unknown> = {}) {
+        return new Promise<any>((resolve, reject) => {
+            if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+                reject(new Error('inspector not connected'));
+                return;
+            }
+            const id = this.nextId++;
+            this.pending.set(id, { resolve, reject });
+            this.ws.send(JSON.stringify({ id, method, params }));
+        });
+    }
+
+    async stopAndReadProfile(): Promise<CpuProfile | null> {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
+        try {
+            const res = await this.send('Profiler.stop');
+            return (res?.profile ?? null) as CpuProfile | null;
+        } catch {
+            return null;
+        } finally {
+            this.close();
+        }
+    }
+
+    close(): void {
+        try {
+            this.ws?.close();
+        } catch {
+            // ignore
+        }
+        this.ws = null;
+        this.pending.clear();
+    }
+}
+
+async function fetchProfileStats(
+    roomIds: string[],
+    token: string,
+    reset = false
+): Promise<{
+    sqlReads: number;
+    sqlWrites: number;
+    rowsRead: number;
+    rowsWritten: number;
+    doRequests: number;
+    activeMs: number;
+}> {
+    const totals = {
+        sqlReads: 0,
+        sqlWrites: 0,
+        rowsRead: 0,
+        rowsWritten: 0,
+        doRequests: 0,
+        activeMs: 0
+    };
+    for (const roomId of roomIds) {
+        const res = await fetch(
+            `${LOCAL_ROOM_ORIGIN}/room/${encodeURIComponent(roomId)}/internal/profile-stats${reset ? '?reset=1' : ''}`,
+            {
+                method: reset ? 'POST' : 'GET',
+                headers: { Authorization: `Bearer ${token}` }
+            }
+        ).catch(() => null);
+        if (!res || !res.ok) continue;
+        const data = (await res.json()) as Partial<typeof totals>;
+        totals.sqlReads += Number(data.sqlReads || 0);
+        totals.sqlWrites += Number(data.sqlWrites || 0);
+        totals.rowsRead += Number(data.rowsRead || 0);
+        totals.rowsWritten += Number(data.rowsWritten || 0);
+        totals.doRequests += Number(data.doRequests || 0);
+        totals.activeMs += Number(data.activeMs || 0);
+    }
+    return totals;
+}
+
+test.describe('Normal-editing CPU & DO-cost profile', () => {
+    test('measures per-edit CPU and DO billing counters across 120 realistic edits', async ({
+        browser,
+        request
+    }) => {
+        test.setTimeout(300000);
+        await assertServiceReachable(
+            request,
+            `${LOCAL_EDITOR_ORIGIN}/?test=true`,
+            'Editor'
+        );
+        await assertServiceReachable(
+            request,
+            `${LOCAL_WEBSITE_ORIGIN}/`,
+            'Website'
+        );
+        await assertServiceReachable(
+            request,
+            `${LOCAL_ROOM_ORIGIN}/`,
+            'Collab room'
+        );
+
+        const runId = `prof-${Date.now().toString(36)}`;
+        const emails = makeCloudCollabEmails(runId);
+        const ownerSession = await bootstrapCloudCollabSession(
+            request,
+            emails.owner,
+            'owner'
+        );
+        const ctxM = await browser.newContext();
+        const ctxO2 = await browser.newContext();
+        await attachCloudCollabCookies(ctxM, ownerSession);
+        await attachCloudCollabCookies(ctxO2, ownerSession);
+        const pageM = await ctxM.newPage();
+        const pageO2 = await ctxO2.newPage();
+        const errorsM = await collectPageErrors(pageM);
+        const errorsO2 = await collectPageErrors(pageO2);
+
+        const internalToken =
+            process.env.COMPACTOR_SHARED_TOKEN || 'e2e-p0-compactor';
+        const inspectorUrl =
+            process.env.WORKERD_INSPECTOR_URL || 'http://127.0.0.1:9237/json';
+
+        let cdpM: CDPSession | null = null;
+        const workerSessions: CDPSession[] = [];
+        const workerd = new WorkerdInspectorClient();
+
+        try {
+            await pageM.goto(CLOUD_TEST_FONT_URL);
+            await waitForCanvasReady(pageM);
+            await openMemoryFont(pageM, CLOUD_TEST_FONT);
+            await waitForOpenSessionReady(pageM, CLOUD_TEST_FONT);
+            await waitForBridgeReady(pageM);
+            await installJsonCanonicalizer(pageM);
+
+            const saved = await saveCurrentFontToCloud(
+                pageM,
+                `EditProfile-${runId}`
+            );
+            expect(saved.assetId).toBeTruthy();
+            const assetId = saved.assetId!;
+            await waitForCloudLiveIdle(pageM);
+
+            const cloudUrl = editorHrefWithTestMode(
+                `${LOCAL_EDITOR_ORIGIN}/?cloud=${encodeURIComponent(assetId)}`
+            );
+            await gotoEditorPage(pageO2, cloudUrl);
+            await waitForCanvasReady(pageO2);
+            await waitForBridgeReady(pageO2);
+            await waitForCloudLiveIdle(pageO2);
+
+            const targetGlyphs = await pageM.evaluate(() => {
+                const b = (window as any).patchSyncEngine;
+                const font = (window as any).currentFontModel;
+                const names = (font?.glyphs ?? [])
+                    .filter(
+                        (g: any) =>
+                            g?.name &&
+                            g.name !== '.notdef' &&
+                            (g.drawings?.[0]?.shapes?.length ?? 0) > 0
+                    )
+                    .slice(0, 3)
+                    .map((g: any) => String(g.name));
+                const docIds = names
+                    .map((n: string) => b?.glyphDocumentIdForName?.(n))
+                    .filter(
+                        (id: unknown): id is string => typeof id === 'string'
+                    );
+                return { names, docIds };
+            });
+            expect(targetGlyphs.names.length).toBeGreaterThanOrEqual(2);
+
+            const profiledRoomIds = [
+                assetId,
+                `${assetId}:font-deps`,
+                `${assetId}:features`,
+                `${assetId}:catalog:0`,
+                `${assetId}:kerning:0`,
+                ...targetGlyphs.docIds.map((docId) => `${assetId}:${docId}`)
+            ];
+
+            // Reset DO profile stats right before the 120-edit burst.
+            await fetchProfileStats(profiledRoomIds, internalToken, true);
+
+            // Start browser main-thread + worker CDP profilers.
+            cdpM = await ctxM.newCDPSession(pageM);
+            await cdpM.send('Profiler.enable');
+            await cdpM.send('Profiler.setSamplingInterval', { interval: 250 });
+            await cdpM.send('Profiler.start');
+            await cdpM.send('Target.setAutoAttach', {
+                autoAttach: true,
+                waitForDebuggerOnStart: false,
+                flatten: true
+            });
+
+            // Start workerd V8 CPU profiler.
+            await workerd.connect(inspectorUrl);
+
+            const TOTAL_EDITS = 120;
+            const g0 = targetGlyphs.names[0]!;
+            const g1 = targetGlyphs.names[1]!;
+
+            const runOutlineEdit = async (
+                page: Page,
+                glyphName: string,
+                dx: number
+            ) => {
+                await page.evaluate(
+                    ({ name, delta }) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const g = w.currentFontModel?.findGlyph?.(name);
+                        const d = g?.drawings?.[0];
+                        const node = d?.shapes?.[0]?.asPath?.()?.nodes?.[0];
+                        if (!bridge || !node) return;
+                        bridge.beginTransaction('profile outline edit', null, {
+                            compileChangeSource: 'keyboard-outline',
+                            compileEditType: 'outline'
+                        });
+                        try {
+                            node.x = Number(node.x) + delta;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                    },
+                    { name: glyphName, delta: dx }
+                );
+            };
+
+            // 1) 60 node outline commits alternating M and O2
+            for (let i = 0; i < 60; i += 1) {
+                const page = i % 2 === 0 ? pageM : pageO2;
+                const glyph = i % 3 === 0 ? g1 : g0;
+                await runOutlineEdit(page, glyph, i % 2 === 0 ? 2 : -1);
+            }
+
+            // 2) 20 kerning tweaks on M
+            for (let i = 0; i < 20; i += 1) {
+                await pageM.evaluate(
+                    ({ left, right, val }) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const st = w.currentFontModel?.stations?.[0];
+                        if (!bridge || !st) return;
+                        bridge.beginTransaction('profile kern tweak', null, {
+                            compileChangeSource: 'kerning',
+                            compileEditType: null
+                        });
+                        try {
+                            st.kerning = {
+                                ...(st.kerning ?? {}),
+                                [`${left}:${right}`]: val
+                            };
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                    },
+                    { left: g0, right: g1, val: -10 - i }
+                );
+            }
+
+            // 3) 20 undo/redo operations (10 undo + 10 redo) on M
+            for (let i = 0; i < 10; i += 1) {
+                await pageM.evaluate(() => {
+                    (window as any).patchSyncEngine?.undo?.();
+                });
+            }
+            for (let i = 0; i < 10; i += 1) {
+                await pageM.evaluate(() => {
+                    (window as any).patchSyncEngine?.redo?.();
+                });
+            }
+
+            // 4) 20 multi-glyph width edits on M
+            for (let i = 0; i < 20; i += 1) {
+                await pageM.evaluate(
+                    ({ names, delta }) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const font = w.currentFontModel;
+                        if (!bridge || !font) return;
+                        bridge.beginTransaction('profile multi-glyph', null, {
+                            compileChangeSource: 'metrics',
+                            compileEditType: null
+                        });
+                        try {
+                            for (const n of names) {
+                                const d = font.findGlyph?.(n)?.drawings?.[0];
+                                if (d) d.width = Number(d.width) + delta;
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                    },
+                    { names: [g0, g1], delta: i % 2 === 0 ? 3 : -2 }
+                );
+            }
+
+            await waitForCloudLiveIdle(pageM);
+            await waitForCloudLiveIdle(pageO2);
+
+            // Trigger compaction on the hottest glyph shard so compactor CPU is captured.
+            const hotRoomId = `${assetId}:${targetGlyphs.docIds[0]}`;
+            await fetch(
+                `${LOCAL_ROOM_ORIGIN}/room/${encodeURIComponent(hotRoomId)}/compact`,
+                {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${internalToken}` }
+                }
+            ).catch(() => null);
+
+            const [browserProfileRes, workerdProfile, doStats] =
+                await Promise.all([
+                    cdpM.send('Profiler.stop'),
+                    workerd.stopAndReadProfile(),
+                    fetchProfileStats(profiledRoomIds, internalToken, false)
+                ]);
+
+            const clientAgg = sumActiveProfileMs(
+                browserProfileRes?.profile as CpuProfile
+            );
+            const workerdAgg = sumActiveProfileMs(workerdProfile);
+
+            const round2 = (v: number) => Math.round(v * 100) / 100;
+            const roomCpuMs = round2(workerdAgg.roomMs / TOTAL_EDITS);
+            const validatorCpuMs = round2(workerdAgg.validatorMs / TOTAL_EDITS);
+            const compactorCpuMs = round2(workerdAgg.compactorMs / TOTAL_EDITS);
+            const clientCpuMs = round2(clientAgg.totalMs / TOTAL_EDITS);
+            const doStorageOps = round2(
+                (doStats.sqlReads + doStats.sqlWrites) / TOTAL_EDITS
+            );
+            const doActiveMs = round2(doStats.activeMs / TOTAL_EDITS);
+
+            // Cloudflare Workers Paid + Durable Objects published marginal rates per 1M edits:
+            // - Worker CPU: $0.02 / 1M CPU-ms
+            // - DO requests: $0.15 / 1M requests
+            // - DO duration (128 MB = 0.125 GB): $12.50 / 1M GB-s
+            // - DO SQLite: $0.001 / 1M rows read + $1.00 / 1M rows written
+            const workerCpuUsd =
+                (roomCpuMs + validatorCpuMs + compactorCpuMs) * 0.02;
+            const doReqUsd = (doStats.doRequests / TOTAL_EDITS) * 0.15;
+            const doDurUsd = (doActiveMs / 1000) * 0.125 * 12.5;
+            const doSqlUsd =
+                (doStats.rowsRead / TOTAL_EDITS) * 0.001 +
+                (doStats.rowsWritten / TOTAL_EDITS) * 1.0;
+            const estUsdPer1M = round2(
+                workerCpuUsd + doReqUsd + doDurUsd + doSqlUsd
+            );
+
+            console.log(
+                `[edit-profile] ${JSON.stringify({
+                    edits: TOTAL_EDITS,
+                    roomCpuMs,
+                    validatorCpuMs,
+                    compactorCpuMs,
+                    clientCpuMs,
+                    doStorageOps,
+                    doActiveMs,
+                    estUsdPer1M,
+                    doRequestsPerEdit: round2(doStats.doRequests / TOTAL_EDITS),
+                    sqlReadsPerEdit: round2(doStats.sqlReads / TOTAL_EDITS),
+                    sqlWritesPerEdit: round2(doStats.sqlWrites / TOTAL_EDITS)
+                })}`
+            );
+
+            expect(errorsM).toEqual([]);
+            expect(errorsO2).toEqual([]);
+            expect(doStorageOps).toBeGreaterThan(0);
+        } finally {
+            workerd.close();
+            for (const s of workerSessions) {
+                await s.detach().catch(() => {});
+            }
+            if (cdpM) await cdpM.detach().catch(() => {});
+            await ctxM.close();
+            await ctxO2.close();
+            await cleanupCloudCollabUsers(request, [emails.owner]);
+        }
+    });
+});
