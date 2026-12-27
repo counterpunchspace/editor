@@ -7584,4 +7584,75 @@ describe('CloudAdapter reconnect & rebind hardening', () => {
         expect(replaySpy).toHaveBeenCalledTimes(1);
         session.disconnect();
     });
+
+    it('FH-12: cloud room metrics track ackP95Ms, ackPeakLabel, ackSamples, and context label prefix', () => {
+        const {
+            recordCloudRoomAckMs,
+            readCloudRoomMetrics,
+            resetCloudRoomMetrics,
+            setCloudRoomMetricsLabel
+        } = require('../js/cloud-adapter-support.ts');
+
+        resetCloudRoomMetrics();
+        try {
+            setCloudRoomMetricsLabel('step 12: outline-edit a');
+            for (let i = 1; i <= 19; i += 1) {
+                recordCloudRoomAckMs(i * 10, `ws:glyph:a (Move node ${i})`);
+            }
+            setCloudRoomMetricsLabel('step 20: kern-edit');
+            recordCloudRoomAckMs(420, 'ws:font-core (Edit kerning)');
+
+            const metrics = readCloudRoomMetrics();
+            expect(metrics.ackCount).toBe(20);
+            expect(metrics.ackPeakMs).toBe(420);
+            expect(metrics.ackPeakLabel).toBe(
+                'step 20: kern-edit | ws:font-core (Edit kerning)'
+            );
+            expect(metrics.ackP95Ms).toBe(190);
+            expect(metrics.ackSamples).toHaveLength(20);
+
+            resetCloudRoomMetrics();
+            const afterReset = readCloudRoomMetrics();
+            expect(afterReset.ackCount).toBe(0);
+            expect(afterReset.ackP95Ms).toBe(0);
+            expect(afterReset.ackPeakMs).toBe(0);
+            expect(afterReset.ackPeakLabel).toBe('');
+            expect(afterReset.ackSamples).toEqual([]);
+        } finally {
+            resetCloudRoomMetrics();
+        }
+    });
+
+    it('FH-12: CloudAdapter._recordDurableAck records ws:<documentId> ackPeakLabel', () => {
+        const {
+            readCloudRoomMetrics,
+            resetCloudRoomMetrics
+        } = require('../js/cloud-adapter-support.ts');
+
+        resetCloudRoomMetrics();
+        try {
+            const adapter = new CloudAdapter({
+                assetId: 'asset-fh12',
+                documentId: 'glyph:a'
+            });
+            const sentAt =
+                typeof performance !== 'undefined'
+                    ? performance.now() - 25
+                    : Date.now() - 25;
+            adapter._outboundInFlightAcks.set(7, {
+                transactionIds: ['tx-7'],
+                sentAt: Date.now() - 25,
+                sentPerfAt: sentAt,
+                ackLabel: 'ws:glyph:a (Edit outline)'
+            });
+            adapter._recordDurableAck(7);
+
+            const metrics = readCloudRoomMetrics();
+            expect(metrics.ackCount).toBe(1);
+            expect(metrics.ackPeakMs).toBeGreaterThanOrEqual(0);
+            expect(metrics.ackPeakLabel).toBe('ws:glyph:a (Edit outline)');
+        } finally {
+            resetCloudRoomMetrics();
+        }
+    });
 });

@@ -1792,6 +1792,7 @@ export async function runFuzzWindowPrep(
         paintNames?: string[] | null;
         collectTrafficState?: boolean;
         includeMeta?: boolean;
+        roomMetricsLabel?: string | null;
     }
 ): Promise<FuzzWindowPrepResult> {
     return page.evaluate(
@@ -1799,9 +1800,15 @@ export async function runFuzzWindowPrep(
             openRequest,
             paintNames,
             collectTrafficState,
-            includeMeta
+            includeMeta,
+            roomMetricsLabel
         }) => {
             const w = window as any;
+            if (roomMetricsLabel !== undefined) {
+                w.__counterpunchCloudMetrics?.setCloudRoomMetricsLabel?.(
+                    roomMetricsLabel
+                );
+            }
             let openedSelected: string | null = null;
             let glyphRoomChanged = false;
             if (openRequest) {
@@ -2138,7 +2145,10 @@ export async function runFuzzWindowPrep(
             openRequest: options.openRequest ?? null,
             paintNames: options.paintNames ?? null,
             collectTrafficState: options.collectTrafficState === true,
-            includeMeta: options.includeMeta === true
+            includeMeta: options.includeMeta === true,
+            ...(options.roomMetricsLabel !== undefined
+                ? { roomMetricsLabel: options.roomMetricsLabel }
+                : {})
         }
     );
 }

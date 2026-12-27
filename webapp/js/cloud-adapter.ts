@@ -449,6 +449,7 @@ export type OutboundInFlightAck = {
     transactionIds: string[];
     sentAt: number;
     sentPerfAt?: number;
+    ackLabel?: string;
 };
 
 export class CloudAdapter {
@@ -4491,12 +4492,20 @@ export class CloudAdapter {
         const sentPerfAt =
             typeof performance !== 'undefined' ? performance.now() : Date.now();
         if (item.clientTransactionId || options.alwaysTrackAckTimestamp) {
+            const msgDesc =
+                collaborationMessage?.summary ||
+                collaborationMessage?.label ||
+                '';
+            const ackLabel = msgDesc
+                ? `ws:${this._documentId} (${msgDesc})`
+                : `ws:${this._documentId}`;
             this._outboundInFlightAcks.set(seq, {
                 transactionIds: item.clientTransactionId
                     ? [item.clientTransactionId]
                     : [],
                 sentAt: Date.now(),
-                sentPerfAt
+                sentPerfAt,
+                ackLabel
             });
         }
         options.onBeforeSend?.(seq);
@@ -4680,7 +4689,7 @@ export class CloudAdapter {
                 (typeof performance !== 'undefined'
                     ? performance.now()
                     : Date.now()) - ackEntry.sentPerfAt;
-            recordCloudRoomAckMs(elapsedMs);
+            recordCloudRoomAckMs(elapsedMs, ackEntry.ackLabel);
         }
         const pendingTransactionIds = ackEntry?.transactionIds ?? [];
         this._outboundInFlightAcks.delete(seq);

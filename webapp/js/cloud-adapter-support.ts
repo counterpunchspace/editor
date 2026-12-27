@@ -2245,7 +2245,14 @@ async function publishCloudDocumentPart(
             (typeof performance !== 'undefined'
                 ? performance.now()
                 : Date.now()) - sentPerfAt;
-        recordCloudRoomAckMs(ackElapsedMs);
+        const msgDesc =
+            options.collaborationMessage?.summary ||
+            options.collaborationMessage?.label ||
+            '';
+        const ackLabel = msgDesc
+            ? `http:${options.documentId} (${msgDesc})`
+            : `http:${options.documentId}`;
+        recordCloudRoomAckMs(ackElapsedMs, ackLabel);
     }
     if (durable && options.onAck) {
         const rawLastLogId = payload?.lastLogId;
@@ -2504,25 +2511,46 @@ const CLOUD_ROOM_METRICS_MAX_SAMPLES = 2000;
 export interface CloudRoomMetricsSummary {
     ackCount: number;
     ackAvgMs: number;
+    ackP95Ms: number;
     ackPeakMs: number;
+    ackPeakLabel: string;
+    ackSamples: number[];
     editCount: number;
     bytesMedian: number;
     bytesPeak: number;
 }
 
-const cloudRoomAckRing: number[] = [];
+interface CloudRoomAckSample {
+    ms: number;
+    label: string;
+}
+
+const cloudRoomAckRing: CloudRoomAckSample[] = [];
 let cloudRoomAckWriteIdx = 0;
+let cloudRoomMetricsContextLabel = '';
 const cloudRoomBytesRing: number[] = [];
 let cloudRoomBytesWriteIdx = 0;
 
-export function recordCloudRoomAckMs(ms: number): void {
+export function setCloudRoomMetricsLabel(label: string | null): void {
+    cloudRoomMetricsContextLabel =
+        typeof label === 'string' ? label.trim() : '';
+}
+
+export function recordCloudRoomAckMs(ms: number, label?: string): void {
     if (!Number.isFinite(ms) || ms < 0) return;
+    const detail = typeof label === 'string' ? label.trim() : '';
+    const fullLabel = cloudRoomMetricsContextLabel
+        ? detail
+            ? `${cloudRoomMetricsContextLabel} | ${detail}`
+            : cloudRoomMetricsContextLabel
+        : detail;
+    const sample: CloudRoomAckSample = { ms, label: fullLabel };
     if (cloudRoomAckRing.length < CLOUD_ROOM_METRICS_MAX_SAMPLES) {
-        cloudRoomAckRing.push(ms);
+        cloudRoomAckRing.push(sample);
     } else {
         cloudRoomAckRing[
             cloudRoomAckWriteIdx % CLOUD_ROOM_METRICS_MAX_SAMPLES
-        ] = ms;
+        ] = sample;
     }
     cloudRoomAckWriteIdx += 1;
 }
@@ -2542,6 +2570,7 @@ export function recordCloudRoomOutboundBytes(byteLength: number): void {
 export function resetCloudRoomMetrics(): void {
     cloudRoomAckRing.length = 0;
     cloudRoomAckWriteIdx = 0;
+    cloudRoomMetricsContextLabel = '';
     cloudRoomBytesRing.length = 0;
     cloudRoomBytesWriteIdx = 0;
 }
@@ -2550,12 +2579,24 @@ export function readCloudRoomMetrics(): CloudRoomMetricsSummary {
     const ackCount = cloudRoomAckRing.length;
     let ackSum = 0;
     let ackPeakMs = 0;
+    let ackPeakLabel = '';
+    const ackSamples: number[] = new Array(ackCount);
     for (let i = 0; i < ackCount; i += 1) {
-        const value = cloudRoomAckRing[i];
-        ackSum += value;
-        if (value > ackPeakMs) ackPeakMs = value;
+        const sample = cloudRoomAckRing[i];
+        ackSamples[i] = sample.ms;
+        ackSum += sample.ms;
+        if (sample.ms > ackPeakMs) {
+            ackPeakMs = sample.ms;
+            ackPeakLabel = sample.label;
+        }
     }
     const ackAvgMs = ackCount > 0 ? ackSum / ackCount : 0;
+    let ackP95Ms = 0;
+    if (ackCount > 0) {
+        const sortedAcks = [...ackSamples].sort((a, b) => a - b);
+        const p95Idx = Math.min(ackCount - 1, Math.ceil(0.95 * ackCount) - 1);
+        ackP95Ms = sortedAcks[p95Idx];
+    }
 
     const editCount = cloudRoomBytesRing.length;
     let bytesMedian = 0;
@@ -2573,7 +2614,10 @@ export function readCloudRoomMetrics(): CloudRoomMetricsSummary {
     return {
         ackCount,
         ackAvgMs,
+        ackP95Ms,
         ackPeakMs,
+        ackPeakLabel,
+        ackSamples,
         editCount,
         bytesMedian,
         bytesPeak
@@ -2586,11 +2630,13 @@ if (typeof window !== 'undefined') {
             __counterpunchCloudMetrics?: {
                 resetCloudRoomMetrics: typeof resetCloudRoomMetrics;
                 readCloudRoomMetrics: typeof readCloudRoomMetrics;
+                setCloudRoomMetricsLabel: typeof setCloudRoomMetricsLabel;
             };
         }
     ).__counterpunchCloudMetrics = {
         resetCloudRoomMetrics,
-        readCloudRoomMetrics
+        readCloudRoomMetrics,
+        setCloudRoomMetricsLabel
     };
 }
 
