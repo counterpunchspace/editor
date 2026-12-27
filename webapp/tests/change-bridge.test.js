@@ -5285,9 +5285,14 @@ describe('Model setter change recording', () => {
                 // RTL kerning is flat per master, like LTR: one entry, and
                 // no Glyphs-style copy in the font's format-specific data.
                 expect(log).toHaveLength(1);
-                expect(log[0].property).toBe('kerning_rtl');
-                expect(log[0].oldValue).toEqual(oldValue);
-                expect(log[0].newValue).toEqual(expectedValue);
+                // One entry for the one changed pair (PM-C3), not the whole map.
+                expect(log[0].op).toBe('add');
+                expect(log[0].path).toBe(
+                    'masters.0.kerning_rtl.beh-ar:alef-ar'
+                );
+                expect(oldValue ?? {}).not.toHaveProperty(['beh-ar:alef-ar']);
+                expect(log[0].oldValue ?? null).toBeNull();
+                expect(log[0].newValue).toBe(-20);
                 expect(
                     normalizeYValue(bridge.getYValue(expectedYPath))
                 ).toEqual(expectedValue);
