@@ -3,6 +3,15 @@
 // Everything that saves, exports, replaces or closes a font commits them
 // here first.
 
+import { showUnsavedChangesDialog } from './ui/confirm-dialog';
+import { showNotice } from './font-windows/dialogs';
+
+/**
+ * How a save ended. `cancelled`: the user stopped it. After anything but
+ * `saved` the font still holds unsaved changes.
+ */
+export type SaveOutcome = 'saved' | 'cancelled' | 'failed';
+
 type PendingEditsCanvas = {
     /**
      * Hook for the canvas: resolves once property field commits and paced
@@ -131,4 +140,24 @@ export function commitPendingEditsNow(): boolean {
         );
     }
     return writing.length > 0;
+}
+
+/**
+ * Before the current font is replaced: offer to save its changes. Resolves
+ * true only when nothing would be lost, or the user chose to lose it.
+ */
+export async function mayReplaceCurrentFont(): Promise<boolean> {
+    await flushPendingEdits();
+    const manager = window.fontManager;
+    const font = manager?.currentFont;
+    if (!font || !manager.hasUnsyncedChanges?.(font)) return true;
+    const choice = await showUnsavedChangesDialog(font.name || 'Untitled');
+    if (choice !== 'save') return choice === 'discard';
+    // Save picks the way: in place, or Save As for a font without a file.
+    if ((await window.saveButton?.handleSave?.()) !== 'saved') return false;
+    if (!manager.hasUnsyncedChanges(font)) return true;
+    showNotice(
+        `${font.name || 'The font'} still has changes that aren’t saved. Try again in a moment.`
+    );
+    return false;
 }

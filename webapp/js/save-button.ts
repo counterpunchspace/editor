@@ -14,13 +14,19 @@ import {
     savesInPlace
 } from './font-windows/font-formats';
 import { showNotice } from './font-windows/dialogs';
-import { commitPendingEditsNow, flushPendingEdits } from './pending-edits';
+import {
+    commitPendingEditsNow,
+    flushPendingEdits,
+    type SaveOutcome
+} from './pending-edits';
 
 declare const $: any;
 
 class SaveButton {
     isSaving: boolean;
     saveEnabled: boolean;
+    /** The save in place that is running. */
+    private running: Promise<SaveOutcome> | null = null;
 
     constructor() {
         this.isSaving = false;
@@ -126,11 +132,12 @@ class SaveButton {
     }
 
     /**
-     * Handle save action
+     * Save the font, in place or through Save As. Resolves when that has
+     * ended, with how: code that then discards the font needs `saved`.
      */
-    async handleSave() {
+    async handleSave(): Promise<SaveOutcome> {
         if (!this.saveEnabled) {
-            return;
+            return 'failed';
         }
 
         // Before the font counts as changed or not.
@@ -141,17 +148,18 @@ class SaveButton {
         const main = this.reachableMainWindow();
         if (main?.saveButton) {
             // The main window shows its own busy cursor; so does this one.
-            await withLoadingCursor(async () => {
-                await main.saveButton?.handleSave();
-            });
             const own = window.fontManager?.currentFont;
+            const mainSaveButton = main.saveButton;
+            const outcome = await withLoadingCursor<SaveOutcome>(() =>
+                mainSaveButton.handleSave()
+            );
             if (own && !main.fontManager?.currentFont?.hasUnsavedChanges) {
                 own.hasUnsavedChanges = false;
                 own.folderSaveTracker.reset();
                 await window.fontManager?.updateDirtyIndicator();
             }
             this.updateButtonState();
-            return;
+            return outcome;
         }
 
         // A font with no file yet, or one whose format opens but doesn’t
@@ -169,15 +177,23 @@ class SaveButton {
             !hasBackingLocation ||
             (pluginId !== 'cloud' && !savesInPlace(currentFont?.path ?? ''));
         if (currentFont && needsSaveAs) {
-            if (!this.hasFontOpen()) return;
-            await window.saveFontAs?.();
-            return;
+            return (await window.saveFontAs?.()) ?? 'cancelled';
         }
 
-        if (!this.canSave()) {
-            return;
+        // The running save has its own copy of the font: save what changed
+        // since then after it.
+        while (this.running) await this.running;
+        if (!this.hasFontOpen()) return 'failed';
+        if (!this.isDirty()) return 'saved';
+        this.running = this.saveInPlace();
+        try {
+            return await this.running;
+        } finally {
+            this.running = null;
         }
+    }
 
+    private async saveInPlace(): Promise<SaveOutcome> {
         const saveStartTime = performance.now();
         console.log('[SaveButton]', '🔵 Save button clicked');
 
@@ -231,6 +247,7 @@ class SaveButton {
                 '[SaveButton]',
                 `⏱️ Total save duration: ${totalDuration.toFixed(0)}ms`
             );
+            return 'saved';
         } catch (error) {
             const cancelled =
                 error instanceof DOMException && error.name === 'AbortError';
@@ -250,6 +267,7 @@ class SaveButton {
                     `Couldn’t save: ${error instanceof Error ? error.message : String(error)}`
                 );
             }
+            return cancelled ? 'cancelled' : 'failed';
         } finally {
             endLoadingCursor();
         }

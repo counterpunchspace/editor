@@ -315,7 +315,7 @@ describe('AP-3: showSaveAsDialog async state & cancelled cloud save guards', () 
             }
         };
 
-        await showSaveAsDialog({ destination: 'cloud' });
+        void showSaveAsDialog({ destination: 'cloud' });
         await new Promise((resolve) => setTimeout(resolve, 0));
 
         const go = document.querySelector('[data-go]');
@@ -395,7 +395,7 @@ describe('AP-3: showSaveAsDialog async state & cancelled cloud save guards', () 
             }
         };
 
-        await showSaveAsDialog();
+        void showSaveAsDialog();
 
         // Before cloudCheck settles, user explicitly chooses Browser storage
         // and clicks Save.

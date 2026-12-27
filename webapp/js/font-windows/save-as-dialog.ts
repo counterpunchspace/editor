@@ -3,6 +3,8 @@
 // GitHub saves into the repository and folder chosen here.
 
 import { Logger } from '../logger';
+import { flushPendingEdits, type SaveOutcome } from '../pending-edits';
+import type { OpenedFont } from '../font-manager';
 import { pluginRegistry } from '../filesystem-plugins/registry';
 import type { DiskPlugin } from '../filesystem-plugins/plugins/disk-plugin';
 import type { GitHubPlugin } from '../filesystem-plugins/plugins/github-plugin';
@@ -388,6 +390,7 @@ async function saveToBrowser(
 async function saveToCloud(name: string): Promise<boolean> {
     const cloud = plugin<CloudPluginLike>('cloud');
     if (!cloud) throw new Error('The cloud is not available.');
+    await flushPendingEdits();
     const saved = await withLoadingCursor(() => cloud.handleSaveAs(name));
     if (saved) syncEditorFileStateFromCurrentFont();
     return saved;
@@ -424,19 +427,36 @@ async function saveToGitHub(
 
 // --- The dialog ---------------------------------------------------------
 
-let open = false;
+let open: Promise<SaveOutcome> | null = null;
 
-/** Show the Save As dialog for the current font. */
-export async function showSaveAsDialog(
+/**
+ * Show the Save As dialog for the current font. Resolves when the dialog is
+ * closed and any save it started has ended, with how that went.
+ */
+export function showSaveAsDialog(
     options: { destination?: SaveDestination } = {}
-): Promise<void> {
+): Promise<SaveOutcome> {
+    if (open) return open;
     const font = window.fontManager?.currentFont;
-    if (!font || open) return;
+    if (!font) return Promise.resolve('failed');
     if (isPartiallyLoadedFont()) {
         showNotice(PARTIAL_FONT_SAVE_AS_MESSAGE);
-        return;
+        return Promise.resolve('failed');
     }
-    open = true;
+    open = new Promise((resolve) => openSaveAsDialog(font, options, resolve));
+    return open;
+}
+
+function openSaveAsDialog(
+    font: OpenedFont,
+    options: { destination?: SaveDestination },
+    onEnd: (outcome: SaveOutcome) => void
+): void {
+    let outcome: SaveOutcome = 'cancelled';
+    const end = () => {
+        open = null;
+        onEnd(outcome);
+    };
 
     const cloudPromise = cloudState();
     const githubPromise = githubState();
@@ -460,7 +480,7 @@ export async function showSaveAsDialog(
         className: 'font-window-save-as',
         onClose: () => {
             isClosed = true;
-            open = false;
+            if (!isSaving) end();
         }
     });
     dialog.body.innerHTML = `
@@ -727,17 +747,23 @@ export async function showSaveAsDialog(
         go.disabled = true;
         try {
             const result = await saving;
-            if (result === false) return;
+            if (result === false) {
+                outcome = 'cancelled';
+                return;
+            }
+            outcome = 'saved';
             writeSetting(LAST_DESTINATION_KEY, dest);
             if (dest !== 'cloud') writeSetting(LAST_FORMAT_KEY, format());
             if (version) writeSetting(LAST_GLYPHS_VERSION_KEY, String(version));
-            dialog.close();
         } catch (error) {
+            outcome = isAbortError(error) ? 'cancelled' : 'failed';
             if (!isAbortError(error)) console.error('Save As failed', error);
             reportError(error);
         } finally {
             isSaving = false;
-            if (!isClosed) update();
+            if (isClosed) end();
+            else if (outcome === 'saved') dialog.close();
+            else update();
         }
     });
 }

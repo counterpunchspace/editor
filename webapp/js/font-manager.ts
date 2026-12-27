@@ -122,11 +122,8 @@ import type {
     LivePreviewCompile,
     LivePreviewDrawingRecord
 } from './linked-live-preview';
-import {
-    showProceedDialog,
-    showUnsavedChangesDialog
-} from './ui/confirm-dialog';
-import { flushPendingEdits } from './pending-edits';
+import { showProceedDialog } from './ui/confirm-dialog';
+import { flushPendingEdits, mayReplaceCurrentFont } from './pending-edits';
 import {
     timelineMark,
     timelineSpanEnd,
@@ -3760,26 +3757,7 @@ class FontManager {
         if (this._newFontInProgress) return;
         this._newFontInProgress = true;
         try {
-            const currentFont = this.currentFont;
-            console.log('[FontManager] handleNewFont', {
-                hasCurrentFont: !!currentFont
-            });
-            // Prompt if there are unsynced changes (works for cloud and non-cloud)
-            if (currentFont && this.hasUnsyncedChanges(currentFont)) {
-                console.log('[FontManager] handleNewFont: showing dialog');
-                const fontName = currentFont.name || 'Untitled';
-                const choice = await showUnsavedChangesDialog(fontName);
-                console.log(
-                    '[FontManager] handleNewFont: dialog choice',
-                    choice
-                );
-                if (choice === 'cancel') return;
-                if (choice === 'save') {
-                    if (!currentFont.fileHandle && !currentFont.isCloudBacked())
-                        await window.saveFontAs?.();
-                    else await window.saveButton?.handleSave?.();
-                }
-            }
+            if (!(await mayReplaceCurrentFont())) return;
             console.log('[FontManager] handleNewFont: clearing caches');
             fontCompilation.setCompileFeatureOverlay('');
             fullFontCompilation.setCompileFeatureOverlay('');

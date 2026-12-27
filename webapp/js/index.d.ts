@@ -6,6 +6,7 @@ import FontManager from './font-manager';
 import { GlyphCanvas } from './glyph-canvas';
 import ResizableViews from './resizer';
 import SaveButton from './save-button';
+import type { SaveOutcome } from './pending-edits';
 import { Font } from './babelfont-model';
 import type { StateManager } from './state-manager';
 import type { PatchSyncEngine } from './patch-sync-engine';
@@ -191,7 +192,7 @@ declare global {
         saveFontAs:
             | ((options?: {
                   destination?: 'disk' | 'cloud' | 'browser' | 'github';
-              }) => Promise<void>)
+              }) => Promise<SaveOutcome>)
             | undefined;
 
         // From auth-manager.ts

@@ -196,3 +196,136 @@ test('PM-17: every kind of pending edit is flushed, in order', async () => {
         'nudges'
     ]);
 });
+
+describe('PM-15: replacing the current font', () => {
+    async function choose(action) {
+        const allowed = pendingEdits.mayReplaceCurrentFont();
+        await settle();
+        document.querySelector(`[data-action="${action}"]`).click();
+        return allowed;
+    }
+
+    test.each(['disk', 'github', 'memory'])(
+        'a %s font saves in place, without Save As',
+        async (pluginId) => {
+            const font = dirtyFont({
+                sourcePlugin: { getId: () => pluginId, getIcon: () => '' }
+            });
+            useFont(font);
+            window.saveFontAs = jest.fn();
+            require('../js/save-button');
+            expect(await choose('save')).toBe(true);
+            expect(font.save).toHaveBeenCalledTimes(1);
+            expect(window.saveFontAs).not.toHaveBeenCalled();
+        }
+    );
+
+    test('stops when the save fails, is cancelled or leaves changes', async () => {
+        const font = dirtyFont();
+        useFont(font);
+        require('../js/save-button');
+        font.save.mockRejectedValueOnce(new Error('disk full'));
+        expect(await choose('save')).toBe(false);
+        font.save.mockRejectedValueOnce(new DOMException('no', 'AbortError'));
+        expect(await choose('save')).toBe(false);
+        font.save.mockResolvedValueOnce(undefined); // edited meanwhile
+        expect(await choose('save')).toBe(false);
+        expect(await choose('cancel')).toBe(false);
+        expect(await choose('discard')).toBe(true);
+    });
+
+    test.each([
+        ['saved', true],
+        ['cancelled', false],
+        ['failed', false]
+    ])('a font without a file: Save As %s', async (outcome, allowed) => {
+        const font = dirtyFont({
+            path: 'untitled.babelfont',
+            folderSource: undefined
+        });
+        useFont(font);
+        window.saveFontAs = jest.fn(async () => {
+            if (outcome === 'saved') font.hasUnsavedChanges = false;
+            return outcome;
+        });
+        require('../js/save-button');
+        expect(await choose('save')).toBe(allowed);
+        expect(window.saveFontAs).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('PM-15: Save As says how it ended', () => {
+    let saveCurrentFontAs;
+    let showSaveAsDialog;
+
+    beforeEach(() => {
+        saveCurrentFontAs = jest.fn(async () => {});
+        jest.doMock('../js/font-files', () => ({
+            saveCurrentFontAs,
+            isPartiallyLoadedFont: () => false,
+            syncEditorFileStateFromCurrentFont: jest.fn()
+        }));
+        jest.doMock('../js/filesystem-plugins/registry', () => ({
+            pluginRegistry: {
+                get: (id) =>
+                    id === 'memory'
+                        ? {
+                              getId: () => 'memory',
+                              getAdapter: () => ({
+                                  fileExists: async () => false
+                              })
+                          }
+                        : null
+            }
+        }));
+        ({ showSaveAsDialog } = require('../js/font-windows/save-as-dialog'));
+        useFont(dirtyFont());
+    });
+
+    afterEach(() => {
+        jest.dontMock('../js/font-files');
+        jest.dontMock('../js/filesystem-plugins/registry');
+    });
+
+    const click = (selector) => document.querySelector(selector).click();
+
+    test('saved', async () => {
+        const saving = showSaveAsDialog({ destination: 'browser' });
+        click('[data-go]');
+        expect(await saving).toBe('saved');
+        expect(document.querySelector('.font-window-save-as')).toBeNull();
+    });
+
+    test('cancelled, and failed when the last attempt failed', async () => {
+        const cancelled = showSaveAsDialog({ destination: 'browser' });
+        expect(showSaveAsDialog()).toBe(cancelled);
+        click('[data-close]');
+        expect(await cancelled).toBe('cancelled');
+
+        saveCurrentFontAs.mockRejectedValueOnce(new Error('full'));
+        const failed = showSaveAsDialog({ destination: 'browser' });
+        click('[data-go]');
+        await settle();
+        click('[data-close]');
+        expect(await failed).toBe('failed');
+    });
+
+    test('a dialog closed while saving waits for the save', async () => {
+        let finish;
+        saveCurrentFontAs.mockImplementationOnce(
+            () => new Promise((resolve) => (finish = resolve))
+        );
+        const outcome = jest.fn();
+        const saving = showSaveAsDialog({ destination: 'browser' }).then(
+            outcome
+        );
+        click('[data-go]');
+        await settle();
+        click('[data-close]');
+        await settle();
+        expect(outcome).not.toHaveBeenCalled();
+        finish();
+        await saving;
+        expect(outcome).toHaveBeenCalledWith('saved');
+    });
+});

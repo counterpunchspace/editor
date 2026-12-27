@@ -71,7 +71,7 @@ describe('Save As dialog destination probes', () => {
                     sourcePlugin: { getId: () => 'memory' }
                 }
             };
-            await showSaveAsDialog();
+            void showSaveAsDialog();
             await new Promise((resolve) => setTimeout(resolve, 0));
 
             const cloudButton = document.querySelector('[data-dest="cloud"]');

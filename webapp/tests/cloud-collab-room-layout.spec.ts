@@ -537,9 +537,11 @@ test('collaborators converge on every layout 2 room, across rooms and through a 
                         'font.features = arg;',
                         FEATURES(`# ${'x'.repeat(6 * 1024 * 1024)}`)
                     );
-                    await page.evaluate(() =>
-                        (window as any).saveFontAs({ destination: 'cloud' })
-                    );
+                    await page.evaluate(() => {
+                        void (window as any).saveFontAs({
+                            destination: 'cloud'
+                        });
+                    });
                     const dialog = page.locator('.font-window-save-as');
                     const cloud = dialog.locator('[data-dest="cloud"]');
                     await expect(cloud).toBeEnabled({ timeout: 30000 });

@@ -7,7 +7,7 @@
 import { hideAll as hideAllTippies } from 'tippy.js';
 import { Logger } from './logger';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
-import { showUnsavedChangesDialog } from './ui/confirm-dialog';
+import { mayReplaceCurrentFont } from './pending-edits';
 import { isAutomatedSession } from './type-guards';
 import {
     getTourSlideByIndex,
@@ -179,29 +179,6 @@ function isMemoryFustatOpen(): boolean {
     return /(^|\/)Fustat\.glyphs$/.test(font.path);
 }
 
-async function confirmUnsavedChangesForTour(): Promise<boolean> {
-    const fontManager = window.fontManager;
-    const currentFont = fontManager?.currentFont;
-    if (!currentFont || !fontManager?.hasUnsyncedChanges?.(currentFont)) {
-        return true;
-    }
-
-    const choice = await showUnsavedChangesDialog(
-        currentFont.name || 'Untitled'
-    );
-    if (choice === 'cancel') {
-        return false;
-    }
-    if (choice === 'save') {
-        if (!currentFont.fileHandle && !currentFont.isCloudBacked()) {
-            await window.saveFontAs?.();
-        } else {
-            await window.saveButton?.handleSave?.();
-        }
-    }
-    return true;
-}
-
 function waitForFontInteractiveReady(path: string): Promise<void> {
     return new Promise((resolve) => {
         let settled = false;
@@ -233,8 +210,7 @@ async function openFustatForTour(): Promise<boolean> {
         return true;
     }
 
-    const allowed = await confirmUnsavedChangesForTour();
-    if (!allowed) {
+    if (!(await mayReplaceCurrentFont())) {
         return false;
     }
 
