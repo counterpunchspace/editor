@@ -10130,19 +10130,42 @@ export class OutlineEditor {
     }
     private mergeSelectedDrawingComponentDrawingData(
         exactDrawingData: Babelfont.Layer | null | undefined,
-        fallbackDrawingData: Babelfont.Layer | null | undefined
+        fallbackDrawingData: Babelfont.Layer | null | undefined,
+        preferExactComponentTransforms: boolean = false
     ): Babelfont.Layer | null | undefined {
         if (!exactDrawingData) return fallbackDrawingData;
         if (!fallbackDrawingData) return exactDrawingData;
-        const mergedDrawingData: Babelfont.Layer = {
-            ...fallbackDrawingData,
+        const exactWithMeta = exactDrawingData as Babelfont.Layer & {
+            _verticalMetrics?: unknown;
+            _interpolationLocation?: unknown;
+        };
+        const fallbackWithMeta = fallbackDrawingData as Babelfont.Layer & {
+            _verticalMetrics?: unknown;
+            _interpolationLocation?: unknown;
+        };
+        const mergedDrawingData: Babelfont.Layer & {
+            _verticalMetrics?: unknown;
+            _interpolationLocation?: unknown;
+        } = {
             ...exactDrawingData,
+            ...(exactWithMeta._verticalMetrics == null &&
+            fallbackWithMeta._verticalMetrics != null
+                ? { _verticalMetrics: fallbackWithMeta._verticalMetrics }
+                : {}),
+            ...(exactWithMeta._interpolationLocation == null &&
+            fallbackWithMeta._interpolationLocation != null
+                ? {
+                      _interpolationLocation:
+                          fallbackWithMeta._interpolationLocation
+                  }
+                : {}),
             isInterpolated: false
         };
         if (exactDrawingData.shapes || fallbackDrawingData.shapes) {
             mergedDrawingData.shapes = this.mergeSelectedDrawingShapes(
                 exactDrawingData.shapes || [],
-                fallbackDrawingData.shapes || []
+                fallbackDrawingData.shapes || [],
+                preferExactComponentTransforms
             );
         }
         return mergedDrawingData;
@@ -10172,10 +10195,14 @@ export class OutlineEditor {
             const mergedDrawingData =
                 this.mergeSelectedDrawingComponentDrawingData(
                     exactShape.layerData,
-                    interpolatedShape?.layerData
+                    interpolatedShape?.layerData,
+                    preferExactComponentTransforms
                 );
+            // Never spread `interpolatedShape` underneath `exactShape`: optional
+            // component fields removed by an edit or undo (such as
+            // `format_specific` automatic alignment or `anchor` override) would
+            // otherwise survive from the previous `this.drawingData`.
             return {
-                ...interpolatedShape,
                 ...exactShape,
                 transform: (preferExactComponentTransforms
                     ? exactShape.transform || interpolatedShape?.transform
@@ -10206,18 +10233,23 @@ export class OutlineEditor {
     }
     private applyExactSelectedDrawingData(
         exactDrawingData: any,
-        interpolatedResult?: any | null
+        interpolatedResult?: any | null,
+        options?: { authoritativeModelSnapshot?: boolean }
     ): void {
+        const isAuthoritativeModelSnapshot =
+            options?.authoritativeModelSnapshot === true;
         const preferExactComponentTransforms =
             exactDrawingData?.__preferExactComponentTransforms === true;
         const exactNormalized = DrawingDataNormalizer.normalize(
             exactDrawingData,
             false
         );
-        const preservedExactNormalized = this.preserveMissingDrawingFields(
-            exactNormalized,
-            exactDrawingData
-        );
+        const preservedExactNormalized = isAuthoritativeModelSnapshot
+            ? exactNormalized
+            : this.preserveMissingDrawingFields(
+                  exactNormalized,
+                  exactDrawingData
+              );
         if (preservedExactNormalized) {
             applyDrawingOffsetToWorkingCopy(preservedExactNormalized);
         }
@@ -10336,12 +10368,35 @@ export class OutlineEditor {
               ? this.cloneDrawingData(this.drawingData)
               : null;
         const mergedExactNormalized = preservedExactNormalized
-            ? {
-                  ...(exactDrawingBase || {}),
-                  ...this.cloneDrawingData(preservedExactNormalized),
-                  isInterpolated: false
-              }
+            ? isAuthoritativeModelSnapshot
+                ? {
+                      ...this.cloneDrawingData(preservedExactNormalized),
+                      ...(preservedExactNormalized._verticalMetrics == null &&
+                      exactDrawingBase?._verticalMetrics != null
+                          ? {
+                                _verticalMetrics:
+                                    exactDrawingBase._verticalMetrics
+                            }
+                          : {}),
+                      ...(preservedExactNormalized._interpolationLocation ==
+                          null &&
+                      exactDrawingBase?._interpolationLocation != null
+                          ? {
+                                _interpolationLocation:
+                                    exactDrawingBase._interpolationLocation
+                            }
+                          : {}),
+                      isInterpolated: false
+                  }
+                : {
+                      ...(exactDrawingBase || {}),
+                      ...this.cloneDrawingData(preservedExactNormalized),
+                      isInterpolated: false
+                  }
             : exactNormalized;
+        if (mergedExactNormalized) {
+            delete mergedExactNormalized.__preferExactComponentTransforms;
+        }
         if (
             mergedExactNormalized &&
             preservedExactNormalized &&
@@ -10691,11 +10746,7 @@ export class OutlineEditor {
             this.serializeDrawingDataAsInterpolationPayload(exactDrawingData);
         const preferExactComponentTransforms =
             this.shouldPreferExactSelectedDrawingComponentTransforms(drawing);
-        const preservedSerializedDrawingData =
-            this.preserveMissingDrawingFields(
-                serializedDrawingData,
-                rawDrawingData
-            );
+        const preservedSerializedDrawingData = serializedDrawingData;
         const drawingOffset =
             typeof drawing?.offset === 'number' &&
             Number.isFinite(drawing.offset) &&
@@ -10795,7 +10846,8 @@ export class OutlineEditor {
                           __preferExactComponentTransforms: true
                       }
                     : exactDrawingData,
-                null
+                null,
+                { authoritativeModelSnapshot: true }
             );
             if (options.finalizeSkipRender !== undefined) {
                 this.finalizeFetchedDrawingData(
@@ -22694,17 +22746,26 @@ export class OutlineEditor {
             return;
         }
         const rawDrawingData = currentDrawingModel.toJSON();
-        const exactNormalized = this.preserveMissingDrawingFields(
-            DrawingDataNormalizer.normalize(rawDrawingData, false),
-            rawDrawingData
+        const isFullDrawingSnapshot =
+            rawDrawingData &&
+            typeof rawDrawingData === 'object' &&
+            ('shapes' in rawDrawingData || 'width' in rawDrawingData);
+        const normalizedRaw = DrawingDataNormalizer.normalize(
+            rawDrawingData,
+            false
         );
+        const exactNormalized = isFullDrawingSnapshot
+            ? normalizedRaw
+            : this.preserveMissingDrawingFields(normalizedRaw, rawDrawingData);
         if (!exactNormalized) return;
         applyDrawingOffsetToWorkingCopy(exactNormalized);
         if (currentDrawingData.id !== currentDrawingModel.id) {
             // A virtual background receives a persisted sibling ID when its
             // first path is added. Its old canvas snapshot belongs to the
             // virtual ID, so replace it rather than merging across identities.
-            this.applyExactSelectedDrawingData(rawDrawingData);
+            this.applyExactSelectedDrawingData(rawDrawingData, null, {
+                authoritativeModelSnapshot: isFullDrawingSnapshot
+            });
             restoreRetainedVerticalMetrics();
             return;
         }
@@ -25337,7 +25398,9 @@ export class OutlineEditor {
             !this.draggingSomething &&
             !this.isDragCommitInFlight
         ) {
-            this.applyExactSelectedDrawingData(exactDrawingData, null);
+            this.applyExactSelectedDrawingData(exactDrawingData, null, {
+                authoritativeModelSnapshot: true
+            });
             this.finalizeFetchedDrawingData(glyphName, skipRender);
             // PM-352: When exact model data already covers a non-composite
             // selected drawing, return immediately instead of awaiting a
@@ -25401,7 +25464,8 @@ export class OutlineEditor {
             if (exactDrawingData) {
                 this.applyExactSelectedDrawingData(
                     exactDrawingData,
-                    rustResult
+                    rustResult,
+                    { authoritativeModelSnapshot: true }
                 );
             } else {
                 // Fallback for unexpected selection/model desync.

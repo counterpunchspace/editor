@@ -953,11 +953,17 @@ class GlyphCanvas {
     releaseDeferredPaintAfterFailedCompile(): void {
         const hadIdleLock = this.hasPendingIdleViewLock();
         const wasSuppressed = this.renderSuppressed;
-        if (!hadIdleLock && !wasSuppressed) return;
+        const hadPendingCommittedRepaint = this.hasPendingCommittedRepaint;
+        if (!hadIdleLock && !wasSuppressed && !hadPendingCommittedRepaint)
+            return;
+        this.hasPendingCommittedRepaint = false;
         this.renderSuppressed = false;
         this.clearIdleViewLock();
         this.outlineEditor?.clearPendingSidebearingBboxCenterAnchor?.();
         this.render();
+    }
+    markPendingCommittedRepaint(): void {
+        this.hasPendingCommittedRepaint = true;
     }
     /**
      * Fail-safe for keyboard (and collapse restore) resizes: place the
@@ -1278,6 +1284,8 @@ class GlyphCanvas {
     // Flag to suppress rendering during critical operations (e.g., drawing data swap)
     renderSuppressed: boolean = false;
     hasDeferredRenderRequest: boolean = false;
+    private hasPendingCommittedRepaint: boolean = false;
+    renderGeneration: number = 0;
     pendingCanvasBackingStoreSync: boolean = false;
     // Generation-fenced state machine for updatePropertiesUI / edit-mode resync
     private _propertiesUiState: PropertiesUiUpdateState = {
@@ -4399,6 +4407,7 @@ class GlyphCanvas {
         void window.patchSyncEngine?.flushPendingCloudSends?.();
         this.renderSuppressed = false;
         this.hasDeferredRenderRequest = false;
+        this.hasPendingCommittedRepaint = false;
         const prevPropertiesUiGeneration =
             this._propertiesUiState?.generation ?? 0;
         this._propertiesUiState = {
@@ -12162,6 +12171,8 @@ class GlyphCanvas {
             return;
         }
         this.hasDeferredRenderRequest = false;
+        this.hasPendingCommittedRepaint = false;
+        this.renderGeneration += 1;
         if (this.pendingCanvasBackingStoreSync) this.syncCanvasBackingStore();
         this.featureChangeAnimator?.applyViewportAnchor(this.viewportManager);
         // Update glyph_stack label if it exists (development mode only, not in test mode)
