@@ -608,6 +608,30 @@ test.describe('cloud collaboration fuzz', () => {
             log.push(line);
             console.log(`[fuzz] ${line}`);
         };
+        /** Put one event of a fuzz step into a window’s own trace. */
+        const traceFuzzStep = (
+            page: Page,
+            kind: string,
+            glyphs: string[],
+            detail: Record<string, unknown>
+        ) =>
+            page
+                .evaluate(
+                    ({ kind, glyphs, detail }) => {
+                        const state = (window as any).__collabTrace;
+                        if (!state?.enabled) return;
+                        state.sequence = (state.sequence ?? 0) + 1;
+                        state.entries.push({
+                            sequence: state.sequence,
+                            at: Math.round(performance.now()),
+                            kind,
+                            glyphs,
+                            detail
+                        });
+                    },
+                    { kind, glyphs, detail }
+                )
+                .catch(() => {});
         let failed = false;
         let preCloseO2Trace: Awaited<
             ReturnType<typeof readCollabTrace>
@@ -18239,6 +18263,234 @@ test.describe('cloud collaboration fuzz', () => {
                         offlineLimit: 'none'
                     });
                 await waitForCloudLiveIdle(o2Page, 120000);
+
+                // CT-46: O2 holds an arrow key in the right sidebearing field
+                // of alef-ar/M1. The burst stays held (nothing is sent until
+                // it ends), but each tick is in the shared device outbox. A
+                // second tab of the same browser opens meanwhile, sends the
+                // ticks it finds there and gets them acknowledged. O2 goes on
+                // nudging and lets go. The merged burst must still reach the
+                // room: the comparison below checks the final width on M and I.
+                const heldGlyph = 'alef-ar';
+                const heldFieldSelector =
+                    '#view-editor input.glyph-property-input[data-property-field="side-right"]';
+                await focusView(o2Page, 'ControlOrMeta+Shift+E', 'view-editor');
+                await openFuzzGlyph(o2Page, heldGlyph, 'M1');
+                await o2Page.evaluate(() => {
+                    const canvas = (window as any).glyphCanvas;
+                    const editor = canvas.outlineEditor;
+                    editor.selectedPoints = [];
+                    editor.selectedAnchors = [];
+                    editor.selectedComponents = [];
+                    // The field changes the width only while a sidebearing
+                    // handle is selected (as in FH-217d).
+                    editor.selectedSidebearingHandle = (
+                        editor.getVisibleSidebearingHandles?.() ?? []
+                    ).find((h: any) => h.side === 'right' && h.editable) ?? {
+                        side: 'right',
+                        editable: true
+                    };
+                    canvas.updatePropertyPanel?.();
+                });
+                await o2Page.locator(heldFieldSelector).first().focus();
+                const readHeldBurst = () =>
+                    o2Page.evaluate((name) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const plugin = w.cloudPlugin;
+                        const wal = plugin?._liveSession?._wal;
+                        const documentId =
+                            bridge?.glyphDocumentIdForName?.(name) ?? null;
+                        const burst = [
+                            ...(bridge?._editBursts?.bursts?.values?.() ?? [])
+                        ].find((candidate: any) =>
+                            String(candidate.key).startsWith(
+                                'arrow-field:side-right'
+                            )
+                        ) as { id: string; ticks: number } | undefined;
+                        // Ids of the rows staged for this burst so far.
+                        const seen = (w.__fuzzHeldBurst ??= {
+                            burstId: null,
+                            ids: [] as string[]
+                        });
+                        if (seen.burstId !== (burst?.id ?? null)) {
+                            seen.burstId = burst?.id ?? null;
+                            seen.ids = [];
+                        }
+                        for (const row of bridge?._stagedHeld?.values?.() ??
+                            []) {
+                            if (
+                                burst &&
+                                row.documentId === documentId &&
+                                row.stagedId &&
+                                !seen.ids.includes(row.stagedId)
+                            ) {
+                                seen.ids.push(row.stagedId);
+                            }
+                        }
+                        const held =
+                            bridge?._cloudHold?.hasPending?.() === true;
+                        return {
+                            held,
+                            ticks: burst?.ticks ?? 0,
+                            staged: seen.ids.length,
+                            persisted:
+                                (wal?._unpersisted?.size ?? 0) === 0 &&
+                                (wal?._activeDbOps ?? 0) === 0,
+                            sentByTab:
+                                held &&
+                                seen.ids.some(
+                                    (clientTransactionId: string) =>
+                                        wal?.isAcknowledged?.({
+                                            assetId: String(
+                                                plugin?.activeAssetId ?? ''
+                                            ),
+                                            documentId,
+                                            clientTransactionId
+                                        }) === true
+                                ),
+                            width: Number(
+                                w.currentFontModel
+                                    ?.findGlyph?.(name)
+                                    ?.findDrawingById?.('M1')?.width ?? NaN
+                            )
+                        };
+                    }, heldGlyph);
+                const nudgeHeldBurst = async () => {
+                    // Down again while down is the key’s auto-repeat.
+                    await o2Page.keyboard.down('ArrowUp');
+                    await o2Page.waitForTimeout(80);
+                    return readHeldBurst();
+                };
+                let widthWhenTabSent: number | null = null;
+                for (
+                    let attempt = 1;
+                    attempt <= 3 && widthWhenTabSent === null;
+                    attempt++
+                ) {
+                    // The tab reads the outbox once, right after its room
+                    // token: hold the token until the first tick is stored,
+                    // so the burst stays well under its 10 s limit.
+                    let tokenRequested!: () => void;
+                    const tokenRequest = new Promise<void>((resolve) => {
+                        tokenRequested = resolve;
+                    });
+                    let releaseToken!: () => void;
+                    const tokenGate = new Promise<void>((resolve) => {
+                        releaseToken = resolve;
+                    });
+                    const holdTabToken = async (route: any) => {
+                        try {
+                            if (route.request().frame().page() !== o2Page) {
+                                tokenRequested();
+                                await tokenGate;
+                            }
+                            await route.fallback();
+                        } catch {
+                            /* page closed */
+                        }
+                    };
+                    record(
+                        `held burst (CT-46): O2 holds ArrowUp on ${heldGlyph}/M1 RSB while a second tab opens (attempt ${attempt})`
+                    );
+                    await ownerSecondContext.route(
+                        '**/api/cloud/assets/*/room-token',
+                        holdTabToken
+                    );
+                    const opening = openCloudWindow(
+                        ownerSecondContext,
+                        editorHref,
+                        { label: 'Phase 3c-peer-wal: CT-46 second tab' }
+                    );
+                    opening.catch(() => {});
+                    let secondTab: Awaited<typeof opening> | null = null;
+                    try {
+                        await Promise.race([
+                            tokenRequest,
+                            opening.then(() => undefined)
+                        ]);
+                        let burst = await nudgeHeldBurst();
+                        for (
+                            let tick = 0;
+                            tick < 30 && !(burst.staged > 0 && burst.persisted);
+                            tick++
+                        ) {
+                            burst = await nudgeHeldBurst();
+                        }
+                        expect(
+                            burst.held && burst.staged > 0,
+                            `held burst (CT-46): O2’s ticks are held and in the device outbox (${JSON.stringify(burst)})`
+                        ).toBe(true);
+                        releaseToken();
+                        const giveUpAt = Date.now() + 9000;
+                        while (!burst.sentByTab && Date.now() < giveUpAt) {
+                            burst = await nudgeHeldBurst();
+                        }
+                        if (burst.sentByTab) {
+                            widthWhenTabSent = burst.width;
+                            await traceFuzzStep(
+                                o2Page,
+                                'fuzz-held-burst-sent-by-tab',
+                                [heldGlyph],
+                                { attempt, ...burst }
+                            );
+                            for (let tick = 0; tick < 3; tick++) {
+                                await nudgeHeldBurst();
+                            }
+                        }
+                    } finally {
+                        releaseToken();
+                        await o2Page.keyboard.up('ArrowUp');
+                        secondTab = await opening.catch(() => null);
+                        await ownerSecondContext
+                            .unroute(
+                                '**/api/cloud/assets/*/room-token',
+                                holdTabToken
+                            )
+                            .catch(() => {});
+                        await secondTab?.page.close().catch(() => {});
+                    }
+                    // Throws what the open failed with, if it did.
+                    expect(
+                        (await opening).errors,
+                        'held burst (CT-46): the second tab had no page errors'
+                    ).toEqual([]);
+                    await expect
+                        .poll(async () => (await readHeldBurst()).held, {
+                            timeout: 15000,
+                            intervals: [50, 100, 200],
+                            message:
+                                'held burst (CT-46): O2 sends the burst after the key is released'
+                        })
+                        .toBe(false);
+                    await waitForCloudLiveIdle(o2Page, 120000);
+                }
+                expect(
+                    widthWhenTabSent,
+                    'held burst (CT-46): the second tab’s send was acknowledged while O2 still held the burst'
+                ).not.toBeNull();
+                const heldFinalWidth = (await readHeldBurst()).width;
+                record(
+                    `held burst (CT-46): released, ${heldGlyph}/M1 width ${widthWhenTabSent} when the tab had sent -> ${heldFinalWidth}`
+                );
+                await traceFuzzStep(
+                    o2Page,
+                    'fuzz-held-burst-released',
+                    [heldGlyph],
+                    { widthWhenTabSent, heldFinalWidth }
+                );
+                expect(
+                    heldFinalWidth,
+                    'held burst (CT-46): O2 went on nudging after the tab had sent'
+                ).toBeGreaterThan(widthWhenTabSent as number);
+                await o2Page.evaluate(() => {
+                    const w = window as any;
+                    delete w.__fuzzHeldBurst;
+                    w.glyphCanvas.outlineEditor.selectedSidebearingHandle =
+                        null;
+                });
+                await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
+
                 await o2Page.evaluate(() => {
                     const w = window as any;
                     const font = w.currentFontModel;
@@ -18275,6 +18527,10 @@ test.describe('cloud collaboration fuzz', () => {
                         'peer-tab WAL (FG-1): peerTab-replayed beh-ar (+7) and O2 post-drop follow-up (+5) both survived'
                     ).toBe(behArWidthBefore + 12);
                 }
+                expect(
+                    (snapshot.glyphs[heldGlyph] as any)?.M1?.width,
+                    'held burst (CT-46): every window has the nudge’s final width, not the one the second tab sent'
+                ).toBe(heldFinalWidth);
                 step++;
             }
 
@@ -31251,6 +31507,103 @@ test.describe('cloud collaboration fuzz', () => {
             });
             await openEditor(inviteePage);
             await loadCatalogGlyphs(inviteePage);
+            // PM-12: the compiler of the reloaded I stops being ready while
+            // one compile runs and another waits. The waiting one can’t run;
+            // it has to be remembered as skipped, or nothing retries it.
+            const skippedCompile = await inviteePage.evaluate(async () => {
+                const w = window as any;
+                const fm = w.fontManager;
+                const compiler = w.fontCompilation;
+                const auto = w.autoCompileManager;
+                const quietBy = performance.now() + 5000;
+                while (
+                    (auto.getStatus().isCompiling ||
+                        auto.getStatus().loopRunning ||
+                        fm.editingCompileRunnerState.kind === 'running') &&
+                    performance.now() < quietBy
+                ) {
+                    await new Promise((resolve) => setTimeout(resolve, 20));
+                }
+                // Only the two compiles below, no automatic one in between.
+                auto.setEnabled(false);
+                const compileOnce = fm.compileEditingFontUnqueued;
+                let ready = true;
+                let runs = 0;
+                Object.defineProperty(compiler, 'isInitialized', {
+                    configurable: true,
+                    get: () => ready
+                });
+                fm.compileEditingFontUnqueued = (...args: unknown[]) => {
+                    runs += 1;
+                    return compileOnce.apply(fm, args).then((font: unknown) => {
+                        ready = false;
+                        return font;
+                    });
+                };
+                try {
+                    const compile = () =>
+                        fm.compileEditingFont(
+                            fm.currentText,
+                            fm.selectedFeatures,
+                            fm.getEditingSubsetSnapshot()
+                        );
+                    const running = compile();
+                    const waiting = compile();
+                    const queued = Boolean(fm.editingCompileRunnerState.next);
+                    await Promise.all([running, waiting]);
+                    return {
+                        queued,
+                        runs,
+                        runner: { ...fm.editingCompileRunnerState },
+                        needsRecompile: fm.currentFont.needsRecompile === true
+                    };
+                } finally {
+                    delete fm.compileEditingFontUnqueued;
+                    delete compiler.isInitialized;
+                    // The compiler is ready again: this checks for work.
+                    auto.setEnabled(true);
+                }
+            });
+            record(
+                `skipped compile (PM-12): I’s waiting compile met a compiler that was not ready (${JSON.stringify(skippedCompile)})`
+            );
+            await traceFuzzStep(
+                inviteePage,
+                'fuzz-compile-skipped-not-ready',
+                [],
+                skippedCompile
+            );
+            expect(
+                skippedCompile,
+                'skipped compile (PM-12): I remembers that the waiting compile was skipped'
+            ).toEqual({
+                queued: true,
+                runs: 1,
+                runner: { kind: 'idle', lastSkippedNotReady: true },
+                needsRecompile: true
+            });
+            await expect
+                .poll(
+                    () =>
+                        inviteePage.evaluate(() => {
+                            const fm = (window as any).fontManager;
+                            return {
+                                runner: { ...fm.editingCompileRunnerState },
+                                needsRecompile:
+                                    fm.currentFont.needsRecompile === true
+                            };
+                        }),
+                    {
+                        timeout: 15000,
+                        intervals: [25, 50, 100, 200],
+                        message:
+                            'skipped compile (PM-12): I compiles once the compiler is ready again'
+                    }
+                )
+                .toEqual({
+                    runner: { kind: 'idle', lastSkippedNotReady: false },
+                    needsRecompile: false
+                });
             record('I reopens fresh linked window L2 after reload');
             const { linked: reopenedL2, errors: reopenedL2Errors } =
                 await openLinked(inviteePage);
@@ -37013,6 +37366,113 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     await bridge.waitForPendingCloudCommits?.();
                 });
+                // PM-13: M types in the features editor and presses Cmd+S
+                // before the typing delay has passed. The delay’s timer is
+                // cancelled, so only the save can commit the text.
+                const savedFeatureMark = '# saved while typing';
+                await setPeerRoomMetricsLabel('Phase 4c save-while-typing');
+                const viewLayoutBefore = await mainPage.evaluate(() =>
+                    Array.from(
+                        document.querySelectorAll<HTMLElement>('.view')
+                    ).map((view) => ({
+                        id: view.id,
+                        className: view.className,
+                        css: view.style.cssText
+                    }))
+                );
+                await focusView(
+                    mainPage,
+                    'ControlOrMeta+Shift+I',
+                    'view-fontinfo',
+                    // Collapsed, its editor can’t take the focus.
+                    { expand: true }
+                );
+                const fontInfoTabBefore = await mainPage.evaluate(() => {
+                    const w = window as any;
+                    const info = w.fontInfoManager;
+                    const tab = String(info.currentTab ?? '');
+                    info.switchTab('features');
+                    info.selectItem(
+                        'feature',
+                        w.currentFontModel.features.features.findIndex(
+                            (entry: any) => entry?.[0] === 'ss01'
+                        ),
+                        true
+                    );
+                    info.featuresEditor.focus();
+                    info.featuresEditor.clearSelection();
+                    info.featuresEditor.navigateFileEnd();
+                    return tab;
+                });
+                await mainPage.keyboard.insertText(` ${savedFeatureMark}`);
+                const readTypedFeature = () =>
+                    mainPage.evaluate((mark) => {
+                        const w = window as any;
+                        const info = w.fontInfoManager;
+                        const entry = (
+                            w.currentFontModel?.features?.features ?? []
+                        ).find((e: any) => e?.[0] === 'ss01');
+                        return {
+                            state: info.featureCodeEditState.kind as string,
+                            inEditor: String(
+                                info.featuresEditor.getValue()
+                            ).includes(mark),
+                            inFont: String(entry?.[1]?.code ?? '').includes(
+                                mark
+                            )
+                        };
+                    }, savedFeatureMark);
+                expect(
+                    await readTypedFeature(),
+                    'save while typing (PM-13): the typed feature code is not in the font yet'
+                ).toEqual({
+                    state: 'dirty-debouncing',
+                    inEditor: true,
+                    inFont: false
+                });
+                await mainPage.evaluate(() => {
+                    clearTimeout(
+                        (window as any).fontInfoManager.featureCodeEditState
+                            .timer
+                    );
+                });
+                record('features: M presses Cmd+S while typing ss01 (PM-13)');
+                await mainPage.keyboard.press('ControlOrMeta+s');
+                await expect
+                    .poll(readTypedFeature, {
+                        timeout: 5000,
+                        intervals: [10, 25, 50, 100],
+                        message:
+                            'save while typing (PM-13): Cmd+S commits the typed feature code'
+                    })
+                    .toEqual({ state: 'clean', inEditor: true, inFont: true });
+                await traceFuzzStep(mainPage, 'fuzz-save-while-typing', [], {
+                    feature: 'ss01'
+                });
+                await mainPage.evaluate(async (tab) => {
+                    const w = window as any;
+                    if (tab && tab !== 'features') {
+                        w.fontInfoManager.switchTab(tab);
+                    }
+                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                }, fontInfoTabBefore);
+                // Give the views their sizes back for the later phases.
+                await mainPage.evaluate((views) => {
+                    for (const { id, className, css } of views) {
+                        const view = document.getElementById(id);
+                        if (!view) continue;
+                        view.className = className;
+                        view.style.cssText = css;
+                    }
+                    window.dispatchEvent(new Event('resize'));
+                }, viewLayoutBefore);
+                await focusView(
+                    mainPage,
+                    'ControlOrMeta+Shift+E',
+                    'view-editor'
+                );
+                await waitForCloudLiveIdle(mainPage);
+                await setPeerRoomMetricsLabel('Phase 3b-paged+');
                 snapshot = await checkAll('ss01 automatic off', {
                     expectChange: true
                 });
@@ -37020,6 +37480,10 @@ test.describe('cloud collaboration fuzz', () => {
                     (snapshot.featureSet as any)?.automatic?.ss01,
                     'ss01 automatic=false converged across all 5 windows'
                 ).toBe(false);
+                expect(
+                    snapshot.features,
+                    'save while typing (PM-13): the feature code saved on M reached all 5 windows'
+                ).toContain(savedFeatureMark);
 
                 await mainPage.evaluate(async () => {
                     const w = window as any;
@@ -51581,6 +52045,94 @@ test.describe('cloud collaboration fuzz', () => {
                     rehDocId,
                     `server-side compaction (FG-2): resolved glyph document id for ${compactSparseGlyph}`
                 ).toBeTruthy();
+                // CT-20: a room that slept between two edits must keep who
+                // made the earlier ones. M edits the scratch glyph, nobody
+                // edits for 15 s so its room may hibernate, and M’s anchor
+                // edit below wakes it. After the compaction that follows, the
+                // room must still list every message from before the pause.
+                const readRoomMessageIds = async (documentId: string) => {
+                    const session = await mainPage.evaluate(() => {
+                        const live = (window as any).cloudPlugin?._liveSession;
+                        return {
+                            roomUrl: String(live?._roomUrl ?? ''),
+                            token: String(live?._token ?? '')
+                        };
+                    });
+                    const url = new URL(session.roomUrl);
+                    url.protocol = url.protocol.replace(/^ws/, 'http');
+                    url.pathname = `/room/${encodeURIComponent(assetId)}/shards/${documentId.replace(/:/g, '/')}/live`;
+                    url.search = '';
+                    // From Node, so it is not part of the browser traffic.
+                    const response = await fetch(url, {
+                        headers: { Authorization: `Bearer ${session.token}` }
+                    });
+                    expect(
+                        response.status,
+                        `room sleep (CT-20): GET /live of ${documentId}`
+                    ).toBe(200);
+                    // The first frame is the checkpoint’s: type, log id (two
+                    // words), length, then JSON with the message history.
+                    const body = Buffer.from(await response.arrayBuffer());
+                    expect(
+                        body.readUInt32BE(0),
+                        `room sleep (CT-20): /live of ${documentId} starts with the checkpoint frame`
+                    ).toBe(1);
+                    const meta = JSON.parse(
+                        body
+                            .subarray(16, 16 + body.readUInt32BE(12))
+                            .toString('utf8')
+                    );
+                    return (
+                        (meta.collaborationMessageHistory ?? []) as Array<{
+                            transactionId?: string;
+                        }>
+                    )
+                        .map((message) => String(message.transactionId ?? ''))
+                        .filter(Boolean);
+                };
+                await setPeerRoomMetricsLabel('Phase 5a room sleep');
+                await mainPage.evaluate((glyphName) => {
+                    const w = window as any;
+                    const glyph = w.currentFontModel.findGlyph(glyphName);
+                    w.patchSyncEngine.beginTransaction(
+                        'Fuzz anchor before room sleep',
+                        null,
+                        {
+                            compileChangeSource: 'outline-edit',
+                            compileEditType: null
+                        }
+                    );
+                    try {
+                        for (const drawing of glyph.drawings ?? []) {
+                            if (!drawing.isBackground) {
+                                drawing.addAnchor(
+                                    105,
+                                    215,
+                                    'fuzz.before_sleep'
+                                );
+                            }
+                        }
+                    } finally {
+                        w.patchSyncEngine.endTransaction();
+                    }
+                }, compactSparseGlyph);
+                await waitForCloudLiveIdle(mainPage, 120000);
+                const idsBeforeSleep = await readRoomMessageIds(
+                    rehDocId as string
+                );
+                const countersBeforeSleep = await readRoomCounters(
+                    mainPage,
+                    [behDocId as string, rehDocId as string],
+                    cachedMainRoomSession
+                );
+                expect(
+                    idsBeforeSleep.length,
+                    `room sleep (CT-20): the ${compactSparseGlyph} room lists M’s edit before the pause`
+                ).toBeGreaterThan(0);
+                record(
+                    `room sleep (CT-20): 15 s without edits after ${idsBeforeSleep.length} messages in ${rehDocId}`
+                );
+                await mainPage.waitForTimeout(15000);
                 let targetRehLogId = 0;
 
                 await ownerSecondContext.setOffline(true);
@@ -51731,6 +52283,7 @@ test.describe('cloud collaboration fuzz', () => {
                         `server-side compaction (FG-1/FG-2): M committed pre-compact anchors on ${compactGlyph} and ${compactSparseGlyph}`
                     ).toBe(true);
                     await waitForCloudLiveIdle(mainPage, 120000);
+                    await setPeerRoomMetricsLabel('Phase 3b-paged+');
 
                     const preCompactCounters = await readRoomCounters(
                         mainPage,
@@ -51755,6 +52308,42 @@ test.describe('cloud collaboration fuzz', () => {
                         targetRehLogId,
                         `server-side compaction (FG-2): ${compactSparseGlyph} shard has committed pre-compact writes`
                     ).toBeGreaterThan(0);
+                    // Whether a room did restart is reported, not asserted:
+                    // the runtime decides. `updateCount` starts over then.
+                    const restartedRooms = [
+                        behDocId as string,
+                        rehDocId as string
+                    ].filter(
+                        (documentId) =>
+                            countersBeforeSleep[documentId].updateCount > 0 &&
+                            preCompactCounters[documentId].updateCount <=
+                                countersBeforeSleep[documentId].updateCount
+                    );
+                    record(
+                        `room sleep (CT-20): rooms restarted during the pause: ${restartedRooms.join(', ') || 'none'}`
+                    );
+                    await traceFuzzStep(
+                        mainPage,
+                        'fuzz-room-sleep',
+                        [compactSparseGlyph],
+                        { restartedRooms, before: countersBeforeSleep }
+                    );
+                    for (const documentId of [
+                        behDocId as string,
+                        rehDocId as string
+                    ]) {
+                        for (const counter of [
+                            'lastLogId',
+                            'updatesApplied'
+                        ] as const) {
+                            expect(
+                                preCompactCounters[documentId][counter],
+                                `room sleep (CT-20): ${counter} of ${documentId} went on from its value before the pause`
+                            ).toBeGreaterThan(
+                                countersBeforeSleep[documentId][counter]
+                            );
+                        }
+                    }
 
                     const compacted = await requestDebugRoomControl(
                         mainPage,
@@ -51837,6 +52426,15 @@ test.describe('cloud collaboration fuzz', () => {
                             behCompacted: true,
                             rehCompacted: true
                         });
+                    const idsAfterCompaction = await readRoomMessageIds(
+                        rehDocId as string
+                    );
+                    expect(
+                        idsBeforeSleep.filter(
+                            (id) => !idsAfterCompaction.includes(id)
+                        ),
+                        `room sleep (CT-20): messages from before the pause that the compacted ${compactSparseGlyph} room lost`
+                    ).toEqual([]);
                 } finally {
                     await ownerSecondContext.setOffline(false);
                 }
@@ -52697,6 +53295,88 @@ test.describe('cloud collaboration fuzz', () => {
                 ),
                 'Phase 5: full cloud freshPage must allow Save As'
             ).toBe(true);
+            // PM-11: a font still loading into the canvas when another font
+            // replaces it must be dropped, not shown as the new one. HarfBuzz
+            // is held back so that the replacement always comes in between.
+            // The fresh window is done after this.
+            const staleSetFont = await freshPage.evaluate(async () => {
+                const w = window as any;
+                const canvas = w.glyphCanvas;
+                const runEditor = canvas.textRunEditor;
+                const bytes = () => new Uint8Array(shown).buffer;
+                const shown = new Uint8Array(canvas.fontBytes);
+                let readySignals = 0;
+                const onReady = () => {
+                    readySignals += 1;
+                };
+                let loaded!: () => void;
+                const harfbuzzLoaded = new Promise<void>((resolve) => {
+                    loaded = resolve;
+                });
+                let release!: () => void;
+                const held = new Promise<void>((resolve) => {
+                    release = resolve;
+                });
+                const setRunFont = runEditor.setFont;
+                runEditor.setFont = async (...args: unknown[]) => {
+                    const hbFont = await setRunFont.apply(runEditor, args);
+                    loaded();
+                    await held;
+                    return hbFont;
+                };
+                window.addEventListener('canvasInitialReady', onReady);
+                try {
+                    const stale = canvas.setFont(bytes());
+                    await harfbuzzLoaded;
+                    canvas.resetForOpenedFontReplacement();
+                    const bytesDropped =
+                        canvas.fontBytes === null &&
+                        canvas.axesManager.fontBytes === null;
+                    release();
+                    const staleError = await stale.then(
+                        () => null,
+                        (error: unknown) => String(error)
+                    );
+                    const afterStale = {
+                        readySignals,
+                        shownAsLoaded: canvas.initialFontLoaded === true
+                    };
+                    delete runEditor.setFont;
+                    // The font that replaced it still loads and says so.
+                    await canvas.setFont(bytes());
+                    return {
+                        bytesDropped,
+                        staleError,
+                        afterStale,
+                        afterNext: {
+                            readySignals,
+                            shownAsLoaded: canvas.initialFontLoaded === true
+                        }
+                    };
+                } finally {
+                    release();
+                    delete runEditor.setFont;
+                    window.removeEventListener('canvasInitialReady', onReady);
+                }
+            });
+            record(
+                `Phase 5: font replaced while an older one loads (PM-11): ${JSON.stringify(staleSetFont)}`
+            );
+            await traceFuzzStep(
+                freshPage,
+                'fuzz-stale-set-font',
+                [],
+                staleSetFont
+            );
+            expect(
+                staleSetFont,
+                'Phase 5 (PM-11): a font replaced while loading is neither shown nor announced as ready'
+            ).toEqual({
+                bytesDropped: true,
+                staleError: null,
+                afterStale: { readySignals: 0, shownAsLoaded: false },
+                afterNext: { readySignals: 1, shownAsLoaded: true }
+            });
             {
                 const delayTarget = random() < 0.5 ? 'wasm' : 'pack';
                 record(
