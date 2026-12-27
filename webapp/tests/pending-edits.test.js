@@ -197,6 +197,57 @@ test('PM-17: every kind of pending edit is flushed, in order', async () => {
     ]);
 });
 
+describe('PM-14: saves from the Save button', () => {
+    test('an edit made during a save is saved by the next Save', async () => {
+        const font = dirtyFont();
+        useFont(font);
+        require('../js/save-button');
+        let finish;
+        font.save.mockImplementationOnce(
+            () => new Promise((resolve) => (finish = resolve))
+        );
+        const first = window.saveButton.handleSave();
+        await settle();
+        const second = window.saveButton.handleSave();
+        await settle();
+        expect(font.save).toHaveBeenCalledTimes(1);
+        finish();
+        expect(await first).toBe('saved');
+        expect(await second).toBe('saved');
+        expect(font.save).toHaveBeenCalledTimes(2);
+    });
+
+    test('a linked window keeps an edit made while its main window saves', async () => {
+        const font = dirtyFont({ folderSaveTracker: { reset: jest.fn() } });
+        useFont(font);
+        window.windowRole = { isLinkedWindow: () => true };
+        const main = {
+            windowRole: { isMainWindow: () => true },
+            fontManager: {
+                currentFont: { path: font.path, hasUnsavedChanges: false }
+            },
+            saveButton: {
+                handleSave: async () => {
+                    font.changeVersion += 1;
+                    return 'saved';
+                }
+            }
+        };
+        Object.defineProperty(window, 'opener', {
+            value: main,
+            configurable: true
+        });
+        require('../js/save-button');
+        expect(await window.saveButton.handleSave()).toBe('saved');
+        expect(font.hasUnsavedChanges).toBe(true);
+        expect(font.folderSaveTracker.reset).not.toHaveBeenCalled();
+        Object.defineProperty(window, 'opener', {
+            value: null,
+            configurable: true
+        });
+    });
+});
+
 describe('PM-15: replacing the current font', () => {
     async function choose(action) {
         const allowed = pendingEdits.mayReplaceCurrentFont();

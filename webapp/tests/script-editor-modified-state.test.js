@@ -9,8 +9,12 @@ describe('script-editor.ts modified indicator state', () => {
     let editorValue;
     let changeHandler;
 
-    function initScriptEditor() {
+    function initScriptEditor(plugin = null) {
         jest.isolateModules(() => {
+            if (plugin) {
+                const { pluginRegistry } = require('../js/filesystem-plugins');
+                jest.spyOn(pluginRegistry, 'get').mockReturnValue(plugin);
+            }
             jest.doMock('../js/settings-folder', () => ({
                 SETTINGS_FOLDER_PATHS: {
                     scripts: '/Scripts',
@@ -157,5 +161,34 @@ describe('script-editor.ts modified indicator state', () => {
         );
         expect(window.scriptEditor.isModified).toBe(false);
         expect(indicator.style.display).toBe('none');
+    });
+
+    test('PM-14: text typed while the file is written stays modified', async () => {
+        let finishWrite;
+        let written;
+        initScriptEditor({
+            getAdapter: () => ({
+                readFile: async () => 'print(1)',
+                writeFile: async (_path, data) => {
+                    written =
+                        typeof data === 'string'
+                            ? data
+                            : new TextDecoder().decode(data);
+                    await new Promise((resolve) => (finishWrite = resolve));
+                },
+                scanDirectory: async () => ({}),
+                fileExists: async () => true
+            }),
+            isReady: () => true
+        });
+        await window.scriptEditor.openFile('/a.py', 'memory');
+        simulateUserEdit('print(2)');
+        const saving = window.scriptEditor.save();
+        while (!finishWrite) await new Promise((r) => setTimeout(r, 0));
+        simulateUserEdit('print(3)');
+        finishWrite();
+        expect(await saving).toBe(true);
+        expect(written).toBe('print(2)');
+        expect(window.scriptEditor.isModified).toBe(true);
     });
 });

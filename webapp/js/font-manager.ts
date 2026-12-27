@@ -1026,29 +1026,72 @@ export class OpenedFont {
             }
         }
     }
+    /** The last save asked for, settled once it has ended. */
+    private lastSave?: Promise<void>;
+    /** Resolves once the saves asked for so far have ended. */
+    async savesSettled(): Promise<void> {
+        await this.lastSave;
+    }
+    /** Run saves one at a time, so that an older one never lands last. */
+    runExclusiveSave(save: () => Promise<void>): Promise<void> {
+        const result = this.savesSettled().then(save);
+        this.lastSave = result.catch(() => undefined);
+        return result;
+    }
     /**
-     * Save font using the source plugin's adapter
+     * A save holding the font of `changeVersion` has ended. Changes made
+     * since then are still unsaved.
      */
-    /** Every save, from any backend, shows the busy cursor while it runs. */
+    markSaved(changeVersion: number): void {
+        this.hasUnsavedChanges =
+            this.changeVersion !== changeVersion && !this.isCloudBacked();
+    }
+    /**
+     * Save font using the source plugin's adapter. Every save, from any
+     * backend, shows the busy cursor while it runs. `exclusive`: the caller
+     * is already in `runExclusiveSave`.
+     */
     save(options?: {
         stripOwned?: (fontJson: unknown) => unknown;
+        exclusive?: boolean;
     }): Promise<void> {
         if (isSandboxWriteGuardActive()) {
             return Promise.reject(
                 new Error('Font saving is locked by the sandbox write guard.')
             );
         }
-        return withLoadingCursor(() => this.saveToSource(options));
+        const save = () => withLoadingCursor(() => this.saveToSource(options));
+        return options?.exclusive ? save() : this.runExclusiveSave(save);
     }
     private async saveToSource(options?: {
         stripOwned?: (fontJson: unknown) => unknown;
     }): Promise<void> {
         if (window.fontManager?.currentFont === this) await flushPendingEdits();
+        // Edits made from here on belong to the next save.
+        const { changeVersion } = this;
+        const changes = this.folderSaveTracker.take();
         const folderFormat = folderSourceFormatForPath(this.path);
-        if (folderFormat) {
-            await this.saveFolderSource(folderFormat, options);
-            return;
+        try {
+            if (folderFormat)
+                await this.saveFolderSource(folderFormat, changes, options);
+            else await this.saveSingleFileSource(changes);
+        } catch (error) {
+            this.folderSaveTracker.restore(changes);
+            throw error;
         }
+        this.markSaved(changeVersion);
+    }
+    /** The compile worker's font was read for this save: is it still this one? */
+    private assertStillCurrent(): void {
+        if (window.fontManager?.currentFont !== this) {
+            throw new Error(
+                `${this.name} was closed before it was saved. Nothing was written.`
+            );
+        }
+    }
+    private async saveSingleFileSource(
+        changes: FolderSaveTracker
+    ): Promise<void> {
         const pluginId = this.sourcePlugin.getId();
         let serializedFont: string | Uint8Array<ArrayBuffer>;
         if (window.fontManager?.isLocalSparseFont?.()) {
@@ -1056,6 +1099,7 @@ export class OpenedFont {
                 this.path,
                 this.glyphsSaveVersion
             );
+            this.assertStillCurrent();
         } else {
             if (window.fontManager?.isLinkedLocalSparseFont?.()) {
                 await window.fontManager.hydrateAllLocalGlyphs();
@@ -1107,15 +1151,11 @@ export class OpenedFont {
             const adapter = this.sourcePlugin.getAdapter();
             await adapter.writeFile(this.path, serializedFont);
         }
+        this.sourceFileHash = hashBytes(fileContentsBytes(serializedFont));
         await this.sourcePlugin.afterSave({
             fontName: this.name,
-            ...this.folderSaveTracker.summary(this.hasUnsavedChanges)
+            ...changes.summary(this.hasUnsavedChanges)
         });
-        this.folderSaveTracker.reset();
-        this.sourceFileHash = hashBytes(fileContentsBytes(serializedFont));
-        // Clear unsaved/sync flags after successful save
-        this.needsRecompile = false;
-        this.hasUnsavedChanges = false;
     }
     /**
      * Save a folder source, writing only the files whose content changed:
@@ -1124,6 +1164,7 @@ export class OpenedFont {
      */
     private async saveFolderSource(
         format: FolderSourceFormat,
+        changes: FolderSaveTracker,
         options?: { stripOwned?: (fontJson: unknown) => unknown }
     ): Promise<void> {
         const state = this.folderSource;
@@ -1140,10 +1181,7 @@ export class OpenedFont {
             )
                 throw new Error('Write permission not granted');
         }
-        const plan = this.folderSaveTracker.plan(
-            format,
-            this.hasUnsavedChanges
-        );
+        const plan = changes.plan(format, this.hasUnsavedChanges);
         const root = folderSourceRoot(this.path, format);
         const layoutEntries = state.layoutEntries();
         const document = state.layout.document;
@@ -1238,6 +1276,7 @@ export class OpenedFont {
             const written = new Set(Object.keys(entries.files));
             stale = state.managedPaths().filter((path) => !written.has(path));
         }
+        if (useCachedLocalSparse) this.assertStillCurrent();
         // A designspace may have gained or lost UFOs; their files belong to
         // the project from this save on.
         if (document && entries.files[document] !== undefined)
@@ -1268,9 +1307,6 @@ export class OpenedFont {
         for (const [relativePath, text] of changed)
             state.record(relativePath, text);
         for (const relativePath of stale) state.forget(relativePath);
-        this.folderSaveTracker.reset();
-        this.needsRecompile = false;
-        this.hasUnsavedChanges = false;
     }
     /** The font as JSON for a folder save, with outlines only for `glyphs`. */
     private folderSourceJson(
@@ -3007,6 +3043,9 @@ class FontManager {
         pendingPaths.clear();
         const font = this.currentFont;
         if (!font || changedPaths.length === 0) return;
+        // A running save still has to note what it wrote.
+        await font.savesSettled();
+        if (this.currentFont !== font) return;
         const sessionFence = this.createSessionFence();
         const isSupersededSession = () =>
             sessionFence() ||
@@ -3355,12 +3394,20 @@ class FontManager {
             const canonicalImport = canonicalizeImportedFontJson(babelfontJson);
             this.recordFullFontCrossing();
             let reloadedFont = previousOpenedFont;
+            // The font holds what the source holds; later edits are unsaved.
+            let matchedVersion = reloadedFont.changeVersion;
+            const sourceMatched = () => {
+                applySourceSnapshot(reloadedFont, snapshot);
+                reloadedFont.folderSaveTracker.reset();
+                matchedVersion = reloadedFont.changeVersion;
+            };
             if (bridge && bridgeStateVector) {
                 const reloadResult = bridge.applyExternalSourceReload(
                     canonicalImport.fontData,
                     bridgeStateVector
                 );
                 if (reloadResult.status === 'stale') return false;
+                sourceMatched();
                 if (reloadResult.status === 'committed') {
                     await this.awaitWorkerCacheUpdate();
                     if (isSupersededSession()) return false;
@@ -3390,11 +3437,9 @@ class FontManager {
                 this.openedFonts.set(previousFontId, reloadedFont);
                 this.currentFontId = previousFontId;
                 isSupersededSession = this.createSessionFence();
+                sourceMatched();
             }
-            // The font now holds what the source holds.
-            applySourceSnapshot(reloadedFont, snapshot);
-            reloadedFont.folderSaveTracker.reset();
-            reloadedFont.hasUnsavedChanges = false;
+            reloadedFont.markSaved(matchedVersion);
             this.editingFont = null;
             this.glyphOrderCache = null;
             this.editingSubsetSnapshotGlyphs = [];

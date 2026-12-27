@@ -354,6 +354,8 @@ async function saveToDisk(
     if (!disk) throw new Error('Saving to this computer is not available.');
     const { doc, exists } = await chooseDiskLocation(fileName, format);
     ensureNotOpenElsewhere(diskDocumentKey(doc), doc.name);
+    // A save still running writes through the old document's folder.
+    await window.fontManager?.currentFont?.savesSettled();
     const previous = disk.document;
     disk.attachDocument(doc);
     try {

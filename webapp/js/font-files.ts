@@ -891,7 +891,7 @@ async function saveCurrentFontAsFolderSource(
     currentFont.sourceFileHash = undefined;
     currentFont.folderSaveTracker.requireFullSave();
     try {
-        await currentFont.save(stripOwned ? { stripOwned } : undefined);
+        await currentFont.save({ stripOwned, exclusive: true });
     } catch (error) {
         Object.assign(currentFont, previous);
         throw error;
@@ -936,8 +936,10 @@ export async function saveCurrentFontAs(
     }
     try {
         // After any location picker: Save As to every destination.
-        await withLoadingCursor(() =>
-            saveCurrentFontAsIn(currentFont, plugin, path, options)
+        await currentFont.runExclusiveSave(() =>
+            withLoadingCursor(() =>
+                saveCurrentFontAsIn(currentFont, plugin, path, options)
+            )
         );
     } catch (error) {
         currentFont.glyphsSaveVersion = previousGlyphsVersion;
@@ -955,6 +957,8 @@ async function saveCurrentFontAsIn(
     const previousSourcePluginId = currentFont.sourcePlugin?.getId?.();
     const adapter = plugin.getAdapter();
     await flushPendingEdits();
+    // Edits made from here on are not in what is written below.
+    const { changeVersion } = currentFont;
     if (
         pluginId === 'cloud' &&
         (window.fontManager?.usesLocalSparseHydration?.() ??
@@ -1040,7 +1044,7 @@ async function saveCurrentFontAsIn(
         currentFont.sourceFileHash = hashBytes(
             fileContentsBytes(serializedFont)
         );
-        currentFont.folderSaveTracker.reset();
+        currentFont.markSaved(changeVersion);
     }
     if (previousSourcePluginId === 'cloud' && pluginId !== 'cloud') {
         window.cloudPlugin?.disconnectFromRoom?.();
@@ -1049,8 +1053,6 @@ async function saveCurrentFontAsIn(
             pluginRegistry.get('disk') as DiskPlugin | undefined
         )?.detachDocument?.();
     }
-    currentFont.needsRecompile = false;
-    currentFont.hasUnsavedChanges = false;
 
     syncEditorFileState(createFileUri(pluginId, path), 'file_saved_as');
 

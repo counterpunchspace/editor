@@ -1088,8 +1088,8 @@ export function configurePythonAceEditor(
             );
             if (save) {
                 const saved = await handleSave();
-                if (!saved) {
-                    // Save was cancelled or failed
+                if (!saved || isModified) {
+                    // Cancelled, failed, or edited again meanwhile
                     return;
                 }
             }
@@ -1138,30 +1138,37 @@ export function configurePythonAceEditor(
         }
 
         if (currentFilePath && currentPluginId) {
-            return await handleSave();
+            return (await handleSave()) && !isModified;
         }
 
-        return await handleSaveAs();
+        return (await handleSaveAs()) && !isModified;
     }
 
     /**
      * Handle Save file
      */
     async function handleSave() {
-        const adapter = currentPluginId
-            ? await getReadyAdapterForSource(currentPluginId, true)
+        // The user may open another file while this one is written.
+        const path = currentFilePath;
+        const pluginId = currentPluginId;
+        const adapter = pluginId
+            ? await getReadyAdapterForSource(pluginId, true)
             : null;
         if (adapter === 'not-ready') {
             alert('Select a Settings Folder to enable saving scripts');
             return false;
         }
-        if (!currentFilePath || !currentPluginId) {
+        if (!path || !pluginId) {
             return false;
         }
 
+        const isStillOpen = () =>
+            currentFilePath === path && currentPluginId === pluginId;
+        if (!isStillOpen()) return false;
+
         try {
             if (!adapter) {
-                throw new Error('Storage source not found: ' + currentPluginId);
+                throw new Error('Storage source not found: ' + pluginId);
             }
 
             const content = editor.getValue();
@@ -1174,37 +1181,36 @@ export function configurePythonAceEditor(
             // suppressed by consumers (e.g. Filters sidebar) after the
             // intentional managedFileChanged refresh already ran.
             const markInternalSettingsWrite =
-                currentPluginId === SETTINGS_FOLDER_SOURCE_ID;
+                pluginId === SETTINGS_FOLDER_SOURCE_ID;
             if (markInternalSettingsWrite) {
-                markManagedFileInternalWrite(
-                    SETTINGS_FOLDER_SOURCE_ID,
-                    currentFilePath
-                );
+                markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, path);
             }
 
             try {
-                await adapter.writeFile(currentFilePath, data);
+                await adapter.writeFile(path, data);
             } catch (error) {
                 if (markInternalSettingsWrite) {
                     cancelManagedFileInternalWrite(
                         SETTINGS_FOLDER_SOURCE_ID,
-                        currentFilePath
+                        path
                     );
                 }
                 throw error;
             }
 
-            savedContent = content;
-            persistSavedContent();
-            hasExternalChanges = false;
-            setModified(false);
+            if (isStillOpen()) {
+                savedContent = content;
+                persistSavedContent();
+                hasExternalChanges = false;
+                // Text typed while the file was written isn’t in it.
+                setModified(editor.getValue() !== content);
+            }
 
             // Update lastModifiedTime after save to prevent false external change detection
-            const savedPath = currentFilePath;
             const savedSession = fileSessionId;
             setTimeout(async () => {
-                if (!savedPath || savedSession !== fileSessionId) return;
-                const fileInfo = await getFileInfo(adapter, savedPath);
+                if (!isStillOpen() || savedSession !== fileSessionId) return;
+                const fileInfo = await getFileInfo(adapter, path);
                 if (fileInfo && savedSession === fileSessionId) {
                     lastModifiedTime = fileInfo.lastModified;
                     persistTimestamp(fileInfo.lastModified);
@@ -1216,15 +1222,15 @@ export function configurePythonAceEditor(
                 }
             }, 500); // Wait a bit for filesystem to update
 
-            console.log('[ScriptEditor]', 'File saved:', currentFilePath);
+            console.log('[ScriptEditor]', 'File saved:', path);
 
             // Dispatch event for file change (path may have changed via Save As)
-            dispatchFileChanged(currentPluginId, currentFilePath);
+            if (isStillOpen()) dispatchFileChanged(pluginId, path);
 
             dispatchManagedFileChanged({
-                pluginId: currentPluginId,
+                pluginId: pluginId,
                 source: 'script-editor-save',
-                paths: [currentFilePath],
+                paths: [path],
                 internalWrite: true
             });
 

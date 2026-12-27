@@ -145,7 +145,7 @@ function editWidth(font, glyphName, delta) {
     font.folderSaveTracker.recordEntries([
         drawingWidthEntry(glyphName, glyph.layers[0].id)
     ]);
-    font.hasUnsavedChanges = true;
+    font.markDirty();
     return glyph.layers[0].width;
 }
 
@@ -806,5 +806,223 @@ describe('saving in another Glyphs version', () => {
         await serializeFontForSourceSave('/Font.glyphs', json);
         const asRead = JSON.parse(wasm.save_font_as_glyphs.mock.calls[0][0]);
         expect(asRead.format_specific[KEY]).toBeUndefined();
+    });
+});
+
+describe('saves that meet other changes', () => {
+    let originalOpenedFonts;
+    let originalCurrentFontId;
+    let showProceedDialog;
+
+    beforeEach(() => {
+        originalOpenedFonts = fontManager.openedFonts;
+        originalCurrentFontId = fontManager.currentFontId;
+        fontManager.openedFonts = new Map();
+        fontManager.currentFontId = null;
+        showProceedDialog = jest
+            .spyOn(confirmDialog, 'showProceedDialog')
+            .mockResolvedValue(true);
+    });
+
+    afterEach(() => {
+        showProceedDialog.mockRestore();
+        window.patchSyncEngine?.destroy();
+        window.patchSyncEngine = undefined;
+        fontManager.openedFonts = originalOpenedFonts;
+        fontManager.currentFontId = originalCurrentFontId;
+    });
+
+    const openPackage = () =>
+        openFolderSource('YanoneKaffeesatz.glyphspackage', 'glyphspackage');
+
+    const textOf = (files, file) => new TextDecoder().decode(files.get(file));
+
+    /** Run `action` once, right after the next file is written. */
+    function onceAfterWrite(adapter, action) {
+        const { writeFile } = adapter;
+        adapter.writeFile = async (file, content) => {
+            await writeFile(file, content);
+            adapter.writeFile = writeFile;
+            await action();
+        };
+    }
+
+    /** A small single-file font on a disk plugin with a file handle. */
+    async function openSingleFile() {
+        const { font: source } = await openPackage();
+        const file = '/fonts/Test.babelfont';
+        const text = source.babelfontJson;
+        const files = new Map([[file, new TextEncoder().encode(text)]]);
+        const disk = memoryDisk(files);
+        const written = [];
+        const fileHandle = {
+            queryPermission: async () => 'granted',
+            getFile: async () => ({
+                arrayBuffer: async () => files.get(file).slice().buffer
+            }),
+            createWritable: async () => ({
+                write: async (content) => {
+                    const bytes =
+                        typeof content === 'string'
+                            ? new TextEncoder().encode(content)
+                            : content;
+                    files.set(file, bytes);
+                    written.push(bytes);
+                },
+                close: jest.fn(async () => {})
+            })
+        };
+        await fontManager.loadFont(text, file, disk.plugin, fileHandle);
+        const font = fontManager.currentFont;
+        font.fileHandle = fileHandle;
+        font.sourceFileHash = hashBytes(files.get(file));
+        return { font, files, file, written, fileHandle, ...disk };
+    }
+
+    const savedWidth = (files, file, name) =>
+        JSON.parse(textOf(files, file)).glyphs.find((g) => g.name === name)
+            .layers[0].width;
+
+    test('PM-14: an edit made while a folder save writes stays unsaved', async () => {
+        const { font, files, root, plugin } = await openPackage();
+        editWidth(font, 'A', 10);
+        let width;
+        onceAfterWrite(plugin.getAdapter(), () => {
+            width = editWidth(font, 'B', 33);
+        });
+
+        await font.save();
+        expect(font.hasUnsavedChanges).toBe(true);
+
+        await font.save();
+        expect(font.hasUnsavedChanges).toBe(false);
+        expect(textOf(files, `${root}/glyphs/B_.glyph`)).toContain(
+            `width = ${width};`
+        );
+    });
+
+    test('PM-14: a failed folder save still knows what to write', async () => {
+        const { font, files, root, plugin, writes } = await openPackage();
+        const widthA = editWidth(font, 'A', 10);
+        const adapter = plugin.getAdapter();
+        const { writeFile } = adapter;
+        adapter.writeFile = async () => {
+            adapter.writeFile = writeFile;
+            editWidth(font, 'B', 5);
+            throw new Error('disk full');
+        };
+        await expect(font.save()).rejects.toThrow('disk full');
+        expect(font.hasUnsavedChanges).toBe(true);
+
+        await font.save();
+        expect(writes.sort()).toEqual([
+            `${root}/glyphs/A_.glyph`,
+            `${root}/glyphs/B_.glyph`
+        ]);
+        expect(textOf(files, `${root}/glyphs/A_.glyph`)).toContain(
+            `width = ${widthA};`
+        );
+    });
+
+    test('PM-14: an edit made while a single file is written stays unsaved', async () => {
+        const { font, files, file, plugin } = await openSingleFile();
+        editWidth(font, 'A', 10);
+        let width;
+        plugin.afterSave.mockImplementationOnce(async () => {
+            width = editWidth(font, 'B', 33);
+        });
+        await font.save();
+        expect(font.hasUnsavedChanges).toBe(true);
+        // The hash is of what was written, not of the newer font.
+        expect(font.sourceFileHash).toBe(hashBytes(files.get(file)));
+
+        await font.save();
+        expect(font.hasUnsavedChanges).toBe(false);
+        expect(savedWidth(files, file, 'B')).toBe(width);
+    });
+
+    test('PM-14: saves of one font run one after the other', async () => {
+        const { font, files, file, written, fileHandle } =
+            await openSingleFile();
+        editWidth(font, 'A', 10);
+        let finishFirst;
+        const { createWritable } = fileHandle;
+        let calls = 0;
+        fileHandle.createWritable = async () => {
+            calls += 1;
+            const writable = await createWritable();
+            if (calls > 1) return writable;
+            return {
+                ...writable,
+                write: async (content) => {
+                    await new Promise((resolve) => (finishFirst = resolve));
+                    await writable.write(content);
+                }
+            };
+        };
+        const first = font.save();
+        while (!finishFirst) await new Promise((r) => setTimeout(r, 5));
+        const width = editWidth(font, 'A', 5);
+        const second = font.save();
+        await new Promise((r) => setTimeout(r, 50));
+        finishFirst();
+        await Promise.all([first, second]);
+
+        expect(written).toHaveLength(2);
+        expect(savedWidth(files, file, 'A')).toBe(width);
+        expect(font.hasUnsavedChanges).toBe(false);
+    });
+
+    test('PM-14: Save As keeps an edit made while it writes', async () => {
+        const { saveCurrentFontAs } = require('../js/font-files');
+        const { font, plugin } = await openSingleFile();
+        const target = {
+            ...plugin,
+            getId: () => 'memory',
+            afterSave: jest.fn(async () => {
+                editWidth(font, 'B', 33);
+            })
+        };
+        const { fontManager: previousManager } = window;
+        window.fontManager = fontManager;
+        try {
+            await saveCurrentFontAs(target, '/Copy.babelfont', {
+                exists: false
+            });
+        } finally {
+            window.fontManager = previousManager;
+        }
+        expect(font.path).toBe('/Copy.babelfont');
+        expect(font.hasUnsavedChanges).toBe(true);
+    });
+
+    test('PM-14: an edit made while a reload settles stays unsaved', async () => {
+        const { font, files, file } = await openSingleFile();
+        const bridge = new ChangeBridge('save-meets-reload');
+        bridge.initFromJson(font.babelfontData);
+        window.patchSyncEngine = bridge;
+        files.set(
+            file,
+            new TextEncoder().encode(
+                textOf(files, file).replace(/"upm": ?1000/, '"upm":2000')
+            )
+        );
+        const settle = jest
+            .spyOn(fontManager, 'awaitWorkerCacheUpdate')
+            .mockImplementation(async () => {
+                editWidth(font, 'B', 33);
+            });
+        const compile = jest
+            .spyOn(fontManager, 'compileEditingFont')
+            .mockResolvedValue(undefined);
+        try {
+            expect(await fontManager.reloadCurrentFontFromSource()).toBe(true);
+            expect(settle).toHaveBeenCalled();
+            expect(font.hasUnsavedChanges).toBe(true);
+            expect(font.folderSaveTracker.isGlyphDirty('B')).toBe(true);
+        } finally {
+            settle.mockRestore();
+            compile.mockRestore();
+        }
     });
 });

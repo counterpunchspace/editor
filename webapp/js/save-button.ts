@@ -149,11 +149,16 @@ class SaveButton {
         if (main?.saveButton) {
             // The main window shows its own busy cursor; so does this one.
             const own = window.fontManager?.currentFont;
+            const ownVersion = own?.changeVersion;
             const mainSaveButton = main.saveButton;
             const outcome = await withLoadingCursor<SaveOutcome>(() =>
                 mainSaveButton.handleSave()
             );
-            if (own && !main.fontManager?.currentFont?.hasUnsavedChanges) {
+            if (
+                own &&
+                own.changeVersion === ownVersion &&
+                !main.fontManager?.currentFont?.hasUnsavedChanges
+            ) {
                 own.hasUnsavedChanges = false;
                 own.folderSaveTracker.reset();
                 await window.fontManager?.updateDirtyIndicator();

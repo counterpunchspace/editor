@@ -5843,7 +5843,9 @@ describe('FontManager external source reload', () => {
             babelfontData: originalData,
             path: '/fonts/external-change.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const bridge = new ChangeBridge('font-manager-external-reload');
         bridge.initFromJson(openedFont.babelfontData);
@@ -5997,7 +5999,9 @@ describe('FontManager external source reload', () => {
                 getAdapter: () => sourceAdapter,
                 afterSave: async () => {}
             },
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const bridge = new ChangeBridge('font-manager-node-reload');
         bridge.initFromJson(openedFont.babelfontData);
@@ -6130,14 +6134,18 @@ describe('FontManager external source reload', () => {
             babelfontData: originalData,
             path: '/fonts/font-a.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const fontB = {
             babelfontJson: JSON.stringify(cloneJson(originalData)),
             babelfontData: cloneJson(originalData),
             path: '/fonts/font-b.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const bridge = new ChangeBridge('font-manager-reload-abort');
         bridge.initFromJson(fontA.babelfontData);
@@ -6207,14 +6215,18 @@ describe('FontManager external source reload', () => {
             babelfontData: originalData,
             path: '/fonts/font-a.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const fontB = {
             babelfontJson: JSON.stringify(cloneJson(originalData)),
             babelfontData: cloneJson(originalData),
             path: '/fonts/font-b.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const bridge = new ChangeBridge('font-manager-reload-catch-fence');
         bridge.initFromJson(fontA.babelfontData);
@@ -6282,7 +6294,9 @@ describe('FontManager external source reload', () => {
             babelfontData: originalData,
             path: '/fonts/font-a.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const events = [];
         let hydrated = false;
@@ -6371,14 +6385,18 @@ describe('FontManager external source reload', () => {
             babelfontData: originalData,
             path: '/fonts/font-a.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const fontB = {
             babelfontJson: JSON.stringify(cloneJson(originalData)),
             babelfontData: cloneJson(originalData),
             path: '/fonts/font-b.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const bridge = {
             encodeBridgeStateVector: jest.fn(() => new Uint8Array([1])),
@@ -6438,6 +6456,8 @@ describe('FontManager external source reload', () => {
             sourcePlugin: { getId: () => 'disk' },
             hasUnsavedChanges: false,
             folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn(),
             folderSource: {
                 fontinfoText: () => '{}',
                 record
@@ -6507,6 +6527,8 @@ describe('FontManager external source reload', () => {
             sourcePlugin: { getId: () => 'disk' },
             hasUnsavedChanges: false,
             folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn(),
             folderSource: {
                 fontinfoText: () => '{}',
                 record
@@ -6522,7 +6544,9 @@ describe('FontManager external source reload', () => {
             path: '/fonts/test-b.glyphspackage',
             sourcePlugin: { getId: () => 'disk' },
             hasUnsavedChanges: false,
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const bridge = {
             applyExternalGlyphReload: jest.fn(() => ({
@@ -6618,6 +6642,8 @@ describe('FontManager external source reload', () => {
             },
             hasUnsavedChanges: false,
             folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn(),
             folderSource: {
                 layout: { format: 'glyphspackage' },
                 has: () => true,
@@ -6630,7 +6656,9 @@ describe('FontManager external source reload', () => {
             path: '/fonts/test-b.glyphspackage',
             sourcePlugin: { getId: () => 'disk' },
             hasUnsavedChanges: true,
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         fontManager.openedFonts = new Map([
             ['font-a', fontA],
@@ -6726,6 +6754,8 @@ describe('FontManager external source reload', () => {
             sourcePlugin: { getId: () => 'disk' },
             hasUnsavedChanges: false,
             folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn(),
             folderSource: {
                 fontinfoText: () => '{}',
                 record: jest.fn()
@@ -6741,7 +6771,9 @@ describe('FontManager external source reload', () => {
             path: '/fonts/test-b.glyphspackage',
             sourcePlugin: { getId: () => 'disk' },
             hasUnsavedChanges: false,
-            folderSaveTracker: new FolderSaveTracker()
+            folderSaveTracker: new FolderSaveTracker(),
+            savesSettled: async () => {},
+            markSaved: jest.fn()
         };
         const bridge = {
             applyExternalGlyphReload: jest.fn(() => ({

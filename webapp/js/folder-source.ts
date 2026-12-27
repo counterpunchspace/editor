@@ -638,6 +638,22 @@ export class FolderSaveTracker {
         return { glyphs: [...this.glyphs].sort(), fontLevel: this.fontLevel };
     }
 
+    /** Hand over what is recorded so far and start afresh. */
+    take(): FolderSaveTracker {
+        const taken = new FolderSaveTracker();
+        taken.restore(this);
+        this.reset();
+        return taken;
+    }
+
+    /** Add back what `take` handed over, after a save that failed. */
+    restore(taken: FolderSaveTracker): void {
+        for (const glyph of taken.glyphs) this.glyphs.add(glyph);
+        this.fontLevel ||= taken.fontLevel;
+        this.kerningGroups ||= taken.kerningGroups;
+        this.full ||= taken.full;
+    }
+
     reset(): void {
         this.glyphs.clear();
         this.fontLevel = false;

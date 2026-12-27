@@ -479,7 +479,9 @@ describe('SparseResidencyMode and local sparse full-hydration transitions', () =
                 sourcePlugin: { getId: () => 'memory' },
                 syncJsonFromModel,
                 babelfontJsonSource: () => JSON.stringify({ glyphs: [] }),
-                folderSaveTracker: { reset: jest.fn() }
+                folderSaveTracker: { reset: jest.fn() },
+                runExclusiveSave: (save) => save(),
+                markSaved: jest.fn()
             }
         };
         const plugin = {
