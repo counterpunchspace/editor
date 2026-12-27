@@ -456,17 +456,6 @@ class RoomCostReader {
         this.isolateId = body.isolateId;
     }
 
-    /** Whether the Worker that counts now is still there after `ms`. */
-    async isSameIsolateAfter(ms: number): Promise<boolean> {
-        await new Promise((resolve) => setTimeout(resolve, ms));
-        try {
-            const body = await this.call(this.assetId, '?all=1', 'GET');
-            return body.isolateId === this.isolateId;
-        } catch {
-            return false;
-        }
-    }
-
     async read(): Promise<RoomCost[]> {
         const body = await this.call(this.assetId, '?all=1', 'GET');
         expect(
@@ -642,7 +631,6 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 ...targetGlyphs.docIds.map((docId) => `${assetId}:${docId}`)
             ];
 
-            // Reset DO profile stats right before the 120-edit burst.
             const costs = new RoomCostReader(assetId, internalToken);
             // Start browser main-thread + worker CDP profilers.
             cdpM = await ctxM.newCDPSession(pageM);
@@ -655,34 +643,6 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 flatten: true
             });
 
-            // Attaching V8’s CPU profiler sometimes crashes workerd, which
-            // wrangler then restarts. So attach first, see that the same
-            // process is still there, and only then start the counters.
-            const attachProfilers = async (): Promise<boolean> => {
-                await costs.reset();
-                for (const [name, url] of await findWorkerInspectors(
-                    inspectorUrl
-                )) {
-                    const session = new WorkerdInspectorSession(name);
-                    if (await session.connectWs(url, new URL(url).origin)) {
-                        profilers.set(name, session);
-                    }
-                }
-                return (
-                    profilers.size === WORKERS.length &&
-                    (await costs.isSameIsolateAfter(2_000))
-                );
-            };
-            for (let attempt = 1; ; attempt += 1) {
-                if (await attachProfilers().catch(() => false)) break;
-                expect(attempt, 'workerd kept crashing').toBeLessThan(5);
-                console.log(`[edit-profile] profilers lost, try ${attempt}`);
-                for (const session of profilers.values()) session.close();
-                profilers.clear();
-                await pageM.waitForTimeout(3_000);
-                await waitForCloudLiveIdle(pageM);
-                await waitForCloudLiveIdle(pageO2);
-            }
             await costs.reset();
 
             const TOTAL_EDITS = 120;
@@ -802,13 +762,15 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 }
             };
 
-            await outlineEdits(60);
-            await kerningEdits(20);
-            await undoRedoEdits(20);
-            await multiGlyphEdits(20);
-
-            await waitForCloudLiveIdle(pageM);
-            await waitForCloudLiveIdle(pageO2);
+            const editBurst = async () => {
+                await outlineEdits(60);
+                await kerningEdits(20);
+                await undoRedoEdits(20);
+                await multiGlyphEdits(20);
+                await waitForCloudLiveIdle(pageM);
+                await waitForCloudLiveIdle(pageO2);
+            };
+            await editBurst();
 
             // The first cost formula stops here, before compaction.
             const roomsBeforeCompaction = await costs.read();
@@ -833,10 +795,33 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                             .reduce((sum, [, rows]) => sum + rows, 0)
                     ])
                 );
-            const checkpointsBefore = checkpointsOf(roomsBeforeCompaction);
+
+            // A room keeps its compacted rows for the two minutes in which a
+            // client that just caught up may still page through them. The next
+            // compaction deletes them, one billed row each.
+            const settledCosts = async (): Promise<RoomCost[]> =>
+                (await costs.readSettled()).map((room) => ({
+                    ...room,
+                    rowsWritten: room.rowsWritten + undeletedRows(room)
+                }));
 
             // Every edit is compacted once, and that is part of its cost.
-            const compact = async (): Promise<RoomCost[]> => {
+            // `start` is what was counted before the edits.
+            const compact = async (
+                start: RoomCost[] = []
+            ): Promise<RoomCost[]> => {
+                const insertedAtStart = new Map(
+                    start.map((room) => [room.roomId, room.roomLogRowsInserted])
+                );
+                const edited = await costs.read();
+                const checkpointsBefore = checkpointsOf(edited);
+                const editedRoomIds = edited
+                    .filter(
+                        (room) =>
+                            room.roomLogRowsInserted >
+                            (insertedAtStart.get(room.roomId) ?? 0)
+                    )
+                    .map(({ roomId }) => roomId);
                 const compacted = await requestDebugRoomControl(
                     pageM,
                     assetId,
@@ -849,17 +834,12 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 await expect
                     .poll(
                         async () => {
-                            const promoted = checkpointsOf(await costs.read());
-                            return roomsBeforeCompaction
-                                .filter(
-                                    (room) =>
-                                        undeletedRows(room) > 0 &&
-                                        (promoted.get(room.roomId) || 0) <=
-                                            (checkpointsBefore.get(
-                                                room.roomId
-                                            ) || 0)
-                                )
-                                .map(({ roomId }) => roomId);
+                            const now = checkpointsOf(await costs.read());
+                            return editedRoomIds.filter(
+                                (roomId) =>
+                                    (now.get(roomId) ?? 0) <=
+                                    (checkpointsBefore.get(roomId) ?? 0)
+                            );
                         },
                         {
                             message: 'rooms that were not compacted',
@@ -867,26 +847,89 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                         }
                     )
                     .toEqual([]);
-                // A room keeps its compacted rows for the two minutes in which
-                // a client that just caught up may still page through them. The
-                // next compaction deletes them, one billed row each.
-                return (await costs.readSettled()).map((room) => ({
-                    ...room,
-                    rowsWritten: room.rowsWritten + undeletedRows(room)
-                }));
+                return settledCosts();
             };
             const roomsAfterCompaction = await compact();
 
             const browserProfileRes = await cdpM.send('Profiler.stop');
-            const workerCpuMs = async (name: WorkerCpuBucket) => {
-                const profile = await profilers.get(name)?.stopAndReadProfile();
-                const { totalMs } = sumActiveProfileMs(profile, name);
-                expect(totalMs, `CPU profile of ${name}`).toBeGreaterThan(0);
-                return totalMs;
+            // A second round, one kind of edit at a time.
+            for (const [editType, run] of [
+                ['outline', outlineEdits],
+                ['kerning', (count: number) => kerningEdits(count, -110)],
+                ['undoRedo', undoRedoEdits],
+                ['multiGlyph', multiGlyphEdits]
+            ] as const) {
+                const start = await settledCosts();
+                await run(20);
+                await waitForCloudLiveIdle(pageM);
+                await waitForCloudLiveIdle(pageO2);
+                const after = sumCounts(await compact(start));
+                console.log(
+                    `[edit-cost] ${JSON.stringify({
+                        editType,
+                        edits: 20,
+                        usdPer1M: billedUsdPer1M(
+                            countsSince(after, sumCounts(start)),
+                            20
+                        )
+                    })}`
+                );
+            }
+
+            const fatalErrorsM = errorsM.filter(
+                (e) => !e.startsWith('warning:')
+            );
+            const fatalErrorsO2 = errorsO2.filter(
+                (e) => !e.startsWith('warning:')
+            );
+            expect(fatalErrorsM).toEqual([]);
+            expect(fatalErrorsO2).toEqual([]);
+            // The Workers’ CPU needs a burst of its own: V8’s profiler sometimes
+            // crashes workerd (wrangler starts it again), which would lose the
+            // counters above. A crash repeats this burst and nothing else.
+            const profileWorkers = async (): Promise<
+                Record<WorkerCpuBucket, number>
+            > => {
+                await costs.reset();
+                for (const [name, url] of await findWorkerInspectors(
+                    inspectorUrl
+                )) {
+                    const session = new WorkerdInspectorSession(name);
+                    if (await session.connectWs(url, new URL(url).origin)) {
+                        profilers.set(name, session);
+                    }
+                }
+                await editBurst();
+                await compact();
+                const cpuMs = { room: 0, validator: 0, compactor: 0 };
+                for (const name of WORKERS) {
+                    const profile = await profilers
+                        .get(name)
+                        ?.stopAndReadProfile();
+                    cpuMs[name] = sumActiveProfileMs(profile, name).totalMs;
+                    expect(cpuMs[name], `CPU of ${name}`).toBeGreaterThan(0);
+                }
+                return cpuMs;
             };
-            const roomMs = await workerCpuMs('room');
-            const validatorMs = await workerCpuMs('validator');
-            const compactorMs = await workerCpuMs('compactor');
+            let cpuMs: Record<WorkerCpuBucket, number> | null = null;
+            for (let attempt = 1; !cpuMs; attempt += 1) {
+                try {
+                    cpuMs = await profileWorkers();
+                } catch (error) {
+                    if (attempt === 4) throw error;
+                    console.log(
+                        `[edit-profile] CPU pass ${attempt} failed: ${String(error).split('\n')[0]}`
+                    );
+                    for (const session of profilers.values()) session.close();
+                    profilers.clear();
+                    await pageM.waitForTimeout(5_000);
+                }
+            }
+            const {
+                room: roomMs,
+                validator: validatorMs,
+                compactor: compactorMs
+            } = cpuMs;
 
             const clientAgg = sumActiveProfileMs(
                 browserProfileRes?.profile as CpuProfile
@@ -985,35 +1028,6 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 );
             }
 
-            // A second round, one kind of edit at a time.
-            for (const [editType, run] of [
-                ['outline', outlineEdits],
-                ['kerning', (count: number) => kerningEdits(count, -110)],
-                ['undoRedo', undoRedoEdits],
-                ['multiGlyph', multiGlyphEdits]
-            ] as const) {
-                const before = sumCounts(await costs.readSettled());
-                await run(20);
-                await waitForCloudLiveIdle(pageM);
-                await waitForCloudLiveIdle(pageO2);
-                const after = sumCounts(await compact());
-                console.log(
-                    `[edit-cost] ${JSON.stringify({
-                        editType,
-                        edits: 20,
-                        usdPer1M: billedUsdPer1M(countsSince(after, before), 20)
-                    })}`
-                );
-            }
-
-            const fatalErrorsM = errorsM.filter(
-                (e) => !e.startsWith('warning:')
-            );
-            const fatalErrorsO2 = errorsO2.filter(
-                (e) => !e.startsWith('warning:')
-            );
-            expect(fatalErrorsM).toEqual([]);
-            expect(fatalErrorsO2).toEqual([]);
             expect(doStorageOps).toBeGreaterThan(0);
         } finally {
             for (const session of profilers.values()) session.close();
