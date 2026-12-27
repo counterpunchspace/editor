@@ -310,6 +310,7 @@ export function ensurePyodideReady(): Promise<unknown> {
             timelineSpanEnd(restorePluginsSpanId);
 
             pyodideEnvironmentInitialized = true;
+            window.__pyodideEnvironmentReady = true;
             timelineSpanEnd(initSpanId);
             timelineMark('python.initFontEditor.ready');
 

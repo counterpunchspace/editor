@@ -111,6 +111,7 @@ declare global {
         __pyodideLoadStarted?: boolean;
         __startPyodideLoad?: () => Promise<Window['pyodide']> | void;
         ensurePyodideReady?: () => Promise<Window['pyodide']>;
+        __pyodideEnvironmentReady?: boolean;
         initPyodideConsole?: () => Promise<void>;
         __fontcWorker?: Worker;
         __settingsFolderService?: object;

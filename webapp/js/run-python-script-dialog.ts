@@ -428,7 +428,7 @@ async function refreshScripts(): Promise<void> {
 }
 
 async function executePython(code: string, title: string): Promise<void> {
-    if (!window.pyodide && typeof window.ensurePyodideReady === 'function') {
+    if (typeof window.ensurePyodideReady === 'function') {
         await window.ensurePyodideReady();
     }
     if (!window.pyodide) {

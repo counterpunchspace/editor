@@ -1165,7 +1165,7 @@ export class GlyphOverviewFilterManager {
             await manager.hydrateAllLocalGlyphs?.();
     }
     private async ensurePyodideLoaded(): Promise<void> {
-        if (!window.pyodide && typeof window.ensurePyodideReady === 'function')
+        if (typeof window.ensurePyodideReady === 'function')
             await window.ensurePyodideReady();
     }
     private selectFallbackAllGlyphsFilter(

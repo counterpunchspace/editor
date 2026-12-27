@@ -2,6 +2,7 @@ import { Logger } from '../logger';
 import { glyphDataIndex } from '../glyph-data';
 import type { CompositionRecipe, GlyphDrawing } from './composition-planner';
 import {
+    isPyodideEnvironmentReady,
     runHostPython,
     runHostPythonAsync,
     waitForPyodide
@@ -87,7 +88,7 @@ ${SKILLS_JSON}
      * for anchors even when their own writing script is Inherited.
      */
     recipeSync(codepoint: number): CompositionRecipe | null {
-        if (!window.pyodide) {
+        if (!isPyodideEnvironmentReady()) {
             return null;
         }
         const result = runHostPython(this.recipePython(codepoint));
@@ -277,7 +278,7 @@ json.dumps(found)`);
     kerningGroupsSync(
         glyphs: ReadonlyArray<SkillKerningGlyphInput>
     ): Record<string, { left?: string; right?: string; exclude?: boolean }> {
-        if (!glyphs.length || !window.pyodide) {
+        if (!glyphs.length || !isPyodideEnvironmentReady()) {
             return {};
         }
         try {

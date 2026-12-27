@@ -63,11 +63,28 @@ export function pyProxyToJs<T>(
     }
 }
 
+/**
+ * True when Pyodide is loaded and—when the app's boot initializer is
+ * installed—its bundled wheels and `fonteditor.py` have finished loading.
+ * Synchronous callers must check this rather than `Boolean(window.pyodide)`
+ * so they never cache empty `entry_points()` results while wheels are still
+ * installing.
+ */
+export function isPyodideEnvironmentReady(): boolean {
+    if (!window.pyodide) {
+        return false;
+    }
+    if (typeof window.ensurePyodideReady === 'function') {
+        return window.__pyodideEnvironmentReady === true;
+    }
+    return true;
+}
+
 export async function waitForPyodide(
     timeoutMs = 30_000,
     timeoutMessage = 'Timed out waiting for Python.'
 ): Promise<void> {
-    if (!window.pyodide && typeof window.ensurePyodideReady === 'function') {
+    if (typeof window.ensurePyodideReady === 'function') {
         await window.ensurePyodideReady();
     }
     const started = performance.now();
