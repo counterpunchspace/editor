@@ -101,7 +101,15 @@ function computeSaveAsShardDelta(
     try {
         const stateVector = encodeStateVectorFromUpdateV1(previousBytes);
         const diff = diffYjsUpdateV1(latestBytes, stateVector);
-        return diff.byteLength > 2 ? diff : null;
+        // Every diff repeats all deletions of its document. Without anything
+        // new, the seeded bytes give the same diff. Sent anyway, it would sit
+        // in the room’s journal, and each window that opens the font would
+        // rebuild its whole model for it.
+        const seeded = diffYjsUpdateV1(previousBytes, stateVector);
+        const isNew =
+            diff.byteLength !== seeded.byteLength ||
+            diff.some((byte, index) => byte !== seeded[index]);
+        return isNew ? diff : null;
     } catch {
         return latestBytes.byteLength > 0 ? latestBytes : null;
     }

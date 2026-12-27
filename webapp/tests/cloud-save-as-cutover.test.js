@@ -416,6 +416,59 @@ describe('Save As to the cloud: finalize is the commit point', () => {
         expect(peer.masters[0].kerning).toEqual({ 'A:V': -50 });
     });
 
+    describe('CT-69: deletions of a saved font', () => {
+        let session;
+
+        beforeEach(() => {
+            openFont('/user/Source.babelfont');
+            const font = bridge.yDoc.getMap('font');
+            font.set('note', 'first');
+            font.set('note', 'second');
+            session = newSession();
+            jest.spyOn(plugin, '_attachLiveSession').mockImplementation(
+                async () => {
+                    plugin._liveSession = session;
+                    plugin._writeKeptRows(session, SAVED);
+                }
+            );
+        });
+
+        test('from before the upload are not sent again', async () => {
+            // Rewrites the document’s bytes, but adds nothing to it.
+            const deferred =
+                plugin._applyDeferredSeedNormalizationAfterDisconnect;
+            jest.spyOn(
+                plugin,
+                '_applyDeferredSeedNormalizationAfterDisconnect'
+            ).mockImplementation((seed) => {
+                deferred.call(plugin, seed);
+                window.fontManager.currentFont.changeVersion += 1;
+                for (const shard of seed.shards) {
+                    shard.bytes = Y.mergeUpdates([
+                        shard.bytes,
+                        Y.encodeStateAsUpdate(new Y.Doc())
+                    ]);
+                }
+            });
+            await expect(plugin.handleSaveAs('Copy')).resolves.toBe(true);
+            expect(session.relayed).toEqual([]);
+        });
+
+        test('made during the upload are sent', async () => {
+            duringSeed = () => {
+                duringSeed = () => {};
+                bridge.yDoc.getMap('font').delete('note');
+                window.fontManager.currentFont.changeVersion += 1;
+            };
+            await expect(plugin.handleSaveAs('Copy')).resolves.toBe(true);
+            expect(session.relayed.map((row) => row.documentId)).toEqual([
+                'font-core'
+            ]);
+            expect(openFromRooms([]).note).toBe('second');
+            expect(openFromRooms(session.relayed).note).toBeUndefined();
+        });
+    });
+
     test('CT-47: when the attach fails after finalize, the font is the new asset and edits made during the upload reach it later', async () => {
         openCloudFont(false);
         duringSeed = () => {
