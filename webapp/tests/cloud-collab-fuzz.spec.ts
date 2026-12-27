@@ -31486,15 +31486,22 @@ test.describe('cloud collaboration fuzz', () => {
                                             docId.startsWith('glyph:')
                                                 ? docId.slice('glyph:'.length)
                                                 : null;
-                                        const seen = glyphId
-                                            ? (b?.getLocalGlyphRevision?.(
-                                                  glyphId
-                                              ) ??
-                                              b?.fontMap
-                                                  ?.get?.('glyphRevisions')
-                                                  ?.get?.(glyphId) ??
-                                              null)
-                                            : null;
+                                        if (!glyphId) return false;
+                                        if (
+                                            typeof b?.hasAppliedGlyphRevision ===
+                                            'function'
+                                        ) {
+                                            return (
+                                                b.hasAppliedGlyphRevision(
+                                                    glyphId,
+                                                    expectedRev
+                                                ) === true
+                                            );
+                                        }
+                                        const seen =
+                                            b?.fontMap
+                                                ?.get?.('glyphRevisions')
+                                                ?.get?.(glyphId) ?? null;
                                         return seen === expectedRev;
                                     }, mRedoPRev),
                                 {
