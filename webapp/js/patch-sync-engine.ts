@@ -224,6 +224,11 @@ import {
 } from './babelfont-model';
 import { diffFontDataToPatchPairs } from './font-data-diff';
 import { getUndoRedoContext } from './undo-redo-context';
+import type { JsonValue } from './babelfont-extensions';
+import {
+    readYjsUpdateContent,
+    type YjsUpdateContent
+} from './yjs-update-content';
 import {
     stampImmutableGlyphIds,
     applyCloudOwnedData,
@@ -231,6 +236,7 @@ import {
     listGlyphRecords,
     catalogFromCoreJson,
     isCatalogTombstone,
+    tombstoneCatalogEntry,
     CLOUD_PLUGIN_OWNED_KEY,
     CORE_CODEPOINT_INDEX_KEY,
     CORE_GLYPH_CATALOG_KEY,
@@ -879,6 +885,41 @@ const LAYOUT_FORWARD_ORIGIN = 'layout-forward';
 const LAYOUT_1_KERNING_PATH = /^masters\.(\d+)\.(kerning|kerning_rtl)\.(.+)$/;
 const LAYOUT_1_MOVED_PATH =
     /^(masters\.\d+\.kerning(_rtl)?|features|glyphCatalog)(\.|$)/;
+/** An unsent row of font-core. */
+type UnsentCoreRow = {
+    update: Uint8Array;
+    collaborationMessage?: CollaborationMessageEnvelope | null;
+    clientTransactionId?: string;
+};
+/** Hears which rows hold edits that can’t be carried over, and names them. */
+type Layout1EditsLostListener = (rowIds: string[], names: string[]) => void;
+/** `added` is null when the rows took it back, undefined when they didn’t add it. */
+type Layout1Edit = {
+    path: string;
+    rowIds: string[];
+    onLost?: Layout1EditsLostListener;
+} & (
+    | { kind: 'value'; oldValue: unknown; newValue: unknown }
+    | { kind: 'feature'; id: string; value: JsonValue }
+    | {
+          kind: 'named-code';
+          list: 'classes' | 'prefixes';
+          name: string;
+          added: JsonValue | undefined;
+      }
+    | { kind: 'unknown-code' }
+    | {
+          kind: 'glyph';
+          glyphId: string;
+          added: JsonValue | undefined;
+          /** The generation a deletion wrote; null when it isn’t one for sure. */
+          generation: number | null;
+      }
+);
+type Layout1EditStep =
+    | { kind: 'wait' | 'done' | 'changed-since' }
+    | { kind: 'lost'; name: string }
+    | { kind: 'write'; documentId: string; write: () => void };
 
 /**
  * Origins of updates that came from somewhere else: the room, a peer, a
@@ -2748,99 +2789,75 @@ export class PatchSyncEngine {
         return written;
     }
     /** Layout 1 edits whose new room is not loaded here yet, in order. */
-    private _layout1EditsAwaitingRooms: CollaborationChangeDescriptor[] = [];
+    private _layout1EditsAwaitingRooms: Layout1Edit[] = [];
     /**
      * Carry unsent font-core edits made in room layout 1 into the layout 2
      * rooms. Another window moved the font meanwhile, so their own updates
-     * land in content font-core deleted. The row names each kerning pair and
-     * feature field it set, with the old and new value: the new value is
-     * written where the new room still holds the old one. A value edited
-     * there since stays, and a row replayed twice writes once. Edits whose
-     * room is not loaded yet wait for it.
+     * land in content font-core deleted. A row names each kerning pair and
+     * feature field it set, with the old and new value; what it added or
+     * deleted as a whole is read from its update. A value is written where
+     * the new room still holds the old one: a value edited there since
+     * stays, and a row replayed twice writes once. Edits whose room is not
+     * loaded yet wait for it. `onLost` hears of edits whose place or value
+     * nothing here tells.
      */
     carryOverLayout1Edits(
-        messages: ReadonlyArray<CollaborationMessageEnvelope>
+        rows: ReadonlyArray<UnsentCoreRow>,
+        onLost?: Layout1EditsLostListener
     ): void {
-        const layout = this.roomLayout;
-        if (!layout || this._destroyed || this._readOnlyReason !== null) return;
-        const changes = this._layout1EditsAwaitingRooms;
-        for (const message of messages) {
-            // An undo or redo carries no values: they are those of the edit
-            // it names, taken back or made again.
-            const { historyAction, targetHistoryItemId } =
-                message.metadata ?? {};
-            const target =
-                historyAction === 'undo' || historyAction === 'redo'
-                    ? messages.find(
-                          (other) =>
-                              other.metadata?.historyAction === 'change' &&
-                              other.metadata.historyItemId ===
-                                  targetHistoryItemId
-                      )
-                    : undefined;
-            const made = (target ?? message).changes ?? [];
-            const undone = !!target && historyAction === 'undo';
-            for (const change of undone ? [...made].reverse() : made) {
-                if (!LAYOUT_1_MOVED_PATH.test(change.path)) continue;
-                changes.push(
-                    undone
-                        ? {
-                              ...change,
-                              replayOldValue: change.replayNewValue,
-                              replayNewValue: change.replayOldValue
-                          }
-                        : change
-                );
-            }
-        }
-        if (!changes.length) return;
+        if (
+            !this.roomLayout ||
+            this._destroyed ||
+            this._readOnlyReason !== null
+        )
+            return;
+        const edits = [
+            ...this._layout1EditsAwaitingRooms,
+            ...this._layout1EditsOf(rows, onLost)
+        ];
+        if (!edits.length) return;
         this._layout1EditsAwaitingRooms = [];
         let written = 0;
         const kept: string[] = [];
+        const lost = new Map<
+            Layout1EditsLostListener | undefined,
+            { rowIds: Set<string>; names: Set<string> }
+        >();
         const touchedKeys = new Set<string>();
-        for (const change of changes) {
-            if (
-                change.path.startsWith('features') &&
-                !this._stateLoadedDocumentIds.has(FONT_FEATURES_DOCUMENT_ID)
-            ) {
-                this._layout1EditsAwaitingRooms.push(change);
+        const touchedGlyphIds: string[] = [];
+        for (const edit of edits) {
+            const step = this._layout1EditStep(edit);
+            if (step.kind === 'wait') {
+                this._layout1EditsAwaitingRooms.push(edit);
                 continue;
             }
-            const target = this._layout1EditTarget(layout, change);
-            if (!target) {
-                kept.push(change.path);
+            if (step.kind === 'changed-since') {
+                kept.push(edit.path);
                 continue;
             }
-            const { documentId, root, path } = target;
-            if (!this._stateLoadedDocumentIds.has(documentId)) {
-                this._layout1EditsAwaitingRooms.push(change);
+            if (step.kind === 'lost') {
+                kept.push(edit.path);
+                let report = lost.get(edit.onLost);
+                if (!report) {
+                    report = { rowIds: new Set(), names: new Set() };
+                    lost.set(edit.onLost, report);
+                }
+                for (const rowId of edit.rowIds) report.rowIds.add(rowId);
+                report.names.add(step.name);
                 continue;
             }
-            const now = yValueJson(getYPath(root, path));
-            const next = change.replayNewValue;
-            if (stableJson(now) === stableJson(next)) continue;
-            if (
-                stableJson(now) !== stableJson(change.replayOldValue) ||
-                // An object value: the row does not carry it.
-                (next === undefined &&
-                    change.op !== 'remove' &&
-                    documentId === FONT_FEATURES_DOCUMENT_ID)
-            ) {
-                kept.push(change.path);
-                continue;
-            }
+            if (step.kind !== 'write') continue;
+            const { documentId } = step;
             const doc = this._ensureLayoutDoc(documentId);
             assertDocumentWritable(doc, documentId, this._brokenScope);
             this._transactOrMarkBroken(
                 doc,
                 documentId,
-                () => {
-                    if (next === undefined) deleteYPath(root, path);
-                    else setYPath(root, path, next);
-                },
+                step.write,
                 LAYOUT_FORWARD_ORIGIN
             );
             written += 1;
+            if (edit.kind === 'glyph') touchedGlyphIds.push(edit.glyphId);
             const topKey = layoutTopLevelKey(documentId);
             touchedKeys.add(topKey);
             this._emitLocalUpdate(
@@ -2859,19 +2876,335 @@ export class PatchSyncEngine {
         recordCollabTrace('layout1-edits-carried-over', [], {
             written,
             waiting: this._layout1EditsAwaitingRooms.length,
-            kept
+            kept,
+            lost: [...lost.values()].flatMap(({ names }) => [...names])
         });
         if (written) {
             for (const key of touchedKeys)
                 this._syncTopLevelFontKeyFromYDoc(key);
+            for (const glyphId of touchedGlyphIds) {
+                const documentId = `glyph:${glyphId}`;
+                if (this._stateLoadedDocumentIds.has(documentId))
+                    this.materializeResidentCatalogGlyph(documentId);
+            }
             this._emitAfterSync();
             this._onDirty?.();
         }
+        for (const [listener, { rowIds, names }] of lost)
+            listener?.([...rowIds], [...names]);
+    }
+    /** The edits of `rows` to what layout 2 moved out of font-core. */
+    private _layout1EditsOf(
+        rows: ReadonlyArray<UnsentCoreRow>,
+        onLost?: Layout1EditsLostListener
+    ): Layout1Edit[] {
+        const messages = rows.map((row) => row.collaborationMessage);
+        const undoneItems = new Set<string>();
+        for (const message of messages) {
+            const { historyAction, targetHistoryItemId } =
+                message?.metadata ?? {};
+            if (!targetHistoryItemId) continue;
+            if (historyAction === 'undo') undoneItems.add(targetHistoryItemId);
+            if (historyAction === 'redo')
+                undoneItems.delete(targetHistoryItemId);
+        }
+        let read: YjsUpdateContent | null = null;
+        const content = () =>
+            (read ??= readYjsUpdateContent(rows.map((row) => row.update)));
+        const addedFeatures = new Set<string>();
+        const edits: Layout1Edit[] = [];
+        rows.forEach((row, index) => {
+            const message = messages[index];
+            if (!message) return;
+            // An undo or redo carries no values: they are those of the edit
+            // it names, taken back or made again.
+            const { historyAction, targetHistoryItemId, historyItemId } =
+                message.metadata ?? {};
+            const target =
+                historyAction === 'undo' || historyAction === 'redo'
+                    ? messages.find(
+                          (other) =>
+                              other?.metadata?.historyAction === 'change' &&
+                              other.metadata.historyItemId ===
+                                  targetHistoryItemId
+                      )
+                    : undefined;
+            const made = (target ?? message).changes ?? [];
+            const undone = !!target && historyAction === 'undo';
+            const rowId = row.clientTransactionId;
+            const existingGlyphs: string[] = [];
+            for (const change of undone ? [...made].reverse() : made) {
+                const { path } = change;
+                if (!LAYOUT_1_MOVED_PATH.test(path)) continue;
+                const [root, list, name] = path.split('.');
+                if (root === 'glyphCatalog') {
+                    if (!list) continue;
+                    const added = content().inserted.filter(
+                        ({ key, value }) =>
+                            key === list &&
+                            (value as { glyphId?: JsonValue } | null)
+                                ?.glyphId === list
+                    );
+                    if (added.length)
+                        edits.push({
+                            rowIds: rowId ? [rowId] : [],
+                            onLost,
+                            kind: 'glyph',
+                            path,
+                            glyphId: list,
+                            added:
+                                added.find((entry) => entry.live)?.value ??
+                                null,
+                            generation: null
+                        });
+                    else existingGlyphs.push(list);
+                    continue;
+                }
+                if (
+                    root !== 'features' ||
+                    change.replayOldValue !== undefined ||
+                    change.replayNewValue !== undefined
+                ) {
+                    const [oldValue, newValue] = undone
+                        ? [change.replayNewValue, change.replayOldValue]
+                        : [change.replayOldValue, change.replayNewValue];
+                    // Edits that follow each other are one: only the first
+                    // old value can still be in the new room, and once they
+                    // are carried over, only the last new one.
+                    const before = edits.find(
+                        (edit) =>
+                            edit.kind === 'value' &&
+                            edit.path === path &&
+                            stableJson(edit.newValue) === stableJson(oldValue)
+                    );
+                    if (before?.kind === 'value') {
+                        before.newValue = newValue;
+                        if (rowId) before.rowIds.push(rowId);
+                    } else if (
+                        root !== 'features' ||
+                        change.replayOldValue === undefined ||
+                        content().replacesOld[index]
+                    )
+                        // Otherwise it is an edit to a feature these rows
+                        // added; that is carried over with its last text.
+                        edits.push({
+                            rowIds: rowId ? [rowId] : [],
+                            onLost,
+                            kind: 'value',
+                            path,
+                            oldValue,
+                            newValue
+                        });
+                    continue;
+                }
+                // Features written as a whole: the row names no values.
+                if (target || undoneItems.has(historyItemId ?? '')) continue;
+                if ((list === 'classes' || list === 'prefixes') && name) {
+                    const entries = content().inserted.filter(
+                        ({ key, value }) =>
+                            key === path.split('.').slice(2).join('.') &&
+                            typeof (value as { code?: JsonValue } | null)
+                                ?.code === 'string'
+                    );
+                    edits.push({
+                        rowIds: rowId ? [rowId] : [],
+                        onLost,
+                        kind: 'named-code',
+                        path,
+                        list,
+                        name: path.split('.').slice(2).join('.'),
+                        added: entries.length
+                            ? (entries.find((entry) => entry.live)?.value ??
+                              null)
+                            : undefined
+                    });
+                    continue;
+                }
+                let unknown = content().replacesOld[index];
+                for (const { key, value, live, update } of content().inserted) {
+                    const feature = value as {
+                        id?: JsonValue;
+                        tag?: JsonValue;
+                        code?: JsonValue;
+                    } | null;
+                    if (feature?.id === key && feature.tag !== undefined) {
+                        if (!live || addedFeatures.has(key)) continue;
+                        addedFeatures.add(key);
+                        edits.push({
+                            rowIds: rowId ? [rowId] : [],
+                            onLost,
+                            kind: 'feature',
+                            path,
+                            id: key,
+                            value
+                        });
+                    } else if (live && update === index && key !== 'id') {
+                        // A class or a prefix (the row doesn’t say which),
+                        // or a field of an existing feature.
+                        unknown = true;
+                    }
+                }
+                if (unknown)
+                    edits.push({
+                        rowIds: rowId ? [rowId] : [],
+                        onLost,
+                        kind: 'unknown-code',
+                        path
+                    });
+            }
+            // Deleting a glyph is the only edit that writes a new generation.
+            const generations = existingGlyphs.length
+                ? content().unnamed[index].filter(Number.isInteger)
+                : [];
+            const allDeleted = generations.length === existingGlyphs.length;
+            existingGlyphs.forEach((glyphId, at) =>
+                edits.push({
+                    rowIds: rowId ? [rowId] : [],
+                    onLost,
+                    kind: 'glyph',
+                    path: `glyphCatalog.${glyphId}`,
+                    glyphId,
+                    added: undefined,
+                    generation: allDeleted ? Number(generations[at]) : null
+                })
+            );
+        });
+        return edits;
+    }
+    /** What carrying `edit` over takes now. */
+    private _layout1EditStep(edit: Layout1Edit): Layout1EditStep {
+        const layout = this.roomLayout as RoomLayout;
+        const done: Layout1EditStep = { kind: 'done' };
+        if (edit.kind === 'glyph') {
+            const { glyphId, added, generation } = edit;
+            const documentId = catalogRoomFor(layout, glyphId);
+            if (!this._stateLoadedDocumentIds.has(documentId))
+                return { kind: 'wait' };
+            const write = (entry: GlyphCatalogEntry): Layout1EditStep => ({
+                kind: 'write',
+                documentId,
+                write: () => {
+                    const bucket = this._catalogBucketMap(glyphId);
+                    if (bucket.has(glyphId))
+                        this._replaceYMapEntry(bucket, glyphId, entry);
+                    else bucket.set(glyphId, toYType(entry));
+                }
+            });
+            const entryOf = (value: unknown) =>
+                catalogFromCoreJson({ glyphCatalog: { [glyphId]: value } })
+                    ?.glyphCatalog[glyphId];
+            const now = entryOf(yValueJson(this._catalogYEntry(glyphId)));
+            if (added !== undefined) {
+                const entry = entryOf(added);
+                return now || !entry || entry.deleted ? done : write(entry);
+            }
+            if (!now) return { kind: 'lost', name: 'a glyph' };
+            if (now.deleted) return done;
+            if (generation !== null)
+                return generation === now.generation + 1
+                    ? write(tombstoneCatalogEntry(now))
+                    : { kind: 'changed-since' };
+            // The glyph’s own document holds what changed.
+            const glyphDocumentId = `glyph:${glyphId}`;
+            if (!this._stateLoadedDocumentIds.has(glyphDocumentId))
+                return { kind: 'wait' };
+            const glyph = yValueJson(
+                this.getDocumentInstance(glyphDocumentId)?.getMap('glyph')
+            ) as Record<string, unknown> | undefined;
+            const next = glyph?.name
+                ? entryOf({
+                      ...now,
+                      name: glyph.name,
+                      codepoints: glyph.codepoints,
+                      productionName: glyph.production_name,
+                      exported: glyph.exported
+                  })
+                : tombstoneCatalogEntry(now);
+            return !next || stableJson(next) === stableJson(now)
+                ? done
+                : write(next);
+        }
+        if (edit.kind === 'unknown-code')
+            return { kind: 'lost', name: 'OpenType feature code' };
+        const documentId = FONT_FEATURES_DOCUMENT_ID;
+        if (
+            edit.path.startsWith('features') &&
+            !this._stateLoadedDocumentIds.has(documentId)
+        )
+            return { kind: 'wait' };
+        if (edit.kind === 'feature') {
+            const byId = getYPath(this._featuresRoot(), [
+                'features',
+                'featuresById'
+            ]);
+            const order = getYPath(this._featuresRoot(), [
+                'features',
+                'featureOrder'
+            ]);
+            if (!(byId instanceof Y.Map) || !(order instanceof Y.Array))
+                return { kind: 'lost', name: 'OpenType feature code' };
+            if (byId.has(edit.id)) return done;
+            return {
+                kind: 'write',
+                documentId,
+                write: () => {
+                    byId.set(edit.id, toYType(edit.value));
+                    order.push([edit.id]);
+                }
+            };
+        }
+        if (edit.kind === 'named-code') {
+            const { list, name, added } = edit;
+            const root = this._featuresRoot();
+            const path = ['features', list, name];
+            const now = yValueJson(getYPath(root, path));
+            if (added === undefined && now !== undefined)
+                return {
+                    kind: 'lost',
+                    name:
+                        list === 'classes'
+                            ? `the class “@${name}”`
+                            : `the prefix “${name}”`
+                };
+            if (!added || stableJson(now) === stableJson(added)) return done;
+            return now === undefined
+                ? {
+                      kind: 'write',
+                      documentId,
+                      write: () => setYPath(root, path, added)
+                  }
+                : { kind: 'changed-since' };
+        }
+        const { oldValue, newValue } = edit;
+        if (stableJson(oldValue) === stableJson(newValue)) return done;
+        const target =
+            this._layout1EditTarget(layout, edit.path, oldValue) ??
+            this._layout1EditTarget(layout, edit.path, newValue);
+        if (!target)
+            return edit.path.startsWith('features')
+                ? { kind: 'lost', name: 'OpenType feature code' }
+                : { kind: 'changed-since' };
+        const { root, path } = target;
+        if (!this._stateLoadedDocumentIds.has(target.documentId))
+            return { kind: 'wait' };
+        const now = yValueJson(getYPath(root, path));
+        if (stableJson(now) === stableJson(newValue)) return done;
+        if (stableJson(now) !== stableJson(oldValue))
+            return { kind: 'changed-since' };
+        return {
+            kind: 'write',
+            documentId: target.documentId,
+            write: () => {
+                if (newValue === undefined) deleteYPath(root, path);
+                else setYPath(root, path, newValue);
+            }
+        };
     }
     /** Where layout 2 stores what a layout 1 font-core path names. */
     private _layout1EditTarget(
         layout: RoomLayout,
-        { path, replayOldValue }: CollaborationChangeDescriptor
+        path: string,
+        value: unknown
     ): {
         documentId: string;
         root: Y.Map<unknown>;
@@ -2886,8 +3219,8 @@ export class PatchSyncEngine {
                 .split('.')
                 .map((part) => (/^\d+$/.test(part) ? Number(part) : part));
             // The move gave every feature a new id, so the row’s id names
-            // nothing. The feature is the only one that still holds the old
-            // value; with none or several, there is no telling.
+            // nothing. The feature is the only one that holds the value;
+            // with none or several, there is no telling.
             if (segments[1] === 'features' && segments.length > 3) {
                 const listed = yValueJson(
                     getYPath(root, ['features', 'features'])
@@ -2900,8 +3233,8 @@ export class PatchSyncEngine {
                             index,
                             ...segments.slice(3)
                         ];
-                        return typeof replayOldValue === 'string' &&
-                            yValueJson(getYPath(root, at)) === replayOldValue
+                        return typeof value === 'string' &&
+                            yValueJson(getYPath(root, at)) === value
                             ? [at]
                             : [];
                     }

@@ -37,6 +37,11 @@ export type CloudWalRecord = {
     lastError?: string;
     /** The account that made the edit; missing on rows of earlier releases. */
     userId?: string;
+    /**
+     * Set on a copy of a row the room took without some of its edits: what
+     * those are. A copy is never loaded, so it is neither sent nor counted.
+     */
+    notCarriedOver?: string[];
 };
 
 function copyUpdateBytes(bytes: Uint8Array): Uint8Array {
@@ -911,7 +916,10 @@ export class CloudDurableWal {
                             for (const raw of request.result as Array<
                                 CloudWalRecord & { key: string }
                             >) {
-                                if (raw.assetId !== assetId) {
+                                if (
+                                    raw.assetId !== assetId ||
+                                    raw.notCarriedOver
+                                ) {
                                     continue;
                                 }
                                 const normalized = normalizeLoadedRecord(raw);
@@ -1320,6 +1328,41 @@ export class CloudDurableWal {
         this._markPersisted(writtenRows);
         this._emitChange();
         return this.health === 'ready';
+    }
+
+    /**
+     * Keep a copy of rows whose edits `names` are missing from the font, past
+     * their acknowledgement. Returns whether any of them was not kept yet.
+     */
+    async keepNotCarriedOver(
+        records: CloudWalRecord[],
+        names: string[]
+    ): Promise<boolean> {
+        const copies = records.map((record) => {
+            const row = persistableRecord(record);
+            return {
+                ...row,
+                key: `${row.key}:not-carried-over`,
+                notCarriedOver: names
+            };
+        });
+        // A row gone already can’t be told from a new one: say it.
+        let isNew = !copies.length;
+        await this._runDbStoreWriteWithRetry(
+            () =>
+                this._runDbStoreWrite((store) => {
+                    for (const copy of copies) {
+                        const request = store.getKey(copy.key);
+                        request.onsuccess = () => {
+                            if (request.result !== undefined) return;
+                            isNew = true;
+                            store.put(copy);
+                        };
+                    }
+                }),
+            { maxAttempts: WRITE_ATTEMPTS, delayMs: WRITE_RETRY_DELAY_MS }
+        );
+        return isNew;
     }
 
     /**

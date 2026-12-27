@@ -1931,10 +1931,41 @@ export class CloudAdapter {
             }
         });
         if (this._documentId === FONT_CORE_DOCUMENT_ID) {
-            this._bridge?.carryOverLayout1Edits?.(
-                ordered.flatMap((row) => row.collaborationMessage ?? [])
-            );
+            this._bridge?.carryOverLayout1Edits?.(ordered, (rowIds, names) => {
+                void this._keepRowsNotCarriedOver(rowIds, names);
+            });
         }
+    }
+    /**
+     * The new rooms can’t take some edits of these rows. The room will still
+     * acknowledge the rows, so a copy of each stays on this device, and the
+     * user hears once what is missing from the font.
+     */
+    private async _keepRowsNotCarriedOver(
+        rowIds: string[],
+        names: string[]
+    ): Promise<void> {
+        const records = rowIds.flatMap(
+            (clientTransactionId) =>
+                this._wal.getRecord({
+                    assetId: this._assetId,
+                    documentId: this._documentId,
+                    clientTransactionId
+                }) ?? []
+        );
+        const isNew = await this._wal
+            .keepNotCarriedOver(records, names)
+            .catch((error: unknown) => {
+                console.error('Could not keep unsent edits:', error);
+                return true;
+            });
+        recordCollabTrace('unsent-rows-not-carried-over', [], {
+            documentId: this._documentId,
+            rowIds,
+            names,
+            isNew
+        });
+        if (isNew) window.cloudPlugin?.reportEditsNotCarriedOver?.(names);
     }
     /**
      * Put every unacknowledged packet back into the queue in order: what was

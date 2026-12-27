@@ -868,6 +868,13 @@ export class CloudPlugin extends FilesystemPlugin {
             })
         );
     }
+    /** Tell the user which offline edits the font’s new rooms can’t take. */
+    reportEditsNotCarriedOver(names: string[]): void {
+        showNotice(
+            `This font moved to new cloud storage before your offline edits were sent. Not everything could be transferred: ${names.join(', ')}. Please check these and make the edits again. A copy of the unsent edits stays on this device.`,
+            { label: 'OK', run: () => undefined }
+        );
+    }
     /** Clears a notice only if it is still the one of this kind. */
     clearAssetNotice(assetId: string, kind: string): void {
         if (this._assetNoticeByAssetId.get(assetId)?.kind === kind)

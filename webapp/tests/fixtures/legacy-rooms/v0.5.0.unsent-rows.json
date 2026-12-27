@@ -1,0 +1,648 @@
+{
+ "writer": "v0.5.0",
+ "documents": [
+  {
+   "documentId": "font-core",
+   "bytes": "ATnWv7ryAwAoAQRmb250A3VwbQF9qA8nAQRmb250B3ZlcnNpb24ACADWv7ryAwECfQF9ACcBBGZvbnQFbmFtZXMBKADWv7ryAwQKZmFtaWx5TmFtZQF3BE1vdmUnAQRmb250BGF4ZXMAJwEEZm9udAhmZWF0dXJlcwEnANa/uvIDBwdjbGFzc2VzAScA1r+68gMHCHByZWZpeGVzAScA1r+68gMHDGZlYXR1cmVzQnlJZAEnANa/uvIDCiQxYmMxNmM3OC1kYzllLTQ5ZjgtYjMzYi1hZDc0NTQ1YWI0MTEBKADWv7ryAwsCaWQBdyQxYmMxNmM3OC1kYzllLTQ5ZjgtYjMzYi1hZDc0NTQ1YWI0MTEoANa/uvIDCwN0YWcBdwRrZXJuJwDWv7ryAwsEY29kZQEoANa/uvIDDgRjb2RlAXcIb2xkIGNvZGUnANa/uvIDCiQ3MDI0ODRiYy1hNGUyLTRmNjMtODIzMS1kZDdhNzY3N2YxOGYBKADWv7ryAxACaWQBdyQ3MDI0ODRiYy1hNGUyLTRmNjMtODIzMS1kZDdhNzY3N2YxOGYoANa/uvIDEAN0YWcBdwRsaWdhJwDWv7ryAxAEY29kZQEoANa/uvIDEwRjb2RlAXcIb2xkIGxpZ2EnANa/uvIDBwxmZWF0dXJlT3JkZXIACADWv7ryAxUCdyQxYmMxNmM3OC1kYzllLTQ5ZjgtYjMzYi1hZDc0NTQ1YWI0MTF3JDcwMjQ4NGJjLWE0ZTItNGY2My04MjMxLWRkN2E3Njc3ZjE4ZicBBGZvbnQHbWFzdGVycwAHANa/uvIDGAEoANa/uvIDGQJpZAF3Am0xJwDWv7ryAxkEbmFtZQEoANa/uvIDGwRkZmx0AXcHUmVndWxhcicA1r+68gMZCGxvY2F0aW9uAScA1r+68gMZB2tlcm5pbmcBKADWv7ryAx4DQTpWAX1KJwDWv7ryAxkLa2VybmluZ19ydGwBJwEEZm9udAxnbHlwaENhdGFsb2cBJwDWv7ryAyECZzABKADWv7ryAyIHZ2x5cGhJZAF3AmcwKADWv7ryAyIEbmFtZQF3AUEnANa/uvIDIgpjb2RlcG9pbnRzAAgA1r+68gMlAX2BASgA1r+68gMiE2xhdGVzdEdseXBoUmV2aXNpb24BdwEwKADWv7ryAyIIZXhwb3J0ZWQBeCgA1r+68gMiB2RlbGV0ZWQBeSgA1r+68gMiCmdlbmVyYXRpb24BfQAnANa/uvIDIQJnMQEoANa/uvIDKwdnbHlwaElkAXcCZzEoANa/uvIDKwRuYW1lAXcBVicA1r+68gMrCmNvZGVwb2ludHMACADWv7ryAy4BfYIBKADWv7ryAysTbGF0ZXN0R2x5cGhSZXZpc2lvbgF3ATAoANa/uvIDKwhleHBvcnRlZAF4KADWv7ryAysHZGVsZXRlZAF5KADWv7ryAysKZ2VuZXJhdGlvbgF9ACcBBGZvbnQOY29kZXBvaW50SW5kZXgBJwDWv7ryAzQCNjUBKADWv7ryAzUCZzABeCcA1r+68gM0AjY2ASgA1r+68gM3AmcxAXgnAQRmb250CmdseXBoT3JkZXIACADWv7ryAzkCdwFBdwFWAA=="
+  },
+  {
+   "documentId": "font-deps",
+   "bytes": "AAA="
+  },
+  {
+   "documentId": "glyph:g0",
+   "bytes": "AReDvtKtBgAoAQVnbHlwaAJpZAF3AmcwKAEFZ2x5cGgEbmFtZQF3AUEoAQVnbHlwaAhjYXRlZ29yeQF3BEJhc2UnAQVnbHlwaApjb2RlcG9pbnRzASgAg77SrQYDAjY1AXgoAQVnbHlwaAhleHBvcnRlZAF4JwEFZ2x5cGgGbGF5ZXJzAScAg77SrQYGBEwtZzABKACDvtKtBgcCaWQBdwRMLWcwKACDvtKtBgcFd2lkdGgBfbQHJwCDvtKtBgcGbWFzdGVyASgAg77SrQYKBHR5cGUBdxBEZWZhdWx0Rm9yTWFzdGVyKACDvtKtBgoGbWFzdGVyAXcCbTEnAIO+0q0GBw9mb3JtYXRfc3BlY2lmaWMBKACDvtKtBgcQZ2VvbWV0cnlUb3BvbG9neQF3GXsidiI6MSwiZyI6MSwic2hhcGVzIjpbXX0nAIO+0q0GBxFub2RlUG9zaXRpb25zQnlJZAEnAIO+0q0GBw1zaGFwZURhdGFCeUlkAScAg77SrQYHC2FuY2hvcnNCeUlkAScAg77SrQYHC2FuY2hvck9yZGVyACcAg77SrQYHCmd1aWRlc0J5SWQBJwCDvtKtBgcKZ3VpZGVPcmRlcgAnAQVnbHlwaApsYXllck9yZGVyAAgAg77SrQYVAXcETC1nMAA="
+  },
+  {
+   "documentId": "glyph:g1",
+   "bytes": "AReOvOyCCAAoAQVnbHlwaAJpZAF3AmcxKAEFZ2x5cGgEbmFtZQF3AVYoAQVnbHlwaAhjYXRlZ29yeQF3BEJhc2UnAQVnbHlwaApjb2RlcG9pbnRzASgAjrzsgggDAjY2AXgoAQVnbHlwaAhleHBvcnRlZAF4JwEFZ2x5cGgGbGF5ZXJzAScAjrzsgggGBEwtZzEBKACOvOyCCAcCaWQBdwRMLWcxKACOvOyCCAcFd2lkdGgBfbQHJwCOvOyCCAcGbWFzdGVyASgAjrzsgggKBHR5cGUBdxBEZWZhdWx0Rm9yTWFzdGVyKACOvOyCCAoGbWFzdGVyAXcCbTEnAI687IIIBw9mb3JtYXRfc3BlY2lmaWMBKACOvOyCCAcQZ2VvbWV0cnlUb3BvbG9neQF3GXsidiI6MSwiZyI6MSwic2hhcGVzIjpbXX0nAI687IIIBxFub2RlUG9zaXRpb25zQnlJZAEnAI687IIIBw1zaGFwZURhdGFCeUlkAScAjrzsgggHC2FuY2hvcnNCeUlkAScAjrzsgggHC2FuY2hvck9yZGVyACcAjrzsgggHCmd1aWRlc0J5SWQBJwCOvOyCCAcKZ3VpZGVPcmRlcgAnAQVnbHlwaApsYXllck9yZGVyAAgAjrzsgggVAXcETC1nMQA="
+  }
+ ],
+ "unsentRows": [
+  {
+   "documentId": "font-core",
+   "update": "AQGFz7jVBgCo1r+68gMfAX3jAQHWv7ryAwEfAQ==",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-1",
+    "localSequence": 2,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "masters.0.kerning.A:V",
+      "op": "set",
+      "replayOldValue": -10,
+      "replayNewValue": -99
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": null,
+     "compileEditType": null,
+     "changedGlyphNames": [],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-1",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "font",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": null,
+    "summary": "set master 0",
+    "windowId": "offline",
+    "timestamp": 1798400135127
+   }
+  },
+  {
+   "documentId": "glyph:g2",
+   "update": "ARiuw5CPAQAnAQVnbHlwaAZsYXllcnMBJwEFZ2x5cGgKbGF5ZXJPcmRlcgAoAQVnbHlwaAJpZAF3AmcyKAEFZ2x5cGgEbmFtZQF3AUIoAQVnbHlwaAhjYXRlZ29yeQF3BEJhc2UnAQVnbHlwaApjb2RlcG9pbnRzASgArsOQjwEFAjY3AXgoAQVnbHlwaAhleHBvcnRlZAF4JwCuw5CPAQAETC1nMgEoAK7DkI8BCAJpZAF3BEwtZzIoAK7DkI8BCAV3aWR0aAF9tAcnAK7DkI8BCAZtYXN0ZXIBKACuw5CPAQsEdHlwZQF3EERlZmF1bHRGb3JNYXN0ZXIoAK7DkI8BCwZtYXN0ZXIBdwJtMScArsOQjwEID2Zvcm1hdF9zcGVjaWZpYwEoAK7DkI8BCBBnZW9tZXRyeVRvcG9sb2d5AXcZeyJ2IjoxLCJnIjoxLCJzaGFwZXMiOltdfScArsOQjwEIEW5vZGVQb3NpdGlvbnNCeUlkAScArsOQjwEIDXNoYXBlRGF0YUJ5SWQBJwCuw5CPAQgLYW5jaG9yc0J5SWQBJwCuw5CPAQgLYW5jaG9yT3JkZXIAJwCuw5CPAQgKZ3VpZGVzQnlJZAEnAK7DkI8BCApndWlkZU9yZGVyAAgArsOQjwEBAXcETC1nMigBBHN5bmMIcmV2aXNpb24BdwlvZmZsaW5lOjEA",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-3",
+    "localSequence": 4,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "glyphs.B:",
+      "op": "set"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": null,
+     "compileEditType": null,
+     "changedGlyphNames": [
+      "B"
+     ],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-3",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "glyph",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": null,
+    "summary": "set glyph B",
+    "windowId": "offline",
+    "timestamp": 1798400135158,
+    "glyphRevision": "offline:1"
+   }
+  },
+  {
+   "documentId": "font-core",
+   "update": "AQuFz7jVBgEnANa/uvIDIQJnMgEoAIXPuNUGAQdnbHlwaElkAXcCZzIoAIXPuNUGAQRuYW1lAXcBQicAhc+41QYBCmNvZGVwb2ludHMACACFz7jVBgQBfYMBKACFz7jVBgETbGF0ZXN0R2x5cGhSZXZpc2lvbgF3ATAoAIXPuNUGAQhleHBvcnRlZAF4KACFz7jVBgEHZGVsZXRlZAF5KACFz7jVBgEKZ2VuZXJhdGlvbgF9ACcA1r+68gM0AjY3ASgAhc+41QYKAmcyAXgA",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-5",
+    "localSequence": 6,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "glyphCatalog.g2",
+      "op": "set"
+     },
+     {
+      "path": "codepointIndex.67",
+      "op": "set"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": "cloud-catalog",
+     "compileEditType": null,
+     "changedGlyphNames": [],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-5",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "font",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": "Update cloud catalog",
+    "summary": "Update cloud catalog",
+    "windowId": "offline",
+    "timestamp": 1798400135164
+   }
+  },
+  {
+   "documentId": "glyph:g1",
+   "update": "AQOh3+j3AgCojrzsgggBAXcBVygBBHN5bmMIcmV2aXNpb24BdwlvZmZsaW5lOjIoAQRzeW5jCmdlbmVyYXRpb24BfQABjrzsgggBAQE=",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-7",
+    "localSequence": 8,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "glyphs.V:name",
+      "op": "set",
+      "replayOldValue": "V",
+      "replayNewValue": "W"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": null,
+     "compileEditType": null,
+     "changedGlyphNames": [
+      "V"
+     ],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-7",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "glyph",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": null,
+    "summary": "set glyph V",
+    "windowId": "offline",
+    "timestamp": 1798400135168,
+    "glyphRevision": "offline:2"
+   }
+  },
+  {
+   "documentId": "glyph:g1",
+   "update": "AQKh3+j3AgMoAI687IIIAwI4NwF4qKHf6PcCAQF3CW9mZmxpbmU6MwKOvOyCCAEEAaHf6PcCAQEB",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-9",
+    "localSequence": 10,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "glyphs.W:codepoints",
+      "op": "set"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": null,
+     "compileEditType": null,
+     "changedGlyphNames": [
+      "W"
+     ],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-9",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "glyph",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": null,
+    "summary": "set glyph W",
+    "windowId": "offline",
+    "timestamp": 1798400135171,
+    "glyphRevision": "offline:3"
+   }
+  },
+  {
+   "documentId": "font-core",
+   "update": "AQWFz7jVBgyo1r+68gMtAXcBV6fWv7ryAy4BKACFz7jVBg0CODcBeCcA1r+68gM0Ajg3ASgAhc+41QYPAmcxAXgB1r+68gMCLQM3Ag==",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-11",
+    "localSequence": 12,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "glyphCatalog.g1",
+      "op": "set"
+     },
+     {
+      "path": "codepointIndex.87",
+      "op": "set"
+     },
+     {
+      "path": "codepointIndex.66",
+      "op": "remove"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": "cloud-catalog",
+     "compileEditType": null,
+     "changedGlyphNames": [],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-11",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "font",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": "Update cloud catalog",
+    "summary": "Update cloud catalog",
+    "windowId": "offline",
+    "timestamp": 1798400135177
+   }
+  },
+  {
+   "documentId": "glyph:g0",
+   "update": "AQKK3KiqDAAoAQRzeW5jCHJldmlzaW9uAXcJb2ZmbGluZTo0KAEEc3luYwpnZW5lcmF0aW9uAX0AAYO+0q0GAQAX",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-13",
+    "localSequence": 14,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "glyphs.A:",
+      "op": "set"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": null,
+     "compileEditType": null,
+     "changedGlyphNames": [
+      "A"
+     ],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-13",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "glyph",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": null,
+    "summary": "set glyph A",
+    "windowId": "offline",
+    "timestamp": 1798400135185,
+    "glyphRevision": "offline:4"
+   }
+  },
+  {
+   "documentId": "font-core",
+   "update": "AQSFz7jVBhGn1r+68gMlAajWv7ryAygBeajWv7ryAykBeKjWv7ryAyoBfQEB1r+68gMDJQIoAzUC",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-15",
+    "localSequence": 16,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "glyphCatalog.g0",
+      "op": "set"
+     },
+     {
+      "path": "codepointIndex.65",
+      "op": "remove"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": "cloud-catalog",
+     "compileEditType": null,
+     "changedGlyphNames": [],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-15",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "font",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": "Update cloud catalog",
+    "summary": "Update cloud catalog",
+    "windowId": "offline",
+    "timestamp": 1798400135189
+   }
+  },
+  {
+   "documentId": "font-core",
+   "update": "AQGFz7jVBhWo1r+68gMPAXcIbmV3IGNvZGUB1r+68gMBDwE=",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-17",
+    "localSequence": 18,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "features.features.1bc16c78-dc9e-49f8-b33b-ad74545ab411.1.code",
+      "op": "set",
+      "replayOldValue": "old code",
+      "replayNewValue": "new code"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": null,
+     "compileEditType": null,
+     "changedGlyphNames": [],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-17",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": "feature",
+     "historyTargetKey": "feature:kern:1",
+     "historyTargetLabel": "kern",
+     "undoScope": "font",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": null,
+    "summary": "set feature 1bc16c78-dc9e-49f8-b33b-ad74545ab411",
+    "windowId": "offline",
+    "timestamp": 1798400135198
+   }
+  },
+  {
+   "documentId": "font-core",
+   "update": "AQKFz7jVBhYnANa/uvIDCQFQASgAhc+41QYWBGNvZGUBdxlsYW5ndWFnZXN5c3RlbSBERkxUIGRmbHQ7AA==",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-19",
+    "localSequence": 20,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "features.prefixes.P",
+      "op": "set"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": null,
+     "compileEditType": null,
+     "changedGlyphNames": [],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-19",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": "prefix",
+     "historyTargetKey": "prefix:P",
+     "historyTargetLabel": "P",
+     "undoScope": "font",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": null,
+    "summary": "set prefix P",
+    "windowId": "offline",
+    "timestamp": 1798400135199
+   }
+  },
+  {
+   "documentId": "font-core",
+   "update": "AQaFz7jVBhgnANa/uvIDCiQ5ZmE4NDE1MS0zMjBmLTRjZjMtOGM4ZC00ODIwMWE5MWRkZTIBKACFz7jVBhgCaWQBdyQ5ZmE4NDE1MS0zMjBmLTRjZjMtOGM4ZC00ODIwMWE5MWRkZTIoAIXPuNUGGAN0YWcBdwRzczAxJwCFz7jVBhgEY29kZQEoAIXPuNUGGwRjb2RlAXcLc3ViIEEgYnkgQjuI1r+68gMXAXckOWZhODQxNTEtMzIwZi00Y2YzLThjOGQtNDgyMDFhOTFkZGUyAA==",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-21",
+    "localSequence": 22,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "features.features",
+      "op": "set"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": null,
+     "compileEditType": null,
+     "changedGlyphNames": [],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-21",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "font",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": null,
+    "summary": "set font",
+    "windowId": "offline",
+    "timestamp": 1798400135200
+   }
+  },
+  {
+   "documentId": "font-core",
+   "update": "AQGFz7jVBh6o1r+68gMUAXcOcmV3cml0dGVuIGxpZ2EB1r+68gMBFAE=",
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "history-history-item-23",
+    "localSequence": 24,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "features",
+      "op": "set"
+     }
+    ],
+    "metadata": {
+     "editType": "font",
+     "editSource": null,
+     "compileChangeSource": null,
+     "compileEditType": null,
+     "changedGlyphNames": [],
+     "changedLayerIds": [],
+     "workerReplayTargets": [],
+     "transactionDurationMs": null,
+     "historyItemId": "history-item-23",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "font",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": null,
+     "originatingLayerId": null
+    },
+    "source": "change-bridge",
+    "label": null,
+    "summary": "set font",
+    "windowId": "offline",
+    "timestamp": 1798400135201
+   }
+  }
+ ],
+ "result": {
+  "features": {
+   "classes": {},
+   "prefixes": {
+    "P": {
+     "code": "languagesystem DFLT dflt;"
+    }
+   },
+   "features": [
+    [
+     "kern",
+     {
+      "code": "new code"
+     }
+    ],
+    [
+     "liga",
+     {
+      "code": "rewritten liga"
+     }
+    ],
+    [
+     "ss01",
+     {
+      "code": "sub A by B;"
+     }
+    ]
+   ]
+  },
+  "glyphCatalog": {
+   "g0": {
+    "glyphId": "g0",
+    "name": "A",
+    "codepoints": [],
+    "latestGlyphRevision": "0",
+    "exported": false,
+    "deleted": true,
+    "generation": 1
+   },
+   "g2": {
+    "glyphId": "g2",
+    "name": "B",
+    "codepoints": [
+     67
+    ],
+    "latestGlyphRevision": "0",
+    "exported": true,
+    "deleted": false,
+    "generation": 0
+   },
+   "g1": {
+    "glyphId": "g1",
+    "name": "W",
+    "codepoints": [
+     87
+    ],
+    "latestGlyphRevision": "0",
+    "exported": true,
+    "deleted": false,
+    "generation": 0
+   }
+  }
+ }
+}
