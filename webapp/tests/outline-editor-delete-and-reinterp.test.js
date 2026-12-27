@@ -3824,6 +3824,8 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
                 glyphNames: new Set(['A'])
             });
             expect(callOrder).toEqual([
+                // Before the edit: take in what the model already holds.
+                'syncCurrentExactDrawingDataFromModel',
                 'abortTransaction',
                 'syncCurrentExactDrawingDataFromModel'
             ]);

@@ -2119,6 +2119,8 @@ export class OutlineEditor {
         }
     }
     private _committingDragType: OutlineDragType | null = null;
+    /** Side that `applySidebearingDelta` is changing; there may be no handle. */
+    private _sidebearingEditSide: SidebearingSide | null = null;
     private _hasOpenDragTransaction = false;
     private _dragTransactionGeneration = 0;
     private _pointerReleaseGeneration = 0;
@@ -7384,7 +7386,10 @@ export class OutlineEditor {
         authoritativeOptionalFields?: readonly string[]
     ): WorkingDrawingWritePolicy {
         return resolveWorkingDrawingWritePolicy({
-            dragType: this._dragType ?? this._committingDragType ?? null,
+            dragType:
+                this._dragType ??
+                this._committingDragType ??
+                (this._sidebearingEditSide ? 'sidebearing' : null),
             isPenDragOrCommit: Boolean(
                 this.activePenDrag ||
                 this.activePenThicknessDrag ||
@@ -7396,7 +7401,9 @@ export class OutlineEditor {
             selectedComponentCount: this.selectedComponents?.length ?? 0,
             selectedAnchorCount: this.selectedAnchors?.length ?? 0,
             selectedSidebearingSide:
-                this.selectedSidebearingHandle?.side ?? null,
+                this._sidebearingEditSide ??
+                this.selectedSidebearingHandle?.side ??
+                null,
             authoritativeOptionalFields,
             pendingRemoteRefreshAfterDrag: Boolean(
                 this.pendingRemoteRefreshAfterDrag
@@ -23227,11 +23234,16 @@ export class OutlineEditor {
                 currentDrawingId,
                 stationId
             );
-            this.syncEditorDrawingIntoModelForRecomposition(
-                glyphName,
-                currentDrawingId,
-                currentDrawingData
-            );
+            this._sidebearingEditSide = side;
+            try {
+                this.syncEditorDrawingIntoModelForRecomposition(
+                    glyphName,
+                    currentDrawingId,
+                    currentDrawingData
+                );
+            } finally {
+                this._sidebearingEditSide = null;
+            }
             const closure = this.computeRecompositionClosure({
                 sourceTargets: [{ glyphName, layerId: currentDrawingId }],
                 editKinds: new Set(['sidebearing']),
@@ -23333,6 +23345,9 @@ export class OutlineEditor {
             return false;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         if (currentDrawingData?.isInterpolated) return false;
+        // The model may hold a collaborator’s edit that the canvas has not
+        // loaded yet; this edit writes width, outline and anchors.
+        this.syncCurrentExactDrawingDataFromModel();
         const currentSidebearing = this.getCurrentDirectSidebearing(side);
         if (currentSidebearing === null) return false;
         // Plain numeric set means the user wants this exact value as a direct
