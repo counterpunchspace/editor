@@ -492,6 +492,7 @@ declare global {
         fontInfoManager: {
             updateEditorTheme: (theme: 'light' | 'dark') => void;
             refreshVisibleContentForExternalSync: () => void;
+            flushPendingFeatureCodeCommit?: () => void;
             getHistoryScopeTarget: () => {
                 type: 'prefix' | 'class' | 'feature';
                 key: string;

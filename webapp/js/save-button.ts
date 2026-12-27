@@ -128,6 +128,10 @@ class SaveButton {
             return;
         }
 
+        // Flush any pending debounced OpenType feature-code edits before
+        // checking dirty state, cloud mutations, or syncing JSON.
+        window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
+
         await flushPendingCloudSaveMutations();
 
         // A linked window shows its main window's font. The main window holds
@@ -191,6 +195,9 @@ class SaveButton {
                 `${currentFont.sourcePlugin.getIcon()} Saving to ${pluginId}...`
             );
             const saveOperationStart = performance.now();
+
+            // Flush any pending debounced feature-code edits before syncing JSON
+            window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
 
             // Sync JSON from object model first
             currentFont.syncJsonFromModel();

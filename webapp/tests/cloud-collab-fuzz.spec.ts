@@ -1565,6 +1565,7 @@ test.describe('cloud collaboration fuzz', () => {
                 convergeOptions?: {
                     expectChange?: boolean;
                     expectedHash?: string | null;
+                    leaderWindowName?: string;
                 }
             ) => {
                 const convergeStarted = performance.now();
@@ -2113,16 +2114,40 @@ test.describe('cloud collaboration fuzz', () => {
                         laggingIndices = null;
                         targetHashForLagging = null;
                     } else {
-                        const movedHash =
-                            referenceHash !== null &&
-                            referenceHash !== prevLastMainHash
-                                ? referenceHash
-                                : (states.find(
-                                      (s) =>
-                                          s.snapshotHash !== null &&
-                                          s.snapshotHash !== prevLastMainHash
-                                  )?.snapshotHash ?? referenceHash);
-                        targetHashForLagging = movedHash ?? null;
+                        const movedHashes = new Set<string>(
+                            states
+                                .map((s) => s.snapshotHash)
+                                .filter(
+                                    (h): h is string =>
+                                        h !== null && h !== prevLastMainHash
+                                )
+                        );
+                        let movedHash: string | null;
+                        if (movedHashes.size === 1) {
+                            movedHash =
+                                movedHashes.values().next().value ?? null;
+                        } else if (movedHashes.size > 1) {
+                            const leaderName =
+                                convergeOptions?.leaderWindowName;
+                            const leaderIndex = leaderName
+                                ? windows.findIndex(
+                                      (w) => w.name === leaderName
+                                  )
+                                : -1;
+                            const leaderHash =
+                                leaderIndex >= 0
+                                    ? (states[leaderIndex]?.snapshotHash ??
+                                      null)
+                                    : null;
+                            movedHash =
+                                leaderHash !== null &&
+                                movedHashes.has(leaderHash)
+                                    ? leaderHash
+                                    : null;
+                        } else {
+                            movedHash = referenceHash ?? null;
+                        }
+                        targetHashForLagging = movedHash;
                         if (targetHashForLagging !== null) {
                             const nextLagging: number[] = [];
                             for (
@@ -2371,6 +2396,7 @@ test.describe('cloud collaboration fuzz', () => {
                     convergedSnapshot?: FuzzSnapshot;
                     expectChange?: boolean;
                     expectedHash?: string | null;
+                    leaderWindowName?: string;
                     onConverged?: (snapshot: FuzzSnapshot) => void;
                 }
             ) => {
@@ -2378,7 +2404,8 @@ test.describe('cloud collaboration fuzz', () => {
                     options?.convergedSnapshot ??
                     (await converge(label, options?.convergeTimeout, {
                         expectChange: options?.expectChange,
-                        expectedHash: options?.expectedHash
+                        expectedHash: options?.expectedHash,
+                        leaderWindowName: options?.leaderWindowName
                     }));
                 options?.onConverged?.(snapshot);
                 for (const window of windows) {
@@ -6246,6 +6273,7 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll(stepLabel, {
                     expectChange: !isUndoOrRedo,
                     expectedHash: senderExpectedHash,
+                    leaderWindowName: mainOf(window),
                     onConverged: (convergedSnap) => {
                         if (!crossUser && commitChangedFont) {
                             const syncMs = Math.max(

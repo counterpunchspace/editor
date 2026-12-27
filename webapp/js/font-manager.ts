@@ -1046,6 +1046,7 @@ export class OpenedFont {
         stripOwned?: (fontJson: unknown) => unknown;
     }): Promise<void> {
         window.glyphCanvas?.editorTabs?.flushToFont?.({ force: true });
+        window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
         const folderFormat = folderSourceFormatForPath(this.path);
         if (folderFormat) {
             await this.saveFolderSource(folderFormat, options);

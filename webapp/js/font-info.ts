@@ -8973,6 +8973,14 @@ class FontInfoManager {
         this.featureErrorIssue = null;
         this.refreshFeatureErrorIconInSidebar();
     }
+    /**
+     * Synchronously flush any pending debounced feature-code edit to the font
+     * model so saves triggered within the debounce window never drop edits.
+     */
+    flushPendingFeatureCodeCommit(): void {
+        if (this._featureCodeEdit.kind !== 'dirty-debouncing') return;
+        this.commitFeatureCodeChanges();
+    }
     private commitFeatureCodeChanges() {
         this.clearFeatureCodeCommitDebounce();
         if (
