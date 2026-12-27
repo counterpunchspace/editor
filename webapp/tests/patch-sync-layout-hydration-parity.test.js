@@ -223,6 +223,8 @@ describe('Room Layout 2 sharded document hydration parity (features, catalog:*, 
             expect(Object.keys(captured.glyphCatalog).length).toBe(10);
             expect(captured.codepointIndex['65']).toEqual(['id-g0']);
             expect(captured.masters[0].kerning['g0:g1']).toBe(-42);
+            expect(captured.glyphOrder).toHaveLength(10);
+            expect(captured.glyphOrder[0]).toBe('g0');
         } finally {
             target.destroy();
             closeRustDoc(docHandle);

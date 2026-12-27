@@ -155,7 +155,9 @@ import {
     createRustDocRootView,
     getRustDocBackend,
     getRustDocHandle,
+    getRustDocMetaRevision,
     getRustDocPath,
+    getRustDocRevision,
     getRustGlyphLayerCount,
     hydrateCloudGlyphsBatchInRust,
     type HydratedCloudGlyphBatchEntry,
@@ -15270,6 +15272,10 @@ export class PatchSyncEngine {
                     closeRustDoc(pythonBaseline.beforeRustDocHandle);
                     pythonBaseline.beforeRustDocHandle =
                         copyRustDoc(liveHandle);
+                    pythonBaseline.beforeRustDocRevision =
+                        getRustDocRevision(liveHandle);
+                    pythonBaseline.beforeRustDocMetaRevision =
+                        getRustDocMetaRevision(liveHandle);
                 }
             }
         }
@@ -15294,6 +15300,7 @@ export class PatchSyncEngine {
                 preserveDormantExisting
             });
         }
+        this._rebaseActivePythonBaseline(['']);
     }
     private _collectRemoteFingerprintTargets(
         glyphNames: Set<string>,
@@ -15436,6 +15443,17 @@ export class PatchSyncEngine {
         }
         const liveCatalog = catalogFromCoreJson(snapshot)?.glyphCatalog;
         const orderedGlyphNames = this._orderedGlyphNamesFromYDoc(liveCatalog);
+        const liveFontRecord = this._docView() as Record<
+            string,
+            unknown
+        > | null;
+        if (
+            CORE_GLYPH_CATALOG_KEY in snapshot ||
+            Array.isArray(liveFontRecord?.glyphOrder) ||
+            this.hasSparseWorkingSet()
+        ) {
+            snapshot.glyphOrder = [...orderedGlyphNames];
+        }
         const glyphs: Unsafe[] = [];
         for (const glyphName of orderedGlyphNames) {
             const glyphSnapshot =
