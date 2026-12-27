@@ -16,8 +16,9 @@ function session() {
     live._wal = {
         isLoaded: true,
         recordsFor: () => [...rows.values()],
-        append: jest.fn(async (record) => {
+        append: jest.fn(async (record, supersedes) => {
             rows.set(record.clientTransactionId, record);
+            if (supersedes) rows.delete(supersedes);
         }),
         acknowledgeMany: jest.fn(async (_asset, _doc, ids) => {
             for (const id of ids) rows.delete(id);

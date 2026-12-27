@@ -10537,8 +10537,8 @@ export class PatchSyncEngine {
     }
     /**
      * Held packets already in the device outbox, per run: one row per run
-     * of one document's packets of one kind (see `_heldRunKey`), rewritten
-     * with the merged run so far. A tab that closes (or crashes) mid-burst
+     * of one document's packets of one kind (see `_heldRunKey`), replaced
+     * by the merged run so far. A tab that closes (or crashes) mid-burst
      * leaves it there, and the next open sends it like any unsent edit.
      */
     private _stagedHeld = new Map<
@@ -10547,6 +10547,8 @@ export class PatchSyncEngine {
             documentId: string;
             update: Uint8Array;
             envelope: CollaborationMessageEnvelope;
+            /** The run's first packet; it names the run with the last one. */
+            first: CollaborationMessageEnvelope;
             stagedId: string | null;
             dependsOn?: string[];
             packetCount: number;
@@ -10554,17 +10556,29 @@ export class PatchSyncEngine {
         }
     >();
     /**
-     * One envelope for held packets of a document. An envelope no lossless
+     * One envelope for the held packets `first` to `last` of a document.
+     * Its id names exactly that stretch: another tab can send the shorter
+     * run it found in the device outbox, and the acknowledgement of that
+     * must not pass for one of the longer run. An envelope no lossless
      * step fits (EnvelopeTooLargeError) is never dropped or cut down: the
      * document is marked broken and the error is thrown.
      */
     private _mergeHeldEnvelopes(
         envelopes: CollaborationMessageEnvelope[],
         documentId: string,
-        isBurst: boolean
+        isBurst: boolean,
+        first = envelopes[0]
     ): CollaborationMessageEnvelope {
         try {
-            return mergeBurstEnvelopes(envelopes, documentId, isBurst);
+            const last = envelopes[envelopes.length - 1];
+            return {
+                ...mergeBurstEnvelopes(envelopes, documentId, isBurst),
+                transactionId:
+                    last.windowId === first.windowId
+                        ? first.transactionId
+                        : `${first.transactionId}+${last.windowId}`,
+                localSequence: last.localSequence
+            };
         } catch (error) {
             if (error instanceof EnvelopeTooLargeError)
                 this.markDocumentBroken(documentId, error);
@@ -10622,7 +10636,8 @@ export class PatchSyncEngine {
             ? this._mergeHeldEnvelopes(
                   [previous.envelope, packet.envelope],
                   packet.documentId,
-                  true
+                  true,
+                  previous.first
               )
             : packet.envelope;
         const stagedId = collaborationMessageKey(envelope);
@@ -10686,6 +10701,7 @@ export class PatchSyncEngine {
             documentId: packet.documentId,
             update,
             envelope,
+            first: previous?.first ?? packet.envelope,
             stagedId,
             ...(stagedDependsOn ? { dependsOn: stagedDependsOn } : {}),
             packetCount: (previous?.packetCount ?? 0) + 1,

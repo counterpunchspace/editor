@@ -491,8 +491,8 @@ describe('Mega-Round 32 collab/storage/WAL audit fixes (#1464.1 - #1464.9)', () 
         });
     });
 
-    describe('#1464.8: stageHeldUpdate drops superseded replaceId even on CloudWalPersistError', () => {
-        test('drops replaceId and rethrows CloudWalPersistError when IDB persist fails', async () => {
+    describe('#1464.8: stageHeldUpdate names the row it replaces, and leaves it on the device on CloudWalPersistError', () => {
+        test('hands replaceId to the WAL and rethrows CloudWalPersistError when IDB persist fails', async () => {
             const dropped = [];
             const fakeWal = {
                 health: 'ready',
@@ -549,7 +549,10 @@ describe('Mega-Round 32 collab/storage/WAL audit fixes (#1464.1 - #1464.9)', () 
                 )
             ).rejects.toBeInstanceOf(CloudWalPersistError);
 
-            expect(dropped).toEqual(['tx-old']);
+            // The WAL takes the old row out of its memory, and deletes it
+            // from the device only once the longer row is stored.
+            expect(fakeWal.append.mock.calls[0][1]).toBe('tx-old');
+            expect(dropped).toEqual([]);
             session.disconnect();
         });
     });

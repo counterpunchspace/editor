@@ -1970,8 +1970,8 @@ export class CloudLiveSession {
     }
     /**
      * Keep a held burst (not sent yet) in the device outbox, replacing the
-     * burst's earlier row `replaceId`. A tab closed mid-burst sends it on
-     * the next open, like any unsent edit.
+     * burst's earlier row `replaceId` in one write. A tab closed mid-burst
+     * sends it on the next open, like any unsent edit.
      */
     stageHeldUpdate(
         update: Uint8Array,
@@ -1980,29 +1980,15 @@ export class CloudLiveSession {
         replaceId?: string | null,
         dependsOn?: string[]
     ): Promise<boolean> {
-        return this._inWalOrder(documentId, dependsOn, async () => {
-            try {
-                const ok = await this._writeOutgoingRow(
-                    update,
-                    collaborationMessage,
-                    documentId,
-                    dependsOn,
-                    { staged: true }
-                );
-                if (ok && replaceId)
-                    await this._dropStagedRow(documentId, replaceId);
-                return ok;
-            } catch (error) {
-                if (error instanceof CloudWalPersistError && replaceId) {
-                    // The new merged row is already held in WAL memory; drop
-                    // the superseded row so both do not stay queued/recovered.
-                    await this._dropStagedRow(documentId, replaceId).catch(
-                        () => undefined
-                    );
-                }
-                throw error;
-            }
-        });
+        return this._inWalOrder(documentId, dependsOn, () =>
+            this._writeOutgoingRow(
+                update,
+                collaborationMessage,
+                documentId,
+                dependsOn,
+                { staged: true, ...(replaceId ? { replaceId } : {}) }
+            )
+        );
     }
     /** Drop a held burst's row once its merged row is in the outbox. */
     dropStagedUpdate(
@@ -2018,9 +2004,14 @@ export class CloudLiveSession {
         clientTransactionId: string
     ): Promise<void> {
         await this._ensureWalLoaded();
-        await this._wal.acknowledgeMany(this._options.assetId, documentId, [
-            clientTransactionId
-        ]);
+        // No room has these bytes under this id: another tab that loaded the
+        // row keeps its copy and sends it.
+        await this._wal.acknowledgeMany(
+            this._options.assetId,
+            documentId,
+            [clientTransactionId],
+            false
+        );
         this._liveOrConnectingAdapter(
             documentId
         )?.retireExternallyAcknowledgedTransactions?.([clientTransactionId]);
@@ -2072,7 +2063,11 @@ export class CloudLiveSession {
         collaborationMessage?: CollaborationMessageEnvelope | null,
         documentId?: string,
         dependsOn?: string[],
-        options: { staged?: boolean; handToHttpIfSocketClosed?: boolean } = {}
+        options: {
+            staged?: boolean;
+            replaceId?: string;
+            handToHttpIfSocketClosed?: boolean;
+        } = {}
     ): Promise<boolean> {
         if (!update?.length) return false;
         if (!collaborationMessage) {
@@ -2108,37 +2103,45 @@ export class CloudLiveSession {
                 this._wal.isAcknowledged?.(ackKey)
             ) {
                 this._wal.releaseStaged(ackKey);
+                recordCollabTrace('outbox-row-already-acknowledged', [], {
+                    document: resolvedDocumentId,
+                    id: messageKey,
+                    staged: options.staged === true
+                });
+                if (options.replaceId && options.replaceId !== messageKey)
+                    await this._dropStagedRow(
+                        resolvedDocumentId,
+                        options.replaceId
+                    );
                 return true;
             }
-            const existing = this._findWalRecord(
-                resolvedDocumentId,
-                messageKey
-            );
-            const clientTransactionId =
-                existing?.clientTransactionId || messageKey;
-            const walKey = {
-                assetId: this._options.assetId,
-                documentId: existing?.documentId || resolvedDocumentId,
-                clientTransactionId
-            };
+            const existing =
+                this._findWalRecord(resolvedDocumentId, messageKey) ??
+                (options.replaceId
+                    ? this._findWalRecord(resolvedDocumentId, options.replaceId)
+                    : undefined);
+            const clientTransactionId = messageKey;
+            const walKey = ackKey;
             // Mark staged BEFORE `wal.append()` so `append()`'s synchronous
             // `_records.set()` + `_emitChange()` cannot expose an unmerged
             // burst row to outbound flushers or reconnect replays.
             if (options.staged) this._wal.holdStaged(walKey);
             try {
-                await this._wal.append({
-                    assetId: this._options.assetId,
-                    documentId: walKey.documentId,
-                    clientTransactionId,
-                    dependsOn: dependsOn || existing?.dependsOn || [],
-                    updateBytes: update,
-                    collaborationMessage: walMessage,
-                    collaborationMetadata: collaborationMessage.metadata,
-                    revisionObligations: existing?.revisionObligations || [],
-                    state: 'applied',
-                    createdAt: existing?.createdAt || Date.now(),
-                    attempts: existing?.attempts || 0
-                });
+                await this._wal.append(
+                    {
+                        ...walKey,
+                        dependsOn: dependsOn || existing?.dependsOn || [],
+                        updateBytes: update,
+                        collaborationMessage: walMessage,
+                        collaborationMetadata: collaborationMessage.metadata,
+                        revisionObligations:
+                            existing?.revisionObligations || [],
+                        state: 'applied',
+                        createdAt: existing?.createdAt || Date.now(),
+                        attempts: existing?.attempts || 0
+                    },
+                    options.replaceId
+                );
             } catch (appendError) {
                 if (
                     options.staged &&

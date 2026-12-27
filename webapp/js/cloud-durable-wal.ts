@@ -1,5 +1,6 @@
 import { inspectYjsUpdateV1 } from './rust-yrs';
 import type { CollaborationMessageEnvelope } from './collaboration-message';
+import { recordCollabTrace } from './collab-trace';
 import { Logger } from './logger';
 
 const console = new Logger('CloudDurableWal');
@@ -322,6 +323,12 @@ export class CloudDurableWal {
      */
     private _heldStaged = new Set<string>();
     /**
+     * Rows still in IndexedDB that a longer row (the key) holds in full.
+     * They are deleted in the same transaction that stores it, so there is
+     * always one of them on the device.
+     */
+    private _superseded = new Map<string, string[]>();
+    /**
      * Bounded ring-set of keys already durably acknowledged in this WAL
      * instance. Prevents a late `append()` (e.g. from `PatchSyncEngine`'s
      * global `_cloudEmitPersistChain` after an HTTP/WS ack) from resurrecting
@@ -391,6 +398,11 @@ export class CloudDurableWal {
                     this._rememberAcknowledged(key);
                     this._persistedKeys.delete(key);
                     const deletedRecord = this._removeRecord(key);
+                    if (this._heldStaged.has(key)) {
+                        recordCollabTrace('wal-held-row-sent-by-peer', [], {
+                            key
+                        });
+                    }
                     const deletedPending = this._pendingDeletes.delete(key);
                     if (deletedRecord || deletedPending) {
                         this._unpersisted.delete(key);
@@ -920,9 +932,10 @@ export class CloudDurableWal {
         );
         this._clearRecords();
         let maxSeq = 0;
+        const superseded = new Set([...this._superseded.values()].flat());
         for (const record of records) {
             const key = recordKey(record);
-            if (!this._ackedKeys.has(key)) {
+            if (!this._ackedKeys.has(key) && !superseded.has(key)) {
                 this._putRecord(key, record);
                 this._persistedKeys.add(key);
                 if (typeof record.seq === 'number' && record.seq > maxSeq) {
@@ -1035,6 +1048,9 @@ export class CloudDurableWal {
         await this._runDbStoreWrite((store) => {
             for (const row of rows) {
                 store.put(row);
+                for (const key of this._superseded.get(row.key) ?? []) {
+                    store.delete(key);
+                }
             }
         });
     }
@@ -1048,6 +1064,16 @@ export class CloudDurableWal {
             stopOnQuota: true,
             delayMs: WRITE_RETRY_DELAY_MS
         });
+    }
+
+    private _noteRowsStored(rows: Iterable<{ key: string }>): void {
+        for (const { key } of rows) {
+            this._persistedKeys.add(key);
+            for (const old of this._superseded.get(key) ?? []) {
+                this._persistedKeys.delete(old);
+            }
+            this._superseded.delete(key);
+        }
     }
 
     private _unpersistedRows(): Array<CloudWalRecord & { key: string }> {
@@ -1243,9 +1269,7 @@ export class CloudDurableWal {
             const rows = this._unpersistedRows();
             if (rows.length) {
                 await this._putRowsWithRetry(rows);
-                for (const row of rows) {
-                    this._persistedKeys.add(row.key);
-                }
+                this._noteRowsStored(rows);
                 writtenRows = rows;
             } else {
                 await this._probe();
@@ -1273,12 +1297,33 @@ export class CloudDurableWal {
         return this.health === 'ready';
     }
 
-    async append(record: CloudWalRecord): Promise<void> {
+    /**
+     * Store a row. `supersedes` names the row of the same document whose
+     * bytes this one holds in full (the shorter run of a held burst): the
+     * new row takes its place in the order, and it is gone once the new one
+     * is stored. Rows never change their bytes under one id, so an
+     * acknowledgement always names exactly the bytes the room has. Other
+     * tabs are not told: a copy they loaded stays theirs to send.
+     */
+    async append(record: CloudWalRecord, supersedes?: string): Promise<void> {
         const key = recordKey(record);
+        const oldKey =
+            supersedes && supersedes !== record.clientTransactionId
+                ? recordKey({ ...record, clientTransactionId: supersedes })
+                : null;
         if (this._ackedKeys.has(key)) {
             return;
         }
-        const existing = this._records.get(key);
+        if (oldKey) {
+            this._superseded.set(key, [
+                oldKey,
+                ...(this._superseded.get(oldKey) ?? [])
+            ]);
+            this._superseded.delete(oldKey);
+        }
+        const existing =
+            this._records.get(key) ??
+            (oldKey ? this._records.get(oldKey) : undefined);
         const seq =
             typeof record.seq === 'number' &&
             Number.isFinite(record.seq) &&
@@ -1299,13 +1344,23 @@ export class CloudDurableWal {
         this._latestWriteVersion.set(stored.key, writeVersion);
         const rowsToWrite = [
             stored,
-            ...this._unpersistedRows().filter((row) => row.key !== stored.key)
+            ...this._unpersistedRows().filter(
+                (row) => row.key !== stored.key && row.key !== oldKey
+            )
         ];
+        const forgetOldRecord = () => {
+            if (oldKey) {
+                this._removeRecord(oldKey);
+                this._unpersisted.delete(oldKey);
+                this._heldStaged.delete(oldKey);
+            }
+        };
         const commitStoredRecord = () => {
             if (stored.seq === undefined && this._lifecycle.loaded) {
                 stored.seq = this._nextSeq++;
             }
             this._putRecord(stored.key, stored);
+            forgetOldRecord();
         };
         try {
             // Rows refused earlier ride along, so one good write heals the log.
@@ -1332,9 +1387,7 @@ export class CloudDurableWal {
             throw new CloudWalPersistError(error);
         }
         const writtenKeys = rowsToWrite.map((row) => row.key);
-        for (const key of writtenKeys) {
-            this._persistedKeys.add(key);
-        }
+        this._noteRowsStored(rowsToWrite);
         // Any row acknowledged while the IndexedDB write was in flight (this
         // row or an earlier unpersisted row riding along) must be deleted from
         // IndexedDB so it is never replayed after a reload.
@@ -1343,6 +1396,7 @@ export class CloudDurableWal {
             if (this._latestWriteVersion.get(stored.key) === writeVersion) {
                 this._latestWriteVersion.delete(stored.key);
             }
+            forgetOldRecord();
             const prevHealth = this.health;
             this._markPersisted(
                 rowsToWrite.filter((row) => row.key !== stored.key)
@@ -1403,7 +1457,9 @@ export class CloudDurableWal {
     async acknowledgeMany(
         assetId: string,
         documentId: string,
-        clientTransactionIds: string[]
+        clientTransactionIds: string[],
+        /** False for a row a longer one replaced: no room has it yet. */
+        announce = true
     ): Promise<void> {
         if (!clientTransactionIds.length) {
             return;
@@ -1422,6 +1478,8 @@ export class CloudDurableWal {
         let hadLocal = false;
         for (const key of keys) {
             this._rememberAcknowledged(key);
+            persistedKeys.push(...(this._superseded.get(key) ?? []));
+            this._superseded.delete(key);
             if (this._heldStaged.delete(key)) {
                 hadLocal = true;
             }
@@ -1446,7 +1504,9 @@ export class CloudDurableWal {
             this._markPersisted();
         }
         if (hadLocal || persistedKeys.length) {
-            this._announceDropped(keys);
+            if (announce) {
+                this._announceDropped(keys);
+            }
             if (!this._isClosed()) {
                 this._emitChange();
             }
