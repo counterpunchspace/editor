@@ -44,6 +44,46 @@ from counterpunch._proxies import (
     _i18n_name_matches_default,
     _normalize_kerning_key,
 )
+from counterpunch._types import (
+    AxisRule,
+    AxisStationCopy,
+    BooleanOperation,
+    BoundingBox,
+    CompileFilterSpec,
+    ConvertToCounterpunchResult,
+    DeleteGlyphsPreflight,
+    DirtyReport,
+    DrawingJSON,
+    FeatureCodeBlock,
+    FeatureVariationDrawingEntry,
+    GeneratedFeatureSpec,
+    GlyphCategory,
+    GlyphDataRecord,
+    GuideColor,
+    GuidePosition,
+    JsonValue,
+    KerningGroupAutoMode,
+    KerningGroupMergeResult,
+    KerningGroupPlan,
+    KerningGroupRenameResult,
+    KerningPairCleanupPlan,
+    KerningPairSide,
+    ManualConversionPreflight,
+    MetricsSide,
+    NodeType,
+    OutlineCompatibilityReport,
+    PathStrokeOptions,
+    PenPointOptions,
+    ProgressCallback,
+    PushResult,
+    QaMessage,
+    ReinterpolateStationResult,
+    RemoveStationsResult,
+    SparseSavePlan,
+    StationRef,
+    StrokeCapStyle,
+    StrokeJoinStyle,
+)
 
 
 def _data_prop(key: str, coerce: Callable[[Any], Any] | None = None, default: Any = None) -> property:
@@ -114,8 +154,12 @@ class _FontChild(_ModelBase):
         return self._font._backend
 
 
-class _FontNamesProxy:
-    """Live view over `font.names` (OpenType name table)."""
+class FontNames:
+    """Live view over `font.names` (OpenType name table).
+
+    Access any OpenType name field as an attribute or key (`font.names.family_name["dflt"] = "MySans"`),
+    and delete localizations with `del font.names.designer["de"]`.
+    """
 
     def __init__(self, font: Font) -> None:
         self._font = font
@@ -146,7 +190,8 @@ class _FontNamesProxy:
     def __iter__(self) -> Iterator[str]:
         return iter(self.as_dict())
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self) -> dict[str, dict[str, str]]:
+        """Return all localized name fields as a plain nested dict."""
         return dict(self._font._summary()["names"])
 
     to_py = as_dict
@@ -157,26 +202,38 @@ class _FontNamesProxy:
     __str__ = __repr__
 
 
-class _FeaturesProxy:
-    """Live view over `font.features` (`classes`, `prefixes`, `features`)."""
+_FontNamesProxy = FontNames
+
+
+class Features:
+    """Live view and editor over `font.features` (`classes`, `prefixes`, `features`)."""
 
     def __init__(self, font: Font) -> None:
         self._font = font
 
     @property
-    def classes(self) -> dict[str, Any]:
+    def classes(self) -> dict[str, FeatureCodeBlock]:
+        """Named OpenType glyph classes (keys without leading `@`)."""
         return dict(self._font._summary()["features"].get("classes") or {})
 
     @property
-    def prefixes(self) -> dict[str, Any]:
+    def prefixes(self) -> dict[str, FeatureCodeBlock]:
+        """Named OpenType prefixes (lookups and language-system declarations)."""
         return dict(self._font._summary()["features"].get("prefixes") or {})
 
     @property
-    def features(self) -> list[Any]:
+    def features(self) -> list[tuple[str, FeatureCodeBlock]]:
+        """Ordered list of `(tag, FeatureCodeBlock)` OpenType feature entries."""
         return list(self._font._summary()["features"].get("features") or [])
 
     def setClass(self, name: str, code: str, *, automatic: bool = False) -> None:
-        """Create or update an OpenType feature class (without leading `@`)."""
+        """Create or update an OpenType feature class (without leading `@`).
+
+        Example:
+            ```python
+            font.features.setClass("uppercase", "A B C H O")
+            ```
+        """
         self._font._backend.set_feature_class(str(name), str(code), bool(automatic))
 
     def removeClass(self, name: str) -> None:
@@ -202,7 +259,13 @@ class _FeaturesProxy:
     def addFeature(
         self, tag: str, code: str, *, automatic: bool = False, index: int | None = None
     ) -> int:
-        """Append or insert an OpenType feature entry and return its index."""
+        """Append or insert an OpenType feature entry and return its index.
+
+        Example:
+            ```python
+            idx = font.features.addFeature("liga", "sub f i by f_i;")
+            ```
+        """
         return self._font._backend.add_feature(str(tag), str(code), bool(automatic), index)
 
     def setFeature(
@@ -224,7 +287,8 @@ class _FeaturesProxy:
         """Reorder OpenType feature entries by index permutation."""
         self._font._backend.reorder_features([int(i) for i in indices])
 
-    def to_py(self) -> dict[str, Any]:
+    def to_py(self) -> dict[str, JsonValue]:
+        """Return the raw features dictionary."""
         return dict(self._font._summary()["features"])
 
     def __repr__(self) -> str:
@@ -233,7 +297,10 @@ class _FeaturesProxy:
     __str__ = __repr__
 
 
-class _TransformProxy:
+_FeaturesProxy = Features
+
+
+class ComponentTransform:
     """Live decomposed affine transform on a `Component`."""
 
     def __init__(self, font: Font, glyph_name: str, drawing_id: str, shape_index: int) -> None:
@@ -254,24 +321,44 @@ class _TransformProxy:
             self._glyph_name, self._drawing_id, self._shape_index, **kwargs
         )
 
-    translation = property(
-        lambda self: self._pair("translation", (0.0, 0.0)),
-        lambda self, v: self._set(translation=(float(v[0]), float(v[1]))),
-    )
-    scale = property(
-        lambda self: self._pair("scale", (1.0, 1.0)),
-        lambda self, v: self._set(scale=(float(v[0]), float(v[1]))),
-    )
-    rotation = property(
-        lambda self: float(self._data().get("rotation", 0.0)),
-        lambda self, v: self._set(rotation=float(v)),
-    )
-    skew = property(
-        lambda self: self._pair("skew", (0.0, 0.0)),
-        lambda self, v: self._set(skew=(float(v[0]), float(v[1]))),
-    )
+    @property
+    def translation(self) -> list[float]:
+        """`[tx, ty]` translation offset in font units."""
+        return self._pair("translation", (0.0, 0.0))
 
-    def as_dict(self) -> dict[str, Any]:
+    @translation.setter
+    def translation(self, value: Sequence[float]) -> None:
+        self._set(translation=(float(value[0]), float(value[1])))
+
+    @property
+    def scale(self) -> list[float]:
+        """`[sx, sy]` scale factors."""
+        return self._pair("scale", (1.0, 1.0))
+
+    @scale.setter
+    def scale(self, value: Sequence[float]) -> None:
+        self._set(scale=(float(value[0]), float(value[1])))
+
+    @property
+    def rotation(self) -> float:
+        """Rotation angle in radians."""
+        return float(self._data().get("rotation", 0.0))
+
+    @rotation.setter
+    def rotation(self, value: float) -> None:
+        self._set(rotation=float(value))
+
+    @property
+    def skew(self) -> list[float]:
+        """`[skewX, skewY]` skew angles in radians."""
+        return self._pair("skew", (0.0, 0.0))
+
+    @skew.setter
+    def skew(self, value: Sequence[float]) -> None:
+        self._set(skew=(float(value[0]), float(value[1])))
+
+    def as_dict(self) -> dict[str, list[float] | float]:
+        """Return the transform as a plain dictionary."""
         return {
             "translation": self.translation,
             "scale": self.scale,
@@ -285,6 +372,9 @@ class _TransformProxy:
         return repr(self.as_dict())
 
     __str__ = __repr__
+
+
+_TransformProxy = ComponentTransform
 
 
 class _ShapeProxy(_FontChild):
@@ -472,11 +562,12 @@ class Guide(_ModelBase):
         self._update(name=None if value is None else str(value))
 
     @property
-    def pos(self) -> dict[str, Any] | None:
+    def pos(self) -> GuidePosition | None:
+        """2D position and angle (`{"x": ..., "y": ..., "angle": ...}`)."""
         return self._live_data().get("pos")
 
     @pos.setter
-    def pos(self, value: dict[str, Any]) -> None:
+    def pos(self, value: GuidePosition) -> None:
         self._update(
             x=float(value["x"]) if "x" in value else None,
             y=float(value["y"]) if "y" in value else None,
@@ -484,11 +575,12 @@ class Guide(_ModelBase):
         )
 
     @property
-    def color(self) -> dict[str, Any] | None:
+    def color(self) -> GuideColor | None:
+        """Optional RGBA guide color (`{"r": 0..255, "g": 0..255, "b": 0..255, "a": 0..255}`)."""
         return self._live_data().get("color")
 
     @color.setter
-    def color(self, value: dict[str, Any] | None) -> None:
+    def color(self, value: GuideColor | None) -> None:
         self._update(color=value)
 
     def _identity_key(self) -> tuple[Any, ...]:
@@ -588,11 +680,17 @@ class Station(_FontChild):
 
     def addGuide(
         self,
-        pos: dict[str, Any],
+        pos: GuidePosition,
         name: str | None = None,
-        color: dict[str, Any] | None = None,
+        color: GuideColor | None = None,
     ) -> Guide:
-        """Add a new guide to this station."""
+        """Add a new guide to this station.
+
+        Example:
+            ```python
+            station.addGuide({"x": 0, "y": 500, "angle": 0}, name="x-height")
+            ```
+        """
         _ = color
         x = float(pos.get("x", 0.0))
         y = float(pos.get("y", 0.0))
@@ -625,11 +723,11 @@ class Station(_FontChild):
         """RTL kerning pairs keyed by `'first:second'` or `('first', 'second')`."""
         return self._kerning_proxy("kerning_rtl", self._font._backend.set_kerning_rtl_pair)
 
-    def reinterpolateDrawings(self) -> dict[str, Any]:
+    def reinterpolateDrawings(self) -> ReinterpolateStationResult:
         """Reinterpolate every non-background drawing belonging to this station from the remaining stations."""
         return self._font._backend.reinterpolate_station(self._id)
 
-    def delete(self) -> dict[str, Any]:
+    def delete(self) -> RemoveStationsResult:
         """Remove this station and its drawings from the parent font."""
         return self._font.removeStation(self._id)
 
@@ -747,21 +845,50 @@ class Node(_FontChild):
         """Return the owning `Path`."""
         return Path(self._font, self._glyph_name, self._drawing_id, self._shape_index)
 
-    id = _data_prop("id")
-    x = property(lambda self: float(self._data()["x"]), lambda self, v: self._set_pos(v, self.y))
-    y = property(lambda self: float(self._data()["y"]), lambda self, v: self._set_pos(self.x, v))
-    nodetype = property(
-        lambda self: str(self._data()["nodetype"]),
-        lambda self, v: self._font._backend.set_node_attributes(
-            self._glyph_name, self._drawing_id, self._shape_index, self._node_index, nodetype=str(v)
-        ),
-    )
-    smooth = property(
-        lambda self: bool(self._data().get("smooth", False)),
-        lambda self, v: self._font._backend.set_node_attributes(
-            self._glyph_name, self._drawing_id, self._shape_index, self._node_index, smooth=bool(v)
-        ),
-    )
+    @property
+    def id(self) -> str | None:
+        """Stable node identifier."""
+        return self._data().get("id")
+
+    @property
+    def x(self) -> float:
+        """Horizontal coordinate in font units."""
+        return float(self._data()["x"])
+
+    @x.setter
+    def x(self, value: float) -> None:
+        self._set_pos(value, self.y)
+
+    @property
+    def y(self) -> float:
+        """Vertical coordinate in font units."""
+        return float(self._data()["y"])
+
+    @y.setter
+    def y(self, value: float) -> None:
+        self._set_pos(self.x, value)
+
+    @property
+    def nodetype(self) -> NodeType:
+        """Babelfont node type (`'Move'`, `'Line'`, `'OffCurve'`, `'Curve'`, `'QCurve'`)."""
+        return self._data()["nodetype"]
+
+    @nodetype.setter
+    def nodetype(self, value: NodeType) -> None:
+        self._font._backend.set_node_attributes(
+            self._glyph_name, self._drawing_id, self._shape_index, self._node_index, nodetype=str(value)
+        )
+
+    @property
+    def smooth(self) -> bool:
+        """Whether this on-curve node has a smooth tangent connection."""
+        return bool(self._data().get("smooth", False))
+
+    @smooth.setter
+    def smooth(self, value: bool) -> None:
+        self._font._backend.set_node_attributes(
+            self._glyph_name, self._drawing_id, self._shape_index, self._node_index, smooth=bool(value)
+        )
 
     def _raw_pen_points(self) -> list[dict[str, Any]]:
         fs = self._data().get("format_specific") or {}
@@ -816,7 +943,7 @@ class Node(_FontChild):
 
     def addPenPoint(
         self,
-        options: dict[str, Any] | None = None,
+        options: PenPointOptions | None = None,
         *,
         t: float | None = None,
         width: float | None = None,
@@ -1032,10 +1159,31 @@ class PenPoint:
     def progOut(self, value: float | None) -> None:
         self._update(progOut=value)
 
-    def set(self, options: dict[str, Any] | None = None, **kwargs: Any) -> None:
+    def set(
+        self,
+        options: PenPointOptions | None = None,
+        *,
+        t: float | None = None,
+        width: float | None = None,
+        height: float | None = None,
+        angle: float | None = None,
+        position: float | None = None,
+        progIn: float | None = None,
+        progOut: float | None = None,
+    ) -> None:
         """Update multiple pen-point properties in one edit."""
-        merged = dict(options or {})
-        merged.update(kwargs)
+        merged: dict[str, Any] = dict(options or {})
+        for k, v in (
+            ("t", t),
+            ("width", width),
+            ("height", height),
+            ("angle", angle),
+            ("position", position),
+            ("progIn", progIn),
+            ("progOut", progOut),
+        ):
+            if v is not None:
+                merged[k] = v
         self._update(**merged)
 
     def remove(self) -> None:
@@ -1233,13 +1381,40 @@ class PathStroke:
     def join(self, value: str | int) -> None:
         self._apply({"lineJoin": _join_name_to_code(value)})
 
-    def set(self, options: dict[str, Any] | None = None, **kwargs: Any) -> None:
-        """Update multiple stroke properties in a single edit."""
-        if options is None and not kwargs:
+    def set(
+        self,
+        options: PathStrokeOptions | None = None,
+        *,
+        width: float | None = None,
+        height: float | None = None,
+        position: float | None = None,
+        capStart: StrokeCapStyle | int | None = None,
+        capEnd: StrokeCapStyle | int | None = None,
+        join: StrokeJoinStyle | int | None = None,
+    ) -> None:
+        """Update multiple stroke properties in a single edit.
+
+        Example:
+            ```python
+            path.stroke.set(width=40, capStart="round", capEnd="round", join="round")
+            ```
+        """
+        kw: dict[str, Any] = {}
+        for k, v in (
+            ("width", width),
+            ("height", height),
+            ("position", position),
+            ("capStart", capStart),
+            ("capEnd", capEnd),
+            ("join", join),
+        ):
+            if v is not None:
+                kw[k] = v
+        if options is None and not kw:
             self._apply(None)
             return
-        merged = dict(options or {})
-        merged.update(kwargs)
+        merged: dict[str, Any] = dict(options or {})
+        merged.update(kw)
         self._apply(_stroke_options_to_patch(merged))
 
     def clear(self) -> None:
@@ -1347,12 +1522,16 @@ def _affine_rotate(degrees: float, origin: tuple[float, float]) -> tuple[float, 
 class Path(_ShapeProxy):
     """Path (contour) in a `Drawing`."""
 
-    closed = property(
-        lambda self: bool(self._data().get("closed", True)),
-        lambda self, v: self._font._backend.set_path_closed(
-            self._glyph_name, self._drawing_id, self._shape_index, bool(v)
-        ),
-    )
+    @property
+    def closed(self) -> bool:
+        """Whether the contour is closed (`True`) or open (`False`)."""
+        return bool(self._data().get("closed", True))
+
+    @closed.setter
+    def closed(self, value: bool) -> None:
+        self._font._backend.set_path_closed(
+            self._glyph_name, self._drawing_id, self._shape_index, bool(value)
+        )
 
     def reverse(self) -> None:
         """Reverse the contour direction of this path."""
@@ -1501,36 +1680,52 @@ class Component(_ShapeProxy):
         """Return the wrapping `Shape`."""
         return Shape(self._font, self._glyph_name, self._drawing_id, self._shape_index)
 
-    reference = property(
-        lambda self: str(self._data()["reference"]),
-        lambda self, v: self._font._backend.set_component_reference(
-            self._glyph_name, self._drawing_id, self._shape_index, str(v)
-        ),
-    )
-    transform = property(
-        lambda self: _TransformProxy(self._font, self._glyph_name, self._drawing_id, self._shape_index)
-    )
-    automaticAlignment = property(
-        lambda self: bool(
+    @property
+    def reference(self) -> str:
+        """Name of the referenced glyph."""
+        return str(self._data()["reference"])
+
+    @reference.setter
+    def reference(self, value: str) -> None:
+        self._font._backend.set_component_reference(
+            self._glyph_name, self._drawing_id, self._shape_index, str(value)
+        )
+
+    @property
+    def transform(self) -> ComponentTransform:
+        """Live decomposed affine transform (`translation`, `scale`, `rotation`, `skew`)."""
+        return ComponentTransform(self._font, self._glyph_name, self._drawing_id, self._shape_index)
+
+    @property
+    def automaticAlignment(self) -> bool:
+        """Whether this component participates in automatic composite alignment."""
+        return bool(
             self._font._backend.get_component_automatic_alignment(
                 self._glyph_name, self._drawing_id, self._shape_index
             )
-        ),
-        lambda self, v: self._font._backend.set_component_automatic_alignment(
-            self._glyph_name, self._drawing_id, self._shape_index, bool(v)
-        ),
-    )
-    anchor = property(
-        lambda self: (self._data().get("format_specific") or {}).get(
+        )
+
+    @automaticAlignment.setter
+    def automaticAlignment(self, value: bool) -> None:
+        self._font._backend.set_component_automatic_alignment(
+            self._glyph_name, self._drawing_id, self._shape_index, bool(value)
+        )
+
+    @property
+    def anchor(self) -> str | None:
+        """Optional target anchor override for automatic component attachment."""
+        return (self._data().get("format_specific") or {}).get(
             "com.schriftgestalt.Glyphs.componentAnchor"
-        ),
-        lambda self, v: self._font._backend.set_component_anchor(
+        )
+
+    @anchor.setter
+    def anchor(self, value: str | None) -> None:
+        self._font._backend.set_component_anchor(
             self._glyph_name,
             self._drawing_id,
             self._shape_index,
-            None if v is None else str(v),
-        ),
-    )
+            None if value is None else str(value),
+        )
 
     def decompose(self) -> int | None:
         """Replace this component with transformed copies of its referenced paths."""
@@ -1613,10 +1808,37 @@ class Anchor(_FontChild):
         """Return the owning `Drawing`."""
         return Drawing(self._font, self._glyph_name, self._drawing_id)
 
-    id = _data_prop("id")
-    name = property(lambda self: str(self._data().get("name", "")), lambda self, v: self._update(name=str(v)))
-    x = property(lambda self: float(self._data()["x"]), lambda self, v: self._update(x=float(v)))
-    y = property(lambda self: float(self._data()["y"]), lambda self, v: self._update(y=float(v)))
+    @property
+    def id(self) -> str | None:
+        """Stable anchor identifier."""
+        return self._data().get("id")
+
+    @property
+    def name(self) -> str:
+        """Anchor name (e.g. `'top'`, `'_top'`)."""
+        return str(self._data().get("name", ""))
+
+    @name.setter
+    def name(self, value: str) -> None:
+        self._update(name=str(value))
+
+    @property
+    def x(self) -> float:
+        """Horizontal coordinate in font units."""
+        return float(self._data()["x"])
+
+    @x.setter
+    def x(self, value: float) -> None:
+        self._update(x=float(value))
+
+    @property
+    def y(self) -> float:
+        """Vertical coordinate in font units."""
+        return float(self._data()["y"])
+
+    @y.setter
+    def y(self, value: float) -> None:
+        self._update(y=float(value))
 
     def _identity_key(self) -> tuple[Any, ...]:
         return (self._font._backend.identity, self._glyph_name, self._drawing_id, self._anchor_index)
@@ -1646,60 +1868,105 @@ class Drawing(_FontChild):
     def id(self) -> str:
         return self._id
 
-    name = property(
-        lambda self: self._data().get("name"),
-        lambda self, v: self._font._backend.set_drawing_name(
-            self._glyph_name, self._id, None if v is None else str(v)
-        ),
-    )
-    is_background = _data_prop("is_background", bool, False)
-    background_drawing_id = _data_prop("background_layer_id")
-    station = _dict_prop("master")
+    @property
+    def name(self) -> str | None:
+        """Explicit drawing name (if set)."""
+        return self._data().get("name")
+
+    @name.setter
+    def name(self, value: str | None) -> None:
+        self._font._backend.set_drawing_name(
+            self._glyph_name, self._id, None if value is None else str(value)
+        )
+
+    @property
+    def is_background(self) -> bool:
+        """Whether this drawing is a background reference drawing."""
+        return bool(self._data().get("is_background", False))
+
+    @property
+    def background_drawing_id(self) -> str | None:
+        """ID of the paired background drawing, if any."""
+        return self._data().get("background_layer_id")
+
+    @property
+    def station(self) -> StationRef:
+        """Babelfont station binding (`DefaultForMaster`, `AssociatedWithMaster`, or `FreeFloating`)."""
+        return _AttrDictProxy(read_fn=lambda: self._data().get("master") or {})  # type: ignore[return-value]
 
     def _set_location_coord(self, tag: str, coord: float) -> None:
         cur = dict(self._data().get("location") or {})
         cur[tag] = float(coord)
         self.location = cur
 
-    location = property(
-        lambda self: _AttrDictProxy(
+    @property
+    def location(self) -> _AttrDictProxy:
+        """Designspace coordinates of this drawing (for free drawings)."""
+        return _AttrDictProxy(
             read_fn=lambda: self._data().get("location") or {},
             write_fn=self._set_location_coord,
-        ),
-        lambda self, v: self._font._backend.set_drawing_location(
-            self._glyph_name, self._id, [(str(k), float(val)) for k, val in v.items()]
-        ),
-    )
-    width = property(
-        lambda self: float(self._data()["width"]),
-        lambda self, v: self._font._backend.set_drawing_width(self._glyph_name, self._id, float(v)),
-    )
-    lsb = property(
-        lambda self: float(self._font._backend.drawing_lsb(self._glyph_name, self._id)),
-        lambda self, v: self._font._backend.set_drawing_lsb(self._glyph_name, self._id, float(v)),
-    )
-    rsb = property(
-        lambda self: float(self._font._backend.drawing_rsb(self._glyph_name, self._id)),
-        lambda self, v: self._font._backend.set_drawing_rsb(self._glyph_name, self._id, float(v)),
-    )
-    leftMetricsKey = property(
-        lambda self: (self._data().get("format_specific") or {}).get(
-            "com.schriftgestalt.Glyphs.metricLeft"
-        ),
-        lambda self, v: self._font._backend.set_drawing_metrics_key(
-            self._glyph_name, self._id, True, None if v is None else str(v)
-        ),
-    )
-    rightMetricsKey = property(
-        lambda self: (self._data().get("format_specific") or {}).get(
-            "com.schriftgestalt.Glyphs.metricRight"
-        ),
-        lambda self, v: self._font._backend.set_drawing_metrics_key(
-            self._glyph_name, self._id, False, None if v is None else str(v)
-        ),
-    )
+        )
 
-    def resolveMetricsKey(self, side: Literal["left", "right"] = "left") -> float | None:
+    @location.setter
+    def location(self, value: dict[str, float]) -> None:
+        self._font._backend.set_drawing_location(
+            self._glyph_name, self._id, [(str(k), float(val)) for k, val in value.items()]
+        )
+
+    @property
+    def width(self) -> float:
+        """Advance width in font units."""
+        return float(self._data()["width"])
+
+    @width.setter
+    def width(self, value: float) -> None:
+        self._font._backend.set_drawing_width(self._glyph_name, self._id, float(value))
+
+    @property
+    def lsb(self) -> float:
+        """Left sidebearing in font units."""
+        return float(self._font._backend.drawing_lsb(self._glyph_name, self._id))
+
+    @lsb.setter
+    def lsb(self, value: float) -> None:
+        self._font._backend.set_drawing_lsb(self._glyph_name, self._id, float(value))
+
+    @property
+    def rsb(self) -> float:
+        """Right sidebearing in font units."""
+        return float(self._font._backend.drawing_rsb(self._glyph_name, self._id))
+
+    @rsb.setter
+    def rsb(self, value: float) -> None:
+        self._font._backend.set_drawing_rsb(self._glyph_name, self._id, float(value))
+
+    @property
+    def leftMetricsKey(self) -> str | None:
+        """Drawing-level left sidebearing metrics key (e.g. `'==H'`, `'==+10'`)."""
+        return (self._data().get("format_specific") or {}).get(
+            "com.schriftgestalt.Glyphs.metricLeft"
+        )
+
+    @leftMetricsKey.setter
+    def leftMetricsKey(self, value: str | None) -> None:
+        self._font._backend.set_drawing_metrics_key(
+            self._glyph_name, self._id, True, None if value is None else str(value)
+        )
+
+    @property
+    def rightMetricsKey(self) -> str | None:
+        """Drawing-level right sidebearing metrics key (e.g. `'==H'`, `'==-10'`)."""
+        return (self._data().get("format_specific") or {}).get(
+            "com.schriftgestalt.Glyphs.metricRight"
+        )
+
+    @rightMetricsKey.setter
+    def rightMetricsKey(self, value: str | None) -> None:
+        self._font._backend.set_drawing_metrics_key(
+            self._glyph_name, self._id, False, None if value is None else str(value)
+        )
+
+    def resolveMetricsKey(self, side: MetricsSide = "left") -> float | None:
         """Resolve the effective metrics key (`=H`, `==+10`, etc.) for this drawing on `side`."""
         return self._font._backend.resolve_drawing_metrics_key(
             self._glyph_name, self._id, side == "left"
@@ -1779,8 +2046,8 @@ class Drawing(_FontChild):
         """Reinterpolate this drawing from the glyph’s sibling station drawings."""
         self._font._backend.reinterpolate_drawing(self._glyph_name, self._id)
 
-    def getBoundingBox(self, include_anchors: bool = False) -> dict[str, float] | None:
-        """Return the canonical bounding box dict or ``None`` for an empty drawing."""
+    def getBoundingBox(self, include_anchors: bool = False) -> BoundingBox | None:
+        """Return the canonical bounding box dict or `None` for an empty drawing."""
         bounds = self._font._backend.drawing_bounds(
             self._glyph_name, self._id, bool(include_anchors)
         )
@@ -1860,11 +2127,17 @@ class Drawing(_FontChild):
 
     def addGuide(
         self,
-        pos: dict[str, Any],
+        pos: GuidePosition,
         name: str | None = None,
-        color: dict[str, Any] | None = None,
+        color: GuideColor | None = None,
     ) -> Guide:
-        """Add a new guide to this drawing."""
+        """Add a new guide to this drawing.
+
+        Example:
+            ```python
+            drawing.addGuide({"x": 100, "y": 0, "angle": 90}, name="left-stem")
+            ```
+        """
         _ = color
         x = float(pos.get("x", 0.0))
         y = float(pos.get("y", 0.0))
@@ -1908,11 +2181,11 @@ class Drawing(_FontChild):
         """Remove an anchor at the specified index."""
         self._font._backend.remove_anchor(self._glyph_name, self._id, int(index))
 
-    def toJSON(self) -> dict[str, Any]:
+    def toJSON(self) -> DrawingJSON:
         """Return the resting Babelfont JSON dict for this drawing."""
         return self._data()
 
-    def toCompileJSON(self) -> dict[str, Any]:
+    def toCompileJSON(self) -> DrawingJSON:
         """Return the compile-facing Babelfont JSON dict for this drawing."""
         return self._font._backend.to_compile_drawing_json(self._glyph_name, self._id)
 
@@ -1964,8 +2237,14 @@ class FeatureVariationGlyph(_ModelBase):
         """Return the owning `Glyph`."""
         return self._glyph
 
-    def setAxisRules(self, axis_rules: list[dict[str, Any]]) -> FeatureVariationGlyph:
-        """Replace the shared feature-variation axis rules on every drawing in this family."""
+    def setAxisRules(self, axis_rules: list[AxisRule]) -> FeatureVariationGlyph:
+        """Replace the shared feature-variation axis rules on every drawing in this family.
+
+        Example:
+            ```python
+            fv.setAxisRules([{"min": 600.0, "max": 900.0}])
+            ```
+        """
         new_id = self._glyph._font._backend.set_feature_variation_axis_rules(
             self._glyph.name, self.id, axis_rules
         )
@@ -2030,34 +2309,59 @@ class Glyph(_FontChild):
 
     @property
     def name(self) -> str:
+        """Unique glyph name."""
         return self._name
 
-    category = property(
-        lambda self: self._data().get("category", "Base"),
-        lambda self, v: self._font._backend.set_glyph_metadata(self._name, category=str(v)),
-    )
-    exported = property(
-        lambda self: bool(self._data().get("exported", True)),
-        lambda self, v: self._font._backend.set_glyph_metadata(self._name, exported=bool(v)),
-    )
-    production_name = property(
-        lambda self: self._data().get("production_name"),
-        lambda self, v: self._font._backend.set_glyph_metadata(
-            self._name, production_name=None if v is None else str(v)
-        ),
-    )
-    leftMetricsKey = property(
-        lambda self: (self._data().get("format_specific") or {}).get("metric_left"),
-        lambda self, v: self._font._backend.set_glyph_metrics_key(
-            self._name, True, None if v is None else str(v)
-        ),
-    )
-    rightMetricsKey = property(
-        lambda self: (self._data().get("format_specific") or {}).get("metric_right"),
-        lambda self, v: self._font._backend.set_glyph_metrics_key(
-            self._name, False, None if v is None else str(v)
-        ),
-    )
+    @property
+    def category(self) -> GlyphCategory | str:
+        """Glyph category (`'Base'`, `'Mark'`, `'Ligature'`, `'Unknown'`, or custom string)."""
+        return self._data().get("category", "Base")
+
+    @category.setter
+    def category(self, value: GlyphCategory | str) -> None:
+        self._font._backend.set_glyph_metadata(self._name, category=str(value))
+
+    @property
+    def exported(self) -> bool:
+        """Whether this glyph is included in compiled binary fonts."""
+        return bool(self._data().get("exported", True))
+
+    @exported.setter
+    def exported(self, value: bool) -> None:
+        self._font._backend.set_glyph_metadata(self._name, exported=bool(value))
+
+    @property
+    def production_name(self) -> str | None:
+        """Optional production glyph name used on binary export."""
+        return self._data().get("production_name")
+
+    @production_name.setter
+    def production_name(self, value: str | None) -> None:
+        self._font._backend.set_glyph_metadata(
+            self._name, production_name=None if value is None else str(value)
+        )
+
+    @property
+    def leftMetricsKey(self) -> str | None:
+        """Glyph-level left sidebearing metrics key (e.g. `'=H'`, `'=a+10'`)."""
+        return (self._data().get("format_specific") or {}).get("metric_left")
+
+    @leftMetricsKey.setter
+    def leftMetricsKey(self, value: str | None) -> None:
+        self._font._backend.set_glyph_metrics_key(
+            self._name, True, None if value is None else str(value)
+        )
+
+    @property
+    def rightMetricsKey(self) -> str | None:
+        """Glyph-level right sidebearing metrics key (e.g. `'=H'`, `'=a-10'`)."""
+        return (self._data().get("format_specific") or {}).get("metric_right")
+
+    @rightMetricsKey.setter
+    def rightMetricsKey(self, value: str | None) -> None:
+        self._font._backend.set_glyph_metrics_key(
+            self._name, False, None if value is None else str(value)
+        )
 
     @property
     def isCompatible(self) -> bool:
@@ -2066,7 +2370,7 @@ class Glyph(_FontChild):
         return bool(res.get("compatible", True))
 
     @property
-    def glyphData(self) -> dict[str, Any] | None:
+    def glyphData(self) -> GlyphDataRecord | None:
         """Unicode and naming metadata for this glyph (lazy-loaded from bundled glyph data)."""
         try:
             return self._font._backend.ext_getattr(self, "glyphData")
@@ -2077,13 +2381,13 @@ class Glyph(_FontChild):
         return resolve_glyph_data(self._font, self._name, list(self.codepoints))
 
     @property
-    def qa(self) -> list[dict[str, Any]]:
+    def qa(self) -> list[QaMessage]:
         """Read-only quality-assurance messages for this glyph."""
         try:
             return list(self._font._backend.ext_getattr(self, "qa"))
         except AttributeError:
             pass
-        messages: list[dict[str, Any]] = []
+        messages: list[QaMessage] = []
         if not self.isCompatible:
             messages.append(
                 {
@@ -2114,8 +2418,14 @@ class Glyph(_FontChild):
         except AttributeError:
             return len(self.qa) > 0
 
-    def interpolate(self, location: dict[str, float]) -> dict[str, Any]:
-        """Interpolate this glyph at a designspace `location` and return the resulting drawing JSON."""
+    def interpolate(self, location: dict[str, float]) -> DrawingJSON:
+        """Interpolate this glyph at a designspace `location` and return the resulting drawing JSON.
+
+        Example:
+            ```python
+            mid = glyph.interpolate({"wght": 550.0})
+            ```
+        """
         return self._font._backend.interpolate_glyph_drawing(
             self._name, [(str(k), float(v)) for k, v in location.items()]
         )
@@ -2192,10 +2502,17 @@ class Glyph(_FontChild):
     def addDrawing(
         self,
         width: float,
-        station: dict[str, Any] | None = None,
+        station: StationRef | None = None,
         requestedDrawingId: str | None = None,
     ) -> Drawing:
-        """Add a new drawing to the glyph."""
+        """Add a new drawing to the glyph.
+
+        Example:
+            ```python
+            free = glyph.addDrawing(500, {"type": "FreeFloating"})
+            free.location = {"wght": 550}
+            ```
+        """
         st = station or {"type": "FreeFloating"}
         did = self._font._backend.add_drawing(
             self._name, float(width), str(st.get("type", "FreeFloating")), st.get("master"), requestedDrawingId
@@ -2211,12 +2528,18 @@ class Glyph(_FontChild):
         """Remove a drawing by its ID."""
         self._font._backend.remove_drawing_by_id(self._name, drawing_id)
 
-    def calculateOutlineCompatibility(self) -> dict[str, Any]:
+    def calculateOutlineCompatibility(self) -> OutlineCompatibilityReport:
         """Compare outline structure compatibility across main drawings of this glyph."""
         return self._font._backend.calculate_outline_compatibility(self._name)
 
-    def addFeatureVariation(self, axis_rules: list[dict[str, Any]]) -> FeatureVariationGlyph:
-        """Create a feature-variation drawing family for this glyph."""
+    def addFeatureVariation(self, axis_rules: list[AxisRule]) -> FeatureVariationGlyph:
+        """Create a feature-variation drawing family for this glyph.
+
+        Example:
+            ```python
+            fv = glyph.addFeatureVariation([{"min": 600.0}])
+            ```
+        """
         fid = self._font._backend.add_feature_variation(self._name, axis_rules)
         return FeatureVariationGlyph(self, fid)
 
@@ -2224,7 +2547,9 @@ class Glyph(_FontChild):
         """Delete every drawing belonging to a feature-variation family."""
         self._font._backend.remove_feature_variation(self._name, fv if isinstance(fv, str) else fv.id)
 
-    def getFeatureVariationDrawingEntries(self, family_id: str | None = None) -> list[dict[str, Any]]:
+    def getFeatureVariationDrawingEntries(
+        self, family_id: str | None = None
+    ) -> list[FeatureVariationDrawingEntry]:
         """List raw feature-variation drawing entries on this glyph."""
         entries = []
         for d in self._data().get("layers") or []:
@@ -2371,7 +2696,7 @@ class Font(_ModelBase):
         api_url: str | None = None,
         read_only: bool = False,
         sync: Literal["manual", "auto"] = "manual",
-        progress: Any = True,
+        progress: ProgressCallback = True,
     ) -> Font:
         """Open a Counterpunch Cloud room by asset/room ID."""
         if sync not in ("manual", "auto"):
@@ -2411,7 +2736,7 @@ class Font(_ModelBase):
         token: str | None = None,
         api_url: str | None = None,
         attach: bool = True,
-        progress: Any = True,
+        progress: ProgressCallback = True,
     ) -> str:
         """Seed this font to Counterpunch Cloud as a new asset and return its asset ID."""
         from counterpunch import _core
@@ -2526,7 +2851,7 @@ class Font(_ModelBase):
             core.apply_cloud_remote_updates(self._handle, updates)
         return sorted(fetched_sids)
 
-    def push(self) -> dict[str, Any]:
+    def push(self) -> PushResult:
         """Push dirty local shards to the connected Counterpunch Cloud room."""
         import inspect
         from counterpunch import _core
@@ -2565,13 +2890,13 @@ class Font(_ModelBase):
         """Create an isolated O(1) copy-on-write clone of this font."""
         return Font(self._backend.copy_font(automatics))
 
-    def apply_delta(self, source: Font) -> dict[str, Any]:
+    def apply_delta(self, source: Font) -> DirtyReport:
         """Promote edits from a `copy()` branch back onto this font atomically."""
         from counterpunch import _core
 
         return json.loads(_core.apply_delta(self._handle, source._handle))
 
-    def dirty_report(self) -> dict[str, Any]:
+    def dirty_report(self) -> DirtyReport:
         """Return a summary of glyphs and metadata modified in this session."""
         from counterpunch import _core
 
@@ -2593,7 +2918,7 @@ class Font(_ModelBase):
         except Exception:
             pass
 
-    def save(self, path: str | FsPath | None = None) -> dict[str, Any] | None:
+    def save(self, path: str | FsPath | None = None) -> SparseSavePlan | None:
         """Save the font (in-place sparse save when `path` is omitted)."""
         from counterpunch import _core
 
@@ -2617,7 +2942,7 @@ class Font(_ModelBase):
         skip_features: bool = False,
         produce_varc_table: bool = False,
         feature_overlay: str | None = None,
-        compile_filters: Iterable[Any] | None = None,
+        compile_filters: Iterable[CompileFilterSpec] | None = None,
     ) -> bytes:
         """Compile this font to binary TTF bytes via `fontc`."""
         subset_list = list(subset) if subset is not None else None
@@ -2673,22 +2998,42 @@ class Font(_ModelBase):
     def _drawing_json(self, glyph_name: str, drawing_id: str) -> dict[str, Any]:
         return self._backend.drawing_json(glyph_name, drawing_id)
 
-    upm = property(
-        lambda self: int(self._summary()["upm"]),
-        lambda self, v: self._backend.set_upm(int(v)),
-    )
-    version = property(
-        lambda self: tuple(self._summary().get("version") or (1, 0)),
-        lambda self, v: self._backend.set_version(int(v[0]), int(v[1])),
-    )
-    note = property(
-        lambda self: self._summary().get("note"),
-        lambda self, v: self._backend.set_note(None if v is None else str(v)),
-    )
-    date = property(
-        lambda self: self._summary().get("date"),
-        lambda self, v: self._backend.set_date(str(v)),
-    )
+    @property
+    def upm(self) -> int:
+        """Units per em (e.g. `1000` or `2048`)."""
+        return int(self._summary()["upm"])
+
+    @upm.setter
+    def upm(self, value: int) -> None:
+        self._backend.set_upm(int(value))
+
+    @property
+    def version(self) -> tuple[int, int]:
+        """Font version as `(major, minor)`."""
+        v = self._summary().get("version") or (1, 0)
+        return (int(v[0]), int(v[1]))
+
+    @version.setter
+    def version(self, value: tuple[int, int]) -> None:
+        self._backend.set_version(int(value[0]), int(value[1]))
+
+    @property
+    def note(self) -> str | None:
+        """Optional free-form font note."""
+        return self._summary().get("note")
+
+    @note.setter
+    def note(self, value: str | None) -> None:
+        self._backend.set_note(None if value is None else str(value))
+
+    @property
+    def date(self) -> str | None:
+        """Font creation date as an ISO-8601 / RFC 3339 timestamp string."""
+        return self._summary().get("date")
+
+    @date.setter
+    def date(self, value: str) -> None:
+        self._backend.set_date(str(value))
 
     @property
     def custom_ot_values(self) -> _AttrDictProxy:
@@ -2698,28 +3043,56 @@ class Font(_ModelBase):
             write_fn=lambda k, v: self._backend.set_custom_ot_value(str(k), v),
             delete_fn=lambda k: self._backend.set_custom_ot_value(str(k), None),
         )
-    names = property(lambda self: _FontNamesProxy(self))
-    features = property(lambda self: _FeaturesProxy(self))
-    axes = property(
-        lambda self: _ReadOnlySequence([
+
+    @property
+    def names(self) -> FontNames:
+        """Live view over OpenType name table fields (`font.names.family_name['dflt']`)."""
+        return FontNames(self)
+
+    @property
+    def features(self) -> Features:
+        """Live view and editor over OpenType `classes`, `prefixes`, and `features`."""
+        return Features(self)
+
+    @property
+    def axes(self) -> Sequence[Axis]:
+        """Ordered variation axes in the font."""
+        return _ReadOnlySequence([
             Axis(self, str(ax.get("tag") or ax.get("id"))) for ax in self._summary()["axes"]
         ])
-    )
-    stations = property(
-        lambda self: _ReadOnlySequence([Station(self, str(st["id"])) for st in self._summary()["stations"]])
-    )
-    instances = property(
-        lambda self: _ReadOnlySequence([Instance(self, str(inst["id"])) for inst in self._summary()["instances"]])
-    )
-    glyphs = property(lambda self: _GlyphCollection(self))
-    first_kern_groups = property(
-        lambda self: dict(self._summary()["first_kern_groups"]),
-        lambda self, v: self._backend.set_kern_groups(True, v),
-    )
-    second_kern_groups = property(
-        lambda self: dict(self._summary()["second_kern_groups"]),
-        lambda self, v: self._backend.set_kern_groups(False, v),
-    )
+
+    @property
+    def stations(self) -> Sequence[Station]:
+        """Ordered stations (designspace masters) in the font."""
+        return _ReadOnlySequence([Station(self, str(st["id"])) for st in self._summary()["stations"]])
+
+    @property
+    def instances(self) -> Sequence[Instance]:
+        """Ordered named instances in the font."""
+        return _ReadOnlySequence([Instance(self, str(inst["id"])) for inst in self._summary()["instances"]])
+
+    @property
+    def glyphs(self) -> _GlyphCollection:
+        """Live glyph collection supporting index and name lookup (`font.glyphs['a']`)."""
+        return _GlyphCollection(self)
+
+    @property
+    def first_kern_groups(self) -> dict[str, list[str]]:
+        """First-side (left in LTR, right in RTL) kerning groups mapping group name to glyph names."""
+        return dict(self._summary()["first_kern_groups"])
+
+    @first_kern_groups.setter
+    def first_kern_groups(self, value: dict[str, list[str]]) -> None:
+        self._backend.set_kern_groups(True, value)
+
+    @property
+    def second_kern_groups(self) -> dict[str, list[str]]:
+        """Second-side (right in LTR, left in RTL) kerning groups mapping group name to glyph names."""
+        return dict(self._summary()["second_kern_groups"])
+
+    @second_kern_groups.setter
+    def second_kern_groups(self, value: dict[str, list[str]]) -> None:
+        self._backend.set_kern_groups(False, value)
 
     # ── Lookup methods (`find*`) ─────────────────────────────────────────────
 
@@ -2811,11 +3184,11 @@ class Font(_ModelBase):
         res = self._backend.add_station(request)
         return Station(self, str(res["stationId"]))
 
-    def removeStations(self, station_ids: Iterable[str]) -> dict[str, Any]:
+    def removeStations(self, station_ids: Iterable[str]) -> RemoveStationsResult:
         """Remove one or more stations, restoring former free drawings and relinking/removing backgrounds."""
         return self._backend.remove_stations([str(sid) for sid in station_ids])
 
-    def removeStation(self, station_id: str) -> dict[str, Any]:
+    def removeStation(self, station_id: str) -> RemoveStationsResult:
         """Remove a single station by ID."""
         return self.removeStations([station_id])
 
@@ -2867,12 +3240,18 @@ class Font(_ModelBase):
         max: float | None = None,
         map: list[tuple[float, float]] | None = None,
         existing_value: float = 0.0,
-        copies: list[dict[str, Any]] | None = None,
+        copies: list[AxisStationCopy] | None = None,
         copy_kerning: bool = True,
         copy_free_drawings: bool = True,
         copy_instances: bool = False,
     ) -> Axis:
-        """Add an axis (and optionally copy existing stations, drawings, and instances) in pure Rust."""
+        """Add an axis (and optionally copy existing stations, drawings, and instances) in pure Rust.
+
+        Example:
+            ```python
+            axis = font.addAxis("wght", "Weight", min=400, default=400, max=700, existing_value=400)
+            ```
+        """
         request: dict[str, Any] = {
             "tag": str(tag),
             "existingValue": float(existing_value),
@@ -2914,7 +3293,7 @@ class Font(_ModelBase):
         )
         self._backend.rename_glyphs(pairs)
 
-    def preflightDeleteGlyphs(self, names: Iterable[str]) -> dict[str, Any]:
+    def preflightDeleteGlyphs(self, names: Iterable[str]) -> DeleteGlyphsPreflight:
         """Count cleanup hits for a proposed glyph deletion."""
         return self._backend.preflight_delete_glyphs([str(n) for n in names])
 
@@ -2930,11 +3309,11 @@ class Font(_ModelBase):
         """Return all glyphs that transitively depend on any glyph in `seeds`."""
         return self._backend.collect_component_dependent_glyphs([str(s) for s in seeds])
 
-    def preflightManualComponentConversion(self) -> dict[str, Any]:
+    def preflightManualComponentConversion(self) -> ManualConversionPreflight:
         """Preflight which manual composites can be converted to automatic alignment."""
         return self._backend.preflight_manual_component_conversion()
 
-    def convertMatchingManualComponentsToAutomatic(self) -> dict[str, Any]:
+    def convertMatchingManualComponentsToAutomatic(self) -> ManualConversionPreflight:
         """Convert eligible manual composites to automatic alignment."""
         return self._backend.convert_matching_manual_components_to_automatic()
 
@@ -2944,13 +3323,13 @@ class Font(_ModelBase):
         rename_glyphs: bool = True,
         automatic_components: bool = True,
         automatic_kerning_groups: bool = True,
-        kerning_groups_mode: Literal["fill-missing", "replace-all"] = "fill-missing",
+        kerning_groups_mode: KerningGroupAutoMode = "fill-missing",
         automatic_features: bool = True,
         codepoint_names: dict[int, str] | None = None,
         extra_renames: dict[str, str] | None = None,
         kerning_skill_hints: dict[str, dict[str, str]] | None = None,
-        generated_features: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
+        generated_features: list[GeneratedFeatureSpec] | None = None,
+    ) -> ConvertToCounterpunchResult:
         """Run Convert to Counterpunch in pure Rust (glyph renames, automatic
         components, automatic kerning groups with `kerning_groups_mode` set to
         `'fill-missing'` or `'replace-all'`, and automatic OpenType features)."""
@@ -2998,34 +3377,38 @@ class Font(_ModelBase):
         """Enable or disable Counterpunch-managed kerning groups on this font."""
         self._backend.set_counterpunch_manages_kerning_groups(bool(enabled))
 
-    def renameKerningGroup(self, pair_side: str, old_name: str, new_name: str) -> dict[str, Any]:
+    def renameKerningGroup(
+        self, pair_side: KerningPairSide, old_name: str, new_name: str
+    ) -> KerningGroupRenameResult:
         """Rename a kerning group (`'first'` or `'second'`) and update all referencing pairs."""
         return self._backend.rename_kerning_group(pair_side == "first", str(old_name), str(new_name))
 
-    def mergeKerningGroups(self, pair_side: str, source_name: str, target_name: str) -> dict[str, Any]:
+    def mergeKerningGroups(
+        self, pair_side: KerningPairSide, source_name: str, target_name: str
+    ) -> KerningGroupMergeResult:
         """Merge `source_name` kerning group into `target_name` and migrate non-conflicting pairs."""
         return self._backend.merge_kerning_groups(pair_side == "first", str(source_name), str(target_name))
 
-    def deleteKerningGroup(self, pair_side: str, group_name: str) -> int:
+    def deleteKerningGroup(self, pair_side: KerningPairSide, group_name: str) -> int:
         """Delete a kerning group (`'first'` or `'second'`) and remove all referencing pairs across all stations."""
         return self._backend.delete_kerning_group(pair_side == "first", str(group_name))
 
     def planAutomaticKerningGroups(
         self,
         *,
-        mode: Literal["fill-missing", "replace-all"] = "fill-missing",
+        mode: KerningGroupAutoMode = "fill-missing",
         hints: dict[str, dict[str, str]] | None = None,
-    ) -> dict[str, Any]:
+    ) -> KerningGroupPlan:
         """Preflight automatic kerning group assignments across the font."""
         return self._backend.plan_automatic_kerning_groups(str(mode), hints)
 
     def applyAutomaticKerningGroups(
         self,
         *,
-        mode: Literal["fill-missing", "replace-all"] = "fill-missing",
+        mode: KerningGroupAutoMode = "fill-missing",
         hints: dict[str, dict[str, str]] | None = None,
         enable_managed: bool = True,
-    ) -> dict[str, Any]:
+    ) -> KerningGroupPlan:
         """Assign automatic kerning groups across the font."""
         return self._backend.apply_automatic_kerning_groups(
             str(mode), hints, bool(enable_managed)
@@ -3048,13 +3431,13 @@ class Font(_ModelBase):
         """Return names of all glyphs with wrong contour winding direction."""
         return self._backend.wrong_contour_direction_glyph_names()
 
-    def qaIssues(self) -> dict[str, list[dict[str, Any]]]:
+    def qaIssues(self) -> dict[str, list[QaMessage]]:
         """Return a mapping of glyph names to their QA warning messages."""
-        issues: dict[str, list[dict[str, Any]]] = {}
+        issues: dict[str, list[QaMessage]] = {}
         incompatible = set(self.incompatibleGlyphs())
         wrong_dir = set(self.wrongContourDirectionGlyphs())
         for name in sorted(incompatible | wrong_dir):
-            msgs: list[dict[str, Any]] = []
+            msgs: list[QaMessage] = []
             if name in incompatible:
                 msgs.append(
                     {
@@ -3078,19 +3461,19 @@ class Font(_ModelBase):
             issues[name] = msgs
         return issues
 
-    def planKerningPairCleanup(self) -> dict[str, Any]:
+    def planKerningPairCleanup(self) -> KerningPairCleanupPlan:
         """Preflight kerning-pair promotion and redundant-exception cleanup."""
         return self._backend.plan_kerning_pair_cleanup()
 
-    def cleanUpKerningPairs(self) -> dict[str, Any]:
+    def cleanUpKerningPairs(self) -> KerningPairCleanupPlan:
         """Promote unambiguous glyph pairs to group pairs and remove redundant exceptions."""
         return self._backend.apply_kerning_pair_cleanup()
 
-    def getPluginSetting(self, plugin_id: str, setting_id: str) -> Any:
+    def getPluginSetting(self, plugin_id: str, setting_id: str) -> JsonValue:
         """Read a font-stored plugin setting."""
         return self._backend.get_plugin_setting(str(plugin_id), str(setting_id))
 
-    def setPluginSetting(self, plugin_id: str, setting_id: str, value: Any) -> None:
+    def setPluginSetting(self, plugin_id: str, setting_id: str, value: JsonValue) -> None:
         """Write a font-stored plugin setting."""
         self._backend.set_plugin_setting(str(plugin_id), str(setting_id), value)
 

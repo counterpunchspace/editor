@@ -447,3 +447,22 @@ def test_compile_and_shape_route_through_backend_for_pyodide_parity():
     assert isinstance(shaped[0], ShapedGlyph)
     assert shaped[0].glyph_name == "a"
     backend.shape_ttf.assert_called_once()
+
+
+def test_generated_api_docs_have_zero_any_and_include_data_schemas():
+    import re
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for rel in ("API.md", "documentation/python/06-python-api.md"):
+        text = (repo_root / rel).read_text(encoding="utf-8")
+        matches = re.findall(r"\bAny\b", text)
+        assert matches == [], f"Found {len(matches)} `Any` occurrences in {rel}"
+        assert "## Data Types & Schemas" in text
+        assert "### GuidePosition" in text
+        assert "### GlyphDataRecord" in text
+        assert "### QaMessage" in text
+        assert "## Features" in text
+        assert "## FontNames" in text
+        assert "## ComponentTransform" in text
+

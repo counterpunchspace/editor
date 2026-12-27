@@ -13,11 +13,14 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MODEL_PATH = REPO_ROOT / "counterpunch-py" / "python" / "counterpunch" / "model.py"
+TYPES_PATH = REPO_ROOT / "counterpunch-py" / "python" / "counterpunch" / "_types.py"
 API_MD_PATH = REPO_ROOT / "API.md"
 HANDBOOK_MD_PATH = REPO_ROOT / "documentation" / "python" / "06-python-api.md"
 
 CLASS_ORDER = [
     "Font",
+    "FontNames",
+    "Features",
     "Glyph",
     "FeatureVariationGlyph",
     "Drawing",
@@ -28,6 +31,7 @@ CLASS_ORDER = [
     "Node",
     "PenPoint",
     "Component",
+    "ComponentTransform",
     "Anchor",
     "Guide",
     "Axis",
@@ -41,8 +45,12 @@ ACCESS_SNIPPETS: dict[str, str] = {
         "font = Font()\n\n"
         "# In standalone Python (counterpunch-py):\n"
         'from counterpunch import Font\n'
-        'font = Font.open("MyFont.glyphspackage", automatics=True)'
+        'font = Font.open("MyFont.glyphspackage", automatics=True)\n'
+        '# Or create a blank font:\n'
+        'font = Font.new("MySans", upm=1000)'
     ),
+    "FontNames": 'font.names.family_name["dflt"] = "MySans"',
+    "Features": 'font.features.addFeature("liga", "sub f i by f_i;")',
     "Glyph": 'glyph = font.findGlyph("A")  # or font.glyphs["A"] / font.glyphs[0]',
     "FeatureVariationGlyph": "fv = glyph.featureVariations[0]",
     "Drawing": 'drawing = glyph.findDrawingByStationId(station.id)  # or glyph.drawings[0]',
@@ -53,6 +61,7 @@ ACCESS_SNIPPETS: dict[str, str] = {
     "Node": "node = path.nodes[0]",
     "PenPoint": "pp = node.penPoint  # or node.penPoints[0]",
     "Component": "component = drawing.components[0]",
+    "ComponentTransform": "component.transform.translation = [120, 0]",
     "Anchor": 'anchor = drawing.findAnchor("top")  # or drawing.anchors[0]',
     "Guide": 'guide = drawing.findGuide("x-height")  # or station.findGuide("x-height")',
     "Axis": 'axis = font.findAxisByTag("wght")  # or font.findAxisByName("Weight")',
@@ -61,10 +70,19 @@ ACCESS_SNIPPETS: dict[str, str] = {
 }
 
 
+def _clean_type(text: str) -> str:
+    return (
+        text.replace("_AttrDictProxy", "dict")
+        .replace("_CodepointsProxy", "list[int]")
+        .replace("_DeletableSequence", "Sequence")
+        .replace("_GlyphCollection", "Sequence[Glyph]")
+    )
+
+
 def _unparse(node: ast.AST | None) -> str:
     if node is None:
-        return "Any"
-    return ast.unparse(node)
+        return "object"
+    return _clean_type(ast.unparse(node))
 
 
 def _format_args(args: ast.arguments) -> str:
@@ -160,12 +178,42 @@ def _parse_class(cls_node: ast.ClassDef) -> dict:
     }
 
 
+def _parse_types_module() -> tuple[list[tuple[str, str]], list[dict]]:
+    if not TYPES_PATH.is_file():
+        return [], []
+    tree = ast.parse(TYPES_PATH.read_text(encoding="utf-8"), filename=str(TYPES_PATH))
+    aliases: list[tuple[str, str]] = []
+    typed_dicts: list[dict] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if not name.startswith("_"):
+                aliases.append((name, ast.unparse(node.value)))
+        elif isinstance(node, ast.ClassDef):
+            base_names = [ast.unparse(b) for b in node.bases]
+            if "TypedDict" not in base_names:
+                continue
+            fields: list[tuple[str, str]] = []
+            for item in node.body:
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    fields.append((item.target.id, _unparse(item.annotation)))
+            typed_dicts.append(
+                {
+                    "name": node.name,
+                    "doc": ast.get_docstring(node) or "",
+                    "fields": fields,
+                }
+            )
+    return aliases, typed_dicts
+
+
 def generate() -> str:
     tree = ast.parse(MODEL_PATH.read_text(encoding="utf-8"), filename=str(MODEL_PATH))
     classes_by_name: dict[str, dict] = {}
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name in CLASS_ORDER:
             classes_by_name[node.name] = _parse_class(node)
+    type_aliases, typed_dicts = _parse_types_module()
 
     lines: list[str] = [
         "# Python API",
@@ -189,6 +237,7 @@ def generate() -> str:
 
     lines.extend(
         [
+            "- [Data Types & Schemas](#data-types--schemas)",
             "- [Browser Editor Extensions](#browser-editor-extensions)",
             "",
             "---",
@@ -261,6 +310,28 @@ def generate() -> str:
                     lines.append(m["doc"])
                 lines.append("")
 
+        lines.extend(["---", ""])
+
+    if type_aliases or typed_dicts:
+        lines.extend(["## Data Types & Schemas", ""])
+        if type_aliases:
+            lines.extend(["### Type Aliases", "", "| Type | Definition |", "| --- | --- |"])
+            for alias_name, alias_def in type_aliases:
+                escaped = alias_def.replace("|", "\\|")
+                lines.append(f"| `{alias_name}` | `{escaped}` |")
+            lines.append("")
+        for td in typed_dicts:
+            lines.append(f"### {td['name']}")
+            lines.append("")
+            if td["doc"]:
+                lines.append(td["doc"])
+                lines.append("")
+            if td["fields"]:
+                lines.extend(["| Field | Type |", "| --- | --- |"])
+                for fname, ftype in td["fields"]:
+                    escaped_t = ftype.replace("|", "\\|")
+                    lines.append(f"| `{fname}` | `{escaped_t}` |")
+                lines.append("")
         lines.extend(["---", ""])
 
     lines.extend(
