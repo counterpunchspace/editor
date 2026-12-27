@@ -136,7 +136,8 @@ describe('Mega-Round 8 cloud collab audit fixes', () => {
             }))
         });
         adapter._directConnection = {
-            token: makeToken(Date.now() + 60_000),
+            // Never the refreshed token, even within the same millisecond.
+            token: makeToken(Date.now() + 30_000),
             roomUrl: 'wss://rooms.example.test'
         };
         adapter._bridge = {};
