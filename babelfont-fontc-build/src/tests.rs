@@ -27273,3 +27273,12 @@ fn cycle_live_preview_that_closes_a_cycle_compiles() {
         clear_font_cache();
     });
 }
+
+#[test]
+fn the_vfj_example_opens_without_its_stickers() {
+    let source = include_str!("../../webapp/examples/YanoneKaffeesatz.vfj");
+    let font = parse_font_from_source("YanoneKaffeesatz.vfj", Some(source), None).unwrap();
+    assert!(!font.masters.is_empty());
+    assert!(font.glyphs.get("A").unwrap().layers[0].paths().count() > 0);
+    counterpunch_core::compile::compile_materialized_font(font, &Default::default()).unwrap();
+}
