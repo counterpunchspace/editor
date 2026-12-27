@@ -2454,6 +2454,43 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
 /// throwaway JS `Y.Doc` wrappers.
 #[wasm_bindgen]
 pub fn ydoc_hydrate_cloud_glyphs_batch(handle: u32, packed: &[u8]) -> Result<String, JsValue> {
+    ydoc_hydrate_cloud_glyphs_batch_inner(handle, packed, true)
+}
+
+/// Same as `ydoc_hydrate_cloud_glyphs_batch`, but skips per-chunk
+/// `align_glyphs_to_glyph_order()` so streaming `/pack` opens can align once
+/// after the final chunk via `doc_align_glyphs_to_glyph_order(handle)`.
+#[wasm_bindgen]
+pub fn ydoc_hydrate_cloud_glyphs_batch_no_align(
+    handle: u32,
+    packed: &[u8],
+) -> Result<String, JsValue> {
+    ydoc_hydrate_cloud_glyphs_batch_inner(handle, packed, false)
+}
+
+#[wasm_bindgen]
+pub fn doc_align_glyphs_to_glyph_order(handle: u32) {
+    with_doc_mut(handle, |doc| {
+        doc.align_glyphs_to_glyph_order();
+    });
+}
+
+/// Bulk-encode a JSON object's key/value entries into a root `yrs::MapRef`
+/// named `root_map_name` and return its Yjs v1 state update bytes.
+#[wasm_bindgen]
+pub fn yrs_encode_json_map_update_v1(
+    root_map_name: &str,
+    entries_json: &str,
+) -> Result<Vec<u8>, JsValue> {
+    counterpunch_core::ydoc_path::encode_json_map_update_v1(root_map_name, entries_json)
+        .map_err(err_to_js)
+}
+
+fn ydoc_hydrate_cloud_glyphs_batch_inner(
+    handle: u32,
+    packed: &[u8],
+    align_order: bool,
+) -> Result<String, JsValue> {
     if packed.len() < 4 {
         return Ok("[]".to_string());
     }
@@ -2525,7 +2562,7 @@ pub fn ydoc_hydrate_cloud_glyphs_batch(handle: u32, packed: &[u8]) -> Result<Str
             }
         }
 
-        if upserted_any {
+        if align_order && upserted_any {
             if let Some(doc) = doc_opt {
                 doc.align_glyphs_to_glyph_order();
             }

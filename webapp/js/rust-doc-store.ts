@@ -3836,15 +3836,25 @@ export interface HydratedCloudGlyphBatchEntry {
  */
 export function hydrateCloudGlyphsBatchInRust(
     handle: number,
-    shards: ReadonlyArray<{ glyphId: string; bytes: Uint8Array }>
+    shards: ReadonlyArray<{ glyphId: string; bytes: Uint8Array }>,
+    options?: { deferAlign?: boolean }
 ): HydratedCloudGlyphBatchEntry[] | null {
     const backend = getRustDocBackend() as unknown as {
         ydoc_hydrate_cloud_glyphs_batch?: (
             h: number,
             packed: Uint8Array
         ) => string;
+        ydoc_hydrate_cloud_glyphs_batch_no_align?: (
+            h: number,
+            packed: Uint8Array
+        ) => string;
     };
-    if (typeof backend.ydoc_hydrate_cloud_glyphs_batch !== 'function') {
+    const hydrateFn =
+        options?.deferAlign &&
+        typeof backend.ydoc_hydrate_cloud_glyphs_batch_no_align === 'function'
+            ? backend.ydoc_hydrate_cloud_glyphs_batch_no_align
+            : backend.ydoc_hydrate_cloud_glyphs_batch;
+    if (typeof hydrateFn !== 'function') {
         return null;
     }
     const encoder = new TextEncoder();
@@ -3876,9 +3886,39 @@ export function hydrateCloudGlyphsBatchInRust(
         packed.set(bytes, offset);
         offset += bytes.byteLength;
     }
-    const rawJson = backend.ydoc_hydrate_cloud_glyphs_batch(handle, packed);
+    const rawJson = hydrateFn(handle, packed);
     glyphReadWindows.delete(handle);
     return JSON.parse(rawJson) as HydratedCloudGlyphBatchEntry[];
+}
+
+export function alignRustDocGlyphsToGlyphOrder(handle: number): void {
+    const backend = getRustDocBackend() as unknown as {
+        doc_align_glyphs_to_glyph_order?: (h: number) => void;
+    };
+    if (typeof backend.doc_align_glyphs_to_glyph_order === 'function') {
+        backend.doc_align_glyphs_to_glyph_order(handle);
+        glyphReadWindows.delete(handle);
+    }
+}
+
+export function encodeJsonMapUpdateV1InRust(
+    rootMapName: string,
+    entries: Record<string, unknown>
+): Uint8Array | null {
+    const backend = getRustDocBackend() as unknown as {
+        yrs_encode_json_map_update_v1?: (
+            mapName: string,
+            json: string
+        ) => Uint8Array;
+    };
+    if (typeof backend.yrs_encode_json_map_update_v1 !== 'function') {
+        return null;
+    }
+    const raw = backend.yrs_encode_json_map_update_v1(
+        rootMapName,
+        JSON.stringify(entries)
+    );
+    return raw instanceof Uint8Array ? raw : new Uint8Array(raw);
 }
 
 export interface RustCloudOwnedAndDeps {

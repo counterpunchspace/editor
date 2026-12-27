@@ -153,6 +153,7 @@ import {
     computeRustDocDrawingFingerprint,
     copyRustDoc,
     createRustDocRootView,
+    encodeJsonMapUpdateV1InRust,
     getRustDocBackend,
     getRustDocHandle,
     getRustDocMetaRevision,
@@ -6645,12 +6646,24 @@ export class PatchSyncEngine {
                     }
                     for (const [documentId, entries] of byCatalogBucket) {
                         const doc = this._ensureLayoutDoc(documentId);
-                        doc.transact(() => {
-                            const map = doc.getMap(CATALOG_ROOT_KEY);
-                            for (const [glyphId, entry] of entries) {
-                                map.set(glyphId, toYType(entry));
-                            }
-                        }, FONT_EDIT_ORIGIN);
+                        const bucketObj: Record<string, unknown> = {};
+                        for (const [glyphId, entry] of entries) {
+                            bucketObj[glyphId] = entry;
+                        }
+                        const rustUpdate = encodeJsonMapUpdateV1InRust(
+                            CATALOG_ROOT_KEY,
+                            bucketObj
+                        );
+                        if (rustUpdate) {
+                            Y.applyUpdate(doc, rustUpdate, FONT_EDIT_ORIGIN);
+                        } else {
+                            doc.transact(() => {
+                                const map = doc.getMap(CATALOG_ROOT_KEY);
+                                for (const [glyphId, entry] of entries) {
+                                    map.set(glyphId, toYType(entry));
+                                }
+                            }, FONT_EDIT_ORIGIN);
+                        }
                     }
                 } else {
                     for (const [glyphId, entry] of Object.entries(
@@ -6844,6 +6857,67 @@ export class PatchSyncEngine {
         const deletedIds = deletedGlyphIds
             ? [...new Set(deletedGlyphIds)].filter(Boolean)
             : [];
+        const isFullEmptyDepsSeed =
+            depsMap.size === 0 &&
+            deletedIds.length === 0 &&
+            (glyphNames === undefined || glyphNames.length === 0);
+        if (isFullEmptyDepsSeed) {
+            const owned = catalogFromCoreJson(fontJson);
+            if (owned) {
+                const liveIds = Object.entries(owned.glyphCatalog)
+                    .filter(([, entry]) => !entry.deleted)
+                    .map(([glyphId]) => glyphId);
+                const glyphs = listGlyphRecords(fontJson);
+                const loadedIds = new Set(
+                    glyphs
+                        .map((glyph) => ensureImmutableGlyphId(glyph))
+                        .filter(Boolean)
+                );
+                if (!liveIds.some((glyphId) => !loadedIds.has(glyphId))) {
+                    const depsIndex = buildFontDepsIndex(fontJson);
+                    const rustUpdate = encodeJsonMapUpdateV1InRust('deps', {
+                        edges: depsIndex.edges,
+                        sourceRevision: depsIndex.sourceRevision
+                    });
+                    if (rustUpdate) {
+                        assertDocumentWritable(
+                            this.depsDoc,
+                            FONT_DEPS_DOCUMENT_ID,
+                            this._brokenScope
+                        );
+                        this._pushApplyKind(ApplyKind.ManualEmit);
+                        try {
+                            Y.applyUpdate(
+                                this.depsDoc,
+                                rustUpdate,
+                                FONT_EDIT_ORIGIN
+                            );
+                        } finally {
+                            this._popApplyKind();
+                        }
+                        const update = this._takeOutbox(FONT_DEPS_DOCUMENT_ID);
+                        if (!isEmptyYjsUpdate(update)) {
+                            const entry = this._createSyntheticLogEntry({
+                                transactionLabel: 'Font dependencies',
+                                path: FONT_DEPS_ENTRY_PATH,
+                                newValue: glyphNames ?? [],
+                                compileChangeSource: 'cloud-font-deps'
+                            });
+                            this._emitLocalUpdate(
+                                update,
+                                [],
+                                FONT_DEPS_DOCUMENT_ID,
+                                {
+                                    skipCollaborationLog: true,
+                                    envelopeEntries: [entry]
+                                }
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         this._writeFontDeps(
             deletedIds.length > 0
                 ? [...(glyphNames ?? []), ...deletedIds]
@@ -15929,10 +16003,24 @@ export class PatchSyncEngine {
                     catalogFromCoreJson(fontRecord)?.glyphCatalog;
                 const orderedGlyphNames =
                     this._orderedGlyphNamesFromYDoc(liveCatalog);
-                if (glyphsProxy.length === orderedGlyphNames.length) {
+                if (
+                    glyphsProxy.length === orderedGlyphNames.length ||
+                    (this.hasSparseWorkingSet() &&
+                        glyphsProxy.length <= orderedGlyphNames.length &&
+                        glyphsProxy.length === this._glyphShards.size)
+                ) {
                     let matches = true;
-                    for (let i = 0; i < orderedGlyphNames.length; i += 1) {
-                        const name = orderedGlyphNames[i];
+                    const orderIndexByName =
+                        glyphsProxy.length === orderedGlyphNames.length
+                            ? null
+                            : new Map(
+                                  orderedGlyphNames.map((name, idx) => [
+                                      name,
+                                      idx
+                                  ])
+                              );
+                    let lastOrderIdx = -1;
+                    for (let i = 0; i < glyphsProxy.length; i += 1) {
                         const g = glyphsProxy[i] as
                             | {
                                   name?: unknown;
@@ -15940,9 +16028,27 @@ export class PatchSyncEngine {
                                   layers?: unknown;
                               }
                             | undefined;
-                        if (g?.name !== name) {
-                            matches = false;
-                            break;
+                        const name =
+                            orderIndexByName === null
+                                ? orderedGlyphNames[i]!
+                                : typeof g?.name === 'string'
+                                  ? g.name
+                                  : '';
+                        if (orderIndexByName === null) {
+                            if (g?.name !== name) {
+                                matches = false;
+                                break;
+                            }
+                        } else {
+                            const ordIdx = orderIndexByName.get(name);
+                            if (
+                                ordIdx === undefined ||
+                                ordIdx <= lastOrderIdx
+                            ) {
+                                matches = false;
+                                break;
+                            }
+                            lastOrderIdx = ordIdx;
                         }
                         const expectedId = this._glyphIdByName.get(name);
                         if (

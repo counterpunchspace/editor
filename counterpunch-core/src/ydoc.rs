@@ -14669,6 +14669,29 @@ pub fn build_drawing_diff_delta(
     }
 }
 
+/// Bulk-encode a JSON object's key/value entries into a root `yrs::MapRef`
+/// named `root_map_name` and return its Yjs v1 state update bytes.
+/// Used to seed Layout 2 `catalog:<bucket>` and `font-deps` documents in a
+/// single Rust transaction instead of N individual JS↔WASM `map.set` calls.
+pub fn encode_json_map_update_v1(
+    root_map_name: &str,
+    entries_json: &str,
+) -> Result<Vec<u8>, String> {
+    use yrs::{ReadTxn, Transact};
+    let parsed: JsonValue = serde_json::from_str(entries_json)
+        .map_err(|e| format!("encode_json_map_update_v1 parse error: {e}"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("encode_json_map_update_v1 expected JSON object".to_string());
+    };
+    let doc = yrs::Doc::new();
+    let map = doc.get_or_insert_map(root_map_name);
+    let mut txn = doc.transact_mut();
+    for (k, v) in obj {
+        set_json_map_entry(&mut txn, &map, k, v)?;
+    }
+    Ok(txn.encode_state_as_update_v1(&yrs::StateVector::default()))
+}
+
 #[cfg(test)]
 mod offset_and_typed_hydrate_tests {
     use super::*;
@@ -14677,6 +14700,26 @@ mod offset_and_typed_hydrate_tests {
     use std::collections::HashMap;
     use yrs::updates::decoder::Decode;
     use yrs::{Any, Doc, Map, MapPrelim, ReadTxn, Transact};
+
+    #[test]
+    fn encode_json_map_update_v1_roundtrips_catalog_and_deps() {
+        let payload = serde_json::json!({
+            "g1": { "glyphId": "g1", "name": "a", "codepoints": [97], "generation": 1 },
+            "g2": { "glyphId": "g2", "name": "b", "codepoints": [98], "generation": 1 }
+        });
+        let bytes = encode_json_map_update_v1("catalog", &payload.to_string()).unwrap();
+        let doc = Doc::new();
+        {
+            let mut txn = doc.transact_mut();
+            let update = yrs::Update::decode_v1(&bytes).unwrap();
+            txn.apply_update(update);
+        }
+        let map = doc.get_or_insert_map("catalog");
+        let txn = doc.transact();
+        let out = yval_to_json(&txn, YValue::YMap(map));
+        assert_eq!(out["g1"]["name"], "a");
+        assert_eq!(out["g2"]["codepoints"][0], 98);
+    }
 
     #[test]
     fn offset_to_zero_delta_and_v1_to_v2_upgrade() {

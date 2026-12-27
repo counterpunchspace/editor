@@ -22,6 +22,7 @@ import { beginLoadingCursor, endLoadingCursor } from '../../loading-cursor';
 import { readUrlState } from '../../url-state';
 import { ensureRustKernelReady } from '../../rust-kernel';
 import {
+    alignRustDocGlyphsToGlyphOrder,
     closeRustDoc,
     createRustDocRootView,
     getRustDocHandle,
@@ -575,6 +576,7 @@ export const cloudPluginOpenMethods = {
                 .then((resolvedUser) => {
                     if (resolvedUser) {
                         phaseTimings.authMs = nowMs() - authT0;
+                        authVerified = true;
                         startSizePolicyPrefetch();
                     }
                     return resolvedUser;
@@ -1012,7 +1014,8 @@ export const cloudPluginOpenMethods = {
                                         const results =
                                             hydrateCloudGlyphsBatchInRust(
                                                 prehydratedRustDocHandle,
-                                                laneGlyphs
+                                                laneGlyphs,
+                                                { deferAlign: true }
                                             );
                                         if (
                                             results &&
@@ -1168,6 +1171,14 @@ export const cloudPluginOpenMethods = {
                             }
                             if (
                                 prehydratedRustDocHandle !== null &&
+                                prehydratedGlyphCount > 0
+                            ) {
+                                alignRustDocGlyphsToGlyphOrder(
+                                    prehydratedRustDocHandle
+                                );
+                            }
+                            if (
+                                prehydratedRustDocHandle !== null &&
                                 prehydratedGlyphCount > 0 &&
                                 typeof window !== 'undefined'
                             ) {
@@ -1213,6 +1224,61 @@ export const cloudPluginOpenMethods = {
                                     hydrateResult.previewOnly === true;
                                 if (urlText) {
                                     hydratedUrlText = urlText;
+                                }
+                                if (glyphBytes.size >= 8 && isRustDocReady()) {
+                                    try {
+                                        const sparseEntries: Array<{
+                                            glyphId: string;
+                                            bytes: Uint8Array;
+                                        }> = [];
+                                        for (const [
+                                            documentId,
+                                            bytes
+                                        ] of glyphBytes) {
+                                            if (
+                                                bytes?.byteLength &&
+                                                documentId.startsWith('glyph:')
+                                            ) {
+                                                sparseEntries.push({
+                                                    glyphId: documentId.slice(
+                                                        'glyph:'.length
+                                                    ),
+                                                    bytes
+                                                });
+                                            }
+                                        }
+                                        if (sparseEntries.length >= 8) {
+                                            prehydratedRustDocHandle =
+                                                openRustDoc(coreJson);
+                                            prehydratedRustDocToken =
+                                                retainRustDocToken(
+                                                    prehydratedRustDocHandle
+                                                );
+                                            const results =
+                                                hydrateCloudGlyphsBatchInRust(
+                                                    prehydratedRustDocHandle,
+                                                    sparseEntries
+                                                );
+                                            if (
+                                                results &&
+                                                results.length ===
+                                                    sparseEntries.length
+                                            ) {
+                                                prehydratedBatchResults =
+                                                    new Map();
+                                                for (const entry of results) {
+                                                    prehydratedBatchResults.set(
+                                                        entry.glyphId,
+                                                        entry
+                                                    );
+                                                }
+                                            } else {
+                                                disposePrehydratedRustDoc();
+                                            }
+                                        }
+                                    } catch {
+                                        disposePrehydratedRustDoc();
+                                    }
                                 }
                             }
                             phaseTimings.glyphPackWallMs =
