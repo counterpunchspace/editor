@@ -6,6 +6,14 @@ export type KerningRow = Map<string, number> | Record<string, number>;
 export type KerningContainer =
     Map<string, KerningRow | number> | Record<string, KerningRow | number>;
 
+/** Kerning is stored as i16 in Rust and Python, so a fraction would not load. */
+export function toStoredKerningValue(value: number): number {
+    if (typeof value !== 'number' || Number.isNaN(value))
+        throw new Error('A kerning value must be a number.');
+    // `+ 0` turns -0 into 0.
+    return Math.max(-32768, Math.min(32767, Math.round(value))) + 0;
+}
+
 export function isKerningRow(
     value: KerningRow | number | null | undefined
 ): value is KerningRow {

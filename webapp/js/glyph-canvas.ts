@@ -118,6 +118,7 @@ import {
     getKerningPairValue,
     getOrderedKerningPairKey,
     setKerningPairValueOnStation,
+    toStoredKerningValue,
     type KerningContainer
 } from './kerning-utils';
 import { listOverviewGlyphRecords } from './filesystem-plugins/cloud-glyph-catalog';
@@ -8285,8 +8286,11 @@ class GlyphCanvas {
         )
             return;
         const trimmedValue = value.trim();
-        const nextValue = trimmedValue === '' ? null : Number(trimmedValue);
-        if (trimmedValue !== '' && !Number.isFinite(nextValue)) {
+        const typedValue = trimmedValue === '' ? null : Number(trimmedValue);
+        const nextValue = Number.isFinite(typedValue)
+            ? toStoredKerningValue(typedValue as number)
+            : null;
+        if (trimmedValue !== '' && nextValue === null) {
             this.updatePropertyPanel();
             if (focusCanvas) this.focusCanvasForTextModeKerning();
             return;
@@ -8308,7 +8312,8 @@ class GlyphCanvas {
                     context.station.id || null,
                     context.isRTL
                 );
-            this.textModeKerningDraftValue = trimmedValue;
+            this.textModeKerningDraftValue =
+                nextValue === null ? '' : String(nextValue);
             this.refreshPropertyPanelForTextModeKerning(focusCanvas);
             return;
         }

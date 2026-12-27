@@ -177,6 +177,7 @@ import {
     filterKerningMap,
     type GlyphDeletePreflight
 } from './delete-glyphs-preflight';
+import { toStoredKerningValue } from './kerning-utils';
 import { recordCompileBenchRecomposition } from './compile-bench-probe';
 
 export type { GlyphDeletePreflight };
@@ -11578,17 +11579,28 @@ export class Station extends ArrayElementBase {
                 station.id ? { stationId: station.id } : undefined
             );
         };
+        return this._kerningMapProxy(live, triggerPairRecompose);
+    }
+    private _kerningMapProxy(
+        live: Record<string, number>,
+        afterWrite?: (prop: string | symbol) => void
+    ): Record<string, number> {
         return new Proxy(live, {
             set(target, prop, value, receiver) {
                 assertModelMutationAllowed();
-                const ok = Reflect.set(target, prop, value, receiver);
-                if (ok) triggerPairRecompose(prop);
+                const ok = Reflect.set(
+                    target,
+                    prop,
+                    toStoredKerningValue(value),
+                    receiver
+                );
+                if (ok) afterWrite?.(prop);
                 return ok;
             },
             deleteProperty(target, prop) {
                 assertModelMutationAllowed();
                 const ok = Reflect.deleteProperty(target, prop);
-                if (ok) triggerPairRecompose(prop);
+                if (ok) afterWrite?.(prop);
                 return ok;
             }
         });
@@ -11649,7 +11661,7 @@ export class Station extends ArrayElementBase {
                 if (!Object.prototype.hasOwnProperty.call(nextFlat, key))
                     continue;
                 hasNextKeys = true;
-                const nextVal = nextFlat[key];
+                const nextVal = toStoredKerningValue(nextFlat[key]);
                 if (!Object.prototype.hasOwnProperty.call(oldFlat, key)) {
                     changedCount += 1;
                     if (changedCount > MAX_KERNING_PER_KEY_DIFF) {
@@ -11751,18 +11763,25 @@ export class Station extends ArrayElementBase {
         }
 
         const nextValueForProp = valueIsFlat ? { ...nextFlat } : nextFlat;
+        for (const key in nextValueForProp)
+            nextValueForProp[key] = toStoredKerningValue(nextValueForProp[key]);
         this._setDataProp(prop, nextValueForProp as Unsafe);
         if (onChangedKeys) {
             const changedKeys: string[] = [];
-            for (const key in nextFlat) {
-                if (!Object.prototype.hasOwnProperty.call(nextFlat, key))
+            for (const key in nextValueForProp) {
+                if (
+                    !Object.prototype.hasOwnProperty.call(nextValueForProp, key)
+                )
                     continue;
-                if (oldFlat[key] !== nextFlat[key]) changedKeys.push(key);
+                if (oldFlat[key] !== nextValueForProp[key])
+                    changedKeys.push(key);
             }
             for (const key in oldFlat) {
                 if (!Object.prototype.hasOwnProperty.call(oldFlat, key))
                     continue;
-                if (!Object.prototype.hasOwnProperty.call(nextFlat, key))
+                if (
+                    !Object.prototype.hasOwnProperty.call(nextValueForProp, key)
+                )
                     changedKeys.push(key);
             }
             onChangedKeys(changedKeys);
@@ -11801,7 +11820,9 @@ export class Station extends ArrayElementBase {
      * station.kerning_rtl["reh-ar:alef-ar"] = -80
      */
     get kerning_rtl(): Record<string, number> {
-        return this._getLiveProp('kerning_rtl');
+        const live = this._getLiveProp('kerning_rtl');
+        if (!live || typeof live !== 'object') return live;
+        return this._kerningMapProxy(live);
     }
     set kerning_rtl(value: Record<string, number>) {
         this._setKerningProp('kerning_rtl', value);
