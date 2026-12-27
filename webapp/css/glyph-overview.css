@@ -36,6 +36,35 @@
 }
 
 #glyph-overview-container.glyph-overview-lines-mode
+    .glyph-tile.glyph-tile-in-character-group,
+.glyph-overview-container.glyph-overview-lines-mode
+    .glyph-tile.glyph-tile-in-character-group {
+    --cg-top: 0px;
+    --cg-right: 0px;
+    --cg-bottom: 0px;
+    --cg-left: 0px;
+    margin: var(--cg-top) var(--cg-right) var(--cg-bottom) var(--cg-left);
+    width: calc(100% - var(--cg-left) - var(--cg-right));
+    height: calc(var(--tile-height) - var(--cg-top) - var(--cg-bottom));
+}
+
+.glyph-tile.glyph-tile-in-character-group.cg-edge-top {
+    --cg-top: var(--character-group-tile-inset, 3px);
+}
+
+.glyph-tile.glyph-tile-in-character-group.cg-edge-right {
+    --cg-right: var(--character-group-tile-inset, 3px);
+}
+
+.glyph-tile.glyph-tile-in-character-group.cg-edge-bottom {
+    --cg-bottom: var(--character-group-tile-inset, 3px);
+}
+
+.glyph-tile.glyph-tile-in-character-group.cg-edge-left {
+    --cg-left: var(--character-group-tile-inset, 3px);
+}
+
+#glyph-overview-container.glyph-overview-lines-mode
     [data-role^='virtual-spacer'],
 .glyph-overview-container.glyph-overview-lines-mode
     [data-role^='virtual-spacer'] {
@@ -82,6 +111,16 @@
     height: var(--tile-height);
 }
 
+.glyph-grid-cell .glyph-tile.glyph-tile-in-character-group {
+    --cg-top: 0px;
+    --cg-right: 0px;
+    --cg-bottom: 0px;
+    --cg-left: 0px;
+    margin: var(--cg-top) var(--cg-right) var(--cg-bottom) var(--cg-left);
+    width: calc(var(--tile-width) - var(--cg-left) - var(--cg-right));
+    height: calc(var(--tile-height) - var(--cg-top) - var(--cg-bottom));
+}
+
 .glyph-grid-cell.empty {
     border: 1px solid color-mix(in srgb, var(--border-primary) 35%, transparent);
     border-radius: 3px;
@@ -121,6 +160,13 @@
 
 .glyph-tile:not(.selected) {
     border-color: color-mix(in srgb, var(--border-primary) 40%, transparent);
+}
+
+/* Inside a character-group cluster, unselected tiles share the cluster
+   perimeter with single-line separators instead of individual box borders.
+   Selected tiles keep their separate selection box. */
+.glyph-tile.glyph-tile-in-character-group:not(.selected) {
+    border-color: transparent;
 }
 
 /* Lighter background for unselected tiles when overview view is focused */

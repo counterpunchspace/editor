@@ -6,7 +6,7 @@
 import { Logger } from './logger';
 import { mountModalOverlay } from './ui/confirm-dialog';
 import { isTourLinkLaunch } from './tour-link';
-import { isAutomatedSession } from './type-guards';
+import { isAutomatedSession, isScreenshotMode } from './type-guards';
 
 const console = new Logger('WelcomeScreen');
 
@@ -42,6 +42,7 @@ export function dismissCurrentWelcome(): void {
 function shouldOfferWelcome(): boolean {
     return (
         !isAutomatedSession() &&
+        !isScreenshotMode() &&
         !isTourLinkLaunch() &&
         !welcomeShownThisLoad &&
         !hasDismissedCurrentWelcome()

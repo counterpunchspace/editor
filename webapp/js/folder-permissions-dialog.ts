@@ -8,7 +8,7 @@
 import tippy, { type Instance as TippyInstance } from 'tippy.js';
 import { Logger } from './logger';
 import { escapeHtml } from './ui/escape-html';
-import { isAutomatedSession } from './type-guards';
+import { isAutomatedSession, isScreenshotMode } from './type-guards';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
 import { getTheme } from './tippy-utils';
 import { isFileSystemAccessSupported } from './file-system-adapter';
@@ -550,6 +550,7 @@ export async function maybeShowFolderPermissionsDialog(): Promise<void> {
     // main window's session without re-prompting.
     if (
         isAutomatedSession() ||
+        isScreenshotMode() ||
         host.autoPrompted ||
         readAutoPromptedThisSession() ||
         isTourLinkLaunch() ||

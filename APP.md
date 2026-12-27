@@ -341,6 +341,10 @@ A station metric can apply to one writing script only, like a metric with a scri
 
 ## Glyphs
 
+### Character-group highlights in glyph overview
+
+In the glyph overview, glyphs based on the same character (sharing the same base name before the first `.`, such as `reh-ar` and `reh-ar.fina`; dot-prefixed names such as `.notdef` stay standalone) are wrapped in a single highlight drawn on the viewport canvas behind the glyph outlines, alternating between two subtle tint colors across consecutive clusters so neighboring clusters stand apart. Unselected tiles inside a cluster omit their individual box borders and are divided by a single 1px separator line inside the shared perimeter, while selected and active tiles still draw their own separate boxes inset cleanly inside the perimeter. In Normal mode, each contiguous run of two or more glyphs with the same base name gets one rounded outline and subtle fill—merging across rows into a single stepped polygon when consecutive rows overlap horizontally, or open-ended continuation ribbons when a two-row wrap does not overlap. In Matrix mode, each row with two or more visible glyphs gets one rounded highlight spanning its cells.
+
 ### Combining glyph filters
 
 The glyph overview’s filter sidebar can have several filters active at once. A plain click selects only the clicked filter. Shift-click, Cmd-click and Ctrl-click add the filter to the selection, or remove it when it is already selected; there is no range selection. **All Glyphs** never combines: clicking it selects only it, adding another filter replaces it, and removing the last filter selects it again. The selection is saved per window as a list of filter ids in click order.
