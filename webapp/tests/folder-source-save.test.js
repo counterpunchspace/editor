@@ -1114,4 +1114,53 @@ describe('saves that meet other changes', () => {
         expect(font.folderSaveTracker.isGlyphDirty('B')).toBe(false);
         expect(font.hasUnsavedChanges).toBe(true);
     });
+
+    test('PM-19: a save asks before it overwrites a file changed elsewhere', async () => {
+        const { font, files, file, written } = await openSingleFile();
+        editWidth(font, 'A', 10);
+        const theirs = new TextEncoder().encode('changed elsewhere');
+        files.set(file, theirs);
+
+        showProceedDialog.mockResolvedValue(false);
+        await expect(font.save()).rejects.toMatchObject({ name: 'AbortError' });
+        expect(files.get(file)).toBe(theirs);
+        expect(font.hasUnsavedChanges).toBe(true);
+
+        showProceedDialog.mockResolvedValue(true);
+        await font.save();
+        expect(written).toHaveLength(1);
+        expect(font.hasUnsavedChanges).toBe(false);
+
+        // Counterpunch’s own file raises no question.
+        showProceedDialog.mockClear();
+        editWidth(font, 'A', 10);
+        await font.save();
+        expect(showProceedDialog).not.toHaveBeenCalled();
+    });
+
+    test('PM-19: a folder save asks before it overwrites a glyph file changed elsewhere', async () => {
+        const { font, files, root, writes } = await openPackage();
+        editWidth(font, 'A', 10);
+        const file = `${root}/glyphs/A_.glyph`;
+        files.set(file, new TextEncoder().encode('changed elsewhere'));
+        showProceedDialog.mockResolvedValue(false);
+        await expect(font.save()).rejects.toMatchObject({ name: 'AbortError' });
+        expect(writes).toEqual([]);
+
+        showProceedDialog.mockResolvedValue(true);
+        await font.save();
+        expect(writes).toEqual([file]);
+    });
+
+    test('PM-19: “Keep my changes” is not asked again by the save', async () => {
+        const { font, files, file, written } = await openSingleFile();
+        editWidth(font, 'A', 10);
+        files.set(file, new TextEncoder().encode('changed elsewhere'));
+        showProceedDialog.mockResolvedValue(false);
+        await fontManager.handleExternalSourceChanges([file]);
+        expect(showProceedDialog).toHaveBeenCalledTimes(1);
+        await font.save();
+        expect(showProceedDialog).toHaveBeenCalledTimes(1);
+        expect(written).toHaveLength(1);
+    });
 });

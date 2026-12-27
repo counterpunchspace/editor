@@ -26,6 +26,8 @@ Browsers forget disk permissions when you quit them (installing Counterpunch as 
 
 - **`Cmd/Ctrl+S`** saves back to the file or folder you opened.
 - **File → Save As…** (`Cmd/Ctrl+Shift+S`) lets you save a new copy to **This computer** (for folder formats like `.ufo`, `.glyphspackage`, or `.designspace`, pick the parent folder where Counterpunch should create it).
-- In **Chrome**, if another app or Git edits your font on disk, Counterpunch detects the change and reloads it automatically.
+- In **Chrome**, if another app or Git edits your font on disk, Counterpunch detects the change and reloads it automatically. If you have unsaved changes to the same glyph or font, it asks which version to keep.
+- If a file changed on disk and Counterpunch hasn’t loaded that change yet, saving asks before it overwrites the file.
+- You can keep editing while a save runs. What you change in the meantime stays unsaved until you save again.
 
 Related: [Settings Folder and fonts on disk](../getting-started/04-project-and-settings-folders.md) and [Common problems](../troubleshooting/common-problems.md).

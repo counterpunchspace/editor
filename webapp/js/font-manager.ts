@@ -519,6 +519,16 @@ function isFileNotFoundError(error: unknown): boolean {
     );
 }
 
+async function readFileHandleOrNull(
+    fileHandle: FileSystemFileHandle
+): Promise<Uint8Array | null> {
+    try {
+        return new Uint8Array(await (await fileHandle.getFile()).arrayBuffer());
+    } catch {
+        return null;
+    }
+}
+
 /** The file's bytes, or null when it no longer exists or is a directory. */
 async function readSourceFileOrNull(
     sourcePlugin: FilesystemPlugin,
@@ -1097,6 +1107,22 @@ export class OpenedFont {
             );
         }
     }
+    /**
+     * Ask before writing over files somebody else changed since Counterpunch
+     * last read or wrote them. Throws an AbortError when the user declines.
+     */
+    private async confirmOverwrite(changedElsewhere: string[]): Promise<void> {
+        if (changedElsewhere.length === 0) return;
+        const shown = changedElsewhere.slice(0, 5).join(', ');
+        const more = changedElsewhere.length - 5;
+        const overwrite = await showProceedDialog(
+            'Font changed on disk',
+            `${more > 0 ? `${shown} and ${more} more` : shown} changed on disk since Counterpunch last read or saved the font. Saving replaces those changes with yours.`,
+            { proceedLabel: 'Overwrite', danger: true }
+        );
+        if (!overwrite)
+            throw new DOMException('Overwriting declined', 'AbortError');
+    }
     private async saveSingleFileSource(
         changes: FolderSaveTracker
     ): Promise<void> {
@@ -1133,6 +1159,13 @@ export class OpenedFont {
                 ).requestPermission({ mode: 'readwrite' });
                 if (requestedPermission !== 'granted')
                     throw new Error('Write permission not granted');
+            }
+            if (this.sourceFileHash) {
+                const onDisk = await readFileHandleOrNull(this.fileHandle);
+                if (onDisk && hashBytes(onDisk) !== this.sourceFileHash)
+                    await this.confirmOverwrite([
+                        this.path.split('/').pop() || this.path
+                    ]);
             }
             // Write to file
             markManagedFileInternalWrite(pluginId, this.path);
@@ -1293,6 +1326,23 @@ export class OpenedFont {
         const changed = Object.entries(entries.files).filter(
             ([path, text]) => !state.isUnchanged(path, text)
         );
+        if (pluginId === 'disk') {
+            const replaced = [...changed.map(([path]) => path), ...stale];
+            const changedElsewhere: string[] = [];
+            await mapPool(
+                replaced.filter((path) => state.has(path)),
+                FOLDER_WRITE_CONCURRENCY,
+                async (path) => {
+                    const bytes = await readSourceFileOrNull(
+                        this.sourcePlugin,
+                        joinSourcePath(root, path)
+                    );
+                    if (bytes && !state.isUnchanged(path, bytes))
+                        changedElsewhere.push(path);
+                }
+            );
+            await this.confirmOverwrite(changedElsewhere.sort());
+        }
         // What is done is remembered file by file, so that a save that stops
         // half way can be repeated. Staged writes are done once committed.
         const staged = typeof adapter.discardPending === 'function';
@@ -3093,27 +3143,30 @@ class FontManager {
             );
             return;
         }
+        let diskHash: string | undefined;
         if (font.sourceFileHash) {
             // A file launched on its own is read through its handle.
             const bytes =
                 font.fileHandle && !font.directoryHandle
-                    ? new Uint8Array(
-                          await (await font.fileHandle.getFile()).arrayBuffer()
-                      )
+                    ? await readFileHandleOrNull(font.fileHandle)
                     : await readSourceFileOrNull(font.sourcePlugin, font.path);
             if (isSupersededSession()) return;
-            if (bytes && hashBytes(bytes) === font.sourceFileHash) return;
+            if (bytes) diskHash = hashBytes(bytes);
+            if (diskHash === font.sourceFileHash) return;
         }
-        await this.reloadWholeSourceUnlessKeepingLocal(
+        const kept = await this.reloadWholeSourceUnlessKeepingLocal(
             font,
             isSupersededSession
         );
+        // The next save replaces the file without asking again.
+        if (kept && diskHash) font.sourceFileHash = diskHash;
     }
+    /** Resolves true when the user keeps their changes over the source's. */
     private async reloadWholeSourceUnlessKeepingLocal(
         font: OpenedFont,
         isSupersededSession: () => boolean = this.createSessionFence()
-    ): Promise<void> {
-        if (isSupersededSession()) return;
+    ): Promise<boolean> {
+        if (isSupersededSession()) return false;
         if (font.hasUnsavedChanges) {
             const shouldReload = await showProceedDialog(
                 'Font changed on disk',
@@ -3124,9 +3177,11 @@ class FontManager {
                     danger: true
                 }
             );
-            if (isSupersededSession() || !shouldReload) return;
+            if (isSupersededSession()) return false;
+            if (!shouldReload) return true;
         }
         await this.reloadCurrentFontFromSource({ preserveUiState: true });
+        return false;
     }
     private async applyFolderSourceChanges(
         font: OpenedFont,
@@ -3177,10 +3232,17 @@ class FontManager {
         )
             return;
         if (isSupersededSession()) return;
-        await this.reloadWholeSourceUnlessKeepingLocal(
+        const kept = await this.reloadWholeSourceUnlessKeepingLocal(
             font,
             isSupersededSession
         );
+        if (!kept) return;
+        // Keeping the local font: the next save writes it over these files.
+        for (const { path, bytes } of changed) {
+            if (bytes) state.record(path, bytes);
+            else state.forget(path);
+        }
+        font.folderSaveTracker.requireFullSave();
     }
     /**
      * Update the glyphs whose files changed, from those files alone. Returns
