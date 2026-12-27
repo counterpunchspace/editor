@@ -52,6 +52,7 @@ Learn a small core set first — most shortcuts are also shown right in view tit
 | `Home` / `End` | Start / end of line (`Cmd/Ctrl+Home` / `End` for whole text) |
 | `Tab` *(hold)* | Show sidebearing measurements (does not type a tab) |
 | `Alt/Option+Left` / `Right` | Adjust kerning by 1 (`Shift` = 10, `Shift+Cmd/Ctrl` = 100) |
+| Arrow keys with a [positioning rule](../editor/09-contextual-positioning.md) selected | Move the rule’s glyph by 1 unit (`Shift` = 10) |
 | `Cmd/Ctrl+Up` / `Down` | Cycle stations |
 
 ### Outline editing — tools and navigation

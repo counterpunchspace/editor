@@ -591,6 +591,10 @@ export class GlyphCanvasRenderer {
             } else {
                 this.drawShapedGlyphs();
                 this.drawTextModeKerningOverlay();
+                this.glyphCanvas.contextualPositioning?.draw(
+                    this.ctx,
+                    this.getActiveThemePalette()
+                );
             }
             this.withEditOverlayFade(editOverlayFade, () => {
                 this.drawBackgroundEditingTint();

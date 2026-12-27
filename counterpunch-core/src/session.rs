@@ -1988,6 +1988,8 @@ impl SessionArena {
         } else {
             *slot.layer.second_kern_groups_mut() = groups;
         }
+        let classes = crate::contextual_positioning::plan_kerning_group_classes(&slot.layer);
+        crate::contextual_positioning::apply_plan(&mut slot.layer, &classes)?;
 
         if slot.options.automatics && !affected.is_empty() {
             let list: Vec<SmolStr> = affected.into_iter().collect();
@@ -2906,6 +2908,45 @@ impl SessionArena {
             serde_json::Value::Bool(enabled),
         );
         Ok(())
+    }
+
+    /// Contextual positioning rules in the font’s feature code.
+    pub fn positioning_rules(
+        &self,
+        handle: FontHandle,
+    ) -> CoreResult<crate::contextual_positioning::PositioningRules> {
+        Ok(crate::contextual_positioning::list_rules(&self.slot(handle)?.layer))
+    }
+
+    /// Feature classes a glyph is in, smallest first, with their sizes.
+    pub fn feature_classes_with(
+        &self,
+        handle: FontHandle,
+        glyph: &str,
+    ) -> CoreResult<Vec<(String, usize)>> {
+        Ok(crate::contextual_positioning::classes_with_glyph(&self.slot(handle)?.layer, glyph))
+    }
+
+    /// Places where the rules apply in runs of glyph names in logical order.
+    pub fn match_positioning_rules(
+        &self,
+        handle: FontHandle,
+        runs: &[Vec<SmolStr>],
+    ) -> CoreResult<Vec<crate::contextual_positioning::RuleHit>> {
+        Ok(crate::contextual_positioning::match_rules(&self.slot(handle)?.layer, runs))
+    }
+
+    /// Create, change or delete a contextual positioning rule. Returns the id of
+    /// the rule, or `None` after a deletion.
+    pub fn edit_positioning_rule(
+        &mut self,
+        handle: FontHandle,
+        edit: &crate::contextual_positioning::RuleEdit,
+    ) -> CoreResult<Option<String>> {
+        let slot = self.slot_mut_writable(handle, "edit_positioning_rule")?;
+        let plan = crate::contextual_positioning::plan_edit(&slot.layer, edit)?;
+        crate::contextual_positioning::apply_plan(&mut slot.layer, &plan)?;
+        Ok(plan.rule_id)
     }
 
     pub fn set_feature_class(

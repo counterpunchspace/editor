@@ -508,6 +508,12 @@ declare global {
                 message: string;
             } | null;
             openFeatureCompilationError: (errorInput: unknown) => void;
+            openFeatureCodeLine: (
+                item:
+                    | { type: 'feature'; key: number }
+                    | { type: 'prefix'; key: string },
+                line: number
+            ) => void;
         };
 
         // From glyph-canvas.js

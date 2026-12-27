@@ -7279,6 +7279,126 @@ pub fn core_comment_out_feature_lines_referencing_deleted_glyphs(
     })
 }
 
+/// All contextual positioning rules in the font’s feature code, with the number
+/// values they use, as JSON.
+#[wasm_bindgen]
+pub fn doc_positioning_rules(handle: u32) -> Result<String, JsValue> {
+    let rules = with_doc_read_layer_result(handle, Default::default, |layer| {
+        Ok(counterpunch_core::contextual_positioning::list_rules(layer))
+    })?;
+    serde_json::to_string(&rules).map_err(err_to_js)
+}
+
+/// Where the rules apply in `runs_json`: a list of shaping runs, each a list of
+/// glyph names in logical order.
+#[wasm_bindgen]
+pub fn doc_match_positioning_rules(handle: u32, runs_json: &str) -> Result<String, JsValue> {
+    let runs: Vec<Vec<SmolStr>> = serde_json::from_str(runs_json).map_err(err_to_js)?;
+    let hits = with_doc_read_layer_result(handle, Vec::new, |layer| {
+        Ok(counterpunch_core::contextual_positioning::match_rules(layer, &runs))
+    })?;
+    serde_json::to_string(&hits).map_err(err_to_js)
+}
+
+/// Work out what an edit to a positioning rule changes. The caller writes the
+/// plan through the recorded model setters, so nothing is mutated here.
+#[wasm_bindgen]
+pub fn doc_plan_positioning_edit(handle: u32, edit_json: &str) -> Result<String, JsValue> {
+    let edit: counterpunch_core::contextual_positioning::RuleEdit =
+        serde_json::from_str(edit_json).map_err(err_to_js)?;
+    let plan = with_doc_read_layer_result(
+        handle,
+        Default::default,
+        |layer| match counterpunch_core::contextual_positioning::plan_edit(layer, &edit) {
+            Ok(plan) => Ok(plan),
+            Err(counterpunch_core::error::CoreError::InvalidArgument(message)) => {
+                Err(err_to_js(message))
+            }
+            Err(error) => Err(err_to_js(error)),
+        },
+    )?;
+    serde_json::to_string(&plan).map_err(err_to_js)
+}
+
+/// New code for the classes made from kerning groups that no longer match
+/// their group.
+#[wasm_bindgen]
+pub fn doc_plan_kerning_group_classes(handle: u32) -> Result<String, JsValue> {
+    let plan = with_doc_read_layer_result(handle, Default::default, |layer| {
+        Ok(counterpunch_core::contextual_positioning::plan_kerning_group_classes(layer))
+    })?;
+    serde_json::to_string(&plan).map_err(err_to_js)
+}
+
+/// Feature classes a glyph is in, as JSON `[[name, member count], …]`.
+#[wasm_bindgen]
+pub fn doc_feature_classes_with(handle: u32, glyph: &str) -> Result<String, JsValue> {
+    let classes = with_doc_read_layer_result(handle, Vec::new, |layer| {
+        Ok(counterpunch_core::contextual_positioning::classes_with_glyph(layer, glyph))
+    })?;
+    serde_json::to_string(&classes).map_err(err_to_js)
+}
+
+/// Characters a font has to contain for `doc_positioning_examples`.
+#[wasm_bindgen]
+pub fn doc_positioning_example_candidates(
+    handle: u32,
+    rule_id: &str,
+    unloaded_json: &str,
+) -> Result<String, JsValue> {
+    let unloaded = serde_json::from_str(unloaded_json).map_err(err_to_js)?;
+    let candidates = with_doc_read_layer_result(handle, Default::default, |layer| {
+        counterpunch_core::contextual_positioning::example_candidates(layer, rule_id, &unloaded)
+            .map_err(err_to_js)
+    })?;
+    Ok(candidates.text)
+}
+
+/// Texts in which a rule applies, shaped with a font from `harfrust_create_font`.
+#[wasm_bindgen]
+pub fn doc_positioning_examples(
+    handle: u32,
+    rule_id: &str,
+    font_id: u32,
+    features_str: &str,
+    unloaded_json: &str,
+) -> Result<String, JsValue> {
+    let unloaded = serde_json::from_str(unloaded_json).map_err(err_to_js)?;
+    let entry = lock_hf()
+        .get(&font_id)
+        .map(Arc::clone)
+        .ok_or_else(|| JsValue::from_str(&format!("harfrust font {font_id} not found")))?;
+    let features: Vec<&str> = features_str
+        .split(',')
+        .map(str::trim)
+        .filter(|feature| !feature.is_empty())
+        .collect();
+    let mut names: HashMap<i32, SmolStr> = HashMap::new();
+    let shape = |text: &str| -> Vec<SmolStr> {
+        let packed = entry
+            .shape_packed_utf16(text, &features, None, None, None)
+            .unwrap_or_default();
+        let mut glyphs: Vec<SmolStr> = packed
+            .chunks_exact(6)
+            .map(|glyph| {
+                names
+                    .entry(glyph[0])
+                    .or_insert_with(|| SmolStr::new(entry.glyph_name(glyph[0] as u32)))
+                    .clone()
+            })
+            .collect();
+        if text.chars().any(counterpunch_core::contextual_positioning::is_right_to_left) {
+            glyphs.reverse();
+        }
+        glyphs
+    };
+    let examples = with_doc_read_layer_result(handle, Default::default, |layer| {
+        counterpunch_core::contextual_positioning::derive_examples(layer, rule_id, &unloaded, shape)
+            .map_err(err_to_js)
+    })?;
+    serde_json::to_string(&examples).map_err(err_to_js)
+}
+
 #[wasm_bindgen]
 pub fn core_rewrite_feature_code_for_rename(
     code: &str,

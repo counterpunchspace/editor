@@ -2,6 +2,7 @@ import {
     getUndoRedoContext,
     resetUndoRedoContextStickyState
 } from '../js/undo-redo-context';
+import { resolveUndoSurfaceAffinity } from '../js/change-log';
 
 describe('getUndoRedoContext', () => {
     const originalGlyphCanvas = window.glyphCanvas;
@@ -214,5 +215,23 @@ describe('getUndoRedoContext', () => {
             historyTargetKey: null,
             surface: 'font'
         });
+    });
+});
+
+describe('resolveUndoSurfaceAffinity', () => {
+    const featureEdit = {
+        contextSurface: 'canvas',
+        compileChangeSource: 'feature-code',
+        historyTargetKey: 'feature:mkmk'
+    };
+
+    test('feature code changed on the canvas undoes on the canvas', () => {
+        expect(
+            resolveUndoSurfaceAffinity({ ...featureEdit, explicit: 'canvas' })
+        ).toBe('canvas');
+    });
+
+    test('other feature code edits stay on the feature’s own undo stack', () => {
+        expect(resolveUndoSurfaceAffinity(featureEdit)).toBeNull();
     });
 });

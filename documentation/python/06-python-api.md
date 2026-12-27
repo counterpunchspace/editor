@@ -248,6 +248,48 @@ Read a font-stored plugin setting.
 #### `setPluginSetting(plugin_id: str, setting_id: str, value: JsonValue) -> None`
 Write a font-stored plugin setting.
 
+#### `positioningRules() -> dict[str, JsonValue]`
+Contextual positioning rules in the feature code.
+
+Returns `rules`, and `numbers` with the number values they use per
+station id.
+
+**Example:**
+```python
+for rule in font.positioningRules()["rules"]:
+    print(rule["id"], rule["code"])
+```
+
+#### `featureClassesWith(glyphName: str) -> list[tuple[str, int]]`
+Feature classes a glyph is in, smallest first, as (name, member count).
+
+#### `matchPositioningRules(runs: Iterable[Iterable[str]]) -> list[dict[str, JsonValue]]`
+Where the rules apply in runs of glyph names, given in logical order.
+
+#### `editPositioningRule(edit: dict[str, JsonValue]) -> str | None`
+Create, change or delete a contextual positioning rule in the feature code.
+
+Returns the rule’s id, or `None` after a deletion.
+
+**Example:**
+```python
+font.editPositioningRule({
+    "op": "create",
+    "kind": "marks",
+    "slots": [
+        {"code": "behDotless-ar.init"},
+        {"code": "@behdotbelow", "moves": True},
+        {"code": "dal-ar.fina reh-ar.fina"},
+    ],
+    "lookPastMarks": True,
+    "value": {
+        "slot": 1,
+        "stationId": font.stations[0].id,
+        "amounts": [-30, None, None, None],
+    },
+})
+```
+
 <!-- standalone-only-start -->
 ### Standalone `counterpunch-py` Runtime (File, Cloud, Compile & Shape)
 

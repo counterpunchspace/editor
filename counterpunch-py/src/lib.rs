@@ -552,6 +552,42 @@ arena_pyfn!(fn remove_feature_prefix(handle: u32, name: &str) -> ());
 arena_pyfn!(fn rename_feature_prefix(handle: u32, old_name: &str, new_name: &str) -> ());
 
 #[pyfunction]
+fn positioning_rules(handle: u32) -> PyResult<String> {
+    let rules = lock_arena()
+        .positioning_rules(FontHandle(handle))
+        .map_err(map_err)?;
+    serde_json::to_string(&rules).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn feature_classes_with(handle: u32, glyph: &str) -> PyResult<Vec<(String, usize)>> {
+    lock_arena()
+        .feature_classes_with(FontHandle(handle), glyph)
+        .map_err(map_err)
+}
+
+#[pyfunction]
+fn match_positioning_rules(handle: u32, runs: Vec<Vec<String>>) -> PyResult<String> {
+    let runs: Vec<Vec<SmolStr>> = runs
+        .into_iter()
+        .map(|run| run.into_iter().map(SmolStr::from).collect())
+        .collect();
+    let hits = lock_arena()
+        .match_positioning_rules(FontHandle(handle), &runs)
+        .map_err(map_err)?;
+    serde_json::to_string(&hits).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn edit_positioning_rule(handle: u32, edit_json: &str) -> PyResult<Option<String>> {
+    let edit: counterpunch_core::contextual_positioning::RuleEdit =
+        serde_json::from_str(edit_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    lock_arena()
+        .edit_positioning_rule(FontHandle(handle), &edit)
+        .map_err(map_err)
+}
+
+#[pyfunction]
 #[pyo3(signature = (handle, tag, code, automatic=false, index=None))]
 fn add_feature(
     handle: u32,
@@ -1566,6 +1602,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(set_feature_prefix, m)?)?;
     m.add_function(wrap_pyfunction!(remove_feature_prefix, m)?)?;
     m.add_function(wrap_pyfunction!(rename_feature_prefix, m)?)?;
+    m.add_function(wrap_pyfunction!(positioning_rules, m)?)?;
+    m.add_function(wrap_pyfunction!(feature_classes_with, m)?)?;
+    m.add_function(wrap_pyfunction!(match_positioning_rules, m)?)?;
+    m.add_function(wrap_pyfunction!(edit_positioning_rule, m)?)?;
     m.add_function(wrap_pyfunction!(add_feature, m)?)?;
     m.add_function(wrap_pyfunction!(set_feature, m)?)?;
     m.add_function(wrap_pyfunction!(remove_feature, m)?)?;

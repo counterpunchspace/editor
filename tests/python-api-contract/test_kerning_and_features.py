@@ -71,3 +71,37 @@ def test_kerning_group_management_and_cleanup(font: Any) -> None:
     cleaned = font.cleanUpKerningPairs()
     assert cleaned["removedRedundantCount"] >= 1
     assert "A:V" not in reg.kerning
+
+
+def test_contextual_positioning_rules(font: Any) -> None:
+    assert font.positioningRules()["rules"] == []
+    station = font.findStation("m-reg")
+    rule_id = font.editPositioningRule(
+        {
+            "op": "create",
+            "kind": "kerning",
+            "lookup": "a_v_a",
+            "slots": [{"code": "A", "moves": True}, {"code": "V"}, {"code": "A"}],
+            "lookPastMarks": True,
+            "example": {"text": "AVA", "features": []},
+            "value": {
+                "slot": 0,
+                "stationId": station.id,
+                "amounts": [None, None, -30, None],
+            },
+        }
+    )
+    listed = font.positioningRules()
+    assert [rule["id"] for rule in listed["rules"]] == [rule_id]
+    assert listed["rules"][0]["example"]["text"] == "AVA"
+    assert font.matchPositioningRules([["V", "A", "V", "A"], ["A", "V"]]) == [
+        {"ruleId": rule_id, "run": 0, "glyphs": [1, 2, 3]}
+    ]
+    kern = next(entry for entry in font.features.features if entry[0] == "kern")
+    code = kern[1]["code"]
+    assert code.index("lookup a_v_a") < code.index("# Automatic Code")
+
+    assert font.editPositioningRule({"op": "delete", "ruleId": rule_id}) is None
+    assert font.positioningRules()["rules"] == []
+
+    assert ("UPPER", 2) in [tuple(entry) for entry in font.featureClassesWith("A")]

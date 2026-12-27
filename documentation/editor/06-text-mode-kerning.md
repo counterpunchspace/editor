@@ -45,4 +45,6 @@ Open **Font → Kerning Editor…** to inspect and edit both **Pairs** and **Gro
 - **Groups view:** Browse all left (**LKG**) and right (**RKG**) kerning groups, inspect ungrouped glyphs, remove members, select a group’s members in Overview, rename groups (updating all LTR and RTL pairs), merge one group into another, or delete a group.
 - **Automatic groups & Clean up pairs:** Toggle **Automatic groups** on or off for the whole font, or click **Clean up pairs** to promote unambiguous direct glyph pairs into group pairs and remove redundant exceptions that already match their group value.
 
+To kern a pair only next to a certain third letter, see [Contextual positioning](09-contextual-positioning.md).
+
 Related: [Kerning and kerning groups](../type-design/02-kerning.md), [Glyph editor](01-glyph-editor.md), [Sidebearing arithmetics](04-sidebearing-arithmetics.md), and [Keyboard shortcuts](../reference/keyboard-shortcuts.md).

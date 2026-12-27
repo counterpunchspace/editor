@@ -3537,6 +3537,54 @@ class Font(_ModelBase):
         """Write a font-stored plugin setting."""
         self._backend.set_plugin_setting(str(plugin_id), str(setting_id), value)
 
+    def positioningRules(self) -> dict[str, JsonValue]:
+        """Contextual positioning rules in the feature code.
+
+        Returns `rules`, and `numbers` with the number values they use per
+        station id.
+
+        Example:
+            ```python
+            for rule in font.positioningRules()["rules"]:
+                print(rule["id"], rule["code"])
+            ```
+        """
+        return self._backend.positioning_rules()
+
+    def featureClassesWith(self, glyphName: str) -> list[tuple[str, int]]:
+        """Feature classes a glyph is in, smallest first, as (name, member count)."""
+        return self._backend.feature_classes_with(glyphName)
+
+    def matchPositioningRules(self, runs: Iterable[Iterable[str]]) -> list[dict[str, JsonValue]]:
+        """Where the rules apply in runs of glyph names, given in logical order."""
+        return self._backend.match_positioning_rules([[str(n) for n in run] for run in runs])
+
+    def editPositioningRule(self, edit: dict[str, JsonValue]) -> str | None:
+        """Create, change or delete a contextual positioning rule in the feature code.
+
+        Returns the rule’s id, or `None` after a deletion.
+
+        Example:
+            ```python
+            font.editPositioningRule({
+                "op": "create",
+                "kind": "marks",
+                "slots": [
+                    {"code": "behDotless-ar.init"},
+                    {"code": "@behdotbelow", "moves": True},
+                    {"code": "dal-ar.fina reh-ar.fina"},
+                ],
+                "lookPastMarks": True,
+                "value": {
+                    "slot": 1,
+                    "stationId": font.stations[0].id,
+                    "amounts": [-30, None, None, None],
+                },
+            })
+            ```
+        """
+        return self._backend.edit_positioning_rule(edit)
+
     def analyzeOpenTypeCode(self, code: str) -> OpenTypeCodeAnalysis:
         """Analyze OpenType feature code for GSUB/GPOS rules."""
         return self._backend.analyze_opentype_code(str(code))

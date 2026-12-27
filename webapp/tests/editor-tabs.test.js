@@ -262,6 +262,47 @@ describe('EditorTabsController', () => {
         delete window.patchSyncEngine;
     });
 
+    test('a temporary tab is never saved and leads back to the text', () => {
+        const { host } = createMockHost();
+        const controller = new EditorTabsController(host);
+        window.fontManager = { setFormatSpecific: jest.fn() };
+        controller.loadFromFont({
+            [GLYPHS_DISPLAY_STRINGS_KEY]: ['My text', 'Other']
+        });
+        controller.openTemporaryTab('Example');
+        expect(host.textRunEditor.textBuffer).toBe('Example');
+        expect(controller.getActiveTab().text).toBe('Example');
+        controller.flushToFont({ markDirty: true });
+        for (const [, value] of window.fontManager.setFormatSpecific.mock.calls)
+            expect(JSON.stringify(value)).not.toContain('Example');
+
+        // Choosing the tab it was opened from closes it.
+        expect(controller.switchTab('tab-1')).toBe(true);
+        expect(controller.hasTemporaryTab).toBe(false);
+        expect(host.textRunEditor.textBuffer).toBe('My text');
+
+        controller.openTemporaryTab('Example');
+        expect(controller.closeTab('temporary')).toBe(true);
+        expect(host.textRunEditor.textBuffer).toBe('My text');
+        expect(controller.getTabs()).toHaveLength(2);
+        delete window.fontManager;
+    });
+
+    test('a temporary tab can be kept', () => {
+        const controller = new EditorTabsController(createMockHost().host);
+        controller.loadFromFont({
+            [GLYPHS_DISPLAY_STRINGS_KEY]: ['My text']
+        });
+        controller.openTemporaryTab('Example');
+        controller.keepTemporaryTab();
+        expect(controller.hasTemporaryTab).toBe(false);
+        expect(controller.getTabs().map((tab) => tab.text)).toEqual([
+            'My text',
+            'Example'
+        ]);
+        expect(controller.getActiveTab().text).toBe('Example');
+    });
+
     test('snapshots and restores text, paragraph width, viewport, line height, and preview splits across tab switches', () => {
         const {
             host,

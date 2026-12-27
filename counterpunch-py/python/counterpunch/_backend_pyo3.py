@@ -156,6 +156,18 @@ class PyO3Backend:
     def rename_feature_prefix(self, old_name: str, new_name: str) -> None:
         _core.rename_feature_prefix(self._handle, str(old_name), str(new_name))
 
+    def positioning_rules(self) -> dict[str, Any]:
+        return json.loads(_core.positioning_rules(self._handle))
+
+    def feature_classes_with(self, glyph_name: str) -> list[tuple[str, int]]:
+        return _core.feature_classes_with(self._handle, glyph_name)
+
+    def match_positioning_rules(self, runs: list[list[str]]) -> list[dict[str, Any]]:
+        return json.loads(_core.match_positioning_rules(self._handle, runs))
+
+    def edit_positioning_rule(self, edit: dict[str, Any]) -> str | None:
+        return _core.edit_positioning_rule(self._handle, json.dumps(edit))
+
     def add_feature(
         self, tag: str, code: str, automatic: bool = False, index: int | None = None
     ) -> int:

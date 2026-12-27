@@ -178,7 +178,8 @@ export function isEditorOwnedFontPath(path: string): boolean {
 
 /**
  * Which non-Font undo surface should own this font-scoped (or mixed) edit.
- * Automation and feature targets stay on their dedicated surfaces.
+ * Automation and feature targets stay on their dedicated surfaces, unless the
+ * feature code was changed by an edit on the canvas (`explicit: 'canvas'`).
  */
 export function resolveUndoSurfaceAffinity(options: {
     explicit?: UndoSurfaceAffinity | null;
@@ -189,7 +190,7 @@ export function resolveUndoSurfaceAffinity(options: {
     transactionLabel?: string | null;
     paths?: string[];
 }): UndoSurfaceAffinity | null {
-    if (options.historyTargetKey) {
+    if (options.historyTargetKey && options.explicit !== 'canvas') {
         return null;
     }
     if (

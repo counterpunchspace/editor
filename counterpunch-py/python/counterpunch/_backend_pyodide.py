@@ -492,6 +492,23 @@ class PyodideJSBackend:
         finally:
             self._invalidate_caches()
 
+    def positioning_rules(self) -> dict[str, Any]:
+        return _to_py_json(self._js_font.positioningRules())
+
+    def feature_classes_with(self, glyph_name: str) -> list[tuple[str, int]]:
+        classes = _to_py_json(self._js_font.featureClassesWith(glyph_name))
+        return [(str(name), int(size)) for name, size in classes]
+
+    def match_positioning_rules(self, runs: list[list[str]]) -> list[dict[str, Any]]:
+        return _to_py_json(self._js_font.matchPositioningRules(_to_js_value(runs)))
+
+    def edit_positioning_rule(self, edit: dict[str, Any]) -> str | None:
+        try:
+            rule_id = self._js_font.editPositioningRule(_to_js_value(edit))
+            return None if _is_nullish(rule_id) else str(rule_id)
+        finally:
+            self._invalidate_caches()
+
     def rename_kerning_group(self, is_first: bool, old_name: str, new_name: str) -> dict[str, Any]:
         try:
             side = "first" if is_first else "second"
