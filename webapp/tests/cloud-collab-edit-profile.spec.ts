@@ -286,10 +286,11 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
             await waitForCloudLiveIdle(pageM);
 
             const cloudUrl = editorHrefWithTestMode(
-                `${LOCAL_EDITOR_ORIGIN}/?cloud=${encodeURIComponent(assetId)}`
+                `${LOCAL_EDITOR_ORIGIN}/?file=cloud:///${encodeURIComponent(assetId)}`
             );
             await gotoEditorPage(pageO2, cloudUrl);
             await waitForCanvasReady(pageO2);
+            await waitForOpenSessionReady(pageO2, assetId);
             await waitForBridgeReady(pageO2);
             await waitForCloudLiveIdle(pageO2);
 
