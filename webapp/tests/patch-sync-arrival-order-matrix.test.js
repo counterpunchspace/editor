@@ -1131,4 +1131,63 @@ describe('PatchSyncEngine arrival-order permutation matrix (Layout 2 & Catch-Up 
             }
         });
     });
+
+    describe('9. CT-18: Font addGlyph / deleteGlyphs / removeGlyph keep materialized glyphOrder in sync', () => {
+        test('addGlyph, deleteGlyphs, and removeGlyph update materialized glyphOrder on the model', async () => {
+            const { Font } = await import('../js/babelfont-model.ts');
+            const font = new Font({
+                upm: 1000,
+                masters: [
+                    { id: 'M1', name: { dflt: 'Regular' }, location: {} }
+                ],
+                glyphOrder: ['a', 'b'],
+                glyphs: [
+                    {
+                        name: 'a',
+                        category: 'Base',
+                        exported: true,
+                        codepoints: [0x61],
+                        layers: [
+                            {
+                                id: 'M1',
+                                master: { DefaultForMaster: 'M1' },
+                                width: 500,
+                                shapes: []
+                            }
+                        ]
+                    },
+                    {
+                        name: 'b',
+                        category: 'Base',
+                        exported: true,
+                        codepoints: [0x62],
+                        layers: [
+                            {
+                                id: 'M1',
+                                master: { DefaultForMaster: 'M1' },
+                                width: 500,
+                                shapes: []
+                            }
+                        ]
+                    }
+                ]
+            });
+
+            font.addGlyph('c', 'Base');
+            expect(JSON.parse(font.toJSONString()).glyphOrder).toEqual([
+                'a',
+                'b',
+                'c'
+            ]);
+
+            font.deleteGlyphs(['b']);
+            expect(JSON.parse(font.toJSONString()).glyphOrder).toEqual([
+                'a',
+                'c'
+            ]);
+
+            expect(font.removeGlyph('c')).toBe(true);
+            expect(JSON.parse(font.toJSONString()).glyphOrder).toEqual(['a']);
+        });
+    });
 });

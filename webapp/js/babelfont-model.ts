@@ -14837,6 +14837,19 @@ export class Font extends ModelBase {
         // Insert the clone directly after the source glyph
         assertModelMutationAllowed();
         this._doc().glyphs.splice(insertIndex, 0, clonedData);
+        const rawGlyphOrderBefore = (this._doc() as Unsafe).glyphOrder;
+        const prevGlyphOrder = Array.isArray(rawGlyphOrderBefore)
+            ? [...rawGlyphOrderBefore]
+            : null;
+        if (prevGlyphOrder && !prevGlyphOrder.includes(newName)) {
+            const nextOrder = [...prevGlyphOrder];
+            nextOrder.splice(
+                Math.min(insertIndex, nextOrder.length),
+                0,
+                newName
+            );
+            (this._doc() as Unsafe).glyphOrder = nextOrder;
+        }
         this._glyphWrappers = null; // Invalidate cache
         this.invalidateGlyphNameIndex();
         this.invalidateReverseComponentIndex();
@@ -14844,6 +14857,9 @@ export class Font extends ModelBase {
             recordAddAndMarkDirty(['glyphs', newName], clonedData, this);
         } catch (error) {
             this._doc().glyphs.splice(insertIndex, 1);
+            if (prevGlyphOrder) {
+                (this._doc() as Unsafe).glyphOrder = prevGlyphOrder;
+            }
             this._glyphWrappers = null;
             this.invalidateGlyphNameIndex();
             this.invalidateReverseComponentIndex();
@@ -15894,6 +15910,15 @@ export class Font extends ModelBase {
                 ? options.insertIndex
                 : this._doc().glyphs.length;
         this._doc().glyphs.splice(insertIndex, 0, glyphData);
+        const rawGlyphOrderBefore = (this._doc() as Unsafe).glyphOrder;
+        const prevGlyphOrder = Array.isArray(rawGlyphOrderBefore)
+            ? [...rawGlyphOrderBefore]
+            : null;
+        if (prevGlyphOrder && !prevGlyphOrder.includes(name)) {
+            const nextOrder = [...prevGlyphOrder];
+            nextOrder.splice(Math.min(insertIndex, nextOrder.length), 0, name);
+            (this._doc() as Unsafe).glyphOrder = nextOrder;
+        }
         this._glyphWrappers = null; // Invalidate cache
         this.invalidateGlyphNameIndex();
         // PM-252: A newly added glyph has 0 shapes/components, so keep any
@@ -15931,6 +15956,9 @@ export class Font extends ModelBase {
             recordAddAndMarkDirty(['glyphs', name], glyph.toJSON(), this, true);
         } catch (error) {
             this._doc().glyphs.splice(insertIndex, 1);
+            if (prevGlyphOrder) {
+                (this._doc() as Unsafe).glyphOrder = prevGlyphOrder;
+            }
             this._glyphWrappers = null;
             this.invalidateGlyphNameIndex();
             this.invalidateReverseComponentIndex();
@@ -16289,6 +16317,18 @@ export class Font extends ModelBase {
                 for (const entry of removedDesc) {
                     spliceArrayDiscard(docGlyphs, entry.index, 1);
                 }
+                const rawGlyphOrderBefore = (this._doc() as Unsafe).glyphOrder;
+                const prevGlyphOrder = Array.isArray(rawGlyphOrderBefore)
+                    ? [...rawGlyphOrderBefore]
+                    : null;
+                if (prevGlyphOrder) {
+                    const nextOrder = prevGlyphOrder.filter(
+                        (entryName) => !deletedNames.has(entryName)
+                    );
+                    if (nextOrder.length !== prevGlyphOrder.length) {
+                        (this._doc() as Unsafe).glyphOrder = nextOrder;
+                    }
+                }
                 try {
                     for (const entry of removedEntries) {
                         recordRemoveAndMarkDirty(
@@ -16304,6 +16344,9 @@ export class Font extends ModelBase {
                     );
                     for (const entry of removedAsc) {
                         docGlyphs.splice(entry.index, 0, entry.data);
+                    }
+                    if (prevGlyphOrder) {
+                        (this._doc() as Unsafe).glyphOrder = prevGlyphOrder;
                     }
                     this._glyphWrappers = null;
                     this.invalidateGlyphNameIndex();
@@ -16377,6 +16420,18 @@ export class Font extends ModelBase {
             assertModelMutationAllowed();
             const [removedGlyph] = this._doc().glyphs.splice(index, 1);
             if (removedGlyph === undefined) return false;
+            const rawGlyphOrderBefore = (this._doc() as Unsafe).glyphOrder;
+            const prevGlyphOrder = Array.isArray(rawGlyphOrderBefore)
+                ? [...rawGlyphOrderBefore]
+                : null;
+            if (prevGlyphOrder) {
+                const nextOrder = prevGlyphOrder.filter(
+                    (entryName) => entryName !== name
+                );
+                if (nextOrder.length !== prevGlyphOrder.length) {
+                    (this._doc() as Unsafe).glyphOrder = nextOrder;
+                }
+            }
             this._glyphWrappers = null; // Invalidate cache
             this.invalidateGlyphNameIndex();
             this.invalidateReverseComponentIndex();
@@ -16384,6 +16439,9 @@ export class Font extends ModelBase {
                 recordRemoveAndMarkDirty(['glyphs', name], removedGlyph, this);
             } catch (error) {
                 this._doc().glyphs.splice(index, 0, removedGlyph);
+                if (prevGlyphOrder) {
+                    (this._doc() as Unsafe).glyphOrder = prevGlyphOrder;
+                }
                 this._glyphWrappers = null;
                 this.invalidateGlyphNameIndex();
                 this.invalidateReverseComponentIndex();
