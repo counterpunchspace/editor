@@ -37,7 +37,16 @@ export function queryCallers(query) {
     try {
         output = execFileSync(
             "npx",
-            ["--no-install", "gitnexus", "cypher", query],
+            // Name this checkout by path: with a second worktree indexed,
+            // GitNexus refuses to pick one of two repositories called "editor".
+            [
+                "--no-install",
+                "gitnexus",
+                "cypher",
+                "--repo",
+                repositoryRoot,
+                query,
+            ],
             {
                 cwd: repositoryRoot,
                 encoding: "utf8",
