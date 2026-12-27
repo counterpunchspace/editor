@@ -12658,7 +12658,9 @@ test.describe('cloud collaboration fuzz', () => {
                         'Phase 2f-py (4+6/7, FH-1): renamed+merged group pair synced'
                     ).toBe(-35);
                     expect(
-                        snapshot.kerning?.M1?.['@fuzz_py_mg_dst:i'],
+                        snapshot.kerning?.M1?.[
+                            mgDetail?.promotedPair ?? '@fuzz_py_mg_dst:i'
+                        ],
                         'Phase 2f-py (4+6/7, FH-1): promoted group pair synced'
                     ).toBe(-15);
                     expect(

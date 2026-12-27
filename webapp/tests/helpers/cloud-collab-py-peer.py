@@ -826,13 +826,38 @@ def _apply_edit(
             groups[dst_group] = [dst_glyph]
             font.first_kern_groups = groups
 
+            # Determine the effective right-side key if `promote_right` already
+            # belongs to a second-side kerning group from earlier random steps.
+            second_groups = dict(font.second_kern_groups)
+            promote_right_group = next(
+                (
+                    gname
+                    for gname, members in second_groups.items()
+                    if promote_right in members
+                ),
+                None,
+            )
+            promoted_right_key = (
+                f"@{promote_right_group}"
+                if promote_right_group
+                else promote_right
+            )
+
             # Clear any pre-existing pairs on our probe keys so cleanup is deterministic.
-            for probe_key in (
+            probe_keys = [
                 (f"@{dst_group}", redundant_right),
                 (f"@{dst_group}", promote_right),
+                (f"@{dst_group}", promoted_right_key),
                 (src_glyph, promote_right),
+                (src_glyph, promoted_right_key),
                 (dst_glyph, redundant_right),
-            ):
+                (dst_glyph, promoted_right_key),
+            ]
+            if promote_right_group:
+                for member in second_groups.get(promote_right_group, []):
+                    probe_keys.append((src_glyph, member))
+                    probe_keys.append((dst_glyph, member))
+            for probe_key in probe_keys:
                 if probe_key in st.kerning:
                     del st.kerning[probe_key]
 
@@ -840,7 +865,7 @@ def _apply_edit(
             rename_res = font.renameKerningGroup("first", src_group, renamed_group)
             merge_res = font.mergeKerningGroups("first", renamed_group, dst_group)
             # Add a redundant exception matching @dst_group:redundant_right and a
-            # promotable direct pair dst_glyph:promote_right -> @dst_group:promote_right.
+            # promotable direct pair dst_glyph:promote_right -> @dst_group:promoted_right_key.
             st.kerning[(src_glyph, redundant_right)] = group_val
             st.kerning[(dst_glyph, promote_right)] = promote_val
             cleanup_res = font.cleanUpKerningPairs()
@@ -851,7 +876,7 @@ def _apply_edit(
                 "cleanup": cleanup_res,
                 "finalGroup": dst_group,
                 "groupPair": f"@{dst_group}:{redundant_right}",
-                "promotedPair": f"@{dst_group}:{promote_right}",
+                "promotedPair": f"@{dst_group}:{promoted_right_key}",
             }
             font.setCounterpunchManagesKerningGroups(prev_managed)
         ltr = params.get("ltr")
