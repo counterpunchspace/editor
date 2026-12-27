@@ -891,28 +891,44 @@ function derivePropertyFromPath(path: string): string {
     return lastSegment;
 }
 
-const DERIVED_ENTRY_GETTERS: Record<string, (path: string) => unknown> = {
-    glyphName: deriveGlyphNameFromPath,
-    layerId: deriveDrawingIdFromPath,
-    objectType: (path) => deriveObjectInfoFromPath(path).objectType,
-    objectId: (path) => deriveObjectInfoFromPath(path).objectId,
-    property: derivePropertyFromPath,
-    touchedPaths: (path) => [path],
-    touchedGlyphNames: (path) => deriveGlyphNamesFromPaths([path]),
-    touchedDrawingKeys: (path) => deriveDrawingTouchKeysFromPaths([path])
+function derivedEntryGetter(
+    derive: (path: string) => unknown
+): PropertyDescriptor {
+    return {
+        configurable: true,
+        enumerable: false,
+        get(this: ChangeLogEntry) {
+            return derive(this.path);
+        }
+    };
+}
+
+/**
+ * One getter per key, shared by all entries. A closure per entry costs about
+ * 2 KB each, which the log’s byte cap doesn’t count. The getters stay on the
+ * entry itself: window messages only unwrap objects with a plain prototype.
+ */
+const DERIVED_ENTRY_ACCESSORS: PropertyDescriptorMap = {
+    glyphName: derivedEntryGetter(deriveGlyphNameFromPath),
+    layerId: derivedEntryGetter(deriveDrawingIdFromPath),
+    objectType: derivedEntryGetter(
+        (path) => deriveObjectInfoFromPath(path).objectType
+    ),
+    objectId: derivedEntryGetter(
+        (path) => deriveObjectInfoFromPath(path).objectId
+    ),
+    property: derivedEntryGetter(derivePropertyFromPath),
+    touchedPaths: derivedEntryGetter((path) => [path]),
+    touchedGlyphNames: derivedEntryGetter((path) =>
+        deriveGlyphNamesFromPaths([path])
+    ),
+    touchedDrawingKeys: derivedEntryGetter((path) =>
+        deriveDrawingTouchKeysFromPaths([path])
+    )
 };
 
 function attachDerivedEntryAccessors(entry: ChangeLogEntry): ChangeLogEntry {
-    const descriptors: PropertyDescriptorMap = {};
-    for (const [key, derive] of Object.entries(DERIVED_ENTRY_GETTERS)) {
-        descriptors[key] = {
-            configurable: true,
-            enumerable: false,
-            get: () => derive(entry.path)
-        };
-    }
-    Object.defineProperties(entry, descriptors);
-    return entry;
+    return Object.defineProperties(entry, DERIVED_ENTRY_ACCESSORS);
 }
 
 function normalizeHistoryAction(
