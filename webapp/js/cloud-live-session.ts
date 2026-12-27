@@ -62,12 +62,14 @@ import {
     abortSignalWithTimeout,
     canReuseRoomToken,
     CLOUD_ASSET_DELETED_MESSAGE,
+    CLOUD_OTHER_ACCOUNT_MESSAGE,
     CloudRefusalError,
     CloudRoomHttpError,
     isDeletedCloudCredentialError,
     collectStaleResidentGlyphIds,
     createMicrotaskRevisionLookup,
     extractRoleFromRoomToken,
+    userIdFromRoomToken,
     isTerminalDocumentError,
     isTransientRoomHttpAnswer,
     OUTBOUND_ACK_TIMEOUT_MS,
@@ -423,6 +425,14 @@ export function catchUpBatchOutcome(
         : null;
 }
 
+/** The refreshed token belongs to another account than the unsent edits. */
+class OtherAccountError extends Error {
+    constructor() {
+        super(CLOUD_OTHER_ACCOUNT_MESSAGE);
+        this.name = 'OtherAccountError';
+    }
+}
+
 export class CloudLiveSession {
     private readonly _transportStates = new Map<string, GlyphTransportState>();
     private readonly _sessionErrors = new Map<string, string>();
@@ -481,6 +491,7 @@ export class CloudLiveSession {
         this._options = options;
         this.httpClientId = `http:${options.assetId}:${crypto.randomUUID()}`;
         this._token = options.token;
+        this._wal.userId = userIdFromRoomToken(options.token);
         this._roomUrl = options.roomUrl;
         this._keepRequestedGlyphSockets =
             options.keepRequestedGlyphSockets === true;
@@ -1296,7 +1307,7 @@ export class CloudLiveSession {
             adapter.markAccessRevoked?.(detail);
     }
     /** The website session ended. Stop sync and wait for sign-in. */
-    markSignedOut(): void {
+    markSignedOut(detail = CLOUD_SIGNED_OUT_MESSAGE): void {
         if (
             this._sessionLifecycle.kind === 'disconnected' ||
             this._sessionLifecycle.kind === 'access-revoked'
@@ -1309,13 +1320,9 @@ export class CloudLiveSession {
         });
         this._haltSessionOnAuthStop();
         const adapters = this._allAdapters();
-        for (const adapter of adapters) adapter.markSignedOut?.();
-        if (!this.coreAdapter) {
-            this._options.onConnectionStatus?.(
-                'error',
-                CLOUD_SIGNED_OUT_MESSAGE
-            );
-        }
+        for (const adapter of adapters) adapter.markSignedOut?.(detail);
+        if (!this.coreAdapter)
+            this._options.onConnectionStatus?.('error', detail);
     }
     /** The user signed in again: reconnect what a 401 had stopped. */
     resumeAfterSignIn(): Promise<void> {
@@ -2783,6 +2790,24 @@ export class CloudLiveSession {
             const next = await this._options.refreshCredentials();
             if (this._isDisconnected() || !next?.token || !next?.roomUrl)
                 return false;
+            const nextUserId = userIdFromRoomToken(next.token);
+            if (
+                nextUserId &&
+                this._wal.userId &&
+                nextUserId !== this._wal.userId &&
+                this._wal.unacknowledgedCount > 0
+            ) {
+                // The font on screen holds edits of the account before this
+                // one. They must not go out under the new account, and
+                // nothing made on top of them can go without them.
+                recordCollabTrace('session-waits-for-other-account', [], {
+                    asset: this._options.assetId,
+                    rows: this._wal.unacknowledgedCount
+                });
+                this.markSignedOut(CLOUD_OTHER_ACCOUNT_MESSAGE);
+                throw new OtherAccountError();
+            }
+            this._wal.userId = nextUserId ?? this._wal.userId;
             const previousRole = this._currentTokenRole();
             this._token = next.token;
             this._roomUrl = next.roomUrl;
@@ -2807,6 +2832,7 @@ export class CloudLiveSession {
             return true;
         } catch (error) {
             if (this._isDisconnected()) return false;
+            if (error instanceof OtherAccountError) throw error;
             console.warn('CloudLiveSession: credential refresh failed:', error);
             if (isSignedOutCloudCredentialError(error)) {
                 this.markSignedOut();

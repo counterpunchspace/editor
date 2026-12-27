@@ -706,6 +706,8 @@ export async function fetchCloudRoomToken(options: {
 }
 export const CLOUD_SIGNED_OUT_MESSAGE =
     'You are signed out. Sign in again to keep editing; unsent edits are kept on this device.';
+export const CLOUD_OTHER_ACCOUNT_MESSAGE =
+    'This font has unsent edits made with another account. Sign in with that account to send them, or reload the page to continue with this one; the edits are kept on this device.';
 export const CLOUD_COLLAB_RELOAD_MESSAGE =
     'Please reload the editor to continue collaborating.';
 export const CLOUD_COLLAB_FORMAT_CHANGED_MESSAGE =
@@ -743,6 +745,15 @@ export function extractRoleFromRoomToken(token: string): CloudAssetRole | null {
     )
         return payload.role;
     return null;
+}
+
+/** The account a room token was issued to, or null when it cannot be read. */
+export function userIdFromRoomToken(token: string): string | null {
+    const payload = String(token || '').split('.')[1];
+    const userId = payload
+        ? decodeBase64UrlJson<{ userId?: string | number }>(payload)?.userId
+        : null;
+    return userId ? String(userId) : null;
 }
 
 /** Minimum remaining TTL (ms) to reuse an existing room token across open/save-as. */

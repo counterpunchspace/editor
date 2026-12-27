@@ -35,6 +35,8 @@ export type CloudWalRecord = {
     /** Monotonic per-WAL append sequence; breaks same-ms `createdAt` ties and resists clock skew. */
     seq?: number;
     lastError?: string;
+    /** The account that made the edit; missing on rows of earlier releases. */
+    userId?: string;
 };
 
 function copyUpdateBytes(bytes: Uint8Array): Uint8Array {
@@ -221,7 +223,10 @@ function normalizeLoadedRecord(record: CloudWalRecord): CloudWalRecord | null {
         updateBytes,
         createdAt: Number(record.createdAt || Date.now()),
         ...(seq !== undefined ? { seq } : {}),
-        lastError: record.lastError
+        lastError: record.lastError,
+        ...(typeof record.userId === 'string' && record.userId
+            ? { userId: record.userId }
+            : {})
     };
 }
 
@@ -295,6 +300,12 @@ export class CloudDurableWal {
         kind: 'initializing',
         loaded: false
     };
+    /**
+     * The account whose token sends these rows, or null when unknown. Rows
+     * another account made are never loaded, so they are neither sent nor
+     * counted here; they stay stored for that account (CT-49).
+     */
+    userId: string | null = null;
     private _records = new Map<string, CloudWalRecord>();
     private _nextSeq = 1;
     private _pendingCount = 0;
@@ -896,6 +907,7 @@ export class CloudDurableWal {
                         request.onerror = () => reject(request.error);
                         request.onsuccess = () => {
                             const loaded: CloudWalRecord[] = [];
+                            let ofOthers = 0;
                             for (const raw of request.result as Array<
                                 CloudWalRecord & { key: string }
                             >) {
@@ -903,9 +915,22 @@ export class CloudDurableWal {
                                     continue;
                                 }
                                 const normalized = normalizeLoadedRecord(raw);
-                                if (normalized) {
+                                if (
+                                    this.userId &&
+                                    normalized?.userId &&
+                                    normalized.userId !== this.userId
+                                ) {
+                                    ofOthers += 1;
+                                } else if (normalized) {
                                     loaded.push(normalized);
                                 }
+                            }
+                            if (ofOthers > 0) {
+                                recordCollabTrace(
+                                    'wal-rows-of-other-account-kept',
+                                    [],
+                                    { asset: assetId, rows: ofOthers }
+                                );
                             }
                             resolve(loaded);
                         };
@@ -1337,9 +1362,12 @@ export class CloudDurableWal {
         if (seq !== undefined && seq >= this._nextSeq) {
             this._nextSeq = seq + 1;
         }
-        const stored = persistableRecord(
-            seq !== undefined ? { ...record, seq } : record
-        );
+        const userId = record.userId ?? existing?.userId ?? this.userId;
+        const stored = persistableRecord({
+            ...record,
+            ...(seq !== undefined ? { seq } : {}),
+            ...(userId ? { userId } : {})
+        });
         const writeVersion = ++this._nextWriteVersion;
         this._latestWriteVersion.set(stored.key, writeVersion);
         const rowsToWrite = [

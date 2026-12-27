@@ -1220,13 +1220,13 @@ export class CloudAdapter {
         this._stopForAccessLoss('access-revoked', detail, true);
     }
     /** The website session ended. Stop reconnecting until sign-in. */
-    markSignedOut(): void {
+    markSignedOut(detail = CLOUD_SIGNED_OUT_MESSAGE): void {
         if (
             this._lifecycleState.kind === 'stopped' &&
             this._lifecycleState.reason === 'access-revoked'
         )
             return;
-        this._stopForAccessLoss('signed-out', CLOUD_SIGNED_OUT_MESSAGE, false);
+        this._stopForAccessLoss('signed-out', detail, false);
     }
     /** Reconnect after the user signed in again. */
     resumeAfterSignIn(): void {
