@@ -423,15 +423,56 @@ class PyodideJSBackend:
             self._drawing_cache.popitem(last=False)
         return data
 
-    def set_font_name(self, field: str, lang: str, value: str) -> None:
+    def set_font_name(self, field: str, lang: str, value: str | None) -> None:
         try:
             names = self._js_font.names
             entry = js.Reflect.get(names, field)
-            if _is_nullish(entry):
+            if value is None:
+                if not _is_nullish(entry):
+                    js.Reflect.deleteProperty(entry, lang)
+            elif _is_nullish(entry):
                 entry = _to_js_value({lang: str(value)})
                 js.Reflect.set(names, field, entry)
             else:
                 js.Reflect.set(entry, lang, str(value))
+        finally:
+            self._invalidate_caches()
+
+    def set_upm(self, upm: int) -> None:
+        try:
+            self._js_font.upm = int(upm)
+        finally:
+            self._invalidate_caches()
+
+    def set_version(self, major: int, minor: int) -> None:
+        try:
+            self._js_font.version = _to_js_value([int(major), int(minor)])
+        finally:
+            self._invalidate_caches()
+
+    def set_note(self, note: str | None) -> None:
+        try:
+            self._js_font.note = None if note is None else str(note)
+        finally:
+            self._invalidate_caches()
+
+    def set_date(self, iso_date: str) -> None:
+        try:
+            self._js_font.date = str(iso_date)
+        finally:
+            self._invalidate_caches()
+
+    def set_custom_ot_value(self, key: str, value: Any) -> None:
+        try:
+            ot = self._js_font.custom_ot_values
+            if value is None:
+                if not _is_nullish(ot):
+                    js.Reflect.deleteProperty(ot, str(key))
+            else:
+                if _is_nullish(ot):
+                    self._js_font.custom_ot_values = _to_js_value({str(key): value})
+                else:
+                    js.Reflect.set(ot, str(key), _to_js_value(value))
         finally:
             self._invalidate_caches()
 
@@ -448,6 +489,23 @@ class PyodideJSBackend:
     def set_counterpunch_manages_kerning_groups(self, enabled: bool) -> None:
         try:
             self._js_font.setCounterpunchManagesKerningGroups(bool(enabled))
+        finally:
+            self._invalidate_caches()
+
+    def positioning_rules(self) -> dict[str, Any]:
+        return _to_py_json(self._js_font.positioningRules())
+
+    def feature_classes_with(self, glyph_name: str) -> list[tuple[str, int]]:
+        classes = _to_py_json(self._js_font.featureClassesWith(glyph_name))
+        return [(str(name), int(size)) for name, size in classes]
+
+    def match_positioning_rules(self, runs: list[list[str]]) -> list[dict[str, Any]]:
+        return _to_py_json(self._js_font.matchPositioningRules(_to_js_value(runs)))
+
+    def edit_positioning_rule(self, edit: dict[str, Any]) -> str | None:
+        try:
+            rule_id = self._js_font.editPositioningRule(_to_js_value(edit))
+            return None if _is_nullish(rule_id) else str(rule_id)
         finally:
             self._invalidate_caches()
 
@@ -578,7 +636,6 @@ class PyodideJSBackend:
         return str(self._js_font.toJSONString())
 
     def expand_strokes(self, remove_overlaps: bool = True) -> None:
-        _ = remove_overlaps
         try:
             for i in range(int(self._js_font.glyphs.length)):
                 g = js.Reflect.get(self._js_font.glyphs, i)
@@ -586,13 +643,61 @@ class PyodideJSBackend:
                 if _is_nullish(drawings):
                     continue
                 for j in range(int(drawings.length)):
-                    js.Reflect.get(drawings, j).expandStrokes()
+                    js.Reflect.get(drawings, j).expandStrokes(bool(remove_overlaps))
         finally:
             self._invalidate_caches()
 
+    def compile_font(
+        self,
+        *,
+        subset: list[str] | None = None,
+        skip_features: bool = False,
+        produce_varc_table: bool = False,
+        feature_overlay: str | None = None,
+    ) -> bytes:
+        opts: dict[str, Any] = {
+            "skipFeatures": bool(skip_features),
+            "produceVarcTable": bool(produce_varc_table),
+        }
+        if subset is not None:
+            opts["subset"] = list(subset)
+        if feature_overlay is not None:
+            opts["featureOverlay"] = str(feature_overlay)
+        raw = self._js_font.compile(_to_js_value(opts))
+        return bytes(raw.to_py()) if hasattr(raw, "to_py") else bytes(raw)
+
+    def shape_ttf(
+        self,
+        ttf_bytes: bytes,
+        text: str,
+        *,
+        variations: list[tuple[str, float]] | None = None,
+        features: list[str] | None = None,
+        direction: str | None = None,
+        script: str | None = None,
+        language: str | None = None,
+    ) -> list[dict[str, Any]]:
+        _ = ttf_bytes
+        opts: dict[str, Any] = {}
+        if variations:
+            opts["location"] = {str(k): float(v) for k, v in variations}
+        if features:
+            opts["features"] = [str(f) for f in features]
+        if direction is not None:
+            opts["direction"] = str(direction)
+        if script is not None:
+            opts["script"] = str(script)
+        if language is not None:
+            opts["language"] = str(language)
+        res = self._js_font.shape(str(text), _to_js_value(opts))
+        return _to_py_json(res) or []
+
     def copy_font(self, automatics: bool | None = None) -> PyodideJSBackend:
-        _ = automatics
-        cloned = self._js_font.copy()
+        cloned = (
+            self._js_font.copy(_to_js_value({"automatics": bool(automatics)}))
+            if automatics is not None
+            else self._js_font.copy()
+        )
         return PyodideJSBackend(
             cloned,
             wrap_js_ext=self._wrap_js_ext,
@@ -645,21 +750,34 @@ class PyodideJSBackend:
         finally:
             self._invalidate_caches()
 
-    def set_station_metric(self, station_id: str, metric_name: str, value: int) -> None:
+    def set_station_metric(self, station_id: str, metric_name: str, value: int | None) -> None:
         try:
             st = self._js_station(station_id)
-            js.Reflect.set(st.metrics, metric_name, int(round(float(value))))
+            if value is None:
+                js.Reflect.deleteProperty(st.metrics, metric_name)
+            else:
+                js.Reflect.set(st.metrics, metric_name, int(round(float(value))))
         finally:
             self._invalidate_caches()
 
-    def set_station_name(self, station_id: str, lang: str, value: str) -> None:
+    def set_station_name(self, station_id: str, lang: str, value: str | None) -> None:
         try:
             st = self._js_station(station_id)
             name_obj = st.name
-            if _is_nullish(name_obj):
+            if value is None:
+                if not _is_nullish(name_obj):
+                    js.Reflect.deleteProperty(name_obj, lang)
+            elif _is_nullish(name_obj):
                 st.name = _to_js_value({lang: str(value)})
             else:
                 js.Reflect.set(name_obj, lang, str(value))
+        finally:
+            self._invalidate_caches()
+
+    def set_station_location(self, station_id: str, location: list[tuple[str, float]]) -> None:
+        try:
+            st = self._js_station(station_id)
+            st.location = _to_js_value({str(k): float(v) for k, v in location})
         finally:
             self._invalidate_caches()
 
@@ -853,9 +971,8 @@ class PyodideJSBackend:
             self._invalidate_caches()
 
     def expand_drawing_strokes(self, glyph_name: str, drawing_id: str, remove_overlaps: bool) -> None:
-        _ = remove_overlaps
         try:
-            self._js_drawing(glyph_name, drawing_id).expandStrokes()
+            self._js_drawing(glyph_name, drawing_id).expandStrokes(bool(remove_overlaps))
         finally:
             self._invalidate_caches()
 
@@ -966,10 +1083,114 @@ class PyodideJSBackend:
     def expand_path_stroke(
         self, glyph_name: str, drawing_id: str, shape_index: int, remove_overlaps: bool
     ) -> int:
-        _ = remove_overlaps
         try:
-            expanded = self._js_path(glyph_name, drawing_id, shape_index).stroke.expand()
+            expanded = self._js_path(glyph_name, drawing_id, shape_index).stroke.expand(
+                bool(remove_overlaps)
+            )
             return 0 if _is_nullish(expanded) else int(expanded.length)
+        finally:
+            self._invalidate_caches()
+
+    def set_path_closed(self, glyph_name: str, drawing_id: str, shape_index: int, closed: bool) -> None:
+        try:
+            self._js_path(glyph_name, drawing_id, shape_index).closed = bool(closed)
+        finally:
+            self._invalidate_caches()
+
+    def reverse_path(self, glyph_name: str, drawing_id: str, shape_index: int) -> None:
+        try:
+            self._js_path(glyph_name, drawing_id, shape_index)._reverseDirection()
+        finally:
+            self._invalidate_caches()
+
+    def set_path_start_node(self, glyph_name: str, drawing_id: str, shape_index: int, node_index: int) -> None:
+        try:
+            self._js_path(glyph_name, drawing_id, shape_index)._setStartNode(int(node_index))
+        finally:
+            self._invalidate_caches()
+
+    def set_node_attributes(
+        self,
+        glyph_name: str,
+        drawing_id: str,
+        shape_index: int,
+        node_index: int,
+        *,
+        nodetype: str | None = None,
+        smooth: bool | None = None,
+    ) -> None:
+        try:
+            node = self._js_path(glyph_name, drawing_id, shape_index).nodes[int(node_index)]
+            if nodetype is not None:
+                node.nodetype = str(nodetype)
+            if smooth is not None:
+                node.smooth = bool(smooth)
+        finally:
+            self._invalidate_caches()
+
+    def set_component_anchor(
+        self, glyph_name: str, drawing_id: str, shape_index: int, anchor: str | None
+    ) -> None:
+        try:
+            comp = self._js_drawing(glyph_name, drawing_id).shapes[int(shape_index)].asComponent()
+            comp.anchor = anchor
+        finally:
+            self._invalidate_caches()
+
+    def set_glyph_metadata(
+        self,
+        glyph_name: str,
+        *,
+        category: str | None = None,
+        exported: bool | None = None,
+        production_name: Any = ...,
+    ) -> None:
+        try:
+            g = self._js_glyph(glyph_name)
+            if category is not None:
+                g.category = str(category)
+            if exported is not None:
+                g.exported = bool(exported)
+            if production_name is not ...:
+                g.production_name = None if production_name is None else str(production_name)
+        finally:
+            self._invalidate_caches()
+
+    def set_glyph_metrics_key(self, glyph_name: str, is_left: bool, key: str | None) -> None:
+        try:
+            g = self._js_glyph(glyph_name)
+            if is_left:
+                g.leftMetricsKey = key
+            else:
+                g.rightMetricsKey = key
+        finally:
+            self._invalidate_caches()
+
+    def set_drawing_metrics_key(
+        self, glyph_name: str, drawing_id: str, is_left: bool, key: str | None
+    ) -> None:
+        try:
+            d = self._js_drawing(glyph_name, drawing_id)
+            if is_left:
+                d.leftMetricsKey = key
+            else:
+                d.rightMetricsKey = key
+        finally:
+            self._invalidate_caches()
+
+    def resolve_drawing_metrics_key(
+        self, glyph_name: str, drawing_id: str, is_left: bool
+    ) -> float | None:
+        d = self._js_drawing(glyph_name, drawing_id)
+        val = d.resolveMetricsKey("left" if is_left else "right")
+        return None if _is_nullish(val) else float(val)
+
+    def counterpunch_manages_features(self) -> bool:
+        return bool(getattr(self._js_font, "counterpunchManagesFeatures", False))
+
+    def set_counterpunch_manages_features(self, enabled: bool) -> None:
+        try:
+            self._js_font.setCounterpunchManagesFeatures(bool(enabled))
         finally:
             self._invalidate_caches()
 

@@ -20,6 +20,7 @@ type PendingEditsCanvas = {
     flushPendingPropertyEdits?: () => Promise<void> | void;
     flushLiveKerningPreview?: () => Promise<void> | void;
     editorTabs?: { flushToFont?: (options?: { force?: boolean }) => boolean };
+    contextualPositioning?: { commitPendingNudge?: () => void } | null;
     outlineEditor?: {
         hasPendingKeyboardPreviewCommit?: () => boolean;
         flushPendingKeyboardPreviewCommit?: () => Promise<void>;
@@ -110,6 +111,8 @@ export async function flushPendingEdits(): Promise<void> {
         await new Promise((resolve) => setTimeout(resolve, 0));
     }
     window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
+    // Writes feature code too, so it follows the code typed before it.
+    canvas()?.contextualPositioning?.commitPendingNudge?.();
     const properties = canvas()?.flushPendingPropertyEdits?.();
     if (properties) await properties;
     const kerning = canvas()?.flushLiveKerningPreview?.();
@@ -125,6 +128,8 @@ export async function flushPendingEdits(): Promise<void> {
 export function commitPendingEditsNow(): boolean {
     commitActiveField();
     window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
+    // Writes feature code too, so it follows the code typed before it.
+    canvas()?.contextualPositioning?.commitPendingNudge?.();
     canvas()?.editorTabs?.flushToFont?.();
     const outline = canvas()?.outlineEditor;
     const writing = [

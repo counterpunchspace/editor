@@ -6,6 +6,11 @@
  * finalizer starts another transaction and re-enters the commit.
  */
 
+import {
+    withReadOnlyModelGuard,
+    withReadOnlyModelGuardAsync
+} from '../read-only-model-guard';
+
 type HostPyodide = {
     runPython(code: string, options?: unknown): unknown;
     runPythonAsync(code: string, options?: unknown): Promise<unknown>;
@@ -13,20 +18,45 @@ type HostPyodide = {
     _originalRunPythonAsync?(code: string, options?: unknown): Promise<unknown>;
 };
 
+export type HostPythonOptions = {
+    /** Allow mutations to the live font model (default `false` — fail-closed read-only). */
+    allowModelMutation?: boolean;
+    /** Optional reason shown if a read-only call attempts a font mutation. */
+    readOnlyReason?: string;
+};
+
 function hostPyodide(): HostPyodide {
     return window.pyodide as HostPyodide;
 }
 
-export function runHostPython(code: string): unknown {
+export function runHostPython(
+    code: string,
+    options?: HostPythonOptions
+): unknown {
     const pyodide = hostPyodide();
     const run = pyodide._originalRunPython ?? pyodide.runPython;
-    return run.call(pyodide, code);
+    if (options?.allowModelMutation) {
+        return run.call(pyodide, code);
+    }
+    return withReadOnlyModelGuard(
+        options?.readOnlyReason ?? 'read-only plugin or skill execution',
+        () => run.call(pyodide, code)
+    );
 }
 
-export function runHostPythonAsync(code: string): Promise<unknown> {
+export function runHostPythonAsync(
+    code: string,
+    options?: HostPythonOptions
+): Promise<unknown> {
     const pyodide = hostPyodide();
     const run = pyodide._originalRunPythonAsync ?? pyodide.runPythonAsync;
-    return run.call(pyodide, code);
+    if (options?.allowModelMutation) {
+        return run.call(pyodide, code);
+    }
+    return withReadOnlyModelGuardAsync(
+        options?.readOnlyReason ?? 'read-only plugin or skill execution',
+        () => run.call(pyodide, code)
+    );
 }
 
 /**

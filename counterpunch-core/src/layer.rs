@@ -175,6 +175,12 @@ pub struct FontDelta {
     pub upm: Option<u16>,
     /// Overridden font version `(major, minor)`.
     pub version: Option<(u16, u16)>,
+    /// Overridden font note (`Some(None)` clears the note).
+    pub note: Option<Option<String>>,
+    /// Overridden creation date.
+    pub date: Option<chrono::DateTime<chrono::Utc>>,
+    /// Overridden custom OpenType values.
+    pub custom_ot_values: Option<babelfont::CustomOTValues>,
 }
 
 impl FontDelta {
@@ -192,6 +198,9 @@ impl FontDelta {
             && self.format_specific.is_none()
             && self.upm.is_none()
             && self.version.is_none()
+            && self.note.is_none()
+            && self.date.is_none()
+            && self.custom_ot_values.is_none()
     }
 
     fn merge_from(&mut self, incoming: &FontDelta) {
@@ -230,6 +239,15 @@ impl FontDelta {
         }
         if let Some(v) = incoming.version {
             self.version = Some(v);
+        }
+        if let Some(v) = &incoming.note {
+            self.note = Some(v.clone());
+        }
+        if let Some(v) = incoming.date {
+            self.date = Some(v);
+        }
+        if let Some(v) = &incoming.custom_ot_values {
+            self.custom_ot_values = Some(v.clone());
         }
     }
 
@@ -270,6 +288,15 @@ impl FontDelta {
         if incoming.version.is_some() {
             self.version = incoming.version;
         }
+        if incoming.note.is_some() {
+            self.note = incoming.note;
+        }
+        if incoming.date.is_some() {
+            self.date = incoming.date;
+        }
+        if incoming.custom_ot_values.is_some() {
+            self.custom_ot_values = incoming.custom_ot_values;
+        }
     }
 }
 
@@ -304,7 +331,11 @@ impl DirtyReport {
             kerning_groups_dirty: flat.first_kern_groups.is_some()
                 || flat.second_kern_groups.is_some(),
             format_specific_dirty: flat.format_specific.is_some(),
-            font_info_dirty: flat.upm.is_some() || flat.version.is_some(),
+            font_info_dirty: flat.upm.is_some()
+                || flat.version.is_some()
+                || flat.note.is_some()
+                || flat.date.is_some()
+                || flat.custom_ot_values.is_some(),
             ..Self::default()
         };
         for (name, entry) in &flat.glyphs {
@@ -687,8 +718,45 @@ impl FontLayer {
         *self.resolve_field(|d| d.upm.as_ref(), |b| &b.upm)
     }
 
+    pub fn set_upm(&mut self, upm: u16) {
+        self.delta.upm = Some(upm);
+    }
+
     pub fn version(&self) -> (u16, u16) {
         *self.resolve_field(|d| d.version.as_ref(), |b| &b.version)
+    }
+
+    pub fn set_version(&mut self, version: (u16, u16)) {
+        self.delta.version = Some(version);
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        self.resolve_field(|d| d.note.as_ref(), |b| &b.note)
+            .as_deref()
+    }
+
+    pub fn set_note(&mut self, note: Option<String>) {
+        self.delta.note = Some(note);
+    }
+
+    pub fn date(&self) -> chrono::DateTime<chrono::Utc> {
+        *self.resolve_field(|d| d.date.as_ref(), |b| &b.date)
+    }
+
+    pub fn set_date(&mut self, date: chrono::DateTime<chrono::Utc>) {
+        self.delta.date = Some(date);
+    }
+
+    pub fn custom_ot_values(&self) -> &babelfont::CustomOTValues {
+        self.resolve_field(|d| d.custom_ot_values.as_ref(), |b| &b.custom_ot_values)
+    }
+
+    pub fn custom_ot_values_mut(&mut self) -> &mut babelfont::CustomOTValues {
+        if self.delta.custom_ot_values.is_none() {
+            let current = self.custom_ot_values().clone();
+            self.delta.custom_ot_values = Some(current);
+        }
+        self.delta.custom_ot_values.as_mut().unwrap()
     }
 
     /// Collect raw pointers of all frozen `Arc<FontLayer>` ancestors of `self`
@@ -762,7 +830,10 @@ impl FontLayer {
             || flat.second_kern_groups.is_some()
             || flat.format_specific.is_some()
             || flat.upm.is_some()
-            || flat.version.is_some();
+            || flat.version.is_some()
+            || flat.note.is_some()
+            || flat.date.is_some()
+            || flat.custom_ot_values.is_some();
         let header = if !header_dirty {
             Arc::clone(&base_shared.header)
         } else {
@@ -775,10 +846,10 @@ impl FontLayer {
                 instances: self.instances().to_vec(),
                 masters: self.stations().to_vec(),
                 glyphs: babelfont::GlyphList(Vec::new()),
-                note: b.note.clone(),
-                date: b.date,
+                note: self.note().map(str::to_string),
+                date: self.date(),
                 names: self.names().clone(),
-                custom_ot_values: b.custom_ot_values.clone(),
+                custom_ot_values: self.custom_ot_values().clone(),
                 variation_sequences: b.variation_sequences.clone(),
                 features: self.features().clone(),
                 first_kern_groups: self.first_kern_groups().clone(),
@@ -823,10 +894,10 @@ impl FontLayer {
             instances: self.instances().to_vec(),
             masters: self.stations().to_vec(),
             glyphs: babelfont::GlyphList(Vec::new()),
-            note: base.note.clone(),
-            date: base.date,
+            note: self.note().map(str::to_string),
+            date: self.date(),
             names: self.names().clone(),
-            custom_ot_values: base.custom_ot_values.clone(),
+            custom_ot_values: self.custom_ot_values().clone(),
             variation_sequences: base.variation_sequences.clone(),
             features: self.features().clone(),
             first_kern_groups: self.first_kern_groups().clone(),

@@ -101,6 +101,7 @@ export interface EditorTabsHost {
         paragraphWidth: number | null;
         paragraphOriginX: number;
         setTextBuffer: (text: string) => void;
+        saveTextBuffer?: () => void;
         setLineHeightPercent: (
             percent: number,
             options?: { skipShape?: boolean }
@@ -646,6 +647,11 @@ export class EditorTabsController {
     private pendingMarkDirty = false;
     private lastWrittenSignature: string | null = null;
     private hasLoadedFromFont = false;
+    /**
+     * A tab that is only looked at, such as a rule’s example. It is never
+     * written to the font; `doc.activeTabId` keeps the tab to go back to.
+     */
+    private temporaryTab: SavedEditorTab | null = null;
 
     constructor(host: EditorTabsHost) {
         this.host = host;
@@ -668,9 +674,62 @@ export class EditorTabsController {
 
     getActiveTab(): SavedEditorTab {
         return (
+            this.temporaryTab ??
             this.doc.tabs.find((t) => t.id === this.doc.activeTabId) ??
             this.doc.tabs[0]
         );
+    }
+
+    get hasTemporaryTab(): boolean {
+        return this.temporaryTab !== null;
+    }
+
+    /** Show `text` without adding a tab to the font. */
+    openTemporaryTab(text: string): void {
+        this.captureActiveTabFromCanvas({ includeViewport: true });
+        const { lineHeightPercent, textAlign } = this.getActiveTab().layout;
+        this.temporaryTab = {
+            id: 'temporary',
+            text: normalizeTextNewlines(text),
+            cursorPosition: text.length,
+            layout: createDefaultLayout({ lineHeightPercent, textAlign })
+        };
+        this.showActiveTab();
+        this.notifyChanged();
+    }
+
+    /** Go back to the tab the temporary one was opened from. */
+    closeTemporaryTab(): boolean {
+        if (!this.temporaryTab) return false;
+        this.temporaryTab = null;
+        this.showActiveTab();
+        this.notifyChanged();
+        return true;
+    }
+
+    /** Turn the temporary tab into one of the font’s tabs. */
+    keepTemporaryTab(): void {
+        const kept = this.temporaryTab;
+        if (!kept) return;
+        this.captureActiveTabFromCanvas({ includeViewport: true });
+        this.temporaryTab = null;
+        kept.id = nextTabId(this.doc.tabs);
+        this.doc.tabs.push(kept);
+        this.doc.activeTabId = kept.id;
+        this.host.textRunEditor?.saveTextBuffer?.();
+        this.flushToFont({ markDirty: true });
+        this.notifyChanged();
+    }
+
+    private showActiveTab(): void {
+        const hasViewport = Boolean(this.getActiveTab().layout.viewport);
+        this.applyActiveTabToCanvas({
+            restoreViewport: hasViewport,
+            restorePreviewSplit: true,
+            triggerCompile: true
+        });
+        if (!hasViewport) void this.host.applyInitialViewportFit?.();
+        this.host.canvas?.focus({ preventScroll: true });
     }
 
     getActiveTabIndex(): number {
@@ -704,6 +763,7 @@ export class EditorTabsController {
             'Hamburgevons';
         const loaded = readTabsFromFontFormatSpecific(formatSpecific, fallback);
         this.doc = loaded.doc;
+        this.temporaryTab = null;
         this.hasLoadedFromFont = true;
         this.lastWrittenSignature = this.computeSignature(this.doc);
 
@@ -972,13 +1032,14 @@ export class EditorTabsController {
 
     switchTab(tabId: string): boolean {
         if (tabId === this.doc.activeTabId) {
-            return false;
+            return this.closeTemporaryTab();
         }
         const target = this.doc.tabs.find((t) => t.id === tabId);
         if (!target) {
             return false;
         }
         this.captureActiveTabFromCanvas({ includeViewport: true });
+        this.temporaryTab = null;
         this.doc.activeTabId = target.id;
         this.applyActiveTabToCanvas({
             restoreViewport: Boolean(target.layout.viewport),
@@ -1005,6 +1066,7 @@ export class EditorTabsController {
                 textAlign: prev.layout.textAlign
             })
         };
+        this.temporaryTab = null;
         this.doc.tabs.push(newTab);
         this.doc.activeTabId = newTab.id;
         this.applyActiveTabToCanvas({
@@ -1020,6 +1082,10 @@ export class EditorTabsController {
     }
 
     duplicateActiveTab(): SavedEditorTab {
+        if (this.temporaryTab) {
+            this.keepTemporaryTab();
+            return this.getActiveTab();
+        }
         this.captureActiveTabFromCanvas({ includeViewport: true });
         const activeIdx = this.getActiveTabIndex();
         const active = this.doc.tabs[activeIdx];
@@ -1038,6 +1104,10 @@ export class EditorTabsController {
     }
 
     closeTab(tabId: string, options?: { focusCanvas?: boolean }): boolean {
+        if (this.temporaryTab) {
+            if (tabId === this.temporaryTab.id) return this.closeTemporaryTab();
+            if (tabId === this.doc.activeTabId) this.closeTemporaryTab();
+        }
         if (this.doc.tabs.length <= 1) {
             return false;
         }

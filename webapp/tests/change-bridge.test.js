@@ -5672,6 +5672,42 @@ describe('Model mutable getter change recording', () => {
         ).toEqual(['feature:liga:1', 'feature:liga:1']);
     });
 
+    test('redo reaches the code of a feature that undo had taken out', () => {
+        const { bridge, font } = createTestBridge('feature-readded-redo');
+        const canvasEdit = (label, edit) => {
+            bridge.beginTransaction(label, null, {
+                compileChangeSource: 'feature-code',
+                compileEditType: 'feature',
+                undoOnCanvas: true
+            });
+            edit();
+            bridge.endTransaction();
+        };
+        canvasEdit('Add rule', () =>
+            font.features.features.push([
+                'mkmk',
+                { code: 'first', automatic: false }
+            ])
+        );
+        const at = font.features.features.length - 1;
+        for (const code of ['second', 'third'])
+            canvasEdit(`Edit ${code}`, () => {
+                font.features.features[at][1].code = code;
+            });
+        const code = () => font.features.features[at]?.[1].code;
+
+        for (const expected of ['second', 'first', undefined]) {
+            bridge.undo();
+            expect(code()).toBe(expected);
+        }
+        for (const expected of ['first', 'second', 'third']) {
+            bridge.redo();
+            expect(code()).toBe(expected);
+        }
+        bridge.undo();
+        expect(code()).toBe('second');
+    });
+
     test('feature reorder can be grouped into one history item', () => {
         const { bridge, font } = createTestBridge(
             'feature-reorder-transaction'

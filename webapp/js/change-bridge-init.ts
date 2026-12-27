@@ -1059,6 +1059,7 @@ async function refreshCanvasFromCommittedModelSync(
         workerReplayTargets?: WorkerReplayTarget[];
         liveAdvanceDeltas?: Record<string, number>;
         beforeWorkerFetch?: () => Promise<void>;
+        renderGenerationBeforeCompile?: number | null;
     }
 ): Promise<void> {
     const gc = window.glyphCanvas;
@@ -1093,6 +1094,7 @@ async function refreshCanvasFromCommittedModelSync(
                 : await reconcileResult) === true;
         if (deferIfInteractiveEditActive()) return;
         selectedDrawingId = oe?.selectedDrawingId ?? undefined;
+        let didRefreshDrawingData = selectionReconciled;
         const refreshOutlineEditor = async () => {
             if (deferIfInteractiveEditActive()) return;
             const shouldInterpolateActiveGlyph =
@@ -1101,6 +1103,7 @@ async function refreshCanvasFromCommittedModelSync(
                 await options?.beforeWorkerFetch?.();
                 if (deferIfInteractiveEditActive()) return;
                 await gc.outlineEditor?.interpolateCurrentGlyph(true);
+                didRefreshDrawingData = true;
                 return;
             }
             const refreshedExactDrawingData =
@@ -1110,6 +1113,9 @@ async function refreshCanvasFromCommittedModelSync(
                 gc.outlineEditor?.canRefreshSelectedDrawingFromModelExactly?.() ===
                     true &&
                 gc.outlineEditor?.refreshSelectedDrawingFromModel?.() === true;
+            if (refreshedExactDrawingData) {
+                didRefreshDrawingData = true;
+            }
             if (
                 !refreshedExactDrawingData &&
                 (!options?.skipLayerDataFetch || selectionReconciled) &&
@@ -1121,6 +1127,7 @@ async function refreshCanvasFromCommittedModelSync(
                     true,
                     refreshRootGlyphName
                 );
+                didRefreshDrawingData = true;
             }
             refreshLiveTextRunAdvances(options?.liveAdvanceDeltas || {});
         };
@@ -1129,7 +1136,16 @@ async function refreshCanvasFromCommittedModelSync(
                 refreshOutlineEditor
             );
         } else await refreshOutlineEditor();
-        if (!options?.skipDeferredCanvasRepaint) {
+        const compiledPaintedBeforeDrawingRefresh =
+            options?.skipDeferredCanvasRepaint === true &&
+            didRefreshDrawingData &&
+            typeof options?.renderGenerationBeforeCompile === 'number' &&
+            typeof gc.renderGeneration === 'number' &&
+            gc.renderGeneration > options.renderGenerationBeforeCompile;
+        if (
+            !options?.skipDeferredCanvasRepaint ||
+            compiledPaintedBeforeDrawingRefresh
+        ) {
             if (typeof gc.requestRepaintAfterCompile === 'function')
                 gc.requestRepaintAfterCompile();
             else if (typeof gc.render === 'function') gc.render();
@@ -2333,11 +2349,13 @@ function applyLocalUndoRedoVisualSync(
 ): {
     skipLayerDataFetch: boolean;
     deferAdvanceRefreshUntilCommittedCanvas: boolean;
+    didImmediateRender: boolean;
 } {
     if (!isUndoRedoCommittedPacket(entries) && !context) {
         return {
             skipLayerDataFetch: false,
-            deferAdvanceRefreshUntilCommittedCanvas: false
+            deferAdvanceRefreshUntilCommittedCanvas: false,
+            didImmediateRender: false
         };
     }
     window.glyphCanvas?.outlineEditor?.reloadTransientAnchors?.();
@@ -2392,7 +2410,8 @@ function applyLocalUndoRedoVisualSync(
     const skipLayerDataFetch = refreshedExactDrawing;
     return {
         skipLayerDataFetch,
-        deferAdvanceRefreshUntilCommittedCanvas
+        deferAdvanceRefreshUntilCommittedCanvas,
+        didImmediateRender: refreshedExactDrawing && !deferUndoCanvasPaint
     };
 }
 
@@ -2739,13 +2758,21 @@ export async function handleCommittedChangeRefresh(
         const willTriggerEditingCompile =
             !isBackgroundOnlyCommit &&
             !(editType && NON_COMPILING_EDIT_TYPES.has(editType));
-        const acmStatus = window.autoCompileManager?.getStatus?.();
+        const acmStatus = window.autoCompileManager?.getStatus?.() as
+            | {
+                  isEnabled?: boolean;
+                  isStartupBlocked?: boolean;
+                  isCurrentRequestFailureLatched?: boolean;
+              }
+            | undefined;
         const willImmediateCompilePaint =
             willTriggerEditingCompile &&
             !deferIntermediateUndoBurstCompile &&
-            Boolean(window.autoCompileManager) &&
+            (Boolean(dependencies?.requestCompile) ||
+                Boolean(window.autoCompileManager)) &&
             acmStatus?.isEnabled !== false &&
-            acmStatus?.isStartupBlocked !== true;
+            acmStatus?.isStartupBlocked !== true &&
+            acmStatus?.isCurrentRequestFailureLatched !== true;
         const fm = window.fontManager as
             | {
                   workerCacheUpdatePromise?: Promise<void> | null;
@@ -2785,6 +2812,10 @@ export async function handleCommittedChangeRefresh(
             isBackgroundOnlyCommit ||
             selectedDrawing?.is_background === true ||
             (selectedDrawingId?.startsWith('background-') ?? false);
+        const renderGenerationBeforeCompile =
+            typeof window.glyphCanvas?.renderGeneration === 'number'
+                ? window.glyphCanvas.renderGeneration
+                : null;
         const canParallelizeNonExact =
             isUndoRedoPacket || (!isRemote && workerSyncAllowsPipeline);
         const earlyCompilePromise: Promise<void> | null =
@@ -2863,7 +2894,9 @@ export async function handleCommittedChangeRefresh(
         if (isRemote) {
             refreshOptions = {
                 skipDeferredCanvasRepaint:
-                    appliedIdleViewLock && !requiresBackgroundDrawingRefresh,
+                    appliedIdleViewLock &&
+                    willImmediateCompilePaint &&
+                    !requiresBackgroundDrawingRefresh,
                 ...((!requiresBackgroundDrawingRefresh &&
                     isOutlineUnaffectedCommit) ||
                 isUnrelatedGlyphOnlyCommit
@@ -2872,6 +2905,9 @@ export async function handleCommittedChangeRefresh(
                 preferExactDrawingDataRefresh: canPreferExactVisualRefresh,
                 ...(Object.keys(liveAdvanceDeltas).length > 0
                     ? { liveAdvanceDeltas }
+                    : {}),
+                ...(renderGenerationBeforeCompile !== null
+                    ? { renderGenerationBeforeCompile }
                     : {})
             };
         } else {
@@ -2904,16 +2940,18 @@ export async function handleCommittedChangeRefresh(
                         entry.compileChangeSource === 'metrics-key-cascade' ||
                         entry.compileChangeSource === 'auto-composition-cascade'
                 );
+            const deferRepaintToCompile =
+                willImmediateCompilePaint &&
+                !requiresBackgroundDrawingRefresh &&
+                !localUndoRedoVisualSync!
+                    .deferAdvanceRefreshUntilCommittedCanvas;
+            if (deferRepaintToCompile) {
+                window.glyphCanvas?.markPendingCommittedRepaint?.();
+            }
             refreshOptions = {
                 skipDeferredCanvasRepaint:
-                    (appliedIdleViewLock ||
-                        isUndoRedoPacket ||
-                        isSidebearingCommit ||
-                        isDirectLocalOutlineCommit ||
-                        willTriggerEditingCompile) &&
-                    !requiresBackgroundDrawingRefresh &&
-                    !localUndoRedoVisualSync!
-                        .deferAdvanceRefreshUntilCommittedCanvas,
+                    deferRepaintToCompile ||
+                    Boolean(localUndoRedoVisualSync?.didImmediateRender),
                 skipLayerDataFetch:
                     !window.glyphCanvas?.outlineEditor?.active ||
                     isOutlineUnaffectedCommit ||
@@ -2922,7 +2960,10 @@ export async function handleCommittedChangeRefresh(
                         (localUndoRedoVisualSync!.skipLayerDataFetch ||
                             isDirectLocalOutlineCommit)),
                 preferExactDrawingDataRefresh: canPreferExactVisualRefresh,
-                ...(includeLiveAdvanceDeltas ? { liveAdvanceDeltas } : {})
+                ...(includeLiveAdvanceDeltas ? { liveAdvanceDeltas } : {}),
+                ...(renderGenerationBeforeCompile !== null
+                    ? { renderGenerationBeforeCompile }
+                    : {})
             };
         }
         const isInterpolatingActiveGlyph = Boolean(
@@ -3035,8 +3076,16 @@ export async function handleCommittedChangeRefresh(
         }
         compileCompleted = true;
     } finally {
-        if (appliedIdleViewLock && !compileCompleted)
-            window.glyphCanvas?.clearIdleViewLock?.();
+        if (!compileCompleted) {
+            if (
+                typeof window.glyphCanvas
+                    ?.releaseDeferredPaintAfterFailedCompile === 'function'
+            ) {
+                window.glyphCanvas.releaseDeferredPaintAfterFailedCompile();
+            } else if (appliedIdleViewLock) {
+                window.glyphCanvas?.clearIdleViewLock?.();
+            }
+        }
         if (deferPostCommitUi) {
             void refreshPostCommitUi().catch(logRefreshFailure);
         } else {

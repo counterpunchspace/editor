@@ -48,3 +48,19 @@ export function lruSet<K, V>(
 export function isAutomatedSession(): boolean {
     return typeof window !== 'undefined' && !!window.isTestMode?.();
 }
+
+/**
+ * True when `?screenshot=1` (or `?screenshot=true` / `?screenshot`) is set in
+ * the URL to capture clean screenshots without initial onboarding dialogs.
+ */
+export function isScreenshotMode(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+        const params = new URLSearchParams(window.location.search);
+        if (!params.has('screenshot')) return false;
+        const value = (params.get('screenshot') || '').trim().toLowerCase();
+        return value === '' || value === '1' || value === 'true';
+    } catch {
+        return false;
+    }
+}

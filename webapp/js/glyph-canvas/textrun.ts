@@ -2371,7 +2371,13 @@ export class TextRunEditor {
         }
     }
 
+    /** The text shown is only looked at, and saved nowhere. */
+    private get isTemporaryText(): boolean {
+        return window.glyphCanvas?.editorTabs?.hasTemporaryTab === true;
+    }
+
     private persistTextBufferToLocalStorage() {
+        if (this.isTemporaryText) return;
         try {
             localStorage.setItem('glyphCanvasTextBuffer', this.textBuffer);
         } catch (e) {
@@ -2408,6 +2414,7 @@ export class TextRunEditor {
 
     // Save text buffer to font.format_specific
     async saveTextBufferToFont() {
+        if (this.isTemporaryText) return;
         // Defer background persistence if an async sandboxed Assistant script
         // is momentarily holding the Rust sandbox write guard.
         if (isSandboxWriteGuardActive()) {

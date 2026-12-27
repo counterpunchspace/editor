@@ -312,7 +312,9 @@ export class StateManager {
 
         // Text buffer (limit length; clear stale short text when exceeded)
         const textBuffer = this._state.editor_text_buffer;
-        if (textBuffer && textBuffer.length < 200) {
+        if (window.glyphCanvas?.editorTabs?.hasTemporaryTab) {
+            // Keep the text to come back to; a reload must not replace it.
+        } else if (textBuffer && textBuffer.length < 200) {
             urlState.text = textBuffer;
             urlState.cursor = this._state.editor_cursor_position;
         } else {

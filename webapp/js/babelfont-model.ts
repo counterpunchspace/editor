@@ -77,6 +77,15 @@ import {
     runRustComputePropagateBaseKerningGroups,
     runRustComputeReconcileKerningPairsForGroupChanges,
     runRustComputeKerningGroupRename,
+    runRustFeatureClassesWith,
+    runRustMatchPositioningRules,
+    runRustPlanKerningGroupClasses,
+    runRustPlanPositioningEdit,
+    runRustPositioningRules,
+    type PositioningEditPlan,
+    type PositioningRuleEdit,
+    type PositioningRuleHit,
+    type PositioningRules,
     runRustComputeKerningGroupMerge,
     runRustPlanKerningPairCleanup,
     runRustComputeKerningPairCleanup,
@@ -153,7 +162,14 @@ export {
     pathHasSubtractionFlag
 };
 import { getActiveAssistantPythonExecution } from './assistant-execution-context';
+import { getActiveReadOnlyModelGuardReason } from './read-only-model-guard';
 function assertModelMutationAllowed(): void {
+    const readOnlyReason = getActiveReadOnlyModelGuardReason();
+    if (readOnlyReason !== null) {
+        throw new Error(
+            `Font mutations are not allowed during ${readOnlyReason}.`
+        );
+    }
     const execution = getActiveAssistantPythonExecution();
     if (
         execution?.allowFontEdits === false &&
@@ -1430,6 +1446,13 @@ function withDroppedDrawingKeysAsNull(
     return result;
 }
 
+/** An edit needs glyphs a partly loaded font has not loaded yet. */
+export class GlyphsNotLoadedError extends Error {
+    constructor(readonly names: string[]) {
+        super(`Load these glyphs first: ${names.join(', ')}`);
+        this.name = 'GlyphsNotLoadedError';
+    }
+}
 /**
  * A station edit the font worker refused: nothing of it was applied, the
  * font is as it was. `workerError` is what the worker reported.
@@ -2357,7 +2380,7 @@ function getModelFormatSpecific(
 function setFormatSpecificKey(
     modelObj: ModelBase,
     key: string,
-    value: string | Record<string, Unsafe> | undefined
+    value: string | string[] | number[] | Record<string, Unsafe> | undefined
 ): void {
     assertModelMutationAllowed();
     const data = modelObj._getBackingRecord() as {
@@ -12182,6 +12205,10 @@ export type GlyphRenameOptions = {
 
 const FONT_PLUGIN_SETTINGS_KEY = 'com.counterpunch.plugin-settings';
 const AUTOMATIC_FEATURES_KEY = 'com.counterpunch.automatic-features';
+/** First line of a feature class that follows a kerning group. */
+const KERNING_GROUP_CLASS_PREFIX = '# Kerning group ';
+const NUMBER_NAMES_KEY = 'com.schriftgestalt.Glyphs.numberNames';
+const NUMBER_VALUES_KEY = 'com.schriftgestalt.Glyphs.numberValues';
 const AUTOMATIC_KERNING_GROUPS_KEY =
     'com.counterpunch.automatic-kerning-groups';
 const GENERATOR_STAMP_KEY = 'com.counterpunch.generator';
@@ -13605,6 +13632,39 @@ export class Font extends ModelBase {
         side: 'first' | 'second',
         value: Record<string, string[]> | undefined
     ): void {
+        const { classes = {}, prefixes = {} } = (this._doc().features ??
+            {}) as Partial<Babelfont.Features>;
+        // UFO sources keep their classes in the prefix code.
+        const followsGroups =
+            Object.values(classes).some((entry) =>
+                entry.code?.startsWith(KERNING_GROUP_CLASS_PREFIX)
+            ) ||
+            Object.values(prefixes).some((entry) =>
+                entry.code?.includes(`[${KERNING_GROUP_CLASS_PREFIX}`)
+            );
+        if (!followsGroups || isGlobalModelRecordingSuppressed()) {
+            this._writeKernGroups(side, value);
+            return;
+        }
+        withBridgeTransaction(
+            'Edit kerning groups',
+            'feature-code',
+            'kerning-groups',
+            () => {
+                this._writeKernGroups(side, value);
+                const plan = runRustPlanKerningGroupClasses(this._docHandle);
+                for (const [name, code] of Object.entries(plan.classes))
+                    this.features.classes[name].code = code;
+                for (const [name, code] of Object.entries(plan.prefixes))
+                    this.features.prefixes[name].code = code;
+            },
+            this
+        );
+    }
+    private _writeKernGroups(
+        side: 'first' | 'second',
+        value: Record<string, string[]> | undefined
+    ): void {
         const prop =
             side === 'first' ? 'first_kern_groups' : 'second_kern_groups';
         const old = this._setDataProp(
@@ -13825,6 +13885,99 @@ export class Font extends ModelBase {
             changed = true;
         }
         return changed;
+    }
+    /**
+     * Contextual positioning rules in the feature code: `rules`, and `numbers`
+     * with the number values they use per station id.
+     * @example
+     * for rule in font.positioningRules()["rules"]:
+     *     print(rule["id"], rule["code"])
+     */
+    positioningRules(): PositioningRules {
+        return runRustPositioningRules(this._docHandle);
+    }
+    /**
+     * Feature classes a glyph is in, smallest first, as name and member count.
+     * @example
+     * font.featureClassesWith("dotbelow-ar")
+     */
+    featureClassesWith(glyphName: string): [name: string, size: number][] {
+        return runRustFeatureClassesWith(this._docHandle, glyphName);
+    }
+    /**
+     * Where contextual positioning rules apply in runs of glyph names, given in
+     * logical order.
+     * @example
+     * font.matchPositioningRules([["behDotless-ar.init", "dotbelow-ar", "dal-ar.fina"]])
+     */
+    matchPositioningRules(runs: string[][]): PositioningRuleHit[] {
+        return runRustMatchPositioningRules(this._docHandle, runs);
+    }
+    /**
+     * Create, change or delete a contextual positioning rule in the feature
+     * code, as one undoable edit. Returns the rule’s id, or `null` after a
+     * deletion.
+     * @example
+     * font.editPositioningRule({"op": "delete", "ruleId": "f:3:low_join:0"})
+     */
+    editPositioningRule(edit: PositioningRuleEdit): string | null {
+        assertModelMutationAllowed();
+        const plan = runRustPlanPositioningEdit(this._docHandle, edit);
+        if (plan.needsGlyphs.length > 0)
+            throw new GlyphsNotLoadedError(plan.needsGlyphs);
+        const labels: Record<PositioningRuleEdit['op'], string> = {
+            create: 'Add positioning rule',
+            setValue: 'Move glyphs in context',
+            setSlots: 'Edit rule context',
+            setBetween: 'Edit positioning rule',
+            setExample: 'Edit rule example',
+            delete: 'Delete positioning rule'
+        };
+        const apply = () => this._applyPositioningPlan(plan);
+        if (isModelTrackChangesEnabled(this))
+            runBridgeTransaction(
+                getPatchSyncEngine(),
+                labels[edit.op],
+                null,
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: 'feature',
+                    undoOnCanvas: true
+                },
+                apply
+            );
+        else apply();
+        return plan.ruleId;
+    }
+    private _applyPositioningPlan(plan: PositioningEditPlan): void {
+        const features = this.features;
+        for (const kind of ['classes', 'prefixes'] as const) {
+            for (const [name, code] of Object.entries(plan[kind])) {
+                const entry = features[kind][name];
+                if (entry) entry.code = code;
+                else features[kind][name] = { code, automatic: false };
+            }
+        }
+        for (const { index, tag, code, insert } of plan.features) {
+            if (insert) {
+                features.features.splice(index, 0, [
+                    tag,
+                    { code, automatic: false }
+                ]);
+                continue;
+            }
+            const entry = features.features[index][1];
+            entry.code = code;
+            // Generated code that now carries a rule is no longer replaceable.
+            if (entry.automatic) entry.automatic = false;
+        }
+        if (plan.numberNames)
+            setFormatSpecificKey(this, NUMBER_NAMES_KEY, plan.numberNames);
+        for (const station of this.stations ?? []) {
+            const values = plan.numberValues[station.id];
+            if (values)
+                setFormatSpecificKey(station, NUMBER_VALUES_KEY, values);
+        }
     }
     /** Rename a kerning group and rewrite all referencing LTR/RTL kerning pairs. */
     renameKerningGroup(

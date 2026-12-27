@@ -14,6 +14,7 @@ npm run dev
 Useful development-only helpers:
 
 - Trigger end-to-end error reporting tests from DevTools with `window.triggerRuntimeErrorForTesting()` and `window.triggerUnhandledRejectionForTesting()`
+- Append `?screenshot=1` (or `?screenshot=true` / `?screenshot`) to an editor URL (for example `https://localhost:8000/index.html?file=memory://Fustat.glyphs&screenshot=1`) to suppress the initial onboarding dialogs (Welcome, Link Settings Folder, Take a Tour) while keeping normal rendering for clean screenshots.
 
 ## Local Testing vs. CI
 

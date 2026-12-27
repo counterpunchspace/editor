@@ -27,6 +27,7 @@ PURE_PYTHON_FILES = [
     "_backend.py",
     "_backend_pyodide.py",
     "_proxies.py",
+    "_types.py",
     "model.py",
 ]
 

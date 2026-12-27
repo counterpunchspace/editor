@@ -13,6 +13,7 @@ shaping = ["dep:harfrust"]
 
 [dependencies]
 babelfont = { git = "https://github.com/yanone/babelfont-rs", rev = "ab4dfc99bd32ff3abd3da19219065f1a1a398bb6" }
+chrono = { version = "0.4", features = ["serde"] }
 fontdrasil = { version = "1.0.0" }
 indexmap = "2"
 kurbo = "0.13"

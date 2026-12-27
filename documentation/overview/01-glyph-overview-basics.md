@@ -11,7 +11,7 @@ While the Editor focuses on one word or glyph at a time, **Overview** (`Cmd/Ctrl
 - **Open a glyph**: Double-click any tile to open it in the Editor.
 - **Batch actions**: Select one or more tiles to duplicate (`Cmd/Ctrl+D`), rename (`Cmd/Ctrl+Shift+F`), cut (`Cmd/Ctrl+X`), or delete (`Delete` / `Backspace`, with a confirmation dialog).
 
-Tiles render subtracting cutter paths the same way the Editor does, so holes in outlines look accurate at a glance.
+Tiles render subtracting cutter paths the same way the Editor does, so holes in outlines look accurate at a glance. Contiguous glyphs based on the same character (such as `reh-ar` and `reh-ar.fina`) are drawn slightly smaller inside a single shared highlight so variant clusters stand out clearly—even when a group wraps onto the next row.
 
 ## Spacing and kerning groups in the property panel
 

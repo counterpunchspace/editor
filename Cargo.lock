@@ -462,6 +462,7 @@ name = "counterpunch-core"
 version = "0.1.0"
 dependencies = [
  "babelfont",
+ "chrono",
  "fea-rs",
  "fea-rs-ast",
  "fontbe",

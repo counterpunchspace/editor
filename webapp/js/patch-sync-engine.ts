@@ -1221,6 +1221,8 @@ type PatchSyncTransactionPayload = {
     promptGroupId: string | null;
     historySummary: string | null;
     historyTarget: TransactionHistoryTarget | null;
+    /** Undo on the canvas when made there, even if it writes feature code. */
+    undoOnCanvas: boolean;
     intents: Record<string, unknown>;
     bufferedOperations: TransactionBufferedOperation[];
     afterOutermostCommit: Array<() => void>;
@@ -12630,6 +12632,7 @@ export class PatchSyncEngine {
             historySummary?: string | null;
             compileChangeSource?: string | null;
             compileEditType?: string | null;
+            undoOnCanvas?: boolean;
         }
     ): void {
         if (this._tx.kind === 'open') {
@@ -12661,6 +12664,7 @@ export class PatchSyncEngine {
             promptGroupId: historyMetadata?.promptGroupId ?? null,
             historySummary: historyMetadata?.historySummary ?? null,
             historyTarget: historyTarget ?? null,
+            undoOnCanvas: historyMetadata?.undoOnCanvas ?? false,
             intents: {},
             bufferedOperations: [],
             afterOutermostCommit: []
@@ -19241,6 +19245,7 @@ export class PatchSyncEngine {
         label?: string | null;
         historyTarget?: TransactionHistoryTarget | null;
         compileChangeSource?: string | null;
+        undoOnCanvas?: boolean;
         operations: Array<{
             path: (string | number)[];
             editSource?: string | null;
@@ -19255,6 +19260,10 @@ export class PatchSyncEngine {
         }
         const primary = options.operations[0];
         return resolveUndoSurfaceAffinity({
+            explicit:
+                options.undoOnCanvas && contextSurface === 'canvas'
+                    ? 'canvas'
+                    : null,
             contextSurface,
             editSource: primary?.editSource ?? null,
             compileChangeSource:
@@ -19758,6 +19767,7 @@ export class PatchSyncEngine {
             label,
             historyTarget: primaryHistoryTarget,
             compileChangeSource: activeTx?.compileChangeSource ?? null,
+            undoOnCanvas: activeTx?.undoOnCanvas ?? false,
             operations: effectiveOperations
         });
         const originatingDrawing =
@@ -22356,6 +22366,44 @@ export class PatchSyncEngine {
         }
         return null;
     }
+    /**
+     * Undo and redo that bring a feature back give it a new id, while entries
+     * from before still name the old one. Such an entry also recorded which
+     * feature it changed (`feature:<tag>:<occurrence>`), so look that up.
+     */
+    private _readdedFeatureId(
+        entry: ChangeLogEntry,
+        path: (string | number)[]
+    ): string | null {
+        if (
+            path[0] !== 'features' ||
+            path[1] !== 'features' ||
+            typeof path[2] !== 'string'
+        )
+            return null;
+        const target = /^feature:(.+):(\d+)$/.exec(
+            entry.historyTargetKey ?? ''
+        );
+        const map = this._featuresYMap();
+        const byId = map?.get('featuresById');
+        const order = map?.get('featureOrder');
+        if (
+            !target ||
+            !(byId instanceof Y.Map) ||
+            !(order instanceof Y.Array) ||
+            byId.has(path[2])
+        )
+            return null;
+        const sameTag = readLiveIndexedPairIds(byId, order, 'features').filter(
+            (id) => {
+                const feature = byId.get(id);
+                return (
+                    feature instanceof Y.Map && feature.get('tag') === target[1]
+                );
+            }
+        );
+        return sameTag[Number(target[2]) - 1] ?? null;
+    }
     private _applyHistoryReplayEntry(
         entry: ChangeLogEntry,
         direction: 'undo' | 'redo',
@@ -22376,6 +22424,8 @@ export class PatchSyncEngine {
                 ...itemRenames
             ]);
         }
+        const featureId = this._readdedFeatureId(entry, path);
+        if (featureId) path[2] = featureId;
         if (
             path.length === 3 &&
             path[0] === 'glyphs' &&

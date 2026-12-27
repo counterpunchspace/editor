@@ -118,4 +118,4 @@ Changing kerning groups should never silently wipe out or shift the kerning you 
 6. **Emptied groups are cleaned up automatically.**
    When every member of an old group like `@OldA` moves into `@A`, Counterpunch migrates its pairs to `@A` and removes the leftover empty `@OldA` pairs so your kerning table stays tidy.
 
-Related: [Text-mode kerning](../editor/06-text-mode-kerning.md), [Sidebearing arithmetics](../editor/04-sidebearing-arithmetics.md), [Automatic composition](../editor/07-automatic-composition.md), [Designspace, stations and drawings](01-designspace.md), and [Migrating from Glyphs.app](../migrate/01-glyphs.md).
+Related: [Text-mode kerning](../editor/06-text-mode-kerning.md), [Contextual positioning](../editor/09-contextual-positioning.md), [Sidebearing arithmetics](../editor/04-sidebearing-arithmetics.md), [Automatic composition](../editor/07-automatic-composition.md), [Designspace, stations and drawings](01-designspace.md), and [Migrating from Glyphs.app](../migrate/01-glyphs.md).

@@ -2958,7 +2958,15 @@ __counterpunch_assistant_validate_syntax(${sourceKey})`
                         `${this.getWebsiteURL()}/data/api-docs.md`
                     );
                 if (!res.ok) throw new Error('API documentation not found');
-                return await res.text();
+                const fullDocs = await res.text();
+                const browserDocs = fullDocs
+                    .replace(
+                        /<!--\s*standalone-only-start\s*-->[\s\S]*?<!--\s*standalone-only-end\s*-->\n?/g,
+                        ''
+                    )
+                    .replace(/\n{3,}/g, '\n\n')
+                    .trim();
+                return `${browserDocs}\n\nNote: For compiling, shaping, rendering, or inspecting binary OpenType tables in the browser assistant, use the dedicated Binary Font tools (compile_binary_font, shape_binary_font, render_font_for_user, inspect_rendered_font, inspect_binary_font) rather than Python.`;
             }
             case 'python_authoring_guide': {
                 const guides: Record<string, string> = {

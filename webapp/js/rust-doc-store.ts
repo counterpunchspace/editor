@@ -122,6 +122,23 @@ export type RustDocBackend = typeof webWasm & {
         width: number,
         publishMode: number
     ): string;
+    doc_positioning_rules?(handle: number): string;
+    doc_feature_classes_with?(handle: number, glyph: string): string;
+    doc_match_positioning_rules?(handle: number, runsJson: string): string;
+    doc_plan_positioning_edit?(handle: number, editJson: string): string;
+    doc_plan_kerning_group_classes?(handle: number): string;
+    doc_positioning_example_candidates?(
+        handle: number,
+        ruleId: string,
+        unloaded: string
+    ): string;
+    doc_positioning_examples?(
+        handle: number,
+        ruleId: string,
+        fontId: number,
+        features: string,
+        unloaded: string
+    ): string;
     core_rewrite_feature_code_for_rename?(
         code: string,
         renamesJson: string
@@ -1812,6 +1829,207 @@ export function runRustConvertToCounterpunch(
     );
     if (!raw || raw === 'null') return null;
     return JSON.parse(raw) as RustConvertToCounterpunchResult;
+}
+
+/** One amount in a positioning rule’s value. */
+export type PositioningAmount =
+    | { kind: 'literal'; value: number }
+    /** A Glyphs number value, without its `$`. */
+    | { kind: 'number'; name: string }
+    | { kind: 'other'; code: string };
+
+/** `[xPlacement, yPlacement, xAdvance, yAdvance]` */
+export type PositioningAmounts<T> = [T, T, T, T];
+
+export interface PositioningRuleSlot {
+    role: 'before' | 'marked' | 'after';
+    code: string;
+    className: string | null;
+    glyphs: string[];
+    value: {
+        amounts: PositioningAmounts<PositioningAmount>;
+        record: string | null;
+    } | null;
+}
+
+export interface PositioningRuleExample {
+    text: string;
+    features: string[];
+}
+
+export interface PositioningRule {
+    id: string;
+    featureIndex: number | null;
+    featureTag: string;
+    prefixName: string | null;
+    lookup: string;
+    line: number;
+    code: string;
+    slots: PositioningRuleSlot[];
+    exceptions: PositioningRuleSlot[][];
+    between:
+        | { kind: 'lookPast' }
+        | { kind: 'stop' }
+        | { kind: 'custom'; glyphs: string[]; code: string };
+    example: PositioningRuleExample | null;
+    readOnlyReason: string | null;
+    overriddenByAutomatic: boolean;
+    sharedWith: string[];
+}
+
+export interface PositioningRules {
+    rules: PositioningRule[];
+    /** Number name → station id → value. */
+    numbers: Record<string, Record<string, number>>;
+}
+
+export interface PositioningRuleHit {
+    ruleId: string;
+    run: number;
+    /** Glyph index in the run, per slot of the rule. */
+    glyphs: number[];
+}
+
+export interface PositioningSlotSpec {
+    /** Glyph names and `@classes`, separated by spaces. */
+    code?: string;
+    kerningGroup?: { side: 'first' | 'second'; name: string };
+    moves?: boolean;
+    /** Slot of the existing rule whose value and code this slot keeps. */
+    from?: number;
+}
+
+export interface PositioningValueEdit {
+    slot: number;
+    stationId: string;
+    /** `null` leaves an amount as it is. */
+    amounts: PositioningAmounts<number | null>;
+}
+
+export type PositioningRuleEdit =
+    | {
+          op: 'create';
+          kind: 'marks' | 'kerning';
+          lookup?: string;
+          slots: PositioningSlotSpec[];
+          lookPastMarks: boolean;
+          example?: PositioningRuleExample;
+          value?: PositioningValueEdit;
+      }
+    | {
+          op: 'setValue';
+          ruleId: string;
+          value: PositioningValueEdit;
+          onlyThisRule?: boolean;
+      }
+    | { op: 'setSlots'; ruleId: string; slots: PositioningSlotSpec[] }
+    | { op: 'setBetween'; ruleId: string; lookPastMarks: boolean }
+    | {
+          op: 'setExample';
+          ruleId: string;
+          example: PositioningRuleExample | null;
+      }
+    | { op: 'delete'; ruleId: string };
+
+export interface PositioningEditPlan {
+    classes: Record<string, string>;
+    prefixes: Record<string, string>;
+    features: {
+        index: number;
+        tag: string;
+        code: string;
+        insert: boolean;
+    }[];
+    numberNames: string[] | null;
+    numberValues: Record<string, number[]>;
+    ruleId: string | null;
+    /** Glyphs to load before the edit can be planned; the rest is empty then. */
+    needsGlyphs: string[];
+}
+
+export function runRustPositioningRules(handle: number): PositioningRules {
+    const raw = getRustDocBackend().doc_positioning_rules?.(handle);
+    return raw
+        ? (JSON.parse(raw) as PositioningRules)
+        : { rules: [], numbers: {} };
+}
+
+export function runRustFeatureClassesWith(
+    handle: number,
+    glyph: string
+): [name: string, size: number][] {
+    const raw = getRustDocBackend().doc_feature_classes_with?.(handle, glyph);
+    return raw ? (JSON.parse(raw) as [string, number][]) : [];
+}
+
+export function runRustMatchPositioningRules(
+    handle: number,
+    runs: string[][]
+): PositioningRuleHit[] {
+    const raw = getRustDocBackend().doc_match_positioning_rules?.(
+        handle,
+        JSON.stringify(runs)
+    );
+    return raw ? (JSON.parse(raw) as PositioningRuleHit[]) : [];
+}
+
+export function runRustPlanPositioningEdit(
+    handle: number,
+    edit: PositioningRuleEdit
+): PositioningEditPlan {
+    const plan = getRustDocBackend().doc_plan_positioning_edit;
+    if (!plan) throw new Error('Positioning rules are not available.');
+    return JSON.parse(
+        plan(handle, JSON.stringify(edit))
+    ) as PositioningEditPlan;
+}
+
+export function runRustPlanKerningGroupClasses(
+    handle: number
+): Pick<PositioningEditPlan, 'classes' | 'prefixes'> {
+    const raw = getRustDocBackend().doc_plan_kerning_group_classes?.(handle);
+    return raw
+        ? (JSON.parse(raw) as PositioningEditPlan)
+        : { classes: {}, prefixes: {} };
+}
+
+export function runRustPositioningExampleCandidates(
+    handle: number,
+    ruleId: string,
+    unloaded: Record<string, number[]>
+): string {
+    return (
+        getRustDocBackend().doc_positioning_example_candidates?.(
+            handle,
+            ruleId,
+            JSON.stringify(unloaded)
+        ) ?? ''
+    );
+}
+
+export interface PositioningExamples {
+    examples: { text: string; glyphs: string[] }[];
+    /** Glyphs of the rule no text was found for. */
+    missing: string[];
+}
+
+export function runRustPositioningExamples(
+    handle: number,
+    ruleId: string,
+    shaperFontId: number,
+    features: string[],
+    unloaded: Record<string, number[]>
+): PositioningExamples {
+    const raw = getRustDocBackend().doc_positioning_examples?.(
+        handle,
+        ruleId,
+        shaperFontId,
+        features.join(','),
+        JSON.stringify(unloaded)
+    );
+    return raw
+        ? (JSON.parse(raw) as PositioningExamples)
+        : { examples: [], missing: [] };
 }
 
 export function runRustApplyFeatureTakeover(

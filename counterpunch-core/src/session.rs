@@ -137,6 +137,17 @@ impl SessionArena {
         handle
     }
 
+    /// Create a fresh blank font matching the GUI File -> New template.
+    pub fn create_new_font(
+        &mut self,
+        family_name: Option<&str>,
+        upm: u16,
+        options: FontOpenOptions,
+    ) -> FontHandle {
+        let font = crate::model_ops::create_blank_font(family_name, upm);
+        self.open_font(font, options)
+    }
+
     /// Parse Babelfont JSON and insert it into the arena.
     ///
     /// CW-21: Single-pass `serde_json::from_str::<Font>` + in-place drawing
@@ -2005,6 +2016,8 @@ impl SessionArena {
         } else {
             *slot.layer.second_kern_groups_mut() = groups;
         }
+        let classes = crate::contextual_positioning::plan_kerning_group_classes(&slot.layer);
+        crate::contextual_positioning::apply_plan(&mut slot.layer, &classes)?;
 
         if slot.options.automatics && !affected.is_empty() {
             let list: Vec<SmolStr> = affected.into_iter().collect();
@@ -2571,20 +2584,77 @@ impl SessionArena {
         Ok(())
     }
 
-    /// Set a station metric value (e.g. `"XHeight"`, `"Ascender"`).
+    /// Set or delete a station metric value (e.g. `"XHeight"`, `"Ascender"`).
+    /// Passing `None` deletes the metric key.
     pub fn set_station_metric(
         &mut self,
         handle: FontHandle,
         station_id: &str,
         metric_name: &str,
-        value: i32,
+        value: Option<i32>,
     ) -> CoreResult<()> {
         let metric_type: MetricType = serde_json::from_value(serde_json::json!(metric_name))
             .map_err(|_| CoreError::InvalidArgument(format!("Unknown metric '{metric_name}'")))?;
         self.mutate_station(handle, station_id, "set_station_metric", |station| {
-            station.metrics.insert(metric_type, value);
+            match value {
+                Some(v) => {
+                    station.metrics.insert(metric_type, v);
+                }
+                None => {
+                    station.metrics.shift_remove(&metric_type);
+                }
+            }
         })?;
         Ok(())
+    }
+
+    /// Set or delete a localized station name entry.
+    pub fn set_station_name(
+        &mut self,
+        handle: FontHandle,
+        station_id: &str,
+        lang: &str,
+        value: Option<String>,
+    ) -> CoreResult<()> {
+        self.mutate_station(handle, station_id, "set_station_name", |station| {
+            match value {
+                Some(v) => {
+                    if lang == "dflt" {
+                        station.name.set_default(v);
+                    } else {
+                        station.name.0.insert(lang.to_string(), v);
+                    }
+                }
+                None => {
+                    station.name.0.shift_remove(lang);
+                }
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Set a station's designspace location.
+    pub fn set_station_location(
+        &mut self,
+        handle: FontHandle,
+        station_id: &str,
+        location: &[(String, f64)],
+    ) -> CoreResult<()> {
+        let loc = crate::model_ops::parse_design_location(location)?;
+        self.mutate_station(handle, station_id, "set_station_location", |station| {
+            station.location = loc;
+        })?;
+        Ok(())
+    }
+
+    /// Reorder stations by ID permutation.
+    pub fn reorder_stations(
+        &mut self,
+        handle: FontHandle,
+        station_ids: &[String],
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "reorder_stations")?;
+        crate::model_ops::reorder_stations_in_layer(&mut slot.layer, station_ids)
     }
 
     /// Add a guide to a station.
@@ -2658,38 +2728,929 @@ impl SessionArena {
         Ok(())
     }
 
-    /// Set a localized font name entry (e.g. field `"family_name"`, lang `"dflt"`).
+    /// Set or delete a localized font name entry (e.g. field `"family_name"`, lang `"dflt"`).
+    /// Passing `None` deletes that localization.
     pub fn set_font_name(
         &mut self,
         handle: FontHandle,
         field: &str,
         lang: &str,
-        value: String,
+        value: Option<String>,
     ) -> CoreResult<()> {
         let slot = self.slot_mut_writable(handle, "set_font_name")?;
         let names = slot.layer.names_mut();
         let dict = match field {
-            "family_name" => &mut names.family_name,
-            "designer" => &mut names.designer,
-            "manufacturer" => &mut names.manufacturer,
             "copyright" => &mut names.copyright,
-            "description" => &mut names.description,
+            "family_name" => &mut names.family_name,
+            "preferred_subfamily_name" => &mut names.preferred_subfamily_name,
+            "unique_id" => &mut names.unique_id,
+            "full_name" => &mut names.full_name,
             "version" => &mut names.version,
+            "postscript_name" => &mut names.postscript_name,
             "trademark" => &mut names.trademark,
+            "manufacturer" => &mut names.manufacturer,
+            "designer" => &mut names.designer,
+            "description" => &mut names.description,
+            "manufacturer_url" => &mut names.manufacturer_url,
+            "designer_url" => &mut names.designer_url,
             "license" => &mut names.license,
+            "license_url" => &mut names.license_url,
+            "typographic_family" => &mut names.typographic_family,
             "style_name" | "typographic_subfamily" => &mut names.typographic_subfamily,
+            "compatible_full_name" => &mut names.compatible_full_name,
+            "sample_text" => &mut names.sample_text,
+            "postscript_cid_name" => &mut names.postscript_cid_name,
+            "wws_family_name" => &mut names.wws_family_name,
+            "wws_subfamily_name" => &mut names.wws_subfamily_name,
+            "variations_postscript_name_prefix" => &mut names.variations_postscript_name_prefix,
             _ => {
                 return Err(CoreError::InvalidArgument(format!(
                     "Unknown font name field '{field}'"
                 )))
             }
         };
-        if lang == "dflt" {
-            dict.set_default(value);
-        } else {
-            dict.0.insert(lang.to_string(), value);
+        match value {
+            Some(v) => {
+                if lang == "dflt" {
+                    dict.set_default(v);
+                } else {
+                    dict.0.insert(lang.to_string(), v);
+                }
+            }
+            None => {
+                dict.0.shift_remove(lang);
+            }
         }
         Ok(())
+    }
+
+    /// Set units-per-em (`upm`).
+    pub fn set_upm(&mut self, handle: FontHandle, upm: u16) -> CoreResult<()> {
+        if upm == 0 {
+            return Err(CoreError::InvalidArgument("UPM must be positive".into()));
+        }
+        let slot = self.slot_mut_writable(handle, "set_upm")?;
+        slot.layer.set_upm(upm);
+        Ok(())
+    }
+
+    /// Set font version `(major, minor)`.
+    pub fn set_version(&mut self, handle: FontHandle, major: u16, minor: u16) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_version")?;
+        slot.layer.set_version((major, minor));
+        Ok(())
+    }
+
+    /// Set or clear font note.
+    pub fn set_note(&mut self, handle: FontHandle, note: Option<String>) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_note")?;
+        slot.layer.set_note(note.filter(|s| !s.is_empty()));
+        Ok(())
+    }
+
+    /// Set font creation date from an RFC3339 / ISO-8601 string.
+    pub fn set_date(&mut self, handle: FontHandle, iso_date: &str) -> CoreResult<()> {
+        let parsed = chrono::DateTime::parse_from_rfc3339(iso_date)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .map_err(|e| CoreError::InvalidArgument(format!("Invalid ISO-8601 date '{iso_date}': {e}")))?;
+        let slot = self.slot_mut_writable(handle, "set_date")?;
+        slot.layer.set_date(parsed);
+        Ok(())
+    }
+
+    /// Set or delete a single key in `custom_ot_values` using a JSON patch value.
+    pub fn set_custom_ot_value(
+        &mut self,
+        handle: FontHandle,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_custom_ot_value")?;
+        let mut obj = serde_json::to_value(slot.layer.custom_ot_values())
+            .map_err(|e| CoreError::Serialization(e.to_string()))?;
+        let map = obj
+            .as_object_mut()
+            .ok_or_else(|| CoreError::Serialization("custom_ot_values is not an object".into()))?;
+        match value {
+            Some(v) => {
+                map.insert(key.to_string(), v);
+            }
+            None => {
+                map.remove(key);
+            }
+        }
+        let updated: babelfont::CustomOTValues = serde_json::from_value(obj)
+            .map_err(|e| CoreError::InvalidArgument(format!("Invalid custom_ot_values '{key}': {e}")))?;
+        *slot.layer.custom_ot_values_mut() = updated;
+        Ok(())
+    }
+
+    /// Remove an axis by ID or tag, rewriting station/instance/drawing locations
+    /// and feature-variation axisRules.
+    pub fn remove_axis(&mut self, handle: FontHandle, tag_or_id: &str) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "remove_axis")?;
+        crate::model_ops::remove_axis_in_layer(&mut slot.layer, tag_or_id)
+    }
+
+    /// Reorder axes by tag or ID permutation, remapping feature-variation axisRules.
+    pub fn reorder_axes(&mut self, handle: FontHandle, tags_or_ids: &[String]) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "reorder_axes")?;
+        crate::model_ops::reorder_axes_in_layer(&mut slot.layer, tags_or_ids)
+    }
+
+    /// Update an axis's metadata (name, tag, min/default/max, hidden, map).
+    pub fn update_axis(
+        &mut self,
+        handle: FontHandle,
+        tag_or_id: &str,
+        update: crate::model_ops::AxisUpdate,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "update_axis")?;
+        crate::model_ops::update_axis_in_layer(&mut slot.layer, tag_or_id, update)
+    }
+
+    /// Add a named instance.
+    pub fn add_instance(
+        &mut self,
+        handle: FontHandle,
+        name: babelfont::I18NDictionary,
+        location: &[(String, f64)],
+        linked_style: Option<String>,
+        requested_id: Option<String>,
+    ) -> CoreResult<String> {
+        let loc = crate::model_ops::parse_design_location(location)?;
+        let slot = self.slot_mut_writable(handle, "add_instance")?;
+        crate::model_ops::add_instance_in_layer(&mut slot.layer, name, loc, linked_style, requested_id)
+    }
+
+    /// Remove a named instance by ID.
+    pub fn remove_instance(&mut self, handle: FontHandle, instance_id: &str) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "remove_instance")?;
+        crate::model_ops::remove_instance_in_layer(&mut slot.layer, instance_id)
+    }
+
+    /// Reorder named instances by ID permutation.
+    pub fn reorder_instances(
+        &mut self,
+        handle: FontHandle,
+        instance_ids: &[String],
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "reorder_instances")?;
+        crate::model_ops::reorder_instances_in_layer(&mut slot.layer, instance_ids)
+    }
+
+    /// Update a named instance's name, location, and/or linked_style.
+    pub fn update_instance(
+        &mut self,
+        handle: FontHandle,
+        instance_id: &str,
+        name: Option<babelfont::I18NDictionary>,
+        location: Option<&[(String, f64)]>,
+        linked_style: Option<Option<String>>,
+    ) -> CoreResult<()> {
+        let parsed_loc = match location {
+            Some(entries) => Some(crate::model_ops::parse_design_location(entries)?),
+            None => None,
+        };
+        let slot = self.slot_mut_writable(handle, "update_instance")?;
+        crate::model_ops::update_instance_in_layer(
+            &mut slot.layer,
+            instance_id,
+            name,
+            parsed_loc,
+            linked_style,
+        )
+    }
+
+    /// Return whether Counterpunch manages automatic OpenType features on this font.
+    pub fn counterpunch_manages_features(&self, handle: FontHandle) -> CoreResult<bool> {
+        let fs = self.slot(handle)?.layer.format_specific();
+        Ok(fs
+            .get(crate::convert::AUTOMATIC_FEATURES_KEY)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
+    /// Enable or disable Counterpunch-managed automatic OpenType features.
+    pub fn set_counterpunch_manages_features(
+        &mut self,
+        handle: FontHandle,
+        enabled: bool,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_counterpunch_manages_features")?;
+        slot.layer.format_specific_mut().insert(
+            crate::convert::AUTOMATIC_FEATURES_KEY.to_string(),
+            serde_json::Value::Bool(enabled),
+        );
+        Ok(())
+    }
+
+    /// Contextual positioning rules in the font’s feature code.
+    pub fn positioning_rules(
+        &self,
+        handle: FontHandle,
+    ) -> CoreResult<crate::contextual_positioning::PositioningRules> {
+        Ok(crate::contextual_positioning::list_rules(&self.slot(handle)?.layer))
+    }
+
+    /// Feature classes a glyph is in, smallest first, with their sizes.
+    pub fn feature_classes_with(
+        &self,
+        handle: FontHandle,
+        glyph: &str,
+    ) -> CoreResult<Vec<(String, usize)>> {
+        Ok(crate::contextual_positioning::classes_with_glyph(&self.slot(handle)?.layer, glyph))
+    }
+
+    /// Places where the rules apply in runs of glyph names in logical order.
+    pub fn match_positioning_rules(
+        &self,
+        handle: FontHandle,
+        runs: &[Vec<SmolStr>],
+    ) -> CoreResult<Vec<crate::contextual_positioning::RuleHit>> {
+        Ok(crate::contextual_positioning::match_rules(&self.slot(handle)?.layer, runs))
+    }
+
+    /// Create, change or delete a contextual positioning rule. Returns the id of
+    /// the rule, or `None` after a deletion.
+    pub fn edit_positioning_rule(
+        &mut self,
+        handle: FontHandle,
+        edit: &crate::contextual_positioning::RuleEdit,
+    ) -> CoreResult<Option<String>> {
+        let slot = self.slot_mut_writable(handle, "edit_positioning_rule")?;
+        let plan = crate::contextual_positioning::plan_edit(&slot.layer, edit)?;
+        crate::contextual_positioning::apply_plan(&mut slot.layer, &plan)?;
+        Ok(plan.rule_id)
+    }
+
+    pub fn set_feature_class(
+        &mut self,
+        handle: FontHandle,
+        name: &str,
+        code: String,
+        automatic: bool,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_feature_class")?;
+        crate::model_ops::set_feature_class_in_layer(&mut slot.layer, name, code, automatic)
+    }
+
+    pub fn remove_feature_class(&mut self, handle: FontHandle, name: &str) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "remove_feature_class")?;
+        crate::model_ops::remove_feature_class_in_layer(&mut slot.layer, name)
+    }
+
+    pub fn rename_feature_class(
+        &mut self,
+        handle: FontHandle,
+        old_name: &str,
+        new_name: &str,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "rename_feature_class")?;
+        crate::model_ops::rename_feature_class_in_layer(&mut slot.layer, old_name, new_name)
+    }
+
+    pub fn set_feature_prefix(
+        &mut self,
+        handle: FontHandle,
+        name: &str,
+        code: String,
+        automatic: bool,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_feature_prefix")?;
+        crate::model_ops::set_feature_prefix_in_layer(&mut slot.layer, name, code, automatic)
+    }
+
+    pub fn remove_feature_prefix(&mut self, handle: FontHandle, name: &str) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "remove_feature_prefix")?;
+        crate::model_ops::remove_feature_prefix_in_layer(&mut slot.layer, name)
+    }
+
+    pub fn rename_feature_prefix(
+        &mut self,
+        handle: FontHandle,
+        old_name: &str,
+        new_name: &str,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "rename_feature_prefix")?;
+        crate::model_ops::rename_feature_prefix_in_layer(&mut slot.layer, old_name, new_name)
+    }
+
+    pub fn add_feature(
+        &mut self,
+        handle: FontHandle,
+        tag: &str,
+        code: String,
+        automatic: bool,
+        index: Option<usize>,
+    ) -> CoreResult<usize> {
+        let slot = self.slot_mut_writable(handle, "add_feature")?;
+        crate::model_ops::add_feature_in_layer(&mut slot.layer, tag, code, automatic, index)
+    }
+
+    pub fn set_feature(
+        &mut self,
+        handle: FontHandle,
+        index: usize,
+        tag: Option<String>,
+        code: Option<String>,
+        automatic: Option<bool>,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_feature")?;
+        crate::model_ops::set_feature_in_layer(&mut slot.layer, index, tag, code, automatic)
+    }
+
+    pub fn remove_feature(&mut self, handle: FontHandle, index: usize) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "remove_feature")?;
+        crate::model_ops::remove_feature_in_layer(&mut slot.layer, index)
+    }
+
+    pub fn reorder_features(&mut self, handle: FontHandle, indices: &[usize]) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "reorder_features")?;
+        crate::model_ops::reorder_features_in_layer(&mut slot.layer, indices)
+    }
+
+    /// Resolve effective kerning value for `(first, second)` on `station_id`
+    /// with `@group` fallback.
+    pub fn resolve_kerning_pair(
+        &self,
+        handle: FontHandle,
+        station_id: &str,
+        first: &str,
+        second: &str,
+        rtl: bool,
+    ) -> CoreResult<Option<f64>> {
+        let layer = &self.slot(handle)?.layer;
+        if !layer.stations().iter().any(|s| s.id == station_id) {
+            return Err(CoreError::StationNotFound(station_id.to_string()));
+        }
+        Ok(crate::kerning::resolve_kerning(
+            layer,
+            station_id,
+            first,
+            second,
+            rtl,
+        ))
+    }
+
+    /// Delete a kerning group and remove all referencing LTR/RTL pairs across stations.
+    pub fn delete_kerning_group(
+        &mut self,
+        handle: FontHandle,
+        is_first: bool,
+        group_name: &str,
+    ) -> CoreResult<usize> {
+        let slot = self.slot_mut_writable(handle, "delete_kerning_group")?;
+        let removed =
+            crate::model_ops::delete_kerning_group_in_layer(&mut slot.layer, is_first, group_name)?;
+        Ok(removed)
+    }
+
+    /// Set glyph metadata fields (`category`, `exported`, `production_name`).
+    pub fn set_glyph_metadata(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        category: Option<GlyphCategory>,
+        exported: Option<bool>,
+        production_name: Option<Option<String>>,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_glyph_metadata")?;
+        let glyph = slot
+            .layer
+            .get_glyph_mut(glyph_name)
+            .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+        if let Some(cat) = category {
+            glyph.category = cat;
+        }
+        if let Some(exp) = exported {
+            glyph.exported = exp;
+        }
+        if let Some(pn) = production_name {
+            glyph.production_name = pn.filter(|s| !s.is_empty()).map(SmolStr::new);
+        }
+        Ok(())
+    }
+
+    /// Set or clear a glyph-level metrics key (`side`: `"left"` or `"right"`).
+    pub fn set_glyph_metrics_key(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        is_left: bool,
+        key: Option<String>,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_glyph_metrics_key")?;
+        let fs_key = if is_left {
+            crate::metrics::GLYPH_METRIC_LEFT_KEY
+        } else {
+            crate::metrics::GLYPH_METRIC_RIGHT_KEY
+        };
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            match key.filter(|s| !s.trim().is_empty()) {
+                Some(k) => {
+                    glyph
+                        .format_specific
+                        .insert(fs_key.to_string(), serde_json::Value::String(k));
+                }
+                None => {
+                    glyph.format_specific.remove(fs_key);
+                }
+            }
+        }
+        let seeds = [SmolStr::new(glyph_name)];
+        Self::run_automatics_for_glyphs(slot, &seeds, None);
+        Ok(())
+    }
+
+    /// Set or clear a drawing-level metrics key (`is_left`: true for left, false for right).
+    pub fn set_drawing_metrics_key(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        is_left: bool,
+        key: Option<String>,
+    ) -> CoreResult<()> {
+        let fs_key = if is_left {
+            crate::metrics::DRAWING_METRIC_LEFT_KEY
+        } else {
+            crate::metrics::DRAWING_METRIC_RIGHT_KEY
+        };
+        self.mutate_drawing(
+            handle,
+            "set_drawing_metrics_key",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                match key.filter(|s| !s.trim().is_empty()) {
+                    Some(k) => {
+                        drawing
+                            .format_specific
+                            .insert(fs_key.to_string(), serde_json::Value::String(k));
+                    }
+                    None => {
+                        drawing.format_specific.remove(fs_key);
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Resolve the effective metrics key (`=H`, `==+10`, etc.) for `drawing_id` on `side`.
+    pub fn resolve_drawing_metrics_key(
+        &self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        is_left: bool,
+    ) -> CoreResult<Option<f64>> {
+        let layer = &self.slot(handle)?.layer;
+        let glyph = layer
+            .get_glyph(glyph_name)
+            .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+        let drawing = glyph
+            .layers
+            .iter()
+            .find(|d| d.id.as_deref() == Some(drawing_id))
+            .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+        let side = if is_left {
+            crate::metrics::SidebearingSide::Left
+        } else {
+            crate::metrics::SidebearingSide::Right
+        };
+        Ok(crate::recomposition::resolve_metrics_key_detailed(layer, glyph, drawing, side).value)
+    }
+
+    /// Update an existing guide on a station.
+    pub fn update_station_guide(
+        &mut self,
+        handle: FontHandle,
+        station_id: &str,
+        guide_index: usize,
+        x: Option<f64>,
+        y: Option<f64>,
+        angle: Option<f64>,
+        name: Option<Option<String>>,
+        color_json: Option<Option<serde_json::Value>>,
+    ) -> CoreResult<()> {
+        if let Some(v) = x {
+            Self::validate_finite_coord(v, "guide x")?;
+        }
+        if let Some(v) = y {
+            Self::validate_finite_coord(v, "guide y")?;
+        }
+        if let Some(v) = angle {
+            Self::validate_finite_coord(v, "guide angle")?;
+        }
+        let parsed_color = match color_json {
+            Some(Some(val)) => Some(Some(
+                serde_json::from_value(val)
+                    .map_err(|e| CoreError::InvalidArgument(format!("Invalid guide color: {e}")))?,
+            )),
+            Some(None) => Some(None),
+            None => None,
+        };
+        let mut out_of_range = false;
+        self.mutate_station(handle, station_id, "update_station_guide", |station| {
+            let Some(guide) = station.guides.get_mut(guide_index) else {
+                out_of_range = true;
+                return;
+            };
+            if let Some(v) = x {
+                guide.pos.x = v as f32;
+            }
+            if let Some(v) = y {
+                guide.pos.y = v as f32;
+            }
+            if let Some(v) = angle {
+                guide.pos.angle = v as f32;
+            }
+            if let Some(n) = name {
+                guide.name = n.filter(|s| !s.is_empty());
+            }
+            if let Some(c) = parsed_color {
+                guide.color = c;
+            }
+        })?;
+        if out_of_range {
+            return Err(CoreError::InvalidArgument(format!(
+                "guide index {guide_index} out of range"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Update an existing guide on a drawing.
+    pub fn update_drawing_guide(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        guide_index: usize,
+        x: Option<f64>,
+        y: Option<f64>,
+        angle: Option<f64>,
+        name: Option<Option<String>>,
+        color_json: Option<Option<serde_json::Value>>,
+    ) -> CoreResult<()> {
+        if let Some(v) = x {
+            Self::validate_finite_coord(v, "guide x")?;
+        }
+        if let Some(v) = y {
+            Self::validate_finite_coord(v, "guide y")?;
+        }
+        if let Some(v) = angle {
+            Self::validate_finite_coord(v, "guide angle")?;
+        }
+        let parsed_color = match color_json {
+            Some(Some(val)) => Some(Some(
+                serde_json::from_value(val)
+                    .map_err(|e| CoreError::InvalidArgument(format!("Invalid guide color: {e}")))?,
+            )),
+            Some(None) => Some(None),
+            None => None,
+        };
+        self.mutate_drawing(
+            handle,
+            "update_drawing_guide",
+            glyph_name,
+            drawing_id,
+            false,
+            |drawing| {
+                let guide = drawing.guides.get_mut(guide_index).ok_or_else(|| {
+                    CoreError::InvalidArgument(format!("guide index {guide_index} out of range"))
+                })?;
+                if let Some(v) = x {
+                    guide.pos.x = v as f32;
+                }
+                if let Some(v) = y {
+                    guide.pos.y = v as f32;
+                }
+                if let Some(v) = angle {
+                    guide.pos.angle = v as f32;
+                }
+                if let Some(n) = name {
+                    guide.name = n.filter(|s| !s.is_empty());
+                }
+                if let Some(c) = parsed_color {
+                    guide.color = c;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Set or clear target anchor override on an automatic component.
+    pub fn set_component_anchor(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+        anchor: Option<String>,
+    ) -> CoreResult<()> {
+        self.mutate_drawing(
+            handle,
+            "set_component_anchor",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let comp = Self::find_component_mut(drawing, shape_index)?;
+                match anchor.filter(|s| !s.trim().is_empty()) {
+                    Some(a) => {
+                        comp.format_specific.insert(
+                            crate::recomposition::COMPONENT_ANCHOR_KEY.to_string(),
+                            serde_json::Value::String(a),
+                        );
+                    }
+                    None => {
+                        comp.format_specific
+                            .remove(crate::recomposition::COMPONENT_ANCHOR_KEY);
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Set `path.closed` and normalize node types.
+    pub fn set_path_closed(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+        closed: bool,
+    ) -> CoreResult<()> {
+        self.mutate_drawing(
+            handle,
+            "set_path_closed",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                path.closed = closed;
+                crate::model_ops::normalize_path_nodes(path);
+                Ok(())
+            },
+        )
+    }
+
+    /// Set `node.nodetype` and/or `node.smooth`.
+    pub fn set_node_attributes(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+        node_index: usize,
+        nodetype: Option<NodeType>,
+        smooth: Option<bool>,
+    ) -> CoreResult<()> {
+        self.mutate_drawing(
+            handle,
+            "set_node_attributes",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                let node = path.nodes.get_mut(node_index).ok_or_else(|| {
+                    CoreError::NodeNotFound(format!("Node index {node_index} out of range"))
+                })?;
+                if let Some(nt) = nodetype {
+                    node.nodetype = nt;
+                }
+                if let Some(sm) = smooth {
+                    node.smooth = sm;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Reverse a path's contour direction.
+    pub fn reverse_path(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+    ) -> CoreResult<()> {
+        self.mutate_drawing(
+            handle,
+            "reverse_path",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                crate::model_ops::reverse_path(path);
+                Ok(())
+            },
+        )
+    }
+
+    /// Rotate a closed path so `node_index` becomes the start node.
+    pub fn set_path_start_node(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+        node_index: usize,
+    ) -> CoreResult<()> {
+        self.mutate_drawing(
+            handle,
+            "set_path_start_node",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                crate::model_ops::set_path_start_node(path, node_index)
+            },
+        )
+    }
+
+    /// Apply a 2D affine transform `[xx, xy, yx, yy, dx, dy]` to one path.
+    pub fn transform_path(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+        affine: [f64; 6],
+    ) -> CoreResult<()> {
+        if !affine.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::InvalidArgument("Non-finite affine transform".into()));
+        }
+        self.mutate_drawing(
+            handle,
+            "transform_path",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                crate::model_ops::transform_path(path, affine);
+                Ok(())
+            },
+        )
+    }
+
+    /// Apply a 2D affine transform `[xx, xy, yx, yy, dx, dy]` to an entire drawing.
+    pub fn transform_drawing(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        affine: [f64; 6],
+    ) -> CoreResult<()> {
+        if !affine.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::InvalidArgument("Non-finite affine transform".into()));
+        }
+        self.mutate_drawing(
+            handle,
+            "transform_drawing",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                crate::model_ops::transform_drawing(drawing, affine);
+                Ok(())
+            },
+        )
+    }
+
+    /// Run a destructive path boolean operation on a drawing's paths.
+    pub fn apply_drawing_boolean(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        op_name: &str,
+        shape_indices: Option<&[usize]>,
+    ) -> CoreResult<usize> {
+        self.mutate_drawing(
+            handle,
+            "apply_drawing_boolean",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| crate::model_ops::apply_drawing_boolean(drawing, op_name, shape_indices),
+        )
+    }
+
+    /// Interpolate a glyph at a designspace location and return the resulting `Layer`.
+    pub fn interpolate_glyph_drawing(
+        &self,
+        handle: FontHandle,
+        glyph_name: &str,
+        location: &[(String, f64)],
+    ) -> CoreResult<Layer> {
+        let target_loc = crate::model_ops::parse_design_location(location)?;
+        let font = self.slot(handle)?.layer.materialize_font(None);
+        crate::layer::interpolation::interpolate_glyph_layer(&font, glyph_name, &target_loc, true)
+            .map_err(CoreError::InvalidArgument)
+    }
+
+    /// Reinterpolate a single drawing from the glyph's sibling station drawings.
+    pub fn reinterpolate_drawing(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "reinterpolate_drawing")?;
+        crate::model_ops::reinterpolate_drawing_in_layer(&mut slot.layer, glyph_name, drawing_id)?;
+        let seeds = [SmolStr::new(glyph_name)];
+        Self::run_automatics_for_glyphs(slot, &seeds, None);
+        Ok(())
+    }
+
+    /// Measure `(lsb, rsb)` of a drawing at horizontal height `y`.
+    pub fn drawing_sidebearings_at_height(
+        &self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        y: f64,
+    ) -> CoreResult<Option<(f64, f64)>> {
+        if !y.is_finite() {
+            return Err(CoreError::InvalidArgument("Non-finite height y".into()));
+        }
+        let layer = &self.slot(handle)?.layer;
+        let glyph = layer
+            .get_glyph(glyph_name)
+            .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+        let drawing = glyph
+            .layers
+            .iter()
+            .find(|d| d.id.as_deref() == Some(drawing_id))
+            .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+        let Some((min_x, max_x)) = crate::metrics::drawing_horizontal_slice_bounds(layer, drawing, y)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((min_x, drawing.width as f64 - max_x)))
+    }
+
+    /// Compute all intersection points between a drawing's contours and a line segment.
+    pub fn drawing_intersections_on_line(
+        &self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    ) -> CoreResult<Vec<(f64, f64)>> {
+        let layer = &self.slot(handle)?.layer;
+        let glyph = layer
+            .get_glyph(glyph_name)
+            .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+        let drawing = glyph
+            .layers
+            .iter()
+            .find(|d| d.id.as_deref() == Some(drawing_id))
+            .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+        let paths: Vec<Path> = drawing
+            .shapes
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Path(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        let hits = crate::path_ops::intersect_paths_with_line(
+            &paths,
+            kurbo::Point::new(x1, y1),
+            kurbo::Point::new(x2, y2),
+        );
+        Ok(hits.into_iter().map(|h| (h.x, h.y)).collect())
+    }
+
+    /// Return names of all glyphs with incompatible outlines across stations.
+    pub fn incompatible_glyph_names(&self, handle: FontHandle) -> CoreResult<Vec<String>> {
+        let layer = &self.slot(handle)?.layer;
+        Ok(crate::preflight::batch_outline_compatibility_summary(layer).incompatible_glyph_names)
+    }
+
+    /// Return names of all glyphs with wrong contour winding direction.
+    pub fn wrong_contour_direction_glyph_names(&self, handle: FontHandle) -> CoreResult<Vec<String>> {
+        let layer = &self.slot(handle)?.layer;
+        Ok(crate::preflight::wrong_contour_direction_glyph_names(layer))
     }
 
     /// Read a plugin setting stored under `format_specific["com.counterpunch.plugin-settings"][plugin_id][setting_id]`.

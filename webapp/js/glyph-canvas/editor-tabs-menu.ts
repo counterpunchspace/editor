@@ -139,7 +139,10 @@ export class EditorTabsMenuControl {
             '.editor-tabs-dropdown-count'
         ) as HTMLElement | null;
         if (countEl) {
-            if (tabs.length > 1) {
+            if (controller?.hasTemporaryTab) {
+                countEl.textContent = 'Example';
+                countEl.hidden = false;
+            } else if (tabs.length > 1) {
                 const activeIdx = (controller?.getActiveTabIndex() ?? 0) + 1;
                 countEl.textContent = `${activeIdx}/${tabs.length}`;
                 countEl.hidden = false;

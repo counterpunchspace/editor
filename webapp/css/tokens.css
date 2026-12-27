@@ -85,6 +85,12 @@
     --button-bg: #2a2a2a;
     --glyph-overview-component-color: #75b5c6;
     --glyph-overview-path-color: #aaaaaa;
+    --glyph-overview-character-group-fill: rgba(84, 163, 220, 0.1);
+    --glyph-overview-character-group-border: rgba(84, 163, 220, 0.55);
+    --glyph-overview-character-group-separator: rgba(84, 163, 220, 0.3);
+    --glyph-overview-character-group-alt-fill: rgba(230, 165, 75, 0.1);
+    --glyph-overview-character-group-alt-border: rgba(230, 165, 75, 0.5);
+    --glyph-overview-character-group-alt-separator: rgba(230, 165, 75, 0.28);
     --folder-setup-callout-bg: #00c4e8;
     --folder-setup-callout-border: #00a8c9;
     --folder-setup-callout-text: #111111;
@@ -184,6 +190,12 @@
     --button-bg: #f0f0f0;
     --glyph-overview-component-color: #75b5c6;
     --glyph-overview-path-color: #777777;
+    --glyph-overview-character-group-fill: rgba(45, 130, 195, 0.08);
+    --glyph-overview-character-group-border: rgba(45, 130, 195, 0.5);
+    --glyph-overview-character-group-separator: rgba(45, 130, 195, 0.28);
+    --glyph-overview-character-group-alt-fill: rgba(205, 135, 35, 0.09);
+    --glyph-overview-character-group-alt-border: rgba(205, 135, 35, 0.48);
+    --glyph-overview-character-group-alt-separator: rgba(205, 135, 35, 0.26);
     --folder-setup-callout-bg: #9eebf7;
     --folder-setup-callout-border: #4ecde8;
     --folder-setup-callout-text: #111111;

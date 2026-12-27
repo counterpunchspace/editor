@@ -168,6 +168,12 @@
                     "title": "Pen paths",
                     "kind": "page",
                     "path": "editor/08-pen-paths.md"
+                },
+                {
+                    "id": "editor/contextual-positioning",
+                    "title": "Contextual positioning",
+                    "kind": "page",
+                    "path": "editor/09-contextual-positioning.md"
                 }
             ]
         },

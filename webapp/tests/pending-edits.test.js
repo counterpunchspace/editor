@@ -380,3 +380,64 @@ describe('PM-15: Save As says how it ended', () => {
         expect(outcome).toHaveBeenCalledWith('saved');
     });
 });
+
+describe('contextual positioning nudges', () => {
+    /** The real controller, with an arrow-key move waiting for its delay. */
+    function nudged(order) {
+        const {
+            ContextualPositioningController
+        } = require('../js/glyph-canvas/contextual-positioning');
+        const controller = Object.create(
+            ContextualPositioningController.prototype
+        );
+        const change = {
+            ruleId: 'r1',
+            slot: 0,
+            stationId: 's1',
+            written: [0, 0, 0, 0],
+            shaped: [0, 0, 0, 0],
+            target: [0, 10, 0, 0]
+        };
+        const edits = [];
+        Object.defineProperties(controller, {
+            interaction: {
+                value: { kind: 'nudging', change, timer: 0 },
+                writable: true
+            },
+            selection: { value: { kind: 'none' } },
+            rules: { value: { rules: [] } },
+            font: {
+                value: {
+                    editPositioningRule: (edit) => {
+                        order.push('rule');
+                        edits.push(edit);
+                    }
+                }
+            },
+            scheduleUi: { value: () => {} },
+            refreshPanel: { value: () => {} }
+        });
+        return { controller, edits };
+    }
+
+    test.each(['flushPendingEdits', 'commitPendingEditsNow'])(
+        'are written by %s, once and after typed feature code',
+        async (flush) => {
+            const order = [];
+            const { controller, edits } = nudged(order);
+            window.fontInfoManager = {
+                flushPendingFeatureCodeCommit: () => order.push('code')
+            };
+            window.glyphCanvas = { contextualPositioning: controller };
+            await pendingEdits[flush]();
+            await pendingEdits[flush]();
+            clearTimeout(controller.interaction.timer);
+            expect(order).toEqual(['code', 'rule', 'code']);
+            expect(edits[0]).toMatchObject({
+                op: 'setValue',
+                ruleId: 'r1',
+                value: { amounts: [null, 10, null, null] }
+            });
+        }
+    );
+});

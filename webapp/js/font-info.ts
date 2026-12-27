@@ -3047,6 +3047,19 @@ class FontInfoManager {
             this.featureErrorIssue.message
         );
     }
+    /** Show a line of feature or prefix code; `line` counts from zero. */
+    openFeatureCodeLine(
+        item:
+            { type: 'feature'; key: number } | { type: 'prefix'; key: string },
+        line: number
+    ) {
+        window.focusView?.('view-fontinfo');
+        this.switchTab('features');
+        this.selectItem(item.type, item.key, true);
+        // Lines count from one here; the cursor marks the rule.
+        this.featuresEditor?.gotoLine?.(line + 1, 0, false);
+        this.featuresEditor?.focus?.();
+    }
     openFeatureCompilationError(errorInput: unknown) {
         this.showFeatureCompilationError(errorInput);
         if (!this.featureErrorIssue || !this.featureErrorTarget) return;

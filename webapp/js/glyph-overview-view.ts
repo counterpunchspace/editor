@@ -16,6 +16,22 @@ import {
     glyphNameMatchesSearchTerms,
     parseGlyphSearchTerms
 } from './glyph-search';
+import {
+    buildLinesModeGroupSeparators,
+    buildLinesModeGroupShapes,
+    computeCharacterGroupRuns,
+    computeCharacterGroupTileInset,
+    computeLinesModeTileEdges,
+    computeLinesModeTileInsets,
+    drawCharacterGroupRect,
+    drawCharacterGroupSeparators,
+    drawCharacterGroupShape,
+    findCharacterGroupRunAtIndex,
+    findCharacterGroupRunsInRange,
+    type CharacterGroupColors,
+    type CharacterGroupRun,
+    type CharacterGroupTileEdges
+} from './glyph-overview-character-groups';
 import { catalogCodepointsByGlyphName } from './filesystem-plugins/cloud-glyph-catalog';
 import { Logger } from './logger';
 import { timelineSpanStart, timelineSpanEnd } from './perf-timeline';
@@ -439,6 +455,12 @@ export class GlyphOverviewView {
     } | null = null;
     protected dirtyViewportTileIds: Set<string> = new Set();
     protected needsFullViewportRepaint = true;
+    protected characterGroupRunsSource: string[] | null = null;
+    protected characterGroupRuns: CharacterGroupRun[] = [];
+    protected characterGroupColorsCache: {
+        themeKey: string;
+        palette: [CharacterGroupColors, CharacterGroupColors];
+    } | null = null;
     protected lastObservedScrollTop = 0;
     protected lastScrollDirection = 1;
     protected batchMicrotaskScheduled = false;
@@ -719,6 +741,121 @@ export class GlyphOverviewView {
         if (!this.needsFullViewportRepaint)
             this.dirtyViewportTileIds.add(glyphId);
     }
+    protected getCharacterGroupRuns(): CharacterGroupRun[] {
+        if (this.characterGroupRunsSource !== this.visibleGlyphIds) {
+            this.characterGroupRunsSource = this.visibleGlyphIds;
+            const names = this.visibleGlyphIds.map(
+                (id) =>
+                    this.tiles.get(id)?.glyphName ??
+                    this.glyphDataById.get(id)?.name ??
+                    id
+            );
+            this.characterGroupRuns = computeCharacterGroupRuns(names);
+        }
+        return this.characterGroupRuns;
+    }
+    protected applyTileCharacterGroupEdges(
+        tile: GlyphTile,
+        edges: CharacterGroupTileEdges | null
+    ): void {
+        const cl = tile.element.classList;
+        if (!edges) {
+            cl.remove(
+                'glyph-tile-in-character-group',
+                'cg-edge-top',
+                'cg-edge-right',
+                'cg-edge-bottom',
+                'cg-edge-left'
+            );
+            return;
+        }
+        cl.add('glyph-tile-in-character-group');
+        cl.toggle('cg-edge-top', edges.top);
+        cl.toggle('cg-edge-right', edges.right);
+        cl.toggle('cg-edge-bottom', edges.bottom);
+        cl.toggle('cg-edge-left', edges.left);
+    }
+    protected syncLinesModeCharacterGroupClasses(columns?: number): void {
+        const safeColumns = Math.max(
+            1,
+            columns && columns > 0
+                ? columns
+                : this.lastLinesColumnCount > 0
+                  ? this.lastLinesColumnCount
+                  : this.getGridColumns()
+        );
+        const groupRuns = this.getCharacterGroupRuns();
+        for (let index = 0; index < this.visibleGlyphIds.length; index++) {
+            const tile = this.tiles.get(this.visibleGlyphIds[index]);
+            if (!tile) continue;
+            const run = findCharacterGroupRunAtIndex(groupRuns, index);
+            this.applyTileCharacterGroupEdges(
+                tile,
+                run ? computeLinesModeTileEdges(run, index, safeColumns) : null
+            );
+        }
+    }
+    protected getCharacterGroupPalette(
+        themeKey: string
+    ): [CharacterGroupColors, CharacterGroupColors] {
+        if (
+            this.characterGroupColorsCache &&
+            this.characterGroupColorsCache.themeKey === themeKey
+        ) {
+            return this.characterGroupColorsCache.palette;
+        }
+        const styles =
+            typeof getComputedStyle === 'function'
+                ? getComputedStyle(document.documentElement)
+                : null;
+        const readVar = (
+            name: string,
+            lightFallback: string,
+            darkFallback: string
+        ) =>
+            styles?.getPropertyValue(name).trim() ||
+            (themeKey === 'light' ? lightFallback : darkFallback);
+        const primary: CharacterGroupColors = {
+            fill: readVar(
+                '--glyph-overview-character-group-fill',
+                'rgba(45, 130, 195, 0.08)',
+                'rgba(84, 163, 220, 0.1)'
+            ),
+            border: readVar(
+                '--glyph-overview-character-group-border',
+                'rgba(45, 130, 195, 0.5)',
+                'rgba(84, 163, 220, 0.55)'
+            ),
+            separator: readVar(
+                '--glyph-overview-character-group-separator',
+                'rgba(45, 130, 195, 0.28)',
+                'rgba(84, 163, 220, 0.3)'
+            )
+        };
+        const alternate: CharacterGroupColors = {
+            fill: readVar(
+                '--glyph-overview-character-group-alt-fill',
+                'rgba(205, 135, 35, 0.09)',
+                'rgba(230, 165, 75, 0.1)'
+            ),
+            border: readVar(
+                '--glyph-overview-character-group-alt-border',
+                'rgba(205, 135, 35, 0.48)',
+                'rgba(230, 165, 75, 0.5)'
+            ),
+            separator: readVar(
+                '--glyph-overview-character-group-alt-separator',
+                'rgba(205, 135, 35, 0.26)',
+                'rgba(230, 165, 75, 0.28)'
+            )
+        };
+        const palette: [CharacterGroupColors, CharacterGroupColors] = [
+            primary,
+            alternate
+        ];
+        this.characterGroupColorsCache = { themeKey, palette };
+        return palette;
+    }
     protected releaseViewportCanvas(): void {
         if (this.viewportPaintRafId !== null) {
             cancelAnimationFrame(this.viewportPaintRafId);
@@ -939,6 +1076,22 @@ export class GlyphOverviewView {
             )
                 return;
             const frameMetrics = makeFrameMetrics(tileHeight);
+            const tileInset = computeCharacterGroupTileInset(
+                dims.width,
+                tileHeight
+            );
+            const groupedFrameMetrics = makeFrameMetrics(
+                Math.max(1, tileHeight - tileInset * 2)
+            );
+            const halfInsetFrameMetrics = makeFrameMetrics(
+                Math.max(1, tileHeight - tileInset)
+            );
+            const resetFrameFillStyle = (): void => {
+                if (frameMetrics) frameMetrics.lastFillStyle = '';
+                if (groupedFrameMetrics) groupedFrameMetrics.lastFillStyle = '';
+                if (halfInsetFrameMetrics)
+                    halfInsetFrameMetrics.lastFillStyle = '';
+            };
             const totalRows = Math.ceil(total / columns);
             const baseTop = OVERVIEW_TILE_PADDING_PX + topSpacerGap;
             const rowRange = (topCss: number, bottomCss: number) => ({
@@ -963,6 +1116,106 @@ export class GlyphOverviewView {
                     y: baseTop + row * rowHeight - alignedScrollTop
                 };
             };
+            const groupRuns = this.getCharacterGroupRuns();
+            const groupPalette = this.getCharacterGroupPalette(themeKey);
+            const linesGridMetrics = {
+                columns,
+                filledWidth,
+                tileHeight,
+                gap: OVERVIEW_TILE_GAP_PX,
+                padding: OVERVIEW_TILE_PADDING_PX,
+                baseTop,
+                scrollTop: alignedScrollTop
+            };
+            const paintCharacterGroupRun = (run: CharacterGroupRun): void => {
+                const shapes = buildLinesModeGroupShapes(run, linesGridMetrics);
+                if (shapes.length === 0) return;
+                const colors = groupPalette[run.groupIndex & 1];
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                for (const shape of shapes) {
+                    drawCharacterGroupShape(ctx, shape, colors);
+                }
+                if (colors.separator) {
+                    drawCharacterGroupSeparators(
+                        ctx,
+                        buildLinesModeGroupSeparators(run, linesGridMetrics),
+                        colors.separator
+                    );
+                }
+                resetFrameFillStyle();
+            };
+            const paintCharacterGroupsInRows = (
+                startRow: number,
+                endRow: number
+            ): void => {
+                if (groupRuns.length === 0) return;
+                const minIndex = startRow * columns;
+                const maxIndex = Math.min(
+                    total - 1,
+                    (endRow + 1) * columns - 1
+                );
+                const visibleRuns = findCharacterGroupRunsInRange(
+                    groupRuns,
+                    minIndex,
+                    maxIndex
+                );
+                if (visibleRuns.length === 0) return;
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                for (const run of visibleRuns) {
+                    const colors = groupPalette[run.groupIndex & 1];
+                    const shapes = buildLinesModeGroupShapes(
+                        run,
+                        linesGridMetrics
+                    );
+                    for (const shape of shapes) {
+                        drawCharacterGroupShape(ctx, shape, colors);
+                    }
+                    if (colors.separator) {
+                        drawCharacterGroupSeparators(
+                            ctx,
+                            buildLinesModeGroupSeparators(
+                                run,
+                                linesGridMetrics
+                            ),
+                            colors.separator
+                        );
+                    }
+                }
+                resetFrameFillStyle();
+            };
+            const paintTileAtGridIndex = (
+                index: number,
+                tile: GlyphTile,
+                x: number,
+                y: number,
+                run: CharacterGroupRun | null
+            ): void => {
+                if (run) {
+                    const insets = computeLinesModeTileInsets(
+                        run,
+                        index,
+                        columns,
+                        tileInset
+                    );
+                    const verticalInset = insets.top + insets.bottom;
+                    const fm =
+                        verticalInset === 0
+                            ? frameMetrics
+                            : verticalInset === tileInset
+                              ? halfInsetFrameMetrics
+                              : groupedFrameMetrics;
+                    paintTile(
+                        tile,
+                        x + insets.left,
+                        y + insets.top,
+                        Math.max(1, filledWidth - insets.left - insets.right),
+                        Math.max(1, tileHeight - verticalInset),
+                        fm
+                    );
+                    return;
+                }
+                paintTile(tile, x, y, filledWidth, tileHeight, frameMetrics);
+            };
             const paintTileRange = (
                 startRow: number,
                 endRow: number,
@@ -980,13 +1233,12 @@ export class GlyphOverviewView {
                         (y + tileHeight < 0 || y > viewHeight)
                     )
                         continue;
-                    paintTile(
+                    paintTileAtGridIndex(
+                        index,
                         tile,
                         x,
                         y,
-                        filledWidth,
-                        tileHeight,
-                        frameMetrics
+                        findCharacterGroupRunAtIndex(groupRuns, index)
                     );
                     if (options?.clearDirty)
                         this.dirtyViewportTileIds.delete(glyphId);
@@ -1015,9 +1267,10 @@ export class GlyphOverviewView {
                     ctx.beginPath();
                     ctx.rect(0, exposedTopPx, pixelWidth, exposedHeightPx);
                     ctx.clip();
+                    paintCharacterGroupsInRows(startRow, endRow);
                     paintTileRange(startRow, endRow, { clearDirty: true });
                     ctx.restore();
-                    if (frameMetrics) frameMetrics.lastFillStyle = '';
+                    resetFrameFillStyle();
                 }
                 // Paint any remaining dirty tiles (e.g. newly arrived outlines)
                 if (this.dirtyViewportTileIds.size > 0) {
@@ -1032,22 +1285,26 @@ export class GlyphOverviewView {
                         if (!this.dirtyViewportTileIds.has(glyphId)) continue;
                         const tile = this.tiles.get(glyphId);
                         const { x, y } = tileGridCoords(index);
+                        const clearX = Math.floor(x * dpr);
+                        const clearY = Math.floor(y * dpr);
+                        const clearW = Math.ceil(filledWidth * dpr) + 1;
+                        const clearH = Math.ceil(tileHeight * dpr) + 1;
                         ctx.setTransform(1, 0, 0, 1, 0, 0);
-                        ctx.clearRect(
-                            Math.floor(x * dpr),
-                            Math.floor(y * dpr),
-                            Math.ceil(filledWidth * dpr) + 1,
-                            Math.ceil(tileHeight * dpr) + 1
+                        ctx.clearRect(clearX, clearY, clearW, clearH);
+                        const run = findCharacterGroupRunAtIndex(
+                            groupRuns,
+                            index
                         );
+                        if (run) {
+                            ctx.save();
+                            ctx.beginPath();
+                            ctx.rect(clearX, clearY, clearW, clearH);
+                            ctx.clip();
+                            paintCharacterGroupRun(run);
+                            ctx.restore();
+                        }
                         if (isTilePaintable(tile)) {
-                            paintTile(
-                                tile,
-                                x,
-                                y,
-                                filledWidth,
-                                tileHeight,
-                                frameMetrics
-                            );
+                            paintTileAtGridIndex(index, tile, x, y, run);
                         }
                     }
                 }
@@ -1058,6 +1315,7 @@ export class GlyphOverviewView {
             // Full viewport repaint in lines mode (O(visible) with zero DOM reflow)
             clearCanvas();
             const { startRow, endRow } = rowRange(0, viewHeight);
+            paintCharacterGroupsInRows(startRow, endRow);
             paintTileRange(startRow, endRow, { cullVertical: true });
             this.viewportPaintState = {
                 pixelWidth,
@@ -1080,8 +1338,100 @@ export class GlyphOverviewView {
         }
         // Matrix (grid) mode fallback: measure connected visible tiles
         const rect = containerRect ?? this.container.getBoundingClientRect();
-        const frameMetrics = makeFrameMetrics(this.getTileDimensions().height);
+        const gridDims = this.getTileDimensions();
+        const gridTileInset = computeCharacterGroupTileInset(
+            gridDims.width,
+            gridDims.height
+        );
+        const frameMetrics = makeFrameMetrics(gridDims.height);
+        const groupedFrameMetrics = makeFrameMetrics(
+            Math.max(1, gridDims.height - gridTileInset * 2)
+        );
+        const themeKey =
+            document.documentElement.getAttribute('data-theme') || 'dark';
+        const groupPalette = this.getCharacterGroupPalette(themeKey);
         clearCanvas();
+        if (this.gridRowsForNavigation.length > 0) {
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            let matrixGroupIndex = 0;
+            for (const row of this.gridRowsForNavigation) {
+                let count = 0;
+                let minLeft = Infinity;
+                let maxRight = -Infinity;
+                let minTop = Infinity;
+                let maxBottom = -Infinity;
+                const occupiedCells: Array<{ col: number; rect: DOMRect }> = [];
+                for (let col = 0; col < row.length; col++) {
+                    const glyphId = row[col];
+                    if (!glyphId) continue;
+                    const tile = this.tiles.get(glyphId);
+                    if (
+                        !tile ||
+                        !tile.element.isConnected ||
+                        tile.element.style.display === 'none'
+                    )
+                        continue;
+                    const cellOrTile =
+                        tile.element.parentElement?.classList.contains(
+                            'glyph-grid-cell'
+                        )
+                            ? tile.element.parentElement
+                            : tile.element;
+                    const cellRect = cellOrTile.getBoundingClientRect();
+                    if (cellRect.width <= 0 || cellRect.height <= 0) continue;
+                    count += 1;
+                    occupiedCells.push({ col, rect: cellRect });
+                    minLeft = Math.min(minLeft, cellRect.left - rect.left);
+                    maxRight = Math.max(maxRight, cellRect.right - rect.left);
+                    minTop = Math.min(minTop, cellRect.top - rect.top);
+                    maxBottom = Math.max(maxBottom, cellRect.bottom - rect.top);
+                }
+                if (count < 2) continue;
+                const colors = groupPalette[matrixGroupIndex & 1];
+                matrixGroupIndex += 1;
+                if (
+                    maxBottom >= 0 &&
+                    minTop <= viewHeight &&
+                    maxRight >= 0 &&
+                    minLeft <= viewWidth
+                ) {
+                    drawCharacterGroupRect(
+                        ctx,
+                        {
+                            left: minLeft + 0.5,
+                            right: maxRight - 0.5,
+                            top: minTop + 0.5,
+                            bottom: maxBottom - 0.5
+                        },
+                        colors
+                    );
+                    if (colors.separator) {
+                        const sepLines = [];
+                        for (let i = 0; i < occupiedCells.length - 1; i++) {
+                            const curr = occupiedCells[i];
+                            const next = occupiedCells[i + 1];
+                            if (next.col !== curr.col + 1) continue;
+                            const midX =
+                                (curr.rect.right + next.rect.left) / 2 -
+                                rect.left;
+                            sepLines.push({
+                                x1: midX,
+                                y1: minTop + 1,
+                                x2: midX,
+                                y2: maxBottom - 1
+                            });
+                        }
+                        drawCharacterGroupSeparators(
+                            ctx,
+                            sepLines,
+                            colors.separator
+                        );
+                    }
+                }
+            }
+            if (frameMetrics) frameMetrics.lastFillStyle = '';
+            if (groupedFrameMetrics) groupedFrameMetrics.lastFillStyle = '';
+        }
         for (const tile of this.tiles.values()) {
             if (
                 !isTilePaintable(tile) ||
@@ -1100,13 +1450,16 @@ export class GlyphOverviewView {
                 x > viewWidth
             )
                 continue;
+            const inGroup = tile.element.classList.contains(
+                'glyph-tile-in-character-group'
+            );
             paintTile(
                 tile,
                 x,
                 y,
                 tileRect.width,
                 tileRect.height,
-                frameMetrics
+                inGroup ? groupedFrameMetrics : frameMetrics
             );
         }
         this.viewportPaintState = null;
@@ -1171,6 +1524,7 @@ export class GlyphOverviewView {
                     this.applyLineBreakFocusLock(anchor);
                     if (this.linesVirtualizationActive)
                         this.renderVirtualizedLinesWindow(true);
+                    else this.syncLinesModeCharacterGroupClasses(nextColumns);
                 }
             }
             // Repaint synchronously inside ResizeObserver (runs after layout
@@ -1336,12 +1690,25 @@ export class GlyphOverviewView {
         this.gridColumnCount = 0;
         // Walk font/filter order — not Map insertion order — so incremental
         // syncGlyphs inserts land next to their namesake instead of at the end.
+        const columns = Math.max(
+            1,
+            this.lastLinesColumnCount > 0
+                ? this.lastLinesColumnCount
+                : this.getGridColumns()
+        );
+        const groupRuns = this.getCharacterGroupRuns();
         const ordered: HTMLElement[] = [];
-        for (const glyphId of this.visibleGlyphIds) {
+        for (let index = 0; index < this.visibleGlyphIds.length; index++) {
+            const glyphId = this.visibleGlyphIds[index];
             const tile = this.tiles.get(glyphId);
             if (!tile) continue;
             if (tile.element.style.display !== '')
                 tile.element.style.display = '';
+            const run = findCharacterGroupRunAtIndex(groupRuns, index);
+            this.applyTileCharacterGroupEdges(
+                tile,
+                run ? computeLinesModeTileEdges(run, index, columns) : null
+            );
             ordered.push(tile.element);
         }
         this.tiles.forEach((tile, glyphId) => {
@@ -1437,12 +1804,37 @@ export class GlyphOverviewView {
             const rowElement = document.createElement('div');
             rowElement.className = 'glyph-grid-row';
             rowElement.style.gridTemplateColumns = `repeat(${layout.columns.length}, var(--tile-width))`;
-            row.forEach((glyphId) => {
+            let firstCol = -1;
+            let lastCol = -1;
+            let occupiedCount = 0;
+            for (let col = 0; col < row.length; col++) {
+                const glyphId = row[col];
+                if (glyphId && this.tiles.has(glyphId)) {
+                    if (firstCol === -1) firstCol = col;
+                    lastCol = col;
+                    occupiedCount += 1;
+                }
+            }
+            const rowIsGroup = occupiedCount >= 2;
+            row.forEach((glyphId, col) => {
                 const cellElement = document.createElement('div');
                 cellElement.className = 'glyph-grid-cell';
                 if (glyphId) {
                     const tile = this.tiles.get(glyphId);
-                    if (tile) cellElement.appendChild(tile.element);
+                    if (tile) {
+                        this.applyTileCharacterGroupEdges(
+                            tile,
+                            rowIsGroup
+                                ? {
+                                      top: true,
+                                      bottom: true,
+                                      left: col === firstCol,
+                                      right: col === lastCol
+                                  }
+                                : null
+                        );
+                        cellElement.appendChild(tile.element);
+                    }
                 } else cellElement.classList.add('empty');
                 rowElement.appendChild(cellElement);
             });
@@ -1670,6 +2062,7 @@ export class GlyphOverviewView {
             (totalRows - endRow - 1) * rowHeight
         );
         let queuedVisibleTileCount = 0;
+        const groupRuns = this.getCharacterGroupRuns();
         const ensureTile = (index: number): GlyphTile | undefined => {
             const glyphId = this.visibleGlyphIds[index];
             let tile = this.tiles.get(glyphId);
@@ -1683,6 +2076,11 @@ export class GlyphOverviewView {
             if (!tile) return undefined;
             if (tile.element.style.display !== '')
                 tile.element.style.display = '';
+            const run = findCharacterGroupRunAtIndex(groupRuns, index);
+            this.applyTileCharacterGroupEdges(
+                tile,
+                run ? computeLinesModeTileEdges(run, index, columns) : null
+            );
             this.touchTileViewed(tile);
             if (
                 !this.isTileOutlineFresh(tile) &&
@@ -1883,6 +2281,10 @@ export class GlyphOverviewView {
             this.container.style.setProperty(
                 '--tile-height',
                 `${dims.height}px`
+            );
+            this.container.style.setProperty(
+                '--character-group-tile-inset',
+                `${computeCharacterGroupTileInset(dims.width, dims.height)}px`
             );
             this.lastLinesColumnCount = 0;
         }
@@ -2331,15 +2733,51 @@ export class GlyphOverviewView {
                 (id, i) => this.glyphOrderIds[previousIds.length + i] === id
             );
         if (canTailAppendLinesMode) {
+            const columns = Math.max(
+                1,
+                this.lastLinesColumnCount > 0
+                    ? this.lastLinesColumnCount
+                    : this.getGridColumns()
+            );
+            const groupRuns = this.getCharacterGroupRuns();
             const fragment = document.createDocumentFragment();
-            for (const id of addedIds) {
+            // Refresh the previous last tile in case a newly appended glyph joins its group
+            if (previousIds.length > 0) {
+                const prevLastIdx = previousIds.length - 1;
+                const prevLastTile = this.tiles.get(previousIds[prevLastIdx]);
+                if (prevLastTile) {
+                    const run = findCharacterGroupRunAtIndex(
+                        groupRuns,
+                        prevLastIdx
+                    );
+                    this.applyTileCharacterGroupEdges(
+                        prevLastTile,
+                        run
+                            ? computeLinesModeTileEdges(
+                                  run,
+                                  prevLastIdx,
+                                  columns
+                              )
+                            : null
+                    );
+                }
+            }
+            for (let i = 0; i < addedIds.length; i++) {
+                const id = addedIds[i];
                 const tile = this.tiles.get(id);
                 if (!tile) continue;
                 if (tile.element.style.display !== '')
                     tile.element.style.display = '';
+                const idx = previousIds.length + i;
+                const run = findCharacterGroupRunAtIndex(groupRuns, idx);
+                this.applyTileCharacterGroupEdges(
+                    tile,
+                    run ? computeLinesModeTileEdges(run, idx, columns) : null
+                );
                 fragment.appendChild(tile.element);
             }
             this.container.appendChild(fragment);
+            this.markViewportFullRepaint();
         } else {
             this.renderByViewMode();
         }
@@ -2898,6 +3336,7 @@ export class GlyphOverviewView {
      */
     protected onThemeChanged(): void {
         // Update theme colors in renderer and repaint the single viewport canvas
+        this.characterGroupColorsCache = null;
         fastGlyphTileRenderer.updateThemeColors();
         this.markViewportFullRepaint();
         this.scheduleViewportPaint();

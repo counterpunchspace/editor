@@ -8,7 +8,7 @@ import { hideAll as hideAllTippies } from 'tippy.js';
 import { Logger } from './logger';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
 import { mayReplaceCurrentFont } from './pending-edits';
-import { isAutomatedSession } from './type-guards';
+import { isAutomatedSession, isScreenshotMode } from './type-guards';
 import {
     getTourSlideByIndex,
     TOUR_FUSTAT_PATH,
@@ -140,6 +140,7 @@ export const hasCompletedTour = (): boolean =>
 function shouldAutoOfferIntro(): boolean {
     return (
         !isAutomatedSession() &&
+        !isScreenshotMode() &&
         !hasSkippedTour() &&
         !hasStartedTour() &&
         !hasCompletedTour() &&
