@@ -276,7 +276,20 @@ class WorkerdInspectorSession {
                 return;
             }
             const id = this.nextId++;
-            this.pending.set(id, { resolve, reject });
+            const timer = setTimeout(() => {
+                this.pending.delete(id);
+                reject(new Error(`the inspector did not answer ${method}`));
+            }, 15_000);
+            const settle =
+                <T>(done: (value: T) => void) =>
+                (value: T) => {
+                    clearTimeout(timer);
+                    done(value);
+                };
+            this.pending.set(id, {
+                resolve: settle(resolve),
+                reject: settle(reject)
+            });
             this.socket.write(
                 encodeWsTextFrame(JSON.stringify({ id, method, params }))
             );
@@ -308,94 +321,14 @@ class WorkerdInspectorSession {
     }
 }
 
-class WorkerdInspectorClient {
-    private sessions: WorkerdInspectorSession[] = [];
-
-    async connect(inspectorJsonUrl: string): Promise<boolean> {
-        try {
-            const res = await fetch(inspectorJsonUrl);
-            if (!res.ok) return false;
-            const targets = (await res.json()) as Array<{
-                webSocketDebuggerUrl?: string;
-                title?: string;
-                url?: string;
-            }>;
-            if (!Array.isArray(targets) || targets.length === 0) return false;
-            const origin = new URL(inspectorJsonUrl).origin;
-            const seenUrls = new Set<string>();
-            const candidates: Array<{
-                wsUrl: string;
-                defaultBucket: WorkerCpuBucket;
-            }> = [];
-            for (const target of targets) {
-                const wsUrl = target?.webSocketDebuggerUrl;
-                if (!wsUrl || seenUrls.has(wsUrl)) continue;
-                seenUrls.add(wsUrl);
-                const meta =
-                    `${target.title ?? ''} ${target.url ?? ''}`.toLowerCase();
-                const defaultBucket: WorkerCpuBucket = meta.includes(
-                    'validator'
-                )
-                    ? 'validator'
-                    : meta.includes('compactor')
-                      ? 'compactor'
-                      : 'room';
-                candidates.push({ wsUrl, defaultBucket });
-            }
-            if (candidates.length === 0) return false;
-            const connected = await Promise.all(
-                candidates.map(async ({ wsUrl, defaultBucket }) => {
-                    const session = new WorkerdInspectorSession(defaultBucket);
-                    const ok = await session.connectWs(wsUrl, origin);
-                    return ok ? session : null;
-                })
-            );
-            this.sessions = connected.filter(
-                (s): s is WorkerdInspectorSession => s !== null
-            );
-            return this.sessions.length > 0;
-        } catch {
-            this.close();
-            return false;
-        }
-    }
-
-    async stopAndReadProfiles(): Promise<
-        Array<{ profile: CpuProfile; defaultBucket: WorkerCpuBucket }>
-    > {
-        const current = this.sessions;
-        this.sessions = [];
-        if (current.length === 0) return [];
-        const results = await Promise.all(
-            current.map(async (session) => ({
-                profile: await session.stopAndReadProfile(),
-                defaultBucket: session.defaultBucket
-            }))
-        );
-        return results.filter(
-            (
-                entry
-            ): entry is {
-                profile: CpuProfile;
-                defaultBucket: WorkerCpuBucket;
-            } => entry.profile !== null
-        );
-    }
-
-    close(): void {
-        for (const session of this.sessions) {
-            session.close();
-        }
-        this.sessions = [];
-    }
-}
+const WORKERS = ['room', 'validator', 'compactor'] as const;
 
 /**
- * Inspector sockets of the validator and compactor Workers. Wrangler's own
- * inspector port lists only the room Worker; the workerd process behind it
- * listens on a random port that lists them all.
+ * Inspector sockets of the room, validator and compactor Workers. Wrangler's
+ * own inspector port lists only the room Worker; the workerd process behind
+ * it listens on a random port that lists them all.
  */
-async function findAuxiliaryInspectors(
+async function findWorkerInspectors(
     inspectorJsonUrl: string
 ): Promise<Map<WorkerCpuBucket, string>> {
     const run = (command: string, args: string[]): string => {
@@ -439,7 +372,7 @@ async function findAuxiliaryInspectors(
             .then((res) => res.json())
             .catch(() => []);
         for (const target of Array.isArray(targets) ? targets : []) {
-            for (const name of ['validator', 'compactor'] as const) {
+            for (const name of WORKERS) {
                 if (target.id === `core:user:${name}`) {
                     found.set(name, target.webSocketDebuggerUrl);
                 }
@@ -453,6 +386,7 @@ async function findAuxiliaryInspectors(
 type RoomCost = {
     roomId: string;
     pendingHolds: string[];
+    writes: Record<string, number>;
 } & Record<(typeof COUNTERS)[number], number>;
 
 const COUNTERS = [
@@ -520,6 +454,17 @@ class RoomCostReader {
     async reset(): Promise<void> {
         const body = await this.call(this.assetId, '?all=1&reset=1', 'POST');
         this.isolateId = body.isolateId;
+    }
+
+    /** Whether the Worker that counts now is still there after `ms`. */
+    async isSameIsolateAfter(ms: number): Promise<boolean> {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        try {
+            const body = await this.call(this.assetId, '?all=1', 'GET');
+            return body.isolateId === this.isolateId;
+        } catch {
+            return false;
+        }
     }
 
     async read(): Promise<RoomCost[]> {
@@ -640,8 +585,7 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
 
         let cdpM: CDPSession | null = null;
         const workerSessions: CDPSession[] = [];
-        const workerd = new WorkerdInspectorClient();
-        const auxiliary = new Map<WorkerCpuBucket, WorkerdInspectorSession>();
+        const profilers = new Map<WorkerCpuBucket, WorkerdInspectorSession>();
 
         try {
             await pageM.goto(CLOUD_TEST_FONT_URL);
@@ -700,8 +644,6 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
 
             // Reset DO profile stats right before the 120-edit burst.
             const costs = new RoomCostReader(assetId, internalToken);
-            await costs.reset();
-
             // Start browser main-thread + worker CDP profilers.
             cdpM = await ctxM.newCDPSession(pageM);
             await cdpM.send('Profiler.enable');
@@ -713,16 +655,35 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 flatten: true
             });
 
-            // Start workerd V8 CPU profiler.
-            await workerd.connect(inspectorUrl);
-            for (const [name, url] of await findAuxiliaryInspectors(
-                inspectorUrl
-            )) {
-                const session = new WorkerdInspectorSession(name);
-                if (await session.connectWs(url, new URL(url).origin)) {
-                    auxiliary.set(name, session);
+            // Attaching V8’s CPU profiler sometimes crashes workerd, which
+            // wrangler then restarts. So attach first, see that the same
+            // process is still there, and only then start the counters.
+            const attachProfilers = async (): Promise<boolean> => {
+                await costs.reset();
+                for (const [name, url] of await findWorkerInspectors(
+                    inspectorUrl
+                )) {
+                    const session = new WorkerdInspectorSession(name);
+                    if (await session.connectWs(url, new URL(url).origin)) {
+                        profilers.set(name, session);
+                    }
                 }
+                return (
+                    profilers.size === WORKERS.length &&
+                    (await costs.isSameIsolateAfter(2_000))
+                );
+            };
+            for (let attempt = 1; ; attempt += 1) {
+                if (await attachProfilers().catch(() => false)) break;
+                expect(attempt, 'workerd kept crashing').toBeLessThan(5);
+                console.log(`[edit-profile] profilers lost, try ${attempt}`);
+                for (const session of profilers.values()) session.close();
+                profilers.clear();
+                await pageM.waitForTimeout(3_000);
+                await waitForCloudLiveIdle(pageM);
+                await waitForCloudLiveIdle(pageO2);
             }
+            await costs.reset();
 
             const TOTAL_EDITS = 120;
             const g0 = targetGlyphs.names[0]!;
@@ -857,6 +818,23 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 )
             );
 
+            const undeletedRows = (room: RoomCost): number =>
+                Math.max(0, room.roomLogRowsInserted - room.roomLogRowsDeleted);
+            const checkpointsOf = (rooms: RoomCost[]): Map<string, number> =>
+                new Map(
+                    rooms.map(({ roomId, writes }) => [
+                        roomId,
+                        Object.entries(writes)
+                            .filter(([sql]) =>
+                                sql.startsWith(
+                                    'UPDATE room_state SET last_checkpoint_log_id'
+                                )
+                            )
+                            .reduce((sum, [, rows]) => sum + rows, 0)
+                    ])
+                );
+            const checkpointsBefore = checkpointsOf(roomsBeforeCompaction);
+
             // Every edit is compacted once, and that is part of its cost.
             const compact = async (): Promise<RoomCost[]> => {
                 const compacted = await requestDebugRoomControl(
@@ -871,54 +849,52 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 await expect
                     .poll(
                         async () => {
-                            const { roomLogRowsInserted, roomLogRowsDeleted } =
-                                sumCounts(await costs.read());
-                            return roomLogRowsInserted - roomLogRowsDeleted;
+                            const promoted = checkpointsOf(await costs.read());
+                            return roomsBeforeCompaction
+                                .filter(
+                                    (room) =>
+                                        undeletedRows(room) > 0 &&
+                                        (promoted.get(room.roomId) || 0) <=
+                                            (checkpointsBefore.get(
+                                                room.roomId
+                                            ) || 0)
+                                )
+                                .map(({ roomId }) => roomId);
                         },
                         {
-                            message: 'journal rows that compaction left behind',
+                            message: 'rooms that were not compacted',
                             timeout: 30000
                         }
                     )
-                    .toBeLessThanOrEqual(0);
-                return costs.readSettled();
+                    .toEqual([]);
+                // A room keeps its compacted rows for the two minutes in which
+                // a client that just caught up may still page through them. The
+                // next compaction deletes them, one billed row each.
+                return (await costs.readSettled()).map((room) => ({
+                    ...room,
+                    rowsWritten: room.rowsWritten + undeletedRows(room)
+                }));
             };
             const roomsAfterCompaction = await compact();
 
-            const [browserProfileRes, workerdProfiles] = await Promise.all([
-                cdpM.send('Profiler.stop'),
-                workerd.stopAndReadProfiles()
-            ]);
-            const auxiliaryCpuMs = async (name: WorkerCpuBucket) => {
-                const profile = await auxiliary.get(name)?.stopAndReadProfile();
-                return profile
-                    ? sumActiveProfileMs(profile, name).totalMs
-                    : null;
+            const browserProfileRes = await cdpM.send('Profiler.stop');
+            const workerCpuMs = async (name: WorkerCpuBucket) => {
+                const profile = await profilers.get(name)?.stopAndReadProfile();
+                const { totalMs } = sumActiveProfileMs(profile, name);
+                expect(totalMs, `CPU profile of ${name}`).toBeGreaterThan(0);
+                return totalMs;
             };
-            const validatorMs = await auxiliaryCpuMs('validator');
-            const compactorMs = await auxiliaryCpuMs('compactor');
+            const roomMs = await workerCpuMs('room');
+            const validatorMs = await workerCpuMs('validator');
+            const compactorMs = await workerCpuMs('compactor');
 
             const clientAgg = sumActiveProfileMs(
                 browserProfileRes?.profile as CpuProfile
             );
-            const workerdAgg = workerdProfiles.reduce(
-                (acc, { profile, defaultBucket }) => {
-                    const part = sumActiveProfileMs(profile, defaultBucket);
-                    acc.totalMs += part.totalMs;
-                    acc.roomMs += part.roomMs;
-                    acc.validatorMs += part.validatorMs;
-                    acc.compactorMs += part.compactorMs;
-                    return acc;
-                },
-                { totalMs: 0, roomMs: 0, validatorMs: 0, compactorMs: 0 }
-            );
-
             const round2 = (v: number) => Math.round(v * 100) / 100;
-            const roomCpuMs = round2(workerdAgg.roomMs / TOTAL_EDITS);
-            const cpuPerEdit = (ms: number | null) =>
-                ms === null ? 'not measured' : round2(ms / TOTAL_EDITS);
-            const validatorCpuMs = cpuPerEdit(validatorMs);
-            const compactorCpuMs = cpuPerEdit(compactorMs);
+            const roomCpuMs = round2(roomMs / TOTAL_EDITS);
+            const validatorCpuMs = round2(validatorMs / TOTAL_EDITS);
+            const compactorCpuMs = round2(compactorMs / TOTAL_EDITS);
             const clientCpuMs = round2(clientAgg.totalMs / TOTAL_EDITS);
             const doStorageOps = round2(
                 (doStats.sqlReads + doStats.sqlWrites) / TOTAL_EDITS
@@ -970,7 +946,7 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                     edits: TOTAL_EDITS,
                     oldFormulaUsdPer1M: estUsdPer1M,
                     newFormulaUsdPer1M: billedUsdPer1M(all, TOTAL_EDITS, [
-                        workerdAgg.roomMs,
+                        roomMs,
                         validatorMs,
                         compactorMs
                     ]),
@@ -1040,8 +1016,7 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
             expect(fatalErrorsO2).toEqual([]);
             expect(doStorageOps).toBeGreaterThan(0);
         } finally {
-            workerd.close();
-            for (const session of auxiliary.values()) session.close();
+            for (const session of profilers.values()) session.close();
             for (const s of workerSessions) {
                 await s.detach().catch(() => {});
             }
