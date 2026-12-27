@@ -40,6 +40,63 @@ CLASS_ORDER = [
     "ShapedGlyph",
 ]
 
+HIDDEN_METHODS: dict[str, set[str]] = {
+    "Font": {
+        "from_cloud_snapshot",
+        "cloud_shard_ids",
+        "apply_cloud_updates",
+        "export_cloud_updates",
+        "commit_cloud_push",
+        "rebuildAutomaticCompositesForKerningGroupMembership",
+        "analyzeOpenTypeCode",
+        # Duplicate aliases kept in Python for compatibility, omitted from docs
+        "from_json_string",
+        "expand_strokes",
+        "findStationById",
+        "findInstanceById",
+    },
+    "FontNames": {"to_py"},
+    "Features": {"to_py"},
+    "ComponentTransform": {"to_py"},
+    "Drawing": {"toCompileJSON"},
+    "Glyph": {"getFeatureVariationDrawingEntries"},
+}
+
+STANDALONE_ONLY_METHODS: dict[str, set[str]] = {
+    "Font": {
+        "new",
+        "open",
+        "fromJSONString",
+        "open_cloud",
+        "save_to_cloud",
+        "pull",
+        "push",
+        "copy",
+        "apply_delta",
+        "dirty_report",
+        "close",
+        "save",
+        "compile",
+        "shape",
+    },
+}
+
+STANDALONE_ONLY_CLASSES: set[str] = {"ShapedGlyph"}
+
+HIDDEN_TYPES: set[str] = {
+    "FeatureVariationDrawingEntry",
+    "OpenTypeCodeAnalysis",
+}
+
+STANDALONE_ONLY_TYPES: set[str] = {
+    "ProgressCallback",
+    "CompileFilterSpec",
+    "ShapingDirection",
+    "DirtyReport",
+    "PushResult",
+    "SparseSavePlan",
+}
+
 ACCESS_SNIPPETS: dict[str, str] = {
     "Font": (
         "# In the browser editor (fonteditor is preloaded):\n"
@@ -205,11 +262,12 @@ def _parse_class(cls_node: ast.ClassDef) -> dict:
                     }
                 )
 
+    hidden_for_cls = HIDDEN_METHODS.get(cls_node.name, set())
     return {
         "name": cls_node.name,
         "doc": doc,
         "props": list(props.values()),
-        "methods": methods,
+        "methods": [m for m in methods if m["name"] not in hidden_for_cls],
     }
 
 
@@ -268,7 +326,15 @@ def generate() -> str:
         if not info:
             continue
         summary = info["doc"].splitlines()[0] if info["doc"] else ""
-        lines.append(f"  - [{cls_name}](#{cls_name.lower()}) — {summary}" if summary else f"  - [{cls_name}](#{cls_name.lower()})")
+        entry = (
+            f"  - [{cls_name}](#{cls_name.lower()}) — {summary}"
+            if summary
+            else f"  - [{cls_name}](#{cls_name.lower()})"
+        )
+        if cls_name in STANDALONE_ONLY_CLASSES:
+            lines.extend(["<!-- standalone-only-start -->", entry, "<!-- standalone-only-end -->"])
+        else:
+            lines.append(entry)
 
     lines.extend(
         [
@@ -314,6 +380,9 @@ def generate() -> str:
         info = classes_by_name.get(cls_name)
         if not info:
             continue
+        is_standalone_cls = cls_name in STANDALONE_ONLY_CLASSES
+        if is_standalone_cls:
+            lines.append("<!-- standalone-only-start -->")
         lines.append(f"## {cls_name}")
         lines.append("")
         if info["doc"]:
@@ -344,26 +413,58 @@ def generate() -> str:
                 lines.append("")
 
         if info["methods"]:
-            lines.append("### Methods")
-            lines.append("")
-            for m in info["methods"]:
-                prefix = "@classmethod " if m["classmethod"] else ""
-                lines.append(f"#### `{prefix}{m['name']}({m['args']}) -> {m['returns']}`")
-                if m["doc"]:
-                    lines.append(_clean_doc(m["doc"]))
+            standalone_names = STANDALONE_ONLY_METHODS.get(cls_name, set())
+            core_methods = [m for m in info["methods"] if m["name"] not in standalone_names]
+            standalone_methods = [m for m in info["methods"] if m["name"] in standalone_names]
+            if core_methods:
+                lines.append("### Methods")
+                lines.append("")
+                for m in core_methods:
+                    prefix = "@classmethod " if m["classmethod"] else ""
+                    lines.append(f"#### `{prefix}{m['name']}({m['args']}) -> {m['returns']}`")
+                    if m["doc"]:
+                        lines.append(_clean_doc(m["doc"]))
+                    lines.append("")
+            if standalone_methods:
+                lines.extend(
+                    [
+                        "<!-- standalone-only-start -->",
+                        "### Standalone `counterpunch-py` Runtime (File, Cloud, Compile & Shape)",
+                        "",
+                        "*Available in standalone `counterpunch-py` scripts and CLI; managed by the editor UI and Binary Font tools inside the browser.*",
+                        "",
+                    ]
+                )
+                for m in standalone_methods:
+                    prefix = "@classmethod " if m["classmethod"] else ""
+                    lines.append(f"#### `{prefix}{m['name']}({m['args']}) -> {m['returns']}`")
+                    if m["doc"]:
+                        lines.append(_clean_doc(m["doc"]))
+                    lines.append("")
+                lines.append("<!-- standalone-only-end -->")
                 lines.append("")
 
         lines.extend(["---", ""])
+        if is_standalone_cls:
+            lines.append("<!-- standalone-only-end -->")
+            lines.append("")
 
-    if type_aliases or typed_dicts:
+    visible_aliases = [(n, d) for n, d in type_aliases if n not in HIDDEN_TYPES]
+    core_aliases = [(n, d) for n, d in visible_aliases if n not in STANDALONE_ONLY_TYPES]
+    standalone_aliases = [(n, d) for n, d in visible_aliases if n in STANDALONE_ONLY_TYPES]
+    visible_tds = [td for td in typed_dicts if td["name"] not in HIDDEN_TYPES]
+    core_tds = [td for td in visible_tds if td["name"] not in STANDALONE_ONLY_TYPES]
+    standalone_tds = [td for td in visible_tds if td["name"] in STANDALONE_ONLY_TYPES]
+
+    if visible_aliases or visible_tds:
         lines.extend(["## Data Types & Schemas", ""])
-        if type_aliases:
+        if core_aliases:
             lines.extend(["### Type Aliases", "", "| Type | Definition |", "| --- | --- |"])
-            for alias_name, alias_def in type_aliases:
+            for alias_name, alias_def in core_aliases:
                 escaped = alias_def.replace("|", "\\|")
                 lines.append(f"| `{alias_name}` | `{escaped}` |")
             lines.append("")
-        for td in typed_dicts:
+        for td in core_tds:
             lines.append(f"### {td['name']}")
             lines.append("")
             if td["doc"]:
@@ -375,6 +476,35 @@ def generate() -> str:
                     escaped_t = ftype.replace("|", "\\|")
                     lines.append(f"| `{fname}` | `{escaped_t}` |")
                 lines.append("")
+        if standalone_aliases or standalone_tds:
+            lines.append("<!-- standalone-only-start -->")
+            if standalone_aliases:
+                lines.extend(
+                    [
+                        "### Standalone Type Aliases",
+                        "",
+                        "| Type | Definition |",
+                        "| --- | --- |",
+                    ]
+                )
+                for alias_name, alias_def in standalone_aliases:
+                    escaped = alias_def.replace("|", "\\|")
+                    lines.append(f"| `{alias_name}` | `{escaped}` |")
+                lines.append("")
+            for td in standalone_tds:
+                lines.append(f"### {td['name']}")
+                lines.append("")
+                if td["doc"]:
+                    lines.append(_clean_doc(td["doc"]))
+                    lines.append("")
+                if td["fields"]:
+                    lines.extend(["| Field | Type |", "| --- | --- |"])
+                    for fname, ftype in td["fields"]:
+                        escaped_t = ftype.replace("|", "\\|")
+                        lines.append(f"| `{fname}` | `{escaped_t}` |")
+                    lines.append("")
+            lines.append("<!-- standalone-only-end -->")
+            lines.append("")
         lines.extend(["---", ""])
 
     lines.extend(

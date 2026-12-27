@@ -23,12 +23,18 @@ describe('assistant configuration', () => {
         expect(tool.function.description).not.toContain('Pyodide');
     });
 
-    test('lets the Assistant edit without knowing whether its edits are staged', () => {
+    test('explains allowFontEdits live vs staged-copy mode and diff box reminder', () => {
         expect(ASSISTANT_SYSTEM_PROMPT).toContain(
-            'the editor automatically applies them or stages them for user review'
+            'When allowFontEdits is false'
         );
         expect(ASSISTANT_SYSTEM_PROMPT).toContain(
-            'you do not need to refuse font edits or ask the user to toggle editing'
+            'isolated copy of the font that you may freely edit via execute_python_code'
+        );
+        expect(ASSISTANT_SYSTEM_PROMPT).toContain(
+            'never refuse font edits or ask the user to enable editing'
+        );
+        expect(ASSISTANT_SYSTEM_PROMPT).toContain(
+            'review and apply them manually in the diff box shown below'
         );
         expect(ASSISTANT_SYSTEM_PROMPT).not.toContain('pen button');
     });

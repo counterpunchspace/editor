@@ -27,7 +27,9 @@ Counterpunch uses one shared Python Font Object Model across both the in-browser
   - [Axis](#axis) — Variation axis in a variable font.
   - [Station](#station) — A station: a font-wide named location in the designspace carrying metrics, kerning, and guides.
   - [Instance](#instance) — Named instance in a variable font.
+<!-- standalone-only-start -->
   - [ShapedGlyph](#shapedglyph) — One shaped glyph entry returned by `Font.shape()` or `shape_ttf_bytes()`.
+<!-- standalone-only-end -->
 - [Data Types & Schemas](#data-types--schemas)
 - [Browser Editor Extensions](#browser-editor-extensions)
 
@@ -104,82 +106,11 @@ font = Font.new("MySans", upm=1000)
 
 ### Methods
 
-#### `@classmethod new(family_name: str | None = None, *, upm: int = 1000, automatics: bool = True) -> Font`
-Create a blank `Font` matching GUI File → New (1000 UPM, Regular station, `.notdef`, `space`).
-
-#### `@classmethod open(path: str | FsPath, *, automatics: bool, read_only: bool = False) -> Font`
-Open a local font source (`.babelfont`, `.glyphs`, `.glyphspackage`, `.ufo`, `.designspace`, `.vfj`, `.ttf`/`.otf`).
-
-#### `@classmethod fromJSONString(json_str: str, *, automatics: bool = True, read_only: bool = False) -> Font`
-Create a `Font` instance from a Babelfont JSON string.
-
-#### `@classmethod from_json_string(json_str: str, *, automatics: bool = True, read_only: bool = False) -> Font`
-Create a `Font` instance from a Babelfont JSON string.
-
-#### `@classmethod from_cloud_snapshot(documents: Iterable[tuple[str, bytes]], *, read_only: bool = False) -> Font`
-Hydrate a `Font` from raw `(shard_id, yjs_update_bytes)` documents.
-
-#### `@classmethod open_cloud(room_id: str, *, token: str | None = None, api_url: str | None = None, read_only: bool = False, sync: Literal['manual', 'auto'] = 'manual', progress: ProgressCallback = True) -> Font`
-Open a Counterpunch Cloud room by asset/room ID.
-
-#### `save_to_cloud(name: str | None = None, *, token: str | None = None, api_url: str | None = None, attach: bool = True, progress: ProgressCallback = True) -> str`
-Seed this font to Counterpunch Cloud as a new asset and return its asset ID.
-
-#### `cloud_shard_ids() -> list[str]`
-Return all Y.Doc shard IDs loaded in this cloud font session.
-
-#### `apply_cloud_updates(updates: Iterable[tuple[str, bytes]]) -> None`
-Apply raw `(shard_id, yjs_update_bytes)` cloud updates to this font.
-
-#### `export_cloud_updates() -> list[tuple[str, bytes]]`
-Export pending local edits as `(shard_id, yjs_update_bytes)` pairs.
-
-#### `commit_cloud_push() -> None`
-Mark all exported cloud updates as acknowledged by the room.
-
-#### `pull(shard_ids: Iterable[str] | None = None) -> list[str]`
-Pull incremental remote updates from the connected Counterpunch Cloud room.
-
-#### `push() -> PushResult`
-Push dirty local shards to the connected Counterpunch Cloud room.
-
-#### `copy(*, automatics: bool | None = None) -> Font`
-Create an isolated O(1) copy-on-write clone of this font.
-
-#### `apply_delta(source: Font) -> DirtyReport`
-Promote edits from a `copy()` branch back onto this font atomically.
-
-#### `dirty_report() -> DirtyReport`
-Return a summary of glyphs and metadata modified in this session.
-
-#### `close() -> None`
-Release underlying native/session resources.
-
-#### `save(path: str | FsPath | None = None) -> SparseSavePlan | None`
-Save the font (in-place sparse save when `path` is omitted).
-
 #### `toJSONString() -> str`
 Serialize the font to a Babelfont JSON string.
 
 #### `expandStrokes(remove_overlaps: bool = True) -> None`
 Expand all stroked paths in the font into closed contours.
-
-#### `expand_strokes(remove_overlaps: bool = True) -> None`
-Expand all stroked paths in the font into closed contours.
-
-#### `compile(*, subset: Iterable[str] | None = None, skip_features: bool = False, produce_varc_table: bool = False, feature_overlay: str | None = None, compile_filters: Iterable[CompileFilterSpec] | None = None) -> bytes`
-Compile this font to binary TTF bytes via `fontc`.
-
-#### `shape(text: str, *, location: dict[str, float] | None = None, features: Iterable[str] | None = None, subset: Iterable[str] | None = None, skip_features: bool = False, direction: ShapingDirection | None = None, script: str | None = None, language: str | None = None) -> list[ShapedGlyph]`
-Compile and shape `text` using pure-Rust `harfrust`.
-
-`script` takes an ISO 15924 tag (e.g. `'Latn'`, `'Arab'`), `language` takes a BCP-47 tag
-(e.g. `'en'`, `'ar'`), and `features` takes OpenType feature tags (e.g. `['smcp', '-liga']`).
-
-**Example:**
-```python
-shaped = font.shape("Hello", location={"wght": 700}, direction="ltr", script="Latn", language="en")
-```
 
 #### `findAxisByTag(tag: str) -> Axis | None`
 Find an axis by its 4-character OpenType tag (e.g. `'wght'`).
@@ -193,16 +124,10 @@ Find an axis by its localized name (checks default language first).
 #### `findStation(station_id: str) -> Station | None`
 Find a station by ID.
 
-#### `findStationById(station_id: str) -> Station | None`
-Find a station by ID.
-
 #### `findStationByName(name: str) -> Station | None`
 Find a station by its localized name (checks default language first).
 
 #### `findInstance(instance_id: str) -> Instance | None`
-Find a named instance by ID.
-
-#### `findInstanceById(instance_id: str) -> Instance | None`
 Find a named instance by ID.
 
 #### `findInstanceByName(name: str) -> Instance | None`
@@ -281,9 +206,6 @@ Run Convert to Counterpunch in pure Rust (glyph renames, automatic
 components, automatic kerning groups with `kerning_groups_mode` set to
 `'fill-missing'` or `'replace-all'`, and automatic OpenType features).
 
-#### `rebuildAutomaticCompositesForKerningGroupMembership(pair_side: KerningPairSide, glyph_names: Iterable[str]) -> set[str]`
-Rebuild automatic ligatures affected by a kerning-group membership change.
-
 #### `setCounterpunchManagesKerningGroups(enabled: bool) -> None`
 Enable or disable Counterpunch-managed kerning groups on this font.
 
@@ -326,8 +248,62 @@ Read a font-stored plugin setting.
 #### `setPluginSetting(plugin_id: str, setting_id: str, value: JsonValue) -> None`
 Write a font-stored plugin setting.
 
-#### `analyzeOpenTypeCode(code: str) -> OpenTypeCodeAnalysis`
-Analyze OpenType feature code for GSUB/GPOS rules.
+<!-- standalone-only-start -->
+### Standalone `counterpunch-py` Runtime (File, Cloud, Compile & Shape)
+
+*Available in standalone `counterpunch-py` scripts and CLI; managed by the editor UI and Binary Font tools inside the browser.*
+
+#### `@classmethod new(family_name: str | None = None, *, upm: int = 1000, automatics: bool = True) -> Font`
+Create a blank `Font` matching GUI File → New (1000 UPM, Regular station, `.notdef`, `space`).
+
+#### `@classmethod open(path: str | FsPath, *, automatics: bool, read_only: bool = False) -> Font`
+Open a local font source (`.babelfont`, `.glyphs`, `.glyphspackage`, `.ufo`, `.designspace`, `.vfj`, `.ttf`/`.otf`).
+
+#### `@classmethod fromJSONString(json_str: str, *, automatics: bool = True, read_only: bool = False) -> Font`
+Create a `Font` instance from a Babelfont JSON string.
+
+#### `@classmethod open_cloud(room_id: str, *, token: str | None = None, api_url: str | None = None, read_only: bool = False, sync: Literal['manual', 'auto'] = 'manual', progress: ProgressCallback = True) -> Font`
+Open a Counterpunch Cloud room by asset/room ID.
+
+#### `save_to_cloud(name: str | None = None, *, token: str | None = None, api_url: str | None = None, attach: bool = True, progress: ProgressCallback = True) -> str`
+Seed this font to Counterpunch Cloud as a new asset and return its asset ID.
+
+#### `pull(shard_ids: Iterable[str] | None = None) -> list[str]`
+Pull incremental remote updates from the connected Counterpunch Cloud room.
+
+#### `push() -> PushResult`
+Push dirty local shards to the connected Counterpunch Cloud room.
+
+#### `copy(*, automatics: bool | None = None) -> Font`
+Create an isolated O(1) copy-on-write clone of this font.
+
+#### `apply_delta(source: Font) -> DirtyReport`
+Promote edits from a `copy()` branch back onto this font atomically.
+
+#### `dirty_report() -> DirtyReport`
+Return a summary of glyphs and metadata modified in this session.
+
+#### `close() -> None`
+Release underlying native/session resources.
+
+#### `save(path: str | FsPath | None = None) -> SparseSavePlan | None`
+Save the font (in-place sparse save when `path` is omitted).
+
+#### `compile(*, subset: Iterable[str] | None = None, skip_features: bool = False, produce_varc_table: bool = False, feature_overlay: str | None = None, compile_filters: Iterable[CompileFilterSpec] | None = None) -> bytes`
+Compile this font to binary TTF bytes via `fontc`.
+
+#### `shape(text: str, *, location: dict[str, float] | None = None, features: Iterable[str] | None = None, subset: Iterable[str] | None = None, skip_features: bool = False, direction: ShapingDirection | None = None, script: str | None = None, language: str | None = None) -> list[ShapedGlyph]`
+Compile and shape `text` using pure-Rust `harfrust`.
+
+`script` takes an ISO 15924 tag (e.g. `'Latn'`, `'Arab'`), `language` takes a BCP-47 tag
+(e.g. `'en'`, `'ar'`), and `features` takes OpenType feature tags (e.g. `['smcp', '-liga']`).
+
+**Example:**
+```python
+shaped = font.shape("Hello", location={"wght": 700}, direction="ltr", script="Latn", language="en")
+```
+
+<!-- standalone-only-end -->
 
 ---
 
@@ -353,9 +329,6 @@ font.names.family_name["dflt"] = "MySans"
 ### Methods
 
 #### `as_dict() -> dict[str, dict[str, str]]`
-Return all localized name fields as a plain nested dict.
-
-#### `to_py() -> dict[str, dict[str, str]]`
 Return all localized name fields as a plain nested dict.
 
 ---
@@ -418,9 +391,6 @@ Delete an OpenType feature entry at `index`.
 
 #### `reorderFeatures(indices: Iterable[int]) -> None`
 Reorder OpenType feature entries by index permutation.
-
-#### `to_py() -> dict[str, JsonValue]`
-Return the raw features dictionary.
 
 ---
 
@@ -508,9 +478,6 @@ fv = glyph.addFeatureVariation([{"min": 600.0}])
 
 #### `removeFeatureVariation(fv: FeatureVariationGlyph | str) -> None`
 Delete every drawing belonging to a feature-variation family.
-
-#### `getFeatureVariationDrawingEntries(family_id: str | None = None) -> list[FeatureVariationDrawingEntry]`
-List raw feature-variation drawing entries on this glyph.
 
 ---
 
@@ -669,9 +636,6 @@ Remove an anchor at the specified index.
 
 #### `toJSON() -> DrawingJSON`
 Return the resting Babelfont JSON dict for this drawing.
-
-#### `toCompileJSON() -> DrawingJSON`
-Return the compile-facing Babelfont JSON dict for this drawing.
 
 #### `getStationId() -> str | None`
 Return the station ID linked to this drawing, if any.
@@ -978,9 +942,6 @@ component.transform.translation = [120, 0]
 #### `as_dict() -> dict[str, list[float] | float]`
 Return the transform as a plain dictionary.
 
-#### `to_py() -> dict[str, list[float] | float]`
-Return the transform as a plain dictionary.
-
 ---
 
 ## Anchor
@@ -1159,6 +1120,7 @@ Remove this named instance from the parent font.
 
 ---
 
+<!-- standalone-only-start -->
 ## ShapedGlyph
 
 One shaped glyph entry returned by `Font.shape()` or `shape_ttf_bytes()`.
@@ -1182,6 +1144,8 @@ shaped = font.shape("Hello")  # list[ShapedGlyph]
 
 ---
 
+<!-- standalone-only-end -->
+
 ## Data Types & Schemas
 
 ### Type Aliases
@@ -1198,9 +1162,6 @@ shaped = font.shape("Hello")  # list[ShapedGlyph]
 | `KerningPairSide` | `Literal['first', 'second']` |
 | `MetricsSide` | `Literal['left', 'right']` |
 | `KerningGroupAutoMode` | `Literal['fill-missing', 'replace-all']` |
-| `ShapingDirection` | `Literal['ltr', 'rtl', 'ttb', 'btt']` |
-| `ProgressCallback` | `Union[bool, Callable[[str, int, int], None]]` |
-| `CompileFilterSpec` | `Union[str, Callable[['Font'], None]]` |
 
 ### GuidePosition
 
@@ -1407,20 +1368,6 @@ Result of `glyph.calculateOutlineCompatibility()`.
 | `compatible` | `bool` |
 | `issues` | `list[dict[str, JsonValue]]` |
 
-### FeatureVariationDrawingEntry
-
-Entry returned by `glyph.getFeatureVariationDrawingEntries()`.
-
-**Example:**
-```python
-{"familyId": '[{"min":600}]', "drawing": drawing}
-```
-
-| Field | Type |
-| --- | --- |
-| `familyId` | `str` |
-| `drawing` | `'Drawing'` |
-
 ### KerningSkillHint
 
 Per-glyph kerning group hint passed to `planAutomaticKerningGroups`, `applyAutomaticKerningGroups`, or `convertToCounterpunch`.
@@ -1434,20 +1381,6 @@ Per-glyph kerning group hint passed to `planAutomaticKerningGroups`, `applyAutom
 | --- | --- |
 | `first` | `str` |
 | `second` | `str` |
-
-### OpenTypeCodeAnalysis
-
-Result returned by `font.analyzeOpenTypeCode(code)`.
-
-**Example:**
-```python
-{"hasGSUB": True, "hasGPOS": False}
-```
-
-| Field | Type |
-| --- | --- |
-| `hasGSUB` | `bool` |
-| `hasGPOS` | `bool` |
 
 ### FeatureCodeBlock
 
@@ -1508,57 +1441,6 @@ Resting or compile-facing Babelfont drawing dictionary (`drawing.toJSON()`, `gly
 | `is_background` | `bool` |
 | `background_layer_id` | `str \| None` |
 | `format_specific` | `dict[str, JsonValue]` |
-
-### DirtyReport
-
-Summary of modified glyphs and metadata returned by `font.dirty_report()` and `font.apply_delta()`.
-
-**Example:**
-```python
-{
-    "modified_glyphs": ["a", "adieresis"],
-    "deleted_glyphs": [],
-    "stations_dirty": False,
-    "features_dirty": False,
-    "kerning_groups_dirty": False,
-}
-```
-
-| Field | Type |
-| --- | --- |
-| `modified_glyphs` | `list[str]` |
-| `deleted_glyphs` | `list[str]` |
-| `stations_dirty` | `bool` |
-| `features_dirty` | `bool` |
-| `kerning_groups_dirty` | `bool` |
-
-### PushResult
-
-Result returned by `font.push()`.
-
-**Example:**
-```python
-{"pushed_shards": ["font-core", "glyph:a"]}
-```
-
-| Field | Type |
-| --- | --- |
-| `pushed_shards` | `list[str]` |
-
-### SparseSavePlan
-
-Sparse package save summary returned by `font.save()` on `.ufo` / `.glyphspackage` sources.
-
-**Example:**
-```python
-{"write_glyphs": ["a", "adieresis"], "delete_glyphs": [], "write_metadata_files": ["order.plist"]}
-```
-
-| Field | Type |
-| --- | --- |
-| `write_glyphs` | `list[str]` |
-| `delete_glyphs` | `list[str]` |
-| `write_metadata_files` | `list[str]` |
 
 ### RemoveStationsResult
 
@@ -1693,6 +1575,68 @@ Summary returned by `font.planKerningPairCleanup()` and `font.cleanUpKerningPair
 | --- | --- |
 | `promotedPairs` | `int` |
 | `removedExceptions` | `int` |
+
+<!-- standalone-only-start -->
+### Standalone Type Aliases
+
+| Type | Definition |
+| --- | --- |
+| `ShapingDirection` | `Literal['ltr', 'rtl', 'ttb', 'btt']` |
+| `ProgressCallback` | `Union[bool, Callable[[str, int, int], None]]` |
+| `CompileFilterSpec` | `Union[str, Callable[['Font'], None]]` |
+
+### DirtyReport
+
+Summary of modified glyphs and metadata returned by `font.dirty_report()` and `font.apply_delta()`.
+
+**Example:**
+```python
+{
+    "modified_glyphs": ["a", "adieresis"],
+    "deleted_glyphs": [],
+    "stations_dirty": False,
+    "features_dirty": False,
+    "kerning_groups_dirty": False,
+}
+```
+
+| Field | Type |
+| --- | --- |
+| `modified_glyphs` | `list[str]` |
+| `deleted_glyphs` | `list[str]` |
+| `stations_dirty` | `bool` |
+| `features_dirty` | `bool` |
+| `kerning_groups_dirty` | `bool` |
+
+### PushResult
+
+Result returned by `font.push()`.
+
+**Example:**
+```python
+{"pushed_shards": ["font-core", "glyph:a"]}
+```
+
+| Field | Type |
+| --- | --- |
+| `pushed_shards` | `list[str]` |
+
+### SparseSavePlan
+
+Sparse package save summary returned by `font.save()` on `.ufo` / `.glyphspackage` sources.
+
+**Example:**
+```python
+{"write_glyphs": ["a", "adieresis"], "delete_glyphs": [], "write_metadata_files": ["order.plist"]}
+```
+
+| Field | Type |
+| --- | --- |
+| `write_glyphs` | `list[str]` |
+| `delete_glyphs` | `list[str]` |
+| `write_metadata_files` | `list[str]` |
+
+<!-- standalone-only-end -->
 
 ---
 

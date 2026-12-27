@@ -71,6 +71,12 @@ export const MAIN_ASSISTANT_PROFILE: AssistantProfile = {
     async buildContextMessage({ session, runTool }) {
         const editorState = await runTool('get_editor_state');
         const parts: string[] = [];
+        const allowFontEdits = session.editPermissions().fontEdits;
+        parts.push(
+            allowFontEdits
+                ? 'EDITING MODE: allowFontEdits = true (Font() is the live font; edits apply directly).'
+                : 'EDITING MODE: allowFontEdits = false (Font() is an isolated copy of the font; you may freely edit it, and must remind the user at the end to review and apply the changes manually in the diff box).'
+        );
         if (session.isDocumentStale()) parts.push(STALE_SCRIPT_NOTICE);
         parts.push(`CURRENT EDITOR STATE:\n${editorState}`);
         return parts.join('\n\n');

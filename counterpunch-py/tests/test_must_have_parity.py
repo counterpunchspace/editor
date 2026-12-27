@@ -465,4 +465,41 @@ def test_generated_api_docs_have_zero_any_and_include_data_schemas():
         assert "## Features" in text
         assert "## FontNames" in text
         assert "## ComponentTransform" in text
+        # Internal plumbing & duplicate aliases must stay out of public API docs
+        for hidden in (
+            "commit_cloud_push",
+            "export_cloud_updates",
+            "apply_cloud_updates",
+            "cloud_shard_ids",
+            "from_cloud_snapshot",
+            "toCompileJSON",
+            "getFeatureVariationDrawingEntries",
+            "rebuildAutomaticCompositesForKerningGroupMembership",
+            "analyzeOpenTypeCode",
+            "from_json_string",
+            "expand_strokes",
+            "findStationById",
+            "findInstanceById",
+        ):
+            assert hidden not in text, f"Hidden/internal symbol `{hidden}` leaked into {rel}"
+
+        # Stripping standalone-only markers (as in-browser python_api_docs does)
+        # removes compile/shape/copy/I/O while keeping core editing APIs intact
+        browser_view = re.sub(
+            r"<!--\s*standalone-only-start\s*-->[\s\S]*?<!--\s*standalone-only-end\s*-->\n?",
+            "",
+            text,
+        )
+        for standalone_only in (
+            "#### `compile(",
+            "#### `shape(",
+            "#### `copy(",
+            "#### `save(",
+            "#### `@classmethod open_cloud(",
+            "## ShapedGlyph",
+        ):
+            assert standalone_only not in browser_view, f"Standalone-only `{standalone_only}` leaked into browser view"
+        assert "## Font" in browser_view
+        assert "## Glyph" in browser_view
+        assert "#### `addFeature(" in browser_view
 
