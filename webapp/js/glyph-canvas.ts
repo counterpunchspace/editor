@@ -6286,11 +6286,12 @@ class GlyphCanvas {
     }): Drawing | null | Promise<Drawing | null> {
         if (options?.skipIfDragging && this.outlineEditor.draggingSomething)
             return null;
-        const drawing = this.getCurrentEditingDrawingModel();
         const flushPromise =
             GlyphCanvas.prototype.flushPendingKeyboardPreviewIfNeeded.call(
                 this
             );
+        // Before the await: the user may move on while the flush runs.
+        const drawing = this.getCurrentEditingDrawingModel();
         if (!flushPromise || !drawing) return drawing;
         const resolve = GlyphCanvas.prototype.trackDrawing.call(this, drawing);
         return flushPromise.then(() =>
