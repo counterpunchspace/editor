@@ -12538,7 +12538,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 src_glyph: 'p',
                                 dst_glyph: 'q',
                                 redundant_right: 'idotless',
-                                promote_right: 'i',
+                                promote_right: 'l',
                                 group_value: -35,
                                 promote_value: -15
                             },
@@ -12671,7 +12671,7 @@ test.describe('cloud collaboration fuzz', () => {
                         'Phase 2f-py (4+6/7, FH-1): redundant exception removed across browsers'
                     ).toBeUndefined();
                     expect(
-                        snapshot.kerning?.M1?.['q:i'],
+                        snapshot.kerning?.M1?.['q:l'],
                         'Phase 2f-py (4+6/7, FH-1): promoted direct pair removed across browsers'
                     ).toBeUndefined();
                     const mgShardCheck = await inspectLayout2KerningShards(
