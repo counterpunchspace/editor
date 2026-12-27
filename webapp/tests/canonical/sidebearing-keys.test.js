@@ -686,24 +686,44 @@ describe('Sidebearing keys: live recompute during mouse drags', () => {
         const { drawing, stationId } = setupCanvasForGlyph(font, 'l');
         const nDrawing = font.findGlyph('n').findDrawingByStationId(stationId);
         const nWidthBefore = nDrawing.width;
-        const syncSpy = jest.spyOn(
-            canvas.outlineEditor,
+        // Each refresh and save, with the dependent width it saw.
+        const events = [];
+        const editor = canvas.outlineEditor;
+        const sync = editor.syncCurrentExactDrawingDataFromModel.bind(editor);
+        jest.spyOn(
+            editor,
             'syncCurrentExactDrawingDataFromModel'
-        );
-        jest.spyOn(canvas.outlineEditor, 'saveDrawingData').mockResolvedValue();
+        ).mockImplementation((...args) => {
+            events.push(['refresh', nDrawing.width]);
+            return sync(...args);
+        });
+        jest.spyOn(editor, 'saveDrawingData').mockImplementation(async () => {
+            events.push(['save', nDrawing.width]);
+        });
 
         canvas.outlineEditor.selectedSidebearingHandle = {
             side: 'right',
             editable: true
         };
 
-        expect(
-            canvas.outlineEditor.setSidebearingValue('right', drawing.rsb + 17)
-        ).toBe(true);
-        expect(canvas.outlineEditor.moveSelectedSidebearing(5)).toBe(true);
+        expect(editor.setSidebearingValue('right', drawing.rsb + 17)).toBe(
+            true
+        );
+        const nWidthAfterValue = nDrawing.width;
+        expect(nWidthAfterValue).not.toBe(nWidthBefore);
+        // A typed value first loads what the model holds (PM-25), then
+        // refreshes the recomposed geometry before it is saved.
+        expect(events).toEqual([
+            ['refresh', nWidthBefore],
+            ['refresh', nWidthAfterValue],
+            ['save', nWidthAfterValue]
+        ]);
 
-        expect(syncSpy).toHaveBeenCalledTimes(2);
-        expect(nDrawing.width).not.toBe(nWidthBefore);
+        events.length = 0;
+        expect(editor.moveSelectedSidebearing(5)).toBe(true);
+        expect(nDrawing.width).not.toBe(nWidthAfterValue);
+        // A nudge is saved later, when the key is released.
+        expect(events).toEqual([['refresh', nDrawing.width]]);
     });
 
     test('sidebearing drag defers hidden downstream glyphs until final recompute', () => {
