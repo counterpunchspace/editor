@@ -406,33 +406,33 @@ async function findAuxiliaryInspectors(
             return String((error as { stdout?: string }).stdout ?? '');
         }
     };
-    const listeners = (...filter: string[]) => {
-        let pid = 0;
-        return run('lsof', [
-            '-nP',
-            '-iTCP',
-            '-sTCP:LISTEN',
-            '-Fpn',
-            '-a',
-            ...filter
-        ])
-            .split('\n')
-            .flatMap((line) => {
-                if (line.startsWith('p')) pid = Number(line.slice(1));
-                return line.startsWith('n')
-                    ? [{ pid, port: Number(line.split(':').at(-1)) }]
-                    : [];
-            });
-    };
+    let pid = 0;
+    const listeners = run('lsof', [
+        '-nP',
+        '-iTCP',
+        '-sTCP:LISTEN',
+        '-Fpn',
+        '-a',
+        '-c',
+        'workerd'
+    ])
+        .split('\n')
+        .flatMap((line) => {
+            if (line.startsWith('p')) pid = Number(line.slice(1));
+            return line.startsWith('n')
+                ? [{ pid, port: Number(line.split(':').at(-1)) }]
+                : [];
+        });
     const parentOf = (pid: number) =>
         Number(run('ps', ['-o', 'ppid=', '-p', String(pid)]));
 
     const found = new Map<WorkerCpuBucket, string>();
-    const [proxy] = listeners(`-iTCP:${new URL(inspectorJsonUrl).port}`);
+    const proxyPort = Number(new URL(inspectorJsonUrl).port);
+    const proxy = listeners.find(({ port }) => port === proxyPort);
     if (!proxy) return found;
     const wrangler = parentOf(proxy.pid);
-    for (const { pid, port } of listeners('-c', 'workerd')) {
-        if (parentOf(pid) !== wrangler) continue;
+    for (const { pid: owner, port } of listeners) {
+        if (parentOf(owner) !== wrangler) continue;
         const targets = await fetch(`http://127.0.0.1:${port}/json`, {
             signal: AbortSignal.timeout(1000)
         })
