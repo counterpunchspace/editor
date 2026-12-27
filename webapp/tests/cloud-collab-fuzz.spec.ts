@@ -31461,10 +31461,14 @@ test.describe('cloud collaboration fuzz', () => {
                     // Wait for M's redo (rev N+2) to actually publish and settle
                     // on O2 — otherwise n0X === varSetup.n0X + 10 can match M's
                     // pre-undo rev N and race O2's nudge against M's redo via LWW.
-                    const mRedoPRev = await mainPage.evaluate(async () => {
+                    await mainPage.evaluate(async () => {
                         const b = (window as any).patchSyncEngine;
                         b?._cloudHold?.flushAll?.();
                         await b?.waitForPendingCloudCommits?.();
+                    });
+                    await waitForCloudLiveIdle(mainPage);
+                    const mRedoPRev = await mainPage.evaluate(() => {
+                        const b = (window as any).patchSyncEngine;
                         const docId = b?.glyphDocumentIdForName?.('p');
                         const glyphId =
                             typeof docId === 'string' &&
@@ -31472,14 +31476,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 ? docId.slice('glyph:'.length)
                                 : null;
                         return glyphId
-                            ? (b?.getLocalGlyphRevision?.(glyphId) ??
+                            ? (b?._readGlyphSyncRevision?.(glyphId) ??
                                   b?.fontMap
                                       ?.get?.('glyphRevisions')
                                       ?.get?.(glyphId) ??
                                   null)
                             : null;
                     });
-                    await waitForCloudLiveIdle(mainPage);
                     if (mRedoPRev) {
                         await expect
                             .poll(
@@ -31495,6 +31498,13 @@ test.describe('cloud collaboration fuzz', () => {
                                                 ? docId.slice('glyph:'.length)
                                                 : null;
                                         if (!glyphId) return false;
+                                        if (
+                                            (b?._glyphRevisionsAwaitingFetch?.get?.(
+                                                glyphId
+                                            )?.size ?? 0) > 0
+                                        ) {
+                                            return false;
+                                        }
                                         if (
                                             typeof b?.hasAppliedGlyphRevision ===
                                             'function'
