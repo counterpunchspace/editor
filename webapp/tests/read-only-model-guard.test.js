@@ -94,6 +94,41 @@ describe('read-only model guard', () => {
         expect(getActiveReadOnlyModelGuardReason()).toBeNull();
     });
 
+    /** Runs `fn` with a frame of Pyodide on the stack, as a call from Python. */
+    const fromPython = new Function(
+        'fn',
+        'return fn();\n//# sourceURL=https://localhost/pyodide/pyodide.asm.mjs'
+    );
+
+    test('while a plugin waits, the user can edit and Python still cannot', async () => {
+        const font = makeTestFont();
+        const drawing = font.findGlyph('a').drawings[0];
+        let finishPlugin;
+        const plugin = withReadOnlyModelGuardAsync(
+            'slow plugin',
+            () => new Promise((resolve) => (finishPlugin = resolve))
+        );
+        let finishOther;
+        const other = withReadOnlyModelGuardAsync(
+            'other plugin',
+            () => new Promise((resolve) => (finishOther = resolve))
+        );
+
+        drawing.width = 600;
+        expect(drawing.width).toBe(600);
+        const pythonEdit = () => fromPython(() => (drawing.width = 1));
+        expect(pythonEdit).toThrow(/other plugin/);
+
+        // The calls end in the order they started, not in reverse.
+        finishPlugin();
+        await plugin;
+        expect(pythonEdit).toThrow(/other plugin/);
+        finishOther();
+        await other;
+        pythonEdit();
+        expect(drawing.width).toBe(1);
+    });
+
     test('runHostPython and runHostPythonAsync enforce read-only by default unless allowModelMutation is true', async () => {
         const originalPyodide = window.pyodide;
         const observed = [];
