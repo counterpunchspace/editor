@@ -12501,12 +12501,14 @@ test.describe('cloud collaboration fuzz', () => {
                     step++;
                 }
 
-                // 4 + 6 (FH-2 / FH-4): Kerning (LTR + RTL) + first_kern_groups +
-                // station metrics + designer name folded into a single checkAll().
+                // 4 + 6 (FH-1 / FH-2 / FH-4): Kerning (LTR + RTL) + managed
+                // kerning groups (rename, merge, cleanUpKerningPairs) +
+                // first_kern_groups + station metrics + designer name folded
+                // into a single checkAll().
                 {
                     const beforeFlat = flatten(snapshot);
                     record(
-                        'Phase 2f-py (4+6/7): LTR + RTL kerning + first_kern_groups + station metrics + names'
+                        'Phase 2f-py (4+6/7): LTR + RTL kerning + managed kerning groups + first_kern_groups + station metrics + names'
                     );
                     const nextLtr =
                         ((snapshot.kerning?.M1?.['a:o'] as
@@ -12529,6 +12531,17 @@ test.describe('cloud collaboration fuzz', () => {
                         'kerning',
                         {
                             station: 'M1',
+                            managed_kerning_groups: {
+                                src_group: 'fuzz_py_mg_src',
+                                renamed_group: 'fuzz_py_mg_renamed',
+                                dst_group: 'fuzz_py_mg_dst',
+                                src_glyph: 'p',
+                                dst_glyph: 'q',
+                                redundant_right: 'idotless',
+                                promote_right: 'i',
+                                group_value: -35,
+                                promote_value: -15
+                            },
                             ltr: ['a', 'o', nextLtr],
                             rtl: ['beh-ar', 'alef-ar', nextRtl],
                             first_kern_group: {
@@ -12549,17 +12562,68 @@ test.describe('cloud collaboration fuzz', () => {
                         editRes.push.pushed_shards,
                         'Phase 2f-py (4+6/7): Python pushed font-core metadata + first_kern_groups'
                     ).toContain('font-core');
+                    expect(
+                        editRes.push.pushed_shards.some((s) =>
+                            s.startsWith('kerning:')
+                        ),
+                        'Phase 2f-py (4+6/7, FH-1): Python pushed kerning:* shard(s)'
+                    ).toBe(true);
+                    const mgDetail = editRes.detail.managedKerningGroups as
+                        | {
+                              enabled?: boolean;
+                              rename?: {
+                                  changed?: boolean;
+                                  updatedPairCount?: number;
+                              };
+                              merge?: {
+                                  changed?: boolean;
+                                  migratedPairCount?: number;
+                              };
+                              cleanup?: {
+                                  promotedCount?: number;
+                                  removedRedundantCount?: number;
+                              };
+                          }
+                        | undefined;
+                    expect(
+                        mgDetail?.enabled,
+                        'Phase 2f-py (4+6/7, FH-1): setCounterpunchManagesKerningGroups(True) active'
+                    ).toBe(true);
+                    expect(
+                        mgDetail?.rename?.changed,
+                        'Phase 2f-py (4+6/7, FH-1): renameKerningGroup applied'
+                    ).toBe(true);
+                    expect(
+                        mgDetail?.rename?.updatedPairCount ?? 0,
+                        'Phase 2f-py (4+6/7, FH-1): renameKerningGroup rewrote pair(s)'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        mgDetail?.merge?.changed,
+                        'Phase 2f-py (4+6/7, FH-1): mergeKerningGroups applied'
+                    ).toBe(true);
+                    expect(
+                        mgDetail?.merge?.migratedPairCount ?? 0,
+                        'Phase 2f-py (4+6/7, FH-1): mergeKerningGroups migrated pair(s)'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        mgDetail?.cleanup?.promotedCount ?? 0,
+                        'Phase 2f-py (4+6/7, FH-1): cleanUpKerningPairs promoted direct pair(s)'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        mgDetail?.cleanup?.removedRedundantCount ?? 0,
+                        'Phase 2f-py (4+6/7, FH-1): cleanUpKerningPairs removed redundant exception(s)'
+                    ).toBeGreaterThanOrEqual(1);
                     let pyVerifyPromise: ReturnType<
                         typeof pyPeer.pullAndVerify
                     > | null = null;
                     snapshot = await checkAll(
-                        'Phase 2f-py (4+6/7): kerning + kern groups + station metrics + names',
+                        'Phase 2f-py (4+6/7): kerning + managed kern groups + station metrics + names',
                         {
                             expectChange: true,
                             onConverged: (convergedSnap) => {
                                 pyVerifyPromise = pyPeer!.pullAndVerify(
                                     convergedSnap,
-                                    'Phase 2f-py (4+6/7): kerning + kern groups + station metrics + names parity'
+                                    'Phase 2f-py (4+6/7): kerning + managed kern groups + station metrics + names parity'
                                 );
                                 pyVerifyPromise.catch(() => {});
                             }
@@ -12577,16 +12641,74 @@ test.describe('cloud collaboration fuzz', () => {
                         snapshot.groups?.first?.[pyKernGroupName],
                         'Phase 2f-py (4+6/7): first_kern_groups synced to browsers'
                     ).toEqual(pyKernGroupMembers);
+                    expect(
+                        snapshot.groups?.first?.['fuzz_py_mg_dst'],
+                        'Phase 2f-py (4+6/7, FH-1): merged managed kerning group synced to browsers'
+                    ).toEqual(['p', 'q']);
+                    expect(
+                        snapshot.groups?.first?.['fuzz_py_mg_src'],
+                        'Phase 2f-py (4+6/7, FH-1): renamed source kerning group removed'
+                    ).toBeUndefined();
+                    expect(
+                        snapshot.groups?.first?.['fuzz_py_mg_renamed'],
+                        'Phase 2f-py (4+6/7, FH-1): merged intermediate kerning group removed'
+                    ).toBeUndefined();
+                    expect(
+                        snapshot.kerning?.M1?.['@fuzz_py_mg_dst:idotless'],
+                        'Phase 2f-py (4+6/7, FH-1): renamed+merged group pair synced'
+                    ).toBe(-35);
+                    expect(
+                        snapshot.kerning?.M1?.['@fuzz_py_mg_dst:i'],
+                        'Phase 2f-py (4+6/7, FH-1): promoted group pair synced'
+                    ).toBe(-15);
+                    expect(
+                        snapshot.kerning?.M1?.['p:idotless'],
+                        'Phase 2f-py (4+6/7, FH-1): redundant exception removed across browsers'
+                    ).toBeUndefined();
+                    expect(
+                        snapshot.kerning?.M1?.['q:i'],
+                        'Phase 2f-py (4+6/7, FH-1): promoted direct pair removed across browsers'
+                    ).toBeUndefined();
+                    const mgShardCheck = await inspectLayout2KerningShards(
+                        mainPage,
+                        ['M1']
+                    );
+                    expect(
+                        mgShardCheck.hasLayout2,
+                        'Phase 2f-py (4+6/7, FH-1): Room Layout 2 active'
+                    ).toBe(true);
+                    expect(
+                        mgShardCheck.leakedCoreMasters,
+                        'Phase 2f-py (4+6/7, FH-1): zero leaked core master kerning after Python managed group ops'
+                    ).toEqual([]);
                     await pyVerifyPromise!;
                     recordPyChange(beforeFlat, snapshot);
                     step++;
                 }
 
-                // 5. Catalog (addGlyph + addPath, then deleteGlyphs)
+                // 5. Catalog (addGlyph + addPath, then deleteGlyphs) +
+                // FH-2 station lifecycle (addStation + reinterpolateDrawings,
+                // then removeStation) folded into the same two checkAll() calls.
                 {
                     const pyGlyphName = `${FUZZ_NEW_GLYPH_PREFIX}py_added`;
+                    const pyStationId = 'M_PY_MID';
+                    const stationsNow = (snapshot.font?.stations ??
+                        []) as Array<{
+                        id?: string;
+                        location?: Record<string, number>;
+                    }>;
+                    const m1Wght =
+                        stationsNow.find((s) => s.id === 'M1')?.location
+                            ?.wght ?? 100;
+                    const m2Wght =
+                        stationsNow.find((s) => s.id === 'M2')?.location
+                            ?.wght ?? 900;
+                    const pyMidWght = Math.round((m1Wght + m2Wght) / 2);
+
                     const beforeAddFlat = flatten(snapshot);
-                    record('Phase 2f-py (5a/7): catalog addGlyph + addPath');
+                    record(
+                        'Phase 2f-py (5a/7): catalog addGlyph + addPath + station addStation/reinterpolateDrawings'
+                    );
                     const addRes = await pyPeer.applyBidirectionalEdit(
                         'catalog_add_delete',
                         {
@@ -12601,17 +12723,41 @@ test.describe('cloud collaboration fuzz', () => {
                         addRes.push.pushed_shards.length,
                         'Phase 2f-py (5a/7): Python pushed catalog + new glyph shard'
                     ).toBeGreaterThan(0);
+                    const addStationRes = await pyPeer.applyBidirectionalEdit(
+                        'station_lifecycle',
+                        {
+                            action: 'add_and_reinterpolate',
+                            station_id: pyStationId,
+                            name: 'Fuzz Py Mid',
+                            location: { wght: pyMidWght },
+                            metric_template_station_id: 'M1',
+                            probe_glyph: 'a'
+                        },
+                        { skipPull: true }
+                    );
+                    expect(
+                        addStationRes.push.pushed_shards,
+                        'Phase 2f-py (5a/7, FH-2): Python pushed font-core for addStation + reinterpolateDrawings'
+                    ).toContain('font-core');
+                    expect(
+                        addStationRes.detail.widthPerturbed,
+                        'Phase 2f-py (5a/7, FH-2): probe drawing perturbed before reinterpolateDrawings'
+                    ).not.toBe(addStationRes.detail.widthBefore);
+                    expect(
+                        addStationRes.detail.widthAfterReinterpolate,
+                        'Phase 2f-py (5a/7, FH-2): reinterpolateDrawings restored probe drawing width'
+                    ).toBe(addStationRes.detail.widthBefore);
                     let pyAddVerifyPromise: ReturnType<
                         typeof pyPeer.pullAndVerify
                     > | null = null;
                     snapshot = await checkAll(
-                        'Phase 2f-py (5a/7): catalog addGlyph',
+                        'Phase 2f-py (5a/7): catalog addGlyph + station add/reinterpolate',
                         {
                             expectChange: true,
                             onConverged: (convergedSnap) => {
                                 pyAddVerifyPromise = pyPeer!.pullAndVerify(
                                     convergedSnap,
-                                    'Phase 2f-py (5a/7): catalog addGlyph parity'
+                                    'Phase 2f-py (5a/7): catalog addGlyph + station add/reinterpolate parity'
                                 );
                                 pyAddVerifyPromise.catch(() => {});
                             }
@@ -12621,12 +12767,22 @@ test.describe('cloud collaboration fuzz', () => {
                         snapshot.glyphs[pyGlyphName],
                         'Phase 2f-py (5a/7): added glyph present in all browsers'
                     ).not.toBeNull();
+                    expect(
+                        (
+                            (snapshot.font?.stations ?? []) as Array<{
+                                id?: string;
+                            }>
+                        ).some((s) => s.id === pyStationId),
+                        'Phase 2f-py (5a/7, FH-2): added station present in all browsers'
+                    ).toBe(true);
                     await pyAddVerifyPromise!;
                     recordPyChange(beforeAddFlat, snapshot);
                     step++;
 
                     const beforeDelFlat = flatten(snapshot);
-                    record('Phase 2f-py (5b/7): catalog deleteGlyphs');
+                    record(
+                        'Phase 2f-py (5b/7): catalog deleteGlyphs + station removeStation'
+                    );
                     const delRes = await pyPeer.applyBidirectionalEdit(
                         'catalog_add_delete',
                         {
@@ -12639,17 +12795,29 @@ test.describe('cloud collaboration fuzz', () => {
                         delRes.push.pushed_shards.length,
                         'Phase 2f-py (5b/7): Python pushed catalog delete'
                     ).toBeGreaterThan(0);
+                    const rmStationRes = await pyPeer.applyBidirectionalEdit(
+                        'station_lifecycle',
+                        {
+                            action: 'remove',
+                            station_id: pyStationId
+                        },
+                        { skipPull: true }
+                    );
+                    expect(
+                        rmStationRes.push.pushed_shards,
+                        'Phase 2f-py (5b/7, FH-2): Python pushed font-core for removeStation'
+                    ).toContain('font-core');
                     let pyDelVerifyPromise: ReturnType<
                         typeof pyPeer.pullAndVerify
                     > | null = null;
                     snapshot = await checkAll(
-                        'Phase 2f-py (5b/7): catalog deleteGlyphs',
+                        'Phase 2f-py (5b/7): catalog deleteGlyphs + station remove',
                         {
                             expectChange: true,
                             onConverged: (convergedSnap) => {
                                 pyDelVerifyPromise = pyPeer!.pullAndVerify(
                                     convergedSnap,
-                                    'Phase 2f-py (5b/7): catalog deleteGlyphs parity'
+                                    'Phase 2f-py (5b/7): catalog deleteGlyphs + station remove parity'
                                 );
                                 pyDelVerifyPromise.catch(() => {});
                             }
@@ -12659,6 +12827,14 @@ test.describe('cloud collaboration fuzz', () => {
                         snapshot.glyphs[pyGlyphName] ?? null,
                         'Phase 2f-py (5b/7): deleted glyph removed from all browsers'
                     ).toBeNull();
+                    expect(
+                        (
+                            (snapshot.font?.stations ?? []) as Array<{
+                                id?: string;
+                            }>
+                        ).some((s) => s.id === pyStationId),
+                        'Phase 2f-py (5b/7, FH-2): removed station absent from all browsers'
+                    ).toBe(false);
                     await pyDelVerifyPromise!;
                     recordPyChange(beforeDelFlat, snapshot);
                     step++;
@@ -32309,10 +32485,29 @@ test.describe('cloud collaboration fuzz', () => {
                         },
                         { newM1Id: copyM1Id, newM2Id: copyM2Id }
                     );
+                    let copyPyVerifyPromise: ReturnType<
+                        NonNullable<typeof pyPeer>['pullAndVerify']
+                    > | null = null;
                     snapshot = await checkAll(
                         'after addAxisWithStationCopies (2-axis 4-station)',
-                        { convergeTimeout: 120000, expectChange: true }
+                        {
+                            convergeTimeout: 120000,
+                            expectChange: true,
+                            onConverged: pyPeer
+                                ? (convergedSnap) => {
+                                      copyPyVerifyPromise =
+                                          pyPeer!.pullAndVerify(
+                                              convergedSnap,
+                                              'Phase 4b-copies (FH-3): 2-axis 4-station pyPeer parity'
+                                          );
+                                      copyPyVerifyPromise.catch(() => {});
+                                  }
+                                : undefined
+                        }
                     );
+                    if (copyPyVerifyPromise) {
+                        await copyPyVerifyPromise;
+                    }
                     expect(
                         ((snapshot.font as any).axes ?? []).map(
                             (axis: any) => axis[0]

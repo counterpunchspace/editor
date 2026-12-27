@@ -338,6 +338,29 @@ def _normalize_metrics(metrics: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def _normalize_i18n_name(raw_name: Any) -> dict[str, str] | str | None:
+    if isinstance(raw_name, dict):
+        cleaned = {
+            str(lang): str(text)
+            for lang, text in sorted(raw_name.items())
+            if text is not None
+        }
+        return cleaned if cleaned else None
+    if raw_name is not None:
+        return str(raw_name)
+    return None
+
+
+def _normalize_location(raw_loc: Any) -> dict[str, Any]:
+    if not isinstance(raw_loc, dict):
+        return {}
+    return {
+        str(k): _round3(v)
+        for k, v in sorted(raw_loc.items())
+        if v is not None
+    }
+
+
 def _normalize_names(names: dict[str, Any] | None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for field in sorted((names or {}).keys()):
@@ -524,16 +547,55 @@ def _build_snapshot(
             "layers": props_layers,
         }
 
+    axes: list[list[Any]] = []
+    for axis in raw.get("axes") or []:
+        raw_map = axis.get("map")
+        axis_map = (
+            [
+                [_round3(pair[0]), _round3(pair[1])]
+                for pair in raw_map
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2
+            ]
+            if isinstance(raw_map, list) and len(raw_map) > 0
+            else None
+        )
+        axes.append(
+            [
+                axis.get("tag"),
+                _round3(axis.get("min")) if axis.get("min") is not None else None,
+                _round3(axis.get("default")) if axis.get("default") is not None else None,
+                _round3(axis.get("max")) if axis.get("max") is not None else None,
+                bool(axis.get("hidden", False)),
+                axis_map,
+            ]
+        )
+
+    stations: list[dict[str, Any]] = []
     kerning: dict[str, dict[str, Any]] = {}
     kerning_rtl: dict[str, dict[str, Any]] = {}
     station_metrics: dict[str, dict[str, Any]] = {}
     for master in raw.get("masters") or []:
         sid = str(master.get("id", ""))
+        stations.append(
+            {
+                "id": sid or None,
+                "name": _normalize_i18n_name(master.get("name")),
+                "location": _normalize_location(master.get("location")),
+            }
+        )
         if not sid:
             continue
         kerning[sid] = _sorted_pairs(master.get("kerning"))
         kerning_rtl[sid] = _sorted_pairs(master.get("kerning_rtl"))
         station_metrics[sid] = _normalize_metrics(master.get("metrics"))
+
+    instances: list[dict[str, Any]] = [
+        {
+            "name": _normalize_i18n_name(inst.get("name")),
+            "location": _normalize_location(inst.get("location")),
+        }
+        for inst in (raw.get("instances") or [])
+    ]
 
     groups = {
         "first": _sorted_groups(raw.get("first_kern_groups")),
@@ -552,6 +614,9 @@ def _build_snapshot(
         "glyphs": glyphs,
         "props": props,
         "catalog": catalog,
+        "axes": axes,
+        "stations": stations,
+        "instances": instances,
         "kerning": kerning,
         "kerningRtl": kerning_rtl,
         "groups": groups,
@@ -734,6 +799,59 @@ def _apply_edit(
         st = font.findStation(station_id)
         if st is None:
             raise ValueError(f"kerning: station '{station_id}' not found")
+        managed_kg = params.get("managed_kerning_groups")
+        if isinstance(managed_kg, dict):
+            src_group = str(managed_kg.get("src_group", "fuzz_py_mg_src"))
+            renamed_group = str(managed_kg.get("renamed_group", "fuzz_py_mg_renamed"))
+            dst_group = str(managed_kg.get("dst_group", "fuzz_py_mg_dst"))
+            src_glyph = str(managed_kg.get("src_glyph", "p"))
+            dst_glyph = str(managed_kg.get("dst_glyph", "q"))
+            redundant_right = str(managed_kg.get("redundant_right", "idotless"))
+            promote_right = str(managed_kg.get("promote_right", "i"))
+            group_val = int(round(float(managed_kg.get("group_value", -35))))
+            promote_val = int(round(float(managed_kg.get("promote_value", -15))))
+
+            font.setCounterpunchManagesKerningGroups(True)
+            # Seed two disjoint first-side groups without clobbering existing groups.
+            seed_members = {src_glyph, dst_glyph}
+            groups = {}
+            for existing_name, existing_members in dict(font.first_kern_groups).items():
+                if existing_name in (src_group, renamed_group, dst_group):
+                    continue
+                filtered = [m for m in existing_members if m not in seed_members]
+                if filtered:
+                    groups[existing_name] = filtered
+            groups[src_group] = [src_glyph]
+            groups[dst_group] = [dst_glyph]
+            font.first_kern_groups = groups
+
+            # Clear any pre-existing pairs on our probe keys so cleanup is deterministic.
+            for probe_key in (
+                (f"@{dst_group}", redundant_right),
+                (f"@{dst_group}", promote_right),
+                (src_glyph, promote_right),
+                (dst_glyph, redundant_right),
+            ):
+                if probe_key in st.kerning:
+                    del st.kerning[probe_key]
+
+            st.kerning[(f"@{src_group}", redundant_right)] = group_val
+            rename_res = font.renameKerningGroup("first", src_group, renamed_group)
+            merge_res = font.mergeKerningGroups("first", renamed_group, dst_group)
+            # Add a redundant exception matching @dst_group:redundant_right and a
+            # promotable direct pair dst_glyph:promote_right -> @dst_group:promote_right.
+            st.kerning[(src_glyph, redundant_right)] = group_val
+            st.kerning[(dst_glyph, promote_right)] = promote_val
+            cleanup_res = font.cleanUpKerningPairs()
+            detail["managedKerningGroups"] = {
+                "enabled": bool(font.counterpunchManagesKerningGroups),
+                "rename": rename_res,
+                "merge": merge_res,
+                "cleanup": cleanup_res,
+                "finalGroup": dst_group,
+                "groupPair": f"@{dst_group}:{redundant_right}",
+                "promotedPair": f"@{dst_group}:{promote_right}",
+            }
         ltr = params.get("ltr")
         if ltr is not None:
             left, right, val = str(ltr[0]), str(ltr[1]), int(round(float(ltr[2])))
@@ -773,6 +891,59 @@ def _apply_edit(
         if designer is not None:
             font.names.designer["dflt"] = str(designer)
             detail["designer"] = str(designer)
+
+    elif kind == "station_lifecycle":
+        action = str(params.get("action", "add_and_reinterpolate"))
+        station_id = str(params["station_id"])
+        if action == "add_and_reinterpolate":
+            raw_loc = params.get("location") or {}
+            location = {str(k): float(v) for k, v in raw_loc.items()}
+            station_name = str(params.get("name", "Fuzz Py Mid"))
+            template_id = params.get("metric_template_station_id")
+            probe_glyph_name = str(params.get("probe_glyph", "a"))
+            perturb_delta = float(params.get("perturb_delta", 77))
+
+            st = font.addStation(
+                location,
+                name=station_name,
+                metric_template_station_id=str(template_id) if template_id else None,
+                station_id=station_id,
+            )
+            probe_g = font.findGlyph(probe_glyph_name)
+            if probe_g is None:
+                raise ValueError(
+                    f"station_lifecycle: probe glyph '{probe_glyph_name}' not found"
+                )
+            probe_d = probe_g.findDrawingByStationId(st.id) or probe_g.findDrawingById(
+                st.id
+            )
+            if probe_d is None:
+                raise ValueError(
+                    f"station_lifecycle: drawing for station '{st.id}' not found on '{probe_glyph_name}'"
+                )
+            width_before = _round3(probe_d.width)
+            probe_d.width = float(probe_d.width) + perturb_delta
+            width_perturbed = _round3(probe_d.width)
+            reinterp_res = st.reinterpolateDrawings()
+            probe_d_after = probe_g.findDrawingByStationId(
+                st.id
+            ) or probe_g.findDrawingById(st.id)
+            if probe_d_after is None:
+                raise ValueError(
+                    f"station_lifecycle: drawing for station '{st.id}' missing after reinterpolate"
+                )
+            detail["addedStationId"] = st.id
+            detail["location"] = _normalize_location(location)
+            detail["widthBefore"] = width_before
+            detail["widthPerturbed"] = width_perturbed
+            detail["widthAfterReinterpolate"] = _round3(probe_d_after.width)
+            detail["reinterpolateResult"] = reinterp_res
+        elif action == "remove":
+            remove_res = font.removeStation(station_id)
+            detail["removedStationId"] = station_id
+            detail["removeResult"] = remove_res
+        else:
+            raise ValueError(f"station_lifecycle: unknown action '{action}'")
 
     elif kind == "catalog_add_delete":
         action = str(params.get("action", "add"))

@@ -48,6 +48,25 @@ export type PyPeerSnapshot = {
     glyphs: Record<string, unknown>;
     props: Record<string, PyPeerGlyphProps | null>;
     catalog: Record<string, number[]>;
+    axes?: Array<
+        [
+            string | null,
+            number | null,
+            number | null,
+            number | null,
+            boolean,
+            Array<[number, number]> | null
+        ]
+    >;
+    stations?: Array<{
+        id: string | null;
+        name: Record<string, string> | string | null;
+        location: Record<string, number>;
+    }>;
+    instances?: Array<{
+        name: Record<string, string> | string | null;
+        location: Record<string, number>;
+    }>;
     kerning: Record<string, Record<string, number>>;
     kerningRtl: Record<string, Record<string, number>>;
     groups: {
@@ -72,6 +91,7 @@ export type PyPeerEditKind =
     | 'anchor_cascade'
     | 'width_lsb_cascade'
     | 'kerning'
+    | 'station_lifecycle'
     | 'catalog_add_delete'
     | 'station_metadata'
     | 'concurrent_anchor_only'
@@ -194,6 +214,20 @@ function normalizeMetricsMap(
     }
     for (const key of Object.keys(raw).sort()) {
         const v = raw[key];
+        if (typeof v === 'number' && Number.isFinite(v)) {
+            out[key] = round3(v) as number;
+        }
+    }
+    return out;
+}
+
+function normalizeLocation(raw: unknown): Record<string, number> {
+    const out: Record<string, number> = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return out;
+    }
+    for (const key of Object.keys(raw as Record<string, unknown>).sort()) {
+        const v = (raw as Record<string, unknown>)[key];
         if (typeof v === 'number' && Number.isFinite(v)) {
             out[key] = round3(v) as number;
         }
@@ -380,6 +414,8 @@ export function diffPySnapshotAgainstBrowser(
     const browserStations = Array.isArray(browser.font?.stations)
         ? (browser.font.stations as Array<{
               id?: string;
+              name?: unknown;
+              location?: unknown;
               metrics?: Record<string, unknown>;
           }>)
         : [];
@@ -406,6 +442,36 @@ export function diffPySnapshotAgainstBrowser(
             pyMetricsByStation[sid] ?? {}
         );
     }
+
+    // 5b. Font axes, stations (id, name, location), and instances (name, location) (FH-4)
+    check('font:axes', browser.font?.axes ?? [], py.axes ?? []);
+    const browserStationsProjected = browserStations.map((st) => ({
+        id: st?.id ?? null,
+        name: normalizeNameEntry(st?.name),
+        location: normalizeLocation(st?.location)
+    }));
+    const pyStationsProjected = (py.stations ?? []).map((st) => ({
+        id: st?.id ?? null,
+        name: normalizeNameEntry(st?.name),
+        location: normalizeLocation(st?.location)
+    }));
+    check('font:stations', browserStationsProjected, pyStationsProjected);
+
+    const browserInstances = Array.isArray(browser.font?.instances)
+        ? (browser.font.instances as Array<{
+              name?: unknown;
+              location?: unknown;
+          }>)
+        : [];
+    const browserInstancesProjected = browserInstances.map((inst) => ({
+        name: normalizeNameEntry(inst?.name),
+        location: normalizeLocation(inst?.location)
+    }));
+    const pyInstancesProjected = (py.instances ?? []).map((inst) => ({
+        name: normalizeNameEntry(inst?.name),
+        location: normalizeLocation(inst?.location)
+    }));
+    check('font:instances', browserInstancesProjected, pyInstancesProjected);
 
     // 6. Font names (designer)
     const browserDesigner = normalizeNameEntry(
