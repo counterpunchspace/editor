@@ -150,7 +150,14 @@ export {
     pathHasSubtractionFlag
 };
 import { getActiveAssistantPythonExecution } from './assistant-execution-context';
+import { getActiveReadOnlyModelGuardReason } from './read-only-model-guard';
 function assertModelMutationAllowed(): void {
+    const readOnlyReason = getActiveReadOnlyModelGuardReason();
+    if (readOnlyReason !== null) {
+        throw new Error(
+            `Font mutations are not allowed during ${readOnlyReason}.`
+        );
+    }
     const execution = getActiveAssistantPythonExecution();
     if (
         execution?.allowFontEdits === false &&

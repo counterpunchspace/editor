@@ -22,6 +22,7 @@
 
 import { Logger } from './logger';
 import { pyProxyToJs, runHostPythonAsync } from './skills/host-python';
+import { withReadOnlyModelGuard } from './read-only-model-guard';
 import {
     getEnabledCanvasPluginIds,
     setEnabledCanvasPluginIds
@@ -332,11 +333,16 @@ export class CanvasPluginManager {
                     // Convert JS objects to Python and guarantee proxy cleanup
                     const drawingDataPy = window.pyodide.toPy(drawingData);
                     try {
-                        pluginPy[hookName](
-                            drawingDataPy,
-                            glyphName,
-                            ctx,
-                            viewportManager
+                        withReadOnlyModelGuard(
+                            `canvas plugin ${hookName}`,
+                            () => {
+                                pluginPy[hookName](
+                                    drawingDataPy,
+                                    glyphName,
+                                    ctx,
+                                    viewportManager
+                                );
+                            }
                         );
                     } finally {
                         drawingDataPy?.destroy?.();

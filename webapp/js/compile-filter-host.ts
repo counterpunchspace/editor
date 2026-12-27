@@ -495,7 +495,9 @@ async function runCompileFilterLifecycleHook(
     if (!python || !hasPythonGlobal(python, hookName)) {
         return;
     }
-    await runHostPythonAsync(`${hookName}(${pythonString(pluginId)})`);
+    await runHostPythonAsync(`${hookName}(${pythonString(pluginId)})`, {
+        allowModelMutation: true
+    });
 }
 
 export async function setupCompileFilter(pluginId: string): Promise<void> {
@@ -787,7 +789,8 @@ export async function commitTransientAnchor(change: {
         null,
         async (tx) => {
             const wrote = await runHostPythonAsync(
-                `_cp_compile_filter_transient_anchor(${pythonString(JSON.stringify(change))})`
+                `_cp_compile_filter_transient_anchor(${pythonString(JSON.stringify(change))})`,
+                { allowModelMutation: true }
             );
             if (currentFontModel() !== fontBefore) {
                 tx.abort();

@@ -69,6 +69,7 @@ import {
     createBuiltinFilterDescriptors
 } from './glyph-filter-builtins';
 import { pyProxyToJs, runHostPythonAsync } from './skills/host-python';
+import { withReadOnlyModelGuard } from './read-only-model-guard';
 
 /** Drag data type of a user filter being moved between folders. */
 const USER_FILTER_DRAG_TYPE = 'application/x-counterpunch-user-filter';
@@ -3360,18 +3361,24 @@ export class GlyphOverviewFilterManager {
                 return isCatalogOnly;
             });
             try {
-                const rawResult = batchRunner(
-                    namedGlyphs,
-                    names,
-                    hasCatalogOnly ? catalogFlags : null,
-                    plugin.isUserFilter
-                        ? plugin.sourceNamespace
-                        : plugin.instance,
-                    plugin.isUserFilter === true,
-                    hasCatalogOnly
-                        ? (g: { name: string; codepoints?: number[] }) =>
-                              this.resolveGlyphDataForFilter(g)
-                        : null
+                const rawResult = withReadOnlyModelGuard(
+                    'glyph filter classification',
+                    () =>
+                        batchRunner(
+                            namedGlyphs,
+                            names,
+                            hasCatalogOnly ? catalogFlags : null,
+                            plugin.isUserFilter
+                                ? plugin.sourceNamespace
+                                : plugin.instance,
+                            plugin.isUserFilter === true,
+                            hasCatalogOnly
+                                ? (g: {
+                                      name: string;
+                                      codepoints?: number[];
+                                  }) => this.resolveGlyphDataForFilter(g)
+                                : null
+                        )
                 );
                 const converted = this.toJsObject(rawResult);
                 for (const [glyphName, classification] of Object.entries(
@@ -3401,7 +3408,9 @@ export class GlyphOverviewFilterManager {
         } else pyodide.globals.set('__glyph_filter_instance', plugin.instance);
         try {
             const converted = this.toJsObject(
-                this.runFilterPython(FILTER_CLASSIFY_BATCH)
+                withReadOnlyModelGuard('glyph filter classification', () =>
+                    this.runFilterPython(FILTER_CLASSIFY_BATCH)
+                )
             );
             for (const [glyphName, classification] of Object.entries(
                 converted
