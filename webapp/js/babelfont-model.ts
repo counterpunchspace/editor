@@ -11593,6 +11593,24 @@ export class Station extends ArrayElementBase {
             }
         });
     }
+    private _isFlatKerningMap(obj: unknown): obj is Record<string, number> {
+        if (
+            !obj ||
+            typeof obj !== 'object' ||
+            Array.isArray(obj) ||
+            obj instanceof Map
+        ) {
+            return false;
+        }
+        const rec = obj as Record<string, unknown>;
+        for (const k in rec) {
+            if (!Object.prototype.hasOwnProperty.call(rec, k)) continue;
+            if (typeof rec[k] !== 'number' || k.indexOf(':') < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
     private _setKerningProp(
         prop: 'kerning' | 'kerning_rtl',
         value: Record<string, number>,
@@ -11609,27 +11627,14 @@ export class Station extends ArrayElementBase {
         const plainCurrent = hasRawObject
             ? snapshotIfRustProxy(rawCurrent)
             : null;
-        let rawIsFlat = false;
-        if (
-            plainCurrent &&
-            typeof plainCurrent === 'object' &&
-            !Array.isArray(plainCurrent)
-        ) {
-            rawIsFlat = true;
-            for (const [k, v] of Object.entries(
-                plainCurrent as Record<string, unknown>
-            )) {
-                if (typeof v !== 'number' || k.indexOf(':') < 0) {
-                    rawIsFlat = false;
-                    break;
-                }
-            }
-        }
+        const rawIsFlat = this._isFlatKerningMap(plainCurrent);
         const oldFlat: Record<string, number> = rawIsFlat
             ? (plainCurrent as Record<string, number>)
             : flattenKerningMap(plainCurrent ?? rawCurrent);
-        const nextFlat = flattenKerningMap(value);
-        const nextKeys = Object.keys(nextFlat);
+        const valueIsFlat = this._isFlatKerningMap(value);
+        const nextFlat: Record<string, number> = valueIsFlat
+            ? value
+            : flattenKerningMap(value);
 
         if (rawIsFlat) {
             const MAX_KERNING_PER_KEY_DIFF = 64;
@@ -11638,9 +11643,12 @@ export class Station extends ArrayElementBase {
             const removed: Array<[string, number]> = [];
             let changedCount = 0;
             let exceededLimit = false;
+            let hasNextKeys = false;
 
-            for (let i = 0; i < nextKeys.length; i++) {
-                const key = nextKeys[i];
+            for (const key in nextFlat) {
+                if (!Object.prototype.hasOwnProperty.call(nextFlat, key))
+                    continue;
+                hasNextKeys = true;
                 const nextVal = nextFlat[key];
                 if (!Object.prototype.hasOwnProperty.call(oldFlat, key)) {
                     changedCount += 1;
@@ -11659,7 +11667,9 @@ export class Station extends ArrayElementBase {
                 }
             }
             if (!exceededLimit) {
-                for (const key of Object.keys(oldFlat)) {
+                for (const key in oldFlat) {
+                    if (!Object.prototype.hasOwnProperty.call(oldFlat, key))
+                        continue;
                     if (!Object.prototype.hasOwnProperty.call(nextFlat, key)) {
                         changedCount += 1;
                         if (changedCount > MAX_KERNING_PER_KEY_DIFF) {
@@ -11674,7 +11684,7 @@ export class Station extends ArrayElementBase {
             if (!exceededLimit && changedCount === 0) {
                 return;
             }
-            if (!exceededLimit && changedCount > 0 && nextKeys.length > 0) {
+            if (!exceededLimit && changedCount > 0 && hasNextKeys) {
                 const stationPath = this.getPath();
                 const rawTarget = rawCurrent as Record<string, number>;
                 const rollbackAdded: string[] = [];
@@ -11740,14 +11750,20 @@ export class Station extends ArrayElementBase {
             }
         }
 
-        this._setDataProp(prop, nextFlat as Unsafe);
+        const nextValueForProp = valueIsFlat ? { ...nextFlat } : nextFlat;
+        this._setDataProp(prop, nextValueForProp as Unsafe);
         if (onChangedKeys) {
             const changedKeys: string[] = [];
-            for (const key of nextKeys) {
+            for (const key in nextFlat) {
+                if (!Object.prototype.hasOwnProperty.call(nextFlat, key))
+                    continue;
                 if (oldFlat[key] !== nextFlat[key]) changedKeys.push(key);
             }
-            for (const key of Object.keys(oldFlat)) {
-                if (!(key in nextFlat)) changedKeys.push(key);
+            for (const key in oldFlat) {
+                if (!Object.prototype.hasOwnProperty.call(oldFlat, key))
+                    continue;
+                if (!Object.prototype.hasOwnProperty.call(nextFlat, key))
+                    changedKeys.push(key);
             }
             onChangedKeys(changedKeys);
         }

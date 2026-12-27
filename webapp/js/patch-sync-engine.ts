@@ -19633,15 +19633,31 @@ export class PatchSyncEngine {
                 glyphNameRemaps.length === 0 &&
                 effectiveOperations.length > 0 &&
                 effectiveOperations.every((op) => {
-                    if (op.op !== 'set') return false;
                     const p = op.path;
                     if (
-                        p[0] === GLYPH_REVISIONS_KEY ||
-                        p[0] === FONT_DEPS_ENTRY_PATH
+                        op.op === 'set' &&
+                        (p[0] === GLYPH_REVISIONS_KEY ||
+                            p[0] === FONT_DEPS_ENTRY_PATH)
                     )
                         return true;
+                    if (
+                        p[0] === 'masters' &&
+                        p.length === 4 &&
+                        (p[2] === 'kerning' || p[2] === 'kerning_rtl') &&
+                        (op.op === 'set' ||
+                            op.op === 'add' ||
+                            op.op === 'remove')
+                    )
+                        return true;
+                    if (op.op !== 'set') return false;
                     if (p[0] !== 'glyphs' || p[2] !== 'layers') return false;
                     if (p.length === 6 && p[4] === 'nodePositionsById')
+                        return true;
+                    if (
+                        p.length === 5 &&
+                        p[4] === 'width' &&
+                        typeof op.newValue === 'number'
+                    )
                         return true;
                     if (
                         p.length === 7 &&
@@ -19652,15 +19668,31 @@ export class PatchSyncEngine {
                     return false;
                 }) &&
                 changeLogEntries.every((entry) => {
-                    if (entry.op !== 'set') return false;
                     const p = this._getPathSegments(String(entry.path || ''));
                     if (
-                        p[0] === GLYPH_REVISIONS_KEY ||
-                        p[0] === FONT_DEPS_ENTRY_PATH
+                        entry.op === 'set' &&
+                        (p[0] === GLYPH_REVISIONS_KEY ||
+                            p[0] === FONT_DEPS_ENTRY_PATH)
                     )
                         return true;
+                    if (
+                        p[0] === 'masters' &&
+                        p.length === 4 &&
+                        (p[2] === 'kerning' || p[2] === 'kerning_rtl') &&
+                        (entry.op === 'set' ||
+                            entry.op === 'add' ||
+                            entry.op === 'remove')
+                    )
+                        return true;
+                    if (entry.op !== 'set') return false;
                     if (p[0] !== 'glyphs' || p[2] !== 'layers') return false;
                     if (p.length === 6 && p[4] === 'nodePositionsById')
+                        return true;
+                    if (
+                        p.length === 5 &&
+                        p[4] === 'width' &&
+                        typeof entry.newValue === 'number'
+                    )
                         return true;
                     if (
                         p.length === 7 &&

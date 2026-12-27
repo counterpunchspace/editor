@@ -575,6 +575,7 @@ class GlyphCanvas {
     // Open session the last `canvasInitialReady` was sent for. Each open waits
     // for its own signal, so a later open in this window needs one too.
     initialReadyOpenSessionId: string | null = null;
+    private fontReplacementEpoch: number = 0;
     blurTimeoutId: any = null; // Delay blur to prevent cursor flicker when clicking sidebar
     mouseX: number = 0;
     mouseY: number = 0;
@@ -4170,6 +4171,8 @@ class GlyphCanvas {
             return Promise.resolve();
         }
         try {
+            const epoch = this.fontReplacementEpoch;
+            const openSessionId = latestOpenSessionId;
             this.textChangeLastSubsetKey = '';
             // Store current variation settings to restore after font reload.
             // Capture can go stale while awaiting HarfBuzz load if URL restore
@@ -4197,6 +4200,7 @@ class GlyphCanvas {
                 !this.initialFontLoaded
             ).then(async (hbFont) => {
                 timelineSpanEnd(loadFontSpanId);
+                if (this.fontReplacementEpoch !== epoch) return;
                 // During startup, prefer URL-restored StateManager location over a
                 // stale pre-await capture so we don't paint the font default first.
                 if (!isStartupStateReady()) {
@@ -4213,6 +4217,7 @@ class GlyphCanvas {
                     );
                     await this.axesManager!.updateAxesUI();
                     timelineSpanEnd(axesUiSpanId);
+                    if (this.fontReplacementEpoch !== epoch) return;
                 }
                 // Shape text with new editing font unless the caller will
                 // perform its own shapeText(true) immediately after setFont.
@@ -4226,6 +4231,7 @@ class GlyphCanvas {
                     timelineSpanEnd(shapeTextSpanId);
                 }
                 await reapplyStartupCursorIfNeeded(this);
+                if (this.fontReplacementEpoch !== epoch) return;
                 console.log(
                     '[GlyphCanvas]',
                     'Shaped text after editing font reload'
@@ -4237,6 +4243,7 @@ class GlyphCanvas {
                     );
                     await this.updatePropertiesUI();
                     timelineSpanEnd(propertiesUiSpanId);
+                    if (this.fontReplacementEpoch !== epoch) return;
                 }
                 // Seed first station instantly on initial load (no animation).
                 // Startup URL/state restore may overwrite this before the single
@@ -4279,19 +4286,19 @@ class GlyphCanvas {
                 // `?text=` before the initial zoom-to-fit.
                 if (
                     !this.initialFontLoaded ||
-                    (latestOpenSessionId !== null &&
-                        latestOpenSessionId !== this.initialReadyOpenSessionId)
+                    (openSessionId !== null &&
+                        openSessionId !== this.initialReadyOpenSessionId)
                 ) {
                     timelineMark('canvas.initialZoomComplete');
                     window.dispatchEvent(
                         new CustomEvent('canvasInitialReady', {
                             detail: {
-                                openSessionId: latestOpenSessionId,
+                                openSessionId,
                                 source: 'initial-shape-complete'
                             }
                         })
                     );
-                    this.initialReadyOpenSessionId = latestOpenSessionId;
+                    this.initialReadyOpenSessionId = openSessionId;
                     this.initialFontLoaded = true;
                 }
             });
@@ -4385,6 +4392,9 @@ class GlyphCanvas {
         this.dispatchModeActivationEvent('text', 'exitGlyphEditMode');
     }
     resetForOpenedFontReplacement(): void {
+        this.fontReplacementEpoch += 1;
+        this.fontBytes = null;
+        if (this.axesManager) this.axesManager.fontBytes = null;
         this.initialFontLoaded = false;
         this._lastCompiledAxesSignature = null;
         this._lastCompiledSubsetKey = null;

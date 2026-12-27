@@ -6218,6 +6218,8 @@ test.describe('cloud collaboration fuzz', () => {
                     (window.name === 'L1' || window.name === 'L2') &&
                     (edit.kind === 'component-add' ||
                         edit.kind === 'component-remove' ||
+                        edit.kind === 'component-swap' ||
+                        edit.kind === 'component-decompose' ||
                         edit.kind === 'metrics-key' ||
                         edit.kind === 'glyph-add' ||
                         edit.kind === 'glyph-delete' ||

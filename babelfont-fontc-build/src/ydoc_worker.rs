@@ -1374,6 +1374,7 @@ pub(crate) fn invalidate_caches_before_ydoc_rebuild() {
     FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
     FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
     clear_derived_font_caches(true);
+    clear_layout_closure_caches();
 }
 
 #[wasm_bindgen]
@@ -1466,6 +1467,7 @@ pub(crate) fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
     };
     *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
     clear_derived_font_caches(true);
+    clear_layout_closure_caches();
 
     // Unwrap without cloning when we hold the sole Arc reference (the normal case).
     let previous_font = match Arc::try_unwrap(previous_font_arc) {
@@ -4628,6 +4630,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                         *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
                         *lock_unpoisoned(&FONT_CACHE) = None;
                         clear_derived_font_caches(true);
+                        clear_layout_closure_caches();
                         FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
                         FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
                         FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);

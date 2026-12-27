@@ -1497,7 +1497,12 @@ class FontManager {
         subsetKey: string;
     } | null = null;
     private _lastLiveDragSubsetCache: {
+        fontModel: unknown;
+        topologyVersion: number;
+        modelTopologyVersion: number;
         text: string;
+        editingSubsetSnapshotKey: string;
+        liveVisibleKey: string;
         subset: string[];
     } | null = null;
     private localSparseHydrator: LocalSparseHydrator | null = null;
@@ -1602,6 +1607,7 @@ class FontManager {
     bumpSparseTopologyVersion(): void {
         this._sparseTopologyVersion += 1;
         this._lastRecompileSparseHydration = null;
+        this._lastLiveDragSubsetCache = null;
         this._lastDerivedTextSubset = null;
         this._glyphResidencyCache = null;
     }
@@ -5156,6 +5162,13 @@ class FontManager {
         features: string[],
         subsetGlyphs?: string[]
     ): Promise<unknown> {
+        if (!fontCompilation || !fontCompilation.isInitialized) {
+            this._editingCompileRunnerState = {
+                kind: 'idle',
+                lastSkippedNotReady: true
+            };
+            return Promise.resolve(this.editingFont);
+        }
         const isSupersededSession = this.createSessionFence();
         const run = this.compileEditingFontUnqueued(
             text,
@@ -5990,7 +6003,6 @@ class FontManager {
             changeSource.startsWith('mouse-drag') ||
             changeSource.startsWith('keyboard') ||
             changeSource === 'station-reinterpolate-batch';
-        let subsetGlyphs = this.getEditingSubsetSnapshot();
         // A stale narrow snapshot (e.g. a one-glyph forced compile while the
         // text run still shows more glyphs) must not win over the current
         // editing text / visible run. Merge text-derived and live-visible
@@ -5998,32 +6010,36 @@ class FontManager {
         const textBuffer = this.resolveEditingTextForCompile(
             this.currentText || ''
         );
-        const isLiveDragPreview =
-            startCompileContext.dataFreshnessMode ===
-            'live-drag-worker-preview';
-        const cachedLiveSubset = this._lastLiveDragSubsetCache;
-        const canReuseLiveDragSubset =
-            isLiveDragPreview &&
-            cachedLiveSubset !== null &&
-            cachedLiveSubset.text === textBuffer &&
-            cachedLiveSubset.subset.length > 0 &&
-            (() => {
-                const fm = this.currentFont?.fontModel;
-                if (!fm) return false;
-                const liveVisible =
-                    this.getLiveVisibleGlyphNames({ includeSnapshot: false }) ||
-                    [];
-                return liveVisible.every((name) => Boolean(fm.findGlyph(name)));
-            })();
+        const fontModel = this.currentFont?.fontModel ?? null;
+        const modelTopologyVersion = fontModel?.topologyVersion ?? -1;
+        const liveVisibleGlyphs =
+            this.getLiveVisibleGlyphNames({ includeSnapshot: false }) || [];
+        const liveVisibleKey = liveVisibleGlyphs.join('\u001f');
+        const cachedSubset = this._lastLiveDragSubsetCache;
+        const canReuseCachedSubset =
+            cachedSubset !== null &&
+            cachedSubset.fontModel === fontModel &&
+            cachedSubset.topologyVersion === this._sparseTopologyVersion &&
+            cachedSubset.modelTopologyVersion === modelTopologyVersion &&
+            cachedSubset.text === textBuffer &&
+            cachedSubset.editingSubsetSnapshotKey ===
+                this.editingSubsetSnapshotKey &&
+            cachedSubset.liveVisibleKey === liveVisibleKey &&
+            cachedSubset.subset.length > 0 &&
+            fontModel !== null &&
+            liveVisibleGlyphs.every((name) =>
+                Boolean(fontModel.findGlyph(name))
+            );
         let finalSubsetForCompile: string[] | undefined;
-        if (canReuseLiveDragSubset) {
-            finalSubsetForCompile = cachedLiveSubset!.subset;
+        if (canReuseCachedSubset) {
+            finalSubsetForCompile = cachedSubset!.subset;
             this._lastRecompileSparseHydration = {
                 topologyVersion: this._sparseTopologyVersion,
                 text: textBuffer,
                 subsetKey: finalSubsetForCompile.join('\u001f')
             };
         } else {
+            let subsetGlyphs = this.getEditingSubsetSnapshot();
             const sparseHydrationWork =
                 this._ensureSparseHydrationForCompileFast();
             if (sparseHydrationWork) await sparseHydrationWork;
@@ -6062,9 +6078,16 @@ class FontManager {
             };
             if (finalSubsetForCompile && finalSubsetForCompile.length > 0) {
                 this._lastLiveDragSubsetCache = {
+                    fontModel,
+                    topologyVersion: this._sparseTopologyVersion,
+                    modelTopologyVersion,
                     text: textBuffer,
+                    editingSubsetSnapshotKey: this.editingSubsetSnapshotKey,
+                    liveVisibleKey,
                     subset: finalSubsetForCompile
                 };
+            } else {
+                this._lastLiveDragSubsetCache = null;
             }
         }
         await this.compileEditingFont(

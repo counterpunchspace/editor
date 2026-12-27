@@ -27073,3 +27073,93 @@ fn c59_multi_comp_ligature_preserves_cache_on_unrelated_kern_change_and_invalida
     crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.store(prev_unified, Ordering::Relaxed);
     crate::model_bridge::SHARED_ACTIVE_FONT.store(prev_shared);
 }
+
+#[test]
+fn cw9_layout_closure_cache_cleared_on_rebuild_invalidation_and_cold_apply_yjs_update() {
+    clear_font_cache();
+    reset_ydoc_set();
+
+    // 1. `invalidate_caches_before_ydoc_rebuild` must clear `layout_closure.last_key`
+    //    so a stale primed layout closure from an earlier font/rebuild cannot survive.
+    {
+        let mut cache = WorkerCompileCache::lock();
+        cache.layout_closure.last_key = Some("cw9-stale-rebuild-key".to_string());
+        cache.layout_closure.last_preview_key = Some("cw9-stale-preview-key".to_string());
+        cache
+            .layout_closure
+            .entries
+            .insert("cw9-stale-rebuild-key".to_string(), vec!["A".to_string()]);
+    }
+    invalidate_caches_before_ydoc_rebuild();
+    {
+        let cache = WorkerCompileCache::lock();
+        assert!(
+            cache.layout_closure.last_key.is_none(),
+            "CW-9: invalidate_caches_before_ydoc_rebuild must clear layout_closure.last_key"
+        );
+        assert!(
+            cache.layout_closure.last_preview_key.is_none(),
+            "CW-9: invalidate_caches_before_ydoc_rebuild must clear layout_closure.last_preview_key"
+        );
+        assert!(
+            cache.layout_closure.entries.is_empty(),
+            "CW-9: invalidate_caches_before_ydoc_rebuild must clear layout_closure.entries"
+        );
+    }
+
+    // 2. Cold-cache `apply_yjs_update` (when `FONT_CACHE` is `None`) must also clear
+    //    `layout_closure.last_key` and report `layoutClosureCleared: true`.
+    let doc = yrs::Doc::new();
+    {
+        let root = doc.get_or_insert_map("font");
+        let mut txn = doc.transact_mut();
+        root.insert(&mut txn, "upm", 1000.0_f64);
+    }
+    let initial_state = doc
+        .transact()
+        .encode_state_as_update_v1(&yrs::StateVector::default());
+    seed_ydoc(&initial_state).expect("seed_ydoc");
+    *FONT_CACHE.lock().unwrap() = None;
+
+    let before_sv = doc.transact().state_vector();
+    {
+        let root = doc.get_or_insert_map("font");
+        let mut txn = doc.transact_mut();
+        root.insert(&mut txn, "upm", 2000.0_f64);
+    }
+    let incremental_update = doc.transact().encode_state_as_update_v1(&before_sv);
+
+    {
+        let mut cache = WorkerCompileCache::lock();
+        cache.layout_closure.last_key = Some("cw9-stale-cold-key".to_string());
+        cache
+            .layout_closure
+            .entries
+            .insert("cw9-stale-cold-key".to_string(), vec!["A".to_string()]);
+    }
+
+    let result_json =
+        apply_yjs_update(&incremental_update, r#"{"changedGlyphs":["A"]}"#)
+            .expect("cold-cache apply_yjs_update");
+    let result: serde_json::Value =
+        serde_json::from_str(&result_json).expect("parse apply_yjs_update result");
+    assert_eq!(
+        result["workerCacheStatus"]["layoutClosureCleared"],
+        serde_json::Value::Bool(true),
+        "CW-9: cold-cache apply_yjs_update must report layoutClosureCleared=true"
+    );
+    {
+        let cache = WorkerCompileCache::lock();
+        assert!(
+            cache.layout_closure.last_key.is_none(),
+            "CW-9: cold-cache apply_yjs_update must clear layout_closure.last_key"
+        );
+        assert!(
+            cache.layout_closure.entries.is_empty(),
+            "CW-9: cold-cache apply_yjs_update must clear layout_closure.entries"
+        );
+    }
+
+    clear_font_cache();
+    reset_ydoc_set();
+}
