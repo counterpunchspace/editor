@@ -167,7 +167,12 @@ const MAX_PENDING_UNDO_REDO_QUEUE = 16;
 let bridgeSyncQueue: Promise<void> = Promise.resolve();
 let committedChangeRefreshQueue: Promise<void> = Promise.resolve();
 let committedChangeRefreshGeneration = 0;
-let pendingOverviewFilterUpdateQueue: Promise<void> = Promise.resolve();
+let pendingOverviewFilterEntries: ChangeLogEntry[] = [];
+let overviewFilterFlushScheduled = false;
+let overviewFilterFlushInFlight = false;
+let overviewFilterRafId: number | null = null;
+let overviewFilterTimeoutId: number | null = null;
+let overviewFilterGeneration = 0;
 let undoRedoLifecycleState: UndoRedoLifecycleState = { kind: 'idle' };
 let catchUpRefreshState: CatchUpRefreshState = { kind: 'idle' };
 let pendingUndoRedoQueue: PendingUndoRedoRequest[] = [];
@@ -187,10 +192,86 @@ function clearPendingUndoRedoQueue(): void {
     for (const item of queued) item.resolve();
 }
 
+function resetOverviewFilterCoalescer(): void {
+    overviewFilterGeneration += 1;
+    pendingOverviewFilterEntries = [];
+    overviewFilterFlushScheduled = false;
+    overviewFilterFlushInFlight = false;
+    if (
+        overviewFilterRafId !== null &&
+        typeof cancelAnimationFrame === 'function'
+    ) {
+        cancelAnimationFrame(overviewFilterRafId);
+    }
+    overviewFilterRafId = null;
+    if (overviewFilterTimeoutId !== null) {
+        window.clearTimeout(overviewFilterTimeoutId);
+    }
+    overviewFilterTimeoutId = null;
+}
+
+function armOverviewFilterFlush(): void {
+    overviewFilterFlushScheduled = true;
+    const generation = overviewFilterGeneration;
+    const runWhenIdle = () => {
+        overviewFilterTimeoutId = null;
+        if (generation !== overviewFilterGeneration) return;
+        if (window.autoCompileManager?.getStatus?.()?.isCompiling === true) {
+            overviewFilterTimeoutId = window.setTimeout(runWhenIdle, 16);
+            return;
+        }
+        overviewFilterFlushScheduled = false;
+        if (pendingOverviewFilterEntries.length === 0) return;
+        const filterManager = window.glyphOverviewFilterManager;
+        if (typeof filterManager?.handleCommittedChangeEntries !== 'function') {
+            pendingOverviewFilterEntries = [];
+            return;
+        }
+        const batch = pendingOverviewFilterEntries;
+        pendingOverviewFilterEntries = [];
+        overviewFilterFlushInFlight = true;
+        void Promise.resolve()
+            .then(() => filterManager.handleCommittedChangeEntries(batch))
+            .catch(() => undefined)
+            .finally(() => {
+                if (generation !== overviewFilterGeneration) return;
+                overviewFilterFlushInFlight = false;
+                if (
+                    pendingOverviewFilterEntries.length > 0 &&
+                    !overviewFilterFlushScheduled
+                ) {
+                    armOverviewFilterFlush();
+                }
+            });
+    };
+    const scheduleFilterRun = () => {
+        overviewFilterRafId = null;
+        if (generation !== overviewFilterGeneration) return;
+        overviewFilterTimeoutId = window.setTimeout(runWhenIdle, 0);
+    };
+    if (typeof requestAnimationFrame === 'function') {
+        overviewFilterRafId = requestAnimationFrame(scheduleFilterRun);
+    } else {
+        scheduleFilterRun();
+    }
+}
+
+function scheduleOverviewFilterCommittedEntries(
+    entries: ChangeLogEntry[]
+): void {
+    if (entries.length === 0) return;
+    for (let i = 0; i < entries.length; i++) {
+        pendingOverviewFilterEntries.push(entries[i]);
+    }
+    if (overviewFilterFlushScheduled || overviewFilterFlushInFlight) return;
+    armOverviewFilterFlush();
+}
+
 function resetBridgeLifecycleStates(): void {
     undoRedoLifecycleState = { kind: 'idle' };
     catchUpRefreshState = { kind: 'idle' };
     clearPendingUndoRedoQueue();
+    resetOverviewFilterCoalescer();
 }
 
 type Unsafe = ReturnType<typeof JSON.parse>;
@@ -2176,6 +2257,7 @@ export function flushCommittedUiBatch(
 
 export function resetCommittedUiRefreshCoalescer(): void {
     pendingCommittedUiRefreshes.clear();
+    resetOverviewFilterCoalescer();
 }
 
 function getFallbackUndoRedoCommittedEntries(
@@ -2641,32 +2723,7 @@ export async function handleCommittedChangeRefresh(
         }
         const filterManager = window.glyphOverviewFilterManager;
         if (typeof filterManager?.handleCommittedChangeEntries === 'function') {
-            const queuedEntries = entries;
-            const scheduleFilterRun = () => {
-                const runWhenIdle = () => {
-                    if (
-                        window.autoCompileManager?.getStatus?.()
-                            ?.isCompiling === true
-                    ) {
-                        window.setTimeout(runWhenIdle, 16);
-                        return;
-                    }
-                    pendingOverviewFilterUpdateQueue =
-                        pendingOverviewFilterUpdateQueue
-                            .then(() =>
-                                filterManager.handleCommittedChangeEntries(
-                                    queuedEntries
-                                )
-                            )
-                            .catch(() => undefined);
-                };
-                window.setTimeout(runWhenIdle, 0);
-            };
-            if (typeof requestAnimationFrame === 'function') {
-                requestAnimationFrame(scheduleFilterRun);
-            } else {
-                scheduleFilterRun();
-            }
+            scheduleOverviewFilterCommittedEntries(entries);
         }
     };
     // The overview and filters follow the change even when the canvas

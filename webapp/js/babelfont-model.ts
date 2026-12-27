@@ -11593,38 +11593,190 @@ export class Station extends ArrayElementBase {
             }
         });
     }
-    set kerning(value: Record<string, number>) {
+    private _setKerningProp(
+        prop: 'kerning' | 'kerning_rtl',
+        value: Record<string, number>,
+        onChangedKeys?: (keys: string[]) => void
+    ): void {
         assertModelMutationAllowed();
-        const oldFlat = flattenKerningMap(this.data.kerning);
-        const nextFlat = flattenKerningMap(value);
-        this._setDataProp('kerning', nextFlat as Unsafe);
-        if (!isGlobalModelRecordingSuppressed()) {
-            const host = this.parent() as
-                | {
-                      rebuildAutomaticCompositesForKerningPair?: (
-                          firstKey: string,
-                          secondKey: string
-                      ) => Set<string>;
-                  }
-                | null
-                | undefined;
-            if (host?.rebuildAutomaticCompositesForKerningPair) {
-                const notifyChangedPair = (key: string): void => {
-                    const sep = key.indexOf(':');
-                    if (sep <= 0 || sep >= key.length - 1) return;
-                    host.rebuildAutomaticCompositesForKerningPair?.(
-                        key.slice(0, sep),
-                        key.slice(sep + 1)
-                    );
-                };
-                for (const key of Object.keys(nextFlat)) {
-                    if (oldFlat[key] !== nextFlat[key]) notifyChangedPair(key);
-                }
-                for (const key of Object.keys(oldFlat)) {
-                    if (!(key in nextFlat)) notifyChangedPair(key);
+        const rawCurrent = this._currentData[prop];
+        const hasRawObject = Boolean(
+            rawCurrent &&
+            typeof rawCurrent === 'object' &&
+            !Array.isArray(rawCurrent) &&
+            !(rawCurrent instanceof Map)
+        );
+        const plainCurrent = hasRawObject
+            ? snapshotIfRustProxy(rawCurrent)
+            : null;
+        let rawIsFlat = false;
+        if (
+            plainCurrent &&
+            typeof plainCurrent === 'object' &&
+            !Array.isArray(plainCurrent)
+        ) {
+            rawIsFlat = true;
+            for (const [k, v] of Object.entries(
+                plainCurrent as Record<string, unknown>
+            )) {
+                if (typeof v !== 'number' || k.indexOf(':') < 0) {
+                    rawIsFlat = false;
+                    break;
                 }
             }
         }
+        const oldFlat: Record<string, number> = rawIsFlat
+            ? (plainCurrent as Record<string, number>)
+            : flattenKerningMap(plainCurrent ?? rawCurrent);
+        const nextFlat = flattenKerningMap(value);
+        const nextKeys = Object.keys(nextFlat);
+
+        if (rawIsFlat) {
+            const MAX_KERNING_PER_KEY_DIFF = 64;
+            const added: Array<[string, number]> = [];
+            const updated: Array<[string, number, number]> = [];
+            const removed: Array<[string, number]> = [];
+            let changedCount = 0;
+            let exceededLimit = false;
+
+            for (let i = 0; i < nextKeys.length; i++) {
+                const key = nextKeys[i];
+                const nextVal = nextFlat[key];
+                if (!Object.prototype.hasOwnProperty.call(oldFlat, key)) {
+                    changedCount += 1;
+                    if (changedCount > MAX_KERNING_PER_KEY_DIFF) {
+                        exceededLimit = true;
+                        break;
+                    }
+                    added.push([key, nextVal]);
+                } else if (oldFlat[key] !== nextVal) {
+                    changedCount += 1;
+                    if (changedCount > MAX_KERNING_PER_KEY_DIFF) {
+                        exceededLimit = true;
+                        break;
+                    }
+                    updated.push([key, oldFlat[key], nextVal]);
+                }
+            }
+            if (!exceededLimit) {
+                for (const key of Object.keys(oldFlat)) {
+                    if (!Object.prototype.hasOwnProperty.call(nextFlat, key)) {
+                        changedCount += 1;
+                        if (changedCount > MAX_KERNING_PER_KEY_DIFF) {
+                            exceededLimit = true;
+                            break;
+                        }
+                        removed.push([key, oldFlat[key]]);
+                    }
+                }
+            }
+
+            if (!exceededLimit && changedCount === 0) {
+                return;
+            }
+            if (!exceededLimit && changedCount > 0 && nextKeys.length > 0) {
+                const stationPath = this.getPath();
+                const rawTarget = rawCurrent as Record<string, number>;
+                const rollbackAdded: string[] = [];
+                const rollbackRestored: Array<[string, number]> = [];
+                withBridgeTransaction(
+                    prop === 'kerning'
+                        ? 'Update kerning'
+                        : 'Update RTL kerning',
+                    'model-edit',
+                    null,
+                    () => {
+                        try {
+                            for (const [key, nextVal] of added) {
+                                rawTarget[key] = nextVal;
+                                rollbackAdded.push(key);
+                                recordAddAndMarkDirty(
+                                    [...stationPath, prop, key],
+                                    nextVal,
+                                    this,
+                                    true
+                                );
+                            }
+                            for (const [key, oldVal, nextVal] of updated) {
+                                rawTarget[key] = nextVal;
+                                rollbackRestored.push([key, oldVal]);
+                                recordPathChangeAndMarkDirty(
+                                    [...stationPath, prop, key],
+                                    oldVal,
+                                    nextVal,
+                                    this
+                                );
+                            }
+                            for (const [key, oldVal] of removed) {
+                                delete rawTarget[key];
+                                rollbackRestored.push([key, oldVal]);
+                                recordRemoveAndMarkDirty(
+                                    [...stationPath, prop, key],
+                                    oldVal,
+                                    this,
+                                    true
+                                );
+                            }
+                        } catch (error) {
+                            for (const key of rollbackAdded) {
+                                delete rawTarget[key];
+                            }
+                            for (const [key, oldVal] of rollbackRestored) {
+                                rawTarget[key] = oldVal;
+                            }
+                            throw error;
+                        }
+                    },
+                    this
+                );
+                if (onChangedKeys) {
+                    const changedKeys: string[] = [];
+                    for (const [key] of added) changedKeys.push(key);
+                    for (const [key] of updated) changedKeys.push(key);
+                    for (const [key] of removed) changedKeys.push(key);
+                    onChangedKeys(changedKeys);
+                }
+                return;
+            }
+        }
+
+        this._setDataProp(prop, nextFlat as Unsafe);
+        if (onChangedKeys) {
+            const changedKeys: string[] = [];
+            for (const key of nextKeys) {
+                if (oldFlat[key] !== nextFlat[key]) changedKeys.push(key);
+            }
+            for (const key of Object.keys(oldFlat)) {
+                if (!(key in nextFlat)) changedKeys.push(key);
+            }
+            onChangedKeys(changedKeys);
+        }
+    }
+    set kerning(value: Record<string, number>) {
+        const host = !isGlobalModelRecordingSuppressed()
+            ? (this.parent() as
+                  | {
+                        rebuildAutomaticCompositesForKerningPair?: (
+                            firstKey: string,
+                            secondKey: string
+                        ) => Set<string>;
+                    }
+                  | null
+                  | undefined)
+            : null;
+        const onChangedKeys = host?.rebuildAutomaticCompositesForKerningPair
+            ? (changedKeys: string[]): void => {
+                  for (const key of changedKeys) {
+                      const sep = key.indexOf(':');
+                      if (sep <= 0 || sep >= key.length - 1) continue;
+                      host.rebuildAutomaticCompositesForKerningPair?.(
+                          key.slice(0, sep),
+                          key.slice(sep + 1)
+                      );
+                  }
+              }
+            : undefined;
+        this._setKerningProp('kerning', value, onChangedKeys);
     }
     /**
      * RTL kerning: pair key `"first:second"` → value, same operand rules
@@ -11636,7 +11788,7 @@ export class Station extends ArrayElementBase {
         return this._getLiveProp('kerning_rtl');
     }
     set kerning_rtl(value: Record<string, number>) {
-        this._setDataProp('kerning_rtl', flattenKerningMap(value));
+        this._setKerningProp('kerning_rtl', value);
     }
     /**
      * Per-station OpenType table overrides as a live dict (not a list).
