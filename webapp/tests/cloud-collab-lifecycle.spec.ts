@@ -185,7 +185,7 @@ test.describe('Cloud collab seed/load cancel and two-tab', () => {
                 // A small font uploads in a moment, so every phase holds packs.
                 // early: cancel right after the asset is created.
                 // mid: every shard pack is held before it reaches the room.
-                // late: the first three packs are stored and attested by the
+                // late: the first pack is stored and attested by the
                 // room; the rest are held until after the cancel.
                 const packPattern = /\/room\/[^/]+\/pack(?:\?|$)/;
                 let release: () => void = () => undefined;
@@ -199,7 +199,7 @@ test.describe('Cloud collab seed/load cancel and two-tab', () => {
                         return;
                     }
                     packsSeen += 1;
-                    if (phase !== 'late' || packsSeen > 3) {
+                    if (phase !== 'late' || packsSeen > 1) {
                         await released;
                     }
                     await route.continue().catch(() => undefined);
