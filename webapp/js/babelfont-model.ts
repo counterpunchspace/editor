@@ -11788,6 +11788,7 @@ export class Station extends ArrayElementBase {
         }
     }
     set kerning(value: Record<string, number>) {
+        assertModelMutationAllowed();
         const host = !isGlobalModelRecordingSuppressed()
             ? (this.parent() as
                   | {
@@ -11825,6 +11826,7 @@ export class Station extends ArrayElementBase {
         return this._kerningMapProxy(live);
     }
     set kerning_rtl(value: Record<string, number>) {
+        assertModelMutationAllowed();
         this._setKerningProp('kerning_rtl', value);
     }
     /**

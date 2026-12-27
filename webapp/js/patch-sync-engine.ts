@@ -19843,6 +19843,8 @@ export class PatchSyncEngine {
             // recording the ops, so reading the entire drawing back out of
             // Y.Doc -> JSON -> RustDoc is redundant (and caused 20-35ms
             // commitSync spikes on large drawings like multi-contour transforms).
+            // An edit recorded without that write (a synthetic change set, or
+            // `recordChange` called directly) still needs the read-back.
             const isPureLocalLeafReadBack =
                 this._inSnapshotSyncDepth === 0 &&
                 glyphNameRemaps.length === 0 &&
@@ -19916,7 +19918,8 @@ export class PatchSyncEngine {
                     )
                         return true;
                     return false;
-                });
+                }) &&
+                effectiveOperations.every((op) => this._docHoldsLeafEdit(op));
             if (!isPureLocalLeafReadBack) {
                 // The commit reads back what it just wrote.
                 this._withGlyphModelRebuild(
@@ -19952,6 +19955,34 @@ export class PatchSyncEngine {
             );
         }
         return this._buildCommitResult(changeLogEntries);
+    }
+    /**
+     * Whether the live document already holds the value a width, anchor or
+     * kerning edit records. Node positions are recorded only by the model,
+     * after it wrote them, and revisions and font-deps are not in the document.
+     */
+    private _docHoldsLeafEdit(op: TransactionBufferedOperation): boolean {
+        const path = op.path;
+        if (path[0] !== 'masters' && path[0] !== 'glyphs') return true;
+        if (path[4] === 'nodePositionsById') return true;
+        const view = this._docView();
+        if (!view || this._docHandle === null) return false;
+        const isGlyph = path[0] === 'glyphs';
+        let value: Unsafe = isGlyph
+            ? view.glyphs?.[
+                  getRustDocBackend().doc_glyph_index_by_name(
+                      this._docHandle,
+                      String(path[1])
+                  )
+              ]
+            : view.masters?.[path[1]];
+        for (const segment of path.slice(2)) {
+            value =
+                Array.isArray(value) && !Number.isInteger(Number(segment))
+                    ? value.find((item: Unsafe) => item?.id === segment)
+                    : value?.[segment];
+        }
+        return value === (op.op === 'remove' ? undefined : op.newValue);
     }
     private _deriveWorkerReplayTargets(
         operation: TransactionBufferedOperation

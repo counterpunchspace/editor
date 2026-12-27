@@ -287,6 +287,42 @@ describe('PM-C5: isPureLocalLeafReadBack skips _syncRemoteJsonFromYDoc for width
             cleanup();
         }
     });
+
+    test('an edit recorded without writing the document first is still read back', () => {
+        const json = makeTestFontJson(4);
+        json.glyphs[0].layers[0].anchors = [{ name: 'top', x: 10, y: 20 }];
+        const { engine, docView, cleanup } = attachModelAndEngine(json);
+        const syncSpy = jest.spyOn(engine, '_syncRemoteJsonFromYDoc');
+        try {
+            const drawing = docView.glyphs[0].layers[0];
+            const path = [
+                'glyphs',
+                docView.glyphs[0].name,
+                'layers',
+                drawing.id
+            ];
+            engine.recordChange(path, 'width', drawing.width, 777);
+            expect(docView.glyphs[0].layers[0].width).toBe(777);
+            engine.recordChange(
+                [...path, 'anchors', 0],
+                'x',
+                drawing.anchors[0].x,
+                88
+            );
+            expect(docView.glyphs[0].layers[0].anchors[0].x).toBe(88);
+            engine.recordChange(
+                ['masters', 0, 'kerning'],
+                'g0:g1',
+                docView.masters[0].kerning['g0:g1'],
+                -77
+            );
+            expect(docView.masters[0].kerning['g0:g1']).toBe(-77);
+            expect(syncSpy).toHaveBeenCalledTimes(3);
+        } finally {
+            syncSpy.mockRestore();
+            cleanup();
+        }
+    });
 });
 
 describe('PM-C6: Station._setKerningProp zero-alloc flatness check & diff', () => {
