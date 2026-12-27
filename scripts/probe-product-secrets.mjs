@@ -83,6 +83,16 @@ const PLUGINS_WORKER_SECRETS = [
   "GITHUB_APP_WEBHOOK_SECRET",
   "OPENROUTER_API_KEY",
 ];
+// Only production has the hourly Worker. Pages secrets do not reach it.
+const CRON_WORKER = "website-cloud-cron";
+const CRON_WORKER_SECRETS = [
+  "STRIPE_SECRET_KEY",
+  "RESEND_API_KEY",
+  "AUTH_TOKEN_SECRET",
+  "COMPACTOR_SHARED_TOKEN",
+  "OPENROUTER_API_KEY",
+  "OPENROUTER_FREE_API_KEY",
+];
 const ROOM_SECRETS = [
   "AUTH_TOKEN_SECRET",
   "VALIDATOR_SHARED_TOKEN",
@@ -229,6 +239,17 @@ function checkNames() {
     secretNamesFromList(pluginsOut),
     PLUGINS_WORKER_SECRETS,
   );
+  if (target === "production") {
+    const cronOut = wrangler(
+      ["secret", "list", "--name", CRON_WORKER],
+      collabRoot,
+    );
+    note(
+      `${CRON_WORKER} Worker`,
+      secretNamesFromList(cronOut),
+      CRON_WORKER_SECRETS,
+    );
+  }
 
   const checks = [
     ["workers/room", ROOM_SECRETS],
