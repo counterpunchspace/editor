@@ -1082,6 +1082,10 @@ pub fn rename_glyphs_in_layer(
         }
     }
 
+    update_ufo_groups(layer, |member| {
+        Some(map.get(member).cloned().unwrap_or(member.into()))
+    });
+
     // Rewrite station kerning pairs
     for station in layer.stations_mut() {
         let mut new_kern = indexmap::IndexMap::with_capacity(station.kerning.len());
@@ -1128,6 +1132,22 @@ pub fn rename_glyphs_in_layer(
     }
 
     Ok(moved.into_iter().map(|(o, n, _)| (o, n)).collect())
+}
+
+/// Follow renamed and deleted glyphs in the ordinary (not kerning) groups a UFO
+/// keeps: the font's, and those of stations whose UFO has its own.
+fn update_ufo_groups(layer: &mut FontLayer, rename: impl Fn(&str) -> Option<SmolStr>) {
+    use babelfont::convertors::ufo::{updated_groups, KEY_GROUPS};
+    if let Some(groups) = updated_groups(layer.format_specific(), &rename) {
+        layer
+            .format_specific_mut()
+            .insert(KEY_GROUPS.into(), groups);
+    }
+    for station in layer.stations_mut() {
+        if let Some(groups) = updated_groups(&station.format_specific, &rename) {
+            station.format_specific.insert(KEY_GROUPS.into(), groups);
+        }
+    }
 }
 
 /// Rewrite a metrics key referencing a renamed glyph, preserving `=`/`==`/`|`
@@ -1383,6 +1403,10 @@ pub fn delete_glyphs_in_layer(layer: &mut FontLayer, names: &[String]) -> CoreRe
             !rem_right.contains(l.as_str()) && !rem_left.contains(r.as_str())
         });
     }
+
+    update_ufo_groups(layer, |member| {
+        (!del_set.contains(member)).then(|| member.into())
+    });
 
     // 4. Clean OpenType feature classes, features, and prefixes.
     let del_refs: HashSet<&str> = del_set.iter().map(String::as_str).collect();
@@ -1922,6 +1946,41 @@ mod tests {
     use super::*;
     use babelfont::Font;
     use std::sync::Arc;
+
+    #[test]
+    fn cw12_rename_and_delete_follow_ordinary_ufo_groups() {
+        use babelfont::convertors::ufo::KEY_GROUPS;
+        let mut font = Font::new();
+        for name in ["A", "B", "C"] {
+            font.glyphs.push(Glyph::new(name));
+        }
+        font.format_specific.insert(
+            KEY_GROUPS.into(),
+            serde_json::json!({"caps": ["A", "B"], "one": ["A"]}),
+        );
+        for id in ["shared", "own"] {
+            font.masters
+                .push(babelfont::Master::new(id, id, Default::default()));
+        }
+        font.masters[1]
+            .format_specific
+            .insert(KEY_GROUPS.into(), serde_json::json!({"caps": ["C", "A"]}));
+        let mut layer = FontLayer::from_base(Arc::new(font));
+
+        rename_glyphs_in_layer(&mut layer, &[("A".into(), "B".into()), ("B".into(), "A".into())])
+            .unwrap();
+        delete_glyphs_in_layer(&mut layer, &["B".into()]).unwrap();
+        assert_eq!(
+            layer.format_specific().get(KEY_GROUPS),
+            Some(&serde_json::json!({"caps": ["A"], "one": []}))
+        );
+        let stations = layer.stations();
+        assert!(!stations[0].format_specific.contains_key(KEY_GROUPS));
+        assert_eq!(
+            stations[1].format_specific.get(KEY_GROUPS),
+            Some(&serde_json::json!({"caps": ["C"]}))
+        );
+    }
 
     #[test]
     fn cw23_rename_glyphs_rejects_duplicate_targets() {

@@ -176,3 +176,44 @@ fn all_legacy_rooms_hydrate_edit_handover_and_compile_in_rust() {
         );
     }
 }
+
+/// A UFO's ordinary groups are an additional `format_specific` entry of the
+/// font and its stations. A room an older release wrote takes them, and hands
+/// them on; one that has none reads as before.
+#[test]
+fn legacy_rooms_take_ordinary_ufo_groups() {
+    const GROUPS: &str = "norad.groups";
+    for writer in &list_writers() {
+        let raw_docs = load_document_set(writer);
+        let doc_refs: Vec<(&str, &[u8])> = raw_docs
+            .iter()
+            .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
+            .collect();
+        let (mut room, mut font) = CloudRoomState::from_document_set(&doc_refs).unwrap();
+        assert!(!font.format_specific.contains_key(GROUPS), "{writer}");
+
+        let shared = serde_json::json!({ "capitals": ["A", "B"], "empty": [] });
+        let own = serde_json::json!({ "capitals": ["B"] });
+        font.format_specific.insert(GROUPS.into(), shared.clone());
+        font.masters[1]
+            .format_specific
+            .insert(GROUPS.into(), own.clone());
+        room.encode_push_updates(&font, &[], &[], true).unwrap();
+        room.commit_push();
+
+        let handover: Vec<(String, Vec<u8>)> = room
+            .docs
+            .iter()
+            .map(|(id, doc)| (id.clone(), encode_ydoc_state(doc)))
+            .collect();
+        let handover_refs: Vec<(&str, &[u8])> = handover
+            .iter()
+            .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
+            .collect();
+        let (_, peer) = CloudRoomState::from_document_set(&handover_refs).unwrap();
+        assert_eq!(peer.format_specific.get(GROUPS), Some(&shared), "{writer}");
+        assert!(!peer.masters[0].format_specific.contains_key(GROUPS));
+        assert_eq!(peer.masters[1].format_specific.get(GROUPS), Some(&own));
+        compile_materialized_font(peer, &CompileRequest::default()).unwrap();
+    }
+}
