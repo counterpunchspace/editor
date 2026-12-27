@@ -521,8 +521,7 @@ export function buildLinesModeGroupSeparators(
         const row = Math.floor(index / safeColumns);
         const col = index - row * safeColumns;
         if (col >= safeColumns - 1) continue;
-        const sepX =
-            Math.round(padding + col * colStep + filledWidth + gap / 2) - 0.5;
+        const sepX = padding + col * colStep + filledWidth + gap / 2;
         const rowTop = baseTop + row * rowHeight - scrollTop;
         const hasTop =
             index - safeColumns >= run.startIndex ||
@@ -547,9 +546,7 @@ export function buildLinesModeGroupSeparators(
         const row = Math.floor(index / safeColumns);
         const col = index - row * safeColumns;
         const sepY =
-            Math.round(
-                baseTop + row * rowHeight - scrollTop + tileHeight + gap / 2
-            ) - 0.5;
+            baseTop + row * rowHeight - scrollTop + tileHeight + gap / 2;
         const cellLeft = padding + col * colStep;
         const hasLeft = col > 0 && index - 1 >= run.startIndex;
         const hasRight = col < safeColumns - 1 && index + 1 <= run.endIndex;

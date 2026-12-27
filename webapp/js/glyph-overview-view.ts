@@ -1412,10 +1412,8 @@ export class GlyphOverviewView {
                             const next = occupiedCells[i + 1];
                             if (next.col !== curr.col + 1) continue;
                             const midX =
-                                Math.round(
-                                    (curr.rect.right + next.rect.left) / 2 -
-                                        rect.left
-                                ) - 0.5;
+                                (curr.rect.right + next.rect.left) / 2 -
+                                rect.left;
                             sepLines.push({
                                 x1: midX,
                                 y1: minTop + 1,

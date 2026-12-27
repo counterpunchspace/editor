@@ -39,13 +39,12 @@
     .glyph-tile.glyph-tile-in-character-group,
 .glyph-overview-container.glyph-overview-lines-mode
     .glyph-tile.glyph-tile-in-character-group {
-    --cg-top: 0px;
-    --cg-right: 0px;
-    --cg-bottom: 0px;
-    --cg-left: 0px;
-    margin: var(--cg-top) var(--cg-right) var(--cg-bottom) var(--cg-left);
-    width: calc(100% - var(--cg-left) - var(--cg-right));
-    height: calc(var(--tile-height) - var(--cg-top) - var(--cg-bottom));
+    margin: var(--cg-top, 0px) var(--cg-right, 0px) var(--cg-bottom, 0px)
+        var(--cg-left, 0px);
+    width: calc(100% - var(--cg-left, 0px) - var(--cg-right, 0px));
+    height: calc(
+        var(--tile-height) - var(--cg-top, 0px) - var(--cg-bottom, 0px)
+    );
 }
 
 .glyph-tile.glyph-tile-in-character-group.cg-edge-top {
@@ -112,13 +111,12 @@
 }
 
 .glyph-grid-cell .glyph-tile.glyph-tile-in-character-group {
-    --cg-top: 0px;
-    --cg-right: 0px;
-    --cg-bottom: 0px;
-    --cg-left: 0px;
-    margin: var(--cg-top) var(--cg-right) var(--cg-bottom) var(--cg-left);
-    width: calc(var(--tile-width) - var(--cg-left) - var(--cg-right));
-    height: calc(var(--tile-height) - var(--cg-top) - var(--cg-bottom));
+    margin: var(--cg-top, 0px) var(--cg-right, 0px) var(--cg-bottom, 0px)
+        var(--cg-left, 0px);
+    width: calc(var(--tile-width) - var(--cg-left, 0px) - var(--cg-right, 0px));
+    height: calc(
+        var(--tile-height) - var(--cg-top, 0px) - var(--cg-bottom, 0px)
+    );
 }
 
 .glyph-grid-cell.empty {
