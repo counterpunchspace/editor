@@ -2516,9 +2516,9 @@ export class TextRunEditor {
 
             this.applyCompositionSelectionHold();
 
-            console.log('Shaped glyphs:', this.shapedGlyphs);
+            console.log('Shaped glyphs:', this.shapedGlyphs.length);
             if (this.bidiRuns.length > 0) {
-                console.log('BiDi runs:', this.bidiRuns);
+                console.log('BiDi runs:', this.bidiRuns.length);
             }
 
             // Render the result (unless explicitly skipped)

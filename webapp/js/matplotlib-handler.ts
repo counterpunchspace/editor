@@ -21,6 +21,13 @@ import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
     // Track canvases we've already processed to avoid duplicates
     const processedCanvases = new WeakSet<HTMLElement>();
 
+    /** For the log: the console would keep an element itself in memory. */
+    function describeElement(element: Node): string {
+        return element instanceof HTMLCanvasElement
+            ? `CANVAS ${element.width}×${element.height}`
+            : element.nodeName;
+    }
+
     // Initialize modal elements when DOM is ready
     function initMatplotlibModal() {
         matplotlibModal = document.getElementById('matplotlib-modal');
@@ -80,7 +87,7 @@ import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
                         console.log(
                             '[MatplotlibHandler]',
                             '📊 Detected matplotlib-figure element:',
-                            node
+                            describeElement(node)
                         );
                         if (elementNode) {
                             handleMatplotlibFigure(elementNode);
@@ -110,7 +117,7 @@ import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
                             console.log(
                                 '[MatplotlibHandler]',
                                 '📊 Detected potential WebAgg plot div:',
-                                elementNode
+                                `${elementNode.children.length} children`
                             );
                             handlePotentialWebAggDiv(elementNode);
                         }
@@ -124,7 +131,7 @@ import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
                             console.log(
                                 '[MatplotlibHandler]',
                                 '📊 Found matplotlib-figure elements in subtree:',
-                                matplotlibFigures
+                                matplotlibFigures.length
                             );
                         }
                         matplotlibFigures.forEach((figure: Element) =>
@@ -162,7 +169,7 @@ import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
         console.log(
             '[MatplotlibHandler]',
             'Processing matplotlib-figure element:',
-            figureElement
+            describeElement(figureElement)
         );
         processedCanvases.add(figureElement);
 
@@ -198,8 +205,7 @@ import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
             console.log(
                 '[MatplotlibHandler]',
                 '📊 Confirmed WebAgg plot div with canvas:',
-                div,
-                canvases
+                `${canvases.length} canvases, first ${describeElement(canvases[0])}`
             );
             processedCanvases.add(div);
 
@@ -216,7 +222,7 @@ import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
             console.log(
                 '[MatplotlibHandler]',
                 '📊 Potential WebAgg plot div with multiple children:',
-                div
+                div.children.length
             );
             processedCanvases.add(div);
 
@@ -262,7 +268,7 @@ import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
             console.log(
                 '[MatplotlibHandler]',
                 '📊 Detected matplotlib WebAgg canvas in terminal:',
-                canvas
+                describeElement(canvas)
             );
             processedCanvases.add(canvas);
 
@@ -311,7 +317,7 @@ import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
                 console.log(
                     '[MatplotlibHandler]',
                     '📊 Detected matplotlib canvas with content:',
-                    canvas
+                    describeElement(canvas)
                 );
                 processedCanvases.add(canvas);
                 setTimeout(() => {

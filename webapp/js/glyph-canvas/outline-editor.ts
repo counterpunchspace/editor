@@ -10737,7 +10737,9 @@ export class OutlineEditor {
         skipRender: boolean
     ): void {
         this.updateCurrentGlyphNameFromStack(glyphName);
-        console.log('Fetched ROOT drawing data:', this.drawingData);
+        console.log(
+            `Fetched ROOT drawing data: ${this.drawingData?.id}, ${this.drawingData?.shapes?.length ?? 0} shapes`
+        );
         console.log('Current position in stack:', this.glyphStack);
         this.glyphCanvas.updatePropertyPanel();
         if (!skipRender) this.glyphCanvas.render();
@@ -26482,8 +26484,8 @@ export class OutlineEditor {
         if (!currentDrawingData) return null;
         console.log(
             '[OutlineEditor]',
-            'calculateGlyphBoundingBox: currentDrawingData.shapes=',
-            currentDrawingData.shapes,
+            'calculateGlyphBoundingBox: currentDrawingData.shapes.length=',
+            currentDrawingData.shapes?.length,
             'currentDrawingData.width=',
             currentDrawingData.width,
             'isEditingComponent=',

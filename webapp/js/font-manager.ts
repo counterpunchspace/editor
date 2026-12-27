@@ -5065,7 +5065,7 @@ class FontManager {
         if ((hasPathWrapper || hasFlatPathFields) && hasFlatComponentFields) {
             console.warn(
                 '[FontManager] Normalizing invalid hybrid shape to path payload during Rust normalization',
-                shape
+                Object.keys(shape).join(', ')
             );
         }
         const pathCandidate = hasPathWrapper ? shape.Path : shape;

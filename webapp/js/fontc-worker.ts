@@ -2499,7 +2499,9 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
             return;
         }
 
-        console.error('[Fontc Worker] Unknown message type:', data);
+        console.error(
+            `[Fontc Worker] Unknown message type: ${String(data?.type)} (id ${String(data?.id)})`
+        );
         if (data?.id !== undefined) {
             self.postMessage({
                 id: data.id,

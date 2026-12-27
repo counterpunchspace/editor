@@ -2423,7 +2423,10 @@ export class FontCompilation {
                     return;
                 }
                 checkReady = (e: MessageEvent) => {
-                    console.log('[FontCompilation]', 'Worker message:', e.data);
+                    console.log(
+                        '[FontCompilation]',
+                        `Worker message: type=${e.data.type}, ready=${e.data.ready}, error=${e.data.error}`
+                    );
                     if (e.data.ready) {
                         cleanup();
                         resolve(true);
@@ -2710,7 +2713,11 @@ export class FontCompilation {
         this._replaceFlush = null;
     }
     handleWorkerError(e: ErrorEvent) {
-        console.error('[FontCompilation]', 'Worker error:', e);
+        // Not the event itself: the console would keep it, and the worker.
+        console.error(
+            '[FontCompilation]',
+            `Worker error: ${e.message} (${e.filename}:${e.lineno})`
+        );
         if (window.term) window.term.error(`Worker error: ${e.message}`);
         const workerError = new Error(
             `Font compilation worker error: ${e.message || 'unknown error'}`

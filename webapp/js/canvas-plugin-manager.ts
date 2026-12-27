@@ -201,7 +201,7 @@ export class CanvasPluginManager {
 
             console.log(
                 `Discovered ${this.plugins.length} canvas plugin(s):`,
-                this.plugins
+                this.plugins.map((plugin) => plugin.name).join(', ')
             );
             this.loaded = true;
             this.syncEnabledPluginsToStateManager();

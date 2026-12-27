@@ -8407,7 +8407,10 @@ class FontInfoManager {
     }) {
         this.loadPluginSettingsList();
         const listContainer = document.getElementById('features-list');
-        console.log('[FontInfo] loadFeaturesList - container:', listContainer);
+        console.log(
+            '[FontInfo] loadFeaturesList - container found:',
+            Boolean(listContainer)
+        );
         if (!listContainer) return;
         this.featureDragController.clearDropIndicator();
         const font = window.currentFontModel;
