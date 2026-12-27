@@ -113,8 +113,13 @@ describe('Mega-Round 21 cloud collab audit fixes', () => {
             });
         });
 
-        const promise = adapter._runPackSlots(batches, () => 1024, run);
-        // Drain microtasks so all 6 initial attempts fail (reducing slots down to 1)
+        let settled = false;
+        const promise = adapter
+            ._runPackSlots(batches, () => 1024, run)
+            .finally(() => {
+                settled = true;
+            });
+        // Drain microtasks so the initial concurrent attempts fail (reducing slots down to 1)
         for (let i = 0; i < 15; i += 1) {
             await Promise.resolve();
         }
@@ -122,11 +127,16 @@ describe('Mega-Round 21 cloud collab audit fixes', () => {
         expect(maxActiveRetries).toBe(1);
         expect(retryDeferreds.length).toBe(1);
 
-        while (retryDeferreds.length > 0) {
-            const next = retryDeferreds.shift();
-            next();
-            for (let i = 0; i < 10; i += 1) {
-                await Promise.resolve();
+        while (!settled) {
+            while (retryDeferreds.length > 0) {
+                const next = retryDeferreds.shift();
+                next();
+                for (let i = 0; i < 10; i += 1) {
+                    await Promise.resolve();
+                }
+            }
+            if (!settled) {
+                await new Promise((r) => setTimeout(r, 10));
             }
         }
         const results = await promise;

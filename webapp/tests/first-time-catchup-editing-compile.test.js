@@ -1,4 +1,3 @@
-import { jest } from '@jest/globals';
 import * as Y from 'yjs';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
 import { firstTimeHydratedGlyphsAffectEditingSubset } from '../js/change-bridge-init';

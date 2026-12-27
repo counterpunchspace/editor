@@ -1,4 +1,3 @@
-import { jest } from '@jest/globals';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
 import {
     openRustDoc,

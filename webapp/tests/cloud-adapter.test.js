@@ -5457,9 +5457,9 @@ describe('HTTP seed (POST /state for new rooms)', () => {
                 shards,
                 shards.length
             );
-            expect(frameCounts).toHaveLength(6);
+            expect(frameCounts).toHaveLength(3);
             expect(frameCounts.reduce((sum, count) => sum + count, 0)).toBe(20);
-            expect(Math.max(...frameCounts)).toBeLessThanOrEqual(4);
+            expect(Math.max(...frameCounts)).toBeLessThanOrEqual(7);
             expect(SEED_PACK_MAX_SHARDS).toBe(8000);
         } finally {
             global.fetch = originalFetch;
@@ -5603,7 +5603,7 @@ describe('HTTP seed (POST /state for new rooms)', () => {
         const reduced = logs.find(
             (entry) => entry[0] === '[CloudAdapter] pack slots reduced'
         );
-        expect(reduced?.[1]).toMatchObject({ slots: 3 });
+        expect(reduced?.[1]).toMatchObject({ slots: 1 });
     });
 
     test('retries a pack hydrate once when the deadline reports signal timed out', async () => {

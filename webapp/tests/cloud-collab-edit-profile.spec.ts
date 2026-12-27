@@ -1,6 +1,8 @@
 import { test, expect } from './fixtures';
 import { type CDPSession, type Page } from '@playwright/test';
-import NodeWebSocket from 'ws';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import type { Duplex } from 'node:stream';
 import {
     waitForCanvasReady,
     waitForOpenSessionReady,
@@ -84,13 +86,107 @@ function sumActiveProfileMs(profile: CpuProfile | null | undefined): {
     };
 }
 
+function encodeWsTextFrame(text: string): Buffer {
+    const payload = Buffer.from(text, 'utf8');
+    const mask = crypto.randomBytes(4);
+    let header: Buffer;
+    if (payload.length < 126) {
+        header = Buffer.alloc(6);
+        header[0] = 0x81;
+        header[1] = 0x80 | payload.length;
+        mask.copy(header, 2);
+    } else if (payload.length < 65536) {
+        header = Buffer.alloc(8);
+        header[0] = 0x81;
+        header[1] = 0x80 | 126;
+        header.writeUInt16BE(payload.length, 2);
+        mask.copy(header, 4);
+    } else {
+        header = Buffer.alloc(14);
+        header[0] = 0x81;
+        header[1] = 0x80 | 127;
+        header.writeBigUInt64BE(BigInt(payload.length), 2);
+        mask.copy(header, 10);
+    }
+    const masked = Buffer.allocUnsafe(payload.length);
+    for (let i = 0; i < payload.length; i += 1) {
+        masked[i] = payload[i]! ^ mask[i & 3]!;
+    }
+    return Buffer.concat([header, masked]);
+}
+
 class WorkerdInspectorClient {
-    private ws: NodeWebSocket | null = null;
+    private socket: Duplex | null = null;
+    private recvBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    private fragChunks: Buffer[] = [];
     private nextId = 1;
     private pending = new Map<
         number,
         { resolve: (v: any) => void; reject: (e: Error) => void }
     >();
+
+    private handleData(chunk: Buffer): void {
+        this.recvBuf = Buffer.concat([this.recvBuf, chunk]);
+        while (this.recvBuf.length >= 2) {
+            const b0 = this.recvBuf[0]!;
+            const b1 = this.recvBuf[1]!;
+            const fin = (b0 & 0x80) !== 0;
+            const opcode = b0 & 0x0f;
+            const masked = (b1 & 0x80) !== 0;
+            let len = b1 & 0x7f;
+            let offset = 2;
+            if (len === 126) {
+                if (this.recvBuf.length < 4) return;
+                len = this.recvBuf.readUInt16BE(2);
+                offset = 4;
+            } else if (len === 127) {
+                if (this.recvBuf.length < 10) return;
+                len = Number(this.recvBuf.readBigUInt64BE(2));
+                offset = 10;
+            }
+            const maskLen = masked ? 4 : 0;
+            if (this.recvBuf.length < offset + maskLen + len) return;
+            const payload = this.recvBuf.subarray(
+                offset + maskLen,
+                offset + maskLen + len
+            );
+            this.recvBuf = this.recvBuf.subarray(offset + maskLen + len);
+            if (opcode === 0x8) {
+                this.close();
+                return;
+            }
+            if (opcode === 0x9 || opcode === 0xa) continue;
+            if (opcode === 0x1 || opcode === 0x0) {
+                this.fragChunks.push(Buffer.from(payload));
+                if (fin) {
+                    const text = Buffer.concat(this.fragChunks).toString(
+                        'utf8'
+                    );
+                    this.fragChunks = [];
+                    this.handleTextMessage(text);
+                }
+            }
+        }
+    }
+
+    private handleTextMessage(text: string): void {
+        try {
+            const msg = JSON.parse(text);
+            if (typeof msg.id === 'number') {
+                const p = this.pending.get(msg.id);
+                if (p) {
+                    this.pending.delete(msg.id);
+                    if (msg.error) {
+                        p.reject(new Error(msg.error.message || 'CDP error'));
+                    } else {
+                        p.resolve(msg.result);
+                    }
+                }
+            }
+        } catch {
+            // ignore non-JSON frames
+        }
+    }
 
     async connect(inspectorJsonUrl: string): Promise<boolean> {
         try {
@@ -101,50 +197,47 @@ class WorkerdInspectorClient {
             }>;
             const wsUrl = targets?.[0]?.webSocketDebuggerUrl;
             if (!wsUrl) return false;
+            const parsed = new URL(wsUrl);
             const origin = new URL(inspectorJsonUrl).origin;
+            const wsKey = crypto.randomBytes(16).toString('base64');
             await new Promise<void>((resolve, reject) => {
-                const ws = new NodeWebSocket(wsUrl, {
-                    headers: { Origin: origin }
-                });
-                this.ws = ws;
-                const timer = setTimeout(
-                    () => reject(new Error('inspector connect timeout')),
-                    5000
-                );
-                ws.once('open', () => {
-                    clearTimeout(timer);
-                    resolve();
-                });
-                ws.once('error', (err) => {
-                    clearTimeout(timer);
-                    reject(
-                        err instanceof Error
-                            ? err
-                            : new Error('inspector ws error')
-                    );
-                });
-                ws.on('message', (data) => {
-                    try {
-                        const msg = JSON.parse(String(data));
-                        if (typeof msg.id === 'number') {
-                            const p = this.pending.get(msg.id);
-                            if (p) {
-                                this.pending.delete(msg.id);
-                                if (msg.error) {
-                                    p.reject(
-                                        new Error(
-                                            msg.error.message || 'CDP error'
-                                        )
-                                    );
-                                } else {
-                                    p.resolve(msg.result);
-                                }
-                            }
-                        }
-                    } catch {
-                        // ignore non-JSON frames
+                const req = http.request({
+                    host: parsed.hostname,
+                    port: Number(parsed.port || 80),
+                    path: `${parsed.pathname}${parsed.search}`,
+                    headers: {
+                        'Connection': 'Upgrade',
+                        'Upgrade': 'websocket',
+                        'Sec-WebSocket-Version': '13',
+                        'Sec-WebSocket-Key': wsKey,
+                        'Origin': origin
                     }
                 });
+                const timer = setTimeout(() => {
+                    req.destroy();
+                    reject(new Error('inspector connect timeout'));
+                }, 5000);
+                req.once('upgrade', (_res, socket, head) => {
+                    clearTimeout(timer);
+                    this.socket = socket;
+                    socket.on('data', (d: Buffer) => this.handleData(d));
+                    if (head && head.length > 0) this.handleData(head);
+                    resolve();
+                });
+                req.once('response', (httpRes) => {
+                    clearTimeout(timer);
+                    httpRes.resume();
+                    reject(
+                        new Error(
+                            `inspector upgrade rejected (${httpRes.statusCode})`
+                        )
+                    );
+                });
+                req.once('error', (err) => {
+                    clearTimeout(timer);
+                    reject(err);
+                });
+                req.end();
             });
             await this.send('Profiler.enable');
             await this.send('Profiler.setSamplingInterval', { interval: 250 });
@@ -158,18 +251,20 @@ class WorkerdInspectorClient {
 
     private send(method: string, params: Record<string, unknown> = {}) {
         return new Promise<any>((resolve, reject) => {
-            if (!this.ws || this.ws.readyState !== NodeWebSocket.OPEN) {
+            if (!this.socket || this.socket.destroyed) {
                 reject(new Error('inspector not connected'));
                 return;
             }
             const id = this.nextId++;
             this.pending.set(id, { resolve, reject });
-            this.ws.send(JSON.stringify({ id, method, params }));
+            this.socket.write(
+                encodeWsTextFrame(JSON.stringify({ id, method, params }))
+            );
         });
     }
 
     async stopAndReadProfile(): Promise<CpuProfile | null> {
-        if (!this.ws || this.ws.readyState !== NodeWebSocket.OPEN) return null;
+        if (!this.socket || this.socket.destroyed) return null;
         try {
             const res = await this.send('Profiler.stop');
             return (res?.profile ?? null) as CpuProfile | null;
@@ -182,11 +277,13 @@ class WorkerdInspectorClient {
 
     close(): void {
         try {
-            this.ws?.close();
+            this.socket?.destroy();
         } catch {
             // ignore
         }
-        this.ws = null;
+        this.socket = null;
+        this.recvBuf = Buffer.alloc(0);
+        this.fragChunks = [];
         this.pending.clear();
     }
 }
