@@ -9871,9 +9871,13 @@ class GlyphCanvas {
             inp.value = val !== null ? String(Math.round(val * 100) / 100) : '';
             inp.placeholder = val === null ? '—' : '';
             inp.disabled = disabled;
+            let committedText = inp.value;
             const commit = (): void => {
+                // The text is rounded, and empty when the values differ.
+                if (inp.value === committedText) return;
                 const n = Number(inp.value);
                 if (!Number.isFinite(n) || n <= 0) return;
+                committedText = inp.value;
                 onCommit(n);
             };
             inp.addEventListener('change', () => {
@@ -9885,6 +9889,7 @@ class GlyphCanvas {
                     commit();
                     this.canvas?.focus();
                 } else if (e.key === 'Escape') {
+                    inp.value = committedText;
                     this.canvas?.focus();
                 }
             });
@@ -10272,10 +10277,16 @@ class GlyphCanvas {
             inp.inputMode = 'decimal';
             inp.className = 'glyph-path-stroke-input';
             inp.dataset.propertyField = field;
-            inp.value = val === null ? '' : String(Math.round(val * 10) / 10);
+            inp.value =
+                val === null ? '' : String(Math.round(val * 1000) / 1000);
             inp.placeholder = placeholder;
             inp.title = title;
+            let committedText = inp.value;
             const commit = () => {
+                // The text is rounded, and empty when the values differ, so
+                // write only what the user typed.
+                if (inp.value === committedText) return;
+                committedText = inp.value;
                 const trimmed = inp.value.trim();
                 if (!trimmed) {
                     onCommit(null);
@@ -10298,6 +10309,8 @@ class GlyphCanvas {
                     this.canvas?.focus();
                 } else if (ev.key === 'Escape') {
                     ev.preventDefault();
+                    // Removing the focused input blurs it.
+                    inp.value = committedText;
                     this.updatePropertyPanel();
                     this.canvas?.focus();
                 } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
@@ -10308,6 +10321,7 @@ class GlyphCanvas {
                     if (min !== null) next = Math.max(min, next);
                     if (max !== null) next = Math.min(max, next);
                     inp.value = String(next);
+                    committedText = inp.value;
                     onCommit(next);
                 }
             });
