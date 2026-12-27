@@ -278,12 +278,11 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
             await waitForBridgeReady(pageM);
             await installJsonCanonicalizer(pageM);
 
-            const saved = await saveCurrentFontToCloud(
+            const assetId = await saveCurrentFontToCloud(
                 pageM,
                 `EditProfile-${runId}`
             );
-            expect(saved.assetId).toBeTruthy();
-            const assetId = saved.assetId!;
+            expect(assetId).toBeTruthy();
             await waitForCloudLiveIdle(pageM);
 
             const cloudUrl = editorHrefWithTestMode(
