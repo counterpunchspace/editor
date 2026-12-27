@@ -48,6 +48,10 @@ Calling `font.save("OtherPath.ufo")` performs a full save to the new path. If a 
 
 Every changed file is complete on disk before it replaces the old one, so a save that fails leaves your source as it was.
 
+### Formats that need a path
+
+Writing back to `.ttf`, `.otf`, `.sfd` or `.vfj` would lose data such as hinting, so `font.save()` without a path raises a `ValueError` for a font opened from one of them. Pass a path instead: `font.save("MyFont.babelfont")`.
+
 ## Speculative O(1) branching
 
 Every `Font` supports cheap copy-on-write branching with `font.copy()`. A copy shares unchanged data with the parent in Rust memory and stores only your edits:

@@ -105,12 +105,34 @@ def test_cw14_drawings_without_ids_are_visible(tmp_path):
     assert all(len(glyph.drawings) > 0 for glyph in opened.glyphs)
 
 
+def test_cw15_a_format_that_loses_data_needs_a_path(tmp_path):
+    binary = Font.open(EXAMPLES / "ManufacturedKink.babelfont", automatics=False).compile()
+    for name, content in {
+        "Font.ttf": binary,
+        "Font.sfd": (EXAMPLES / "Mikhak-Thin.sfd").read_bytes(),
+    }.items():
+        path = tmp_path / name
+        path.write_bytes(content)
+        font = Font.open(path, automatics=False)
+        try:
+            font.save()
+        except ValueError as error:
+            assert "path" in str(error)
+        else:
+            raise AssertionError(f"{name} was overwritten")
+        assert path.read_bytes() == content
+        font.save(tmp_path / "Copy.babelfont")
+        assert (tmp_path / "Copy.babelfont").exists()
+        font.save(path)
+
+
 if __name__ == "__main__":
     tests = [
         test_cw11_a_ufo_keeps_what_was_not_edited,
         test_cw11_a_designspace_keeps_what_was_not_edited,
         test_cw11_glyphspackage_keeps_foreign_files,
         test_cw14_drawings_without_ids_are_visible,
+        test_cw15_a_format_that_loses_data_needs_a_path,
     ]
     failed = 0
     for fn in tests:

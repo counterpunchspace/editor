@@ -70,6 +70,14 @@ fn normalize_imported_drawings_font(font: &mut Font) {
     }
 }
 
+/// Whether writing the font back to the file it was opened from keeps what is
+/// in there. Compiled fonts, FontForge and FontLab files hold more than the
+/// model does.
+fn can_save_in_place(source: &FsPath) -> bool {
+    let extension = source.extension().unwrap_or_default().to_ascii_lowercase();
+    PackageFormat::from_path(source).is_some() || extension == "babelfont" || extension == "glyphs"
+}
+
 #[cfg(feature = "ydoc")]
 fn dirty_report_cloud_inputs(report: &DirtyReport) -> (Vec<String>, Vec<String>, bool) {
     let dirty_glyphs: Vec<String> = report
@@ -467,6 +475,13 @@ impl SessionArena {
                     let source = source.ok_or_else(|| {
                         CoreError::Io("No target path specified and font has no source_path".into())
                     })?;
+                    if !can_save_in_place(source) {
+                        return Err(CoreError::InvalidArgument(format!(
+                            "Saving {} in place would lose data that Counterpunch doesn’t keep, \
+                             such as hinting. Pass a path to save to.",
+                            source.display()
+                        )));
+                    }
                     source.to_path_buf()
                 }
             };

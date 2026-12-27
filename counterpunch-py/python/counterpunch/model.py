@@ -2094,7 +2094,11 @@ class Font(_ModelBase):
             pass
 
     def save(self, path: str | FsPath | None = None) -> dict[str, Any] | None:
-        """Save the font (in-place sparse save when `path` is omitted)."""
+        """Save the font (in-place sparse save when `path` is omitted).
+
+        A font opened from a compiled font, `.sfd` or `.vfj` needs a `path`,
+        because writing it back would lose data.
+        """
         from counterpunch import _core
 
         raw = _core.save_font(self._handle, str(path) if path is not None else None)
