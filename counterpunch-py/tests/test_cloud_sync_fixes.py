@@ -1732,6 +1732,20 @@ def test_ct_c1_hydrate_all_shards_coalesces_initial_structural_pack() -> None:
         "glyph:g2",
     ]
 
+    # CT-39: a room without a font-deps shard is told apart from one that was not asked.
+    def fetch_without_deps(shard_ids: list[str], **_kw):
+        return [(sid, b"x") for sid in shard_ids if sid != "font-deps"]
+
+    with (
+        patch.object(session, "acquire_room_token"),
+        patch.object(session, "fetch_shard_updates", side_effect=fetch_without_deps),
+        patch(
+            "counterpunch.cloud._core.discover_cloud_core_shards",
+            return_value=json.dumps({"layout_shard_ids": [], "glyph_shard_ids": []}),
+        ),
+    ):
+        assert session.hydrate_all_shards() == [("font-core", b"x"), ("font-deps", b"")]
+
     # Case 2: additional buckets beyond :0 -> follow-up structural call fetches only the extras.
     calls.clear()
     with (

@@ -305,6 +305,12 @@ impl SessionArena {
                 }
             }
         }
+        // CT-39: Their component and metrics key references live in `font-deps`.
+        if (!report.modified_glyphs.is_empty() || !report.deleted_glyphs.is_empty())
+            && state.docs.contains_key("font-deps")
+        {
+            shards.insert("font-deps".to_string());
+        }
         for sid in state.pending_push_shard_ids() {
             shards.insert(sid);
         }
@@ -2253,7 +2259,14 @@ impl SessionArena {
         renames: &[(String, String)],
     ) -> CoreResult<Vec<(SmolStr, SmolStr)>> {
         let slot = self.slot_mut_writable(handle, "rename_glyphs")?;
-        rename_glyphs_in_layer(&mut slot.layer, renames)
+        let renamed = rename_glyphs_in_layer(&mut slot.layer, renames)?;
+        // CT-39: A renamed glyph keeps its id, so `font-deps` rows that point
+        // at it stay valid.
+        #[cfg(feature = "ydoc")]
+        if let Some(state) = slot.cloud_state.as_mut() {
+            state.rename_glyph_shards(&renamed);
+        }
+        Ok(renamed)
     }
 
     pub fn delete_glyphs(&mut self, handle: FontHandle, names: &[String]) -> CoreResult<usize> {
@@ -3327,6 +3340,57 @@ mod cpk1_protocol_tests {
 mod cloud_pull_merge_tests {
     use super::*;
     use yrs::{Any, ArrayPrelim, Doc, Map as YMapTrait, ReadTxn, Transact, WriteTxn};
+
+    #[test]
+    fn ct39_renamed_glyphs_keep_their_shards_and_font_deps_rows() {
+        let glyph = |name: &str, shapes: serde_json::Value| {
+            serde_json::json!({
+                "name": name, "category": "Base", "codepoints": [], "exported": true,
+                "layers": [{
+                    "id": "m1", "width": 500, "shapes": shapes,
+                    "master": { "type": "DefaultForMaster", "master": "m1" }
+                }]
+            })
+        };
+        let font: Font = serde_json::from_value(serde_json::json!({
+            "upm": 1000, "version": [1, 0], "date": "2026-01-01T00:00:00Z",
+            "axes": [], "instances": [], "names": {},
+            "masters": [{ "id": "m1", "name": { "dflt": "R" }, "location": {},
+                "metrics": {}, "kerning": {}, "guides": [] }],
+            "features": { "classes": {}, "prefixes": {}, "features": [] },
+            "glyphs": [
+                glyph("A", serde_json::json!([])),
+                glyph("B", serde_json::json!([{ "id": "c", "reference": "A" }])),
+                glyph("C", serde_json::json!([]))
+            ]
+        }))
+        .unwrap();
+        let (_, shards) = crate::ydoc::CloudRoomState::seed_from_font(&font, None).unwrap();
+        let refs: Vec<(&str, &[u8])> =
+            shards.iter().map(|(id, bytes)| (id.as_str(), bytes.as_slice())).collect();
+        let mut arena = SessionArena::new();
+        let h = arena.open_cloud_document_set(&refs, false).unwrap();
+        let shard = |arena: &SessionArena, name: &str| {
+            let state = arena.slot(h).unwrap().cloud_state.as_ref().unwrap();
+            state.shard_id_for_glyph(name)
+        };
+        let (a, c) = (shard(&arena, "A"), shard(&arena, "C"));
+
+        // `A` and `C` swap names, then `C` (once `A`) gets a new one.
+        let pair = |old: &str, new: &str| (old.to_string(), new.to_string());
+        arena.rename_glyphs(h, &[pair("A", "C"), pair("C", "A")]).unwrap();
+        arena.rename_glyphs(h, &[pair("C", "D")]).unwrap();
+        assert_eq!((shard(&arena, "D"), shard(&arena, "A"), shard(&arena, "C")), (a, c, None));
+
+        let updates = arena.export_cloud_push_updates(h).unwrap();
+        assert!(!updates.iter().any(|(id, _)| id == "font-deps"));
+        arena.commit_cloud_push(h).unwrap();
+        let mut reopened: Vec<(&str, &[u8])> = refs;
+        reopened.extend(updates.iter().map(|(id, bytes)| (id.as_str(), bytes.as_slice())));
+        let (_, back) = crate::ydoc::CloudRoomState::from_document_set(&reopened).unwrap();
+        let names: Vec<&str> = back.glyphs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["D", "B", "A"]);
+    }
 
     #[test]
     fn cw33_pull_while_dirty_preserves_remote_sibling_edit_and_push() {

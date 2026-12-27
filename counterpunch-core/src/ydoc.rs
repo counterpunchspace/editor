@@ -255,13 +255,11 @@ pub struct CloudRoomState {
 
 impl CloudRoomState {
     /// Hydrate a `CloudRoomState` and `babelfont::Font` from a set of
-    /// `(shard_id, yjs_v1_update_bytes)` pairs.
+    /// `(shard_id, yjs_v1_update_bytes)` pairs. Pass empty bytes for a shard
+    /// that was asked for and that the room doesn’t have.
     pub fn from_document_set(documents: &[(&str, &[u8])]) -> CoreResult<(Self, Font)> {
         let mut grouped: HashMap<&str, Vec<&[u8]>> = HashMap::new();
         for &(doc_id, bytes) in documents {
-            if doc_id == "font-deps" {
-                continue;
-            }
             grouped.entry(doc_id).or_default().push(bytes);
         }
 
@@ -545,7 +543,7 @@ impl CloudRoomState {
             }
 
             shards.push(("font-deps".to_string(), encode_ydoc_state(&deps_doc)));
-            drop(deps_doc);
+            docs.insert("font-deps".to_string(), deps_doc);
 
             // 5. Build & encode features doc (kept in same shard order as `seed_from_font_json`).
             {
@@ -1022,10 +1020,14 @@ impl CloudRoomState {
     pub fn apply_remote_updates(&mut self, updates: &[(&str, &[u8])]) -> CoreResult<Font> {
         let old_layout = self.room_layout.clone();
         for &(doc_id, bytes) in updates {
-            if doc_id == "font-deps" || bytes.is_empty() {
+            if bytes.is_empty() && doc_id.starts_with("glyph:") {
                 continue;
             }
             let doc = self.docs.entry(doc_id.to_string()).or_insert_with(Doc::new);
+            // Asked for, and the room has no such document.
+            if bytes.is_empty() {
+                continue;
+            }
             let local_client_id = doc.client_id();
             let remote_ds = {
                 let mut txn = doc.transact_mut();
@@ -1542,6 +1544,13 @@ impl CloudRoomState {
             }
         }
 
+        let id_by_name: HashMap<String, String> = if catalog_glyphs.is_empty() {
+            HashMap::new()
+        } else {
+            self.glyph_ids_by_name()
+        };
+        self.sync_font_deps(font, &catalog_glyphs, &removed_shard_ids, &id_by_name)?;
+
         // CT-26: Reconcile catalog metadata for added & modified glyphs (even when `touched_core` is false).
         if let Some(layout) = self.room_layout.clone() {
             for (gid, gname) in &catalog_glyphs {
@@ -1551,17 +1560,14 @@ impl CloudRoomState {
                 let cdoc_id = layout.catalog_doc_id(gid);
                 self.mutate_shard_tracked(cdoc_id, true, |txn| {
                     let cmap = txn.get_or_insert_map("catalog");
-                    sync_catalog_entry_into_ymap(txn, &cmap, gid, glyph);
-                    Ok(())
+                    sync_catalog_entry_into_ymap(txn, &cmap, gid, glyph, &id_by_name)
                 })?;
             }
             for gid in &removed_shard_ids {
                 let cdoc_id = layout.catalog_doc_id(gid);
                 self.mutate_shard_tracked(cdoc_id, true, |txn| {
                     let cmap = txn.get_or_insert_map("catalog");
-                    let entry = get_or_insert_child_map(txn, &cmap, gid);
-                    set_if_changed_any(txn, &entry, "deleted", Any::Bool(true));
-                    Ok(())
+                    tombstone_catalog_entry(txn, &cmap, gid)
                 })?;
             }
         } else if !touched_core && !catalog_glyphs.is_empty() {
@@ -1570,7 +1576,13 @@ impl CloudRoomState {
                     if let Some(Value::YMap(cat_map)) = font_map.get(txn, "glyphCatalog") {
                         for (gid, gname) in &catalog_glyphs {
                             if let Some(glyph) = font.glyphs.get(gname.as_str()) {
-                                sync_catalog_entry_into_ymap(txn, &cat_map, gid, glyph);
+                                sync_catalog_entry_into_ymap(
+                                    txn,
+                                    &cat_map,
+                                    gid,
+                                    glyph,
+                                    &id_by_name,
+                                )?;
                             }
                         }
                     }
@@ -1656,6 +1668,7 @@ impl CloudRoomState {
                     is_layout2,
                     font,
                     &catalog_glyphs,
+                    &id_by_name,
                     &removed_shard_ids,
                     removed_glyphs,
                 )
@@ -1663,6 +1676,147 @@ impl CloudRoomState {
         }
 
         Ok(())
+    }
+
+    /// Let renamed glyphs keep their documents. Handles swaps.
+    pub fn rename_glyph_shards(&mut self, renames: &[(smol_str::SmolStr, smol_str::SmolStr)]) {
+        let moved: Vec<_> = renames
+            .iter()
+            .filter_map(|(old, new)| {
+                let shard = self.glyph_name_to_shard.remove(old.as_str())?;
+                Some((old, new, shard))
+            })
+            .collect();
+        for (old, new, shard) in moved {
+            // The name of a glyph deleted here and not pushed yet still stands
+            // for that glyph’s document, which the renamed glyph then takes over.
+            let taken = self.glyph_name_to_shard.contains_key(new.as_str());
+            let name = if taken { old } else { new };
+            self.glyph_name_to_shard.insert(name.to_string(), shard);
+        }
+    }
+
+    fn glyph_ids_by_name(&self) -> HashMap<String, String> {
+        self.glyph_name_to_shard
+            .iter()
+            .filter_map(|(name, shard)| {
+                Some((name.clone(), shard.strip_prefix("glyph:")?.to_string()))
+            })
+            .collect()
+    }
+
+    /// CT-39: Keep the `font-deps` rows of the staged glyphs as
+    /// `syncFontDepsFromFontJson` does in the browser. Does nothing while the
+    /// document is not loaded: a second `edges` map would replace the room’s.
+    fn sync_font_deps(
+        &mut self,
+        font: &Font,
+        staged: &[(String, String)],
+        removed_ids: &[String],
+        id_by_name: &HashMap<String, String>,
+    ) -> CoreResult<()> {
+        if staged.is_empty() && removed_ids.is_empty() {
+            return Ok(());
+        }
+        let Some(deps_doc) = self.docs.get("font-deps") else {
+            return Ok(());
+        };
+        let is_empty = {
+            let txn = deps_doc.transact();
+            txn.get_map("deps").map_or(true, |deps| deps.len(&txn) == 0)
+        };
+        let all;
+        let (sources, id_by_name) = if is_empty && self.holds_every_live_glyph() {
+            all = self.glyph_ids_by_name();
+            (all.iter().map(|(name, id)| (id, name)).collect(), &all)
+        } else {
+            (
+                staged
+                    .iter()
+                    .map(|(id, name)| (id, name))
+                    .collect::<Vec<_>>(),
+                id_by_name,
+            )
+        };
+        let rows: Vec<(&String, Vec<(String, &'static str)>, String)> = sources
+            .into_iter()
+            .filter_map(|(id, name)| {
+                let glyph = font.glyphs.get(name.as_str())?;
+                let (_, edges) = collect_typed_glyph_dep_edges(glyph, id, id_by_name);
+                Some((id, edges, self.glyph_revision(id)))
+            })
+            .collect();
+        self.mutate_shard_tracked("font-deps".to_string(), false, |txn| {
+            let deps = txn.get_or_insert_map("deps");
+            let edges_map = get_or_insert_child_map(txn, &deps, "edges");
+            let revisions = get_or_insert_child_map(txn, &deps, "sourceRevision");
+            for (id, edges, revision) in &rows {
+                let stored = edges_map.get(txn, id).map(|row| yval_to_json(txn, row));
+                let next: JsonMap<String, JsonValue> = edges
+                    .iter()
+                    .map(|(to, kind)| (to.clone(), (*kind).into()))
+                    .collect();
+                if stored.unwrap_or_else(|| serde_json::json!({})) != JsonValue::Object(next) {
+                    if edges.is_empty() {
+                        edges_map.remove(txn, id);
+                    } else {
+                        let row = get_or_insert_child_map(txn, &edges_map, id);
+                        retain_ymap_keys(txn, &row, |to| edges.iter().any(|(id, _)| id == to));
+                        for (to, kind) in edges {
+                            set_if_changed_any(txn, &row, to, Any::String((*kind).into()));
+                        }
+                    }
+                } else if revisions.get(txn, id).is_some() {
+                    continue;
+                }
+                set_if_changed_any(txn, &revisions, id, Any::String(revision.as_str().into()));
+            }
+            for id in removed_ids {
+                for map in [&edges_map, &revisions] {
+                    if map.get(txn, id).is_some() {
+                        map.remove(txn, id);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn holds_every_live_glyph(&self) -> bool {
+        self.docs.iter().all(|(doc_id, doc)| {
+            let txn = doc.transact();
+            let catalog = if doc_id.starts_with("catalog:") {
+                txn.get_map("catalog")
+            } else if doc_id == "font-core" && self.room_layout.is_none() {
+                match txn
+                    .get_map("font")
+                    .and_then(|font| font.get(&txn, "glyphCatalog"))
+                {
+                    Some(Value::YMap(catalog)) => Some(catalog),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            catalog.map_or(true, |catalog| {
+                catalog.iter(&txn).all(|(id, entry)| {
+                    !is_catalog_entry_live(&txn, entry)
+                        || self.docs.contains_key(&format!("glyph:{id}"))
+                })
+            })
+        })
+    }
+
+    /// The revision a browser stamped on a glyph document, or `"0"`.
+    fn glyph_revision(&self, glyph_id: &str) -> String {
+        self.docs
+            .get(&format!("glyph:{glyph_id}"))
+            .and_then(|doc| {
+                let txn = doc.transact();
+                ymap_string_field(&txn, &txn.get_map("sync")?, "revision")
+            })
+            .unwrap_or_else(|| "0".to_string())
     }
 
     /// CW-240: Snapshot `doc_id` before running `f` inside a mutable transaction
@@ -4419,6 +4573,7 @@ fn sync_core_font_into_ymap(
     is_layout2: bool,
     font: &Font,
     catalog_glyphs: &[(String, String)],
+    id_by_name: &HashMap<String, String>,
     removed_shard_ids: &[String],
     removed_names: &[String],
 ) -> CoreResult<()> {
@@ -4529,12 +4684,11 @@ fn sync_core_font_into_ymap(
         if let Some(Value::YMap(cat_map)) = font_map.get(txn, "glyphCatalog") {
             for (gid, gname) in catalog_glyphs {
                 if let Some(glyph) = font.glyphs.get(gname.as_str()) {
-                    sync_catalog_entry_into_ymap(txn, &cat_map, gid, glyph);
+                    sync_catalog_entry_into_ymap(txn, &cat_map, gid, glyph, id_by_name)?;
                 }
             }
             for gid in removed_shard_ids {
-                let entry = get_or_insert_child_map(txn, &cat_map, gid);
-                set_if_changed_any(txn, &entry, "deleted", Any::Bool(true));
+                tombstone_catalog_entry(txn, &cat_map, gid)?;
             }
         }
     }
@@ -4563,46 +4717,114 @@ fn diff_yarray_strings(
     let _ = crate::ydoc_write::diff_json_array(txn, &arr, &next_vals);
 }
 
+/// Write one catalog entry as `patchCloudOwnedGlyphs` does in the browser.
 fn sync_catalog_entry_into_ymap(
     txn: &mut TransactionMut<'_>,
     catalog_map: &MapRef,
     gid: &str,
     glyph: &babelfont::Glyph,
-) {
-    let existed = matches!(catalog_map.get(txn, gid), Some(Value::YMap(_)));
-    let entry = get_or_insert_child_map(txn, catalog_map, gid);
-    set_if_changed_any(txn, &entry, "glyphId", Any::String(gid.into()));
-    set_if_changed_any(txn, &entry, "name", Any::String(glyph.name.as_str().into()));
-    let codepoints_json = JsonValue::Array(
-        glyph
-            .codepoints
-            .iter()
-            .map(|&cp| JsonValue::from(cp))
-            .collect(),
-    );
-    set_if_changed_ytype(txn, &entry, "codepoints", &codepoints_json);
-    set_if_changed_any(txn, &entry, "exported", Any::Bool(glyph.exported));
-    // Write `deleted: false` for newly created entries (or if un-tombstoning),
-    // avoiding gratuitous writes over absent `deleted` on existing entries so
-    // concurrent remote tombstones (`deleted: true`) never lose an LWW tiebreak.
-    if !existed
-        || matches!(
-            entry.get(txn, "deleted"),
-            Some(Value::Any(Any::Bool(true)))
-        )
-    {
-        set_if_changed_any(txn, &entry, "deleted", Any::Bool(false));
-    }
-    match glyph.production_name.as_deref() {
-        Some(prod) => {
-            set_if_changed_any(txn, &entry, "productionName", Any::String(prod.into()));
+    id_by_name: &HashMap<String, String>,
+) -> CoreResult<()> {
+    fn codepoint_set(stored: &JsonValue) -> std::collections::BTreeSet<u64> {
+        match stored {
+            JsonValue::Object(members) => {
+                let on = members.iter().filter(|(_, on)| on.as_bool() != Some(false));
+                on.filter_map(|(key, _)| key.parse().ok()).collect()
+            }
+            JsonValue::Array(list) => list.iter().filter_map(JsonValue::as_u64).collect(),
+            _ => Default::default(),
         }
-        None => {
-            if entry.get(txn, "productionName").is_some() {
-                entry.remove(txn, "productionName");
+    }
+    let (component_ids, _) = collect_typed_glyph_dep_edges(glyph, gid, id_by_name);
+    let fresh = build_typed_glyph_catalog_entry_json(glyph, gid, component_ids);
+    let stored = match catalog_map.get(txn, gid) {
+        Some(Value::YMap(entry)) => ymap_to_json(txn, &entry),
+        _ => {
+            return ydoc_write::set_json_map_entry(txn, catalog_map, gid, &fresh)
+                .map_err(CoreError::Hydration);
+        }
+    };
+    // An entry that stores no `deleted` keeps doing so: writing `false` could
+    // win over another window’s concurrent delete.
+    let mut next = stored.as_object().cloned().unwrap_or_default();
+    for key in [
+        "glyphId",
+        "name",
+        "codepoints",
+        "productionName",
+        "exported",
+        "componentIds",
+    ] {
+        match fresh.get(key) {
+            Some(codepoints)
+                if key == "codepoints"
+                    && codepoint_set(codepoints) == codepoint_set(&stored[key]) => {}
+            Some(value) => {
+                next.insert(key.to_string(), value.clone());
+            }
+            None if stored[key].is_null() => {}
+            None => {
+                next.remove(key);
             }
         }
     }
+    if stored["deleted"] == true {
+        next.insert("deleted".to_string(), false.into());
+        next.insert("generation".to_string(), next_generation(&stored));
+    }
+    write_catalog_entry(txn, catalog_map, gid, &stored, next)
+}
+
+fn next_generation(entry: &JsonValue) -> JsonValue {
+    JsonValue::from(entry["generation"].as_u64().unwrap_or(0) + 1)
+}
+
+/// Mark a glyph deleted as `tombstoneCatalogEntry` does in the browser.
+fn tombstone_catalog_entry(
+    txn: &mut TransactionMut<'_>,
+    catalog_map: &MapRef,
+    gid: &str,
+) -> CoreResult<()> {
+    let stored = catalog_map
+        .get(txn, gid)
+        .map(|entry| yval_to_json(txn, entry));
+    let stored = stored.unwrap_or_default();
+    if stored["deleted"] == true {
+        return Ok(());
+    }
+    let mut next = JsonMap::new();
+    for (key, default) in [
+        ("glyphId", Some(gid)),
+        ("name", Some("")),
+        ("productionName", None),
+        ("latestGlyphRevision", Some("0")),
+    ] {
+        if let Some(value) = stored[key].as_str().or(default) {
+            next.insert(key.to_string(), value.into());
+        }
+    }
+    next.insert("codepoints".to_string(), serde_json::json!([]));
+    next.insert("exported".to_string(), false.into());
+    next.insert("deleted".to_string(), true.into());
+    next.insert("generation".to_string(), next_generation(&stored));
+    write_catalog_entry(txn, catalog_map, gid, &stored, next)
+}
+
+fn write_catalog_entry(
+    txn: &mut TransactionMut<'_>,
+    catalog_map: &MapRef,
+    gid: &str,
+    stored: &JsonValue,
+    next: JsonMap<String, JsonValue>,
+) -> CoreResult<()> {
+    if stored.as_object() == Some(&next) {
+        return Ok(());
+    }
+    match catalog_map.get(txn, gid) {
+        Some(Value::YMap(entry)) => ydoc_path::replace_ymap_contents(txn, &entry, &next),
+        _ => ydoc_write::set_json_map_entry(txn, catalog_map, gid, &JsonValue::Object(next)),
+    }
+    .map_err(CoreError::Hydration)
 }
 
 fn get_or_insert_child_map(txn: &mut TransactionMut<'_>, parent: &MapRef, key: &str) -> MapRef {
@@ -6194,7 +6416,10 @@ mod stage4b_tests {
         assert!(updates3.iter().any(|(id, _)| id == &cdoc_id));
 
         let e3 = read_entry(&state);
-        assert_eq!(e3["codepoints"], serde_json::json!([65, 913]));
+        assert_eq!(
+            e3["codepoints"],
+            serde_json::json!({ "65": true, "913": true })
+        );
         assert_eq!(e3["exported"], false);
         assert_eq!(e3["deleted"], false);
         assert!(e3.get("productionName").is_none());
@@ -7634,6 +7859,192 @@ mod stage4b_tests {
         assert_eq!(root_json(&state, "font-core", "font"), before);
         let ids: Vec<&str> = updates.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["kerning:0"]);
+    }
+
+    /// A composite of `component` that also takes its left sidebearing from it.
+    fn composite(name: &str, component: &str, codepoint: u32) -> babelfont::Glyph {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "category": "Base", "codepoints": [codepoint], "exported": true,
+            "layers": [{
+                "id": "m1", "width": 500, "master": { "type": "DefaultForMaster", "master": "m1" },
+                "shapes": [{ "id": "c1", "reference": component }],
+                "format_specific": { "metric_left": format!("={component}") }
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn glyph_id(state: &CloudRoomState, name: &str) -> String {
+        let shard = state.shard_id_for_glyph(name).unwrap();
+        shard.strip_prefix("glyph:").unwrap().to_string()
+    }
+
+    /// The expected values are what `syncCloudOwnedProjection` and
+    /// `syncFontDepsFromFontJson` write for the same edits.
+    #[test]
+    fn ct39_glyph_edits_write_font_deps_and_catalog_like_the_browser() {
+        let (mut state, _) = two_glyph_room();
+        let (a, b) = (glyph_id(&state, "A"), glyph_id(&state, "B"));
+        let mut font = state.hydrate_font().unwrap();
+
+        // Add.
+        font.glyphs.push(composite("Z", "A", 90));
+        state
+            .encode_push_updates(&font, &["Z".to_string()], &[], false)
+            .unwrap();
+        let z = glyph_id(&state, "Z");
+        assert_eq!(
+            root_json(&state, "font-deps", "deps"),
+            serde_json::json!({
+                "edges": { &b: { &a: "component" }, &z: { &a: "both" } },
+                "sourceRevision": { &a: "0", &b: "0", &z: "0" }
+            })
+        );
+        assert_eq!(
+            root_json(&state, "catalog:0", "catalog")[&z],
+            serde_json::json!({
+                "glyphId": z, "name": "Z", "codepoints": [90], "componentIds": [&a],
+                "latestGlyphRevision": "0", "exported": true, "deleted": false, "generation": 0
+            })
+        );
+        state.commit_push();
+
+        // An outline edit changes neither.
+        font.glyphs.get_mut("B").unwrap().layers[0].width = 511.0;
+        let updates = state
+            .encode_push_updates(&font, &["B".to_string()], &[], false)
+            .unwrap();
+        let ids: Vec<&str> = updates.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, [format!("glyph:{b}")]);
+
+        // Change the component, drop the metrics key, and change the codepoints.
+        *font.glyphs.get_mut("Z").unwrap() = composite("Z", "B", 91);
+        font.glyphs.get_mut("Z").unwrap().layers[0].format_specific = Default::default();
+        font.glyphs
+            .get_mut("B")
+            .unwrap()
+            .layers
+            .iter_mut()
+            .for_each(|l| l.shapes.clear());
+        let dirty = ["B".to_string(), "Z".to_string()];
+        state
+            .encode_push_updates(&font, &dirty, &[], false)
+            .unwrap();
+        assert_eq!(
+            root_json(&state, "font-deps", "deps"),
+            serde_json::json!({
+                "edges": { &z: { &b: "component" } },
+                "sourceRevision": { &a: "0", &b: "0", &z: "0" }
+            })
+        );
+        let catalog = root_json(&state, "catalog:0", "catalog");
+        assert!(catalog[&b].get("componentIds").is_none());
+        assert_eq!(
+            catalog[&z],
+            serde_json::json!({
+                "glyphId": z, "name": "Z", "codepoints": { "91": true }, "componentIds": [&b],
+                "latestGlyphRevision": "0", "exported": true, "deleted": false, "generation": 0
+            })
+        );
+
+        // Delete.
+        font.glyphs.0.retain(|g| g.name.as_str() != "Z");
+        state
+            .encode_push_updates(&font, &[], &["Z".to_string()], true)
+            .unwrap();
+        assert_eq!(
+            root_json(&state, "font-deps", "deps"),
+            serde_json::json!({ "edges": {}, "sourceRevision": { &a: "0", &b: "0" } })
+        );
+        assert_eq!(
+            root_json(&state, "catalog:0", "catalog")[&z],
+            serde_json::json!({
+                "glyphId": z, "name": "Z", "codepoints": {}, "latestGlyphRevision": "0",
+                "exported": false, "deleted": true, "generation": 1
+            })
+        );
+    }
+
+    #[test]
+    fn ct39_a_room_without_font_deps_gets_the_complete_index() {
+        let (state, shards) = two_glyph_room();
+        let (a, b) = (glyph_id(&state, "A"), glyph_id(&state, "B"));
+        let with = |deps: Option<&'static [u8]>| {
+            let mut refs: Vec<(&str, &[u8])> = shards
+                .iter()
+                .filter(|(id, _)| id != "font-deps")
+                .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
+                .collect();
+            refs.extend(deps.map(|bytes| ("font-deps", bytes)));
+            CloudRoomState::from_document_set(&refs).unwrap()
+        };
+
+        // Asked for, and the room has none.
+        let (mut state, mut font) = with(Some(b""));
+        font.glyphs.get_mut("A").unwrap().layers[0].width = 511.0;
+        let updates = state
+            .encode_push_updates(&font, &["A".to_string()], &[], false)
+            .unwrap();
+        assert!(updates.iter().any(|(id, _)| id == "font-deps"));
+        assert_eq!(
+            root_json(&state, "font-deps", "deps"),
+            serde_json::json!({
+                "edges": { &b: { &a: "component" } },
+                "sourceRevision": { &a: "0", &b: "0" }
+            })
+        );
+
+        // Never asked for: writing would replace the room’s index.
+        let (mut state, mut font) = with(None);
+        font.glyphs.push(composite("Z", "A", 90));
+        let updates = state
+            .encode_push_updates(&font, &["Z".to_string()], &[], false)
+            .unwrap();
+        assert!(!updates.iter().any(|(id, _)| id == "font-deps"));
+    }
+
+    #[test]
+    fn ct39_two_peers_writing_the_same_font_deps_row_converge() {
+        let (state, _) = two_glyph_room();
+        let (a, b) = (glyph_id(&state, "A"), glyph_id(&state, "B"));
+        let (mut one, mut font_one) = reopen(&state);
+        let (mut two, mut font_two) = reopen(&state);
+        let retarget = |font: &mut Font, metrics_key: &str| {
+            for drawing in &mut font.glyphs.get_mut("A").unwrap().layers {
+                let key = JsonValue::from(metrics_key);
+                drawing.format_specific.insert("metric_left".into(), key);
+            }
+        };
+        retarget(&mut font_one, "=B");
+        retarget(&mut font_two, "=B");
+        for drawing in &mut font_two.glyphs.get_mut("B").unwrap().layers {
+            drawing.shapes.clear();
+        }
+        let ours = one
+            .encode_push_updates(&font_one, &["A".to_string()], &[], false)
+            .unwrap();
+        let dirty = ["A".to_string(), "B".to_string()];
+        let theirs = two
+            .encode_push_updates(&font_two, &dirty, &[], false)
+            .unwrap();
+        fn refs(updates: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
+            updates
+                .iter()
+                .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
+                .collect()
+        }
+        one.apply_remote_updates(&refs(&theirs)).unwrap();
+        two.apply_remote_updates(&refs(&ours)).unwrap();
+        let expected = serde_json::json!({
+            "edges": { &a: { &b: "metrics-key" } },
+            "sourceRevision": { &a: "0", &b: "0" }
+        });
+        assert_eq!(root_json(&one, "font-deps", "deps"), expected);
+        assert_eq!(root_json(&two, "font-deps", "deps"), expected);
+        assert_eq!(
+            root_json(&one, "catalog:0", "catalog"),
+            root_json(&two, "catalog:0", "catalog")
+        );
     }
 
     #[test]

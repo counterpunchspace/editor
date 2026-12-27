@@ -664,8 +664,11 @@ class CloudSession:
         all_updates.extend(
             (sid, raw)
             for sid, raw in initial_updates
-            if sid == "font-core" or sid in layout_id_set
+            if sid in ("font-core", "font-deps") or sid in layout_id_set
         )
+        if not any(sid == "font-deps" for sid, _ in all_updates):
+            # Empty bytes tell the core that this room has none yet.
+            all_updates.append(("font-deps", b""))
 
         remaining_layout_ids = [sid for sid in layout_ids if sid not in prefetched_set]
         if remaining_layout_ids:
