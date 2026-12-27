@@ -262,5 +262,35 @@ function decodePackedShape(packed) {
                 closeRustDoc(docHandle);
             }
         });
+
+        test('CT-18: deleteGlyphs removes deleted glyph from RustDoc glyphOrder', () => {
+            const {
+                openRustDoc,
+                createRustDocRootView,
+                closeRustDoc
+            } = require('../js/rust-doc-store');
+            const { Font } = require('../js/babelfont-model');
+
+            const raw = JSON.parse(makeMinimalFontJson());
+            raw.glyphOrder = ['.notdef', 'A'];
+            const docHandle = openRustDoc(JSON.stringify(raw));
+            try {
+                const proxy = createRustDocRootView(docHandle);
+                const font = new Font(proxy);
+                font.addGlyph('fuzz.compact_sparse', 'Base');
+                expect(JSON.parse(font.toJSONString()).glyphOrder).toEqual([
+                    '.notdef',
+                    'A',
+                    'fuzz.compact_sparse'
+                ]);
+                font.deleteGlyphs(['fuzz.compact_sparse']);
+                expect(JSON.parse(font.toJSONString()).glyphOrder).toEqual([
+                    '.notdef',
+                    'A'
+                ]);
+            } finally {
+                closeRustDoc(docHandle);
+            }
+        });
     }
 );

@@ -1188,5 +1188,46 @@ describe('PatchSyncEngine arrival-order permutation matrix (Layout 2 & Catch-Up 
             expect(font.removeGlyph('c')).toBe(true);
             expect(JSON.parse(font.toJSONString()).glyphOrder).toEqual(['a']);
         });
+
+        test('_orderedGlyphNamesFromYDoc does not resurrect a deleted glyph whose live shard is empty before catalog tombstone lands', () => {
+            const initialFont = makeFontJson([
+                makeGlyph('g0', 'id-g0', [0x41], 500),
+                makeGlyph('g1', 'id-g1', [0x42], 600)
+            ]);
+            const { engine, cleanup } = makeLayout2Engine(
+                'ct18-deleted-shard-order',
+                initialFont
+            );
+            try {
+                // Delete g1's shard and remove g1 from font-core glyphOrder,
+                // while leaving glyphCatalog['id-g1'] non-tombstoned (simulating
+                // the window before the async catalog:* tombstone lands).
+                commitSourceOps(engine, [
+                    {
+                        op: 'remove',
+                        path: ['glyphs', 'g1'],
+                        oldValue: initialFont.glyphs[1],
+                        compileChangeSource: 'delete-glyph'
+                    },
+                    {
+                        op: 'set',
+                        path: ['glyphOrder'],
+                        oldValue: ['g0', 'g1'],
+                        newValue: ['g0'],
+                        compileChangeSource: 'delete-glyph'
+                    }
+                ]);
+                const projected = engine._projectLogicalTopLevelFromYDoc({
+                    keys: [],
+                    includeGlyphOrder: true
+                });
+                expect(projected.orderedGlyphNames).toEqual(['g0']);
+                expect(
+                    engine._docView().glyphCatalog?.['id-g1']?.deleted
+                ).not.toBe(true);
+            } finally {
+                cleanup();
+            }
+        });
     });
 });

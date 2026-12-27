@@ -7053,6 +7053,14 @@ export class PatchSyncEngine {
             this._queueOrCommitOperations(operations, 'Update cloud catalog');
         fontRecord[CORE_GLYPH_CATALOG_KEY] = owned.glyphCatalog;
         fontRecord[CORE_CODEPOINT_INDEX_KEY] = owned.codepointIndex;
+        if (this._shouldMaterializeGlyphOrder(fontRecord)) {
+            const orderedNames = this._orderedGlyphNamesFromYDoc(
+                owned.glyphCatalog
+            );
+            if (!isDeepEqual(fontRecord.glyphOrder, orderedNames)) {
+                fontRecord.glyphOrder = [...orderedNames];
+            }
+        }
         if (CLOUD_PLUGIN_OWNED_KEY in existingFormat) {
             const nextFormat = { ...existingFormat };
             delete nextFormat[CLOUD_PLUGIN_OWNED_KEY];
@@ -15775,6 +15783,15 @@ export class PatchSyncEngine {
                         !entry ||
                         entry.deleted === true ||
                         dropGlyphIds?.has(glyphId)
+                    )
+                        continue;
+                    // A resident shard whose `glyph` map is already cleared has
+                    // been deleted even if its separate `catalog:*` tombstone
+                    // packet is still in flight.
+                    const residentShard = this._glyphShards.get(glyphId);
+                    if (
+                        residentShard?.kind === 'live' &&
+                        residentShard.doc.getMap('glyph').size === 0
                     )
                         continue;
                     // When a rename's `glyphOrder` packet lands before its
