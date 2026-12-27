@@ -1570,6 +1570,46 @@ function expandComponentReferences(
         }
     }
 }
+/**
+ * The canvas may hold anchors and guides with only a name and a position.
+ * Those get back the id and app-specific data of the stored entry they stand
+ * for: the one at the same place in a list of the same length, or else the
+ * only one of that name.
+ */
+function withStoredIdentity<T extends { name?: string | null }>(
+    entries: T[],
+    stored: T[] | undefined
+): T[] {
+    type Identified = T & { id?: string; format_specific?: unknown };
+    if (!stored?.length || entries.every((entry) => (entry as Identified).id))
+        return entries;
+    const storedEntries = Array.from(stored) as Identified[];
+    const taken = new Set(entries.map((entry) => (entry as Identified).id));
+    return entries.map((entry, index) => {
+        const { id, format_specific } = entry as Identified;
+        if (id) return entry;
+        const sameName = storedEntries.filter(
+            (candidate) => (candidate.name ?? '') === (entry.name ?? '')
+        );
+        const inPlace = storedEntries[index];
+        const match =
+            storedEntries.length === entries.length &&
+            sameName.includes(inPlace)
+                ? inPlace
+                : sameName.length === 1
+                  ? sameName[0]
+                  : undefined;
+        if (!match?.id || taken.has(match.id)) return entry;
+        taken.add(match.id);
+        return {
+            ...entry,
+            id: match.id,
+            ...((format_specific ?? match.format_specific) !== undefined && {
+                format_specific: format_specific ?? match.format_specific
+            })
+        };
+    });
+}
 
 class FontManager {
     fontDisplay: HTMLElement | null;
@@ -6542,7 +6582,10 @@ class FontManager {
             (drawingData.anchors.length > 0 ||
                 Array.isArray(originalDrawing?.anchors) ||
                 authoritativeOptionalDrawingFields.has('anchors'))
-                ? drawingData.anchors.map((anchor) => {
+                ? withStoredIdentity(
+                      drawingData.anchors,
+                      originalDrawing?.anchors
+                  ).map((anchor) => {
                       const { format_specific, ...persistedAnchor } = anchor;
                       return {
                           ...persistedAnchor,
@@ -6560,7 +6603,10 @@ class FontManager {
             (drawingData.guides.length > 0 ||
                 Array.isArray(originalDrawing?.guides) ||
                 authoritativeOptionalDrawingFields.has('guides'))
-                ? drawingData.guides.map((guide) => {
+                ? withStoredIdentity(
+                      drawingData.guides,
+                      originalDrawing?.guides
+                  ).map((guide) => {
                       const { format_specific, ...persistedGuide } = guide;
                       return {
                           ...persistedGuide,

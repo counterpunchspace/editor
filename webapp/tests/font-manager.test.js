@@ -350,6 +350,79 @@ describe('FontManager saveDrawingData', () => {
         ]);
     });
 
+    test('CT-70: a canvas copy without ids keeps the identity of stored anchors and guides', async () => {
+        const glyph = fontManager.currentFont.babelfontData.glyphs.find(
+            (entry) => entry.name === 'a'
+        );
+        const drawing = glyph.layers.find(
+            (entry) => entry.id === '1FA54028-AD2E-4209-AA7B-72DF2DF16264'
+        );
+        drawing.anchors = [
+            { id: 'a-top', name: 'top', x: 1, y: 2 },
+            {
+                id: 'a-bottom',
+                name: 'bottom',
+                x: 3,
+                y: 4,
+                format_specific: { locked: true }
+            }
+        ];
+        drawing.guides = [
+            { id: 'g-1', pos: { x: 0, y: 10, angle: 0 } },
+            { id: 'g-2', pos: { x: 0, y: 20, angle: 0 } }
+        ];
+        const stored = () =>
+            fontManager.currentFont.babelfontData.glyphs
+                .find((entry) => entry.name === 'a')
+                .layers.find((entry) => entry.id === drawing.id);
+        const save = (anchors, guides) =>
+            fontManager.saveDrawingData(
+                'a',
+                drawing.id,
+                { ...cloneJson(stored()), anchors, guides },
+                'keyboard-sidebearing'
+            );
+
+        await save(
+            [
+                { name: 'top', x: 5, y: 2 },
+                { name: 'bottom', x: 3, y: 4 }
+            ],
+            [
+                { pos: { x: 0, y: 10, angle: 0 } },
+                { pos: { x: 0, y: 25, angle: 0 } }
+            ]
+        );
+        expect(cloneJson(stored().anchors)).toEqual([
+            { id: 'a-top', name: 'top', x: 5, y: 2 },
+            expect.objectContaining({
+                id: 'a-bottom',
+                format_specific: { locked: true }
+            })
+        ]);
+        expect(cloneJson(stored().guides).map(({ id }) => id)).toEqual([
+            'g-1',
+            'g-2'
+        ]);
+
+        // One deleted, one new: only the one that stayed has an identity.
+        await save(
+            [
+                { name: 'new', x: 0, y: 0 },
+                { name: 'ogonek', x: 0, y: 0 },
+                { name: 'bottom', x: 3, y: 4 }
+            ],
+            []
+        );
+        expect(
+            cloneJson(stored().anchors).map(({ id, name }) => [name, id])
+        ).toEqual([
+            ['new', undefined],
+            ['ogonek', undefined],
+            ['bottom', 'a-bottom']
+        ]);
+    });
+
     test('preserves brace layer location metadata when saving edited outlines', async () => {
         const glyph = fontManager.currentFont.babelfontData.glyphs.find(
             (entry) => entry.name === 'a'
