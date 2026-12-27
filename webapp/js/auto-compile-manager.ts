@@ -344,6 +344,17 @@ async function forceTrigger(): Promise<void> {
     await triggerCompilation();
 }
 
+/**
+ * Clear a stale `failed-latched` state when an external caller (such as cloud
+ * visible rebaseline) runs `fontManager.recompileEditingFont()` directly and
+ * succeeds (CT-19).
+ */
+function notifyCompileSucceeded(): void {
+    if (state.kind === 'failed-latched') {
+        transitionTo({ kind: 'idle' });
+    }
+}
+
 // Export API
 window.autoCompileManager = {
     checkAndSchedule,
@@ -351,6 +362,7 @@ window.autoCompileManager = {
     setStartupBlocked,
     testDirtyCheck,
     forceTrigger,
+    notifyCompileSucceeded,
     getStatus: () => ({
         isEnabled: enabled,
         isCompiling: state.kind === 'compiling',

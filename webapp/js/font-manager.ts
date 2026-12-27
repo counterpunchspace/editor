@@ -6095,6 +6095,7 @@ class FontManager {
         } else {
             // No changes occurred during compilation, safe to clear compile flag
             this.currentFont.needsRecompile = false;
+            window.autoCompileManager?.notifyCompileSucceeded?.();
             return false; // No recompilation needed
         }
     }

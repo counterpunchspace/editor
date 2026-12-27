@@ -260,6 +260,7 @@ declare global {
             setStartupBlocked: (blocked: boolean) => void;
             testDirtyCheck: () => void;
             forceTrigger: () => void;
+            notifyCompileSucceeded?: () => void;
             getStatus: () => {
                 isEnabled: boolean;
                 isCompiling: boolean;
