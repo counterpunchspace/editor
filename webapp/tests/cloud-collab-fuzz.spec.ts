@@ -31498,6 +31498,17 @@ test.describe('cloud collaboration fuzz', () => {
                                                 ) === true
                                             );
                                         }
+                                        if (
+                                            typeof b?._hasAppliedGlyphRevision ===
+                                            'function'
+                                        ) {
+                                            return (
+                                                b._hasAppliedGlyphRevision(
+                                                    glyphId,
+                                                    expectedRev
+                                                ) === true
+                                            );
+                                        }
                                         const seen =
                                             b?.fontMap
                                                 ?.get?.('glyphRevisions')
