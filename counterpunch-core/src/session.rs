@@ -453,42 +453,48 @@ impl SessionArena {
         handle: FontHandle,
         target_path: Option<&FsPath>,
     ) -> CoreResult<Option<SparseSavePlan>> {
-        let (dest, is_in_place, dirty, font) = {
+        let (dest, base, dirty, font) = {
             let slot = self.slot(handle)?;
-            let is_in_place = target_path.is_none();
-            if is_in_place && slot.options.read_only {
-                return Err(CoreError::ReadOnly(
-                    "Cannot save a read-only font in place".into(),
-                ));
-            }
+            let source = slot.options.source_path.as_deref();
             let dest = match target_path {
-                Some(p) => p.to_path_buf(),
-                None => slot.options.source_path.clone().ok_or_else(|| {
-                    CoreError::Io("No target path specified and font has no source_path".into())
-                })?,
+                Some(path) => path.to_path_buf(),
+                None if slot.options.read_only => {
+                    return Err(CoreError::ReadOnly(
+                        "Cannot save a read-only font in place".into(),
+                    ));
+                }
+                None => {
+                    let source = source.ok_or_else(|| {
+                        CoreError::Io("No target path specified and font has no source_path".into())
+                    })?;
+                    source.to_path_buf()
+                }
             };
+            let is_in_place = target_path.is_none()
+                || source.is_some_and(|source| {
+                    matches!((source.canonicalize(), dest.canonicalize()), (Ok(a), Ok(b)) if a == b)
+                });
             let dirty = slot.layer.dirty_report();
             let mut font = slot.layer.materialize_font(None);
             crate::metrics::bake_drawing_offsets_in_font(&mut font);
-            (dest, is_in_place, dirty, font)
+            let base = is_in_place.then(|| {
+                let mut base = slot.layer.root_shared().materialize_full();
+                crate::metrics::bake_drawing_offsets_in_font(&mut base);
+                base
+            });
+            (dest, base, dirty, font)
         };
+        let is_in_place = base.is_some();
 
-        let plan = if is_in_place && dest.is_dir() && PackageFormat::from_path(&dest).is_some() {
-            Some(save_package_sparse_in_place(&font, &dirty, &dest)?)
-        } else if dest
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("babelfont"))
-        {
-            let json = serde_json::to_string_pretty(&font)
-                .map_err(|e| CoreError::Serialization(e.to_string()))?;
-            std::fs::write(&dest, json)
-                .map_err(|e| CoreError::Io(format!("Failed to write {}: {e}", dest.display())))?;
-            None
-        } else {
-            font.save(&dest)
-                .map_err(|e| CoreError::Io(format!("Failed to save {}: {e:?}", dest.display())))?;
-            None
+        let plan = match (PackageFormat::from_path(&dest), &base) {
+            (Some(_), Some(base)) => Some(save_package_sparse_in_place(
+                &font, base, &dirty, &dest,
+            )?),
+            _ => {
+                font.save(&dest)
+                    .map_err(|e| CoreError::Io(format!("Failed to save {}: {e}", dest.display())))?;
+                None
+            }
         };
 
         if is_in_place {
@@ -3522,8 +3528,6 @@ use crate::layer::DirtyReport;
 use babelfont::Font;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
 /// Package format family supported for sparse in-place saves.
@@ -3632,102 +3636,27 @@ pub fn plan_sparse_package_save(dirty: &DirtyReport, format: PackageFormat) -> S
     plan
 }
 
-/// Perform a sparse in-place package save onto `target_dir` (an existing `.ufo` or
-/// `.glyphspackage` directory) by staging via `babelfont::Font::save` and syncing
-/// **only** files whose content changed or were deleted—guaranteeing 100% format
-/// fidelity while leaving every untouched `.glif` / `.glyph` file's bytes and
-/// mtime completely undisturbed.
+/// Save `font` in place over the package it was opened from, where `base` is
+/// the font as it was opened. Only files that the edits change are written or
+/// deleted; every other one keeps its bytes and mtime.
 pub fn save_package_sparse_in_place(
     font: &Font,
+    base: &Font,
     dirty: &DirtyReport,
-    target_dir: &Path,
+    target: &Path,
 ) -> CoreResult<SparseSavePlan> {
-    let format = PackageFormat::from_path(target_dir).ok_or_else(|| {
+    let format = PackageFormat::from_path(target).ok_or_else(|| {
         CoreError::Io(format!(
             "Not a supported package format: {}",
-            target_dir.display()
+            target.display()
         ))
     })?;
     let plan = plan_sparse_package_save(dirty, format);
-    if plan.is_empty() {
-        return Ok(plan);
+    if !plan.is_empty() {
+        babelfont::convertors::folder_source::save(font, Some(base), target)
+            .map_err(|e| CoreError::Io(format!("Failed to save {}: {e}", target.display())))?;
     }
-
-    let parent = target_dir.parent().unwrap_or_else(|| Path::new("."));
-    let ext = target_dir
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ufo");
-    let stage_name = format!(".cp-sparse-stage-{}.{}", uuid::Uuid::new_v4(), ext);
-    let stage_dir = parent.join(stage_name);
-
-    let save_res = font
-        .save(&stage_dir)
-        .map_err(|e| CoreError::Io(format!("Failed to stage package save: {e:?}")));
-    if let Err(err) = save_res {
-        let _ = fs::remove_dir_all(&stage_dir);
-        return Err(err);
-    }
-
-    let sync_res = sync_changed_files_only(&stage_dir, target_dir);
-    let _ = fs::remove_dir_all(&stage_dir);
-    sync_res?;
     Ok(plan)
-}
-
-/// Recursively sync `src_dir` -> `dst_dir`, writing a file ONLY if it does not
-/// exist or its byte contents differ, and removing files present in `dst_dir`
-/// that no longer exist in `src_dir`. Untouched files keep their exact mtime!
-fn sync_changed_files_only(src_dir: &Path, dst_dir: &Path) -> CoreResult<()> {
-    fs::create_dir_all(dst_dir)
-        .map_err(|e| CoreError::Io(format!("create_dir_all {}: {e}", dst_dir.display())))?;
-
-    let mut src_names = HashSet::new();
-    for entry in fs::read_dir(src_dir)
-        .map_err(|e| CoreError::Io(format!("read_dir {}: {e}", src_dir.display())))?
-    {
-        let entry = entry.map_err(|e| CoreError::Io(e.to_string()))?;
-        let name = entry.file_name();
-        src_names.insert(name.clone());
-        let src_path = entry.path();
-        let dst_path = dst_dir.join(&name);
-
-        if src_path.is_dir() {
-            sync_changed_files_only(&src_path, &dst_path)?;
-        } else {
-            let new_bytes = fs::read(&src_path)
-                .map_err(|e| CoreError::Io(format!("read {}: {e}", src_path.display())))?;
-            let unchanged = fs::read(&dst_path)
-                .map(|old| old == new_bytes)
-                .unwrap_or(false);
-            if !unchanged {
-                fs::write(&dst_path, &new_bytes)
-                    .map_err(|e| CoreError::Io(format!("write {}: {e}", dst_path.display())))?;
-            }
-        }
-    }
-
-    // Remove deleted files/directories
-    for entry in fs::read_dir(dst_dir)
-        .map_err(|e| CoreError::Io(format!("read_dir {}: {e}", dst_dir.display())))?
-    {
-        let entry = entry.map_err(|e| CoreError::Io(e.to_string()))?;
-        let name = entry.file_name();
-        if !src_names.contains(&name) {
-            let dst_path = entry.path();
-            if dst_path.is_dir() {
-                fs::remove_dir_all(&dst_path).map_err(|e| {
-                    CoreError::Io(format!("remove_dir_all {}: {e}", dst_path.display()))
-                })?;
-            } else {
-                fs::remove_file(&dst_path).map_err(|e| {
-                    CoreError::Io(format!("remove_file {}: {e}", dst_path.display()))
-                })?;
-            }
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

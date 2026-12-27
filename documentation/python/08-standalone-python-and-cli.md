@@ -42,9 +42,11 @@ Supported local formats: `.babelfont`, `.glyphs`, `.glyphspackage`, `.ufo`, `.de
 
 ### Sparse package saves
 
-Calling `font.save()` without a path performs an **in-place sparse save** for package formats (`.ufo`, `.designspace`, `.glyphspackage`). Only modified or deleted glyph and metadata files are written—untouched `.glif`/`.glyph` files keep their exact bytes and modification timestamps, keeping version control diffs clean and GUI reloads fast.
+Calling `font.save()` without a path performs an **in-place sparse save** for package formats (`.ufo`, `.designspace`, `.glyphspackage`). Only modified or deleted glyph and metadata files are written—untouched `.glif`/`.glyph` files keep their exact bytes and modification timestamps, keeping version control diffs clean and GUI reloads fast. Files that Counterpunch doesn’t use, such as a UFO’s `data/` and `images/` folders, always stay.
 
-Calling `font.save("OtherPath.ufo")` performs a full save to the new path.
+Calling `font.save("OtherPath.ufo")` performs a full save to the new path. If a source is already there, it’s replaced, but files in it that Counterpunch doesn’t use stay too.
+
+Every changed file is complete on disk before it replaces the old one, so a save that fails leaves your source as it was.
 
 ## Speculative O(1) branching
 
