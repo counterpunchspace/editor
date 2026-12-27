@@ -826,25 +826,26 @@ def _apply_edit(
             groups[dst_group] = [dst_glyph]
             font.first_kern_groups = groups
 
-            # Determine the effective right-side key if `promote_right` already
-            # belongs to a second-side kerning group from earlier random steps.
-            # Match Rust `collect_kern_group_keys` (strip leading '@', sort).
+            # Determine the effective right-side keys if `redundant_right` or
+            # `promote_right` already belong to second-side kerning groups from
+            # earlier random steps. Match Rust `collect_kern_group_keys`.
             second_groups = dict(font.second_kern_groups)
-            matching_second_groups = sorted(
-                (
-                    f"@{str(gname).lstrip('@')}",
-                    [str(m) for m in (members or [])],
+            def _resolve_second_key(glyph_name: str):
+                matches = sorted(
+                    (
+                        f"@{str(gname).lstrip('@')}",
+                        [str(m) for m in (members or [])],
+                    )
+                    for gname, members in second_groups.items()
+                    if glyph_name in (members or [])
                 )
-                for gname, members in second_groups.items()
-                if promote_right in (members or [])
+                return (matches[0][0], matches[0][1]) if matches else (glyph_name, [])
+
+            redundant_right_key, redundant_right_members = _resolve_second_key(
+                redundant_right
             )
-            promoted_right_key = (
-                matching_second_groups[0][0]
-                if matching_second_groups
-                else promote_right
-            )
-            promote_right_members = (
-                matching_second_groups[0][1] if matching_second_groups else []
+            promoted_right_key, promote_right_members = _resolve_second_key(
+                promote_right
             )
 
             # Clear any pre-existing pairs on our probe keys so cleanup is deterministic.
@@ -853,6 +854,8 @@ def _apply_edit(
                 dict.fromkeys(
                     [
                         redundant_right,
+                        redundant_right_key,
+                        *redundant_right_members,
                         promote_right,
                         promoted_right_key,
                         *promote_right_members,
@@ -864,10 +867,10 @@ def _apply_edit(
                     if (lp, rp) in st.kerning:
                         del st.kerning[(lp, rp)]
 
-            st.kerning[(f"@{src_group}", redundant_right)] = group_val
+            st.kerning[(f"@{src_group}", redundant_right_key)] = group_val
             rename_res = font.renameKerningGroup("first", src_group, renamed_group)
             merge_res = font.mergeKerningGroups("first", renamed_group, dst_group)
-            # Add a redundant exception matching @dst_group:redundant_right and a
+            # Add a redundant exception matching @dst_group:redundant_right_key and a
             # promotable direct pair dst_glyph:promote_right -> @dst_group:promoted_right_key.
             st.kerning[(src_glyph, redundant_right)] = group_val
             st.kerning[(dst_glyph, promote_right)] = promote_val
@@ -885,7 +888,7 @@ def _apply_edit(
                 "merge": merge_res,
                 "cleanup": cleanup_res,
                 "finalGroup": dst_group,
-                "groupPair": f"@{dst_group}:{redundant_right}",
+                "groupPair": f"@{dst_group}:{redundant_right_key}",
                 "promotedPair": f"@{dst_group}:{promoted_right_key}",
                 "kernAfterProbe": kern_after_probe,
                 "secondGroups": second_groups,

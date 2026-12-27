@@ -12583,6 +12583,7 @@ test.describe('cloud collaboration fuzz', () => {
                                   promotedCount?: number;
                                   removedRedundantCount?: number;
                               };
+                              groupPair?: string;
                               promotedPair?: string;
                               kernAfterProbe?: Record<string, number>;
                               secondGroups?: Record<string, string[]>;
@@ -12657,7 +12658,9 @@ test.describe('cloud collaboration fuzz', () => {
                         'Phase 2f-py (4+6/7, FH-1): merged intermediate kerning group removed'
                     ).toBeUndefined();
                     expect(
-                        snapshot.kerning?.M1?.['@fuzz_py_mg_dst:idotless'],
+                        snapshot.kerning?.M1?.[
+                            mgDetail?.groupPair ?? '@fuzz_py_mg_dst:idotless'
+                        ],
                         'Phase 2f-py (4+6/7, FH-1): renamed+merged group pair synced'
                     ).toBe(-35);
                     expect(
