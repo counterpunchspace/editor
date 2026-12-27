@@ -131,6 +131,9 @@ Release underlying native/session resources.
 #### `save(path: str | FsPath | None = None) -> dict[str, Any] | None`
 Save the font (in-place sparse save when `path` is omitted).
 
+A font opened from a compiled font, `.sfd` or `.vfj` needs a `path`,
+because writing it back would lose data.
+
 #### `toJSONString() -> str`
 Serialize the font to a Babelfont JSON string.
 
