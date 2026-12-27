@@ -102,3 +102,40 @@ describe('saving to GitHub explains why it can’t', () => {
         );
     });
 });
+
+test('PM-16: a commit goes on when the branch already lost a file', async () => {
+    await clear();
+    const plugin = await pluginWithPendingSave();
+    const adapter = plugin.getAdapter();
+    adapter.resolvePath = async (path) => ({
+        spec: { owner: 'o', repo: 'r' },
+        pathRef: null,
+        relative: path.replace('/o/r/', '')
+    });
+    await adapter.deleteItem('/o/r/gone.glyph', false);
+    const trees = [];
+    global.fetch = jest.fn(async (url, init = {}) => {
+        const method = init.method ?? 'GET';
+        const body = init.body ? JSON.parse(init.body) : null;
+        if (method === 'POST' && url === `${API}/git/trees`) {
+            trees.push(body.tree.map((entry) => entry.path));
+            return trees.length === 1
+                ? json({ message: 'GitRPC::BadObjectState' }, 422)
+                : json({ sha: 'tree2' });
+        }
+        if (url.startsWith(`${API}/git/trees/`))
+            return json({ sha: 'tree1', tree: [], truncated: false });
+        if (method === 'POST' && url === `${API}/git/commits`)
+            return json({ sha: 'commit2' });
+        if (url.startsWith(`${API}/git/commits/`))
+            return json({ sha: 'commit1', tree: { sha: 'tree1' } });
+        return json({ object: { sha: 'commit1' }, commit: { sha: 'commit1' } });
+    });
+    const result = await adapter.commit({ owner: 'o', repo: 'r' }, 'Save', {
+        target: { owner: 'o', repo: 'r', branch: 'work' }
+    });
+    delete global.fetch;
+    expect(result.commitSha).toBe('commit2');
+    expect(trees).toEqual([['Fustat.glyphs', 'gone.glyph'], ['Fustat.glyphs']]);
+    expect(adapter.pendingTargets()).toEqual([]);
+});

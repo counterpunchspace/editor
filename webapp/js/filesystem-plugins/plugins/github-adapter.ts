@@ -147,6 +147,10 @@ function isGitHubApiError(error: unknown): error is GitHubApiError {
     return error instanceof GitHubApiError;
 }
 
+function isDeletion(entry: GitHubTreeWriteEntry): boolean {
+    return 'sha' in entry && entry.sha === null;
+}
+
 function repositoryKey(spec: GitHubRepositorySpec): string {
     return `${spec.owner}/${spec.repo}`.toLowerCase();
 }
@@ -906,7 +910,30 @@ export class GitHubAdapter implements FileSystemAdapter {
         let chunkBytes = 0;
         const flushChunk = async () => {
             if (chunk.length === 0) return;
-            baseTree = await targetClient.createTree(baseTree, chunk);
+            try {
+                baseTree = await targetClient.createTree(baseTree, chunk);
+            } catch (error: unknown) {
+                // GitHub refuses to delete a file the branch doesn't have.
+                // It is gone already, so go on without that deletion.
+                if (
+                    !isGitHubApiError(error) ||
+                    error.status !== 422 ||
+                    !chunk.some(isDeletion)
+                )
+                    throw error;
+                const tree = await targetClient.getTree(baseTree);
+                const present = new Set(tree.entries.map(({ path }) => path));
+                const possible = chunk.filter(
+                    (entry) => !isDeletion(entry) || present.has(entry.path)
+                );
+                if (tree.truncated || possible.length === chunk.length)
+                    throw error;
+                if (possible.length > 0)
+                    baseTree = await targetClient.createTree(
+                        baseTree,
+                        possible
+                    );
+            }
             chunk = [];
             chunkBytes = 0;
         };

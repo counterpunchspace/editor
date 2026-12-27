@@ -27,6 +27,11 @@ export interface FileSystemAdapter {
     fileExists(path: string): Promise<boolean>;
     checkPermission?(): Promise<PermissionState>;
     requestPermission?(): Promise<PermissionState>;
+    /**
+     * Only in adapters that stage writes until the plugin's `afterSave`
+     * commits them: drop what is staged.
+     */
+    discardPending?(): void;
 }
 
 // OPFS Adapter for memory-based file system

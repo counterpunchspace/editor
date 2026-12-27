@@ -511,6 +511,14 @@ export async function serializeFolderSourceEntries(
     return result;
 }
 
+/** Whether the browser or the OPFS worker says a file does not exist. */
+function isFileNotFoundError(error: unknown): boolean {
+    return (
+        (error instanceof Error || error instanceof DOMException) &&
+        (error.name === 'NotFoundError' || error.name === 'ENOENT')
+    );
+}
+
 /** The file's bytes, or null when it no longer exists or is a directory. */
 async function readSourceFileOrNull(
     sourcePlugin: FilesystemPlugin,
@@ -1285,28 +1293,53 @@ export class OpenedFont {
         const changed = Object.entries(entries.files).filter(
             ([path, text]) => !state.isUnchanged(path, text)
         );
-        await mapPool(
-            changed,
-            FOLDER_WRITE_CONCURRENCY,
-            async ([relativePath, text]) => {
-                const path = joinSourcePath(root, relativePath);
-                markManagedFileInternalWrite(pluginId, path);
-                await adapter.writeFile(path, text);
+        // What is done is remembered file by file, so that a save that stops
+        // half way can be repeated. Staged writes are done once committed.
+        const staged = typeof adapter.discardPending === 'function';
+        try {
+            await mapPool(
+                changed,
+                FOLDER_WRITE_CONCURRENCY,
+                async ([relativePath, text]) => {
+                    const path = joinSourcePath(root, relativePath);
+                    markManagedFileInternalWrite(pluginId, path);
+                    try {
+                        await adapter.writeFile(path, text);
+                    } catch (error) {
+                        cancelManagedFileInternalWrite(pluginId, path);
+                        throw error;
+                    }
+                    if (!staged) state.record(relativePath, text);
+                }
+            );
+            for (const relativePath of stale) {
+                try {
+                    await adapter.deleteItem(
+                        joinSourcePath(root, relativePath),
+                        false
+                    );
+                } catch (error) {
+                    if (!isFileNotFoundError(error)) throw error;
+                }
+                if (!staged) state.forget(relativePath);
             }
-        );
-        for (const relativePath of stale)
-            await adapter.deleteItem(joinSourcePath(root, relativePath), false);
+            await this.sourcePlugin.afterSave({
+                fontName: this.name,
+                glyphs: plan.full ? null : plan.glyphs,
+                fontLevel: plan.full || plan.fontLevel
+            });
+        } catch (error) {
+            adapter.discardPending?.();
+            throw error;
+        }
+        if (staged) {
+            for (const [relativePath, text] of changed)
+                state.record(relativePath, text);
+            for (const relativePath of stale) state.forget(relativePath);
+        }
         console.log(
             `Saved ${this.path}: ${changed.length} file(s) written, ${stale.length} removed`
         );
-        await this.sourcePlugin.afterSave({
-            fontName: this.name,
-            glyphs: plan.full ? null : plan.glyphs,
-            fontLevel: plan.full || plan.fontLevel
-        });
-        for (const [relativePath, text] of changed)
-            state.record(relativePath, text);
-        for (const relativePath of stale) state.forget(relativePath);
     }
     /** The font as JSON for a folder save, with outlines only for `glyphs`. */
     private folderSourceJson(

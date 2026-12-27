@@ -1025,4 +1025,61 @@ describe('saves that meet other changes', () => {
             compile.mockRestore();
         }
     });
+
+    test('PM-16: a failed deletion does not block the next saves', async () => {
+        const { font, files, root, plugin } = await openPackage();
+        for (const name of ['zz1', 'zz2']) {
+            font.folderSource.record(`glyphs/${name}.glyph`, 'x');
+            files.set(`${root}/glyphs/${name}.glyph`, new Uint8Array([1]));
+        }
+        let fail = true;
+        plugin.getAdapter().deleteItem = async (file) => {
+            if (!files.has(file))
+                throw new DOMException('gone', 'NotFoundError');
+            if (file.endsWith('zz2.glyph') && fail) throw new Error('busy');
+            files.delete(file);
+        };
+        font.folderSaveTracker.requireFullSave();
+        font.markDirty();
+        await expect(font.save()).rejects.toThrow('busy');
+        expect(font.folderSource.has('glyphs/zz1.glyph')).toBe(false);
+
+        fail = false;
+        // Somebody else removes the other one first.
+        files.delete(`${root}/glyphs/zz2.glyph`);
+        await font.save();
+        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.folderSource.has('glyphs/zz2.glyph')).toBe(false);
+    });
+
+    test('PM-16: a failed write leaves no self-write mark behind', async () => {
+        const {
+            hasManagedFileInternalWrite
+        } = require('../js/managed-file-events');
+        const { font, root, plugin } = await openPackage();
+        editWidth(font, 'A', 10);
+        plugin.getAdapter().writeFile = async () => {
+            throw new Error('disk full');
+        };
+        await expect(font.save()).rejects.toThrow('disk full');
+        expect(
+            hasManagedFileInternalWrite('disk', `${root}/glyphs/A_.glyph`)
+        ).toBe(false);
+    });
+
+    test('PM-16: files staged for a commit that failed are written again', async () => {
+        const { font, plugin, writes, root } = await openPackage();
+        const adapter = plugin.getAdapter();
+        adapter.discardPending = jest.fn();
+        editWidth(font, 'A', 10);
+        plugin.afterSave.mockRejectedValueOnce(new Error('offline'));
+        await expect(font.save()).rejects.toThrow('offline');
+        expect(adapter.discardPending).toHaveBeenCalledTimes(1);
+
+        await font.save();
+        expect(writes).toEqual([
+            `${root}/glyphs/A_.glyph`,
+            `${root}/glyphs/A_.glyph`
+        ]);
+    });
 });

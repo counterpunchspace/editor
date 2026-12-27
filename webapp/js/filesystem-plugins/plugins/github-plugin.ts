@@ -411,6 +411,18 @@ export class GitHubPlugin extends FilesystemPlugin {
                 target: { owner: fork.owner, repo: fork.repo, branch }
             });
             if (!result) return;
+            // The commit is made: when the pull request fails, the next save
+            // goes on with this branch instead of starting another.
+            const nextPlan: GitHubSavePlan = {
+                ...plan,
+                mode: 'commit-branch',
+                targetOwner: fork.owner,
+                targetRepo: fork.repo,
+                branch,
+                openPullRequest: true,
+                pullRequest: null
+            };
+            this.sessionPlans.set(key, nextPlan);
             const pullRequest = await this.githubAdapter.ensurePullRequest(
                 spec,
                 {
@@ -422,19 +434,10 @@ export class GitHubPlugin extends FilesystemPlugin {
                     draft: plan.draft
                 }
             );
-            this.sessionPlans.set(key, {
-                mode: 'commit-branch',
-                targetOwner: fork.owner,
-                targetRepo: fork.repo,
-                branch,
-                baseBranch: plan.baseBranch,
-                openPullRequest: true,
-                draft: plan.draft,
-                pullRequest: {
-                    number: pullRequest.number,
-                    url: pullRequest.url
-                }
-            });
+            nextPlan.pullRequest = {
+                number: pullRequest.number,
+                url: pullRequest.url
+            };
             if (pullRequest.created) {
                 revealPullRequest(pullRequest, `${fork.owner}:${branch}`);
             }
@@ -459,7 +462,15 @@ export class GitHubPlugin extends FilesystemPlugin {
                 target: { ...targetSpec, branch }
             });
             if (!result) return;
-            let prRef: GitHubPullRequestRef | null = null;
+            const nextPlan: GitHubSavePlan = {
+                ...plan,
+                mode: 'commit-branch',
+                targetOwner: targetSpec.owner,
+                targetRepo: targetSpec.repo,
+                branch,
+                pullRequest: null
+            };
+            this.sessionPlans.set(key, nextPlan);
             if (plan.openPullRequest) {
                 const pullRequest = await this.githubAdapter.ensurePullRequest(
                     spec,
@@ -472,21 +483,14 @@ export class GitHubPlugin extends FilesystemPlugin {
                         draft: plan.draft
                     }
                 );
-                prRef = { number: pullRequest.number, url: pullRequest.url };
+                nextPlan.pullRequest = {
+                    number: pullRequest.number,
+                    url: pullRequest.url
+                };
                 if (pullRequest.created) {
                     revealPullRequest(pullRequest, branch);
                 }
             }
-            this.sessionPlans.set(key, {
-                mode: 'commit-branch',
-                targetOwner: targetSpec.owner,
-                targetRepo: targetSpec.repo,
-                branch,
-                baseBranch: plan.baseBranch,
-                openPullRequest: plan.openPullRequest,
-                draft: plan.draft,
-                pullRequest: prRef
-            });
             return;
         }
 
