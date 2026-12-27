@@ -126,6 +126,7 @@ import {
     showProceedDialog,
     showUnsavedChangesDialog
 } from './ui/confirm-dialog';
+import { flushPendingEdits } from './pending-edits';
 import {
     timelineMark,
     timelineSpanEnd,
@@ -1045,8 +1046,7 @@ export class OpenedFont {
     private async saveToSource(options?: {
         stripOwned?: (fontJson: unknown) => unknown;
     }): Promise<void> {
-        window.glyphCanvas?.editorTabs?.flushToFont?.({ force: true });
-        window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
+        if (window.fontManager?.currentFont === this) await flushPendingEdits();
         const folderFormat = folderSourceFormatForPath(this.path);
         if (folderFormat) {
             await this.saveFolderSource(folderFormat, options);

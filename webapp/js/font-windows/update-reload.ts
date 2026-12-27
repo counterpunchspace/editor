@@ -18,6 +18,7 @@ function hasUnsavedWork(win: Window): boolean {
         const manager = win.fontManager;
         const font = manager?.currentFont;
         if (win.saveButton?.isSaving) return true;
+        if (win.saveButton?.commitPendingEdits?.()) return true;
         if (!manager || !font) return false;
         return (
             manager.shouldShowDirtyState?.(font) === true ||

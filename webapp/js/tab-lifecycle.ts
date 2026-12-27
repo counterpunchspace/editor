@@ -1,6 +1,8 @@
 // Tab Lifecycle Management
 // Prevents the browser from discarding the tab and protects font editor data
 
+import { commitPendingEditsNow } from './pending-edits';
+
 class TabLifecycleManager {
     lockHeld: boolean;
     persistentStorageGranted: boolean;
@@ -265,7 +267,8 @@ class TabLifecycleManager {
             }
 
             // Check if there are unsaved changes
-            const hasUnsavedChanges = this.checkUnsavedChanges();
+            const hasUnsavedChanges =
+                commitPendingEditsNow() || this.checkUnsavedChanges();
 
             if (hasUnsavedChanges) {
                 // Modern browsers ignore custom messages, but we still need to set returnValue

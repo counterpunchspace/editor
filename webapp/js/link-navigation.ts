@@ -6,6 +6,7 @@
  */
 
 import { Logger } from './logger';
+import { commitPendingEditsNow } from './pending-edits';
 
 const console = new Logger('LinkNavigation');
 
@@ -244,7 +245,8 @@ function fontHasUnsyncedChanges(): boolean {
 }
 
 function onBeforeUnload(event: BeforeUnloadEvent): void {
-    if (!fontHasUnsyncedChanges()) {
+    const stillWriting = commitPendingEditsNow();
+    if (!stillWriting && !fontHasUnsyncedChanges()) {
         return;
     }
     event.preventDefault();

@@ -12,7 +12,7 @@ import { getErrorMessage } from './type-guards';
 import { Logger } from './logger';
 import { toTransferableArrayBuffer } from './transferable-bytes';
 import { showProceedDialog } from './ui/confirm-dialog';
-import { flushPendingCloudSaveMutations } from './filesystem-plugins/plugins/cloud-plugin-support';
+import { flushPendingEdits } from './pending-edits';
 
 const console = new Logger('BinaryFontExport');
 
@@ -398,7 +398,7 @@ async function runBinaryFontExport(
     exportFeedbackReset?.();
     exportFeedbackReset = beginExportFeedback();
     try {
-        await flushPendingCloudSaveMutations();
+        await flushPendingEdits();
 
         const currentFont = getCurrentFont();
         const storageKey = getExportDestinationStorageKey(currentFont);

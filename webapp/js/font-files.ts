@@ -9,6 +9,7 @@ import {
 export { isPartiallyLoadedFont, PARTIAL_FONT_SAVE_AS_MESSAGE };
 import { campaignQuery } from './campaign-tags';
 import { getErrorMessage } from './type-guards';
+import { flushPendingEdits } from './pending-edits';
 import { type NativeAdapter } from './file-system-adapter';
 import {
     documentKeyFromUrl,
@@ -953,6 +954,7 @@ async function saveCurrentFontAsIn(
     const pluginId = plugin.getId();
     const previousSourcePluginId = currentFont.sourcePlugin?.getId?.();
     const adapter = plugin.getAdapter();
+    await flushPendingEdits();
     if (
         pluginId === 'cloud' &&
         (window.fontManager?.usesLocalSparseHydration?.() ??

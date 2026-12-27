@@ -27,6 +27,7 @@ import {
     type FontWindowDialog
 } from './dialogs';
 import { holdLoadingScreen } from './loading-hold';
+import { commitPendingEditsNow } from '../pending-edits';
 import { reannounceWindow } from './window-registry';
 import { announcePendingOpens, type PendingOpen } from './pending-opens';
 import {
@@ -480,9 +481,11 @@ handover.addEventListener(
         if (data?.type !== 'request' || !api || data.key !== api.documentKey)
             return;
         if (data.instance === api.instance) return;
+        const stillWriting = commitPendingEditsNow();
         const manager = window.fontManager;
         const font = manager?.currentFont ?? null;
         const dirty =
+            stillWriting ||
             window.saveButton?.isSaving === true ||
             (font !== null &&
                 (font.hasUnsavedChanges === true ||

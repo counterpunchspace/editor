@@ -1,0 +1,134 @@
+// Edits the font doesn’t hold yet: text still in a focused field, feature
+// code and tabs waiting for their debounce, live kerning, arrow-key nudges.
+// Everything that saves, exports, replaces or closes a font commits them
+// here first.
+
+type PendingEditsCanvas = {
+    /**
+     * Hook for the canvas: resolves once property field commits and paced
+     * kerning writes are in the model; undefined when there are none.
+     */
+    flushPendingPropertyEdits?: () => Promise<void> | void;
+    flushLiveKerningPreview?: () => Promise<void> | void;
+    editorTabs?: { flushToFont?: (options?: { force?: boolean }) => boolean };
+    outlineEditor?: {
+        hasPendingKeyboardPreviewCommit?: () => boolean;
+        flushPendingKeyboardPreviewCommit?: () => Promise<void>;
+    };
+};
+
+type TextField = HTMLInputElement | HTMLTextAreaElement;
+
+/** The focused field typed in since it last committed. */
+let typedField: TextField | null = null;
+/** An input method is composing text in `typedField`. */
+let composing = false;
+
+function asTextField(target: EventTarget | null): TextField | null {
+    // Ace commits its own text; its hidden textarea holds none of it.
+    if (target instanceof HTMLTextAreaElement)
+        return target.classList.contains('ace_text-input') ? null : target;
+    return target instanceof HTMLInputElement &&
+        !['checkbox', 'radio', 'range', 'color', 'file'].includes(target.type)
+        ? target
+        : null;
+}
+
+document.addEventListener(
+    'input',
+    (event) => {
+        typedField = asTextField(event.target) ?? typedField;
+    },
+    true
+);
+document.addEventListener('compositionstart', () => (composing = true), true);
+document.addEventListener('compositionend', () => (composing = false), true);
+document.addEventListener(
+    'blur',
+    (event) => {
+        // When the whole window loses focus the field stays the active one.
+        if (
+            event.target === typedField &&
+            document.activeElement !== typedField
+        )
+            typedField = null;
+    },
+    true
+);
+
+/**
+ * Commit the text typed into the focused field, as leaving the field does,
+ * and return to it. Text an input method is still composing is left alone.
+ */
+function commitActiveField(): boolean {
+    const field = typedField;
+    if (!field || composing) return false;
+    if (document.activeElement !== field) {
+        typedField = null;
+        return false;
+    }
+    const { selectionStart, selectionEnd, selectionDirection } = field;
+    // A real blur: the browser sends `change` with it, and sends no second
+    // one when the user leaves the field later.
+    field.blur();
+    if (typedField === field) {
+        // The window is in the background, where a blur sends no events.
+        // Fields that commit on `blur` did so when the window lost focus.
+        typedField = null;
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    const active = document.activeElement;
+    if (field.isConnected && (!active || active === document.body)) {
+        field.focus({ preventScroll: true });
+        if (selectionStart !== null) {
+            field.setSelectionRange(
+                selectionStart,
+                selectionEnd,
+                selectionDirection ?? undefined
+            );
+        }
+    }
+    return true;
+}
+
+const canvas = () =>
+    window.glyphCanvas as unknown as PendingEditsCanvas | undefined;
+
+/** Commit every pending edit to the font; resolves once the font has them. */
+export async function flushPendingEdits(): Promise<void> {
+    if (commitActiveField()) {
+        // Some fields write to the model a few promise turns later.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
+    const properties = canvas()?.flushPendingPropertyEdits?.();
+    if (properties) await properties;
+    const kerning = canvas()?.flushLiveKerningPreview?.();
+    if (kerning) await kerning;
+    canvas()?.editorTabs?.flushToFont?.({ force: true });
+    await canvas()?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
+}
+
+/**
+ * Commit pending edits without waiting, for a window about to close.
+ * Returns true when some are still being written: the font isn’t clean then.
+ */
+export function commitPendingEditsNow(): boolean {
+    commitActiveField();
+    window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
+    canvas()?.editorTabs?.flushToFont?.();
+    const outline = canvas()?.outlineEditor;
+    const writing = [
+        canvas()?.flushPendingPropertyEdits?.(),
+        canvas()?.flushLiveKerningPreview?.(),
+        outline?.hasPendingKeyboardPreviewCommit?.()
+            ? outline.flushPendingKeyboardPreviewCommit?.()
+            : undefined
+    ].filter((write) => write instanceof Promise);
+    for (const write of writing) {
+        write.catch((error: unknown) =>
+            console.error('[PendingEdits]', 'Could not commit an edit:', error)
+        );
+    }
+    return writing.length > 0;
+}

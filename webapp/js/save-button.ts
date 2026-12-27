@@ -14,7 +14,7 @@ import {
     savesInPlace
 } from './font-windows/font-formats';
 import { showNotice } from './font-windows/dialogs';
-import { flushPendingCloudSaveMutations } from './filesystem-plugins/plugins/cloud-plugin-support';
+import { commitPendingEditsNow, flushPendingEdits } from './pending-edits';
 
 declare const $: any;
 
@@ -120,6 +120,11 @@ class SaveButton {
         return null;
     }
 
+    /** For another window: commit what this one hasn’t yet (pending-edits.ts). */
+    commitPendingEdits(): boolean {
+        return commitPendingEditsNow();
+    }
+
     /**
      * Handle save action
      */
@@ -128,11 +133,8 @@ class SaveButton {
             return;
         }
 
-        // Flush any pending debounced OpenType feature-code edits before
-        // checking dirty state, cloud mutations, or syncing JSON.
-        window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
-
-        await flushPendingCloudSaveMutations();
+        // Before the font counts as changed or not.
+        await flushPendingEdits();
 
         // A linked window shows its main window's font. The main window holds
         // the file, its folder layout and the access to it, so it saves.
@@ -195,9 +197,6 @@ class SaveButton {
                 `${currentFont.sourcePlugin.getIcon()} Saving to ${pluginId}...`
             );
             const saveOperationStart = performance.now();
-
-            // Flush any pending debounced feature-code edits before syncing JSON
-            window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
 
             // Sync JSON from object model first
             currentFont.syncJsonFromModel();
