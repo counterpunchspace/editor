@@ -691,10 +691,15 @@ test.describe('cloud collaboration fuzz', () => {
             // Save with several catalog and kerning rooms, so edits cross
             // rooms as they do in large fonts.
             await mainPage.evaluate((layout) => {
-                const engine = (window as any).patchSyncEngine;
-                const adopt = engine.adoptRoomLayout.bind(engine);
-                engine.adoptRoomLayout = (chosen: any, options: any) =>
-                    adopt({ ...chosen, ...layout }, options);
+                // Save As adopts the layout on a copy of the open font’s
+                // engine, so this changes the class.
+                const engines = Object.getPrototypeOf(
+                    (window as any).patchSyncEngine
+                );
+                const adopt = engines.adoptRoomLayout;
+                engines.adoptRoomLayout = function (chosen: any, options: any) {
+                    return adopt.call(this, { ...chosen, ...layout }, options);
+                };
             }, FUZZ_ROOM_LAYOUT);
             const assetId = await saveCurrentFontToCloud(mainPage, familyName);
             expect(
