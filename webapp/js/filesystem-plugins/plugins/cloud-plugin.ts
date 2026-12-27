@@ -395,6 +395,12 @@ export class CloudPlugin extends FilesystemPlugin {
     get sessionSlotState(): CloudSessionSlotState {
         return this._sessionSlot ?? { kind: 'disconnected' };
     }
+    private get _activeSession(): CloudLiveSession | null {
+        return this._sessionSlot?.kind === 'live' ||
+            this._sessionSlot?.kind === 'attaching'
+            ? this._sessionSlot.session
+            : null;
+    }
     private get _liveSession(): CloudLiveSession | null {
         return this._sessionSlot?.kind === 'live'
             ? this._sessionSlot.session
@@ -3407,7 +3413,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 fetchGlyphs: async (documentIds) => {
                     if (!credentials) {
                         const reusable =
-                            this._liveSession?.getReusableCredentials?.();
+                            this._activeSession?.getReusableCredentials?.();
                         if (reusable) {
                             reusedSessionCredentials = true;
                             credentials = Promise.resolve(reusable);
@@ -3441,7 +3447,7 @@ export class CloudPlugin extends FilesystemPlugin {
                         if (!reusedSessionCredentials || !isAuthFailure)
                             throw error;
                         reusedSessionCredentials = false;
-                        const session = this._liveSession;
+                        const session = this._activeSession;
                         if (
                             typeof session?.refreshReusableCredentials ===
                             'function'
