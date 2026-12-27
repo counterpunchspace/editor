@@ -3968,7 +3968,20 @@ fn sync_indexed_items_into_ymap(
         let item_map = get_or_insert_child_map(txn, &by_id, &item_id);
         set_if_changed_any(txn, &item_map, "id", Any::String(item_id.clone().into()));
         // CT-24: Remove keys omitted by serde (e.g. cleared anchor/guide name, color, format_specific).
-        reconcile_ymap_from_json_object(txn, &item_map, iobj, Some("id"), true);
+        // CW-10: Preserve serde-omitted empty `anchor.name` when the Y.Doc already stores `""`.
+        if flat_key == "anchors"
+            && !iobj.contains_key("name")
+            && matches!(
+                item_map.get(&*txn, "name"),
+                Some(Value::Any(Any::String(s))) if s.is_empty()
+            )
+        {
+            let mut patched = iobj.clone();
+            patched.insert("name".to_string(), JsonValue::String(String::new()));
+            reconcile_ymap_from_json_object(txn, &item_map, &patched, Some("id"), true);
+        } else {
+            reconcile_ymap_from_json_object(txn, &item_map, iobj, Some("id"), true);
+        }
     }
 
     // Remove deleted entries
@@ -4426,7 +4439,29 @@ fn set_if_changed_ytype(
         // CT-21: Reconcile nested Y.Maps in place instead of replacing the whole
         // container so concurrent edits to sibling keys merge cleanly in CRDT.
         if let (JsonValue::Object(obj), Value::YMap(child_map)) = (val, &existing) {
-            reconcile_ymap_from_json_object(txn, child_map, obj, None, false);
+            // CW-10: `babelfont::common::Position::angle` uses
+            // `skip_serializing_if = "is_zero"`. Preserve an existing
+            // default-zero `"angle"` instead of emitting a spurious CRDT
+            // deletion that marks an untouched drawing layer as mutated.
+            let preserve_zero_angle = key == "pos"
+                && obj.contains_key("x")
+                && obj.contains_key("y")
+                && !obj.contains_key("angle")
+                && child_map
+                    .get(&*txn, "angle")
+                    .and_then(|v| yval_to_json(&*txn, v).as_f64())
+                    == Some(0.0);
+            reconcile_ymap_from_json_object(
+                txn,
+                child_map,
+                obj,
+                if preserve_zero_angle {
+                    Some("angle")
+                } else {
+                    None
+                },
+                false,
+            );
             return;
         }
         // CT-37: Reconcile same-length Y.Array<Y.Map> containers (`masters`,
@@ -15070,6 +15105,86 @@ mod offset_and_typed_hydrate_tests {
             assert!(!parsed.contains_key(crate::metrics::LEGACY_DRAWING_OFFSET_FS_KEY));
             assert_eq!(parsed.get("user.key2"), Some(&serde_json::json!("keep2")));
         }
+    }
+
+    #[test]
+    fn cw10_preserve_zero_guide_angle_does_not_dirty_untouched_layer() {
+        let doc = yrs::Doc::new();
+        let glyph_map = doc.get_or_insert_map("glyph");
+        let initial = serde_json::json!({
+            "name": "p",
+            "category": "Base",
+            "exported": true,
+            "codepoints": [112],
+            "layers": [
+                {
+                    "id": "M1",
+                    "width": 500.0,
+                    "offset": 0.0,
+                    "master": { "type": "DefaultForMaster", "master": "M1" },
+                    "shapes": []
+                },
+                {
+                    "id": "M2",
+                    "width": 537.0,
+                    "offset": 0.0,
+                    "master": { "type": "DefaultForMaster", "master": "M2" },
+                    "shapes": [],
+                    "guides": [
+                        {
+                            "id": "g85",
+                            "name": "g85",
+                            "pos": { "x": 152.0, "y": 156.0, "angle": 0.0 }
+                        }
+                    ]
+                }
+            ]
+        });
+        {
+            let mut txn = doc.transact_mut();
+            let _ = crate::ydoc::sync_glyph_json_into_ymap_tracked(&mut txn, &glyph_map, &initial)
+                .unwrap();
+        }
+        // Now edit only M1 width and omit default-zero `angle` on M2's guide
+        // (matching `babelfont::common::Position`'s `skip_serializing_if = "is_zero"`).
+        let updated = serde_json::json!({
+            "name": "p",
+            "category": "Base",
+            "exported": true,
+            "codepoints": [112],
+            "layers": [
+                {
+                    "id": "M1",
+                    "width": 503.0,
+                    "offset": 0.0,
+                    "master": { "type": "DefaultForMaster", "master": "M1" },
+                    "shapes": []
+                },
+                {
+                    "id": "M2",
+                    "width": 537.0,
+                    "offset": 0.0,
+                    "master": { "type": "DefaultForMaster", "master": "M2" },
+                    "shapes": [],
+                    "guides": [
+                        {
+                            "id": "g85",
+                            "name": "g85",
+                            "pos": { "x": 152.0, "y": 156.0 }
+                        }
+                    ]
+                }
+            ]
+        });
+        let report = {
+            let mut txn = doc.transact_mut();
+            crate::ydoc::sync_glyph_json_into_ymap_tracked(&mut txn, &glyph_map, &updated).unwrap()
+        };
+        assert_eq!(
+            report.changed_layer_ids,
+            vec!["M1".to_string()],
+            "CW-10: untouched M2 with default-zero guide angle must not be marked changed"
+        );
     }
 }
 
