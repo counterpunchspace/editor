@@ -23,6 +23,11 @@ import {
     type FigureFeatureAnalysis,
     type ParsedFeatures
 } from './feature-code-reader';
+import {
+    getRustDocBackend,
+    getRustDocMetaRevision,
+    getRustDocRevision
+} from '../rust-doc-store';
 import type {
     LanguageEntry,
     LanguagesCatalog,
@@ -549,8 +554,22 @@ export interface MissingLanguageReport {
     allMissingCodepoints: number[];
 }
 
+interface FontLikeGlyph {
+    name: string;
+    codepoints?: number[];
+    drawings?: Array<{
+        width?: number;
+        paths?: Array<{ nodes?: Array<{ x: number; y: number }> }>;
+        components?: Array<{ reference?: string }>;
+    }>;
+}
+
 /** Minimal font interface so this module stays unit-testable without a full Font instance. */
 export interface FontLike {
+    /** Rust document behind the font; plain test fonts have none. */
+    docHandle?: number;
+    toJSON?(): object;
+    findGlyph?(name: string): FontLikeGlyph | undefined;
     names?: object;
     upm?: number;
     italicAngle?: number;
@@ -560,17 +579,29 @@ export interface FontLike {
         id?: string;
         metrics?: object;
     }>;
-    glyphs?: Array<{
-        name: string;
-        codepoints?: number[];
-        drawings?: Array<{
-            width?: number;
-            paths?: Array<{ nodes?: Array<{ x: number; y: number }> }>;
-            components?: Array<{ reference?: string }>;
-        }>;
-    }>;
+    glyphs?: FontLikeGlyph[];
     _listSparseCatalogGlyphs?(): Array<{ name: string; codepoints: number[] }>;
     getPluginSetting?(pluginId: string, settingId: string): unknown;
+}
+
+/** The catalog’s raw character lists that a support level asks for. */
+function levelLists(
+    lang: LanguageEntry,
+    level: SupportLevel,
+    catalog: LanguagesCatalog
+): Array<string | undefined> {
+    const lists: Array<string | undefined> = [lang.base, lang.m];
+    if (level !== 'letters') {
+        lists.push(
+            catalog.str[lang.p],
+            catalog.str[lang.d],
+            catalog.str[lang.c]
+        );
+    }
+    if (level === 'complete') {
+        lists.push(lang.a);
+    }
+    return lists;
 }
 
 export function levelTokens(
@@ -579,24 +610,26 @@ export function levelTokens(
     catalog: LanguagesCatalog
 ): string[] {
     const out: string[] = [];
-    const add = (raw: string | undefined): void => {
-        if (!raw) return;
+    for (const raw of levelLists(lang, level, catalog)) {
+        if (!raw) continue;
         for (const token of raw.split(' ')) {
             const clean = token.replace(/\u25CC/g, '');
             if (clean) out.push(clean);
         }
-    };
-    add(lang.base);
-    add(lang.m);
-    if (level !== 'letters') {
-        add(catalog.str[lang.p]);
-        add(catalog.str[lang.d]);
-        add(catalog.str[lang.c]);
-    }
-    if (level === 'complete') {
-        add(lang.a);
     }
     return out;
+}
+
+/** Unique characters per raw list. Only the catalog’s own lists get in here. */
+const listChars = new Map<string, readonly string[]>();
+
+function charsOfList(raw: string): readonly string[] {
+    let chars = listChars.get(raw);
+    if (!chars) {
+        chars = [...new Set(raw.replace(/[ {}\u25CC]/g, ''))];
+        listChars.set(raw, chars);
+    }
+    return chars;
 }
 
 export function languageChars(
@@ -605,16 +638,11 @@ export function languageChars(
     catalog: LanguagesCatalog
 ): string[] {
     const seen = new Set<string>();
-    const out: string[] = [];
-    for (const token of levelTokens(lang, level, catalog)) {
-        for (const ch of token.replace(/[{}]/g, '')) {
-            if (!seen.has(ch)) {
-                seen.add(ch);
-                out.push(ch);
-            }
-        }
+    for (const raw of levelLists(lang, level, catalog)) {
+        if (!raw) continue;
+        for (const ch of charsOfList(raw)) seen.add(ch);
     }
-    return out;
+    return [...seen];
 }
 
 export function coversLanguage(
@@ -623,8 +651,9 @@ export function coversLanguage(
     level: SupportLevel,
     catalog: LanguagesCatalog
 ): boolean {
-    for (const token of levelTokens(lang, level, catalog)) {
-        for (const ch of token.replace(/[{}]/g, '')) {
+    for (const raw of levelLists(lang, level, catalog)) {
+        if (!raw) continue;
+        for (const ch of charsOfList(raw)) {
             if (!fontChars.has(ch)) return false;
         }
     }
@@ -637,17 +666,9 @@ export function missingCharsForLanguage(
     level: SupportLevel,
     catalog: LanguagesCatalog
 ): string[] {
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const token of levelTokens(lang, level, catalog)) {
-        for (const ch of token.replace(/[{}]/g, '')) {
-            if (!fontChars.has(ch) && !seen.has(ch)) {
-                seen.add(ch);
-                out.push(ch);
-            }
-        }
-    }
-    return out;
+    return languageChars(lang, level, catalog).filter(
+        (ch) => !fontChars.has(ch)
+    );
 }
 
 function isSupportLevel(value: unknown): value is SupportLevel {
@@ -880,13 +901,128 @@ export function countSetupItems(state: LanguagesState): number {
     return count;
 }
 
+/** Glyphs whose being drawn decides a setup question in the report. */
+const REPORT_DRAWN_GLYPHS: readonly string[] = [
+    'zero',
+    'be-cy',
+    ...Object.values(PAIR_QUESTIONS).flatMap((questions) =>
+        (questions ?? []).map((q) => q.hint)
+    )
+];
+
+/**
+ * Everything the missing-language report reads from a font:
+ *  - `metaRevision`: features, saved targets and hints, and the sparse catalog
+ *  - `glyphs`: every loaded glyph’s name and codepoints
+ *  - `drawn`: which glyphs behind a setup question have an outline
+ * `docHandle` tells fonts apart; handles are never reused.
+ */
+interface LanguageReportInputs {
+    catalog: LanguagesCatalog;
+    docHandle: number;
+    docRevision: number;
+    metaRevision: number;
+    glyphs: string;
+    drawn: string;
+}
+
+let lastReport: {
+    inputs: LanguageReportInputs;
+    report: MissingLanguageReport;
+} | null = null;
+
+function readReportInputs(
+    font: FontLike,
+    catalog: LanguagesCatalog
+): LanguageReportInputs | null {
+    const docHandle = font.docHandle;
+    const backend = docHandle ? getRustDocBackend() : null;
+    if (!docHandle || !backend?.doc_glyph_feature_snapshot_json) return null;
+    return {
+        catalog,
+        docHandle,
+        docRevision: getRustDocRevision(docHandle),
+        metaRevision: getRustDocMetaRevision(docHandle),
+        glyphs: backend.doc_glyph_feature_snapshot_json(docHandle),
+        drawn: REPORT_DRAWN_GLYPHS.filter((name) => {
+            const drawing = font.findGlyph?.(name)?.drawings?.[0];
+            return drawing?.paths?.length || drawing?.components?.length;
+        }).join(' ')
+    };
+}
+
+/**
+ * The font lists an unloaded glyph only once the live room catalog names it
+ * too, and that catalog can change without a new document revision. A report
+ * made while the two differ must not be kept.
+ */
+function sparseCatalogIsSettled(font: FontLike): boolean {
+    const raw = font.toJSON?.() as
+        | {
+              glyphCatalog?: Record<
+                  string,
+                  { name?: string; deleted?: boolean }
+              >;
+          }
+        | undefined;
+    const listed = new Set<string>();
+    for (const entry of font._listSparseCatalogGlyphs?.() || []) {
+        listed.add(entry.name);
+    }
+    return Object.values(raw?.glyphCatalog || {}).every(
+        (entry) =>
+            !entry?.name ||
+            entry.deleted === true ||
+            listed.has(entry.name) ||
+            !!font.findGlyph?.(entry.name)
+    );
+}
+
+/**
+ * The missing-language report of a font, or the last one while nothing it
+ * depends on changed: outline edits, which run this on every commit, don’t
+ * scan the font and the catalog again.
+ */
+export function computeMissingLanguageChars(
+    font: FontLike | null | undefined,
+    catalog: LanguagesCatalog | null | undefined
+): MissingLanguageReport {
+    if (!font || !catalog) return scanMissingLanguageChars(font, catalog);
+    const last = lastReport;
+    if (
+        last &&
+        last.inputs.catalog === catalog &&
+        last.inputs.docHandle === font.docHandle &&
+        last.inputs.docRevision === getRustDocRevision(font.docHandle)
+    ) {
+        return last.report;
+    }
+    const inputs = readReportInputs(font, catalog);
+    if (
+        last &&
+        inputs &&
+        last.inputs.catalog === catalog &&
+        last.inputs.docHandle === inputs.docHandle &&
+        last.inputs.metaRevision === inputs.metaRevision &&
+        last.inputs.glyphs === inputs.glyphs &&
+        last.inputs.drawn === inputs.drawn
+    ) {
+        last.inputs.docRevision = inputs.docRevision;
+        return last.report;
+    }
+    const report = scanMissingLanguageChars(font, catalog);
+    lastReport =
+        inputs && sparseCatalogIsSettled(font) ? { inputs, report } : null;
+    return report;
+}
+
 /**
  * Compute missing characters for all saved target languages in a font, plus
  * whether the font has unresolved onboarding/setup items.
  * Powers the top-level Font menu dot, inner Manage Languages dot, and
  * per-skill sidebar dots.
  */
-export function computeMissingLanguageChars(
+function scanMissingLanguageChars(
     font: FontLike | null | undefined,
     catalog: LanguagesCatalog | null | undefined
 ): MissingLanguageReport {
