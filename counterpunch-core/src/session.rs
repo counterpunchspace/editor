@@ -162,7 +162,7 @@ impl SessionArena {
         path: &FsPath,
         mut options: FontOpenOptions,
     ) -> CoreResult<FontHandle> {
-        let font = if path
+        let mut font = if path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("babelfont"))
@@ -175,6 +175,7 @@ impl SessionArena {
             babelfont::load(path)
                 .map_err(|e| CoreError::Io(format!("Failed to load {}: {e:?}", path.display())))?
         };
+        normalize_imported_drawings_font(&mut font);
         if options.source_path.is_none() {
             options.source_path = Some(path.to_path_buf());
         }
