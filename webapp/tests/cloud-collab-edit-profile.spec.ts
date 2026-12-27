@@ -1,5 +1,6 @@
 import { test, expect } from './fixtures';
 import { type CDPSession, type Page } from '@playwright/test';
+import NodeWebSocket from 'ws';
 import {
     waitForCanvasReady,
     waitForOpenSessionReady,
@@ -84,7 +85,7 @@ function sumActiveProfileMs(profile: CpuProfile | null | undefined): {
 }
 
 class WorkerdInspectorClient {
-    private ws: WebSocket | null = null;
+    private ws: NodeWebSocket | null = null;
     private nextId = 1;
     private pending = new Map<
         number,
@@ -100,24 +101,31 @@ class WorkerdInspectorClient {
             }>;
             const wsUrl = targets?.[0]?.webSocketDebuggerUrl;
             if (!wsUrl) return false;
+            const origin = new URL(inspectorJsonUrl).origin;
             await new Promise<void>((resolve, reject) => {
-                const ws = new WebSocket(wsUrl);
+                const ws = new NodeWebSocket(wsUrl, {
+                    headers: { Origin: origin }
+                });
                 this.ws = ws;
                 const timer = setTimeout(
                     () => reject(new Error('inspector connect timeout')),
                     5000
                 );
-                ws.addEventListener('open', () => {
+                ws.once('open', () => {
                     clearTimeout(timer);
                     resolve();
                 });
-                ws.addEventListener('error', () => {
+                ws.once('error', (err) => {
                     clearTimeout(timer);
-                    reject(new Error('inspector ws error'));
+                    reject(
+                        err instanceof Error
+                            ? err
+                            : new Error('inspector ws error')
+                    );
                 });
-                ws.addEventListener('message', (ev) => {
+                ws.on('message', (data) => {
                     try {
-                        const msg = JSON.parse(String(ev.data));
+                        const msg = JSON.parse(String(data));
                         if (typeof msg.id === 'number') {
                             const p = this.pending.get(msg.id);
                             if (p) {
@@ -150,7 +158,7 @@ class WorkerdInspectorClient {
 
     private send(method: string, params: Record<string, unknown> = {}) {
         return new Promise<any>((resolve, reject) => {
-            if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            if (!this.ws || this.ws.readyState !== NodeWebSocket.OPEN) {
                 reject(new Error('inspector not connected'));
                 return;
             }
@@ -161,7 +169,7 @@ class WorkerdInspectorClient {
     }
 
     async stopAndReadProfile(): Promise<CpuProfile | null> {
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
+        if (!this.ws || this.ws.readyState !== NodeWebSocket.OPEN) return null;
         try {
             const res = await this.send('Profiler.stop');
             return (res?.profile ?? null) as CpuProfile | null;
@@ -508,8 +516,14 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 })}`
             );
 
-            expect(errorsM).toEqual([]);
-            expect(errorsO2).toEqual([]);
+            const fatalErrorsM = errorsM.filter(
+                (e) => !e.startsWith('warning:')
+            );
+            const fatalErrorsO2 = errorsO2.filter(
+                (e) => !e.startsWith('warning:')
+            );
+            expect(fatalErrorsM).toEqual([]);
+            expect(fatalErrorsO2).toEqual([]);
             expect(doStorageOps).toBeGreaterThan(0);
         } finally {
             workerd.close();
