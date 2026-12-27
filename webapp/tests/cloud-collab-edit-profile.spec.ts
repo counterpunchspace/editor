@@ -1,5 +1,6 @@
 import { test, expect } from './fixtures';
 import { type CDPSession, type Page } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import type { Duplex } from 'node:stream';
@@ -28,6 +29,7 @@ import {
     collectPageErrors,
     editorHrefWithTestMode,
     gotoEditorPage,
+    requestDebugRoomControl,
     saveCurrentFontToCloud,
     waitForCloudLiveIdle
 } from './helpers/cloud-collab-e2e';
@@ -388,44 +390,209 @@ class WorkerdInspectorClient {
     }
 }
 
-async function fetchProfileStats(
-    roomIds: string[],
-    token: string,
-    reset = false
-): Promise<{
-    sqlReads: number;
-    sqlWrites: number;
-    rowsRead: number;
-    rowsWritten: number;
-    doRequests: number;
-    activeMs: number;
-}> {
-    const totals = {
-        sqlReads: 0,
-        sqlWrites: 0,
-        rowsRead: 0,
-        rowsWritten: 0,
-        doRequests: 0,
-        activeMs: 0
+/**
+ * Inspector sockets of the validator and compactor Workers. Wrangler's own
+ * inspector port lists only the room Worker; the workerd process behind it
+ * listens on a random port that lists them all.
+ */
+async function findAuxiliaryInspectors(
+    inspectorJsonUrl: string
+): Promise<Map<WorkerCpuBucket, string>> {
+    const run = (command: string, args: string[]): string => {
+        try {
+            return execFileSync(command, args, { encoding: 'utf8' });
+        } catch (error) {
+            // lsof exits 1 when one of its filters matches nothing.
+            return String((error as { stdout?: string }).stdout ?? '');
+        }
     };
-    for (const roomId of roomIds) {
-        const res = await fetch(
-            `${LOCAL_ROOM_ORIGIN}/room/${encodeURIComponent(roomId)}/internal/profile-stats${reset ? '?reset=1' : ''}`,
-            {
-                method: reset ? 'POST' : 'GET',
-                headers: { Authorization: `Bearer ${token}` }
+    const listeners = (...filter: string[]) => {
+        let pid = 0;
+        return run('lsof', [
+            '-nP',
+            '-iTCP',
+            '-sTCP:LISTEN',
+            '-Fpn',
+            '-a',
+            ...filter
+        ])
+            .split('\n')
+            .flatMap((line) => {
+                if (line.startsWith('p')) pid = Number(line.slice(1));
+                return line.startsWith('n')
+                    ? [{ pid, port: Number(line.split(':').at(-1)) }]
+                    : [];
+            });
+    };
+    const parentOf = (pid: number) =>
+        Number(run('ps', ['-o', 'ppid=', '-p', String(pid)]));
+
+    const found = new Map<WorkerCpuBucket, string>();
+    const [proxy] = listeners(`-iTCP:${new URL(inspectorJsonUrl).port}`);
+    if (!proxy) return found;
+    const wrangler = parentOf(proxy.pid);
+    for (const { pid, port } of listeners('-c', 'workerd')) {
+        if (parentOf(pid) !== wrangler) continue;
+        const targets = await fetch(`http://127.0.0.1:${port}/json`, {
+            signal: AbortSignal.timeout(1000)
+        })
+            .then((res) => res.json())
+            .catch(() => []);
+        for (const target of Array.isArray(targets) ? targets : []) {
+            for (const name of ['validator', 'compactor'] as const) {
+                if (target.id === `core:user:${name}`) {
+                    found.set(name, target.webSocketDebuggerUrl);
+                }
             }
-        ).catch(() => null);
-        if (!res || !res.ok) continue;
-        const data = (await res.json()) as Partial<typeof totals>;
-        totals.sqlReads += Number(data.sqlReads || 0);
-        totals.sqlWrites += Number(data.sqlWrites || 0);
-        totals.rowsRead += Number(data.rowsRead || 0);
-        totals.rowsWritten += Number(data.rowsWritten || 0);
-        totals.doRequests += Number(data.doRequests || 0);
-        totals.activeMs += Number(data.activeMs || 0);
+        }
     }
-    return totals;
+    return found;
+}
+
+/** One room’s counters, from workers/room/src/room-profile.js in collab. */
+type RoomCost = {
+    roomId: string;
+    pendingHolds: string[];
+} & Record<(typeof COUNTERS)[number], number>;
+
+const COUNTERS = [
+    'sqlReads',
+    'sqlWrites',
+    'rowsRead',
+    'rowsWritten',
+    'doRequests',
+    'activeMs',
+    'httpRequests',
+    'wsMessages',
+    'alarmRuns',
+    'setAlarmRows',
+    'kvRowsRead',
+    'kvRowsWritten',
+    'roomLogRowsInserted',
+    'roomLogRowsDeleted',
+    'r2ClassA',
+    'r2ClassB',
+    'compactions',
+    'instanceStarts',
+    'billableMs',
+    'inMemoryMs'
+] as const;
+type Counts = Record<(typeof COUNTERS)[number], number>;
+
+function sumCounts(rooms: Iterable<Partial<Counts>>): Counts {
+    const total = Object.fromEntries(COUNTERS.map((key) => [key, 0])) as Counts;
+    for (const room of rooms) {
+        for (const key of COUNTERS) total[key] += Number(room[key] || 0);
+    }
+    return total;
+}
+
+function countsSince(after: Counts, before: Counts): Counts {
+    return Object.fromEntries(
+        COUNTERS.map((key) => [key, after[key] - before[key]])
+    ) as Counts;
+}
+
+/**
+ * Reads the cost counters of every room of one font. They live in the room
+ * Worker's isolate: a room may hibernate between two reads, but a restarted
+ * Worker has lost them, and that fails the run.
+ */
+class RoomCostReader {
+    private isolateId: string | null = null;
+
+    constructor(
+        private readonly assetId: string,
+        private readonly token: string
+    ) {}
+
+    private async call(roomId: string, query: string, method: string) {
+        const res = await fetch(
+            `${LOCAL_ROOM_ORIGIN}/room/${encodeURIComponent(roomId)}/internal/profile-stats${query}`,
+            { method, headers: { Authorization: `Bearer ${this.token}` } }
+        );
+        const body = await res.json();
+        expect(res.status, JSON.stringify(body)).toBe(200);
+        expect(body.profiling, 'the cost counters are off').toBe(true);
+        return body;
+    }
+
+    async reset(): Promise<void> {
+        const body = await this.call(this.assetId, '?all=1&reset=1', 'POST');
+        this.isolateId = body.isolateId;
+    }
+
+    async read(): Promise<RoomCost[]> {
+        const body = await this.call(this.assetId, '?all=1', 'GET');
+        expect(
+            body.isolateId,
+            'the room Worker restarted, so its counters are gone'
+        ).toBe(this.isolateId);
+        return (body.rooms as RoomCost[]).filter(
+            ({ roomId }) =>
+                roomId === this.assetId ||
+                roomId?.startsWith(`${this.assetId}:`)
+        );
+    }
+
+    /**
+     * Reads once no room has a timer, call or unread body pending, so the
+     * duration is complete. A room that stays busy cannot hibernate.
+     */
+    async readSettled(): Promise<RoomCost[]> {
+        let rooms: RoomCost[] = [];
+        await expect
+            .poll(
+                async () => {
+                    rooms = await this.read();
+                    return rooms
+                        .filter(({ pendingHolds }) => pendingHolds.length)
+                        .map(({ roomId, pendingHolds }) => [
+                            roomId,
+                            pendingHolds
+                        ]);
+                },
+                {
+                    message: 'rooms that something keeps from hibernating',
+                    timeout: 30000
+                }
+            )
+            .toEqual([]);
+        return rooms;
+    }
+}
+
+/**
+ * USD per 1M edits by billed item, at Cloudflare's published prices:
+ * duration $12.50 per 1M GB-s at 128 MB, for the time a room runs or waits
+ * without being able to hibernate; requests $0.15 per 1M, with 20 incoming
+ * WebSocket messages to one and alarm runs included; rows written $1 per 1M,
+ * with key-value writes and setAlarm; rows read $0.001 per 1M; R2 class A
+ * $4.50 and class B $0.36 per 1M; Worker CPU $0.02 per 1M ms.
+ */
+function billedUsdPer1M(
+    counts: Counts,
+    edits: number,
+    cpuMs: Array<number | null> = []
+) {
+    const items = {
+        duration: (counts.billableMs / 1000) * 0.128 * 12.5,
+        requests:
+            (counts.httpRequests + counts.alarmRuns + counts.wsMessages / 20) *
+            0.15,
+        rowsWritten:
+            counts.rowsWritten + counts.kvRowsWritten + counts.setAlarmRows,
+        rowsRead: (counts.rowsRead + counts.kvRowsRead) * 0.001,
+        r2: counts.r2ClassA * 4.5 + counts.r2ClassB * 0.36,
+        cpu: cpuMs.reduce<number>((sum, ms) => sum + (ms ?? 0), 0) * 0.02
+    };
+    const round = (usd: number) => Math.round((usd / edits) * 100) / 100;
+    return {
+        total: round(Object.values(items).reduce((sum, usd) => sum + usd, 0)),
+        ...Object.fromEntries(
+            Object.entries(items).map(([item, usd]) => [item, round(usd)])
+        )
+    };
 }
 
 test.describe('Normal-editing CPU & DO-cost profile', () => {
@@ -474,6 +641,7 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
         let cdpM: CDPSession | null = null;
         const workerSessions: CDPSession[] = [];
         const workerd = new WorkerdInspectorClient();
+        const auxiliary = new Map<WorkerCpuBucket, WorkerdInspectorSession>();
 
         try {
             await pageM.goto(CLOUD_TEST_FONT_URL);
@@ -531,7 +699,8 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
             ];
 
             // Reset DO profile stats right before the 120-edit burst.
-            await fetchProfileStats(profiledRoomIds, internalToken, true);
+            const costs = new RoomCostReader(assetId, internalToken);
+            await costs.reset();
 
             // Start browser main-thread + worker CDP profilers.
             cdpM = await ctxM.newCDPSession(pageM);
@@ -546,6 +715,14 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
 
             // Start workerd V8 CPU profiler.
             await workerd.connect(inspectorUrl);
+            for (const [name, url] of await findAuxiliaryInspectors(
+                inspectorUrl
+            )) {
+                const session = new WorkerdInspectorSession(name);
+                if (await session.connectWs(url, new URL(url).origin)) {
+                    auxiliary.set(name, session);
+                }
+            }
 
             const TOTAL_EDITS = 120;
             const g0 = targetGlyphs.names[0]!;
@@ -578,94 +755,148 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 );
             };
 
-            // 1) 60 node outline commits alternating M and O2
-            for (let i = 0; i < 60; i += 1) {
-                const page = i % 2 === 0 ? pageM : pageO2;
-                const glyph = i % 3 === 0 ? g1 : g0;
-                await runOutlineEdit(page, glyph, i % 2 === 0 ? 2 : -1);
-            }
+            // Node outline commits alternating M and O2
+            const outlineEdits = async (count: number) => {
+                for (let i = 0; i < count; i += 1) {
+                    const page = i % 2 === 0 ? pageM : pageO2;
+                    const glyph = i % 3 === 0 ? g1 : g0;
+                    await runOutlineEdit(page, glyph, i % 2 === 0 ? 2 : -1);
+                }
+            };
 
-            // 2) 20 kerning tweaks on M
-            for (let i = 0; i < 20; i += 1) {
-                await pageM.evaluate(
-                    ({ left, right, val }) => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const st = w.currentFontModel?.stations?.[0];
-                        if (!bridge || !st) return;
-                        bridge.beginTransaction('profile kern tweak', null, {
-                            compileChangeSource: 'kerning',
-                            compileEditType: null
-                        });
-                        try {
-                            st.kerning = {
-                                ...(st.kerning ?? {}),
-                                [`${left}:${right}`]: val
-                            };
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                    },
-                    { left: g0, right: g1, val: -10 - i }
-                );
-            }
-
-            // 3) 20 undo/redo operations (10 undo + 10 redo) on M
-            for (let i = 0; i < 10; i += 1) {
-                await pageM.evaluate(() => {
-                    (window as any).patchSyncEngine?.undo?.();
-                });
-            }
-            for (let i = 0; i < 10; i += 1) {
-                await pageM.evaluate(() => {
-                    (window as any).patchSyncEngine?.redo?.();
-                });
-            }
-
-            // 4) 20 multi-glyph width edits on M
-            for (let i = 0; i < 20; i += 1) {
-                await pageM.evaluate(
-                    ({ names, delta }) => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const font = w.currentFontModel;
-                        if (!bridge || !font) return;
-                        bridge.beginTransaction('profile multi-glyph', null, {
-                            compileChangeSource: 'metrics',
-                            compileEditType: null
-                        });
-                        try {
-                            for (const n of names) {
-                                const d = font.findGlyph?.(n)?.drawings?.[0];
-                                if (d) d.width = Number(d.width) + delta;
+            // Kerning tweaks on M
+            const kerningEdits = async (count: number, from = -10) => {
+                for (let i = 0; i < count; i += 1) {
+                    await pageM.evaluate(
+                        ({ left, right, val }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const st = w.currentFontModel?.stations?.[0];
+                            if (!bridge || !st) return;
+                            bridge.beginTransaction(
+                                'profile kern tweak',
+                                null,
+                                {
+                                    compileChangeSource: 'kerning',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                st.kerning = {
+                                    ...(st.kerning ?? {}),
+                                    [`${left}:${right}`]: val
+                                };
+                            } finally {
+                                bridge.endTransaction();
                             }
-                        } finally {
-                            bridge.endTransaction();
-                        }
-                    },
-                    { names: [g0, g1], delta: i % 2 === 0 ? 3 : -2 }
-                );
-            }
+                        },
+                        { left: g0, right: g1, val: from - i }
+                    );
+                }
+            };
+
+            // As many undos as redos on M
+            const undoRedoEdits = async (count: number) => {
+                for (let i = 0; i < count / 2; i += 1) {
+                    await pageM.evaluate(() => {
+                        (window as any).patchSyncEngine?.undo?.();
+                    });
+                }
+                for (let i = 0; i < count / 2; i += 1) {
+                    await pageM.evaluate(() => {
+                        (window as any).patchSyncEngine?.redo?.();
+                    });
+                }
+            };
+
+            // Multi-glyph width edits on M
+            const multiGlyphEdits = async (count: number) => {
+                for (let i = 0; i < count; i += 1) {
+                    await pageM.evaluate(
+                        ({ names, delta }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const font = w.currentFontModel;
+                            if (!bridge || !font) return;
+                            bridge.beginTransaction(
+                                'profile multi-glyph',
+                                null,
+                                {
+                                    compileChangeSource: 'metrics',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                for (const n of names) {
+                                    const d =
+                                        font.findGlyph?.(n)?.drawings?.[0];
+                                    if (d) d.width = Number(d.width) + delta;
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                        },
+                        { names: [g0, g1], delta: i % 2 === 0 ? 3 : -2 }
+                    );
+                }
+            };
+
+            await outlineEdits(60);
+            await kerningEdits(20);
+            await undoRedoEdits(20);
+            await multiGlyphEdits(20);
 
             await waitForCloudLiveIdle(pageM);
             await waitForCloudLiveIdle(pageO2);
 
-            // Trigger compaction on the hottest glyph shard so compactor CPU is captured.
-            const hotRoomId = `${assetId}:${targetGlyphs.docIds[0]}`;
-            await fetch(
-                `${LOCAL_ROOM_ORIGIN}/room/${encodeURIComponent(hotRoomId)}/compact`,
-                {
-                    method: 'POST',
-                    headers: { Authorization: `Bearer ${internalToken}` }
-                }
-            ).catch(() => null);
+            // The first cost formula stops here, before compaction.
+            const roomsBeforeCompaction = await costs.read();
+            const doStats = sumCounts(
+                roomsBeforeCompaction.filter(({ roomId }) =>
+                    profiledRoomIds.includes(roomId)
+                )
+            );
 
-            const [browserProfileRes, workerdProfiles, doStats] =
-                await Promise.all([
-                    cdpM.send('Profiler.stop'),
-                    workerd.stopAndReadProfiles(),
-                    fetchProfileStats(profiledRoomIds, internalToken, false)
-                ]);
+            // Every edit is compacted once, and that is part of its cost.
+            const compact = async (): Promise<RoomCost[]> => {
+                const compacted = await requestDebugRoomControl(
+                    pageM,
+                    assetId,
+                    { action: 'debug-compact' }
+                );
+                expect(
+                    compacted.status,
+                    JSON.stringify(compacted.payload)
+                ).toBe(200);
+                await expect
+                    .poll(
+                        async () => {
+                            const { roomLogRowsInserted, roomLogRowsDeleted } =
+                                sumCounts(await costs.read());
+                            return roomLogRowsInserted - roomLogRowsDeleted;
+                        },
+                        {
+                            message: 'journal rows that compaction left behind',
+                            timeout: 30000
+                        }
+                    )
+                    .toBeLessThanOrEqual(0);
+                return costs.readSettled();
+            };
+            const roomsAfterCompaction = await compact();
+
+            const [browserProfileRes, workerdProfiles] = await Promise.all([
+                cdpM.send('Profiler.stop'),
+                workerd.stopAndReadProfiles()
+            ]);
+            const auxiliaryCpuMs = async (name: WorkerCpuBucket) => {
+                const profile = await auxiliary.get(name)?.stopAndReadProfile();
+                return profile
+                    ? sumActiveProfileMs(profile, name).totalMs
+                    : null;
+            };
+            const validatorMs = await auxiliaryCpuMs('validator');
+            const compactorMs = await auxiliaryCpuMs('compactor');
 
             const clientAgg = sumActiveProfileMs(
                 browserProfileRes?.profile as CpuProfile
@@ -684,8 +915,10 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
 
             const round2 = (v: number) => Math.round(v * 100) / 100;
             const roomCpuMs = round2(workerdAgg.roomMs / TOTAL_EDITS);
-            const validatorCpuMs = round2(workerdAgg.validatorMs / TOTAL_EDITS);
-            const compactorCpuMs = round2(workerdAgg.compactorMs / TOTAL_EDITS);
+            const cpuPerEdit = (ms: number | null) =>
+                ms === null ? 'not measured' : round2(ms / TOTAL_EDITS);
+            const validatorCpuMs = cpuPerEdit(validatorMs);
+            const compactorCpuMs = cpuPerEdit(compactorMs);
             const clientCpuMs = round2(clientAgg.totalMs / TOTAL_EDITS);
             const doStorageOps = round2(
                 (doStats.sqlReads + doStats.sqlWrites) / TOTAL_EDITS
@@ -697,8 +930,11 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
             // - DO requests: $0.15 / 1M requests
             // - DO duration (128 MB = 0.125 GB): $12.50 / 1M GB-s
             // - DO SQLite: $0.001 / 1M rows read + $1.00 / 1M rows written
-            const workerCpuUsd =
-                (roomCpuMs + validatorCpuMs + compactorCpuMs) * 0.02;
+            // This formula never saw the validator's and compactor's CPU, the
+            // setAlarm rows, compaction, R2 or the time a room waits. It
+            // stays as it was, so that cycles remain comparable; the billed
+            // cost is in the next line.
+            const workerCpuUsd = roomCpuMs * 0.02;
             const doReqUsd = (doStats.doRequests / TOTAL_EDITS) * 0.15;
             const doDurUsd = (doActiveMs / 1000) * 0.125 * 12.5;
             const doSqlUsd =
@@ -727,6 +963,73 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 })}`
             );
 
+            // What Cloudflare bills for the same 120 edits.
+            const all = sumCounts(roomsAfterCompaction);
+            console.log(
+                `[edit-cost] ${JSON.stringify({
+                    edits: TOTAL_EDITS,
+                    oldFormulaUsdPer1M: estUsdPer1M,
+                    newFormulaUsdPer1M: billedUsdPer1M(all, TOTAL_EDITS, [
+                        workerdAgg.roomMs,
+                        validatorMs,
+                        compactorMs
+                    ]),
+                    ofThatCompaction: billedUsdPer1M(
+                        countsSince(all, sumCounts(roomsBeforeCompaction)),
+                        TOTAL_EDITS
+                    ),
+                    perEdit: Object.fromEntries(
+                        COUNTERS.map((key) => [
+                            key,
+                            round2(all[key] / TOTAL_EDITS)
+                        ])
+                    ),
+                    // Edits are batched before they are sent, so requests
+                    // per edit vary between runs; per journal row they don't.
+                    requestsPerJournalRow: round2(
+                        (doStats.httpRequests + doStats.wsMessages) /
+                            Math.max(1, doStats.roomLogRowsInserted)
+                    )
+                })}`
+            );
+            const byRoomType = new Map<string, RoomCost[]>();
+            for (const room of roomsAfterCompaction) {
+                const type =
+                    room.roomId.slice(assetId.length + 1).split(':')[0] ||
+                    'hub';
+                byRoomType.set(type, [...(byRoomType.get(type) ?? []), room]);
+            }
+            for (const [roomType, rooms] of byRoomType) {
+                console.log(
+                    `[edit-cost] ${JSON.stringify({
+                        roomType,
+                        rooms: rooms.length,
+                        usdPer1M: billedUsdPer1M(sumCounts(rooms), TOTAL_EDITS)
+                    })}`
+                );
+            }
+
+            // A second round, one kind of edit at a time.
+            for (const [editType, run] of [
+                ['outline', outlineEdits],
+                ['kerning', (count: number) => kerningEdits(count, -110)],
+                ['undoRedo', undoRedoEdits],
+                ['multiGlyph', multiGlyphEdits]
+            ] as const) {
+                const before = sumCounts(await costs.readSettled());
+                await run(20);
+                await waitForCloudLiveIdle(pageM);
+                await waitForCloudLiveIdle(pageO2);
+                const after = sumCounts(await compact());
+                console.log(
+                    `[edit-cost] ${JSON.stringify({
+                        editType,
+                        edits: 20,
+                        usdPer1M: billedUsdPer1M(countsSince(after, before), 20)
+                    })}`
+                );
+            }
+
             const fatalErrorsM = errorsM.filter(
                 (e) => !e.startsWith('warning:')
             );
@@ -738,6 +1041,7 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
             expect(doStorageOps).toBeGreaterThan(0);
         } finally {
             workerd.close();
+            for (const session of auxiliary.values()) session.close();
             for (const s of workerSessions) {
                 await s.detach().catch(() => {});
             }
