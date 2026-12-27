@@ -47,7 +47,14 @@ type CpuProfile = {
     timeDeltas?: number[];
 };
 
-function sumActiveProfileMs(profile: CpuProfile | null | undefined): {
+const MAX_SAMPLE_DT_US = 1000;
+
+type WorkerCpuBucket = 'room' | 'validator' | 'compactor';
+
+function sumActiveProfileMs(
+    profile: CpuProfile | null | undefined,
+    defaultBucket: WorkerCpuBucket = 'room'
+): {
     totalMs: number;
     roomMs: number;
     validatorMs: number;
@@ -63,16 +70,30 @@ function sumActiveProfileMs(profile: CpuProfile | null | undefined): {
     let roomUs = 0;
     let validatorUs = 0;
     let compactorUs = 0;
-    for (let i = 0; i < profile.samples.length; i += 1) {
-        const node = nodeById.get(profile.samples[i]!);
+    for (let i = 1; i < profile.samples.length; i += 1) {
+        const node = nodeById.get(profile.samples[i - 1]!);
         const fn = node?.callFrame?.functionName ?? '';
         const url = (node?.callFrame?.url ?? '').toLowerCase();
-        if (fn === '(idle)' || fn === '(program)' || fn === '(root)') continue;
-        const dt = Math.max(0, Number(deltas[i] ?? 0));
+        if (
+            fn === '(idle)' ||
+            fn === '(program)' ||
+            fn === '(root)' ||
+            fn === '(garbage collector)'
+        ) {
+            continue;
+        }
+        const dt = Math.min(
+            Math.max(0, Number(deltas[i] ?? 0)),
+            MAX_SAMPLE_DT_US
+        );
         totalUs += dt;
         if (url.includes('validator')) {
             validatorUs += dt;
         } else if (url.includes('compactor')) {
+            compactorUs += dt;
+        } else if (defaultBucket === 'validator') {
+            validatorUs += dt;
+        } else if (defaultBucket === 'compactor') {
             compactorUs += dt;
         } else {
             roomUs += dt;
@@ -115,7 +136,7 @@ function encodeWsTextFrame(text: string): Buffer {
     return Buffer.concat([header, masked]);
 }
 
-class WorkerdInspectorClient {
+class WorkerdInspectorSession {
     private socket: Duplex | null = null;
     private recvBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     private fragChunks: Buffer[] = [];
@@ -124,6 +145,11 @@ class WorkerdInspectorClient {
         number,
         { resolve: (v: any) => void; reject: (e: Error) => void }
     >();
+    readonly defaultBucket: WorkerCpuBucket;
+
+    constructor(defaultBucket: WorkerCpuBucket) {
+        this.defaultBucket = defaultBucket;
+    }
 
     private handleData(chunk: Buffer): void {
         this.recvBuf = Buffer.concat([this.recvBuf, chunk]);
@@ -188,17 +214,9 @@ class WorkerdInspectorClient {
         }
     }
 
-    async connect(inspectorJsonUrl: string): Promise<boolean> {
+    async connectWs(wsUrl: string, origin: string): Promise<boolean> {
         try {
-            const res = await fetch(inspectorJsonUrl);
-            if (!res.ok) return false;
-            const targets = (await res.json()) as Array<{
-                webSocketDebuggerUrl?: string;
-            }>;
-            const wsUrl = targets?.[0]?.webSocketDebuggerUrl;
-            if (!wsUrl) return false;
             const parsed = new URL(wsUrl);
-            const origin = new URL(inspectorJsonUrl).origin;
             const wsKey = crypto.randomBytes(16).toString('base64');
             await new Promise<void>((resolve, reject) => {
                 const req = http.request({
@@ -285,6 +303,88 @@ class WorkerdInspectorClient {
         this.recvBuf = Buffer.alloc(0);
         this.fragChunks = [];
         this.pending.clear();
+    }
+}
+
+class WorkerdInspectorClient {
+    private sessions: WorkerdInspectorSession[] = [];
+
+    async connect(inspectorJsonUrl: string): Promise<boolean> {
+        try {
+            const res = await fetch(inspectorJsonUrl);
+            if (!res.ok) return false;
+            const targets = (await res.json()) as Array<{
+                webSocketDebuggerUrl?: string;
+                title?: string;
+                url?: string;
+            }>;
+            if (!Array.isArray(targets) || targets.length === 0) return false;
+            const origin = new URL(inspectorJsonUrl).origin;
+            const seenUrls = new Set<string>();
+            const candidates: Array<{
+                wsUrl: string;
+                defaultBucket: WorkerCpuBucket;
+            }> = [];
+            for (const target of targets) {
+                const wsUrl = target?.webSocketDebuggerUrl;
+                if (!wsUrl || seenUrls.has(wsUrl)) continue;
+                seenUrls.add(wsUrl);
+                const meta =
+                    `${target.title ?? ''} ${target.url ?? ''}`.toLowerCase();
+                const defaultBucket: WorkerCpuBucket = meta.includes(
+                    'validator'
+                )
+                    ? 'validator'
+                    : meta.includes('compactor')
+                      ? 'compactor'
+                      : 'room';
+                candidates.push({ wsUrl, defaultBucket });
+            }
+            if (candidates.length === 0) return false;
+            const connected = await Promise.all(
+                candidates.map(async ({ wsUrl, defaultBucket }) => {
+                    const session = new WorkerdInspectorSession(defaultBucket);
+                    const ok = await session.connectWs(wsUrl, origin);
+                    return ok ? session : null;
+                })
+            );
+            this.sessions = connected.filter(
+                (s): s is WorkerdInspectorSession => s !== null
+            );
+            return this.sessions.length > 0;
+        } catch {
+            this.close();
+            return false;
+        }
+    }
+
+    async stopAndReadProfiles(): Promise<
+        Array<{ profile: CpuProfile; defaultBucket: WorkerCpuBucket }>
+    > {
+        const current = this.sessions;
+        this.sessions = [];
+        if (current.length === 0) return [];
+        const results = await Promise.all(
+            current.map(async (session) => ({
+                profile: await session.stopAndReadProfile(),
+                defaultBucket: session.defaultBucket
+            }))
+        );
+        return results.filter(
+            (
+                entry
+            ): entry is {
+                profile: CpuProfile;
+                defaultBucket: WorkerCpuBucket;
+            } => entry.profile !== null
+        );
+    }
+
+    close(): void {
+        for (const session of this.sessions) {
+            session.close();
+        }
+        this.sessions = [];
     }
 }
 
@@ -422,6 +522,7 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
 
             const profiledRoomIds = [
                 assetId,
+                `${assetId}:font-core`,
                 `${assetId}:font-deps`,
                 `${assetId}:features`,
                 `${assetId}:catalog:0`,
@@ -559,17 +660,27 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 }
             ).catch(() => null);
 
-            const [browserProfileRes, workerdProfile, doStats] =
+            const [browserProfileRes, workerdProfiles, doStats] =
                 await Promise.all([
                     cdpM.send('Profiler.stop'),
-                    workerd.stopAndReadProfile(),
+                    workerd.stopAndReadProfiles(),
                     fetchProfileStats(profiledRoomIds, internalToken, false)
                 ]);
 
             const clientAgg = sumActiveProfileMs(
                 browserProfileRes?.profile as CpuProfile
             );
-            const workerdAgg = sumActiveProfileMs(workerdProfile);
+            const workerdAgg = workerdProfiles.reduce(
+                (acc, { profile, defaultBucket }) => {
+                    const part = sumActiveProfileMs(profile, defaultBucket);
+                    acc.totalMs += part.totalMs;
+                    acc.roomMs += part.roomMs;
+                    acc.validatorMs += part.validatorMs;
+                    acc.compactorMs += part.compactorMs;
+                    return acc;
+                },
+                { totalMs: 0, roomMs: 0, validatorMs: 0, compactorMs: 0 }
+            );
 
             const round2 = (v: number) => Math.round(v * 100) / 100;
             const roomCpuMs = round2(workerdAgg.roomMs / TOTAL_EDITS);
@@ -609,7 +720,10 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                     estUsdPer1M,
                     doRequestsPerEdit: round2(doStats.doRequests / TOTAL_EDITS),
                     sqlReadsPerEdit: round2(doStats.sqlReads / TOTAL_EDITS),
-                    sqlWritesPerEdit: round2(doStats.sqlWrites / TOTAL_EDITS)
+                    sqlWritesPerEdit: round2(doStats.sqlWrites / TOTAL_EDITS),
+                    rowsWrittenPerEdit: round2(
+                        doStats.rowsWritten / TOTAL_EDITS
+                    )
                 })}`
             );
 

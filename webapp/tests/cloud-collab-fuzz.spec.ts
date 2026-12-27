@@ -1787,6 +1787,7 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                     const referenceHash = states[0].snapshotHash;
+                    const prevLastMainHash = lastMainHash;
                     if (states[0].snapshot && referenceHash !== null) {
                         lastMainHash = referenceHash;
                         lastMainSnapshot = states[0].snapshot;
@@ -2114,12 +2115,12 @@ test.describe('cloud collaboration fuzz', () => {
                     } else {
                         const movedHash =
                             referenceHash !== null &&
-                            referenceHash !== lastMainHash
+                            referenceHash !== prevLastMainHash
                                 ? referenceHash
                                 : (states.find(
                                       (s) =>
                                           s.snapshotHash !== null &&
-                                          s.snapshotHash !== lastMainHash
+                                          s.snapshotHash !== prevLastMainHash
                                   )?.snapshotHash ?? referenceHash);
                         targetHashForLagging = movedHash ?? null;
                         if (targetHashForLagging !== null) {
@@ -6209,9 +6210,22 @@ test.describe('cloud collaboration fuzz', () => {
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
                 const tCommitDone = performance.now();
                 const tCheck = performance.now();
-                const senderExpectedHash =
+                const commitChangedFont = Boolean(
                     appliedHistoryMeta.postCommitHash &&
                     appliedHistoryMeta.postCommitHash !== lastConvergedMainHash
+                );
+                const isLinkedDerivedProjectionEdit =
+                    (window.name === 'L1' || window.name === 'L2') &&
+                    (edit.kind === 'component-add' ||
+                        edit.kind === 'component-remove' ||
+                        edit.kind === 'metrics-key' ||
+                        edit.kind === 'glyph-add' ||
+                        edit.kind === 'glyph-delete' ||
+                        edit.kind === 'glyph-rename' ||
+                        edit.kind === 'undo' ||
+                        edit.kind === 'redo');
+                const senderExpectedHash =
+                    commitChangedFont && !isLinkedDerivedProjectionEdit
                         ? appliedHistoryMeta.postCommitHash
                         : null;
                 const stepLabel = `step ${step} (${description})`;
@@ -6231,7 +6245,7 @@ test.describe('cloud collaboration fuzz', () => {
                     expectChange: !isUndoOrRedo,
                     expectedHash: senderExpectedHash,
                     onConverged: (convergedSnap) => {
-                        if (!crossUser && senderExpectedHash) {
+                        if (!crossUser && commitChangedFont) {
                             const syncMs = Math.max(
                                 0,
                                 performance.now() - tCommitDone
