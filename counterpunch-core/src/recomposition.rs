@@ -1787,6 +1787,38 @@ mod tests {
     }
 
     #[test]
+    fn cw13_component_cycles_end_recomposition_bounds_and_decomposition() {
+        for (names, automatic) in [(&["A"][..], true), (&["A", "B"], true), (&["A", "B"], false)] {
+            let mut font = Font::new();
+            font.masters.push(Master::new("Regular", "m1", Default::default()));
+            for (index, name) in names.iter().enumerate() {
+                let mut glyph = Glyph::new(name);
+                let mut drawing = Layer::new(400.0);
+                drawing.id = Some("m1".to_string());
+                drawing.master = LayerType::DefaultForMaster("m1".to_string());
+                let mut component = Component {
+                    reference: names[(index + 1) % names.len()].into(),
+                    ..Default::default()
+                };
+                set_component_automatic(&mut component, automatic);
+                drawing.shapes.push(Shape::Component(component));
+                glyph.layers.push(drawing);
+                font.glyphs.push(glyph);
+            }
+            let mut layer = FontLayer::from_base(Arc::new(font));
+            recompose_cascade(&mut layer, &[SmolStr::new("A")], Some("m1"));
+            let drawing = layer.get_glyph("A").unwrap().layers[0].clone();
+            crate::metrics::drawing_bounds(&layer, &drawing);
+            crate::metrics::to_compile_drawing_in_layer(
+                &layer,
+                layer.get_glyph("A").unwrap(),
+                &drawing,
+                automatic,
+            );
+        }
+    }
+
+    #[test]
     fn cw29_metrics_key_referencing_automatic_composite_reads_direct_sidebearing() {
         use babelfont::{Font, Glyph, Layer, LayerType, Master, Node, NodeType, Path, Shape};
         use std::sync::Arc;

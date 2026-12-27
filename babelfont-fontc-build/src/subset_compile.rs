@@ -791,10 +791,7 @@ pub(crate) fn run_gpos_fontc_and_splice(
     // discards `gpos_ttf`'s `head` table (copying `head` from `base_ttf` with
     // zeroed timestamps), so invoke `fontc::generate_font` directly without a
     // redundant `zero_head_timestamps` checksum pass or error-context formatting.
-    let mut fontc_opts = fontc::Options::default();
-    fontc_opts.skip_features = gpos_opts.skip_features;
-    let source = BabelfontIrSource::new(gpos_font, gpos_opts);
-    let gpos_ttf = fontc::generate_font(Box::new(source), fontc_opts).ok()?;
+    let gpos_ttf = compile_filtered(gpos_font, gpos_opts).ok()?;
     fast_ttf_patch::splice_gpos_into_ttf(
         base_ttf,
         base_glyph_order,
@@ -1990,6 +1987,7 @@ pub(crate) fn compile_cached_font_inner(
     // `apply_filter_pipeline_owned` below runs the single-pass filter pipeline.
     remove_background_layers_for_generation(&mut font_clone);
     sanitize_dangling_axis_references(&mut font_clone);
+    preflight_component_cycles(&mut font_clone, &compilation_options).map_err(err_to_js)?;
     drop(_cache_read_span);
 
     // Handle subset_glyphs option if present
@@ -2048,10 +2046,7 @@ pub(crate) fn compile_cached_font_inner(
 
     let _ir_compile_span = PerfSpan::start("compile_cached_font.ir_compile");
     let result = if can_compile_already_filtered(&filtered, &compilation_options) {
-        let mut fontc_opts = fontc::Options::default();
-        fontc_opts.skip_features = compilation_options.skip_features;
-        let source = BabelfontIrSource::new(filtered, compilation_options.clone());
-        fontc::generate_font(Box::new(source), fontc_opts).map_err(convert_fontc_error)
+        compile_filtered(filtered, compilation_options.clone())
     } else {
         // Rare post-compile tables (avar2, cmap14, symbol_cmap, VARC smart composites):
         // delegate to BabelfontIrSource::compile.

@@ -267,6 +267,9 @@ pub fn compile_materialized_font(
     mut font: babelfont::Font,
     request: &CompileRequest,
 ) -> CoreResult<Vec<u8>> {
+    // Before the filters, which may take a cycle apart.
+    babelfont::component_cycles::check_component_cycles(&font)
+        .map_err(|e| CoreError::Compile(e.to_string()))?;
     // CW-18 / CW-25: Compute `request.subset_glyphs` (plus component closure + `.notdef`)
     // without raw `font.glyphs.0.retain(...)` so `RetainGlyphs`/`SubsetLayout` sees
     // the full `old_glyphs` universe when subsetting OpenType features and kerning.
@@ -382,10 +385,7 @@ pub fn compile_materialized_font(
     // whenever no rare post-compile table (avar2, cmap14, symbolEncoding, VARC smart composites)
     // is needed.
     if can_compile_already_filtered(&font, &opts) {
-        let mut fontc_opts = fontc::Options::default();
-        fontc_opts.skip_features = opts.skip_features;
-        let source = BabelfontIrSource::new(font, opts);
-        fontc::generate_font(Box::new(source), fontc_opts)
+        BabelfontIrSource::compile_filtered(font, opts)
             .map_err(|e| CoreError::Compile(format!("fontc compilation failed: {e:?}")))
     } else {
         BabelfontIrSource::compile(font, opts)
@@ -645,6 +645,29 @@ mod tests {
             Some("uni00A2.VAR.2")
         );
         assert_eq!(font.glyphs.get("euro.VAR.1").unwrap().production_name, None);
+    }
+
+    #[test]
+    fn cw13_component_cycle_fails_to_compile_and_names_the_glyphs() {
+        let mut font = babelfont::Font::new();
+        let mut master = babelfont::Master::new("Regular", "m1", Default::default());
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        master.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(master);
+        for (name, used) in [("A", "B"), ("B", "A")] {
+            let mut glyph = babelfont::Glyph::new(name);
+            glyph.exported = name == "A";
+            let mut layer = babelfont::Layer::new(500.0);
+            layer.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+            layer.shapes.push(babelfont::Shape::Component(babelfont::Component {
+                reference: used.into(),
+                ..Default::default()
+            }));
+            glyph.layers.push(layer);
+            font.glyphs.push(glyph);
+        }
+        let error = compile_materialized_font(font, &CompileRequest::default()).unwrap_err();
+        assert!(error.to_string().contains("A → B → A"), "{error}");
     }
 
     #[test]

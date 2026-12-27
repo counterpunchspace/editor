@@ -27163,3 +27163,113 @@ fn cw9_layout_closure_cache_cleared_on_rebuild_invalidation_and_cold_apply_yjs_u
     clear_font_cache();
     reset_ydoc_set();
 }
+
+/// Runs `body` on a thread of its own, so that a compile that never returns
+/// fails the test instead of hanging the run.
+fn cycle_in_time(body: impl FnOnce() + Send + 'static) {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        body();
+        let _ = send.send(());
+    });
+    receive
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the compile never returned, or panicked");
+}
+
+/// One drawing with an outline of its own and the given components.
+fn cycle_drawing(components: &[&str]) -> serde_json::Value {
+    let mut shapes = vec![json!({
+        "nodes": [
+            { "x": 50.0, "y": 0.0, "nodetype": "Line" },
+            { "x": 350.0, "y": 0.0, "nodetype": "Line" },
+            { "x": 350.0, "y": 700.0, "nodetype": "Line" }
+        ],
+        "closed": true
+    })];
+    shapes.extend(components.iter().map(|name| json!({ "reference": name })));
+    json!({
+        "id": "M0",
+        "width": 500,
+        "master": { "type": "DefaultForMaster", "master": "M0" },
+        "shapes": shapes,
+        "anchors": [{ "name": "top", "x": 200.0, "y": 700.0 }]
+    })
+}
+
+fn cycle_store(glyphs: &[(&str, &[&str])]) {
+    let mut font: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+    font["axes"] = json!([]);
+    font["masters"][0]["location"] = json!({});
+    font["masters"][0]["id"] = json!("M0");
+    font["glyphs"] = glyphs
+        .iter()
+        .map(|(name, components)| {
+            json!({
+                "name": name,
+                "category": "Base",
+                "exported": true,
+                "layers": [cycle_drawing(components)]
+            })
+        })
+        .collect();
+    clear_font_cache();
+    reset_ydoc_set();
+    store_font(&font.to_string()).expect("store_font");
+    let names: Vec<&str> = glyphs.iter().map(|(name, _)| *name).collect();
+    prime_layout_closure_cache("cycle", &json!(names).to_string()).expect("prime closure");
+}
+
+fn cycle_options() -> CompilationOptions {
+    CompilationOptions {
+        dont_use_production_names: true,
+        drop_incompatible_paths: true,
+        produce_varc_table: false,
+        ..CompilationOptions::default()
+    }
+}
+
+#[test]
+fn cycle_editing_compiles_leave_out_the_component_that_closes_a_cycle() {
+    cycle_in_time(|| {
+        for glyphs in [
+            &[("A", &["A"][..]), ("B", &["A"])][..],
+            &[("A", &["B"]), ("B", &["A"])],
+            &[("A", &["C"]), ("B", &["A"]), ("C", &["B"])],
+        ] {
+            cycle_store(glyphs);
+            compile_cached_font_from_last_layout_closure_with_options(cycle_options())
+                .expect("committed compile");
+        }
+        clear_font_cache();
+    });
+}
+
+#[test]
+fn cycle_live_preview_that_closes_a_cycle_compiles() {
+    cycle_in_time(|| {
+        for component in ["A", "B"] {
+            cycle_store(&[("A", &[]), ("B", &["A"])]);
+            compile_cached_font_from_last_layout_closure_with_options(cycle_options())
+                .expect("committed compile");
+            let layers = json!([{
+                "glyphName": "A",
+                "layerId": "M0",
+                "layerData": cycle_drawing(&[component])
+            }]);
+            let meta = json!({
+                "changedGlyphs": ["A"],
+                "layerTargets": [{ "glyphName": "A", "layerId": "M0" }]
+            });
+            apply_preview_layer_overlay_internal(&layers.to_string(), &meta.to_string())
+                .expect("overlay");
+            assert!(adopt_preview_layout_closure_from_last());
+            compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
+                cycle_options(),
+                false,
+            )
+            .expect("preview compile");
+        }
+        clear_font_cache();
+    });
+}

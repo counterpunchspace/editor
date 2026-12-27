@@ -1,4 +1,5 @@
 use babelfont::{
+    component_cycles::{break_component_cycles, check_component_cycles},
     convertors::fontir::{BabelfontIrSource, CompilationOptions},
     filters::{
         path_is_subtraction, Fip001Boolean, FontFilter as _,
@@ -6028,6 +6029,7 @@ fn apply_filter_pipeline_inner(
     sanitize_dangling_axis_references(&mut filtered);
 
     if !names_and_features_only {
+        preflight_component_cycles(&mut filtered, options).map_err(err_to_js)?;
         apply_expand_strokes_and_booleans(&mut filtered, false)?;
 
         drop_incompatible_paths_and_components(&mut filtered, options)?;
@@ -6603,35 +6605,37 @@ pub fn set_compile_feature_overlay(text: &str) {
     }
 }
 
-fn convert_fontc_error(e: fontc::Error) -> BabelfontError {
-    match e {
-        fontc::Error::Backend(fontbe::error::Error::FeaCompileError(x)) => {
-            if let Some(diags) = x.diagnostics() {
-                let messages: Vec<String> = diags
-                    .diagnostics()
-                    .iter()
-                    .map(|d| {
-                        format!(
-                            "FeatureError {{ message: {:?}, span: {:?}, is_error: {} }}",
-                            d.message.text,
-                            d.span(),
-                            d.is_error()
-                        )
-                    })
-                    .collect();
-                BabelfontError::General(format!(
-                    "Feature compilation error: [{}]",
-                    messages.join(", ")
-                ))
-            } else {
-                BabelfontError::General(format!(
-                    "Feature compilation error: {}",
-                    x.display_verbose()
-                ))
-            }
-        }
-        other => BabelfontError::General(format!("Font generation error: {:#?}", other)),
+/// Before a compile, looks for components that lead back to their own glyph,
+/// which fontc never returns from. An editing compile leaves out the ones that
+/// close the cycle and says so; an export fails and names the glyphs.
+fn preflight_component_cycles(
+    font: &mut babelfont::Font,
+    options: &CompilationOptions,
+) -> Result<(), BabelfontError> {
+    if !options.drop_incompatible_paths {
+        return check_component_cycles(font);
     }
+    for _cycle in break_component_cycles(font) {
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::warn_1(
+            &format!(
+                "[Rust] Left out a component that leads back to its own glyph: {}",
+                _cycle.join(" → ")
+            )
+            .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Compiles a font that went through the filter pipeline. Every direct fontc
+/// call is made here, the others by `BabelfontIrSource::compile`.
+fn compile_filtered(
+    mut font: babelfont::Font,
+    options: CompilationOptions,
+) -> Result<Vec<u8>, BabelfontError> {
+    preflight_component_cycles(&mut font, &options)?;
+    BabelfontIrSource::compile_filtered(font, options)
 }
 
 #[cfg(test)]
@@ -7519,10 +7523,7 @@ fn compile_and_splice_mini_font(
     mini_opts.skip_kerning = true;
     mini_opts.produce_varc_table = false;
 
-    let mut mini_fontc_opts = fontc::Options::default();
-    mini_fontc_opts.skip_features = mini_opts.skip_features;
-    let source = BabelfontIrSource::new(mini_font, mini_opts);
-    let mini_ttf = match fontc::generate_font(Box::new(source), mini_fontc_opts) {
+    let mini_ttf = match compile_filtered(mini_font, mini_opts) {
         Ok(bytes) => bytes,
         Err(_e) => {
             #[cfg(test)]
@@ -7589,10 +7590,7 @@ fn compile_and_splice_or_append_mini_font(
     mini_opts.skip_kerning = true;
     mini_opts.produce_varc_table = false;
 
-    let mut mini_fontc_opts = fontc::Options::default();
-    mini_fontc_opts.skip_features = mini_opts.skip_features;
-    let source = BabelfontIrSource::new(mini_font, mini_opts);
-    let mini_ttf = fontc::generate_font(Box::new(source), mini_fontc_opts).ok()?;
+    let mini_ttf = compile_filtered(mini_font, mini_opts).ok()?;
     fast_ttf_patch::splice_and_append_glyphs_into_ttf(
         base_ttf,
         base_glyph_order,
@@ -7943,10 +7941,7 @@ fn compile_filtered_with_feature_debug_context(
     sanitize_dangling_axis_references(&mut font);
     prepare_features_for_compile(&mut font, options);
     let result = if can_compile_already_filtered(&font, options) {
-        let mut fontc_opts = fontc::Options::default();
-        fontc_opts.skip_features = options.skip_features;
-        let source = BabelfontIrSource::new(font, options.clone());
-        fontc::generate_font(Box::new(source), fontc_opts).map_err(convert_fontc_error)
+        compile_filtered(font, options.clone())
     } else {
         // Rare post-compile tables (avar2, cmap14, symbol_cmap, VARC smart composites):
         // delegate to BabelfontIrSource::compile.
@@ -8696,6 +8691,7 @@ fn extract_subset_glyphs_option(options: &JsValue) -> Option<Vec<String>> {
 pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<u8>, JsValue> {
     let _compile_span = PerfSpan::start("compile_babelfont.total");
     let subset_glyphs = extract_subset_glyphs_option(options);
+    let options = parse_compilation_options(options);
 
     let _parse_span = PerfSpan::start("compile_babelfont.parse_json");
     // CW-269: Direct streaming deserialization without building a full-font
@@ -8703,6 +8699,7 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
     let mut font: babelfont::Font = serde_json::from_str(babelfont_json)
         .map_err(|e| JsValue::from_str(&format!("JSON parse error: {}", e)))?;
     remove_background_layers_for_generation(&mut font);
+    preflight_component_cycles(&mut font, &options).map_err(err_to_js)?;
     drop(_parse_span);
 
     let subset_pre_filtered = if let Some(subset_glyphs) = subset_glyphs {
@@ -8753,7 +8750,6 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
         false
     };
 
-    let options = parse_compilation_options(options);
     if !subset_pre_filtered {
         prepare_unfiltered_font_for_compile(&mut font)?;
     }
