@@ -1,5 +1,6 @@
 const {
-    rebasePythonExecutionBaseline
+    rebasePythonExecutionBaseline,
+    rebasePythonExecutionBaselineInPlace
 } = require('../js/python-execution-baseline.ts');
 
 describe('python execution baseline', () => {
@@ -25,5 +26,30 @@ describe('python execution baseline', () => {
                 '/missing/path'
             ])
         ).toBe(before);
+    });
+
+    test('rebasePythonExecutionBaselineInPlace folds remote top-level and glyph updates', () => {
+        const before = {
+            features: { classes: {}, prefixes: {}, features: [] },
+            glyphs: [{ name: 'a', layers: [{ id: 'regular', width: 500 }] }]
+        };
+        const live = {
+            features: {
+                classes: { c: { code: 'a' } },
+                prefixes: {},
+                features: [['ss01', { code: 'sub a by a;' }]]
+            },
+            glyphs: [{ name: 'a', layers: [{ id: 'regular', width: 640 }] }]
+        };
+        const status = rebasePythonExecutionBaselineInPlace(before, live, [
+            'features.features.0',
+            'glyphs.a.layers.regular.width'
+        ]);
+        expect(status).toBe('updated');
+        expect(before.features.features).toHaveLength(1);
+        expect(before.glyphs[0].layers[0].width).toBe(640);
+        expect(rebasePythonExecutionBaselineInPlace(before, live, [''])).toBe(
+            'replace-all'
+        );
     });
 });

@@ -50,7 +50,10 @@ import {
     inspectYjsUpdateV1
 } from './rust-yrs';
 import { assertCompileStamp } from './edit-intent';
-import { rebasePythonExecutionBaseline } from './python-execution-baseline';
+import {
+    rebasePythonExecutionBaseline,
+    rebasePythonExecutionBaselineInPlace
+} from './python-execution-baseline';
 import {
     jsonToCoreFontMap,
     fillGlyphYMap,
@@ -14506,17 +14509,9 @@ export class PatchSyncEngine {
                     options
                 );
             }
-            const pythonBaseline = window.pythonExecutionHistoryContext;
-            if (pythonBaseline?.beforeFontDataJson && this._docView()) {
-                pythonBaseline.beforeFontDataJson =
-                    rebasePythonExecutionBaseline(
-                        pythonBaseline.beforeFontDataJson,
-                        this._docView(),
-                        effectiveRemoteEntries.map((entry) =>
-                            String(entry.path || '')
-                        )
-                    );
-            }
+            this._rebaseActivePythonBaseline(
+                effectiveRemoteEntries.map((entry) => String(entry.path || ''))
+            );
             // CW-100: Compute replay snapshots BEFORE firing `_yjsWorkerCallback`
             // so main-thread snapshot serialization never overlaps with compile-worker
             // allocations in shared `__wasmMemory`.
@@ -15233,6 +15228,51 @@ export class PatchSyncEngine {
                 delete fontRecord[key];
             }
         }
+        const rebasedKeys = [...nextTopLevelKeys].filter(
+            (key) => key !== 'glyphs' && key !== 'glyphOrder'
+        );
+        if (rebasedKeys.length > 0) {
+            this._rebaseActivePythonBaseline(rebasedKeys);
+        }
+    }
+    private _rebaseActivePythonBaseline(paths: string[]): void {
+        if (!paths.length) return;
+        const pythonBaseline = window.pythonExecutionHistoryContext;
+        const docView = this._docView();
+        if (
+            !pythonBaseline ||
+            !docView ||
+            (pythonBaseline.bridge && pythonBaseline.bridge !== this)
+        ) {
+            return;
+        }
+        if (pythonBaseline.beforeFontDataJson) {
+            pythonBaseline.beforeFontDataJson = rebasePythonExecutionBaseline(
+                pythonBaseline.beforeFontDataJson,
+                docView,
+                paths
+            );
+            return;
+        }
+        if (pythonBaseline.beforeRustDocHandle != null) {
+            const beforeRoot = createRustDocRootView(
+                pythonBaseline.beforeRustDocHandle
+            );
+            if (!beforeRoot) return;
+            const mode = rebasePythonExecutionBaselineInPlace(
+                beforeRoot,
+                docView,
+                paths
+            );
+            if (mode === 'replace-all') {
+                const liveHandle = getRustDocHandle(docView);
+                if (liveHandle !== null) {
+                    closeRustDoc(pythonBaseline.beforeRustDocHandle);
+                    pythonBaseline.beforeRustDocHandle =
+                        copyRustDoc(liveHandle);
+                }
+            }
+        }
     }
     private _rehydrateEntireFontJsonFromYDoc(options?: {
         mergeExistingGlyphs?: boolean;
@@ -15389,10 +15429,11 @@ export class PatchSyncEngine {
     }
     private _captureYDocFontJson(): Record<string, unknown> {
         const snapshot: Record<string, unknown> = {};
-        this.fontMap.forEach((value: unknown, key: string) => {
-            if (key === 'glyphs' || key === 'glyphOrder') return;
-            snapshot[key] = fromYType(value);
-        });
+        for (const key of this._logicalTopLevelKeys()) {
+            if (key === 'glyphs' || key === 'glyphOrder') continue;
+            const value = this._readTopLevelJsonFromY(key);
+            if (value !== undefined) snapshot[key] = value;
+        }
         const liveCatalog = catalogFromCoreJson(snapshot)?.glyphCatalog;
         const orderedGlyphNames = this._orderedGlyphNamesFromYDoc(liveCatalog);
         const glyphs: Unsafe[] = [];

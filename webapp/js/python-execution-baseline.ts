@@ -147,6 +147,50 @@ function deletePath(root: unknown, segments: string[]): boolean {
     return true;
 }
 
+export function rebasePythonExecutionBaselineInPlace(
+    before: Record<string, unknown>,
+    fontJson: unknown,
+    paths: string[]
+): 'unchanged' | 'updated' | 'replace-all' {
+    if (!paths.length || !fontJson || typeof fontJson !== 'object') {
+        return 'unchanged';
+    }
+    const topLevelKeys = new Set<string>();
+    const glyphNames = new Set<string>();
+    for (const path of paths) {
+        const segments = segmentsOf(path);
+        if (!segments.length) {
+            return 'replace-all';
+        }
+        if (segments[0] === 'glyphs' && segments.length >= 2) {
+            glyphNames.add(segments[1]);
+        } else {
+            topLevelKeys.add(segments[0]);
+        }
+    }
+    let changed = false;
+    for (const key of topLevelKeys) {
+        const source = readPath(fontJson, [key]);
+        if (source.found) {
+            const cloned = JSON.parse(JSON.stringify(source.value));
+            changed = writePath(before, [key], cloned) || changed;
+        } else {
+            changed = deletePath(before, [key]) || changed;
+        }
+    }
+    for (const glyphName of glyphNames) {
+        const source = readPath(fontJson, ['glyphs', glyphName]);
+        if (source.found) {
+            const cloned = JSON.parse(JSON.stringify(source.value));
+            changed =
+                writePath(before, ['glyphs', glyphName], cloned) || changed;
+        } else {
+            changed = deletePath(before, ['glyphs', glyphName]) || changed;
+        }
+    }
+    return changed ? 'updated' : 'unchanged';
+}
+
 export function rebasePythonExecutionBaseline(
     beforeFontDataJson: string,
     fontJson: unknown,

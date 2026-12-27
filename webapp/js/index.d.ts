@@ -538,12 +538,17 @@ declare global {
             beforeFontDataJson: string | null;
             beforeCoreJson?: string | null;
             beforeGlyphJsonByName?: Map<string, string> | null;
+            beforeRustDocHandle?: number | null;
+            beforeRustDocRevision?: number | null;
+            beforeRustDocMetaRevision?: number | null;
             code: string | null;
             label: string;
             startedAt: number;
             historySummary?: string | null;
             transactionStarted: boolean;
             releaseRecordingSuppression: (() => void) | null;
+            font?: any;
+            bridge?: any;
         } | null;
 
         // From pyodide-official-console.js

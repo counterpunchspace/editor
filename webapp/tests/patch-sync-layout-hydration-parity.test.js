@@ -206,6 +206,29 @@ describe('Room Layout 2 sharded document hydration parity (features, catalog:*, 
         }
     });
 
+    test('captureYDocFontJson includes Room Layout 2 features, catalog, codepoints, and station kerning', () => {
+        const shards = createLayout2SourceShards(10);
+
+        const target = new PatchSyncEngine('dst-capture-l2');
+        const docHandle = openRustDoc(makeLayout2FontJson(0));
+        try {
+            target.setFontJson(createRustDocRootView(docHandle));
+            target.applyDocumentSetState(shards);
+
+            const captured = target.captureYDocFontJson();
+            expect(captured.features).toBeDefined();
+            expect(captured.features.features).toHaveLength(1);
+            expect(captured.features.features[0][0]).toBe('ss01');
+            expect(captured.features.classes.fuzz.code).toBe('g0 g1');
+            expect(Object.keys(captured.glyphCatalog).length).toBe(10);
+            expect(captured.codepointIndex['65']).toEqual(['id-g0']);
+            expect(captured.masters[0].kerning['g0:g1']).toBe(-42);
+        } finally {
+            target.destroy();
+            closeRustDoc(docHandle);
+        }
+    });
+
     test('mergeLayoutDocumentsIntoFontJson initializes empty features when features layout doc has no features key', () => {
         const emptyFeaturesDoc = new Y.Doc({ gc: true });
         try {
