@@ -1197,100 +1197,8 @@ impl CloudRoomState {
     /// Re-hydrate a `babelfont::Font` from the current live `yrs::Doc` shards.
     pub fn hydrate_font(&mut self) -> CoreResult<Font> {
         self.glyph_name_to_shard.clear();
-
-        let core_doc = self
-            .docs
-            .get("font-core")
-            .ok_or_else(|| CoreError::Hydration("Document set missing 'font-core'".into()))?;
-
-        let mut font_obj = {
-            let txn = core_doc.transact();
-            let root = txn
-                .get_map("font")
-                .ok_or_else(|| CoreError::Hydration("font-core missing root 'font' map".into()))?;
-            let JsonValue::Object(mut obj) = ymap_to_json(&txn, &root) else {
-                return Err(CoreError::Hydration(
-                    "font-core 'font' is not an object".into(),
-                ));
-            };
-            normalize_core_font_json(&mut obj);
-            obj
-        };
-
-        // Room Layout 2: overlay `features` shard if present
-        if let Some(feat_doc) = self.docs.get("features") {
-            let txn = feat_doc.transact();
-            if let Some(root) = txn.get_map("font") {
-                if let Some(feat_val) = root.get(&txn, "features") {
-                    let mut feat_json = yval_to_json(&txn, feat_val);
-                    normalize_features_json(&mut feat_json);
-                    font_obj.insert("features".to_string(), feat_json);
-                }
-            }
-        }
-
-        // Room Layout 2: overlay active `kerning:<n>` shards into `masters[i].kerning` / `kerning_rtl`
-        let mut layout2_kern: HashMap<String, JsonMap<String, JsonValue>> = HashMap::new();
-        let mut layout2_kern_rtl: HashMap<String, JsonMap<String, JsonValue>> = HashMap::new();
-        let mut kerning_doc_ids: Vec<&String> = self
-            .docs
-            .keys()
-            .filter(|doc_id| {
-                doc_id.starts_with("kerning:")
-                    && self
-                        .room_layout
-                        .as_ref()
-                        .map_or(true, |layout| layout.is_active_kerning_shard(doc_id))
-            })
-            .collect();
-        kerning_doc_ids.sort();
-        for doc_id in kerning_doc_ids {
-            let Some(doc) = self.docs.get(doc_id) else {
-                continue;
-            };
-            let txn = doc.transact();
-            if let Some(kmap) = txn.get_map("kerning") {
-                for (raw_key, val) in kmap.iter(&txn) {
-                    let jv = yval_to_json(&txn, val);
-                    if jv.is_null() {
-                        continue;
-                    }
-                    let mut parts = raw_key.splitn(3, '|');
-                    if let (Some(master_id), Some(dir), Some(pair)) =
-                        (parts.next(), parts.next(), parts.next())
-                    {
-                        if dir == "r" {
-                            layout2_kern_rtl
-                                .entry(master_id.to_string())
-                                .or_default()
-                                .insert(pair.to_string(), jv);
-                        } else {
-                            layout2_kern
-                                .entry(master_id.to_string())
-                                .or_default()
-                                .insert(pair.to_string(), jv);
-                        }
-                    }
-                }
-            }
-        }
-        if self.room_layout.is_some() {
-            if let Some(JsonValue::Array(masters)) = font_obj.get_mut("masters") {
-                for m in masters.iter_mut() {
-                    if let Some(mobj) = m.as_object_mut() {
-                        let mid = mobj
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let km = layout2_kern.remove(&mid).unwrap_or_default();
-                        mobj.insert("kerning".to_string(), JsonValue::Object(km));
-                        let km_rtl = layout2_kern_rtl.remove(&mid).unwrap_or_default();
-                        mobj.insert("kerning_rtl".to_string(), JsonValue::Object(km_rtl));
-                    }
-                }
-            }
-        }
+        let mut font_obj = self.stored_header()?;
+        let core_doc = &self.docs["font-core"];
 
         // Collect tombstoned glyph shard IDs (`{ deleted: true }` or null) from
         // Layout 1 `font-core.glyphCatalog` (only when `room_layout` is absent, CT-31)
@@ -1435,19 +1343,112 @@ impl CloudRoomState {
         }
 
         font_obj.insert("glyphs".to_string(), JsonValue::Array(ordered_glyphs));
-        font_obj
-            .entry("date".to_string())
-            .or_insert_with(|| JsonValue::String("2026-01-01T00:00:00Z".to_string()));
-        font_obj
-            .entry("features".to_string())
-            .or_insert_with(|| serde_json::json!({"classes": {}, "prefixes": {}, "features": []}));
-        font_obj
-            .entry("names".to_string())
-            .or_insert_with(|| serde_json::json!({}));
+        font_from_stored(font_obj)
+    }
 
-        let font: Font = serde_json::from_value(JsonValue::Object(font_obj))
-            .map_err(|e| CoreError::Hydration(format!("Failed to deserialize hydrated font: {e}")))?;
-        Ok(font)
+    /// The font without its glyphs, as Babelfont JSON holding exactly the
+    /// values the room stores: no defaults and no rounding.
+    fn stored_header(&self) -> CoreResult<JsonMap<String, JsonValue>> {
+        let core_doc = self
+            .docs
+            .get("font-core")
+            .ok_or_else(|| CoreError::Hydration("Document set missing 'font-core'".into()))?;
+
+        let mut font_obj = {
+            let txn = core_doc.transact();
+            let root = txn
+                .get_map("font")
+                .ok_or_else(|| CoreError::Hydration("font-core missing root 'font' map".into()))?;
+            let JsonValue::Object(mut obj) = ymap_to_json(&txn, &root) else {
+                return Err(CoreError::Hydration(
+                    "font-core 'font' is not an object".into(),
+                ));
+            };
+            normalize_core_font_json(&mut obj);
+            obj
+        };
+
+        // Room Layout 2: overlay `features` shard if present
+        if let Some(feat_doc) = self.docs.get("features") {
+            let txn = feat_doc.transact();
+            if let Some(root) = txn.get_map("font") {
+                if let Some(feat_val) = root.get(&txn, "features") {
+                    let mut feat_json = yval_to_json(&txn, feat_val);
+                    normalize_features_json(&mut feat_json);
+                    font_obj.insert("features".to_string(), feat_json);
+                }
+            }
+        }
+
+        // Room Layout 2: overlay active `kerning:<n>` shards into `masters[i].kerning` / `kerning_rtl`
+        let mut layout2_kern: HashMap<String, JsonMap<String, JsonValue>> = HashMap::new();
+        let mut layout2_kern_rtl: HashMap<String, JsonMap<String, JsonValue>> = HashMap::new();
+        let mut kerning_doc_ids: Vec<&String> = self
+            .docs
+            .keys()
+            .filter(|doc_id| {
+                doc_id.starts_with("kerning:")
+                    && self
+                        .room_layout
+                        .as_ref()
+                        .map_or(true, |layout| layout.is_active_kerning_shard(doc_id))
+            })
+            .collect();
+        kerning_doc_ids.sort();
+        for doc_id in kerning_doc_ids {
+            let Some(doc) = self.docs.get(doc_id) else {
+                continue;
+            };
+            let txn = doc.transact();
+            if let Some(kmap) = txn.get_map("kerning") {
+                for (raw_key, val) in kmap.iter(&txn) {
+                    let jv = yval_to_json(&txn, val);
+                    if jv.is_null() {
+                        continue;
+                    }
+                    let mut parts = raw_key.splitn(3, '|');
+                    if let (Some(master_id), Some(dir), Some(pair)) =
+                        (parts.next(), parts.next(), parts.next())
+                    {
+                        if dir == "r" {
+                            layout2_kern_rtl
+                                .entry(master_id.to_string())
+                                .or_default()
+                                .insert(pair.to_string(), jv);
+                        } else {
+                            layout2_kern
+                                .entry(master_id.to_string())
+                                .or_default()
+                                .insert(pair.to_string(), jv);
+                        }
+                    }
+                }
+            }
+        }
+        if self.room_layout.is_some() {
+            if let Some(JsonValue::Array(masters)) = font_obj.get_mut("masters") {
+                for m in masters.iter_mut() {
+                    if let Some(mobj) = m.as_object_mut() {
+                        let mid = mobj
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        for (key, by_station) in [
+                            ("kerning", &mut layout2_kern),
+                            ("kerning_rtl", &mut layout2_kern_rtl),
+                        ] {
+                            match by_station.remove(&mid) {
+                                Some(pairs) => mobj.insert(key.to_string(), pairs.into()),
+                                None => mobj.remove(key),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(font_obj)
     }
 
     /// Stage pending local edits into `self.docs` and record pre-mutation base
@@ -1581,13 +1582,24 @@ impl CloudRoomState {
         // 3. Write font-core (and Room Layout 2 `features`, `kerning:*` shards)
         if touched_core {
             // CT-7: serialize only header fields — never `serde_json::to_value(font)` over all glyphs!
-            let header_obj = serialize_font_header_fields(font)?;
+            let ours = JsonValue::Object(serialize_font_header_fields(font)?);
+            // CT-38: Like the glyphs, write only what this session edited.
+            let stored = self.stored_header()?;
+            let base = JsonValue::Object(serialize_font_header_fields(&font_from_stored(
+                stored.clone(),
+            )?)?);
+            let stored = JsonValue::Object(stored);
+            let header = merge_edits(&ours, &base, &stored);
+            let header_obj = header.as_object().expect("a merged header is an object");
             let glyph_order: Vec<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
 
             // Room Layout 2: sync `features` and `kerning:<n>` shards
             if let Some(layout) = self.room_layout.clone() {
                 // CT-4: Room Layout 2 `features` shard
-                if let Some(feat_val) = header_obj.get("features") {
+                let feat_val = header_obj
+                    .get("features")
+                    .filter(|v| Some(*v) != stored.get("features"));
+                if let Some(feat_val) = feat_val {
                     self.mutate_shard_tracked("features".to_string(), true, |txn| {
                         let root = txn.get_or_insert_map("font");
                         let fmap = get_or_insert_child_map(txn, &root, "features");
@@ -1597,48 +1609,36 @@ impl CloudRoomState {
                 }
 
                 // Room Layout 2: sync `kerning:<n>` shards
-                if let Some(JsonValue::Array(masters)) = header_obj.get("masters") {
-                    let mut kern_by_bucket: HashMap<String, HashMap<String, i64>> = HashMap::new();
-                    for m in masters {
-                        let Some(mobj) = m.as_object() else { continue };
-                        let mid = mobj.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        if mid.is_empty() {
-                            continue;
-                        }
-                        for (field, is_rtl) in [("kerning", false), ("kerning_rtl", true)] {
-                            if let Some(JsonValue::Object(kmap)) = mobj.get(field) {
-                                let dir = if is_rtl { "r" } else { "l" };
-                                for (pair, val) in kmap {
-                                    if let Some(v) = val.as_i64() {
-                                        let kdoc_id = layout.kerning_doc_id(pair);
-                                        let full_key = format!("{mid}|{dir}|{pair}");
-                                        kern_by_bucket
-                                            .entry(kdoc_id)
-                                            .or_default()
-                                            .insert(full_key, v);
-                                    }
+                let held = kerning_by_key(&base);
+                let desired = kerning_by_key(&ours);
+                let mut edits: HashMap<String, Vec<(&String, Option<i64>)>> = HashMap::new();
+                for key in held.keys().filter(|key| !desired.contains_key(*key)) {
+                    edits
+                        .entry(kerning_doc_id(&layout, key))
+                        .or_default()
+                        .push((key, None));
+                }
+                for (key, value) in desired.iter().filter(|(key, v)| held.get(*key) != Some(v)) {
+                    edits
+                        .entry(kerning_doc_id(&layout, key))
+                        .or_default()
+                        .push((key, Some(*value)));
+                }
+                for (kdoc_id, edits) in edits {
+                    self.mutate_shard_tracked(kdoc_id, true, |txn| {
+                        let kmap = txn.get_or_insert_map("kerning");
+                        for (key, value) in edits {
+                            match value {
+                                Some(v) => {
+                                    set_if_changed_any(txn, &kmap, key, Any::Number(v as f64))
+                                }
+                                None => {
+                                    kmap.remove(txn, key);
                                 }
                             }
                         }
-                    }
-                    for i in 0..layout.kerning_buckets {
-                        let kdoc_id = format!("kerning:{}", layout.kerning_base + i);
-                        let desired = kern_by_bucket.remove(&kdoc_id).unwrap_or_default();
-                        self.mutate_shard_tracked(kdoc_id, true, |txn| {
-                            let kmap = txn.get_or_insert_map("kerning");
-                            retain_ymap_keys(txn, &kmap, |k| desired.contains_key(k));
-                            for (k, v) in desired {
-                                let same = kmap
-                                    .get(txn, k.as_str())
-                                    .and_then(|val| yval_to_json(txn, val).as_i64())
-                                    == Some(v);
-                                if !same {
-                                    kmap.insert(txn, k.as_str(), Any::Number(v as f64));
-                                }
-                            }
-                            Ok(())
-                        })?;
-                    }
+                        Ok(())
+                    })?;
                 }
             }
 
@@ -1650,12 +1650,14 @@ impl CloudRoomState {
                 sync_core_font_into_ymap(
                     txn,
                     &font_map,
-                    &header_obj,
+                    header_obj,
+                    &stored,
                     &glyph_order,
                     is_layout2,
                     font,
                     &catalog_glyphs,
                     &removed_shard_ids,
+                    removed_glyphs,
                 )
             })?;
         }
@@ -3391,24 +3393,136 @@ fn normalize_core_font_json(obj: &mut JsonMap<String, JsonValue>) {
         }
     }
 
-    if let Some(JsonValue::Array(masters)) = obj.get_mut("masters") {
-        for master in masters.iter_mut() {
-            if let Some(mobj) = master.as_object_mut() {
-                mobj.entry("kerning".to_string())
-                    .or_insert_with(|| JsonValue::Object(JsonMap::new()));
-                mobj.entry("metrics".to_string())
-                    .or_insert_with(|| JsonValue::Object(JsonMap::new()));
+    if let Some(feat) = obj.get_mut("features") {
+        normalize_features_json(feat);
+    }
+}
+
+/// Read a header from `stored_header` (with or without `glyphs`) into the
+/// typed model, filling in the keys Babelfont requires.
+fn font_from_stored(mut header: JsonMap<String, JsonValue>) -> CoreResult<Font> {
+    if let Some(JsonValue::Array(stations)) = header.get_mut("masters") {
+        for station in stations.iter_mut().filter_map(JsonValue::as_object_mut) {
+            for key in ["kerning", "metrics"] {
+                station
+                    .entry(key.to_string())
+                    .or_insert_with(|| serde_json::json!({}));
             }
         }
     }
-
-    if let Some(feat) = obj.get_mut("features") {
-        normalize_features_json(feat);
-    } else {
-        let mut default_feat = JsonValue::Object(JsonMap::new());
-        normalize_features_json(&mut default_feat);
-        obj.insert("features".to_string(), default_feat);
+    for (key, default) in [
+        ("date", serde_json::json!("2026-01-01T00:00:00Z")),
+        (
+            "features",
+            serde_json::json!({"classes": {}, "prefixes": {}, "features": []}),
+        ),
+        ("names", serde_json::json!({})),
+        ("glyphs", serde_json::json!([])),
+    ] {
+        header.entry(key.to_string()).or_insert(default);
     }
+    serde_json::from_value(JsonValue::Object(header))
+        .map_err(|e| CoreError::Hydration(format!("Failed to deserialize hydrated font: {e}")))
+}
+
+/// What names an item of a stored list, or `None` when only its position does.
+fn list_item_key(item: &JsonValue) -> Option<&str> {
+    match item {
+        JsonValue::Object(fields) => ["id", "tag", "name"]
+            .iter()
+            .filter_map(|key| fields.get(*key)?.as_str())
+            .find(|value| !value.is_empty()),
+        // OpenType features are `[tag, {code}]` pairs.
+        JsonValue::Array(pair) => pair.first()?.as_str(),
+        _ => None,
+    }
+}
+
+/// Three-way merge of one value: `ours` is what this side holds now, `base`
+/// what it held before its edits, `theirs` what the room stores.
+///
+/// Whatever equals `base` was not edited here and keeps the stored form. The
+/// typed model can’t give that form back: it rounds some numbers to `f32` or to
+/// integers, leaves out nulls and empty values, and drops keys it doesn’t know.
+fn merge_edits(ours: &JsonValue, base: &JsonValue, theirs: &JsonValue) -> JsonValue {
+    if json_values_numerically_equal(ours, base) {
+        return theirs.clone();
+    }
+    match (ours, base, theirs) {
+        (JsonValue::Object(ours), JsonValue::Object(base), JsonValue::Object(theirs)) => {
+            let mut out: JsonMap<String, JsonValue> = theirs
+                .iter()
+                .filter(|(key, _)| !ours.contains_key(*key) && !base.contains_key(*key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            for (key, value) in ours {
+                let merged = match (base.get(key), theirs.get(key)) {
+                    (Some(base), Some(theirs)) => merge_edits(value, base, theirs),
+                    (Some(base), None) if json_values_numerically_equal(value, base) => continue,
+                    _ => value.clone(),
+                };
+                out.insert(key.clone(), merged);
+            }
+            JsonValue::Object(out)
+        }
+        (JsonValue::Array(ours), JsonValue::Array(base), JsonValue::Array(theirs)) => {
+            merge_list_edits(ours, base, theirs)
+        }
+        _ => ours.clone(),
+    }
+}
+
+fn merge_list_edits(ours: &[JsonValue], base: &[JsonValue], theirs: &[JsonValue]) -> JsonValue {
+    // Two items may share a key (two `kern` features): the nth stands for the nth.
+    fn keyed(list: &[JsonValue]) -> Vec<Option<(&str, usize)>> {
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        list.iter()
+            .map(|item| {
+                let key = list_item_key(item)?;
+                let nth = seen.entry(key).or_default();
+                *nth += 1;
+                Some((key, *nth))
+            })
+            .collect()
+    }
+    let (our_keys, base_keys, their_keys) = (keyed(ours), keyed(base), keyed(theirs));
+    fn by_key<'a>(keys: &[Option<(&'a str, usize)>]) -> HashMap<(&'a str, usize), usize> {
+        let indexed = keys.iter().enumerate();
+        indexed.filter_map(|(i, key)| Some(((*key)?, i))).collect()
+    }
+    let (base_index, their_index) = (by_key(&base_keys), by_key(&their_keys));
+    let same_lengths = ours.len() == base.len() && base.len() == theirs.len();
+
+    let mut out = Vec::with_capacity(ours.len());
+    for (i, item) in ours.iter().enumerate() {
+        let (base_at, their_at) = match our_keys[i] {
+            Some(key) => (
+                base_index.get(&key).copied(),
+                their_index.get(&key).copied(),
+            ),
+            None if same_lengths => (Some(i), Some(i)),
+            None => {
+                let at = base
+                    .iter()
+                    .position(|other| json_values_numerically_equal(item, other));
+                (at, at.filter(|_| base.len() == theirs.len()))
+            }
+        };
+        match (base_at.map(|at| &base[at]), their_at.map(|at| &theirs[at])) {
+            (Some(base), Some(theirs)) => out.push(merge_edits(item, base, theirs)),
+            (Some(base), None)
+                if our_keys[i].is_some() && json_values_numerically_equal(item, base) => {}
+            _ => out.push(item.clone()),
+        }
+    }
+    // Items another window added meanwhile.
+    let ours_index = by_key(&our_keys);
+    for (item, key) in theirs.iter().zip(&their_keys) {
+        if key.is_some_and(|key| !base_index.contains_key(&key) && !ours_index.contains_key(&key)) {
+            out.push(item.clone());
+        }
+    }
+    JsonValue::Array(out)
 }
 
 fn take_ordered_map_entries(
@@ -3605,9 +3719,33 @@ pub fn sync_glyph_json_into_ymap_tracked(
     glyph_map: &MapRef,
     glyph_json: &JsonValue,
 ) -> CoreResult<GlyphSyncReport> {
-    let Some(obj) = glyph_json.as_object() else {
+    if !glyph_json.is_object() {
         return Err(CoreError::Hydration("Glyph JSON is not an object".into()));
+    }
+    // CT-38: Compare with what the model reads from the stored glyph, so a push
+    // only writes what this session edited.
+    let stored = reconstruct_glyph_json(txn, glyph_map)?;
+    let merged;
+    let glyph_json = match serde_json::from_value::<babelfont::Glyph>(stored.clone()) {
+        Ok(read) => {
+            let base = serde_json::to_value(&read).map_err(|e| {
+                CoreError::Hydration(format!("Failed to serialize glyph '{}': {e}", read.name))
+            })?;
+            merged = merge_edits(glyph_json, &base, &stored);
+            &merged
+        }
+        Err(_) => glyph_json,
     };
+    if *glyph_json == stored {
+        return Ok(GlyphSyncReport::default());
+    }
+    let obj = glyph_json.as_object().expect("a merged glyph is an object");
+    let stored_drawings: HashMap<&str, &JsonValue> = stored["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|drawing| Some((drawing["id"].as_str()?, drawing)))
+        .collect();
 
     let sv_root_before = txn.state_vector();
     let ds_root_before = txn.delete_set().clone();
@@ -3638,29 +3776,28 @@ pub fn sync_glyph_json_into_ymap_tracked(
     reconcile_optional_format_specific_ymap(txn, glyph_map, obj.get("format_specific"));
 
     // Codepoints membership map `{ "65": true }`
-    let desired_cps: HashSet<String> = obj
-        .get("codepoints")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_u64().map(|n| n.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let cp_map = get_or_insert_child_map(txn, glyph_map, "codepoints");
-    crate::ydoc_write::sync_membership_ymap(
-        txn,
-        &cp_map,
-        desired_cps.iter().map(String::as_str),
-    );
+    if obj.get("codepoints") != stored.get("codepoints")
+        || glyph_map.get(txn, "codepoints").is_none()
+    {
+        let desired_cps: HashSet<String> = obj
+            .get("codepoints")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().map(|n| n.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cp_map = get_or_insert_child_map(txn, glyph_map, "codepoints");
+        crate::ydoc_write::sync_membership_ymap(
+            txn,
+            &cp_map,
+            desired_cps.iter().map(String::as_str),
+        );
+    }
 
     // Layers map + layerOrder array
-    set_if_changed_any(
-        txn,
-        glyph_map,
-        crate::drawing_geometry::GLYPH_FORMAT_VERSION_KEY,
-        Any::BigInt(crate::drawing_geometry::GLYPH_FORMAT_VERSION_WITH_OFFSET),
-    );
+    crate::ydoc_write::ensure_glyph_offset_format_v2(txn, glyph_map);
     let layers_map = get_or_insert_child_map(txn, glyph_map, "layers");
     let mut root_changed =
         txn.state_vector() != sv_root_before || *txn.delete_set() != ds_root_before;
@@ -3682,6 +3819,9 @@ pub fn sync_glyph_json_into_ymap_tracked(
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             desired_layer_ids.push(lid.clone());
             desired_layer_set.insert(lid.clone());
+            if stored_drawings.get(lid.as_str()) == Some(&layer_val) {
+                continue;
+            }
 
             let existed = layers_map.get(txn, lid.as_str()).is_some();
             let sv_layer_before = txn.state_vector();
@@ -3968,20 +4108,7 @@ fn sync_indexed_items_into_ymap(
         let item_map = get_or_insert_child_map(txn, &by_id, &item_id);
         set_if_changed_any(txn, &item_map, "id", Any::String(item_id.clone().into()));
         // CT-24: Remove keys omitted by serde (e.g. cleared anchor/guide name, color, format_specific).
-        // CW-10: Preserve serde-omitted empty `anchor.name` when the Y.Doc already stores `""`.
-        if flat_key == "anchors"
-            && !iobj.contains_key("name")
-            && matches!(
-                item_map.get(&*txn, "name"),
-                Some(Value::Any(Any::String(s))) if s.is_empty()
-            )
-        {
-            let mut patched = iobj.clone();
-            patched.insert("name".to_string(), JsonValue::String(String::new()));
-            reconcile_ymap_from_json_object(txn, &item_map, &patched, Some("id"), true);
-        } else {
-            reconcile_ymap_from_json_object(txn, &item_map, iobj, Some("id"), true);
-        }
+        reconcile_ymap_from_json_object(txn, &item_map, iobj, Some("id"));
     }
 
     // Remove deleted entries
@@ -4061,7 +4188,7 @@ pub fn sync_features_into_ymap(
     for map_key in ["classes", "prefixes"] {
         if let Some(JsonValue::Object(desired)) = fobj.get(map_key) {
             let child = get_or_insert_child_map(txn, features_map, map_key);
-            reconcile_ymap_from_json_object(txn, &child, desired, None, false);
+            reconcile_ymap_from_json_object(txn, &child, desired, None);
         }
     }
 
@@ -4135,15 +4262,70 @@ pub fn sync_features_into_ymap(
     }
 }
 
+/// Every kerning pair of a font header by its Layout 2 key, `<station>|<l|r>|<pair>`.
+fn kerning_by_key(header: &JsonValue) -> HashMap<String, i64> {
+    let mut out = HashMap::new();
+    for station in header["masters"].as_array().into_iter().flatten() {
+        let id = station["id"].as_str().unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        for (field, dir) in [("kerning", 'l'), ("kerning_rtl", 'r')] {
+            for (pair, value) in station[field].as_object().into_iter().flatten() {
+                if let Some(value) = value.as_i64() {
+                    out.insert(format!("{id}|{dir}|{pair}"), value);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn kerning_doc_id(layout: &RoomLayout, key: &str) -> String {
+    layout.kerning_doc_id(key.splitn(3, '|').nth(2).unwrap_or(key))
+}
+
+/// The `glyphOrder` to store, or `None` when this session didn’t change it.
+/// Names stored for glyphs this session doesn’t hold yet stay in place.
+fn merge_glyph_order(stored: &[String], ours: &[&str], removed: &[String]) -> Option<Vec<String>> {
+    let held: HashSet<&str> = ours.iter().copied().collect();
+    let mut seen = HashSet::new();
+    let unchanged = stored
+        .iter()
+        .map(String::as_str)
+        .filter(|name| held.contains(name) && seen.insert(*name))
+        .eq(ours.iter().copied());
+    let gone = |name: &String| removed.contains(name) && !held.contains(name.as_str());
+    if unchanged && !stored.iter().any(gone) {
+        return None;
+    }
+    let mut out: Vec<String> = ours.iter().map(|name| name.to_string()).collect();
+    let mut at = 0;
+    for name in stored {
+        if held.contains(name.as_str()) {
+            at = out
+                .iter()
+                .position(|other| other == name)
+                .map_or(at, |i| i + 1);
+        } else if !gone(name) {
+            out.insert(at, name.clone());
+            at += 1;
+        }
+    }
+    Some(out)
+}
+
 fn sync_core_font_into_ymap(
     txn: &mut TransactionMut<'_>,
     font_map: &MapRef,
     font_obj: &JsonMap<String, JsonValue>,
+    stored: &JsonValue,
     glyph_order: &[&str],
     is_layout2: bool,
     font: &Font,
     catalog_glyphs: &[(String, String)],
     removed_shard_ids: &[String],
+    removed_names: &[String],
 ) -> CoreResult<()> {
     // Scalar/object font metadata (nested objects/arrays written as Y.Map/Y.Array)
     for key in ["upm", "version", "date", "names", "axes", "instances"] {
@@ -4167,46 +4349,44 @@ fn sync_core_font_into_ymap(
 
     // CT-4: Layout 1 stores OpenType features directly on `font-core.features`
     if !is_layout2 {
-        if let Some(feat_val) = font_obj.get("features") {
+        let feat_val = font_obj
+            .get("features")
+            .filter(|v| Some(*v) != stored.get("features"));
+        if let Some(feat_val) = feat_val {
             let fmap = get_or_insert_child_map(txn, font_map, "features");
             sync_features_into_ymap(txn, &fmap, feat_val);
         }
     }
 
     // Masters (in Layout 2, kerning lives in `kerning:<n>` shards, not on masters)
-    if let Some(JsonValue::Array(masters)) = font_obj.get("masters") {
-        let normalized_masters: Vec<JsonValue> = masters
-            .iter()
-            .map(|m| {
-                if !is_layout2 {
-                    return m.clone();
-                }
-                let mut cloned = m.clone();
-                if let Some(mobj) = cloned.as_object_mut() {
-                    // CT-16b: Room Layout 2 keeps kerning exclusively in
-                    // `kerning:<n>` shards; omit `kerning` / `kerning_rtl` keys
-                    // from `font-core.masters` (never write empty `{}` maps).
-                    mobj.remove("kerning");
-                    mobj.remove("kerning_rtl");
-                }
-                cloned
-            })
-            .collect();
-        set_if_changed_ytype(
-            txn,
-            font_map,
-            "masters",
-            &JsonValue::Array(normalized_masters),
-        );
+    let stations = |header: Option<&JsonValue>| {
+        let mut list = header.cloned().unwrap_or_default();
+        for station in list.as_array_mut().into_iter().flatten() {
+            // CT-16b: Room Layout 2 keeps kerning exclusively in
+            // `kerning:<n>` shards; omit `kerning` / `kerning_rtl` keys
+            // from `font-core.masters` (never write empty `{}` maps).
+            if let Some(fields) = station.as_object_mut().filter(|_| is_layout2) {
+                fields.remove("kerning");
+                fields.remove("kerning_rtl");
+            }
+        }
+        list
+    };
+    let desired = stations(font_obj.get("masters"));
+    if desired.is_array() && desired != stations(stored.get("masters")) {
+        set_if_changed_ytype(txn, font_map, "masters", &desired);
     }
 
     // Kern groups as membership maps
     for key in ["first_kern_groups", "second_kern_groups"] {
         if let Some(JsonValue::Object(groups)) = font_obj.get(key) {
-            if !groups.is_empty() || font_map.get(txn, key).is_some() {
+            if stored.get(key) != font_obj.get(key) {
                 let gmap = get_or_insert_child_map(txn, font_map, key);
                 retain_ymap_keys(txn, &gmap, |k| groups.contains_key(k));
                 for (gname, members) in groups {
+                    if stored[key].get(gname) == Some(members) {
+                        continue;
+                    }
                     let mmap = get_or_insert_child_map(txn, &gmap, gname);
                     let desired: HashSet<String> = members
                         .as_array()
@@ -4236,14 +4416,18 @@ fn sync_core_font_into_ymap(
                 &fs_map,
                 fs_obj,
                 Some("com.counterpunch.cloud"),
-                false,
             );
         }
     }
 
     // Update `glyphOrder` in place (CT-25)
-    let desired_glyph_order: Vec<String> = glyph_order.iter().map(|&s| s.to_string()).collect();
-    diff_yarray_strings(txn, font_map, "glyphOrder", &desired_glyph_order);
+    if let Some(order) = merge_glyph_order(
+        &read_yarray_strings(txn, font_map, "glyphOrder"),
+        glyph_order,
+        removed_names,
+    ) {
+        diff_yarray_strings(txn, font_map, "glyphOrder", &order);
+    }
 
     // Update Layout 1 `glyphCatalog` if it exists in font-core (CT-26)
     if !is_layout2 && (!catalog_glyphs.is_empty() || !removed_shard_ids.is_empty()) {
@@ -4344,45 +4528,13 @@ fn retain_ymap_keys(txn: &mut TransactionMut<'_>, map: &MapRef, mut keep: impl F
     }
 }
 
-fn is_empty_ycontainer<T: ReadTxn>(txn: &T, val: &Value) -> bool {
-    match val {
-        Value::YMap(m) => m.len(txn) == 0,
-        Value::YArray(a) => a.len(txn) == 0,
-        _ => false,
-    }
-}
-
 fn reconcile_ymap_from_json_object(
     txn: &mut TransactionMut<'_>,
     map: &MapRef,
     obj: &JsonMap<String, JsonValue>,
     skip_key: Option<&str>,
-    preserve_empty_containers: bool,
 ) {
-    let stale: Vec<String> = map
-        .iter(&*txn)
-        .filter(|(k, v)| {
-            if skip_key == Some(*k) || obj.contains_key(*k) {
-                return false;
-            }
-            // CT-38: Preserve already-empty serde-skipped Y.Map/Y.Array containers
-            // on struct-object elements so we do not emit Yjs remove ops that clobber
-            // concurrent browser insertions into those containers (still remove
-            // `kerning`/`kerning_rtl` to preserve CT-16b).
-            if preserve_empty_containers
-                && *k != "kerning"
-                && *k != "kerning_rtl"
-                && is_empty_ycontainer(&*txn, v)
-            {
-                return false;
-            }
-            true
-        })
-        .map(|(k, _)| k.to_string())
-        .collect();
-    for k in stale {
-        map.remove(txn, k.as_str());
-    }
+    retain_ymap_keys(txn, map, |k| skip_key == Some(k) || obj.contains_key(k));
     for (k, v) in obj {
         if skip_key == Some(k.as_str()) {
             continue;
@@ -4398,7 +4550,7 @@ fn reconcile_optional_format_specific_ymap(
 ) {
     if let Some(JsonValue::Object(fs_obj)) = fs_val {
         let fs_map = get_or_insert_child_map(txn, parent, "format_specific");
-        reconcile_ymap_from_json_object(txn, &fs_map, fs_obj, None, false);
+        reconcile_ymap_from_json_object(txn, &fs_map, fs_obj, None);
     } else if let Some(Value::YMap(fs_map)) = parent.get(txn, "format_specific") {
         // CT-24: Empty `format_specific` in place, preserving the Y.Map container.
         retain_ymap_keys(txn, &fs_map, |_| false);
@@ -4439,29 +4591,7 @@ fn set_if_changed_ytype(
         // CT-21: Reconcile nested Y.Maps in place instead of replacing the whole
         // container so concurrent edits to sibling keys merge cleanly in CRDT.
         if let (JsonValue::Object(obj), Value::YMap(child_map)) = (val, &existing) {
-            // CW-10: `babelfont::common::Position::angle` uses
-            // `skip_serializing_if = "is_zero"`. Preserve an existing
-            // default-zero `"angle"` instead of emitting a spurious CRDT
-            // deletion that marks an untouched drawing layer as mutated.
-            let preserve_zero_angle = key == "pos"
-                && obj.contains_key("x")
-                && obj.contains_key("y")
-                && !obj.contains_key("angle")
-                && child_map
-                    .get(&*txn, "angle")
-                    .and_then(|v| yval_to_json(&*txn, v).as_f64())
-                    == Some(0.0);
-            reconcile_ymap_from_json_object(
-                txn,
-                child_map,
-                obj,
-                if preserve_zero_angle {
-                    Some("angle")
-                } else {
-                    None
-                },
-                false,
-            );
+            reconcile_ymap_from_json_object(txn, child_map, obj, None);
             return;
         }
         // CT-37: Reconcile same-length Y.Array<Y.Map> containers (`masters`,
@@ -4502,7 +4632,7 @@ fn set_if_changed_ytype(
                 }
                 if can_reconcile {
                     for (obj, elem_map) in pairs {
-                        reconcile_ymap_from_json_object(txn, &elem_map, obj, None, true);
+                        reconcile_ymap_from_json_object(txn, &elem_map, obj, None);
                     }
                     return;
                 }
@@ -5219,8 +5349,11 @@ mod stage4b_tests {
         assert!(font.glyphs.get("A").is_some());
         assert!(font.glyphs.get("Dead").is_none());
 
-        // Modify glyph A, font names, and OpenType features
+        // Modify glyph A, font names, a station, and OpenType features
         font.glyphs.get_mut("A").unwrap().layers[0].width = 750.0;
+        font.masters[0]
+            .metrics
+            .insert(babelfont::MetricType::Ascender, 811);
         font.names
             .family_name
             .insert("dflt".to_string(), "Updated".to_string());
@@ -6882,7 +7015,7 @@ mod stage4b_tests {
         {
             let mut txn = kern0.transact_mut();
             let kmap = txn.get_or_insert_map("kerning");
-            kmap.insert(&mut txn, "m1|ltr|A:V", Any::Number(-40.0));
+            kmap.insert(&mut txn, "m1|l|A:V", Any::Number(-40.0));
         }
         let kern0_bytes = encode_ydoc_state(&kern0);
 
@@ -6927,7 +7060,7 @@ mod stage4b_tests {
         {
             let mut txn = kern1.transact_mut();
             let kmap = txn.get_or_insert_map("kerning");
-            kmap.insert(&mut txn, "m1|ltr|A:V", Any::Number(-40.0));
+            kmap.insert(&mut txn, "m1|l|A:V", Any::Number(-40.0));
         }
         let kern1_bytes = encode_ydoc_state(&kern1);
 
@@ -7196,6 +7329,274 @@ mod stage4b_tests {
         assert!(
             font.glyphs.get("A").is_some(),
             "CT-31: Layout 2 hydration must ignore legacy font-core.glyphCatalog tombstones"
+        );
+    }
+
+    /// A Layout 2 room for glyphs `A` (outline) and `B` (component of `A`),
+    /// with stations `m1` and `m2`.
+    fn two_glyph_room() -> (CloudRoomState, Vec<(String, Vec<u8>)>) {
+        let layer = |id: &str, shapes: JsonValue| {
+            serde_json::json!({
+                "id": id, "width": 500, "shapes": shapes,
+                "master": { "type": "DefaultForMaster", "master": id },
+                "anchors": [{ "id": format!("a{id}"), "name": "top", "x": 250, "y": 700 }],
+                "guides": [{ "id": format!("g{id}"), "name": "g", "pos": { "x": 10, "y": 20, "angle": 30 } }]
+            })
+        };
+        let path = |id: &str| {
+            serde_json::json!([{ "id": format!("p{id}"), "closed": true, "nodes": [
+                { "id": format!("{id}n0"), "x": 0, "y": 0, "nodetype": "Line" },
+                { "id": format!("{id}n1"), "x": 100, "y": 0, "nodetype": "Line" },
+                { "id": format!("{id}n2"), "x": 50, "y": 700, "nodetype": "Line" }
+            ] }])
+        };
+        let component =
+            |id: &str| serde_json::json!([{ "id": format!("c{id}"), "reference": "A" }]);
+        let station = |id: &str, kerning: JsonValue| {
+            serde_json::json!({
+                "id": id, "name": { "dflt": id }, "location": {},
+                "metrics": { "Ascender": 800 }, "kerning": kerning,
+                "guides": [{ "id": format!("mg{id}"), "pos": { "x": 0, "y": 5 } }]
+            })
+        };
+        let font: Font = serde_json::from_value(serde_json::json!({
+            "upm": 1000, "version": [1, 0], "date": "2026-01-01T00:00:00Z",
+            "axes": [], "instances": [], "names": { "family_name": { "dflt": "T" } },
+            "masters": [station("m1", serde_json::json!({ "A:A": -20 })), station("m2", serde_json::json!({}))],
+            "features": { "classes": { "X": { "code": "A" } }, "prefixes": {}, "features": [["kern", { "code": "# k" }]] },
+            "glyphs": [
+                { "name": "A", "category": "Base", "codepoints": [65], "exported": true,
+                  "layers": [layer("m1", path("m1")), layer("m2", path("m2"))] },
+                { "name": "B", "category": "Base", "codepoints": [66], "exported": true,
+                  "layers": [layer("m1", component("m1")), layer("m2", component("m2"))] }
+            ]
+        }))
+        .unwrap();
+        CloudRoomState::seed_from_font(&font, None).unwrap()
+    }
+
+    fn reopen(state: &CloudRoomState) -> (CloudRoomState, Font) {
+        let bytes: Vec<(String, Vec<u8>)> = state
+            .docs
+            .iter()
+            .map(|(id, doc)| (id.clone(), encode_ydoc_state(doc)))
+            .collect();
+        let refs: Vec<(&str, &[u8])> = bytes
+            .iter()
+            .map(|(id, b)| (id.as_str(), b.as_slice()))
+            .collect();
+        CloudRoomState::from_document_set(&refs).unwrap()
+    }
+
+    fn root_json(state: &CloudRoomState, doc_id: &str, root: &str) -> JsonValue {
+        let map = state.docs[doc_id].get_or_insert_map(root);
+        let txn = state.docs[doc_id].transact();
+        ymap_to_json(&txn, &map)
+    }
+
+    /// Write `value` at `path` below `root` as a browser would.
+    fn browser_set(
+        state: &CloudRoomState,
+        doc_id: &str,
+        root: &str,
+        path: &[&str],
+        value: JsonValue,
+    ) {
+        let doc = &state.docs[doc_id];
+        let mut txn = doc.transact_mut();
+        let mut map = txn.get_or_insert_map(root);
+        for key in &path[..path.len() - 1] {
+            map = match map.get(&txn, key) {
+                Some(Value::YMap(child)) => child,
+                Some(Value::YArray(items)) => match items.get(&txn, 0) {
+                    Some(Value::YMap(child)) => child,
+                    _ => panic!("{key} holds no map"),
+                },
+                _ => panic!("no {key} in {path:?}"),
+            };
+        }
+        insert_json_as_ytype(&mut txn, &map, path[path.len() - 1], &value);
+    }
+
+    #[test]
+    fn ct38_push_leaves_every_untouched_drawing_and_glyph_field_alone() {
+        let m2 = ["layers", "m2"];
+        let cases: Vec<(&str, Vec<&str>, JsonValue)> = vec![
+            ("A", vec!["width"], serde_json::json!(512.3)),
+            ("A", vec!["vertical_advance"], serde_json::json!(1000.7)),
+            ("A", vec!["vertical_origin"], serde_json::json!(880.1)),
+            (
+                "A",
+                vec!["guidesById", "gm2", "pos", "angle"],
+                serde_json::json!(45.3),
+            ),
+            (
+                "A",
+                vec!["guidesById", "gm2", "pos", "angle"],
+                serde_json::json!(0),
+            ),
+            (
+                "A",
+                vec!["guidesById", "gm2", "pos", "x"],
+                serde_json::json!(10.1),
+            ),
+            ("A", vec!["guidesById", "gm2", "name"], JsonValue::Null),
+            ("A", vec!["guidesById", "gm2", "color"], JsonValue::Null),
+            (
+                "A",
+                vec!["anchorsById", "am2", "name"],
+                serde_json::json!(""),
+            ),
+            (
+                "A",
+                vec!["anchorsById", "am2", "format_specific"],
+                serde_json::json!({}),
+            ),
+            (
+                "A",
+                vec!["shapeDataById", "pm2", "format_specific"],
+                serde_json::json!({}),
+            ),
+            (
+                "B",
+                vec!["shapeDataById", "cm2", "format_specific"],
+                serde_json::json!({}),
+            ),
+            (
+                "B",
+                vec!["shapeDataById", "cm2", "location"],
+                serde_json::json!({}),
+            ),
+            ("A", vec!["is_background"], serde_json::json!(false)),
+            ("A", vec!["color"], JsonValue::Null),
+            ("A", vec!["name"], JsonValue::Null),
+            ("A", vec!["location"], JsonValue::Null),
+            ("A", vec!["vertical_advance"], JsonValue::Null),
+            ("A", vec!["smart_component_location"], serde_json::json!({})),
+            ("A", vec!["#", "component_axes"], serde_json::json!([])),
+            ("A", vec!["#", "production_name"], JsonValue::Null),
+            ("A", vec!["#", "direction"], JsonValue::Null),
+            ("A", vec!["#", "format_specific"], serde_json::json!({})),
+        ];
+        for (glyph, path, value) in cases {
+            let (state, _) = two_glyph_room();
+            let shard = state.shard_id_for_glyph(glyph).unwrap();
+            let full: Vec<&str> = match path[0] {
+                "#" => path[1..].to_vec(),
+                _ => m2.iter().copied().chain(path.iter().copied()).collect(),
+            };
+            browser_set(&state, &shard, "glyph", &full, value.clone());
+            let (mut state, mut font) = reopen(&state);
+            let before = root_json(&state, &shard, "glyph");
+            font.glyphs.get_mut(glyph).unwrap().layers[0].name = Some("edited".into());
+            let updates = state
+                .encode_push_updates_with_meta(&font, &[glyph.to_string()], &[], false)
+                .unwrap();
+            let ids: Vec<&str> = updates.iter().map(|u| u.shard_id.as_str()).collect();
+            assert_eq!(ids, [shard.as_str()], "{full:?} = {value}");
+            let meta = updates[0].glyph_meta.as_ref().unwrap();
+            assert_eq!(meta.changed_layer_ids, ["m1"], "{full:?} = {value}");
+            assert!(!meta.root_changed, "{full:?} = {value}");
+            let mut expected = before;
+            expected["layers"]["m1"]["name"] = "edited".into();
+            let after = root_json(&state, &shard, "glyph");
+            assert_eq!(after, expected, "{full:?} = {value}");
+        }
+    }
+
+    #[test]
+    fn ct38_push_of_one_kerning_pair_leaves_font_core_and_features_alone() {
+        let (state, _) = two_glyph_room();
+        for (path, value) in [
+            (vec!["cross_axis_mappings"], serde_json::json!([])),
+            (vec!["variation_sequences"], serde_json::json!({})),
+            (vec!["custom_ot_values"], serde_json::json!({})),
+            (vec!["note"], JsonValue::Null),
+            (vec!["names", "designer"], serde_json::json!({})),
+            (
+                vec!["masters", "guides", "pos", "angle"],
+                serde_json::json!(45.3),
+            ),
+            (vec!["masters", "format_specific"], serde_json::json!({})),
+            (vec!["masters", "custom_ot_values"], serde_json::json!({})),
+        ] {
+            browser_set(&state, "font-core", "font", &path, value);
+        }
+        {
+            // A glyph another window added: its document is not here yet.
+            let doc = &state.docs["font-core"];
+            let mut txn = doc.transact_mut();
+            let root = txn.get_or_insert_map("font");
+            let Some(Value::YArray(order)) = root.get(&txn, "glyphOrder") else {
+                panic!("no glyphOrder")
+            };
+            order.insert(&mut txn, 1, "elsewhere");
+        }
+        let (mut state, mut font) = reopen(&state);
+        let before = root_json(&state, "font-core", "font");
+        font.masters[0].kerning.insert(("B".into(), "A".into()), -7);
+        let updates = state.encode_push_updates(&font, &[], &[], true).unwrap();
+        assert_eq!(root_json(&state, "font-core", "font"), before);
+        let ids: Vec<&str> = updates.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["kerning:0"]);
+    }
+
+    #[test]
+    fn ct38_real_resets_still_reach_the_room() {
+        let (state, _) = two_glyph_room();
+        let shard = state.shard_id_for_glyph("A").unwrap();
+        for (path, value) in [
+            (
+                vec!["layers", "m2", "guidesById", "gm2", "pos", "angle"],
+                serde_json::json!(45.3),
+            ),
+            (
+                vec!["layers", "m2", "vertical_advance"],
+                serde_json::json!(1000.7),
+            ),
+            (
+                vec!["layers", "m2", "color"],
+                serde_json::json!({ "r": 1, "g": 2, "b": 3, "a": 4 }),
+            ),
+            (vec!["production_name"], serde_json::json!("uni0041")),
+            (vec!["direction"], serde_json::json!("LeftToRight")),
+            (
+                vec!["component_axes"],
+                serde_json::json!([{ "name": { "dflt": "w" }, "tag": "wdth" }]),
+            ),
+        ] {
+            browser_set(&state, &shard, "glyph", &path, value);
+        }
+        browser_set(
+            &state,
+            "font-core",
+            "font",
+            &["note"],
+            serde_json::json!("hi"),
+        );
+        let (mut state, mut font) = reopen(&state);
+        let glyph = font.glyphs.get_mut("A").unwrap();
+        assert!(glyph.production_name.is_some() && glyph.direction.is_some());
+        assert_eq!(glyph.component_axes.len(), 1);
+        glyph.production_name = None;
+        glyph.direction = None;
+        glyph.component_axes.clear();
+        glyph.codepoints.clear();
+        glyph.layers[1].guides[0].pos.angle = 0.0;
+        glyph.layers[1].vertical_advance = None;
+        glyph.layers[1].color = None;
+        glyph.layers[1].anchors.clear();
+        font.masters[0].kerning.clear();
+        font.masters[0].guides.clear();
+        font.features.classes.clear();
+        font.note = None;
+        state
+            .encode_push_updates(&font, &["A".to_string()], &[], true)
+            .unwrap();
+        let (_, back) = reopen(&state);
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&font).unwrap()
         );
     }
 
