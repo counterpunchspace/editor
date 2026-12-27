@@ -122,7 +122,7 @@ function isSparseUrlParamSet(): boolean {
 
 export function chooseGlyphPackConcurrency(glyphShardCount: number): number {
     if (glyphShardCount <= 600) return 1;
-    if (glyphShardCount <= 1800) return 4;
+    if (glyphShardCount <= 1800) return 2;
     return 5;
 }
 
