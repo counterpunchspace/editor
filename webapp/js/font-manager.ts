@@ -3320,8 +3320,13 @@ class FontManager {
                 }
             );
             if (isSupersededSession()) return true;
-            if (!takeDisk) {
-                // Keeping the local glyphs: the next save writes them over these.
+            // Keeping the local glyphs: the next save writes them over their
+            // files. The other glyphs still follow the disk.
+            if (!takeDisk)
+                glyphs = glyphs.filter(
+                    (glyph) => !locallyEdited.includes(glyph.name)
+                );
+            if (glyphs.length === 0) {
                 for (const { path, bytes } of changed)
                     state.record(path, bytes);
                 return true;

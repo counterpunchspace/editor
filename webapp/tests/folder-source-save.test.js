@@ -1082,4 +1082,36 @@ describe('saves that meet other changes', () => {
             `${root}/glyphs/A_.glyph`
         ]);
     });
+
+    test('PM-18: “Keep mine” still takes the changes to other glyphs', async () => {
+        const { font, files, root } = await openPackage();
+        const bridge = new ChangeBridge('keep-mine');
+        bridge.initFromJson(font.babelfontData);
+        window.patchSyncEngine = bridge;
+        const widthOf = (name) =>
+            font.babelfontData.glyphs.find((g) => g.name === name).layers[0]
+                .width;
+        const localWidth = editWidth(font, 'A', 10);
+        const before = widthOf('B');
+        const changed = ['A_', 'B_'].map((n) => `${root}/glyphs/${n}.glyph`);
+        for (const file of changed) {
+            files.set(
+                file,
+                new TextEncoder().encode(
+                    textOf(files, file).replace(
+                        /width = (\d+);/,
+                        (_m, w) => `width = ${+w + 7};`
+                    )
+                )
+            );
+        }
+        showProceedDialog.mockResolvedValue(false);
+        await fontManager.handleExternalSourceChanges(changed);
+
+        expect(widthOf('A')).toBe(localWidth);
+        expect(widthOf('B')).toBe(before + 7);
+        expect(font.folderSaveTracker.isGlyphDirty('A')).toBe(true);
+        expect(font.folderSaveTracker.isGlyphDirty('B')).toBe(false);
+        expect(font.hasUnsavedChanges).toBe(true);
+    });
 });
