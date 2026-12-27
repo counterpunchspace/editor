@@ -1479,7 +1479,8 @@ describe('CloudPlugin.openAsset', () => {
             'cloud sync timed out'
         );
 
-        expect(mockDisconnect).toHaveBeenCalledTimes(2);
+        // 1 seed hydrator + font-core + font-deps (connected concurrently under bootstrapMode: 'skip').
+        expect(mockDisconnect).toHaveBeenCalledTimes(3);
         expect(plugin.activeAssetId).toBeNull();
         expect(window.fontManager.currentFont.path).toBe(
             '/user/Save Source.babelfont'

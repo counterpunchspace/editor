@@ -3084,6 +3084,19 @@ export class PatchSyncEngine {
         }
         return pairs;
     }
+    private _deleteLayoutBucketKey(bucket: Y.Map<unknown>, key: string): void {
+        if (!bucket.has(key)) return;
+        bucket.delete(key);
+        const doc = bucket.doc;
+        if (doc && this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY).size > 0) {
+            // Preserve the deletion across Y.Doc GC / `/state` snapshots while
+            // retired layout rooms are still forwarding late edits (CT-6 / FH-20).
+            // `false` is a live non-object entry in `forwarded`, so
+            // `forwarded.has(key)` is true and `forwardedValueMatches(false, ...)`
+            // is false even after compaction or on older clients.
+            doc.getMap(FORWARDED_ROOT_KEY).set(key, false);
+        }
+    }
     /** Make one station's pairs in one direction equal `next`. */
     private _writeKerningPairs(
         stationId: string,
@@ -3125,7 +3138,8 @@ export class PatchSyncEngine {
         for (const [bucket, ops] of opsByBucket) {
             const apply = () => {
                 for (const op of ops) {
-                    if (op.op === 'delete') bucket.delete(op.key);
+                    if (op.op === 'delete')
+                        this._deleteLayoutBucketKey(bucket, op.key);
                     else bucket.set(op.key, op.value);
                 }
             };
@@ -3143,7 +3157,8 @@ export class PatchSyncEngine {
             });
             if (!keysToDelete.length) continue;
             const apply = () => {
-                for (const key of keysToDelete) map.delete(key);
+                for (const key of keysToDelete)
+                    this._deleteLayoutBucketKey(map, key);
             };
             if (map.doc) map.doc.transact(apply);
             else apply();
@@ -3201,7 +3216,8 @@ export class PatchSyncEngine {
             const next = asPlainRecord(value);
             for (const map of this._catalogBucketMaps()) {
                 for (const glyphId of [...map.keys()]) {
-                    if (!(glyphId in next)) map.delete(glyphId);
+                    if (!(glyphId in next))
+                        this._deleteLayoutBucketKey(map, glyphId);
                 }
             }
             for (const [glyphId, entry] of Object.entries(next)) {
@@ -3264,7 +3280,7 @@ export class PatchSyncEngine {
         const bucket = this._kerningBucketMap(pair);
         const key = kerningKey(stationId, direction, pair);
         if (value === undefined || value === null) {
-            if (bucket.has(key)) bucket.delete(key);
+            this._deleteLayoutBucketKey(bucket, key);
         } else if (bucket.get(key) !== value) bucket.set(key, value);
         return true;
     }
@@ -3283,7 +3299,8 @@ export class PatchSyncEngine {
         if (root === CORE_CODEPOINT_INDEX_KEY) return true;
         if (root === CORE_GLYPH_CATALOG_KEY && path.length === 1) {
             for (const map of this._catalogBucketMaps()) {
-                for (const glyphId of [...map.keys()]) map.delete(glyphId);
+                for (const glyphId of [...map.keys()])
+                    this._deleteLayoutBucketKey(map, glyphId);
             }
             return true;
         }
@@ -3309,7 +3326,8 @@ export class PatchSyncEngine {
             return true;
         }
         const pair = String(path[3]);
-        this._kerningBucketMap(pair).delete(
+        this._deleteLayoutBucketKey(
+            this._kerningBucketMap(pair),
             kerningKey(stationId, direction, pair)
         );
         return true;
@@ -7569,7 +7587,12 @@ export class PatchSyncEngine {
                                 [...nonGlyphShards, ...otherGlyphShards],
                                 { cacheFreshGlyphBytes: true }
                             );
-                            this._rebuildGlyphNameIndexFromDocs(true);
+                            if (this._glyphShards.size > 0) {
+                                this._rebuildGlyphNameIndexFromDocs(true);
+                            } else {
+                                this._glyphIdByName.clear();
+                                this._glyphNameById.clear();
+                            }
                             // When `prehydrated` is active (which requires
                             // `otherGlyphShards.length === 0`), the prehydrated
                             // RustDoc was built from the exact adopted coreDoc +
@@ -7598,12 +7621,16 @@ export class PatchSyncEngine {
                                       [CORE_GLYPH_CATALOG_KEY]: liveCatalogRaw
                                   })?.glyphCatalog
                                 : undefined;
-                            const fontJsonCatalog = this._docView()
-                                ? catalogFromCoreJson(
-                                      this._docView() as Record<string, unknown>
-                                  )?.glyphCatalog
-                                : undefined;
-                            catalog = liveCatalog ?? fontJsonCatalog;
+                            catalog =
+                                liveCatalog ??
+                                (this._docView()
+                                    ? catalogFromCoreJson(
+                                          this._docView() as Record<
+                                              string,
+                                              unknown
+                                          >
+                                      )?.glyphCatalog
+                                    : undefined);
                         }
                         const liveBatchShards: Array<{
                             shard: EncodedShard;
@@ -7910,6 +7937,11 @@ export class PatchSyncEngine {
     private _rebuildGlyphNameIndexFromDocs(
         preferLiveYDocCatalog = false
     ): void {
+        if (this._glyphShards.size === 0) {
+            this._glyphIdByName.clear();
+            this._glyphNameById.clear();
+            return;
+        }
         // A deleted glyph's document can stay resident a while, still named.
         // It must not take the name back: a glyph added again under that
         // name would then write into the deleted glyph's room, which never
@@ -7927,13 +7959,15 @@ export class PatchSyncEngine {
                   })?.glyphCatalog
                 : undefined;
         };
-        const fontJsonCatalog = this._docView()
-            ? catalogFromCoreJson(this._docView() as Record<string, unknown>)
-                  ?.glyphCatalog
-            : undefined;
+        const readFontJsonCatalog = () =>
+            this._docView()
+                ? catalogFromCoreJson(
+                      this._docView() as Record<string, unknown>
+                  )?.glyphCatalog
+                : undefined;
         const catalog = preferLiveYDocCatalog
-            ? (readLiveCatalog() ?? fontJsonCatalog)
-            : (fontJsonCatalog ?? readLiveCatalog());
+            ? (readLiveCatalog() ?? readFontJsonCatalog())
+            : (readFontJsonCatalog() ?? readLiveCatalog());
         const previousDormantNames = new Map<string, string>();
         for (const [glyphId, shard] of this._glyphShards) {
             if (shard.kind !== 'dormant') continue;
@@ -8469,6 +8503,13 @@ export class PatchSyncEngine {
         }
         if (this._layoutDeletePath(path)) return;
         const routed = this._routedYPath(path);
+        if (
+            routed.path.length === 1 &&
+            layoutDocumentKind(routed.documentId) === 'catalog'
+        ) {
+            this._deleteLayoutBucketKey(routed.map, String(routed.path[0]));
+            return;
+        }
         deleteYPath(routed.map, routed.path);
     }
     private _getRoutedYPath(path: Array<string | number>): unknown {

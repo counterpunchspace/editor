@@ -1061,6 +1061,7 @@ export type CloudPreparedSeedShards = {
     coreStateVector?: Uint8Array | null;
     deferredNormalization?: boolean;
     plainFontJson?: Record<string, unknown>;
+    glyphCount?: number;
 };
 
 export function encodeCoreDocStateVector(
@@ -1111,7 +1112,9 @@ export async function captureCloudSaveSeedState(
                 )));
     const fontJson =
         (canReusePreEncoded && preEncoded?.plainFontJson) || snapshot;
-    validateCloudExportForFontOpen(fontJson, 'save');
+    if (!canReusePreEncoded) {
+        validateCloudExportForFontOpen(fontJson, 'save');
+    }
     const shards = canReusePreEncoded
         ? preEncoded.shards
         : typeof bridge.encodeDocumentSetForSeed === 'function'
@@ -1130,7 +1133,10 @@ export async function captureCloudSaveSeedState(
         bridge,
         fontJson,
         shards,
-        glyphCount: listGlyphRecords(fontJson).length,
+        glyphCount:
+            canReusePreEncoded && typeof preEncoded?.glyphCount === 'number'
+                ? preEncoded.glyphCount
+                : listGlyphRecords(fontJson).length,
         byteLength: encodedShardByteLength(shards),
         captureEncodeMs,
         ...(typeof currentChangeVersion === 'number'

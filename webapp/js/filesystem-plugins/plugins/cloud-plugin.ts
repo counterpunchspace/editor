@@ -378,9 +378,74 @@ function preferSizeWarningState<T extends { tone: 'warning' | 'error' }>(
     return piece ?? total;
 }
 
+export type CloudSessionSlotState =
+    | { kind: 'disconnected' }
+    | { kind: 'attaching'; session: CloudLiveSession }
+    | {
+          kind: 'live';
+          session: CloudLiveSession;
+          coreAdapter: CloudAdapter | null;
+      };
+
 export class CloudPlugin extends FilesystemPlugin {
-    private _cloudAdapter: CloudAdapter | null = null;
-    private _liveSession: CloudLiveSession | null = null;
+    private _sessionSlot: CloudSessionSlotState = { kind: 'disconnected' };
+    /** Compatibility-only fallback when unit tests assign `_cloudAdapter` without a live session. */
+    private _legacyStandaloneAdapter: CloudAdapter | null = null;
+    /** Read-only view of the active cloud session slot lifecycle. */
+    get sessionSlotState(): CloudSessionSlotState {
+        return this._sessionSlot ?? { kind: 'disconnected' };
+    }
+    private get _liveSession(): CloudLiveSession | null {
+        return this._sessionSlot?.kind === 'live'
+            ? this._sessionSlot.session
+            : null;
+    }
+    private set _liveSession(session: CloudLiveSession | null) {
+        this._legacyStandaloneAdapter = null;
+        if (session) {
+            this._sessionSlot = {
+                kind: 'live',
+                session,
+                coreAdapter:
+                    session.coreAdapter ??
+                    (this._sessionSlot?.kind === 'live'
+                        ? this._sessionSlot.coreAdapter
+                        : null)
+            };
+        } else if (this._sessionSlot?.kind === 'live') {
+            this._sessionSlot = { kind: 'disconnected' };
+        }
+    }
+    private get _attachingSession(): CloudLiveSession | null {
+        return this._sessionSlot?.kind === 'attaching'
+            ? this._sessionSlot.session
+            : null;
+    }
+    private set _attachingSession(session: CloudLiveSession | null) {
+        if (session) {
+            this._legacyStandaloneAdapter = null;
+            this._sessionSlot = { kind: 'attaching', session };
+        } else if (this._sessionSlot?.kind === 'attaching') {
+            this._sessionSlot = { kind: 'disconnected' };
+        }
+    }
+    private get _cloudAdapter(): CloudAdapter | null {
+        return this._sessionSlot?.kind === 'live'
+            ? this._sessionSlot.coreAdapter
+            : (this._legacyStandaloneAdapter ?? null);
+    }
+    private set _cloudAdapter(adapter: CloudAdapter | null) {
+        if (this._sessionSlot?.kind === 'live') {
+            this._legacyStandaloneAdapter = null;
+            this._sessionSlot = {
+                kind: 'live',
+                session: this._sessionSlot.session,
+                coreAdapter: adapter
+            };
+        } else {
+            this._legacyStandaloneAdapter = adapter;
+        }
+    }
     /** The font of the last session, for rows kept while there is none. */
     private _lastSessionAssetId: string | null = null;
     private _roomLayoutUnsubscribe: (() => void) | null = null;
@@ -388,7 +453,6 @@ export class CloudPlugin extends FilesystemPlugin {
     private _retiredRoomsTimer: ReturnType<typeof setTimeout> | null = null;
     /** How long a window keeps a rebase's old rooms live after the move. */
     _retiredRoomsGraceMs = 10 * 60 * 1000;
-    private _attachingSession: CloudLiveSession | null = null;
     /**
      * The engine of the font this window's cloud session edits: the one
      * `setReadOnly` goes to. Null while no cloud font is connected.
@@ -2353,7 +2417,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     gate.reason || 'Cloud seed blocked: glyph quota exceeded.'
                 );
             }
-            const targetLayout = chooseRoomLayout(roomLayoutCounts(fontJson));
+            const layoutCounts = roomLayoutCounts(fontJson);
+            const targetLayout = chooseRoomLayout(layoutCounts);
             const bridge = window.patchSyncEngine;
             let shards: EncodedShard[];
             if (hasLiveCloudSession) {
@@ -2410,6 +2475,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 this._lastPreparedSeed = {
                     bridge,
                     shards,
+                    glyphCount: layoutCounts.glyphs,
                     changeVersion:
                         window.fontManager?.currentFont?.changeVersion,
                     coreStateVector: encodeCoreDocStateVector(bridge),
@@ -4578,12 +4644,16 @@ export class CloudPlugin extends FilesystemPlugin {
             (this._activeAssetId
                 ? this.getAssetPendingSyncCount(this._activeAssetId)
                 : 0);
-        this._attachingSession?.destroy?.();
-        this._attachingSession = null;
-        this._liveSession?.destroy?.();
-        this._liveSession = null;
-        this._cloudAdapter?.disconnect();
-        this._cloudAdapter = null;
+        const prevSlot = this._sessionSlot;
+        this._sessionSlot = { kind: 'disconnected' };
+        if (prevSlot.kind === 'attaching') {
+            prevSlot.session.destroy?.();
+        } else if (prevSlot.kind === 'live') {
+            prevSlot.session.destroy?.();
+            prevSlot.coreAdapter?.disconnect();
+        }
+        this._legacyStandaloneAdapter?.disconnect?.();
+        this._legacyStandaloneAdapter = null;
         const disconnectedAssetId = this._activeAssetId;
         if (disconnectedAssetId) {
             this._updatePendingSyncCount(disconnectedAssetId, pending);
@@ -4644,7 +4714,8 @@ export class CloudPlugin extends FilesystemPlugin {
         this.clearAssetNotice(options.assetId, WRITE_ACCESS_LOST_NOTICE);
         let session: CloudLiveSession;
         const isCurrentSession = (): boolean =>
-            this._liveSession === session || this._attachingSession === session;
+            this._sessionSlot.kind !== 'disconnected' &&
+            this._sessionSlot.session === session;
         session = new CloudLiveSession({
             assetId: options.assetId,
             websiteBaseUrl: this._websiteBaseUrl,
@@ -4726,11 +4797,18 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
             },
             onSocketsReady: () => {
-                if (this._attachingSession !== session) return;
+                if (
+                    this._sessionSlot.kind !== 'attaching' ||
+                    this._sessionSlot.session !== session
+                )
+                    return;
                 // Publish before the ready barrier. A slow font-core catch-up
                 // must not hide a glyph socket that is already open.
-                this._liveSession = session;
-                this._cloudAdapter = session.coreAdapter;
+                this._sessionSlot = {
+                    kind: 'live',
+                    session,
+                    coreAdapter: session.coreAdapter
+                };
             },
             onDroppedLiveGlyphsStale: (glyphIds) => {
                 if (!isCurrentSession() || !glyphIds.length) return;
@@ -4739,7 +4817,8 @@ export class CloudPlugin extends FilesystemPlugin {
                 });
             }
         });
-        this._attachingSession = session;
+        this._legacyStandaloneAdapter = null;
+        this._sessionSlot = { kind: 'attaching', session };
         this._lastSessionAssetId = options.assetId;
         // A viewer's font refuses local edits from the moment its session
         // opens (the room token fetched for it cached the role).
@@ -4749,13 +4828,13 @@ export class CloudPlugin extends FilesystemPlugin {
         // first, in order, before any later row.
         this._writeKeptRows(session, options.assetId);
         const clearAttachedSession = (): void => {
-            if (this._liveSession === session) {
-                this._liveSession = null;
-                this._cloudAdapter = null;
+            if (
+                this._sessionSlot.kind !== 'disconnected' &&
+                this._sessionSlot.session === session
+            ) {
+                this._sessionSlot = { kind: 'disconnected' };
             }
-            if (this._attachingSession === session)
-                this._attachingSession = null;
-            if (!this._attachingSession && !this._liveSession)
+            if (this._sessionSlot.kind === 'disconnected')
                 window.windowSync?.notifyCloudBootstrapReady?.();
         };
         try {
@@ -4765,14 +4844,16 @@ export class CloudPlugin extends FilesystemPlugin {
             clearAttachedSession();
             throw error;
         }
-        if (this._attachingSession !== session) {
+        if (!isCurrentSession()) {
             clearAttachedSession();
             session.disconnect();
             return;
         }
-        this._attachingSession = null;
-        this._liveSession = session;
-        this._cloudAdapter = session.coreAdapter;
+        this._sessionSlot = {
+            kind: 'live',
+            session,
+            coreAdapter: session.coreAdapter
+        };
         this._startTrackingActiveAssetSize(options.assetId, options.bridge);
         if (
             !window.windowRole?.isLinkedWindow?.() &&

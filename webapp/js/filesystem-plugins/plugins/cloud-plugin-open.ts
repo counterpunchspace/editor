@@ -533,31 +533,53 @@ export const cloudPluginOpenMethods = {
             : ensureRustKernelReady().catch(() => undefined);
 
         const authT0 = nowMs();
-        const user = await this._ensureCloudUser({
-            allowSignInPrompt: true
-        });
-        phaseTimings.authMs = nowMs() - authT0;
-        if (!user) {
-            speculativePrefetch?.abort();
-            throw new Error('Authentication required');
-        }
-        if (isSuperseded()) {
-            speculativePrefetch?.abort();
-            return;
-        }
-
-        void this._ensureCloudSizePolicy().then(() => {
-            void window.fontManager?.updateFontDisplay?.();
-        });
+        const hasMatchingPrefetch =
+            Boolean(speculativePrefetch) &&
+            speculativePrefetch!.websiteBaseUrl === this._websiteBaseUrl;
+        let userPromise: Promise<unknown> | null = null;
+        let authVerified = false;
+        let sizePolicyStarted = false;
+        const startSizePolicyPrefetch = (): void => {
+            if (sizePolicyStarted) return;
+            sizePolicyStarted = true;
+            void this._ensureCloudSizePolicy().then(() => {
+                void window.fontManager?.updateFontDisplay?.();
+            });
+        };
+        const ensureAuthenticatedUser = async (): Promise<boolean> => {
+            if (authVerified) return true;
+            let resolvedUser = userPromise ? await userPromise : null;
+            if (!resolvedUser) {
+                resolvedUser = await this._ensureCloudUser({
+                    allowSignInPrompt: true
+                });
+            }
+            phaseTimings.authMs = nowMs() - authT0;
+            if (!resolvedUser) {
+                speculativePrefetch?.abort();
+                throw new Error('Authentication required');
+            }
+            authVerified = true;
+            startSizePolicyPrefetch();
+            return !isSuperseded();
+        };
 
         const tokenT0 = nowMs();
         let token = '';
         let roomUrl = '';
         let usedPrefetchedToken = false;
-        if (
-            speculativePrefetch &&
-            speculativePrefetch.websiteBaseUrl === this._websiteBaseUrl
-        ) {
+        if (hasMatchingPrefetch && speculativePrefetch) {
+            userPromise = this._ensureCloudUser({
+                allowSignInPrompt: false
+            })
+                .then((resolvedUser) => {
+                    if (resolvedUser) {
+                        phaseTimings.authMs = nowMs() - authT0;
+                        startSizePolicyPrefetch();
+                    }
+                    return resolvedUser;
+                })
+                .catch(() => null);
             try {
                 const prefetchedToken =
                     await speculativePrefetch.roomTokenPromise;
@@ -578,13 +600,17 @@ export const cloudPluginOpenMethods = {
                     speculativePrefetch.abort();
                 }
             } catch {
-                // Fall back cleanly to the normal room-token fetch on 401/error.
+                // Fall back cleanly to interactive auth + normal room-token fetch on 401/error.
                 speculativePrefetch.abort();
             }
         } else {
             speculativePrefetch?.abort();
         }
         if (!usedPrefetchedToken) {
+            if (!(await ensureAuthenticatedUser())) {
+                speculativePrefetch?.abort();
+                return;
+            }
             const fetched = await this._fetchRoomToken(assetId);
             token = fetched.token;
             roomUrl = fetched.roomUrl;
@@ -1297,6 +1323,17 @@ export const cloudPluginOpenMethods = {
                         disposePrehydratedRustDoc();
                         destroyPredecodedShardDocs(openedShards);
                         return;
+                    }
+                    try {
+                        if (!(await ensureAuthenticatedUser())) {
+                            disposePrehydratedRustDoc();
+                            destroyPredecodedShardDocs(openedShards);
+                            return;
+                        }
+                    } catch (error) {
+                        disposePrehydratedRustDoc();
+                        destroyPredecodedShardDocs(openedShards);
+                        throw error;
                     }
                     if (openedShards.length > 0 && hydratedFontJson) {
                         session.update({

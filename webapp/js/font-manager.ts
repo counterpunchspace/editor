@@ -8621,11 +8621,16 @@ async function releaseStartupGates(
     if (typeof window !== 'undefined') {
         const openedFontModel = fontManager.currentFont?.fontModel;
         if (openedFontModel) {
-            window.setTimeout(() => {
+            const warmCaches = () => {
                 if (fontManager.currentFont?.fontModel === openedFontModel) {
                     openedFontModel.warmDependencyCaches?.();
                 }
-            }, 0);
+            };
+            if (typeof window.requestIdleCallback === 'function') {
+                window.requestIdleCallback(warmCaches, { timeout: 1500 });
+            } else {
+                window.setTimeout(warmCaches, 200);
+            }
         }
     }
     if (session.spanId) timelineSpanEnd(session.spanId);

@@ -2365,12 +2365,17 @@ export class CloudLiveSession {
             this._recheckDroppedLiveGlyphs(droppedGlyphIds);
         }
         this._notifyTransportSyncWaiters();
-        if (!!!this._liveAdapter(FONT_CORE_DOCUMENT_ID)) {
-            await this._connectDocument(FONT_CORE_DOCUMENT_ID);
-            if (this._isDisconnected()) return;
-        }
         const pending: Promise<void>[] = [];
         const joinedLayoutRooms: string[] = [];
+        const connectCoreConcurrently = this._options.bootstrapMode === 'skip';
+        if (!!!this._liveAdapter(FONT_CORE_DOCUMENT_ID)) {
+            if (connectCoreConcurrently) {
+                pending.push(this._connectDocument(FONT_CORE_DOCUMENT_ID));
+            } else {
+                await this._connectDocument(FONT_CORE_DOCUMENT_ID);
+                if (this._isDisconnected()) return;
+            }
+        }
         for (const documentId of desired) {
             if (
                 documentId === FONT_CORE_DOCUMENT_ID ||

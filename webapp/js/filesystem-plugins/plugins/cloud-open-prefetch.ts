@@ -147,18 +147,17 @@ export function startSpeculativeCloudOpenPrefetch(
     const startedAt = Date.now();
     let aborted = false;
 
-    // Start worker WASM compilation as soon as main-thread WASM is ready
-    // rather than waiting for the structural `/pack` HTTP RTT too, so sparse
-    // opens (and slow structural responses) never serialize main WASM +
-    // structural pack + worker WASM. Intentionally detached from
-    // `controller.signal.aborted`: aborting speculative full-font HTTP `/pack`
-    // fetches on sparse open must not cancel singleton worker WASM startup.
+    // Start main-thread and worker WASM compilation concurrently rather than
+    // chaining worker startup behind main-thread WASM or structural `/pack`
+    // HTTP RTT. Intentionally detached from `controller.signal.aborted`:
+    // aborting speculative full-font HTTP `/pack` fetches on sparse open must
+    // not cancel singleton worker WASM startup.
     if (typeof Worker !== 'undefined') {
         void Promise.resolve()
             .then(() => ensureRustKernelReady())
-            .then(() => {
-                void fontCompilation.initialize().catch(() => undefined);
-            })
+            .catch(() => undefined);
+        void Promise.resolve()
+            .then(() => fontCompilation.initialize())
             .catch(() => undefined);
     }
 

@@ -7,6 +7,7 @@ import {
 } from './filesystem-plugins/cloud-bounded-io';
 import {
     assertHydrateBatchBudget,
+    FULL_PACK_ESTIMATED_BYTES_PER_GLYPH,
     HYDRATE_BATCH_MAX_BYTES,
     HYDRATE_BATCH_MAX_REQUESTS,
     SPARSE_ESTIMATED_BYTES_PER_GLYPH
@@ -1306,23 +1307,29 @@ export const cloudAdapterShardIoMethods = {
             CLIENT_PACK_HYDRATE_CONCURRENCY,
             Math.max(1, options?.concurrency ?? CLIENT_PACK_HYDRATE_CONCURRENCY)
         );
+        const streamPackChunks =
+            Boolean(options?.onBatchReady) &&
+            options?.transport !== 'per-shard';
+        const estimatedBytesPerShard = streamPackChunks
+            ? FULL_PACK_ESTIMATED_BYTES_PER_GLYPH
+            : SPARSE_ESTIMATED_BYTES_PER_GLYPH;
         const batches =
             documentIds.length >= hydrateConcurrency * 2
                 ? spreadPackItems(
                       documentIds,
-                      () => SPARSE_ESTIMATED_BYTES_PER_GLYPH,
+                      () => estimatedBytesPerShard,
                       maxItems,
                       maxBytes,
                       hydrateConcurrency
                   )
                 : partitionPackItems(
                       documentIds,
-                      () => SPARSE_ESTIMATED_BYTES_PER_GLYPH,
+                      () => estimatedBytesPerShard,
                       maxItems,
                       maxBytes
                   );
         const batchBytes = (batch: string[]) =>
-            batch.length * SPARSE_ESTIMATED_BYTES_PER_GLYPH;
+            batch.length * estimatedBytesPerShard;
         const cursor = await assertAndInitShardIoCursor(
             batches,
             batchBytes,
@@ -1330,9 +1337,6 @@ export const cloudAdapterShardIoMethods = {
             0,
             options
         );
-        const streamPackChunks =
-            Boolean(options?.onBatchReady) &&
-            options?.transport !== 'per-shard';
         const batchResults = await runShardBatches(
             this,
             batches,

@@ -128,7 +128,12 @@ const APP_SETTINGS = {
         /** Fail closed if one hydrate/seed batch exceeds this many downloaded bytes. */
         HYDRATE_BATCH_MAX_BYTES: 8 * 1024 * 1024,
         /** Estimated bytes used to preflight residency when shard sizes are unknown. */
-        SPARSE_ESTIMATED_BYTES_PER_GLYPH: 16 * 1024
+        SPARSE_ESTIMATED_BYTES_PER_GLYPH: 16 * 1024,
+        /**
+         * Estimated bytes per glyph shard for full-font streaming `/pack`
+         * hydrates (so ~1,058 glyphs pack into 2 parallel `/pack` calls in 1 wave).
+         */
+        FULL_PACK_ESTIMATED_BYTES_PER_GLYPH: 8 * 1024
     },
 
     // Outline editor display settings
