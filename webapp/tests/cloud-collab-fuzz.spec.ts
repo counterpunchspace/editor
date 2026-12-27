@@ -12583,6 +12583,9 @@ test.describe('cloud collaboration fuzz', () => {
                                   promotedCount?: number;
                                   removedRedundantCount?: number;
                               };
+                              promotedPair?: string;
+                              kernAfterProbe?: Record<string, number>;
+                              secondGroups?: Record<string, string[]>;
                           }
                         | undefined;
                     expect(
@@ -12661,7 +12664,7 @@ test.describe('cloud collaboration fuzz', () => {
                         snapshot.kerning?.M1?.[
                             mgDetail?.promotedPair ?? '@fuzz_py_mg_dst:i'
                         ],
-                        'Phase 2f-py (4+6/7, FH-1): promoted group pair synced'
+                        `Phase 2f-py (4+6/7, FH-1): promoted group pair synced (expectedKey=${mgDetail?.promotedPair}, pyAfter=${JSON.stringify(mgDetail?.kernAfterProbe)}, m1Keys=${JSON.stringify(Object.keys(snapshot.kerning?.M1 ?? {}))})`
                     ).toBe(-15);
                     expect(
                         snapshot.kerning?.M1?.['p:idotless'],

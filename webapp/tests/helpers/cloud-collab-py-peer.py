@@ -828,38 +828,41 @@ def _apply_edit(
 
             # Determine the effective right-side key if `promote_right` already
             # belongs to a second-side kerning group from earlier random steps.
+            # Match Rust `collect_kern_group_keys` (strip leading '@', sort).
             second_groups = dict(font.second_kern_groups)
-            promote_right_group = next(
+            matching_second_groups = sorted(
                 (
-                    gname
-                    for gname, members in second_groups.items()
-                    if promote_right in members
-                ),
-                None,
+                    f"@{str(gname).lstrip('@')}",
+                    [str(m) for m in (members or [])],
+                )
+                for gname, members in second_groups.items()
+                if promote_right in (members or [])
             )
             promoted_right_key = (
-                f"@{promote_right_group}"
-                if promote_right_group
+                matching_second_groups[0][0]
+                if matching_second_groups
                 else promote_right
+            )
+            promote_right_members = (
+                matching_second_groups[0][1] if matching_second_groups else []
             )
 
             # Clear any pre-existing pairs on our probe keys so cleanup is deterministic.
-            probe_keys = [
-                (f"@{dst_group}", redundant_right),
-                (f"@{dst_group}", promote_right),
-                (f"@{dst_group}", promoted_right_key),
-                (src_glyph, promote_right),
-                (src_glyph, promoted_right_key),
-                (dst_glyph, redundant_right),
-                (dst_glyph, promoted_right_key),
-            ]
-            if promote_right_group:
-                for member in second_groups.get(promote_right_group, []):
-                    probe_keys.append((src_glyph, member))
-                    probe_keys.append((dst_glyph, member))
-            for probe_key in probe_keys:
-                if probe_key in st.kerning:
-                    del st.kerning[probe_key]
+            left_probes = [f"@{dst_group}", src_glyph, dst_glyph]
+            right_probes = list(
+                dict.fromkeys(
+                    [
+                        redundant_right,
+                        promote_right,
+                        promoted_right_key,
+                        *promote_right_members,
+                    ]
+                )
+            )
+            for lp in left_probes:
+                for rp in right_probes:
+                    if (lp, rp) in st.kerning:
+                        del st.kerning[(lp, rp)]
 
             st.kerning[(f"@{src_group}", redundant_right)] = group_val
             rename_res = font.renameKerningGroup("first", src_group, renamed_group)
@@ -869,6 +872,13 @@ def _apply_edit(
             st.kerning[(src_glyph, redundant_right)] = group_val
             st.kerning[(dst_glyph, promote_right)] = promote_val
             cleanup_res = font.cleanUpKerningPairs()
+            kern_after_probe = {
+                k: v
+                for k, v in dict(st.kerning).items()
+                if k.startswith(f"@{dst_group}:")
+                or k.startswith(f"{src_glyph}:")
+                or k.startswith(f"{dst_glyph}:")
+            }
             detail["managedKerningGroups"] = {
                 "enabled": bool(font.counterpunchManagesKerningGroups),
                 "rename": rename_res,
@@ -877,6 +887,8 @@ def _apply_edit(
                 "finalGroup": dst_group,
                 "groupPair": f"@{dst_group}:{redundant_right}",
                 "promotedPair": f"@{dst_group}:{promoted_right_key}",
+                "kernAfterProbe": kern_after_probe,
+                "secondGroups": second_groups,
             }
             font.setCounterpunchManagesKerningGroups(prev_managed)
         ltr = params.get("ltr")
