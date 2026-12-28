@@ -241,6 +241,13 @@ class WorkerdInspectorSession {
                     clearTimeout(timer);
                     this.socket = socket;
                     socket.on('data', (d: Buffer) => this.handleData(d));
+                    // A crash of workerd resets the socket. Without a listener
+                    // the error would end the test instead of this pass.
+                    socket.on('error', (error) => {
+                        for (const { reject } of this.pending.values())
+                            reject(error);
+                        this.close();
+                    });
                     if (head && head.length > 0) this.handleData(head);
                     resolve();
                 });
