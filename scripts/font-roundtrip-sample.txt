@@ -7,7 +7,7 @@ ofl/notosanspalmyrene/sources/NotoSansPalmyrene.designspace
 ofl/notosanstagbanwa/sources/NotoSansTagbanwa.designspace
 ofl/notoserifgeorgian/sources/NotoSerifGeorgian.designspace
 ofl/notoserifnphmong/sources/NotoSerifNPHmong.designspace
-ofl/oxanium/sources/Oxanium.designspace
+ufl/ubuntusansmono/sources/UbuntuSansMono.designspace
 ofl/raleway/sources/Raleway.designspace
 ofl/akayakanadaka/Source/AkayaKanadaka.glyphs
 ofl/anton/sources/Anton.glyphs
@@ -29,7 +29,7 @@ ofl/macondoswashcaps/sources/MacondoSwashCaps-Regular.glyphs
 ofl/mali/source/Mali-Master.glyphs
 ofl/manuale/sources/Manuale-Italic.glyphs
 ofl/micro5/sources/Micro5.glyphs
-ofl/noticiatext/source/NoticiaText-BoldItalic.glyphs
+ofl/trirong/source/Trirong-200_ExtraLight_Ita.glyphs
 ofl/notosansinscriptionalpahlavi/sources/NotoSansInscriptionalPahlavi.glyphs
 ofl/pridi/source/Pridi-700.glyphs
 ofl/prompt/Source/Prompt_500_Medium_Ita.glyphs
@@ -49,13 +49,15 @@ ofl/notosansgeorgian/sources/NotoSansGeorgian.glyphspackage
 ofl/plaster/sources/Plaster-Italic.glyphspackage
 ofl/stacksansheadline/sources/StackSansHeadline.glyphspackage
 ofl/tasaexplorer/sources/TASAExplorer.glyphspackage
-ofl/girassol/sources/Girassol-Regular.ufo
-ofl/ibmplexsanscondensed/IBM-Plex-Sans-Condensed/sources/masters/IBM Plex Sans Condensed-Thin.ufo
-ofl/inriaserif/masters/INRIA-SERIF/InriaSerif-Light.ufo
+ofl/notosansmeroitic/sources/NotoSansMeroitic-Regular.ufo
+ofl/notosansthaiui/sources/NotoSansThaiUI-Light.ufo
+ofl/notosansugaritic/sources/NotoSansUgaritic-Regular.ufo
 ofl/notosansadlam/sources/NotoSansAdlam-Bold.ufo
 ofl/notosansthai/sources/NotoSansThai-CondensedLight.ufo
 ofl/raleway/sources/Raleway-Medium.ufo
 ofl/robotoflex/sources/1A-drawings/Mains/slnt/RobotoFlex_opsz14_wght100_wdth100_slnt-10.ufo
-ofl/robotoserif/sources/Roboto_Serif_Text_Wide-Regular_G1.ufo
-ofl/sourcesans3/Italic/Poles/pole_1/SourceSans3-Italic.ufo
-ofl/zillaslab/sources/ZillaSlab-BoldItalic.ufo
+ofl/linefont/sources/Linefont[min,min].ufo
+ofl/notosansmro/sources/NotoSansMro-Regular.ufo
+ofl/notosanscarian/sources/NotoSansCarian-Regular.ufo
+ofl/notoserifdisplay/sources/NotoSerif.glyphspackage
+ofl/agbalumo/sources/Agbalumo.glyphspackage

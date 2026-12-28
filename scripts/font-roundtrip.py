@@ -4,7 +4,10 @@
     font-roundtrip.py [--root DIR] [--sample FILE | --all | PATH…]
                       [--cases save,font,glyph] [--jobs N] [--report FILE]
 
-Works on copies. For each `.glyphs`, `.glyphspackage`, `.ufo` and
+Works on copies. A Glyphs 2 file is always upgraded to version 3, so its
+upgrade is checked by what it holds (glyphs, layers, nodes, components,
+anchors, widths, kerning), and the cases below start from the upgraded file.
+For each `.glyphs`, `.glyphspackage`, `.ufo` and
 `.designspace`:
 
 - save: saved whole under a new name, nothing may differ;
@@ -12,6 +15,7 @@ Works on copies. For each `.glyphs`, `.glyphspackage`, `.ufo` and
 - glyph: one drawing's width changed and saved in place, only that may differ.
 
 What is known to differ, with the reason, is in `font-roundtrip-known.json`.
+An entry for a loss names its `sources`, so that it can't hide another one.
 Anything else fails the run. The default sample is `font-roundtrip-sample.txt`;
 its paths are relative to the root, a download of the Google Fonts sources
 (`GF_SOURCES`, else `../gfsources/sources`).
@@ -127,7 +131,7 @@ def scalar(value):
         return "<" + value.hex() + ">"
     text = str(value)
     if re.fullmatch(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?", text):
-        if len(text) < 16 and not re.match(r"[-+]?0\d", text):
+        if (len(text) < 16 or "." in text) and not re.match(r"[-+]?0\d", text):
             return scalar(float(text))
     return text
 
@@ -193,6 +197,8 @@ def read_ufo(path, out, prefix=""):
     if features.exists():
         out[f"{prefix}features"] = features.read_text(errors="replace").strip()
     for layer, directory in layers:
+        # The default layer is the one in `glyphs`, whatever it is called.
+        layer = "public.default" if directory == "glyphs" else layer
         contents = plistlib.loads((path / directory / "contents.plist").read_bytes())
         info = path / directory / "layerinfo.plist"
         if info.exists():
@@ -203,6 +209,14 @@ def read_ufo(path, out, prefix=""):
             out[key] = "" if at.exists() else "no file"
             if at.exists():
                 read_xml(at.read_bytes(), out, key)
+
+
+def package_glyphs(path):
+    """The glyphs a package lists; other files in there aren't part of the font."""
+    listed = set(read_openstep((path / "order.plist").read_text(encoding="utf-8")))
+    files = sorted((path / "glyphs").glob("*.glyph"))
+    glyphs = [read_openstep(file.read_text(encoding="utf-8")) for file in files]
+    return [glyph for glyph in glyphs if glyph["glyphname"] in listed]
 
 
 def read_font(path):
@@ -216,9 +230,7 @@ def read_font(path):
             file = path / f"{name}.plist"
             if file.exists():
                 flatten(read_openstep(file.read_text(encoding="utf-8")), name, out)
-        for file in sorted((path / "glyphs").glob("*.glyph")):
-            glyph = read_openstep(file.read_text(encoding="utf-8"))
-            flatten([glyph], "glyphs", out)
+        flatten(package_glyphs(path), "glyphs", out)
     elif path.suffix == ".ufo":
         read_ufo(path, out)
     else:
@@ -247,6 +259,7 @@ def pattern(path):
     path = re.sub(r"/\[.*?\](?=/|@|#|$)", "/[]", path)
     # Below these, the names are the font's own.
     path = re.sub(r"(^|/)((?:vertK|k)erning[^/{]*|groups)/.*", r"\1\2/…", path)
+    path = re.sub(r"^/(kerning-[a-z]+)/.*", r"/\1/…", path)
     path = re.sub(r"(layerOrderInGlyph)\..*", r"\1.…", path)
     return re.sub(r"(/lib/[^/]+)/.*", r"\1/…", path)
 
@@ -266,8 +279,10 @@ def load_known():
     return json.loads((HERE / "font-roundtrip-known.json").read_text())
 
 
-def reason_for(known, suffix, case, difference, examples):
+def reason_for(known, name, suffix, case, difference, examples):
     for entry in known:
+        if not any(fnmatch.fnmatchcase(name, p) for p in entry.get("sources", ["*"])):
+            continue
         if suffix not in entry.get("formats", FORMATS):
             continue
         if case not in entry.get("cases", (case,)):
@@ -358,8 +373,86 @@ def drop_expected(case, expected, found):
     return out
 
 
+def is_glyphs2(path):
+    if path.suffix not in (".glyphs", ".glyphspackage"):
+        return False
+    with open(path / "fontinfo.plist" if path.is_dir() else path, "rb") as file:
+        return b".formatVersion" not in file.read(400)
+
+
+def contents(path):
+    """What a Glyphs file of either version holds, in the same terms."""
+    path = Path(path)
+    if path.is_dir():
+        font = read_openstep((path / "fontinfo.plist").read_text(encoding="utf-8"))
+        font["glyphs"] = package_glyphs(path)
+    else:
+        font = read_openstep(path.read_text(encoding="utf-8"))
+    out = {}
+
+    def layer(place, data):
+        shapes = data.get("shapes", [])
+        paths = data.get("paths", []) + [x for x in shapes if "nodes" in x]
+        parts = data.get("components", []) + [x for x in shapes if "ref" in x]
+        out[f"{place}/width"] = scalar(data.get("width", 600))
+        out[f"{place}/nodes"] = [len(x.get("nodes", [])) for x in paths]
+        out[f"{place}/components"] = [x.get("ref", x.get("name")) for x in parts]
+        out[f"{place}/anchors"] = sorted(x["name"] for x in data.get("anchors", []))
+        if "background" in data:
+            layer(f"{place}/background", data["background"])
+
+    for glyph in font.get("glyphs", []):
+        for data in glyph.get("layers", []):
+            layer(f"/glyphs/[{glyph['glyphname']}]/layers/[{data['layerId']}]", data)
+    for key in ("kerning", "kerningLTR", "kerningRTL", "vertKerning", "kerningVertical"):
+        direction = "vertical" if "ert" in key else "horizontal"
+        for master, firsts in font.get(key, {}).items():
+            for first, seconds in firsts.items():
+                for second, value in seconds.items():
+                    pair = "/".join(sorted((first, second)) if key == "kerningRTL" else (first, second))
+                    out[f"/kerning-{direction}/{master}/{pair}"] = scalar(value)
+    for master in font.get("fontMaster", []):
+        out[f"/fontMaster/[{master['id']}]"] = ""
+    return out
+
+
+def run_child(case, path, target, folder):
+    run = subprocess.run(
+        [sys.executable, __file__, "--child", case, str(path), str(target)],
+        capture_output=True,
+        text=True,
+    )
+    if run.returncode:
+        last = (run.stderr.strip().splitlines() or [f"exit {run.returncode}"])[-1]
+        return None, last.replace(str(folder), "")[:300]
+    return json.loads(run.stdout.strip().splitlines()[-1]), None
+
+
+def as_result(found):
+    return (
+        "differences",
+        {d: (len(e), min(e, key=lambda x: x[0])) for d, e in found.items()},
+        {d: e[:50] for d, e in found.items()},
+    )
+
+
 def check(source, cases):
     source = Path(source)
+    if not is_glyphs2(source):
+        return check_cases(source, cases)
+    with tempfile.TemporaryDirectory(prefix="font-roundtrip-") as folder:
+        upgraded = Path(folder) / source.name
+        _, error = run_child("save", source, upgraded, folder)
+        if error:
+            return {"upgrade": ("error", error)}
+        try:
+            upgrade = as_result(differences(contents(source), contents(upgraded)))
+        except Exception as error:  # noqa: BLE001 - a broken source is a result
+            return {"upgrade": ("unreadable", repr(error)[:200])}
+        return {"upgrade": upgrade, **check_cases(upgraded, cases)}
+
+
+def check_cases(source, cases):
     results = {}
     try:
         before = read_font(source)
@@ -376,27 +469,16 @@ def check(source, cases):
             if case == "save":
                 target = folder / "out" / path.name
                 target.parent.mkdir()
-            run = subprocess.run(
-                [sys.executable, __file__, "--child", case, str(path), str(target)],
-                capture_output=True,
-                text=True,
-            )
-            if run.returncode:
-                last = (run.stderr.strip().splitlines() or [f"exit {run.returncode}"])[-1]
-                results[case] = ("error", last.replace(str(folder), "")[:300])
+            expected, error = run_child(case, path, target, folder)
+            if error:
+                results[case] = ("error", error)
                 continue
             try:
                 after = read_font(target)
             except Exception as error:  # noqa: BLE001
                 results[case] = ("unreadable after saving", repr(error)[:200])
                 continue
-            expected = json.loads(run.stdout.strip().splitlines()[-1])
-            found = drop_expected(case, expected, differences(before, after))
-            results[case] = (
-                "differences",
-                {d: (len(e), min(e, key=lambda x: x[0])) for d, e in found.items()},
-                {d: e[:50] for d, e in found.items()},
-            )
+            results[case] = as_result(drop_expected(case, expected, differences(before, after)))
     return results
 
 
@@ -458,7 +540,7 @@ def main():
                 else:
                     found, examples = result[1], result[2]
                 for difference, (count, example) in found.items():
-                    reason = reason_for(known, suffix, case, difference, examples[difference])
+                    reason = reason_for(known, name, suffix, case, difference, examples[difference])
                     if reason:
                         expected[reason] += 1
                     else:
