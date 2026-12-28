@@ -375,7 +375,9 @@ export async function readFolderSource(
 ): Promise<{ entries: Record<string, Uint8Array>; state: FolderSourceState }> {
     if (format !== 'designspace') {
         const entries = await collectFolderSourceEntries(adapter, path, format);
-        return { entries, state: new FolderSourceState(format, entries) };
+        const state = new FolderSourceState(format, entries);
+        await rememberUnread(state, entries);
+        return { entries, state };
     }
     const root = folderSourceRoot(path, format);
     const document = path.slice(root.length).replace(/^\/+/, '');
@@ -410,10 +412,87 @@ export async function readFolderSource(
             entries[`${ufo}/${inner}`] = bytes;
         }
     }
-    return {
-        entries,
-        state: new FolderSourceState({ format, document, ufoDirs }, entries)
+    const state = new FolderSourceState({ format, document, ufoDirs }, entries);
+    await rememberUnread(state, entries);
+    return { entries, state };
+}
+
+/** What opening a folder source leaves out. */
+export type UnreadSourceFiles = {
+    /**
+     * Files of glyphs the font doesn't get, because its glyph list doesn't
+     * name them. Saving leaves them as they are.
+     */
+    files: string[];
+    /** Glyphs a package's glyph list names that have no file. */
+    missing: string[];
+};
+
+async function rememberUnread(
+    state: FolderSourceState,
+    entries: Record<string, Uint8Array>
+): Promise<void> {
+    try {
+        state.unread = await findUnread(state, entries);
+    } catch (error) {
+        // A damaged glyph list: opening the font fails on it and says so, but
+        // saving another font over it must still work.
+        console.warn('Could not compare the glyph list with the files:', error);
+    }
+}
+
+async function findUnread(
+    state: FolderSourceState,
+    entries: Record<string, Uint8Array>
+): Promise<UnreadSourceFiles> {
+    const decoder = new TextDecoder();
+    const texts = state.layoutEntries();
+    if (entries['order.plist'])
+        texts['order.plist'] = decoder.decode(entries['order.plist']);
+    const find = async () =>
+        JSON.parse(
+            await callSourceWasmOp('unread_source_files', [
+                JSON.stringify({
+                    format: state.format,
+                    ufoDirs: state.layout.ufoDirs,
+                    paths: Object.keys(entries),
+                    texts
+                })
+            ])
+        ) as UnreadSourceFiles;
+    const unread = await find();
+    if (
+        state.format !== 'glyphspackage' ||
+        unread.files.length === 0 ||
+        unread.missing.length === 0
+    )
+        return unread;
+    // One of these can be a missing glyph's file by another name.
+    for (const file of unread.files)
+        texts[file] = decoder.decode(entries[file]);
+    return find();
+}
+
+/** What to tell the user about `unread` when the font opens, if anything. */
+export function describeUnread(unread: UnreadSourceFiles): string | null {
+    const list = (names: string[]) => {
+        const shown = names.slice(0, 3).join(', ');
+        const more = names.length - 3;
+        return more > 0 ? `${shown} and ${more} more` : shown;
     };
+    const glyphFiles = unread.files.filter(
+        (file) => !file.endsWith('/contents.plist')
+    );
+    const messages: string[] = [];
+    if (glyphFiles.length > 0)
+        messages.push(
+            `The font’s glyph list doesn’t name ${glyphFiles.length === 1 ? 'the glyph in this file, so it isn’t' : `the glyphs in ${glyphFiles.length} files, so they aren’t`} shown: ${list(glyphFiles)}. Saving leaves ${glyphFiles.length === 1 ? 'the file' : 'the files'} unchanged.`
+        );
+    if (unread.missing.length > 0)
+        messages.push(
+            `${unread.missing.length === 1 ? 'A glyph in the font’s glyph list has no file and isn’t' : `${unread.missing.length} glyphs in the font’s glyph list have no file and aren’t`} shown: ${list(unread.missing)}.`
+        );
+    return messages.length > 0 ? messages.join(' ') : null;
 }
 
 /**
@@ -423,6 +502,8 @@ export async function readFolderSource(
 export class FolderSourceState {
     readonly format: FolderSourceFormat;
     readonly layout: FolderSourceLayout;
+    /** What opening the source left out. */
+    unread: UnreadSourceFiles = { files: [], missing: [] };
     private hashes = new Map<string, string>();
     private layoutTexts = new Map<string, string>();
 
@@ -452,6 +533,8 @@ export class FolderSourceState {
     record(relativePath: string, content: string | Uint8Array): void {
         const bytes = toBytes(content);
         this.hashes.set(relativePath, hashBytes(bytes));
+        // Written by a save, it is a glyph of the font from now on.
+        this.unread.files = this.unread.files.filter((f) => f !== relativePath);
         if (isLayoutFile(this.layout, relativePath)) {
             this.layoutTexts.set(
                 relativePath,
@@ -470,8 +553,11 @@ export class FolderSourceState {
 
     /** The files a full save owns, so that one not written again is stale. */
     managedPaths(): string[] {
-        return [...this.hashes.keys()].filter((relativePath) =>
-            isManagedFolderSourceFile(this.layout, relativePath)
+        const unread = new Set(this.unread.files);
+        return [...this.hashes.keys()].filter(
+            (relativePath) =>
+                !unread.has(relativePath) &&
+                isManagedFolderSourceFile(this.layout, relativePath)
         );
     }
 

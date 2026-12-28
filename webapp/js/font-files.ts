@@ -24,6 +24,7 @@ import {
     holdLoadingScreen,
     whenLoadingScreenFree
 } from './font-windows/loading-hold';
+import { showNotice } from './font-windows/dialogs';
 
 /** A memory URL for a font that is not in the session should open the default
  * font. Disk and cloud URLs still tell the user the file is missing. */
@@ -90,7 +91,8 @@ import {
     folderSourceFormatForPath,
     folderSourceRoot,
     hashBytes,
-    readFolderSource
+    readFolderSource,
+    describeUnread
 } from './folder-source';
 import { notifyLoadingOverlayHiding } from './welcome-screen';
 import {
@@ -799,6 +801,11 @@ async function openFont(
                 }
             })
         );
+
+        const unread =
+            sourceSnapshot.folderSource &&
+            describeUnread(sourceSnapshot.folderSource.unread);
+        if (unread) showNotice(unread);
 
         // Update URL to reflect current file
         const pluginId = sourcePlugin.getId();

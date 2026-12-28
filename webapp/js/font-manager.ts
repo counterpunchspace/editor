@@ -3301,12 +3301,20 @@ class FontManager {
             isSupersededSession
         );
         if (!kept) return;
-        // Keeping the local font: the next save writes it over these files.
+        // Keeping the local font: the next save writes it over these files, but
+        // leaves glyph files alone that the font on disk doesn't list either.
+        const { state: onDisk } = await readFolderSource(
+            font.sourcePlugin.getAdapter(),
+            font.path,
+            format
+        );
+        if (isSupersededSession()) return;
         for (const { path, bytes } of changed) {
             if (bytes) state.record(path, bytes);
             else state.forget(path);
         }
         font.folderSaveTracker.requireFullSave();
+        state.unread = onDisk.unread;
     }
     /**
      * Update the glyphs whose files changed, from those files alone. Returns

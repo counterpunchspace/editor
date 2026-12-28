@@ -18,7 +18,8 @@ export type SourceWasmOpName =
     | 'load_ufo_glyphs'
     | 'load_glyphspackage_glyphs'
     | 'designspace_glyph_files_for_paths'
-    | 'load_designspace_glyphs';
+    | 'load_designspace_glyphs'
+    | 'unread_source_files';
 
 type SourceWasmModule = Record<SourceWasmOpName, (...args: string[]) => string>;
 

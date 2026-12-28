@@ -998,6 +998,39 @@ pub fn ufo_glyph_files_for_paths(
     Ok(serde_json::json!({ "glyphs": glyphs, "unknown": unknown }).to_string())
 }
 
+/// What opening a folder source leaves out, see
+/// [`babelfont::convertors::folder_source::unread`].
+///
+/// `request_json` is `{ "format", "ufoDirs": [path], "paths": [path],
+/// "texts": { path: text } }`: the source's files, and the text of a
+/// package's `order.plist` or the UFOs' `layercontents.plist` and
+/// `contents.plist`. Returns `{ "files": [path], "missing": [glyph name] }`.
+/// A package's glyph can be in a file by another name, which takes the texts
+/// of `files` to find out.
+#[wasm_bindgen]
+pub fn unread_source_files(request_json: &str) -> Result<String, JsValue> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        format: String,
+        #[serde(default)]
+        ufo_dirs: Vec<String>,
+        paths: Vec<String>,
+        texts: HashMap<String, String>,
+    }
+    let request: Request = serde_json::from_str(request_json)
+        .map_err(|e| JsValue::from_str(&format!("Invalid request: {}", e)))?;
+    let unread = babelfont::convertors::folder_source::unread(
+        &request.format,
+        &request.ufo_dirs,
+        &request.paths,
+        &|path| request.texts.get(path).cloned(),
+    )
+    .map_err(js_error("Failed to read the font’s glyph list"))?;
+    serde_json::to_string(&unread)
+        .map_err(|e| JsValue::from_str(&format!("Failed to serialize files: {}", e)))
+}
+
 pub(crate) fn parse_ufo_layout(
     layout_entries_json: &str,
 ) -> Result<babelfont::convertors::ufo::UfoLayout, JsValue> {

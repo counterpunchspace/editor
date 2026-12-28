@@ -24,6 +24,7 @@ import argparse
 import collections
 import concurrent.futures
 import fnmatch
+import hashlib
 import json
 import os
 import plistlib
@@ -496,6 +497,17 @@ def all_sources(root):
     return found
 
 
+def digest(source):
+    path = Path(source)
+    files = sorted(f for f in path.rglob("*") if f.is_file()) if path.is_dir() else [path]
+    if path.suffix == ".designspace":
+        return source  # refers to other files
+    found = hashlib.sha1()
+    for file in files:
+        found.update(str(file.relative_to(path)).encode() + file.read_bytes())
+    return found.digest()
+
+
 def main():
     if sys.argv[1:2] == ["--child"]:
         return save_child(*sys.argv[2:])
@@ -506,6 +518,7 @@ def main():
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--cases", default="save,font,glyph")
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--unique", action="store_true", help="checks one of several identical sources")
     parser.add_argument("--report", help="writes every difference as JSON")
     args = parser.parse_args()
     root = Path(args.root)
@@ -521,6 +534,8 @@ def main():
         print(f"{len(missing)} sources are missing, for example {missing[:1]}", file=sys.stderr)
         return 2
 
+    if args.unique:
+        sources = list({digest(source): source for source in reversed(sources)}.values())[::-1]
     known = load_known()
     cases = args.cases.split(",")
     unexpected = collections.defaultdict(list)
@@ -545,6 +560,8 @@ def main():
                         expected[reason] += 1
                     else:
                         bad = True
+                        if (suffix, case, difference) not in unexpected:
+                            print(f"new: {suffix} {case}: {difference} in {name}", file=sys.stderr, flush=True)
                         unexpected[suffix, case, difference].append((name, count, example))
             clean += not bad
             if done % 50 == 0:

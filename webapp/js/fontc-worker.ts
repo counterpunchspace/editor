@@ -64,6 +64,7 @@ import init, {
     set_shared_memory_unified_mode,
     sync_shared_font_on_worker,
     load_glyphspackage_glyphs,
+    unread_source_files,
     designspace_glyph_files_for_paths,
     load_designspace_glyphs,
     version
@@ -248,7 +249,9 @@ const SOURCE_WASM_OPS: Record<string, (...opArgs: string[]) => string> = {
     load_glyphspackage_glyphs: (a, b) => load_glyphspackage_glyphs(a, b),
     designspace_glyph_files_for_paths: (a, b, c) =>
         designspace_glyph_files_for_paths(a, b, c),
-    load_designspace_glyphs: (a, b, c, d) => load_designspace_glyphs(a, b, c, d)
+    load_designspace_glyphs: (a, b, c, d) =>
+        load_designspace_glyphs(a, b, c, d),
+    unread_source_files: (a) => unread_source_files(a)
 };
 
 function resetPreviewOverlaySentinels(): void {

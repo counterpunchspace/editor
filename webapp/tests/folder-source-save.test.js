@@ -10,6 +10,7 @@ const {
     collectFolderSourceEntries,
     FolderSourceState,
     hashBytes,
+    describeUnread,
     readFolderSource
 } = require('../js/folder-source');
 const confirmDialog = require('../js/ui/confirm-dialog');
@@ -278,6 +279,56 @@ describe('saving folder sources file by file', () => {
         expect(deletions).toEqual([]);
         expect(text(`${layer}/sketch.glif`)).toBe(glif);
         expect(text(`${layer}/contents.plist`)).toContain('sketch.glif');
+    });
+
+    test.each([
+        ['YanoneKaffeesatz.glyphspackage', 'glyphspackage', 'glyph'],
+        ['YanoneKaffeesatz-Bold.ufo', 'ufo', 'glif']
+    ])(
+        'CW-36: %s keeps a glyph file its glyph list doesn’t name',
+        async (name, format, suffix) => {
+            const root = `/fonts/${name}`;
+            const tree = loadExampleTree(name, root);
+            const orphan = `glyphs/orphan.${suffix}`;
+            const content = new TextEncoder().encode('{ damaged');
+            tree.set(`${root}/${orphan}`, content);
+            const { font, files, plugin, deletions } = await openFolderFiles(
+                name,
+                format,
+                root,
+                tree
+            );
+            const { state } = await readFolderSource(
+                plugin.getAdapter(),
+                root,
+                format
+            );
+            expect(state.unread).toEqual({ files: [orphan], missing: [] });
+            font.folderSource = state;
+            font.folderSaveTracker.requireFullSave();
+            font.hasUnsavedChanges = true;
+            await font.save();
+
+            expect(deletions).not.toContain(`${root}/${orphan}`);
+            expect(files.get(`${root}/${orphan}`)).toBe(content);
+        }
+    );
+
+    test('CW-36: the notice names what a font opens without', () => {
+        expect(describeUnread({ files: [], missing: [] })).toBeNull();
+        expect(
+            describeUnread({
+                files: ['glyphs.lost/contents.plist', 'glyphs/a.glif'],
+                missing: []
+            })
+        ).toBe(
+            'The font’s glyph list doesn’t name the glyph in this file, so it isn’t shown: glyphs/a.glif. Saving leaves the file unchanged.'
+        );
+        expect(
+            describeUnread({ files: [], missing: ['a', 'b', 'c', 'd', 'e'] })
+        ).toBe(
+            '5 glyphs in the font’s glyph list have no file and aren’t shown: a, b, c and 2 more.'
+        );
     });
 
     test('an edited UFO glyph keeps its note, point names and binary lib', async () => {
@@ -1446,5 +1497,25 @@ describe('saves that meet other changes', () => {
         await font.save();
         expect(showProceedDialog).toHaveBeenCalledTimes(1);
         expect(written).toHaveLength(1);
+    });
+
+    test('CW-36: “Keep my changes” keeps a new glyph file nobody lists', async () => {
+        const { font, files, root, deletions } = await openPackage();
+        editWidth(font, 'A', 10);
+        const orphan = `${root}/glyphs/orphan.glyph`;
+        const content = new TextEncoder().encode('{ glyphname = orphan; }');
+        files.set(orphan, content);
+        showProceedDialog.mockResolvedValue(false);
+        await fontManager.handleExternalSourceChanges([orphan]);
+        expect(showProceedDialog).toHaveBeenCalledTimes(1);
+        await font.save();
+        expect(deletions).toEqual([]);
+        expect(files.get(orphan)).toBe(content);
+
+        // Once a save writes the file, it is a glyph of the font.
+        const state = font.folderSource;
+        expect(state.managedPaths()).not.toContain('glyphs/orphan.glyph');
+        state.record('glyphs/orphan.glyph', '{ glyphname = orphan; }');
+        expect(state.managedPaths()).toContain('glyphs/orphan.glyph');
     });
 });

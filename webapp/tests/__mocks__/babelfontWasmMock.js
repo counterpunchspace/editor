@@ -395,7 +395,8 @@ for (const exportName of [
     'load_glyphspackage_glyphs',
     'designspace_source_files',
     'designspace_glyph_files_for_paths',
-    'load_designspace_glyphs'
+    'load_designspace_glyphs',
+    'unread_source_files'
 ]) {
     initBabelfontWasm[exportName] = jest.fn((...args) =>
         callRealWasmExport(exportName, args)
