@@ -494,6 +494,7 @@ declare global {
             updateEditorTheme: (theme: 'light' | 'dark') => void;
             refreshVisibleContentForExternalSync: () => void;
             flushPendingFeatureCodeCommit?: () => void;
+            refreshFeatureCode?: () => void;
             getHistoryScopeTarget: () => {
                 type: 'prefix' | 'class' | 'feature';
                 key: string;

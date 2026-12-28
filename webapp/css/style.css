@@ -9393,6 +9393,10 @@ select.glyph-property-input {
     color: var(--glyph-kerning-second-accent);
 }
 
+.positioning-column.is-moves > .glyph-property-control-label {
+    color: var(--accent-magenta);
+}
+
 .positioning-chips {
     display: flex;
     align-items: flex-start;
@@ -9421,6 +9425,19 @@ select.glyph-property-input {
 
 .positioning-column.is-after .positioning-chip {
     background-color: var(--glyph-kerning-second-accent);
+}
+
+.positioning-column .positioning-chip.is-ignored {
+    background: transparent;
+    border: 1px dashed currentColor;
+}
+
+.positioning-ignored {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    font-size: 11px;
 }
 
 .positioning-chip.is-selected {
@@ -9489,6 +9506,107 @@ select.glyph-property-input {
     fill: var(--accent-magenta);
 }
 
+.positioning-creation {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px;
+}
+
+.positioning-choices {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    max-height: 60vh;
+    overflow-y: auto;
+}
+
+.positioning-choice {
+    --glyph-kerning-first-accent: var(--kerning-accent-first);
+    --glyph-kerning-second-accent: var(--kerning-accent-second);
+    appearance: none;
+    box-sizing: border-box;
+    width: 220px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 12px 10px 10px;
+    border: 1px solid var(--border-primary);
+    border-radius: 6px;
+    background: var(--background-primary);
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 11px;
+    line-height: 1.4;
+    text-align: center;
+    cursor: pointer;
+}
+
+.positioning-choice .positioning-note {
+    overflow-wrap: anywhere;
+}
+
+.positioning-choice.is-rtl {
+    --glyph-kerning-first-accent: var(--kerning-accent-second);
+    --glyph-kerning-second-accent: var(--kerning-accent-first);
+}
+
+.positioning-choice.is-asking {
+    cursor: default;
+}
+
+.positioning-choice .positioning-button {
+    width: 100%;
+}
+
+.positioning-choice .positioning-button:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.positioning-choice:not(.is-asking):hover,
+.positioning-choice:focus-visible {
+    border-color: var(--accent-magenta);
+    background: var(--background-hover);
+    outline: none;
+}
+
+.positioning-choice svg {
+    display: block;
+    margin-bottom: 6px;
+    overflow: visible;
+    fill: var(--text-primary);
+}
+
+.positioning-choice .is-before {
+    color: var(--glyph-kerning-first-accent);
+    fill: var(--glyph-kerning-first-accent);
+}
+
+.positioning-choice .is-moves {
+    color: var(--accent-magenta);
+    fill: var(--accent-magenta);
+}
+
+.positioning-choice .is-after {
+    color: var(--glyph-kerning-second-accent);
+    fill: var(--glyph-kerning-second-accent);
+}
+
+.positioning-choice-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.positioning-choice-name {
+    white-space: nowrap;
+    font-family: var(--font-families-mono);
+    font-weight: 600;
+}
+
 .positioning-example-bar {
     position: absolute;
     top: 10px;
@@ -9546,4 +9664,9 @@ select.glyph-property-input {
 
 .positioning-row .positioning-note {
     flex-shrink: 0;
+}
+
+.positioning-row-place {
+    flex-shrink: 0;
+    margin-inline: -3px auto;
 }

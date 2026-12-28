@@ -79,6 +79,14 @@ export function hitsInText(
     }));
 }
 
+/** Glyphs between those a rule names, which the rule looks past. */
+export function ignoredGlyphs(run: GlyphRun, hit: PositioningHit): number[] {
+    const places = hit.glyphs.map((index) => run.indices.indexOf(index));
+    return run.indices
+        .slice(Math.min(...places), Math.max(...places) + 1)
+        .filter((index) => !hit.glyphs.includes(index));
+}
+
 /** The value of one amount at a station, or `null` when it is an expression. */
 export function amountAt(
     amount: PositioningAmount,
@@ -109,9 +117,117 @@ export function movingSlots(rule: PositioningRule): number[] {
     return rule.slots.flatMap((slot, index) => (slot.value ? [index] : []));
 }
 
-/** Whether a rule changes spacing (kerning) rather than moving marks. */
+/**
+ * Whether a rule changes spacing (kerning) rather than moving glyphs by
+ * themselves. Both can stand in `kern`; only kerning changes an advance.
+ */
 export function isKerningRule(rule: PositioningRule): boolean {
-    return rule.featureTag === 'kern' || rule.featureTag === 'dist';
+    if (rule.featureTag !== 'kern' && rule.featureTag !== 'dist') return false;
+    const values = rule.slots.flatMap((slot) => slot.value ?? []);
+    return (
+        values.length === 0 ||
+        values.some(({ advanceOnly, amounts: [, , advance] }) => {
+            const isZero = advance.kind === 'literal' && advance.value === 0;
+            return advanceOnly || !isZero;
+        })
+    );
+}
+
+export type SlotRole = 'before' | 'moves' | 'after';
+
+/**
+ * What the user sees each slot do. A kerning amount belongs to the glyph before
+ * the space, but the glyph behind the space is the one that moves.
+ */
+export function slotRoles(
+    withValue: readonly boolean[],
+    isKerning: boolean
+): SlotRole[] {
+    const moves = withValue.map((value, at) =>
+        isKerning ? !!withValue[at - 1] : value
+    );
+    const first = moves.indexOf(true);
+    return moves.map((moving, at) =>
+        moving ? 'moves' : first < 0 || at < first ? 'before' : 'after'
+    );
+}
+
+export function rolesInRule(rule: PositioningRule): SlotRole[] {
+    return slotRoles(
+        rule.slots.map((slot) => slot.value !== null),
+        isKerningRule(rule)
+    );
+}
+
+/** The glyphs a rule visibly moves, as indices into the shaped glyphs. */
+export function movedGlyphs(
+    rule: PositioningRule,
+    hit: PositioningHit,
+    run: GlyphRun,
+    isMark: (index: number) => boolean
+): number[] {
+    if (!isKerningRule(rule))
+        return movingSlots(rule).map((slot) => hit.glyphs[slot]);
+    return movingSlots(rule).flatMap((slot) => {
+        const named = hit.glyphs[slot + 1];
+        if (named !== undefined) return [named];
+        // The rule ends before the space: the next letter moves.
+        const at = run.indices.indexOf(hit.glyphs[slot]);
+        const next = run.indices.slice(at + 1).find((i) => !isMark(i));
+        return next === undefined ? [] : [next];
+    });
+}
+
+/** A rule that already does what a new rule would do. */
+export interface ExistingRule {
+    hit: PositioningHit;
+    /** It names these glyphs only, not more through classes or lists. */
+    isIdentical: boolean;
+}
+
+/**
+ * The rule that already does what a new rule on `glyphs` would do. It may name
+ * marks between them as well, which a new rule would ignore.
+ */
+export function findSameRule(
+    rules: PositioningRule[],
+    hits: PositioningHit[],
+    glyphs: number[],
+    moves: boolean[],
+    isKerning: boolean,
+    isMark: (index: number) => boolean
+): ExistingRule | null {
+    const found = hits.flatMap((hit) => {
+        const rule = rules.find(({ id }) => id === hit.ruleId);
+        const isSame =
+            !!rule &&
+            isKerningRule(rule) === isKerning &&
+            glyphs.every((index) => hit.glyphs.includes(index)) &&
+            rule.slots.every((slot, i) => {
+                const at = glyphs.indexOf(hit.glyphs[i]);
+                const isMoved = slot.value !== null;
+                return at < 0
+                    ? !isMoved && isMark(hit.glyphs[i])
+                    : isMoved === moves[at];
+            });
+        if (!isSame) return [];
+        const isIdentical = rule.slots.every(
+            (slot) => slot.glyphs.length === 1
+        );
+        return [{ hit, isIdentical }];
+    });
+    return found.find((rule) => rule.isIdentical) ?? found[0] ?? null;
+}
+
+/** Feature code with kerning groups by their own names, as shown to the user. */
+export function withGroupNames(
+    code: string,
+    kerningGroups: PositioningRules['kerningGroups']
+): string {
+    return code.replace(/@[\w.-]+/g, (token) => {
+        const group = kerningGroups[token.slice(1)];
+        return group ? `@${group.name}` : token;
+    });
 }
 
 export interface MarkLookup {

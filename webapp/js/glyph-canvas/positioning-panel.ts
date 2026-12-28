@@ -7,9 +7,12 @@ import type { PositioningRule, PositioningSlotSpec } from '../rust-doc-store';
 import { ArrowAdjustableTextInput } from '../arrow-adjustable-text-input';
 import { createBackdropTippyMenu } from '../tippy-utils';
 import { createEl as el } from '../ui/dom';
-import type { ContextualPositioningController } from './contextual-positioning';
+import type {
+    ContextualPositioningController,
+    CreationChoice
+} from './contextual-positioning';
 import { kerningGroupListSide } from '../kerning-utils';
-import { isKerningRule, movingSlots } from './positioning-hits';
+import { isKerningRule, movingSlots, rolesInRule } from './positioning-hits';
 import type { FoundExamples, PositioningExample } from './positioning-examples';
 
 type AmountField = 'x' | 'y' | 'kern';
@@ -17,6 +20,9 @@ type Controller = ContextualPositioningController;
 
 const AMOUNT_INDEX = { x: 0, y: 1, kern: 2 } as const;
 const SVG = 'http://www.w3.org/2000/svg';
+/** Largest picture in the “Add context” panel, in pixels. */
+const CHOICE_WIDTH = 190;
+const CHOICE_HEIGHT = 130;
 
 function button(
     className: string,
@@ -106,7 +112,7 @@ function openSlotMenu(
     const input = el('input', 'kerning-group-popover-input');
     input.type = 'text';
     input.spellcheck = false;
-    input.placeholder = 'Glyph names or @classes';
+    input.placeholder = 'Glyph names, @classes or @groups';
     const pick = (spec: PositioningSlotSpec) => {
         menu.hide();
         onPick(spec);
@@ -121,21 +127,27 @@ function openSlotMenu(
         list.appendChild(item);
     };
     if (glyphName) add(glyphName, 'glyph', { code: glyphName });
+    // A class made from a kerning group is listed as that group.
+    const madeFromGroups = controller.rules.kerningGroups;
     for (const [name, size] of font.featureClassesWith(glyphName))
-        add(`@${name}`, String(size), { code: `@${name}` });
+        if (!madeFromGroups[name])
+            add(`@${name}`, `class · ${size}`, { code: `@${name}` });
     const side = kerningGroupListSide(pairSide, isRTL);
     const groups =
         (side === 'first' ? font.first_kern_groups : font.second_kern_groups) ??
         {};
     for (const [name, members] of Object.entries(groups))
         if (members.includes(glyphName))
-            add(`Kerning group ${name}`, String(members.length), {
+            add(`@${name}`, `kerning group · ${members.length}`, {
                 kerningGroup: { side, name }
             });
     input.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' || !input.value.trim()) return;
         event.preventDefault();
-        pick({ code: input.value.trim() });
+        const code = input.value.trim();
+        const typed = code.match(/^@(\S+)$/)?.[1] ?? '';
+        const isGroup = !!groups[typed] && !font.features?.classes?.[typed];
+        pick(isGroup ? { kerningGroup: { side, name: typed } } : { code });
     });
     root.append(list, input);
     if (moves) {
@@ -170,6 +182,42 @@ function withMoves(
     return specs.map((spec, i) => (i === slot ? { ...spec, moves } : spec));
 }
 
+/** Offers to name a mark that the selected rule ignores. */
+export function openIgnoredMarkMenu(
+    controller: Controller,
+    index: number,
+    getReferenceClientRect: () => DOMRect
+): void {
+    const name = controller.glyphName(index);
+    const root = el(
+        'div',
+        'positioning-ignored',
+        el('span', '', `The rule ignores ${name} here.`),
+        button('positioning-button', 'Make it part of the rule', () => {
+            menu.hide();
+            void controller.nameIgnoredMark(index);
+        }),
+        el(
+            'span',
+            'positioning-note',
+            'Adds a rule with its own amounts. It applies instead of this one where the mark is present.'
+        )
+    );
+    const menu = createBackdropTippyMenu(document.body, {
+        backdropClass: 'kerning-group-popover-backdrop',
+        content: root,
+        placement: 'top',
+        offset: [0, 6],
+        maxWidth: 260,
+        zIndex: 10004,
+        getReferenceClientRect,
+        onHide: (instance) => {
+            setTimeout(() => instance.destroy(), 0);
+        }
+    });
+    menu.show();
+}
+
 function slotColumn(
     controller: Controller,
     rule: PositioningRule,
@@ -186,13 +234,19 @@ function slotColumn(
     );
     const chips = el('div', 'positioning-chips');
     const hit = controller.selectedHit;
+    // A kerning amount is stored on the glyph before the one it moves.
+    const valueSlotOf = (slot: number) =>
+        isKerningRule(rule) ? slot - 1 : slot;
     const outer = title === 'Before' ? 0 : rule.slots.length - 1;
     for (const slot of slots) {
-        const { code, glyphs, value } = rule.slots[slot];
+        const { glyphs, value: ownValue } = rule.slots[slot];
+        const code = controller.shownCode(rule.slots[slot].code);
+        const valueSlot = valueSlotOf(slot);
+        const value = rule.slots[valueSlot]?.value ?? null;
         const here = hit ? controller.glyphName(hit.glyphs[slot]) : '';
         const chip = button('glyph-kerning-pill positioning-chip', code, () => {
-            if (value && slot !== controller.selectedSlot) {
-                controller.selectSlot(slot);
+            if (value && valueSlot !== controller.selectedSlot) {
+                controller.selectSlot(valueSlot);
                 return;
             }
             openSlotMenu(
@@ -210,7 +264,7 @@ function slotColumn(
                             )
                     ),
                 // At least one glyph has to move.
-                value && moving.length === 1
+                valueSlot < 0 || (value && moving.length === 1)
                     ? null
                     : {
                           value: value !== null,
@@ -218,7 +272,7 @@ function slotColumn(
                               controller.setSlots(
                                   withMoves(
                                       controller.slotSpecs(),
-                                      slot,
+                                      valueSlot,
                                       value === null
                                   )
                               )
@@ -231,13 +285,19 @@ function slotColumn(
             'is-selected',
             value !== null &&
                 moving.length > 1 &&
-                slot === controller.selectedSlot
+                valueSlot === controller.selectedSlot
         );
         const entry = el('div', 'positioning-slot', chip);
         if (here && here !== code)
             entry.appendChild(el('span', 'positioning-here', `here ${here}`));
         const contextSize = rule.slots.length - moving.length;
-        if (!locked && !value && slot === outer && contextSize > 1) {
+        if (
+            !locked &&
+            !value &&
+            !ownValue &&
+            slot === outer &&
+            contextSize > 1
+        ) {
             const remove = button('positioning-icon', '✕', () =>
                 controller.setSlots(
                     controller.slotSpecs().filter((_, i) => i !== slot)
@@ -247,6 +307,28 @@ function slotColumn(
             entry.appendChild(remove);
         }
         chips.appendChild(entry);
+        // The marks this rule ignores up to its next glyph.
+        for (const index of hit ? controller.ignoredMarks : []) {
+            if (controller.slotBefore(index) !== slot) continue;
+            const name = controller.glyphName(index);
+            const ignored = button(
+                'glyph-kerning-pill positioning-chip is-ignored',
+                name,
+                () =>
+                    openIgnoredMarkMenu(controller, index, () =>
+                        ignored.getBoundingClientRect()
+                    )
+            );
+            ignored.title = `The rule ignores ${name} here`;
+            chips.appendChild(
+                el(
+                    'div',
+                    'positioning-slot',
+                    ignored,
+                    el('span', 'positioning-here', 'ignored')
+                )
+            );
+        }
     }
     if (title !== 'Moves' && !locked) {
         const side = title === 'Before' ? 'before' : 'after';
@@ -290,6 +372,10 @@ function slotColumn(
                 : [...plus, ...ordered])
         );
     }
+    if (title === 'Moves' && slots.length === 0)
+        chips.appendChild(
+            el('span', 'positioning-note', 'whatever comes next')
+        );
     column.appendChild(chips);
     if (title === 'Moves') {
         const fields: AmountField[] = isKerningRule(rule)
@@ -357,8 +443,21 @@ function notes(controller: Controller, rule: PositioningRule): string[] {
     if (rule.exceptions.length > 0)
         lines.push(
             `Except in: ${rule.exceptions
-                .map((slots) => slots.map((slot) => slot.code).join(' '))
+                .map((slots) =>
+                    controller.shownCode(
+                        slots.map((slot) => slot.code).join(' ')
+                    )
+                )
                 .join('; ')}`
+        );
+    const inLookup = controller.rulesInLookup(rule).length;
+    if (rule.lookup && inLookup > 1)
+        lines.push(
+            `${rule.lookup} has ${inLookup} rules. The first one that matches applies, and they share the setting for other marks.`
+        );
+    if (rule.unignored?.isLimited)
+        lines.push(
+            `With this many letters, ${controller.shownCode(rule.unignored.code)} on the letters farthest away still blocks the rule.`
         );
     const hit = controller.selectedHit;
     if (hit) {
@@ -391,6 +490,20 @@ function notes(controller: Controller, rule: PositioningRule): string[] {
     return lines;
 }
 
+function glyphPath(
+    glyph: { path: string; x: number; y: number },
+    className: string | null
+): SVGPathElement {
+    const path = document.createElementNS(SVG, 'path');
+    path.setAttribute('d', glyph.path);
+    path.setAttribute(
+        'transform',
+        `translate(${glyph.x} ${-glyph.y}) scale(1 -1)`
+    );
+    if (className) path.classList.add(className);
+    return path;
+}
+
 function exampleImage(example: PositioningExample): SVGSVGElement {
     const svg = document.createElementNS(SVG, 'svg');
     const top = 1000;
@@ -398,14 +511,7 @@ function exampleImage(example: PositioningExample): SVGSVGElement {
     svg.setAttribute('viewBox', `0 ${-top} ${example.width || 1} ${height}`);
     svg.style.width = `${(example.width * 40) / height}px`;
     for (const glyph of example.glyphs) {
-        const path = document.createElementNS(SVG, 'path');
-        path.setAttribute('d', glyph.path);
-        path.setAttribute(
-            'transform',
-            `translate(${glyph.x} ${-glyph.y}) scale(1 -1)`
-        );
-        if (glyph.moved) path.classList.add('is-moved');
-        svg.appendChild(path);
+        svg.appendChild(glyphPath(glyph, glyph.moved ? 'is-moved' : null));
     }
     return svg;
 }
@@ -458,9 +564,9 @@ export function renderPositioningPanel(
     if (!rule) return;
     const hit = controller.selectedHit;
     const isRTL = hit ? hit.isRTL : /-ar\b|-hb\b/.test(rule.code);
-    const moving = movingSlots(rule);
-    const first = moving[0] ?? rule.slots.length;
-    const last = moving[moving.length - 1] ?? -1;
+    const roles = rolesInRule(rule);
+    const last = roles.lastIndexOf('moves');
+    const first = last < 0 ? roles.length : roles.indexOf('moves');
     const range = (from: number, to: number) =>
         Array.from({ length: Math.max(0, to - from) }, (_, i) => from + i);
     panel.classList.remove('hidden');
@@ -474,7 +580,7 @@ export function renderPositioningPanel(
             controller,
             rule,
             'After',
-            range(last + 1, rule.slots.length),
+            range(last < 0 ? roles.length : last + 1, roles.length),
             isRTL
         )
     ];
@@ -482,16 +588,28 @@ export function renderPositioningPanel(
 
     const between = el('label', 'positioning-between');
     if (rule.between.kind === 'custom')
-        between.append(`Counts only the marks in ${rule.between.code}`);
+        between.append(
+            `Ignores other marks in between, except ${controller.shownCode(rule.between.code)}`
+        );
     else {
         const select = el('select', 'glyph-property-input');
-        for (const [value, label] of [
-            ['lookPast', 'Look past it'],
-            ['stop', 'Don’t move']
-        ]) {
+        // A rule from the font can ignore only the marks it does not name.
+        const { unignored } = rule;
+        const isPartial = !!unignored && !unignored.isLimited;
+        const options = [
+            ['lookPast', 'Ignore'],
+            ['stop', 'Block the rule']
+        ];
+        if (isPartial)
+            options.unshift([
+                'partial',
+                `Ignore, except ${controller.shownCode(unignored.code)}`
+            ]);
+        const current = isPartial ? 'partial' : rule.between.kind;
+        for (const [value, label] of options) {
             const option = el('option', '', label);
             option.value = value;
-            option.selected = value === rule.between.kind;
+            option.selected = value === current;
             select.appendChild(option);
         }
         select.disabled = rule.readOnlyReason !== null;
@@ -504,7 +622,7 @@ export function renderPositioningPanel(
                     lookPastMarks: select.value === 'lookPast'
                 })
         );
-        between.append('If another mark sits in between', select);
+        between.append('Other marks in between', select);
     }
 
     const actions = el('div', 'positioning-actions');
@@ -556,39 +674,204 @@ export function renderPositioningPanel(
     panel.appendChild(exampleStrip(controller));
 }
 
+/** What a new rule would do, with the glyph names in their colours. */
+function choiceWords(choice: CreationChoice): {
+    title: (string | HTMLElement)[];
+    description: (string | HTMLElement)[];
+} {
+    const { roles } = choice;
+    const { slots, kind } = choice.edit;
+    const at = roles.indexOf('moves');
+    const name = (slot: number) =>
+        el(
+            'span',
+            `positioning-choice-name is-${roles[slot]}`,
+            slots[slot].code
+        );
+    const has = (slot: number) => slots[slot] !== undefined;
+    switch (kind) {
+        case 'marks':
+            return {
+                title: ['Move ', name(at)],
+                description: [
+                    'On ',
+                    name(at - 1),
+                    ...(has(at - 2) ? [', after ', name(at - 2)] : []),
+                    ...(has(at + 1) ? [', before ', name(at + 1)] : [])
+                ]
+            };
+        case 'placement':
+            return {
+                title: ['Move only ', name(at)],
+                description: [
+                    ...(has(at - 1) && has(at + 1)
+                        ? ['Between ', name(at - 1), ' and ', name(at + 1)]
+                        : has(at - 1)
+                          ? ['After ', name(at - 1)]
+                          : ['Before ', name(at + 1)]),
+                    '. Nothing else moves.'
+                ]
+            };
+        case 'kerning':
+            return {
+                title: ['Kern ', name(at - 1), ' and ', name(at)],
+                description: [
+                    ...(has(at + 1)
+                        ? ['Before ', name(at + 1)]
+                        : ['After ', name(at - 2)]),
+                    '. Moves ',
+                    name(at),
+                    ' and all that follows.'
+                ]
+            };
+    }
+}
+
+/** One card per choice, all drawn at the same scale. */
+function choiceCards(
+    controller: Controller,
+    choices: CreationChoice[],
+    onPick: () => void
+): HTMLElement {
+    const pictures = choices.map((choice) => controller.choicePicture(choice));
+    const boxes = pictures.map(({ box }) => box);
+    const top = Math.max(...boxes.map((box) => box.maxY));
+    const height = top - Math.min(...boxes.map((box) => box.minY));
+    const width = Math.max(...boxes.map((box) => box.maxX - box.minX));
+    const scale = Math.min(CHOICE_HEIGHT / height, CHOICE_WIDTH / width);
+    const cards = el('div', 'positioning-choices');
+    choices.forEach((choice, index) => {
+        const { glyphs, box } = pictures[index];
+        const svg = document.createElementNS(SVG, 'svg');
+        const ownWidth = box.maxX - box.minX;
+        svg.setAttribute(
+            'viewBox',
+            `${box.minX} ${-top} ${ownWidth} ${height}`
+        );
+        svg.setAttribute('width', String(ownWidth * scale));
+        svg.setAttribute('height', String(height * scale));
+        svg.setAttribute('aria-hidden', 'true');
+        // Moved glyphs last, so that nothing covers them.
+        const inFront = (role: string | null) => Number(role === 'moves');
+        for (const glyph of [...glyphs].sort(
+            (a, b) => inFront(a.role) - inFront(b.role)
+        ))
+            svg.appendChild(glyphPath(glyph, glyph.role && `is-${glyph.role}`));
+        const { title, description } = choiceWords(choice);
+        const { existing } = choice;
+        const rule = controller.rules.rules.find(
+            ({ id }) => id === existing?.hit.ruleId
+        );
+        const open = () => {
+            onPick();
+            if (existing) controller.openAt(existing.hit);
+        };
+        const create = () => {
+            onPick();
+            void controller.create(choice);
+        };
+        // A rule that covers more than these glyphs leaves two things to do.
+        const asks = !!rule && !existing?.isIdentical;
+        const card = asks
+            ? el('div', 'positioning-choice is-asking')
+            : button('positioning-choice', '', rule ? open : create);
+        card.classList.toggle('is-rtl', choice.isRTL);
+        const heading = el('span', 'positioning-choice-title');
+        heading.append(...title);
+        const words = el('span', 'positioning-choice-description');
+        words.append(...description);
+        card.append(svg, heading, words);
+        if (rule) {
+            const label = controller.ruleLabel(rule);
+            const note = asks
+                ? `${label} already covers this.`
+                : `Opens the existing rule ${label}`;
+            card.appendChild(el('span', 'positioning-note', note));
+        }
+        if (asks) {
+            const isReadOnly = rule.readOnlyReason !== null;
+            const add = button(
+                'positioning-button',
+                'New rule for these glyphs',
+                create
+            );
+            add.disabled = isReadOnly;
+            add.title =
+                rule.readOnlyReason ??
+                'Replaces the existing rule where both match, and starts with its amounts';
+            card.append(button('positioning-button', 'Open rule', open), add);
+        }
+        cards.appendChild(card);
+    });
+    return cards;
+}
+
+/** Redraws the open “New rule” dialog; `null` while it is closed. */
+let refreshOpenCreationMenu: (() => void) | null = null;
+
+/** Keeps the open “New rule” dialog in step with the caret and the text. */
+export function refreshCreationMenu(): void {
+    refreshOpenCreationMenu?.();
+}
+
+function openCreationMenu(controller: Controller, anchor: HTMLElement): void {
+    const body = el('div');
+    const root = el(
+        'div',
+        'positioning-creation',
+        el('div', 'glyph-property-control-label', 'New rule'),
+        body
+    );
+    const fill = () => {
+        const choices = controller.creationChoices();
+        body.replaceChildren(
+            choices.length > 0
+                ? choiceCards(controller, choices, () => menu.hide())
+                : el(
+                      'span',
+                      'positioning-note',
+                      'No rule can start here. Move the cursor to another letter.'
+                  )
+        );
+    };
+    // The panel is rebuilt when the caret moves, and its button with it.
+    let place = anchor.getBoundingClientRect();
+    const refresh = () => {
+        fill();
+        void menu.popperInstance?.update();
+    };
+    const menu = createBackdropTippyMenu(anchor, {
+        backdropClass: 'kerning-group-popover-backdrop',
+        content: root,
+        placement: 'top',
+        offset: [0, 6],
+        maxWidth: 'min(940px, 90vw)',
+        zIndex: 10004,
+        getReferenceClientRect: () => {
+            const button = document.querySelector('.positioning-add');
+            if (button) place = button.getBoundingClientRect();
+            return place;
+        },
+        onHide: (instance) => {
+            if (refreshOpenCreationMenu === refresh)
+                refreshOpenCreationMenu = null;
+            setTimeout(() => instance.destroy(), 0);
+        }
+    });
+    fill();
+    refreshOpenCreationMenu = refresh;
+    menu.show();
+}
+
 /** “Add context” for the text at the caret; `null` when nothing can be added. */
 export function createAddContextButton(
     controller: Controller
 ): HTMLElement | null {
-    const choices = controller.creationChoices();
-    if (choices.length === 0) return null;
+    if (controller.creationChoices().length === 0) return null;
     const trigger = button(
         'positioning-button positioning-add',
         'Add context',
-        (anchor) => {
-            const root = el('div', 'kerning-group-popover');
-            const list = el('div', 'kerning-group-popover-list');
-            for (const choice of choices)
-                list.appendChild(
-                    button('kerning-group-popover-item', choice.label, () => {
-                        menu.hide();
-                        void controller.create(choice);
-                    })
-                );
-            root.appendChild(list);
-            const menu = createBackdropTippyMenu(anchor, {
-                backdropClass: 'kerning-group-popover-backdrop',
-                content: root,
-                placement: 'top',
-                offset: [0, 6],
-                maxWidth: 320,
-                zIndex: 10004,
-                onHide: (instance) => {
-                    setTimeout(() => instance.destroy(), 0);
-                }
-            });
-            menu.show();
-        }
+        (anchor) => openCreationMenu(controller, anchor)
     );
     trigger.title = 'Move or kern a glyph only between certain neighbours';
     return trigger;
@@ -615,13 +898,18 @@ export function renderPositioningSidebar(
     const selected = controller.selectedRule?.id;
     for (const rule of rules) {
         const count = counts.get(rule.id) ?? 0;
+        // Apart from the name, so that a long name does not cut it off.
+        const [name, place] = controller.ruleLabel(rule).split(' · ');
         const row = button('positioning-row', '', () =>
             controller.open(rule.id)
         );
-        row.title = rule.code;
+        row.title = controller.shownCode(rule.code);
         row.setAttribute('aria-pressed', String(rule.id === selected));
         row.append(
-            el('span', 'positioning-row-name', controller.ruleLabel(rule)),
+            el('span', 'positioning-row-name', name),
+            ...(place
+                ? [el('span', 'positioning-row-place', `· ${place}`)]
+                : []),
             el(
                 'span',
                 'positioning-note',

@@ -298,6 +298,7 @@ export interface RendererThemePalette {
     accentGreen: string;
     accentRed: string;
     accentMagenta: string;
+    accentMagentaDark: string;
     accentCyan: string;
     kerningAccentFirst: string;
     kerningAccentSecond: string;
@@ -368,6 +369,7 @@ export class GlyphCanvasRenderer {
             accentGreen: read('--accent-green'),
             accentRed: read('--accent-red'),
             accentMagenta: read('--accent-magenta'),
+            accentMagentaDark: read('--accent-magenta-dark'),
             accentCyan: read('--accent-cyan') || read('--accent-yellow'),
             kerningAccentFirst: read('--kerning-accent-first'),
             kerningAccentSecond: read('--kerning-accent-second')
