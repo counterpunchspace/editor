@@ -2368,6 +2368,9 @@ function appendMapArrayValue<Key, Value>(
     map.set(key, [value]);
 }
 
+/** Where Babelfont keeps a UFO's ordinary groups. */
+const UFO_GROUPS_KEY = 'norad.groups';
+
 function getModelFormatSpecific(
     modelObj: ModelBase
 ): Record<string, Unsafe> | undefined {
@@ -14519,6 +14522,7 @@ export class Font extends ModelBase {
                             ])
                         )
                 );
+                this._updateUfoGroups(replaceName);
                 this._rewriteFeaturesCode(
                     replaceFeatureCode,
                     replaceFeatureCode,
@@ -14585,6 +14589,37 @@ export class Font extends ModelBase {
         const nextSecond = transform(this.second_kern_groups);
         if (!kerningGroupsEqual(this.second_kern_groups, nextSecond))
             this.second_kern_groups = nextSecond;
+    }
+    /**
+     * Follow renamed and deleted glyphs (`null`) in the ordinary, not kerning,
+     * groups a UFO keeps: the font's, and those of stations whose UFO has its
+     * own. counterpunch-core does the same in `update_ufo_groups`.
+     */
+    private _updateUfoGroups(rename: (glyphName: string) => string | null) {
+        for (const owner of [this, ...(this.stations || [])]) {
+            const groups = snapshotIfRustProxy(
+                getModelFormatSpecific(owner)?.[UFO_GROUPS_KEY]
+            );
+            if (!groups || typeof groups !== 'object') continue;
+            const next = Object.fromEntries(
+                Object.entries(groups as Record<string, unknown>).map(
+                    ([name, members]) => [
+                        name,
+                        Array.isArray(members)
+                            ? members
+                                  .map((member) =>
+                                      typeof member === 'string'
+                                          ? rename(member)
+                                          : member
+                                  )
+                                  .filter((member) => member !== null)
+                            : members
+                    ]
+                )
+            );
+            if (!isDeepEqual(groups, next))
+                setFormatSpecificKey(owner, UFO_GROUPS_KEY, next);
+        }
     }
     private _rewriteFeaturesCode(
         rewriteClassCode: (code: string) => string,
@@ -16674,6 +16709,9 @@ export class Font extends ModelBase {
                         return next;
                     });
                 }
+                this._updateUfoGroups((name) =>
+                    deletedNames.has(name) ? null : name
+                );
                 if (!metaDeleteHits || metaDeleteHits.featuresHit) {
                     this._rewriteFeaturesCode(
                         (code) =>
