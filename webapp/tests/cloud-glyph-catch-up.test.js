@@ -1475,6 +1475,155 @@ describe('glyph catch-up for edits outside the receiver subset', () => {
         }
     });
 
+    test('a write the answer only names, without its row, is still fetched', async () => {
+        // The room settles which rows to send, then reads its message
+        // history. A write that lands in between is named there although its
+        // row is not in the answer (Cycle 14, fuzz seed 14002).
+        const font = () => ({
+            upm: 1000,
+            names: { familyName: 'NamedOnly' },
+            masters: [
+                {
+                    name: 'Regular',
+                    id: 'm1',
+                    location: {},
+                    metrics: {},
+                    kerning: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'l',
+                    id: 'id-l',
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'm1',
+                            width: 300,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: []
+                        }
+                    ]
+                }
+            ]
+        });
+        const documentId = 'glyph:id-l';
+        const writer = new PatchSyncEngine('writer');
+        writer.initFromJson(font());
+        const receiver = new PatchSyncEngine('receiver');
+        receiver.initFromJson(font());
+        receiver.applyDocumentCatchUp(
+            documentId,
+            writer.encodeDocumentState(documentId)
+        );
+        const doc = writer.getDocumentInstance(documentId);
+        const write = (revision, width) => {
+            const rows = [];
+            const collect = (update) => rows.push(update);
+            doc.on('update', collect);
+            doc.transact(() => {
+                doc.getMap('glyph').get('layers').get('m1').set('width', width);
+                doc.getMap('sync').set('revision', revision);
+            }, 'test');
+            doc.off('update', collect);
+            expect(rows).toHaveLength(1);
+            return rows[0];
+        };
+        const width = () =>
+            receiver
+                .getDocumentInstance(documentId)
+                .getMap('glyph')
+                .get('layers')
+                .get('m1')
+                .get('width');
+        const first = write('writer:1', 310);
+        const second = write('writer:2', 280);
+        receiver.applyGlyphRevisionFeed([
+            { glyphId: 'id-l', revision: 'writer:1' }
+        ]);
+
+        const checkpointNaming = (cursor, revisions, through) =>
+            encodeCollabFrame(
+                1,
+                cursor,
+                new Uint8Array(
+                    Buffer.from(
+                        JSON.stringify({
+                            hasMore: false,
+                            throughLogId: through,
+                            lastLogId: through,
+                            collaborationMessageHistory: revisions.map(
+                                (glyphRevision) => ({ glyphRevision })
+                            )
+                        })
+                    )
+                )
+            );
+        const answer = (parts) => ({
+            ok: true,
+            status: 200,
+            headers: new Headers({
+                'content-type': 'application/octet-stream'
+            }),
+            arrayBuffer: async () => concatBytes(parts).buffer
+        });
+        const terminal = (logId) =>
+            encodeCollabFrame(3, logId, new Uint8Array());
+        const options = {
+            bridge: receiver,
+            token: 'tok',
+            roomUrl: 'https://rooms.example.test',
+            websiteBaseUrl: 'https://site.example.test',
+            assetId: 'asset-named-only',
+            documentId
+        };
+        const previousFetch = global.fetch;
+        try {
+            global.fetch = jest.fn(async () => {
+                // The second write is announced while the answer is under way.
+                receiver.applyGlyphRevisionFeed([
+                    { glyphId: 'id-l', revision: 'writer:2' }
+                ]);
+                return answer([
+                    checkpointNaming(0, ['writer:1', 'writer:2'], 1),
+                    encodeTailChunkFrame(1, first),
+                    terminal(1)
+                ]);
+            });
+            await catchUpCloudDocument({
+                ...options,
+                expectedRevision: 'writer:1'
+            });
+            receiver.noteGlyphRevisionFetched('id-l', 'writer:1');
+            expect(width()).toBe(310);
+            expect(
+                receiver.glyphHasCatchUpRevision(documentId, 'writer:2')
+            ).toBe(false);
+
+            global.fetch = jest.fn(async () =>
+                answer([
+                    checkpointNaming(1, ['writer:1', 'writer:2'], 2),
+                    encodeTailChunkFrame(2, second),
+                    terminal(2)
+                ])
+            );
+            await catchUpCloudDocument({
+                ...options,
+                expectedRevision: 'writer:2'
+            });
+            expect(global.fetch).toHaveBeenCalledTimes(1);
+            expect(width()).toBe(280);
+            expect(
+                receiver.glyphHasCatchUpRevision(documentId, 'writer:2')
+            ).toBe(true);
+        } finally {
+            global.fetch = previousFetch;
+            writer.destroy();
+            receiver.destroy();
+        }
+    });
+
     test('a catch-up behind the checkpoint takes the state in one request', async () => {
         const writer = createEngine('writer');
         const receiver = hydrateReceiverFromWriter(writer.bridge);

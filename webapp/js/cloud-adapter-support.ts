@@ -38,7 +38,6 @@ import {
 import {
     createTailChunkAssembler,
     decodeCollabLiveFrames,
-    decodeCheckpointMeta,
     CollabFrameError
 } from './cloud-adapter-frames';
 import {
@@ -988,7 +987,6 @@ export async function parseRequiredJsonResponse<T>(
 export type CloudLiveDocumentState = {
     update: string;
     serverStateVector?: string;
-    collaborationMessageHistory?: CollaborationMessageEnvelope[];
 };
 
 export async function sha256Digest(bytes: Uint8Array): Promise<Uint8Array> {
@@ -1430,7 +1428,6 @@ function applyCatchUpWithDeferredGeometryPoison(
     bridge: PatchSyncEngine,
     documentId: string,
     update: Uint8Array | readonly Uint8Array[],
-    collaborationMessages: CollaborationMessageEnvelope[] | undefined,
     expectedRevision: string | undefined
 ): boolean {
     const fn = bridge.applyDocumentCatchUp as
@@ -1440,7 +1437,7 @@ function applyCatchUpWithDeferredGeometryPoison(
             bridge,
             documentId,
             update,
-            collaborationMessages,
+            undefined,
             undefined,
             expectedRevision,
             { deferGeometryIntegrityPoison: true }
@@ -1582,7 +1579,6 @@ export async function catchUpCloudDocument(options: {
             options.bridge,
             options.documentId,
             bytes,
-            undefined,
             certifiedThrough ? undefined : resolvedCatchUpRevision(options)
         );
         let applied = appliedResult;
@@ -1750,8 +1746,6 @@ export async function catchUpCloudDocument(options: {
             const contentType = response.headers.get('content-type') || '';
             let tailHighWater = Number.NaN;
             let update: Uint8Array = new Uint8Array();
-            let collaborationMessageHistory:
-                CollaborationMessageEnvelope[] | undefined;
             let payloadsToApply: Uint8Array[] = [];
             if (
                 contentType.toLowerCase().includes('application/octet-stream')
@@ -1768,11 +1762,6 @@ export async function catchUpCloudDocument(options: {
                     continue;
                 }
                 const checkpoint = frames.find((frame) => frame.type === 1);
-                if (checkpoint) {
-                    collaborationMessageHistory = decodeCheckpointMeta(
-                        checkpoint.payload
-                    ).collaborationMessageHistory;
-                }
                 // Rows follow the cursor, or the room's checkpoint when the
                 // cursor is older; a hole throws before anything applies.
                 const checkpointLogId =
@@ -1794,8 +1783,6 @@ export async function catchUpCloudDocument(options: {
                         response,
                         'Live glyph catch-up'
                     );
-                collaborationMessageHistory =
-                    payload.collaborationMessageHistory;
                 update =
                     typeof payload.update === 'string' &&
                     payload.update.length > 0
@@ -1843,6 +1830,9 @@ export async function catchUpCloudDocument(options: {
                 if (!expectedRevision) return false;
                 continue;
             }
+            // The answer's message history is not used: the room reads it after
+            // it settled which rows to send, so it can name a write whose row
+            // is not here. What arrived is in the rows' own revision stamps.
             const updatesToApply = collectContiguousTailUpdates(
                 payloadsToApply.length ? payloadsToApply : [update]
             );
@@ -1856,7 +1846,6 @@ export async function catchUpCloudDocument(options: {
                       updatesToApply.length === 1
                           ? updatesToApply[0]
                           : updatesToApply,
-                      collaborationMessageHistory,
                       undefined
                   )
                 : false;
