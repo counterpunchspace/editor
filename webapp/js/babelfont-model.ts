@@ -109,7 +109,8 @@ import type { RustBatchMetadata, RustBatchResult } from './font-manager';
 import {
     describeDrawingStationViolation,
     RestingDrawingWriteError,
-    toRestingDrawingJson
+    toRestingDrawingJson,
+    withStoredIdentity
 } from './resting-drawing-json';
 import { glyphDataIndex, type GlyphDataSearchResult } from './glyph-data';
 import {
@@ -6815,9 +6816,16 @@ export class Drawing extends ArrayElementBase {
         if (sanitized.vertWidth !== undefined)
             this.data.vertWidth = sanitized.vertWidth;
         if (sanitized.shapes !== undefined) this.data.shapes = sanitized.shapes;
+        // A canvas, or another window's preview of one, may send anchors and
+        // guides without their ids: they are still the entries held here.
         if (sanitized.anchors !== undefined)
-            this.data.anchors = sanitized.anchors;
-        if (sanitized.guides !== undefined) this.data.guides = sanitized.guides;
+            this.data.anchors = Array.isArray(sanitized.anchors)
+                ? withStoredIdentity(sanitized.anchors, this.data.anchors)
+                : sanitized.anchors;
+        if (sanitized.guides !== undefined)
+            this.data.guides = Array.isArray(sanitized.guides)
+                ? withStoredIdentity(sanitized.guides, this.data.guides)
+                : sanitized.guides;
         if (sanitized.format_specific !== undefined)
             this.data.format_specific = sanitized.format_specific;
         this.invalidateContentCaches();

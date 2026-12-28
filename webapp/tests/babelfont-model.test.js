@@ -6220,6 +6220,55 @@ describe('Babelfont Object Model', () => {
         });
     });
 
+    describe('Drawing.syncFromEditorDrawingData()', () => {
+        test('CT-71: anchors and guides sent without ids stay the entries they were', () => {
+            const drawing = makeFontWithSinglePath([
+                { x: 0, y: 0, nodetype: 'Line' },
+                { x: 100, y: 0, nodetype: 'Line' }
+            ]).glyphs[0].drawings[0];
+            drawing.syncFromEditorDrawingData({
+                anchors: [
+                    {
+                        id: 'anchor-top',
+                        name: 'top',
+                        x: 200,
+                        y: 500,
+                        format_specific: { locked: true }
+                    },
+                    { id: 'anchor-bottom', name: 'bottom', x: 200, y: 0 }
+                ],
+                guides: [{ id: 'guide-1', pos: { x: 0, y: 300, angle: 0 } }]
+            });
+
+            // What a canvas, or another window's preview, sends.
+            drawing.syncFromEditorDrawingData({
+                anchors: [
+                    { name: 'top', x: 230, y: 501 },
+                    { name: 'ogonek', x: 10, y: 0 }
+                ],
+                guides: [{ pos: { x: 0, y: 310, angle: 0 } }]
+            });
+
+            const json = JSON.parse(JSON.stringify(drawing.toJSON()));
+            expect(json.anchors).toEqual([
+                {
+                    id: 'anchor-top',
+                    name: 'top',
+                    x: 230,
+                    y: 501,
+                    format_specific: { locked: true }
+                },
+                { name: 'ogonek', x: 10, y: 0 }
+            ]);
+            expect(json.guides).toEqual([
+                { id: 'guide-1', pos: { x: 0, y: 310, angle: 0 } }
+            ]);
+
+            drawing.syncFromEditorDrawingData({ anchors: [], guides: [] });
+            expect(drawing.toJSON().anchors ?? []).toHaveLength(0);
+        });
+    });
+
     describe('Path._addPoint()', () => {
         test('path structural edits preserve array nodes after layer bulk sync', () => {
             const testFont = makeFontWithSinglePath([

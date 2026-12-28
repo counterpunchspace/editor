@@ -2464,6 +2464,47 @@ test.describe('cloud collaboration fuzz', () => {
                         window.errors,
                         `${label}: page errors in ${window.name}`
                     ).toEqual([]);
+                    expect(
+                        await window.page.evaluate((names) => {
+                            const w = globalThis as any;
+                            const lost: string[] = [];
+                            for (const name of names) {
+                                const glyph =
+                                    w.currentFontModel?.findGlyph?.(name);
+                                for (const drawing of glyph?.drawings ?? []) {
+                                    const live = drawing.toJSON();
+                                    for (const list of ['anchors', 'guides']) {
+                                        if (
+                                            !(live[list] ?? []).some(
+                                                (entry: any) => !entry.id
+                                            )
+                                        ) {
+                                            continue;
+                                        }
+                                        const stored =
+                                            w.patchSyncEngine?.readStoredDrawing?.(
+                                                name,
+                                                drawing.id
+                                            )?.[list] ?? [];
+                                        live[list].forEach(
+                                            (entry: any, index: number) => {
+                                                if (
+                                                    !entry.id &&
+                                                    stored[index]?.id
+                                                ) {
+                                                    lost.push(
+                                                        `${name}/${drawing.id} ${list} ${index} ${entry.name ?? ''}`
+                                                    );
+                                                }
+                                            }
+                                        );
+                                    }
+                                }
+                            }
+                            return lost;
+                        }, FUZZ_GLYPHS),
+                        `${label}: ids the documents hold and ${window.name}’s model lost`
+                    ).toEqual([]);
                 }
                 expect(
                     metricsKeyMismatches(snapshot),
