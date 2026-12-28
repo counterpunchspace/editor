@@ -125,6 +125,77 @@ describe('PM-13: flushPendingFeatureCodeCommit on save', () => {
         expect(markDirty).not.toHaveBeenCalled();
     });
 
+    describe('refreshFeatureCode()', () => {
+        function shownFeatures(code) {
+            const { fontInfo, featureEntry, font } =
+                createFontInfoWithPendingEdit(code, code);
+            fontInfo._featureCodeEdit = {
+                kind: 'clean',
+                item: { type: 'feature', key: 0 },
+                featureTag: 'liga'
+            };
+            Object.assign(fontInfo, {
+                currentTab: 'features',
+                tabSyncState: new Map([['features', 'fresh']]),
+                prefixCodeData: new Map(),
+                classCodeData: new Map(),
+                featureCodeData: new Map([[0, { tag: 'liga', code }]]),
+                isFontInfoHidden: () => false,
+                scheduleVisibleTabRefresh: jest.fn()
+            });
+            return { fontInfo, featureEntry, font };
+        }
+
+        test('reloads code that something else changed', () => {
+            const { fontInfo, featureEntry } = shownFeatures('a');
+            featureEntry.code = 'a\nb';
+            fontInfo.refreshFeatureCode();
+            expect(fontInfo.scheduleVisibleTabRefresh).toHaveBeenCalledWith(
+                'features'
+            );
+        });
+
+        test('reloads the list when a class was added', () => {
+            const { fontInfo, font } = shownFeatures('a');
+            font.features.classes.kern_first_A = { code: 'A' };
+            fontInfo.refreshFeatureCode();
+            expect(fontInfo.scheduleVisibleTabRefresh).toHaveBeenCalled();
+        });
+
+        test('leaves the editor alone after its own edit and while typing', () => {
+            const { fontInfo, featureEntry } = shownFeatures('a');
+            fontInfo.refreshFeatureCode();
+            expect(fontInfo.tabSyncState.get('features')).toBe('fresh');
+            fontInfo._featureCodeEdit.kind = 'dirty-debouncing';
+            featureEntry.code = 'b';
+            fontInfo.refreshFeatureCode();
+            expect(fontInfo.scheduleVisibleTabRefresh).not.toHaveBeenCalled();
+        });
+
+        test('reloads when Font Info is shown again', () => {
+            const { fontInfo } = shownFeatures('a');
+            fontInfo.isFontInfoHidden = () => true;
+            fontInfo.refreshFeatureCode();
+            expect(fontInfo.pendingHiddenFontModelSync).toBe(true);
+            expect(fontInfo.tabSyncState.get('features')).toBe('pending-sync');
+        });
+
+        test('the second of two features with one tag stays selected', () => {
+            const { fontInfo } = shownFeatures('a');
+            fontInfo._featureCodeEdit = {
+                kind: 'clean',
+                item: { type: 'feature', key: 1 },
+                featureTag: 'ccmp'
+            };
+            fontInfo.selectItem = jest.fn();
+            fontInfo.settleFeatureEditorSelection([
+                ['ccmp', { code: 'a' }],
+                ['ccmp', { code: 'b' }]
+            ]);
+            expect(fontInfo.selectItem).toHaveBeenCalledWith('feature', 1);
+        });
+    });
+
     test('flushPendingFeatureCodeCommit() is a no-op when clean or unselected', () => {
         const fontInfo = Object.create(Object.getPrototypeOf(fontInfoManager));
         const commitSpy = jest.spyOn(fontInfo, 'commitFeatureCodeChanges');

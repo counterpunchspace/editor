@@ -14,7 +14,7 @@ import {
     type PositioningRule
 } from '../rust-doc-store';
 import { Logger } from '../logger';
-import { collectGlyphRuns, movingSlots } from './positioning-hits';
+import { collectGlyphRuns, hitsInText, movedGlyphs } from './positioning-hits';
 import type { UserspaceLocation } from '../locations';
 import type { ShapedGlyph } from './textrun';
 
@@ -245,9 +245,13 @@ export class PositioningExampleFinder {
                 ?.matchPositioningRules([names])
                 .filter((hit) => hit.ruleId === rule.id) ?? [];
         if (hits.length === 0) return null;
+        const model = fontManager.currentFont?.fontModel;
+        const isMark = (index: number) =>
+            model?.findGlyph(font.glyphName(shaped[index].g))?.category ===
+            'Mark';
         const moved = new Set(
-            hits.flatMap((hit) =>
-                movingSlots(rule).map((slot) => run.indices[hit.glyphs[slot]])
+            hitsInText([run], hits).flatMap((hit) =>
+                movedGlyphs(rule, hit, run, isMark)
             )
         );
         let pen = 0;

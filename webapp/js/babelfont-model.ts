@@ -13938,6 +13938,7 @@ export class Font extends ModelBase {
             throw new GlyphsNotLoadedError(plan.needsGlyphs);
         const labels: Record<PositioningRuleEdit['op'], string> = {
             create: 'Add positioning rule',
+            createOverride: 'Add positioning rule',
             setValue: 'Move glyphs in context',
             setSlots: 'Edit rule context',
             setBetween: 'Edit positioning rule',

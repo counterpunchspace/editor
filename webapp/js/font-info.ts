@@ -8596,9 +8596,13 @@ class FontInfoManager {
             return;
         }
         const currentTag = this._featureCodeEdit.featureTag;
-        const matchingFeatureIndex = currentTag
-            ? features.findIndex(([tag]) => tag === currentTag)
-            : -1;
+        // A font can have a feature twice, so the same place comes first.
+        const currentIndex = Number(this._featureCodeEdit.item.key);
+        const matchingFeatureIndex = !currentTag
+            ? -1
+            : features[currentIndex]?.[0] === currentTag
+              ? currentIndex
+              : features.findIndex(([tag]) => tag === currentTag);
         if (matchingFeatureIndex >= 0) {
             if (options?.preserveFeatureEditorDraft) {
                 const nextItem: SelectedItem = {
@@ -10158,6 +10162,52 @@ class FontInfoManager {
                     : 'ace/theme/tomorrow_night';
             this.featuresEditor.setTheme(aceTheme);
         }
+    }
+    /** Show feature code that something other than this editor changed. */
+    refreshFeatureCode(): void {
+        this.tabSyncState.set('features', 'pending-sync');
+        if (this.currentTab !== 'features') return;
+        if (this.isFontInfoHidden()) {
+            this.pendingHiddenFontModelSync = true;
+            return;
+        }
+        // Unsaved typing comes first; committing it gets here again.
+        if (this._featureCodeEdit.kind === 'dirty-debouncing') return;
+        if (this.showsCurrentFeatureCode()) this.markTabFresh('features');
+        else this.scheduleVisibleTabRefresh('features');
+    }
+    /** Whether the lists and the editor match the font, as after own edits. */
+    private showsCurrentFeatureCode(): boolean {
+        const features = window.currentFontModel?.features;
+        if (!features || this._featureCodeEdit.kind === 'unselected')
+            return false;
+        const { type, key } = this._featureCodeEdit.item;
+        const tags = (features.features ?? []).map(([tag]) => tag);
+        const entry =
+            type === 'feature'
+                ? features.features?.[key as number]?.[1]
+                : (type === 'class' ? features.classes : features.prefixes)?.[
+                      key
+                  ];
+        const isSame = (shown: Iterable<string>, current: string[]) =>
+            JSON.stringify([...shown]) === JSON.stringify(current);
+        return (
+            this.featuresEditor?.getValue() === entry?.code &&
+            isSame(
+                this.prefixCodeData.keys(),
+                Object.keys(features.prefixes ?? {})
+            ) &&
+            isSame(
+                this.classCodeData.keys(),
+                Object.keys(features.classes ?? {})
+            ) &&
+            isSame(
+                [...this.featureCodeData]
+                    .sort(([a], [b]) => a - b)
+                    .map(([, { tag }]) => tag),
+                tags
+            )
+        );
     }
     refreshVisibleContentForExternalSync() {
         this.onFontModelSynced();

@@ -10,7 +10,10 @@ import {
 import { createEl as createCanvasEl } from './ui/dom';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import { ContextualPositioningController } from './glyph-canvas/contextual-positioning';
-import { createAddContextButton } from './glyph-canvas/positioning-panel';
+import {
+    createAddContextButton,
+    refreshCreationMenu
+} from './glyph-canvas/positioning-panel';
 import {
     getHighestVisibleVerticalMetricValue,
     getLowestVisibleVerticalMetricValue,
@@ -3086,6 +3089,7 @@ class GlyphCanvas {
                             !this.outlineEditor.draggingSomething))
                 )
                     this.updatePropertyPanel();
+                refreshCreationMenu();
                 if (
                     options?.skipRender ||
                     this.hasPendingIdleViewLock() ||

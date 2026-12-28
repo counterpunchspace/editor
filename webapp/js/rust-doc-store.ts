@@ -1849,6 +1849,8 @@ export interface PositioningRuleSlot {
     value: {
         amounts: PositioningAmounts<PositioningAmount>;
         record: string | null;
+        /** Written as one number, the advance. */
+        advanceOnly: boolean;
     } | null;
 }
 
@@ -1871,6 +1873,11 @@ export interface PositioningRule {
         | { kind: 'lookPast' }
         | { kind: 'stop' }
         | { kind: 'custom'; glyphs: string[]; code: string };
+    /**
+     * Marks that still keep the rule from applying although it looks past
+     * others: on its outermost letters only when `isLimited`.
+     */
+    unignored: { code: string; isLimited: boolean } | null;
     example: PositioningRuleExample | null;
     readOnlyReason: string | null;
     overriddenByAutomatic: boolean;
@@ -1881,6 +1888,13 @@ export interface PositioningRules {
     rules: PositioningRule[];
     /** Number name → station id → value. */
     numbers: Record<string, Record<string, number>>;
+    /** Class name → the kerning group it was made from. */
+    kerningGroups: Record<string, PositioningKerningGroup>;
+}
+
+export interface PositioningKerningGroup {
+    side: 'first' | 'second';
+    name: string;
 }
 
 export interface PositioningRuleHit {
@@ -1893,7 +1907,7 @@ export interface PositioningRuleHit {
 export interface PositioningSlotSpec {
     /** Glyph names and `@classes`, separated by spaces. */
     code?: string;
-    kerningGroup?: { side: 'first' | 'second'; name: string };
+    kerningGroup?: PositioningKerningGroup;
     moves?: boolean;
     /** Slot of the existing rule whose value and code this slot keeps. */
     from?: number;
@@ -1906,15 +1920,26 @@ export interface PositioningValueEdit {
     amounts: PositioningAmounts<number | null>;
 }
 
+/** `placement` moves letters and leaves their neighbours in place. */
+export type PositioningRuleKind = 'marks' | 'kerning' | 'placement';
+
 export type PositioningRuleEdit =
     | {
           op: 'create';
-          kind: 'marks' | 'kerning';
+          kind: PositioningRuleKind;
           lookup?: string;
           slots: PositioningSlotSpec[];
           lookPastMarks: boolean;
           example?: PositioningRuleExample;
           value?: PositioningValueEdit;
+      }
+    | {
+          /** A rule for single glyphs that takes over from one covering them. */
+          op: 'createOverride';
+          ruleId: string;
+          /** `from`: slot of the existing rule; none for a mark it ignores. */
+          slots: { glyph: string; from?: number }[];
+          example?: PositioningRuleExample;
       }
     | {
           op: 'setValue';
@@ -1951,7 +1976,7 @@ export function runRustPositioningRules(handle: number): PositioningRules {
     const raw = getRustDocBackend().doc_positioning_rules?.(handle);
     return raw
         ? (JSON.parse(raw) as PositioningRules)
-        : { rules: [], numbers: {} };
+        : { rules: [], numbers: {}, kerningGroups: {} };
 }
 
 export function runRustFeatureClassesWith(

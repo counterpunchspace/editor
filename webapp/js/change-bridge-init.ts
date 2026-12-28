@@ -3639,6 +3639,13 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             )
         );
     });
+    // Rules made on the canvas, kerning groups and others write feature code.
+    bridge.onCommittedChange((entries) => {
+        const touchesFeatures = entries.some(
+            (entry) => getPathSegments(entry.path ?? '')[0] === 'features'
+        );
+        if (touchesFeatures) window.fontInfoManager?.refreshFeatureCode?.();
+    });
     let latestWorkerForward: Promise<void> = Promise.resolve();
     let lastSharedUiBatchId: string | null = null;
     let lastSharedUiBatchSkipped = false;

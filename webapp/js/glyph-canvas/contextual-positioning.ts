@@ -21,6 +21,7 @@ import {
     type PositioningAmounts,
     type PositioningRule,
     type PositioningRuleEdit,
+    type PositioningRuleKind,
     type PositioningRules,
     type PositioningSlotSpec
 } from '../rust-doc-store';
@@ -29,22 +30,33 @@ import {
     resolvePreferredKerningPairValue
 } from '../kerning-utils';
 import { Logger } from '../logger';
+import APP_SETTINGS from '../settings';
+import type { BoundsRect } from '../glyph-path-geometry';
 import { reportRefusedEdit } from './edit-refusal-notice';
 import {
     amountsAt,
     collectGlyphRuns,
     hitsInText,
+    ignoredGlyphs,
     isKerningRule,
     kerningAmounts,
+    movedGlyphs,
     movingSlots,
     NO_AMOUNTS,
+    rolesInRule,
     shiftsFor,
+    findSameRule,
+    slotRoles,
+    type ExistingRule,
+    withGroupNames,
     type GlyphRun,
     type MarkLookup,
-    type PositioningHit
+    type PositioningHit,
+    type SlotRole
 } from './positioning-hits';
 import { PositioningExampleFinder } from './positioning-examples';
 import {
+    openIgnoredMarkMenu,
     renderPositioningPanel,
     renderPositioningSidebar,
     syncPositioningAmountFields
@@ -59,7 +71,11 @@ const COMPILE_WAIT_MS = 10_000;
 const HANDLE_HIT_RADIUS = 14;
 const BAR_WIDTH = 18;
 const BAR_HEIGHT = 4;
-const EMPTY_RULES: PositioningRules = { rules: [], numbers: {} };
+const EMPTY_RULES: PositioningRules = {
+    rules: [],
+    numbers: {},
+    kerningGroups: {}
+};
 
 type Selection =
     | { kind: 'none' }
@@ -119,16 +135,33 @@ export interface PositioningHandle {
 }
 
 export interface CreationChoice {
-    label: string;
     edit: Extract<PositioningRuleEdit, { op: 'create' }>;
+    isRTL: boolean;
+    /** Index into the shaped glyphs, per slot of the new rule. */
+    glyphs: number[];
+    /** What each slot does, as shown to the user. */
+    roles: SlotRole[];
+    /** Those glyphs, and the ones between and on them. */
+    shown: number[];
+    /** The rule that already does this here. */
+    existing: ExistingRule | null;
 }
+
+/** The part of the text a new rule would act in, in font units. */
+export interface ChoicePicture {
+    glyphs: { path: string; x: number; y: number; role: SlotRole | null }[];
+    box: BoundsRect;
+}
+
+const isJoinedForm = (glyphName: string): boolean =>
+    /\.(init|medi|fina)(\.|$)/.test(glyphName);
 
 export class ContextualPositioningController {
     readonly examples: PositioningExampleFinder;
     private selection: Selection = { kind: 'none' };
     private interaction: Interaction = { kind: 'idle' };
     private exampleView: ExampleView = { kind: 'closed' };
-    private hovered: 'none' | 'handle' | 'bar' = 'none';
+    private hovered: 'none' | 'handle' | 'bar' | 'ignoredMark' = 'none';
     private rulesMemo: { key: string; rules: PositioningRules } | null = null;
     private hitsMemo: {
         rules: PositioningRules;
@@ -303,13 +336,23 @@ export class ContextualPositioningController {
         return this.gc.textRunEditor?.glyphNameBuffer[index] ?? '';
     }
 
-    ruleLabel(rule: PositioningRule): string {
-        const siblings = this.rules.rules.filter(
+    /** Feature code as shown to the user. */
+    shownCode(code: string): string {
+        return withGroupNames(code, this.rules.kerningGroups);
+    }
+
+    /** All rules in a rule’s lookup, itself included, in the order they apply. */
+    rulesInLookup(rule: PositioningRule): PositioningRule[] {
+        return this.rules.rules.filter(
             (other) =>
                 other.lookup === rule.lookup &&
                 other.featureIndex === rule.featureIndex &&
                 other.prefixName === rule.prefixName
         );
+    }
+
+    ruleLabel(rule: PositioningRule): string {
+        const siblings = this.rulesInLookup(rule);
         const name = rule.lookup || rule.featureTag;
         return siblings.length > 1
             ? `${name} · ${siblings.findIndex((other) => other.id === rule.id) + 1}`
@@ -897,6 +940,8 @@ export class ContextualPositioningController {
         const font = this.font;
         if (!font) return null;
         const apply = () => {
+            // The rule is written into the code as it was typed so far.
+            window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
             const ruleId = font.editPositioningRule(edit);
             this.scheduleUi();
             return { ruleId };
@@ -1013,8 +1058,55 @@ export class ContextualPositioningController {
             !!font.findGlyph(name(index)) &&
             !/^\s$/.test(textRun.textBuffer[shapedGlyphs[index].cl] ?? '');
         const choices: CreationChoice[] = [];
-        for (const { indices } of runs) {
+        const { hits } = this;
+        const clusters = shapedGlyphs.map((glyph) => glyph.cl);
+        const beside = [
+            Math.max(...clusters.filter((cluster) => cluster < caret)),
+            Math.min(...clusters.filter((cluster) => cluster >= caret))
+        ];
+        for (const { indices, isRTL } of runs) {
+            if (!indices.some((i) => beside.includes(clusters[i]))) continue;
             const bases = indices.filter((i) => !this.marks.isMark(name(i)));
+            const add = (
+                kind: PositioningRuleKind,
+                glyphs: number[],
+                mover: number,
+                shownFor: number
+            ): void => {
+                let end = indices.indexOf(glyphs[glyphs.length - 1]) + 1;
+                while (
+                    end < indices.length &&
+                    this.marks.isMark(name(indices[end]))
+                )
+                    end++;
+                choices.push({
+                    isRTL,
+                    glyphs,
+                    roles: slotRoles(
+                        glyphs.map((i) => i === mover),
+                        kind === 'kerning'
+                    ),
+                    shown: indices.slice(indices.indexOf(glyphs[0]), end),
+                    existing: findSameRule(
+                        this.rules.rules,
+                        hits,
+                        glyphs,
+                        glyphs.map((i) => i === mover),
+                        kind === 'kerning',
+                        (i) => this.marks.isMark(name(i))
+                    ),
+                    edit: {
+                        op: 'create',
+                        kind,
+                        slots: glyphs.map((i) => ({
+                            code: name(i),
+                            moves: i === mover
+                        })),
+                        lookPastMarks: true,
+                        example: this.exampleAround(shapedGlyphs[shownFor].cl)
+                    }
+                });
+            };
             // The last base before the caret and the first one after it.
             const after = bases.findIndex((i) => shapedGlyphs[i].cl >= caret);
             const next = after < 0 ? bases.length : after;
@@ -1022,58 +1114,148 @@ export class ContextualPositioningController {
                 (by) => bases[next + by] as number | undefined
             );
             if (usable(first) && usable(second)) {
-                const context = usable(next2)
-                    ? [first, second, next2]
-                    : usable(prev2)
-                      ? [prev2, first, second]
-                      : null;
-                if (context)
-                    choices.push({
-                        label: `Kern ${name(first)} before ${name(second)}`,
-                        edit: {
-                            op: 'create',
-                            kind: 'kerning',
-                            slots: context.map((i) => ({
-                                code: name(i),
-                                moves: i === first
-                            })),
-                            lookPastMarks: true,
-                            example: this.exampleAround(shapedGlyphs[first].cl)
-                        }
-                    });
+                if (usable(next2))
+                    add('kerning', [first, second, next2], first, first);
+                else if (usable(prev2))
+                    add('kerning', [prev2, first, second], first, first);
             }
             for (const base of [first, second]) {
                 if (!usable(base)) continue;
-                const following = bases[bases.indexOf(base) + 1];
+                const place = bases.indexOf(base);
+                const following = bases[place + 1];
+                const around = [bases[place - 1], base, following].filter(
+                    usable
+                );
+                // A joined letter cannot move without breaking the join.
+                if (around.length > 1 && !isJoinedForm(name(base)))
+                    add('placement', around, base, base);
                 const from = indices.indexOf(base) + 1;
+                // One rule per neighbour, first the one across the caret.
+                const neighbours = [bases[place - 1], following].filter(usable);
+                if (base === first) neighbours.reverse();
                 for (const mark of indices.slice(from)) {
                     if (!this.marks.isMark(name(mark))) break;
                     if (!usable(mark)) continue;
-                    choices.push({
-                        label: `Move ${name(mark)} on ${name(base)}`,
-                        edit: {
-                            op: 'create',
-                            kind: 'marks',
-                            slots: [
-                                { code: name(base) },
-                                { code: name(mark), moves: true },
-                                ...(usable(following)
-                                    ? [{ code: name(following) }]
-                                    : [])
-                            ],
-                            lookPastMarks: true,
-                            example: this.exampleAround(shapedGlyphs[base].cl)
-                        }
-                    });
+                    if (neighbours.length === 0)
+                        add('marks', [base, mark], mark, base);
+                    for (const neighbour of neighbours)
+                        add(
+                            'marks',
+                            neighbour === following
+                                ? [base, mark, neighbour]
+                                : [neighbour, base, mark],
+                            mark,
+                            base
+                        );
                 }
             }
         }
         return choices;
     }
 
+    choicePicture(choice: CreationChoice): ChoicePicture {
+        const textRun = this.gc.textRunEditor!;
+        const box = {
+            minX: Infinity,
+            minY: Infinity,
+            maxX: -Infinity,
+            maxY: -Infinity
+        };
+        const glyphs = choice.shown.flatMap((index) => {
+            const glyph = textRun.shapedGlyphs[index];
+            const outline = textRun.getCachedHbGlyphOutline(glyph.g);
+            if (!outline?.bounds) return [];
+            const x = textRun._getGlyphPosition(index).xPosition + glyph.dx;
+            const y = glyph.dy;
+            box.minX = Math.min(box.minX, x + outline.bounds.minX);
+            box.maxX = Math.max(box.maxX, x + outline.bounds.maxX);
+            box.minY = Math.min(box.minY, y + outline.bounds.minY);
+            box.maxY = Math.max(box.maxY, y + outline.bounds.maxY);
+            const slot = choice.glyphs.indexOf(index);
+            const role = slot < 0 ? null : choice.roles[slot];
+            return [{ path: outline.pathData, x, y, role }];
+        });
+        return { glyphs, box };
+    }
+
     async create(choice: CreationChoice): Promise<void> {
-        const done = await this.edit(choice.edit);
-        if (done?.ruleId) this.select(done.ruleId);
+        const { edit, existing } = choice;
+        // Rules in separate lookups add up, so one for glyphs that another rule
+        // covers goes into that rule’s lookup and applies instead of it.
+        const done = await this.edit(
+            existing
+                ? {
+                      op: 'createOverride',
+                      ruleId: existing.hit.ruleId,
+                      slots: this.slotsAt(existing.hit.glyphs),
+                      example: edit.example
+                  }
+                : edit
+        );
+        if (done?.ruleId)
+            this.openAt({ ruleId: done.ruleId, glyphs: choice.glyphs });
+    }
+
+    /** The glyphs in the text for every slot of an existing rule. */
+    private slotsAt(glyphs: number[]): { glyph: string; from?: number }[] {
+        return glyphs.map((index, from) => ({
+            glyph: this.glyphName(index),
+            from
+        }));
+    }
+
+    /** Marks the selected rule ignores where it is shown now. */
+    get ignoredMarks(): number[] {
+        const hit = this.selectedHit;
+        const run = hit && this.runOf(hit);
+        if (!hit || !run || this.selectedRule?.readOnlyReason) return [];
+        return ignoredGlyphs(run, hit).filter((index) =>
+            this.marks.isMark(this.glyphName(index))
+        );
+    }
+
+    /** The slot of the selected rule a glyph in between comes after. */
+    slotBefore(index: number): number {
+        const hit = this.selectedHit;
+        const run = hit && this.runOf(hit);
+        if (!hit || !run) return -1;
+        const place = (i: number) => run.indices.indexOf(i);
+        return hit.glyphs.filter((i) => place(i) < place(index)).length - 1;
+    }
+
+    /**
+     * Adds a rule that names one of the marks the selected rule ignores. It
+     * applies instead of that rule where the mark is present.
+     */
+    async nameIgnoredMark(index: number): Promise<void> {
+        const hit = this.selectedHit;
+        const run = hit && this.runOf(hit);
+        const textRun = this.gc.textRunEditor;
+        if (!hit || !run || !textRun) return;
+        const slots = this.slotsAt(hit.glyphs);
+        const place = (i: number) => run.indices.indexOf(i);
+        const at = hit.glyphs.findIndex((i) => place(i) > place(index));
+        slots.splice(at, 0, { glyph: this.glyphName(index) });
+        this.settle();
+        this.dropChange();
+        const done = await this.edit({
+            op: 'createOverride',
+            ruleId: hit.ruleId,
+            slots,
+            example: this.exampleAround(textRun.shapedGlyphs[hit.glyphs[0]].cl)
+        });
+        if (done?.ruleId)
+            this.openAt({ ruleId: done.ruleId, glyphs: hit.glyphs });
+    }
+
+    /** Opens a rule at the place in the text where it was found. */
+    openAt({
+        ruleId,
+        glyphs
+    }: Pick<PositioningHit, 'ruleId' | 'glyphs'>): void {
+        const places = this.hits.filter((hit) => hit.ruleId === ruleId);
+        const here = places.findIndex((hit) => hit.glyphs[0] === glyphs[0]);
+        this.select(ruleId, Math.max(here, 0));
         this.gc.canvas?.focus({ preventScroll: true });
     }
 
@@ -1229,7 +1411,26 @@ export class ContextualPositioningController {
                 point.y <= at.y + BAR_HEIGHT + 5
             );
         });
-        return bar ? { kind: 'bar' as const, bar } : null;
+        if (bar) return { kind: 'bar' as const, bar };
+        const textRun = this.gc.textRunEditor!;
+        const index = this.ignoredMarks.find((i) => {
+            const glyph = textRun.shapedGlyphs[i];
+            const box = textRun.getCachedHbGlyphOutline(glyph.g)?.bounds;
+            if (!box) return false;
+            const x = textRun._getGlyphPosition(i).xPosition + glyph.dx;
+            const y = (glyph.baselineY ?? 0) + glyph.dy;
+            const from = toScreen(x + box.minX, y + box.maxY);
+            const to = toScreen(x + box.maxX, y + box.minY);
+            return (
+                point.x >= from.x - 3 &&
+                point.x <= to.x + 3 &&
+                point.y >= from.y - 3 &&
+                point.y <= to.y + 3
+            );
+        });
+        return index === undefined
+            ? null
+            : { kind: 'ignoredMark' as const, index };
     }
 
     /** True when the click belongs to a rule. */
@@ -1255,6 +1456,11 @@ export class ContextualPositioningController {
         if (target?.kind === 'bar') {
             const { ruleId, occurrence, slot } = target.bar;
             this.select(ruleId, occurrence, slot);
+            return true;
+        }
+        if (target?.kind === 'ignoredMark') {
+            const at = new DOMRect(event.clientX, event.clientY, 0, 0);
+            openIgnoredMarkMenu(this, target.index, () => at);
             return true;
         }
         this.deselect();
@@ -1301,7 +1507,7 @@ export class ContextualPositioningController {
             return this.selectedRule && isKerningRule(this.selectedRule)
                 ? 'ew-resize'
                 : 'move';
-        return this.hovered === 'bar' ? 'pointer' : null;
+        return this.hovered === 'none' ? null : 'pointer';
     }
 
     /** True when the key moved the selected glyph. */
@@ -1350,8 +1556,8 @@ export class ContextualPositioningController {
         const selected = this.selectedHit;
         const rule = this.selectedRule;
         ctx.save();
-        if (selected && rule) this.tintContext(ctx, palette, rule, selected);
-        ctx.fillStyle = palette.accentMagenta;
+        if (selected && rule) this.tintRule(ctx, palette, rule, selected);
+        ctx.fillStyle = palette.accentMagentaDark;
         for (const bar of this.bars()) {
             const isSelected =
                 bar.ruleId === rule?.id &&
@@ -1372,33 +1578,49 @@ export class ContextualPositioningController {
         ctx.restore();
     }
 
-    /** The neighbours in the colours of their panel columns. */
-    private tintContext(
+    /**
+     * Tell the glyphs of the selected rule apart: neighbours in the colours of
+     * their panel columns, glyphs the rule looks past in the text colour, and
+     * the moved glyphs on top in magenta.
+     */
+    private tintRule(
         ctx: CanvasRenderingContext2D,
         palette: RendererThemePalette,
         rule: PositioningRule,
         hit: PositioningHit
     ): void {
         const textRun = this.gc.textRunEditor!;
-        const [before, after] = hit.isRTL
-            ? [palette.kerningAccentSecond, palette.kerningAccentFirst]
-            : [palette.kerningAccentFirst, palette.kerningAccentSecond];
-        const moving = movingSlots(rule);
-        rule.slots.forEach((slot, at) => {
-            if (slot.value) return;
-            const glyph = textRun.shapedGlyphs[hit.glyphs[at]];
+        const fill = (index: number, color: string, alpha = 1): void => {
+            const glyph = textRun.shapedGlyphs[index];
             const path = textRun.getCachedHbGlyphOutline(glyph.g)?.path2D;
             if (!path) return;
             ctx.save();
             ctx.translate(
-                textRun._getGlyphPosition(hit.glyphs[at]).xPosition + glyph.dx,
+                textRun._getGlyphPosition(index).xPosition + glyph.dx,
                 (glyph.baselineY ?? 0) + glyph.dy
             );
-            ctx.globalAlpha = 0.75;
-            ctx.fillStyle = at < (moving[0] ?? 0) ? before : after;
+            ctx.globalAlpha = alpha;
+            ctx.fillStyle = color;
             ctx.fill(path);
             ctx.restore();
+        };
+        const [before, after] = hit.isRTL
+            ? [palette.kerningAccentSecond, palette.kerningAccentFirst]
+            : [palette.kerningAccentFirst, palette.kerningAccentSecond];
+        rolesInRule(rule).forEach((role, at) => {
+            if (role !== 'moves')
+                fill(hit.glyphs[at], role === 'before' ? before : after, 0.75);
         });
+        const run = this.runOf(hit);
+        const { GLYPH_NORMAL } = palette.isDark
+            ? APP_SETTINGS.OUTLINE_EDITOR.COLORS_DARK
+            : APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
+        if (!run) return;
+        for (const index of ignoredGlyphs(run, hit)) fill(index, GLYPH_NORMAL);
+        const isMark = (index: number) =>
+            this.marks.isMark(this.glyphName(index));
+        for (const index of movedGlyphs(rule, hit, run, isMark))
+            fill(index, palette.accentMagenta);
     }
 
     private drawHandle(
@@ -1410,8 +1632,8 @@ export class ContextualPositioningController {
         const inverse = 1 / this.gc.viewportManager!.scale;
         const amounts = this.shownAmounts(rule, this.selectedSlot)!;
         const active = this.isDragging || this.hovered === 'handle';
-        ctx.strokeStyle = palette.accentMagenta;
-        ctx.fillStyle = palette.accentMagenta;
+        ctx.strokeStyle = palette.accentMagentaDark;
+        ctx.fillStyle = palette.accentMagentaDark;
         ctx.lineWidth = 1.5 * inverse;
         ctx.beginPath();
         ctx.moveTo(handle.fromX, handle.fromY);
@@ -1425,7 +1647,7 @@ export class ContextualPositioningController {
         ctx.arc(handle.x, handle.y, radius * inverse, 0, Math.PI * 2);
         if (handle.kerning) {
             ctx.fillStyle = active
-                ? palette.accentMagenta
+                ? palette.accentMagentaDark
                 : palette.backgroundPrimary;
             ctx.fill();
         }

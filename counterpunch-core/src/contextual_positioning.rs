@@ -166,6 +166,26 @@ pub struct RuleValue {
     pub amounts: [Amount; 4],
     /// Name of the `valueRecordDef` the statement refers to.
     pub record: Option<String>,
+    /// Written as one number, the advance. Tells a kerning amount of zero from
+    /// a move of zero (`<0 0 0 0>`).
+    pub advance_only: bool,
+}
+
+impl RuleValue {
+    fn zero(advance_only: bool) -> Self {
+        RuleValue {
+            amounts: std::array::from_fn(|_| Amount::zero()),
+            record: None,
+            advance_only,
+        }
+    }
+
+    /// The same slot with new amounts. Kerning set back to zero stays kerning.
+    fn with_amounts(&self, amounts: [Amount; 4]) -> Self {
+        let kerns = self.advance_only || self.amounts[2] != Amount::zero();
+        let is_zero = amounts.iter().all(|amount| *amount == Amount::zero());
+        RuleValue { amounts, record: None, advance_only: kerns && is_zero }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +219,16 @@ pub enum BetweenMarks {
     Custom { glyphs: Vec<String>, code: String },
 }
 
+/// A mark filter shows a rule every copy of the marks it names. To look past
+/// one that stands on another letter, the rule needs a line of its own for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnignoredMarks {
+    pub code: String,
+    /// The rule has these lines, but not for its outermost letters.
+    pub is_limited: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleExample {
@@ -223,6 +253,9 @@ pub struct PositioningRule {
     /// `ignore pos` statements ahead of the rule in the same lookup.
     pub exceptions: Vec<Vec<RuleSlot>>,
     pub between: BetweenMarks,
+    /// Marks that still keep the rule from applying although `between` says
+    /// that marks are looked past; `None` when it is true of all marks.
+    pub unignored: Option<UnignoredMarks>,
     pub example: Option<RuleExample>,
     /// Why the rule cannot be edited on canvas; `None` when it can.
     pub read_only_reason: Option<String>,
@@ -238,6 +271,8 @@ pub struct PositioningRules {
     pub rules: Vec<PositioningRule>,
     /// Number name → value per station id.
     pub numbers: IndexMap<String, IndexMap<String, f64>>,
+    /// Class name → the kerning group it was made from.
+    pub kerning_groups: IndexMap<String, KerningGroupRef>,
 }
 
 /// One place in a glyph run where a rule applies.
@@ -518,7 +553,11 @@ impl<'a> FontCode<'a> {
         match token.kind {
             Kind::Number | Kind::Dollar | Kind::Punct(b'(') => {
                 let amount = self.amount(cursor).ok_or(())?;
-                Ok(Some(RuleValue { amounts: advance_only(amount), record: None }))
+                Ok(Some(RuleValue {
+                    amounts: advance_only(amount),
+                    record: None,
+                    advance_only: true,
+                }))
             }
             Kind::Punct(b'<') => {
                 cursor.pos += 1;
@@ -536,18 +575,20 @@ impl<'a> FontCode<'a> {
                     return Ok(Some(RuleValue {
                         amounts,
                         record: (name != "NULL").then_some(name),
+                        advance_only: false,
                     }));
                 }
                 let mut amounts = Vec::new();
                 while !cursor.eat(b'>') {
                     amounts.push(self.amount(cursor).ok_or(())?);
                 }
+                let single = amounts.len() == 1;
                 let amounts = match amounts.len() {
                     1 => advance_only(amounts.remove(0)),
                     4 => amounts.try_into().map_err(|_| ())?,
                     _ => return Err(()),
                 };
-                Ok(Some(RuleValue { amounts, record: None }))
+                Ok(Some(RuleValue { amounts, record: None, advance_only: single }))
             }
             _ => Ok(None),
         }
@@ -981,9 +1022,201 @@ fn shared_names(rule: &PositioningRule) -> HashSet<String> {
         .collect()
 }
 
+/// Most lines a rule is written in to look past the marks it names itself.
+const MAX_LINES: usize = 9;
+
+/// The marks a lookup’s filter lets through.
+#[derive(Debug, Clone)]
+struct Marks {
+    /// As a slot of a rule: a name, `@class`, or `[…]`.
+    code: String,
+    glyphs: Vec<SmolStr>,
+    /// The glyphs of every name and class in `code`. Those of one class count
+    /// as alternatives: a letter carries one of them at a time.
+    parts: Vec<Vec<SmolStr>>,
+}
+
+impl Marks {
+    /// Reads the names and classes of a mark filter that has `glyphs`.
+    fn parse(font: &FontCode, code: &str, glyphs: Vec<SmolStr>) -> Self {
+        let inner = code.trim().trim_start_matches('[').trim_end_matches(']').trim();
+        let words: Vec<&str> = inner.split_whitespace().collect();
+        let parts = words
+            .iter()
+            .map(|word| match word.strip_prefix('@') {
+                Some(class) => font.classes.get(class).cloned(),
+                None => font.glyphs.contains(*word).then(|| vec![SmolStr::new(word)]),
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_else(|| vec![glyphs.clone()]);
+        let code = if words.len() > 1 { format!("[{inner}]") } else { inner.to_string() };
+        Marks { code, glyphs, parts }
+    }
+
+    fn cover(&self, slot: &ParsedSlot) -> bool {
+        !slot.glyphs.is_empty() && slot.glyphs.iter().all(|name| self.glyphs.contains(name))
+    }
+}
+
+/// One `pos` line of a rule.
+#[derive(Debug, Clone)]
+struct Line {
+    slots: Vec<ParsedSlot>,
+    /// Index in `slots` for every slot of the rule.
+    places: Vec<usize>,
+}
+
+/// The lines that make a rule look past `marks` where it does not name them:
+/// the rule itself, then one for every way such marks can stand in between.
+/// The flag is true when there would be too many, and the letters farthest
+/// from the glyphs that move go without.
+fn rule_lines(slots: &[ParsedSlot], marks: &Marks) -> (Vec<Line>, bool) {
+    let first = slots.iter().position(|slot| slot.marked).unwrap_or(0);
+    let last = slots.iter().rposition(|slot| slot.marked).unwrap_or(first);
+    // A letter carries one such mark, or two when there are different ones.
+    let room = marks.parts.len().min(2);
+    // For every letter with its marks: the ways to add marks, as slot indices
+    // to add one before, and how far it is from the glyphs that move.
+    let mut letters: Vec<(usize, Vec<Vec<usize>>)> = Vec::new();
+    let mut start = 0;
+    while start < slots.len() {
+        let mut end = start + 1;
+        while end < slots.len() && marks.cover(&slots[end]) {
+            end += 1;
+        }
+        let own: Vec<usize> = (start..end).filter(|i| marks.cover(&slots[*i])).collect();
+        let free = room.saturating_sub(own.len());
+        let is_last = end == slots.len();
+        let mover = own.iter().copied().find(|i| slots[*i].marked);
+        let mut ways = vec![vec![]];
+        if let Some(mover) = mover {
+            let is_named = |part: &Vec<SmolStr>| {
+                part.iter().any(|name| own.iter().any(|i| slots[*i].glyphs.contains(name)))
+            };
+            if free > 0 && !marks.parts.iter().all(is_named) {
+                if mover > start {
+                    ways.push(vec![mover]);
+                }
+                if !is_last {
+                    ways.push(vec![end]);
+                }
+            }
+        } else if !is_last {
+            ways.extend((1..=free).map(|count| vec![end; count]));
+        }
+        if ways.len() > 1 {
+            let distance = first.saturating_sub(end - 1) + start.saturating_sub(last);
+            letters.push((distance, ways));
+        }
+        start = end;
+    }
+    letters.sort_by_key(|(distance, _)| *distance);
+    let mut combined: Vec<Vec<usize>> = vec![vec![]];
+    let mut is_limited = false;
+    for (_, ways) in letters {
+        if combined.len() * ways.len() > MAX_LINES {
+            is_limited = true;
+            break;
+        }
+        combined = combined
+            .iter()
+            .flat_map(|known| ways.iter().map(|way| [&known[..], &way[..]].concat()))
+            .collect();
+    }
+    combined.sort_by_key(Vec::len);
+    let lines = combined
+        .into_iter()
+        .map(|added| {
+            let mut line = Line { slots: Vec::new(), places: Vec::new() };
+            for (index, slot) in slots.iter().enumerate() {
+                for _ in added.iter().filter(|at| **at == index) {
+                    line.slots.push(ParsedSlot {
+                        marked: index > first && index <= last,
+                        class_name: marks.code.strip_prefix('@').map(str::to_string),
+                        code: marks.code.clone(),
+                        glyphs: marks.glyphs.clone(),
+                        value: None,
+                        value_span: (0, 0),
+                    });
+                }
+                line.places.push(line.slots.len());
+                line.slots.push(slot.clone());
+            }
+            line
+        })
+        .collect();
+    (lines, is_limited)
+}
+
+/// Whether two lines do the same, however their glyphs are listed.
+fn is_same_line(a: &[ParsedSlot], b: &[ParsedSlot]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.marked == b.marked
+                && a.value == b.value
+                && a.glyphs.iter().collect::<HashSet<_>>() == b.glyphs.iter().collect()
+        })
+}
+
+/// A rule’s statements in the lookup, first to last, with the index in each
+/// for every slot of the rule.
+type RuleStatements = Vec<(usize, Vec<usize>)>;
+
+/// Finds the statements that together are one rule, and what each rule does
+/// not look past. The key is the statement that names no marks to look past.
+/// An empty line keeps statements apart, such as a rule for one of these marks
+/// that still has the same amounts.
+fn joined_statements(
+    code: &str,
+    lookup: &ParsedLookup,
+    marks: &Marks,
+) -> HashMap<usize, (RuleStatements, Option<UnignoredMarks>)> {
+    let statements = &lookup.statements;
+    let mut order: Vec<usize> = (0..statements.len())
+        .filter(|i| !statements[*i].ignore && statements[*i].read_only.is_none())
+        .collect();
+    order.sort_by_key(|i| statements[*i].slots.len());
+    let is_apart = |at: usize| {
+        let gap = &code[statements[at - 1].end..statements[at].start];
+        let lines: Vec<&str> = gap.split('\n').collect();
+        lines.len() > 2 && lines[1..lines.len() - 1].iter().any(|line| line.trim().is_empty())
+    };
+    let mut taken: HashSet<usize> = HashSet::new();
+    let mut found = HashMap::new();
+    for own in order {
+        if taken.contains(&own) {
+            continue;
+        }
+        let (lines, is_limited) = rule_lines(&statements[own].slots, marks);
+        let count = lines.len();
+        let block = ((own + 1).saturating_sub(count)..=own).find_map(|start| {
+            (start..start + count)
+                .map(|at| {
+                    let statement = statements.get(at)?;
+                    if statement.ignore || taken.contains(&at) || (at > start && is_apart(at)) {
+                        return None;
+                    }
+                    let line = lines.iter().find(|l| is_same_line(&l.slots, &statement.slots))?;
+                    Some((at, line.places.clone()))
+                })
+                .collect::<Option<RuleStatements>>()
+        });
+        let is_whole = block.is_some();
+        let block =
+            block.unwrap_or_else(|| vec![(own, (0..statements[own].slots.len()).collect())]);
+        taken.extend(block.iter().map(|(at, _)| *at));
+        let unignored = (!is_whole || is_limited)
+            .then(|| UnignoredMarks { code: marks.code.clone(), is_limited: is_whole });
+        found.insert(own, (block, unignored));
+    }
+    found
+}
+
 struct Located {
     lookup: usize,
     statement: usize,
+    /// Every line of the rule, `statement` included.
+    lines: RuleStatements,
 }
 
 fn collect(font: &FontCode) -> (Vec<PositioningRule>, Vec<Located>) {
@@ -1035,8 +1268,28 @@ fn collect(font: &FontCode) -> (Vec<PositioningRule>, Vec<Located>) {
                     Some(inline.body.0 + found)
                 }),
         };
+        let mut joined = match (&between, &lookup.flags.filter) {
+            (BetweenMarks::LookPast, Some((members, filter))) if !lookup.flags.ignore_marks => {
+                let mut glyphs: Vec<SmolStr> = members.iter().cloned().collect();
+                glyphs.sort();
+                joined_statements(code, lookup, &Marks::parse(font, filter, glyphs))
+            }
+            _ => HashMap::new(),
+        };
+        let further_lines: HashSet<usize> = joined
+            .iter()
+            .flat_map(|(own, (lines, _))| {
+                lines.iter().map(|(at, _)| *at).filter(move |at| at != own)
+            })
+            .collect();
         let mut exceptions = Vec::new();
         for (statement_index, statement) in lookup.statements.iter().enumerate() {
+            if further_lines.contains(&statement_index) {
+                continue;
+            }
+            let (lines, unignored) = joined.remove(&statement_index).unwrap_or_else(|| {
+                (vec![(statement_index, (0..statement.slots.len()).collect())], None)
+            });
             let slots = rule_slots(&statement.slots);
             if statement.ignore {
                 exceptions.push(slots);
@@ -1086,10 +1339,16 @@ fn collect(font: &FontCode) -> (Vec<PositioningRule>, Vec<Located>) {
                 },
                 lookup: lookup.name.to_string(),
                 line: code[..statement.start].matches('\n').count(),
-                code: code[statement.start..statement.end].to_string(),
+                code: lines
+                    .iter()
+                    .map(|(at, _)| &lookup.statements[*at])
+                    .map(|line| &code[line.start..line.end])
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 slots,
                 exceptions: exceptions.clone(),
                 between: between.clone(),
+                unignored,
                 example,
                 read_only_reason: statement
                     .read_only
@@ -1100,7 +1359,7 @@ fn collect(font: &FontCode) -> (Vec<PositioningRule>, Vec<Located>) {
                 overridden_by_automatic,
                 shared_with: Vec::new(),
             });
-            located.push(Located { lookup: lookup_index, statement: statement_index });
+            located.push(Located { lookup: lookup_index, statement: statement_index, lines });
         }
     }
     let names: Vec<HashSet<String>> = rules.iter().map(shared_names).collect();
@@ -1126,7 +1385,7 @@ pub fn list_rules(layer: &FontLayer) -> PositioningRules {
             numbers[name.as_str()].insert(station.id.clone(), value);
         }
     }
-    PositioningRules { rules, numbers }
+    PositioningRules { rules, numbers, kerning_groups: kerning_group_classes(layer) }
 }
 
 // ── Matching ─────────────────────────────────────────────────────────────────
@@ -1186,10 +1445,14 @@ fn match_parsed(
     located: &[Located],
     runs: &[Vec<SmolStr>],
 ) -> Vec<RuleHit> {
-    let ids: HashMap<(usize, usize), &str> = located
+    let ids: HashMap<(usize, usize), (&str, &[usize])> = located
         .iter()
         .zip(rules)
-        .map(|(at, rule)| ((at.lookup, at.statement), rule.id.as_str()))
+        .flat_map(|(at, rule)| {
+            at.lines.iter().map(|(statement, places)| {
+                ((at.lookup, *statement), (rule.id.as_str(), &places[..]))
+            })
+        })
         .collect();
     let used: HashSet<usize> = located.iter().map(|at| at.lookup).collect();
     let mut hits = Vec::new();
@@ -1216,7 +1479,8 @@ fn match_parsed(
                 let statement = &lookup.statements[index];
                 let last = statement.slots.iter().rposition(|slot| slot.marked).unwrap_or(0);
                 at = glyphs[last] + 1;
-                if let Some(id) = ids.get(&(lookup_index, index)) {
+                if let Some((id, places)) = ids.get(&(lookup_index, index)) {
+                    let glyphs = places.iter().map(|place| glyphs[*place]).collect();
                     hits.push(RuleHit { rule_id: id.to_string(), run: run_index, glyphs });
                 }
             }
@@ -1242,6 +1506,18 @@ pub enum RuleKind {
     Marks,
     /// Contextual kerning: `kern`, before the automatic code.
     Kerning,
+    /// Moves letters and leaves their neighbours in place: `kern`, like
+    /// kerning, because many apps apply `mkmk` to marks only.
+    Placement,
+}
+
+impl RuleKind {
+    fn feature(self) -> &'static str {
+        match self {
+            RuleKind::Marks => "mkmk",
+            RuleKind::Kerning | RuleKind::Placement => "kern",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1294,6 +1570,15 @@ pub struct ValueEdit {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverrideSlot {
+    pub glyph: SmolStr,
+    /// Slot of the existing rule; `None` for a mark that rule looks past.
+    #[serde(default)]
+    pub from: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum RuleEdit {
     Create {
@@ -1307,6 +1592,17 @@ pub enum RuleEdit {
         example: Option<RuleExample>,
         #[serde(default)]
         value: Option<ValueEdit>,
+    },
+    /// A rule for single glyphs an existing rule covers. It goes ahead of that
+    /// rule in the same lookup, so it applies instead of it, and starts with
+    /// the same amounts.
+    CreateOverride {
+        rule_id: String,
+        /// One glyph per slot of the existing rule, and any marks between them
+        /// that the new rule names in addition.
+        slots: Vec<OverrideSlot>,
+        #[serde(default)]
+        example: Option<RuleExample>,
     },
     SetValue {
         rule_id: String,
@@ -1406,6 +1702,19 @@ fn indent_at(code: &str, offset: usize) -> &str {
     &line[..line.len() - line.trim_start().len()]
 }
 
+/// How the number for each amount of a value record is named.
+const AMOUNT_SUFFIX: [&str; 4] = ["x", "y", "kern", "y_advance"];
+
+/// A rule as it is to stand in its lookup.
+struct Draft {
+    slots: Vec<ParsedSlot>,
+    /// The statements it is written in so far; none for a new rule.
+    statements: Vec<usize>,
+    /// Looks past marks it names itself too, which takes further lines.
+    looks_past: bool,
+    is_changed: bool,
+}
+
 struct Editor<'a> {
     font: FontCode<'a>,
     names: Vec<String>,
@@ -1497,6 +1806,30 @@ impl<'a> Editor<'a> {
         Ok(Amount::Number { name })
     }
 
+    /// The same amounts at every station, but not shared with any other rule.
+    fn copy_amounts(&mut self, current: &[Amount; 4], base: &str) -> CoreResult<[Amount; 4]> {
+        let mut next = current.clone();
+        let Some(station) = self.values.keys().next().cloned() else { return Ok(next) };
+        // The advance first, as in `edit_amounts`.
+        for axis in [2, 0, 1, 3] {
+            let Amount::Number { name } = &current[axis] else { continue };
+            let mut done = [2, 0, 1].into_iter().take_while(|other| *other != axis);
+            if let Some(same) = done.find(|other| current[*other] == current[axis]) {
+                next[axis] = next[same].clone();
+                continue;
+            }
+            let value = self
+                .names
+                .iter()
+                .position(|n| n == name)
+                .and_then(|index| self.values[&station].get(index).copied())
+                .unwrap_or(0.0);
+            let base = format!("{base}_{}", AMOUNT_SUFFIX[axis]);
+            next[axis] = self.add_number(&base, &current[axis], &station, value)?;
+        }
+        Ok(next)
+    }
+
     /// New amounts for a slot. `shared` keeps numbers in place.
     fn edit_amounts(
         &mut self,
@@ -1505,7 +1838,6 @@ impl<'a> Editor<'a> {
         base: &str,
         shared: bool,
     ) -> CoreResult<[Amount; 4]> {
-        const SUFFIX: [&str; 4] = ["x", "y", "kern", "y_advance"];
         let mut next = current.clone();
         let mut created: Vec<(Amount, f64, Amount)> = Vec::new();
         // The advance first, so that kerning that also shifts (right to left)
@@ -1538,7 +1870,7 @@ impl<'a> Editor<'a> {
                 continue;
             }
             let amount = self.add_number(
-                &format!("{base}_{}", SUFFIX[axis]),
+                &format!("{base}_{}", AMOUNT_SUFFIX[axis]),
                 before,
                 &edit.station_id,
                 value,
@@ -1657,27 +1989,14 @@ impl<'a> Editor<'a> {
         if slots.len() < 2 {
             return Err(invalid("A rule needs at least one glyph before or after the ones it moves."));
         }
-        let mut out = String::from("pos");
         let mut parsed = Vec::new();
         for (index, spec) in slots.iter().enumerate() {
             let (code, glyphs) = self.slot_code(spec, old)?;
             let marked = (first..=last).contains(&index);
             let kept = spec.from.and_then(|from| old.get(from)).and_then(|slot| slot.value.clone());
             let value = spec.moves.then(|| {
-                kept.unwrap_or_else(|| RuleValue {
-                    amounts: std::array::from_fn(|_| Amount::zero()),
-                    record: None,
-                })
+                kept.unwrap_or_else(|| RuleValue::zero(false))
             });
-            out.push(' ');
-            out.push_str(&code);
-            if marked {
-                out.push('\'');
-            }
-            if let Some(value) = &value {
-                out.push(' ');
-                out.push_str(&value_code(value));
-            }
             parsed.push(ParsedSlot {
                 marked,
                 class_name: code.strip_prefix('@').map(str::to_string),
@@ -1687,35 +2006,138 @@ impl<'a> Editor<'a> {
                 value_span: (0, 0),
             });
         }
-        out.push(';');
-        Ok((out, parsed))
+        Ok((statement_code(&parsed), parsed))
     }
 
-    /// The `lookupflag` that skips every mark the slots do not name.
-    fn look_past_flag<'s>(&self, slots: impl Iterator<Item = &'s ParsedSlot>) -> String {
-        let mut parts: IndexSet<String> = IndexSet::new();
+    /// The `lookupflag` that skips every mark the slots do not name, and the
+    /// marks they do name.
+    fn look_past<'s>(
+        &self,
+        slots: impl Iterator<Item = &'s ParsedSlot>,
+    ) -> (String, Option<Marks>) {
+        let mut parts: IndexMap<String, Vec<&SmolStr>> = IndexMap::new();
+        let mut named: IndexSet<SmolStr> = IndexSet::new();
         for slot in slots {
             let marks: Vec<&SmolStr> =
                 slot.glyphs.iter().filter(|name| self.is_mark(name)).collect();
             if marks.is_empty() {
                 continue;
             }
+            named.extend(marks.iter().map(|name| (*name).clone()));
             if marks.len() == slot.glyphs.len() {
-                parts.insert(slot.code.trim_start_matches('[').trim_end_matches(']').to_string());
+                let code = slot.code.trim_start_matches('[').trim_end_matches(']');
+                parts.insert(code.to_string(), marks);
             } else {
-                parts.extend(marks.iter().map(|m| m.to_string()));
+                parts.extend(marks.iter().map(|m| (m.to_string(), vec![*m])));
             }
         }
-        match parts.len() {
-            0 => "lookupflag IgnoreMarks;".to_string(),
-            1 if parts[0].starts_with('@') && !parts[0].contains(' ') => {
-                format!("lookupflag UseMarkFilteringSet {};", parts[0])
+        if parts.is_empty() {
+            return ("lookupflag IgnoreMarks;".to_string(), None);
+        }
+        // What a class already has need not be named beside it.
+        let codes: Vec<&str> = parts
+            .iter()
+            .filter(|(code, marks)| {
+                !parts.iter().any(|(other, more)| {
+                    other != *code
+                        && more.len() > marks.len()
+                        && marks.iter().all(|mark| more.contains(mark))
+                })
+            })
+            .map(|(code, _)| code.as_str())
+            .collect();
+        let list = codes.join(" ");
+        let set = match list.starts_with('@') && !list.contains(' ') {
+            true => list.clone(),
+            false => format!("[{list}]"),
+        };
+        let marks = Marks::parse(&self.font, &list, named.into_iter().collect());
+        (format!("lookupflag UseMarkFilteringSet {set};"), Some(marks))
+    }
+
+    /// Bring a lookup’s flag and lines in step with its rules. Returns the
+    /// lines of the new one among them.
+    fn write_rules(
+        &mut self,
+        lookup: &ParsedLookup,
+        rules: &[Draft],
+        looks_past: bool,
+    ) -> CoreResult<Vec<String>> {
+        let mut marks = None;
+        if looks_past {
+            let ignored = lookup.statements.iter().filter(|statement| statement.ignore);
+            let slots = ignored
+                .flat_map(|statement| statement.slots.iter())
+                .chain(rules.iter().flat_map(|rule| rule.slots.iter()));
+            let (flag, named) = self.look_past(slots);
+            let is_set = match (&named, &lookup.flags.filter) {
+                (None, _) => lookup.flags.ignore_marks,
+                (Some(named), Some((members, _))) => {
+                    !lookup.flags.ignore_marks
+                        && named.glyphs.iter().collect::<HashSet<_>>() == members.iter().collect()
+                }
+                _ => false,
+            };
+            if !is_set {
+                self.write_flag(lookup, Some(flag))?;
             }
-            _ => {
-                let list: Vec<&str> = parts.iter().map(String::as_str).collect();
-                format!("lookupflag UseMarkFilteringSet [{}];", list.join(" "))
+            marks = named;
+        }
+        let code = block_code(self.font.layer, &lookup.block);
+        let mut new = Vec::new();
+        for rule in rules {
+            let lines: Vec<Vec<ParsedSlot>> = match &marks {
+                Some(marks) if rule.looks_past => {
+                    rule_lines(&rule.slots, marks).0.into_iter().map(|line| line.slots).collect()
+                }
+                _ => vec![rule.slots.clone()],
+            };
+            let text: Vec<String> = lines.iter().map(|slots| statement_code(slots)).collect();
+            let old: Vec<&ParsedStatement> =
+                rule.statements.iter().map(|at| &lookup.statements[*at]).collect();
+            let Some((first, others)) = old.split_first() else {
+                new = text;
+                continue;
+            };
+            let is_written = !rule.is_changed
+                && old.len() == lines.len()
+                && old.iter().all(|old| lines.iter().any(|new| is_same_line(new, &old.slots)));
+            if is_written {
+                continue;
+            }
+            let indent = indent_at(code, first.start);
+            let text = text.join(&format!("\n{indent}"));
+            self.replacements.push((lookup.block.clone(), first.start, first.end, text));
+            for other in others {
+                let (start, end) = whole_line(code, (other.start, other.end));
+                self.replacements.push((lookup.block.clone(), start, end, String::new()));
             }
         }
+        Ok(new)
+    }
+
+    /// Let a filter that names marks no rule names also see those of `slots`.
+    fn add_to_filter(
+        &mut self,
+        lookup: &ParsedLookup,
+        between: &BetweenMarks,
+        slots: &[ParsedSlot],
+    ) -> CoreResult<()> {
+        let BetweenMarks::Custom { glyphs, code } = between else { return Ok(()) };
+        let missing: IndexSet<&str> = slots
+            .iter()
+            .flat_map(|slot| slot.glyphs.iter())
+            .filter(|name| self.is_mark(name))
+            .map(SmolStr::as_str)
+            .filter(|name| !glyphs.iter().any(|g| g == name))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<&str> = missing.into_iter().collect();
+        let known = code.trim_start_matches('[').trim_end_matches(']');
+        let flag = format!("lookupflag UseMarkFilteringSet [{known} {}];", list.join(" "));
+        self.write_flag(lookup, Some(flag))
     }
 
     fn write_flag(&mut self, lookup: &ParsedLookup, flag: Option<String>) -> CoreResult<()> {
@@ -1819,11 +2241,29 @@ fn join_names(names: &[SmolStr]) -> String {
 fn value_code(value: &RuleValue) -> String {
     match &value.record {
         Some(name) => format!("<{name}>"),
+        None if value.advance_only => value.amounts[2].to_fea(),
         None => {
             let parts: Vec<String> = value.amounts.iter().map(Amount::to_fea).collect();
             format!("<{}>", parts.join(" "))
         }
     }
+}
+
+fn statement_code(slots: &[ParsedSlot]) -> String {
+    let mut out = String::from("pos");
+    for slot in slots {
+        out.push(' ');
+        out.push_str(&slot.code);
+        if slot.marked {
+            out.push('\'');
+        }
+        if let Some(value) = &slot.value {
+            out.push(' ');
+            out.push_str(&value_code(value));
+        }
+    }
+    out.push(';');
+    out
 }
 
 fn example_line(example: &RuleExample) -> String {
@@ -1841,12 +2281,12 @@ fn example_line(example: &RuleExample) -> String {
 fn insertion_point(code: &str, kind: RuleKind) -> usize {
     let marker = code.find(AUTOMATIC_MARKER);
     let (from, to) = match (kind, marker) {
-        (RuleKind::Kerning, Some(at)) => (0, code[..at].rfind('\n').map(|n| n + 1).unwrap_or(0)),
-        (RuleKind::Kerning, None) => (0, 0),
         (RuleKind::Marks, Some(at)) => {
             (code[at..].find('\n').map(|n| at + n + 1).unwrap_or(code.len()), code.len())
         }
         (RuleKind::Marks, None) => (0, code.len()),
+        (_, Some(at)) => (0, code[..at].rfind('\n').map(|n| n + 1).unwrap_or(0)),
+        (_, None) => (0, 0),
     };
     let mut depth = 0;
     for token in tokenize(code) {
@@ -1873,19 +2313,19 @@ fn number_uses(layer: &FontLayer, name: &str) -> usize {
         .into_iter()
         .map(|(_, code)| code)
         .chain(features.classes.values().map(|entry| entry.code.as_str()));
+    codes.map(|code| uses_in(code, name)).sum()
+}
+
+fn uses_in(code: &str, name: &str) -> usize {
     let needle = format!("${name}");
-    codes
-        .map(|code| {
-            tokenize(code)
-                .into_iter()
-                .filter(|token| {
-                    let text = &code[token.start..token.end];
-                    token.kind == Kind::Dollar
-                        && (text == needle || (text.starts_with("${") && text.contains(name)))
-                })
-                .count()
+    tokenize(code)
+        .into_iter()
+        .filter(|token| {
+            let text = &code[token.start..token.end];
+            token.kind == Kind::Dollar
+                && (text == needle || (text.starts_with("${") && text.contains(name)))
         })
-        .sum()
+        .count()
 }
 
 /// Work out what an edit changes, without changing the font.
@@ -1910,7 +2350,8 @@ fn plan_loaded_edit(layer: &FontLayer, edit: &RuleEdit) -> CoreResult<EditPlan> 
             value.as_ref(),
         );
     }
-    let (RuleEdit::SetValue { rule_id, .. }
+    let (RuleEdit::CreateOverride { rule_id, .. }
+    | RuleEdit::SetValue { rule_id, .. }
     | RuleEdit::SetSlots { rule_id, .. }
     | RuleEdit::SetBetween { rule_id, .. }
     | RuleEdit::SetExample { rule_id, .. }
@@ -1930,7 +2371,10 @@ fn plan_loaded_edit(layer: &FontLayer, edit: &RuleEdit) -> CoreResult<EditPlan> 
     let read_only = rule.read_only_reason.as_deref();
     if let (Some(reason), true) = (
         read_only,
-        matches!(edit, RuleEdit::SetValue { .. } | RuleEdit::SetSlots { .. }),
+        matches!(
+            edit,
+            RuleEdit::CreateOverride { .. } | RuleEdit::SetValue { .. } | RuleEdit::SetSlots { .. }
+        ),
     ) {
         return Err(invalid(reason));
     }
@@ -1939,19 +2383,119 @@ fn plan_loaded_edit(layer: &FontLayer, edit: &RuleEdit) -> CoreResult<EditPlan> 
     } else {
         lookup.name.to_string()
     };
+    // Every rule of the lookup; they share its flag, so one can affect all.
+    let mut drafts: Vec<Draft> = Vec::new();
+    let mut own = 0;
+    for (at, (place, other)) in located.iter().zip(&rules).enumerate() {
+        if place.lookup != located[index].lookup {
+            continue;
+        }
+        if at == index {
+            own = drafts.len();
+        }
+        drafts.push(Draft {
+            slots: lookup.statements[place.statement].slots.clone(),
+            statements: place.lines.iter().map(|(at, _)| *at).collect(),
+            looks_past: other.read_only_reason.is_none()
+                && other.unignored.as_ref().is_none_or(|marks| marks.is_limited),
+            is_changed: false,
+        });
+    }
+    let looks_past = matches!(rule.between, BetweenMarks::LookPast);
     let mut remaining = Some(rule_id.clone());
     match edit {
         RuleEdit::Create { .. } => {}
+        RuleEdit::CreateOverride { slots: named, example, .. } => {
+            let kept: Vec<usize> = named.iter().filter_map(|slot| slot.from).collect();
+            let covered = kept.iter().copied().eq(0..statement.slots.len())
+                && named.iter().all(|slot| match slot.from {
+                    Some(from) => statement.slots[from].glyphs.contains(&slot.glyph),
+                    None => editor.is_mark(&slot.glyph) || !editor.unloaded.borrow().is_empty(),
+                });
+            if !covered {
+                return Err(invalid("The existing rule does not cover these glyphs."));
+            }
+            // The same glyphs stay marked: a lookup only compares rules that
+            // start at the same glyph.
+            let first = named.iter().position(|s| s.from.is_some_and(|i| statement.slots[i].marked));
+            let last = named.iter().rposition(|s| s.from.is_some_and(|i| statement.slots[i].marked));
+            let mut slots: Vec<ParsedSlot> = named
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| ParsedSlot {
+                    marked: Some(index) >= first && Some(index) <= last,
+                    code: slot.glyph.to_string(),
+                    class_name: None,
+                    glyphs: vec![slot.glyph.clone()],
+                    value: slot.from.and_then(|from| statement.slots[from].value.clone()),
+                    value_span: (0, 0),
+                })
+                .collect();
+            let base = default_lookup_name(&slots);
+            let movers = slots.iter().filter(|slot| slot.value.is_some()).count();
+            for (index, slot) in slots.iter_mut().enumerate() {
+                let Some(value) = &slot.value else { continue };
+                let base = if movers > 1 { format!("{base}_{}", index + 1) } else { base.clone() };
+                let amounts = editor.copy_amounts(&value.amounts, &base)?;
+                slot.value = Some(RuleValue { amounts, record: None, ..value.clone() });
+            }
+            let top = &lookup.statements[drafts[own].statements[0]];
+            editor.add_to_filter(&lookup, &rule.between, &slots)?;
+            drafts.push(Draft {
+                slots,
+                statements: Vec::new(),
+                looks_past: true,
+                is_changed: true,
+            });
+            let lines = editor.write_rules(&lookup, &drafts, looks_past)?;
+            let indent = indent_at(code, top.start);
+            let mut text = String::new();
+            if let Some(example) = example {
+                text.push_str(&format!("{}\n{indent}", example_line(example)));
+            }
+            for line in lines {
+                text.push_str(&format!("{line}\n{indent}"));
+            }
+            if kept.len() < named.len() {
+                text.insert(text.len() - indent.len(), '\n');
+            }
+            let block = lookup.block.clone();
+            let at = match lookup.span {
+                // The comments above a loose rule stay with it.
+                None => {
+                    let line = loose_comment_start(code, top.start);
+                    let comment = &code[line..top.start];
+                    line + comment.len() - comment.trim_start().len()
+                }
+                Some((_, end)) => {
+                    // A rule’s example is the nearest one above it, so the
+                    // existing rule takes its own along.
+                    let old = example_span(code, lookup.body_start, top.start, end)
+                        .filter(|_| example.is_some());
+                    if let Some((from, to)) = old {
+                        text.push_str(&format!("{}\n{indent}", &code[from..to]));
+                        let is_own = from < top.start
+                            && !lookup
+                                .statements
+                                .iter()
+                                .any(|other| (from..top.start).contains(&other.start));
+                        if is_own {
+                            let (from, to) = whole_line(code, (from, to));
+                            editor.replacements.push((block.clone(), from, to, String::new()));
+                        }
+                    }
+                    top.start
+                }
+            };
+            editor.replacements.push((block, at, at, text));
+        }
         RuleEdit::SetValue { value, only_this_rule, .. } => {
             let slot = statement
                 .slots
                 .get(value.slot)
                 .filter(|slot| slot.marked)
                 .ok_or_else(|| invalid("This glyph does not move in the rule."))?;
-            let current = slot.value.clone().unwrap_or_else(|| RuleValue {
-                amounts: std::array::from_fn(|_| Amount::zero()),
-                record: None,
-            });
+            let current = slot.value.clone().unwrap_or_else(|| RuleValue::zero(false));
             let shared = !only_this_rule;
             let movers = statement.slots.iter().filter(|slot| slot.value.is_some()).count();
             let base = if movers > 1 { format!("{base}_{}", value.slot + 1) } else { base };
@@ -1964,64 +2508,41 @@ fn plan_loaded_edit(layer: &FontLayer, edit: &RuleEdit) -> CoreResult<EditPlan> 
                     .and_then(|name| Some((name, editor.font.record_spans.get(name)?.clone())));
                 match record {
                     Some((name, (block, start, end))) => {
-                        let value = value_code(&RuleValue { amounts, record: None });
+                        let value = value_code(&current.with_amounts(amounts));
                         editor
                             .replacements
                             .push((block, start, end, format!("valueRecordDef {value} {name};")));
                     }
                     None => {
-                        let (start, end) = slot.value_span;
-                        let mut text = value_code(&RuleValue { amounts, record: None });
-                        if start == end {
-                            text.insert(0, ' ');
+                        let text = value_code(&current.with_amounts(amounts));
+                        for (at, places) in &located[index].lines {
+                            let slot = &lookup.statements[*at].slots[places[value.slot]];
+                            let (start, end) = slot.value_span;
+                            let space = if start == end { " " } else { "" };
+                            editor.replacements.push((
+                                lookup.block.clone(),
+                                start,
+                                end,
+                                format!("{space}{text}"),
+                            ));
                         }
-                        editor.replacements.push((lookup.block.clone(), start, end, text));
                     }
                 }
             }
         }
         RuleEdit::SetSlots { slots, .. } => {
-            let (text, parsed) = editor.statement(slots, &statement.slots)?;
-            editor
-                .replacements
-                .push((lookup.block.clone(), statement.start, statement.end, text));
-            let others = lookup
-                .statements
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != located[index].statement)
-                .flat_map(|(_, other)| other.slots.iter());
-            match &rule.between {
-                BetweenMarks::Stop => {}
-                BetweenMarks::LookPast => {
-                    let flag = editor.look_past_flag(others.chain(parsed.iter()));
-                    editor.write_flag(&lookup, Some(flag))?;
-                }
-                BetweenMarks::Custom { glyphs, code } => {
-                    let missing: IndexSet<&str> = parsed
-                        .iter()
-                        .flat_map(|slot| slot.glyphs.iter())
-                        .filter(|name| editor.is_mark(name))
-                        .map(SmolStr::as_str)
-                        .filter(|name| !glyphs.iter().any(|g| g == name))
-                        .collect();
-                    if !missing.is_empty() {
-                        let list: Vec<&str> = missing.into_iter().collect();
-                        let known = code.trim_start_matches('[').trim_end_matches(']');
-                        let flag = format!(
-                            "lookupflag UseMarkFilteringSet [{known} {}];",
-                            list.join(" ")
-                        );
-                        editor.write_flag(&lookup, Some(flag))?;
-                    }
-                }
-            }
+            let (_, parsed) = editor.statement(slots, &statement.slots)?;
+            editor.add_to_filter(&lookup, &rule.between, &parsed)?;
+            drafts[own].slots = parsed;
+            drafts[own].is_changed = true;
+            editor.write_rules(&lookup, &drafts, looks_past)?;
         }
         RuleEdit::SetBetween { look_past_marks, .. } => {
-            let flag = look_past_marks.then(|| {
-                editor.look_past_flag(lookup.statements.iter().flat_map(|s| s.slots.iter()))
-            });
-            editor.write_flag(&lookup, flag)?;
+            if !look_past_marks {
+                editor.write_flag(&lookup, None)?;
+            }
+            drafts[own].looks_past = read_only.is_none();
+            editor.write_rules(&lookup, &drafts, *look_past_marks)?;
         }
         RuleEdit::SetExample { example, .. } => {
             let (from, to) = match lookup.span {
@@ -2049,35 +2570,44 @@ fn plan_loaded_edit(layer: &FontLayer, edit: &RuleEdit) -> CoreResult<EditPlan> 
         }
         RuleEdit::Delete { .. } => {
             remaining = None;
-            let rules_left = lookup.statements.iter().filter(|s| !s.ignore).count() - 1;
-            let span = match lookup.span {
-                Some(span) if rules_left == 0 => span,
-                _ => (statement.start, statement.end),
+            let lines: Vec<&ParsedStatement> = drafts[own]
+                .statements
+                .iter()
+                .map(|at| &lookup.statements[*at])
+                .collect();
+            let is_only = drafts.len() == 1;
+            let mut spans: Vec<(usize, usize)> = match lookup.span {
+                Some(span) if is_only => vec![whole_line(code, span)],
+                _ => lines.iter().map(|s| whole_line(code, (s.start, s.end))).collect(),
             };
-            let (mut start, end) = whole_line(code, span);
+            // The empty line that set the rule apart from the next one.
+            if let Some((_, end)) = spans.last_mut().filter(|_| !is_only) {
+                if code[*end..].starts_with('\n') {
+                    *end += 1;
+                }
+            }
             if lookup.span.is_none() {
-                if let Some((example, _)) = example_span(
-                    code,
-                    loose_comment_start(code, statement.start),
-                    statement.start,
-                    statement.start,
-                ) {
-                    start = start.min(whole_line(code, (example, example)).0);
+                let top = lines[0].start;
+                let comments = loose_comment_start(code, top);
+                if let Some((example, _)) = example_span(code, comments, top, top) {
+                    let start = &mut spans[0].0;
+                    *start = (*start).min(whole_line(code, (example, example)).0);
                 }
             }
             // Close the gap a whole lookup leaves behind.
-            if rules_left == 0 && code[..start].ends_with("\n\n") {
-                start -= 1;
+            if is_only && code[..spans[0].0].ends_with("\n\n") {
+                spans[0].0 -= 1;
             }
             let mut after = code.to_string();
-            after.replace_range(start..end, "");
-            editor.replacements.push((lookup.block.clone(), start, end, String::new()));
+            for (start, end) in spans.into_iter().rev() {
+                after.replace_range(start..end, "");
+                editor.replacements.push((lookup.block.clone(), start, end, String::new()));
+            }
             let gone: HashSet<usize> = shared_names(rule)
                 .iter()
                 .filter_map(|name| name.strip_prefix('$'))
                 .filter(|name| {
-                    let uses_here = shared_names(rule).len().max(1);
-                    number_uses(layer, name) <= uses_here
+                    number_uses(layer, name) <= uses_in(code, name)
                         && !tokenize(&after)
                             .iter()
                             .any(|t| after[t.start..t.end].trim_start_matches('$') == *name)
@@ -2088,6 +2618,10 @@ fn plan_loaded_edit(layer: &FontLayer, edit: &RuleEdit) -> CoreResult<EditPlan> 
                 })
                 .filter_map(|name| editor.names.iter().position(|n| n == name))
                 .collect();
+            drafts.remove(own);
+            if !drafts.is_empty() {
+                editor.write_rules(&lookup, &drafts, looks_past)?;
+            }
             if !gone.is_empty() {
                 let mut position = 0;
                 editor.names.retain(|_| {
@@ -2111,7 +2645,12 @@ fn plan_loaded_edit(layer: &FontLayer, edit: &RuleEdit) -> CoreResult<EditPlan> 
 
 fn slot_label(slot: &ParsedSlot) -> String {
     match &slot.class_name {
-        Some(name) => name.clone(),
+        // A class made from a kerning group goes by the group’s name.
+        Some(name) => ["kern_first_", "kern_second_"]
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .unwrap_or(name)
+            .to_string(),
         None => slot.glyphs.first().map(|name| name.to_string()).unwrap_or_default(),
     }
 }
@@ -2138,6 +2677,9 @@ fn plan_create(
 ) -> CoreResult<EditPlan> {
     let layer = editor.font.layer;
     let (_, mut parsed) = editor.statement(slots, &[])?;
+    for value in parsed.iter_mut().filter_map(|slot| slot.value.as_mut()) {
+        value.advance_only = kind == RuleKind::Kerning;
+    }
     let wanted = lookup.map(identifier).unwrap_or_else(|| default_lookup_name(&parsed));
     let mut taken = editor.font.lookup_names.clone();
     for (_, code) in blocks(layer) {
@@ -2150,40 +2692,34 @@ fn plan_create(
     }
     let name = unique(&wanted, |name| taken.contains(name));
     if let Some(edit) = value {
-        let slot = parsed
+        let current = parsed
             .get(edit.slot)
             .and_then(|slot| slot.value.clone())
             .ok_or_else(|| invalid("This glyph does not move in the rule."))?;
         let movers = parsed.iter().filter(|slot| slot.value.is_some()).count();
         let base = if movers > 1 { format!("{name}_{}", edit.slot + 1) } else { name.clone() };
-        let amounts = editor.edit_amounts(&slot.amounts, edit, &base, false)?;
-        parsed[edit.slot].value = Some(RuleValue { amounts, record: None });
-    }
-    let mut pattern = String::from("pos");
-    for slot in &parsed {
-        pattern.push(' ');
-        pattern.push_str(&slot.code);
-        if slot.marked {
-            pattern.push('\'');
-        }
-        if let Some(value) = &slot.value {
-            pattern.push(' ');
-            pattern.push_str(&value_code(value));
-        }
+        let amounts = editor.edit_amounts(&current.amounts, edit, &base, false)?;
+        parsed[edit.slot].value = Some(current.with_amounts(amounts));
     }
     let mut text = format!("lookup {name} {{\n");
     if let Some(example) = example {
         text.push_str(&format!("    {}\n", example_line(example)));
     }
+    let mut lines = vec![statement_code(&parsed)];
     if look_past_marks {
-        text.push_str(&format!("    {}\n", editor.look_past_flag(parsed.iter())));
+        let (flag, marks) = editor.look_past(parsed.iter());
+        text.push_str(&format!("    {flag}\n"));
+        if let Some(marks) = marks {
+            let (all, _) = rule_lines(&parsed, &marks);
+            lines = all.iter().map(|line| statement_code(&line.slots)).collect();
+        }
     }
-    text.push_str(&format!("    {pattern};\n}} {name};\n"));
+    for line in lines {
+        text.push_str(&format!("    {line}\n"));
+    }
+    text.push_str(&format!("}} {name};\n"));
 
-    let tag = match kind {
-        RuleKind::Marks => "mkmk",
-        RuleKind::Kerning => "kern",
-    };
+    let tag = kind.feature();
     let candidates: Vec<(usize, &str)> = layer
         .features()
         .features
@@ -2242,7 +2778,7 @@ fn plan_create(
         None => {
             let code = match kind {
                 RuleKind::Marks => format!("{AUTOMATIC_MARKER}\n\n{text}"),
-                RuleKind::Kerning => format!("{text}\n{AUTOMATIC_MARKER}\n"),
+                _ => format!("{text}\n{AUTOMATIC_MARKER}\n"),
             };
             editor.new_feature = Some((tag.to_string(), code));
             format!("f:{}", layer.features().features.len())
@@ -2254,12 +2790,11 @@ fn plan_create(
 /// The code a class made from a kerning group should have now; `None` when it
 /// was not made from one, or its group is gone.
 fn current_group_class(layer: &FontLayer, code: &str) -> Option<String> {
-    let header = code.lines().next()?.trim();
-    let (side, group) = header.strip_prefix(KERNING_GROUP_PREFIX)?.split_once(' ')?;
+    let KerningGroupRef { side, name } = group_of_class(code)?;
+    let group = name.as_str();
     let groups = match side {
-        "first" => layer.first_kern_groups(),
-        "second" => layer.second_kern_groups(),
-        _ => return None,
+        KerningSide::First => layer.first_kern_groups(),
+        KerningSide::Second => layer.second_kern_groups(),
     };
     // A renamed group keeps its glyphs, so its class finds it by them.
     let current = code.split_once('\n').map(|(_, list)| list.trim()).unwrap_or("");
@@ -2267,8 +2802,34 @@ fn current_group_class(layer: &FontLayer, code: &str) -> Option<String> {
         .get_key_value(group)
         .or_else(|| groups.iter().find(|(_, members)| join_names(members) == current))
         .filter(|(_, members)| !members.is_empty())?;
-    let header = format!("{KERNING_GROUP_PREFIX}{side} {group}");
+    let header = format!("{KERNING_GROUP_PREFIX}{} {group}", side.name());
     Some(kerning_class_code(&header, members))
+}
+
+/// The kerning group in the header of a class made from one.
+fn group_of_class(code: &str) -> Option<KerningGroupRef> {
+    let header = code.lines().next()?.trim();
+    let (side, name) = header.strip_prefix(KERNING_GROUP_PREFIX)?.split_once(' ')?;
+    let side = match side {
+        "first" => KerningSide::First,
+        "second" => KerningSide::Second,
+        _ => return None,
+    };
+    Some(KerningGroupRef { side, name: name.to_string() })
+}
+
+/// Every class made from a kerning group, with its group.
+fn kerning_group_classes(layer: &FontLayer) -> IndexMap<String, KerningGroupRef> {
+    let features = layer.features();
+    let own = features.classes.iter().map(|(name, entry)| (name.to_string(), &entry.code[..]));
+    let in_prefixes = features.prefixes.values().flat_map(|entry| {
+        group_classes_in(&entry.code)
+            .into_iter()
+            .map(|(name, start, end)| (name.to_string(), &entry.code[start..end]))
+    });
+    own.chain(in_prefixes)
+        .filter_map(|(name, code)| Some((name, group_of_class(code)?)))
+        .collect()
 }
 
 /// Classes made from kerning groups that stand in prefix code, as in UFO
@@ -2826,6 +3387,14 @@ mod tests {
         SlotSpec { code: code.into(), kerning_group: None, moves, from: None }
     }
 
+    fn named(glyphs: &[&str]) -> Vec<OverrideSlot> {
+        glyphs
+            .iter()
+            .enumerate()
+            .map(|(index, glyph)| OverrideSlot { glyph: SmolStr::new(glyph), from: Some(index) })
+            .collect()
+    }
+
     fn apply(layer: &mut FontLayer, edit: RuleEdit) -> EditPlan {
         let plan = plan_edit(layer, &edit).expect("edit plans");
         apply_plan(layer, &plan).expect("plan applies");
@@ -2986,6 +3555,46 @@ mod tests {
     }
 
     #[test]
+    fn kerning_and_a_move_of_one_letter_stay_apart_at_zero() {
+        let mut layer = fustat();
+        let create = |kind| RuleEdit::Create {
+            kind,
+            lookup: None,
+            slots: vec![spec("L", false), spec("quotesingle", true), spec("A", false)],
+            look_past_marks: true,
+            example: None,
+            value: None,
+        };
+        let value_of = |layer: &FontLayer, id: &str| {
+            let rules = list_rules(layer).rules;
+            let rule = rules.into_iter().find(|rule| rule.id == id).unwrap();
+            assert_eq!(rule.feature_tag, "kern");
+            rule.slots[1].value.clone().unwrap()
+        };
+        apply(&mut layer, create(RuleKind::Kerning));
+        apply(&mut layer, create(RuleKind::Placement));
+        let code = feature_code(&layer, "kern");
+        assert!(code.contains("pos L quotesingle' 0 A;"), "{code}");
+        assert!(code.contains("pos L quotesingle' <0 0 0 0> A;"), "{code}");
+        assert!(code.rfind("quotesingle'").unwrap() < code.find(AUTOMATIC_MARKER).unwrap());
+        let ids: Vec<String> = list_rules(&layer)
+            .rules
+            .into_iter()
+            .filter(|rule| rule.feature_tag == "kern")
+            .map(|rule| rule.id)
+            .collect();
+        assert!(value_of(&layer, &ids[0]).advance_only);
+        assert!(!value_of(&layer, &ids[1]).advance_only);
+
+        let kerned = RuleValue { amounts: std::array::from_fn(|i| Amount::Literal {
+            value: if i == 0 || i == 2 { -40.0 } else { 0.0 },
+        }), record: None, advance_only: false };
+        let zero = || std::array::from_fn(|_| Amount::zero());
+        assert_eq!(value_code(&kerned.with_amounts(zero())), "0");
+        assert_eq!(value_code(&RuleValue::zero(false).with_amounts(zero())), "<0 0 0 0>");
+    }
+
+    #[test]
     fn kerning_rule_goes_before_the_automatic_code_and_shares_one_number() {
         let mut layer = fustat();
         let station_id = station(&layer, 2);
@@ -3033,6 +3642,11 @@ mod tests {
         };
         let plan = apply(&mut layer, edit);
         assert_eq!(plan.classes.len(), 1);
+        let class = plan.classes.keys().next().unwrap();
+        let listed = list_rules(&layer);
+        assert_eq!(listed.kerning_groups[class.as_str()].side, KerningSide::First);
+        assert_eq!(listed.kerning_groups[class.as_str()].name, name);
+        assert!(!plan.rule_id.as_deref().unwrap().contains("kern_first"));
         assert_eq!(plan_kerning_group_classes(&layer), EditPlan::default());
         layer.first_kern_groups_mut()[name.as_str()] = members[..1].to_vec();
         let synced = plan_kerning_group_classes(&layer);
@@ -3109,7 +3723,9 @@ mod tests {
         assert_eq!(code.matches("feature kern").count(), 1);
         assert!(code.find("lookup two").unwrap() < code.rfind(AUTOMATIC_MARKER).unwrap());
         let id = second.rule_id.unwrap();
-        assert!(list_rules(&layer).rules.iter().any(|rule| rule.id == id));
+        let listed = list_rules(&layer);
+        assert!(listed.rules.iter().any(|rule| rule.id == id));
+        assert!(listed.kerning_groups.values().any(|group| group.name == name));
 
         // The class still follows its group.
         layer.second_kern_groups_mut()[name.as_str()] = members[..1].to_vec();
@@ -3199,6 +3815,306 @@ mod tests {
         ] {
             assert!(plan_edit(&layer, &create(slots)).is_err());
         }
+    }
+
+    #[test]
+    fn a_rule_for_glyphs_another_rule_covers_goes_ahead_of_it() {
+        let mut layer = fustat();
+        let edit = low_join(&layer);
+        let wide = apply(&mut layer, edit).rule_id.unwrap();
+        let over = |glyphs: [&str; 3], text: Option<&str>| RuleEdit::CreateOverride {
+            rule_id: wide.clone(),
+            slots: named(&glyphs),
+            example: text.map(|text| RuleExample { text: text.into(), features: vec![] }),
+        };
+        let dot = list_rules(&layer).rules.iter().find(|r| r.id == wide).unwrap().slots[1].glyphs[0].clone();
+        assert!(plan_edit(&layer, &over(["behDotless-ar.init", &dot, "alef-ar.fina"], None)).is_err());
+        let id = apply(&mut layer, over(["behDotless-ar.init", &dot, "reh-ar.fina"], Some("بر")))
+            .rule_id
+            .unwrap();
+        let code = feature_code(&layer, "mkmk").to_string();
+        let text = format!("lookup low_join {{\n    lookupflag UseMarkFilteringSet @behdotbelow;\n    # Example: بر\n    pos behDotless-ar.init {dot}' <${}_x 0 0 0> reh-ar.fina;\n    # Example: بد\n    pos behDotless-ar.init @behdotbelow' <$low_join_x 0 0 0> [dal-ar.fina reh-ar.fina];\n}} low_join;\n",
+            identifier(&format!("{dot}_before_reh-ar.fina")));
+        assert!(code.contains(&text), "{code}");
+
+        let list = list_rules(&layer);
+        let at = list.rules.iter().position(|rule| rule.id == id).unwrap();
+        let (new, old) = (&list.rules[at], &list.rules[at + 1]);
+        assert!(new.shared_with.is_empty() && old.shared_with.is_empty());
+        assert!(matches!(new.between, BetweenMarks::LookPast));
+        assert_eq!(new.example.as_ref().unwrap().text, "بر");
+        assert_eq!(old.example.as_ref().unwrap().text, "بد");
+        let values = |rule: &PositioningRule| match &rule.slots[1].value.as_ref().unwrap().amounts[0] {
+            Amount::Number { name } => list.numbers[name.as_str()].values().copied().collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(values(new), values(old));
+        let run = vec!["behDotless-ar.init".into(), SmolStr::new(&dot), "reh-ar.fina".into()];
+        let hits = match_rules(&layer, &[run]);
+        assert!(hits.iter().any(|hit| hit.rule_id == new.id));
+        assert!(!hits.iter().any(|hit| hit.rule_id == old.id));
+
+        #[cfg(all(feature = "compiler", feature = "shaping"))]
+        {
+            use crate::shaping::shape_ttf_bytes;
+            let shape = |layer: &FontLayer, text: &str| -> Vec<i32> {
+                shape_ttf_bytes(&compile(layer), text, &[("wght", 200.0)], &[])
+                    .unwrap()
+                    .iter()
+                    .map(|glyph| glyph.x_offset)
+                    .collect()
+            };
+            let before = (shape(&layer, "بر"), shape(&layer, "بد"));
+            let value = ValueEdit {
+                slot: 1,
+                station_id: station(&layer, 0),
+                amounts: [Some(-70.0), None, None, None],
+            };
+            apply(&mut layer, RuleEdit::SetValue { rule_id: id.clone(), value, only_this_rule: false });
+            let after = (shape(&layer, "بر"), shape(&layer, "بد"));
+            let moved: Vec<i32> =
+                after.0.iter().zip(&before.0).map(|(a, b)| a - b).filter(|d| *d != 0).collect();
+            // In place of the wide rule’s −30, not on top of it.
+            assert_eq!(moved, [-40]);
+            assert_eq!(after.1, before.1);
+        }
+
+        apply(&mut layer, RuleEdit::Delete { rule_id: id });
+        let code = feature_code(&layer, "mkmk");
+        assert!(!code.contains("before_reh"), "{code}");
+        assert!(code.contains("# Example: بد\n    pos behDotless-ar.init @behdotbelow'"), "{code}");
+    }
+
+    /// `kasra` on an alef that follows a reh, 80 down at the first station.
+    fn low_kasra(layer: &FontLayer, before: &[&str]) -> RuleEdit {
+        let mut slots: Vec<SlotSpec> = before.iter().map(|name| spec(name, false)).collect();
+        slots.extend([spec("alef-ar.short", false), spec("kasra-ar", true)]);
+        RuleEdit::Create {
+            kind: RuleKind::Marks,
+            lookup: Some("low_kasra".into()),
+            value: Some(ValueEdit {
+                slot: slots.len() - 1,
+                station_id: station(layer, 0),
+                amounts: [None, Some(-80.0), None, None],
+            }),
+            slots,
+            look_past_marks: true,
+            example: None,
+        }
+    }
+
+    fn lines_of(layer: &FontLayer, lookup: &str) -> Vec<String> {
+        let code = feature_code(layer, "mkmk");
+        let start = code.find(&format!("lookup {lookup} {{")).unwrap();
+        let end = start + code[start..].find('}').unwrap();
+        code[start..end].lines().map(str::trim).filter(|l| l.starts_with("pos")).map(String::from).collect()
+    }
+
+    fn rule(layer: &FontLayer, id: &str) -> PositioningRule {
+        list_rules(layer).rules.into_iter().find(|rule| rule.id == id).unwrap()
+    }
+
+    fn hits(layer: &FontLayer, run: &[&str]) -> Vec<(String, Vec<usize>)> {
+        match_rules(layer, &[run.iter().map(SmolStr::new).collect()])
+            .into_iter()
+            .map(|hit| (hit.rule_id, hit.glyphs))
+            .collect()
+    }
+
+    #[test]
+    fn a_rule_looks_past_the_mark_it_moves_on_another_letter() {
+        let mut layer = fustat();
+        let names = number_names(&layer);
+        let edit = low_kasra(&layer, &["reh-ar.fina"]);
+        let id = apply(&mut layer, edit).rule_id.unwrap();
+        let both = [
+            "pos reh-ar.fina alef-ar.short kasra-ar' <0 $low_kasra_y 0 0>;",
+            "pos reh-ar.fina kasra-ar alef-ar.short kasra-ar' <0 $low_kasra_y 0 0>;",
+        ];
+        assert_eq!(lines_of(&layer, "low_kasra"), both);
+
+        // One rule, and the same slots whichever line applies.
+        let list = list_rules(&layer);
+        assert_eq!(list.rules.iter().filter(|r| r.lookup == "low_kasra").count(), 1);
+        assert_eq!(rule(&layer, &id).slots.len(), 3);
+        assert!(rule(&layer, &id).unignored.is_none());
+        let plain = ["reh-ar.fina", "alef-ar.short", "kasra-ar"];
+        let vowelled = ["reh-ar.fina", "kasra-ar", "alef-ar.short", "kasra-ar"];
+        assert_eq!(hits(&layer, &plain), [(id.clone(), vec![0, 1, 2])]);
+        assert_eq!(hits(&layer, &vowelled), [(id.clone(), vec![0, 2, 3])]);
+
+        #[cfg(all(feature = "compiler", feature = "shaping"))]
+        {
+            use crate::shaping::shape_ttf_bytes;
+            let light = [("wght", 200.0)];
+            let offsets = |font: &[u8], text: &str| -> Vec<i32> {
+                let glyphs = shape_ttf_bytes(font, text, &light, &[]).unwrap();
+                glyphs.iter().map(|glyph| glyph.y_offset).collect()
+            };
+            let (before, after) = (compile(&fustat()), compile(&layer));
+            for text in ["مراِ", "مرِاِ", "مرَّاِ", "مرِّاِ"] {
+                let moved: Vec<i32> = offsets(&after, text)
+                    .iter()
+                    .zip(offsets(&before, text))
+                    .map(|(a, b)| a - b)
+                    .collect();
+                // Right to left: the alef’s kasra comes out first.
+                assert_eq!((moved[0], &moved[1..]), (-80, &vec![0; moved.len() - 1][..]), "{text}");
+            }
+        }
+
+        // An amount given to a rule of zeros, and other slots, reach all lines.
+        let value = ValueEdit {
+            slot: 2,
+            station_id: station(&layer, 0),
+            amounts: [Some(15.0), None, None, None],
+        };
+        apply(&mut layer, RuleEdit::SetValue { rule_id: id.clone(), value, only_this_rule: false });
+        assert!(lines_of(&layer, "low_kasra").iter().all(|l| l.ends_with("<$low_kasra_x $low_kasra_y 0 0>;")));
+        let keep = |from, moves| SlotSpec { from: Some(from), ..spec("", moves) };
+        let slots = vec![spec("reh-ar.fina dal-ar.fina", false), keep(1, false), keep(2, true)];
+        apply(&mut layer, RuleEdit::SetSlots { rule_id: id.clone(), slots });
+        let lines = lines_of(&layer, "low_kasra");
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.starts_with("pos [reh-ar.fina dal-ar.fina] ")), "{lines:?}");
+
+        // Any mark stops it, then none does again.
+        apply(&mut layer, RuleEdit::SetBetween { rule_id: id.clone(), look_past_marks: false });
+        assert_eq!(lines_of(&layer, "low_kasra").len(), 1);
+        assert!(matches!(rule(&layer, &id).between, BetweenMarks::Stop));
+        apply(&mut layer, RuleEdit::SetBetween { rule_id: id.clone(), look_past_marks: true });
+        assert_eq!(lines_of(&layer, "low_kasra"), lines);
+
+        apply(&mut layer, RuleEdit::Delete { rule_id: id });
+        assert!(!feature_code(&layer, "mkmk").contains("low_kasra"));
+        assert_eq!(number_names(&layer), names);
+    }
+
+    #[test]
+    fn a_mark_looked_past_can_become_part_of_an_overriding_rule() {
+        let mut layer = fustat();
+        let edit = low_kasra(&layer, &["reh-ar.fina"]);
+        let wide = apply(&mut layer, edit).rule_id.unwrap();
+        let with = |mark: &str| RuleEdit::CreateOverride {
+            rule_id: wide.clone(),
+            slots: [("reh-ar.fina", Some(0)), (mark, None), ("alef-ar.short", Some(1)), ("kasra-ar", Some(2))]
+                .into_iter()
+                .map(|(glyph, from)| OverrideSlot { glyph: glyph.into(), from })
+                .collect(),
+            example: None,
+        };
+        assert!(plan_edit(&layer, &with("alef-ar.short")).is_err());
+        let vowelled = ["reh-ar.fina", "kasra-ar", "alef-ar.short", "kasra-ar"];
+        let mut other = layer.clone();
+
+        let id = apply(&mut layer, with("kasra-ar")).rule_id.unwrap();
+        let list = list_rules(&layer);
+        let rules: Vec<_> = list.rules.iter().filter(|r| r.lookup == "low_kasra").collect();
+        assert_eq!(rules.iter().map(|r| r.slots.len()).collect::<Vec<_>>(), [4, 3]);
+        assert!(rules.iter().all(|r| r.unignored.is_none()));
+        assert_eq!(hits(&layer, &vowelled), [(id, vec![0, 1, 2, 3])]);
+
+        // A mark that was filtered out so far: the filter lets it through, and
+        // the wide rule still looks past it, alone or beside a kasra.
+        let id = apply(&mut other, with("shadda-ar")).rule_id.unwrap();
+        let wide = id.replace(":0", ":1");
+        assert!(rule(&other, &wide).unignored.is_none(), "{}", feature_code(&other, "mkmk"));
+        assert_eq!(rule(&other, &wide).slots.len(), 3);
+        assert_eq!(hits(&other, &vowelled), [(wide.clone(), vec![0, 2, 3])]);
+        let shadda = ["reh-ar.fina", "shadda-ar", "alef-ar.short", "kasra-ar"];
+        assert_eq!(hits(&other, &shadda), [(id.clone(), vec![0, 1, 2, 3])]);
+        let both = ["reh-ar.fina", "shadda-ar", "kasra-ar", "alef-ar.short", "kasra-ar"];
+        assert_eq!(hits(&other, &both), [(id.clone(), vec![0, 1, 3, 4])]);
+        let turned = ["reh-ar.fina", "kasra-ar", "shadda-ar", "alef-ar.short", "kasra-ar"];
+        assert_eq!(hits(&other, &turned).len(), 1);
+        let own = ["reh-ar.fina", "alef-ar.short", "shadda-ar", "kasra-ar"];
+        assert_eq!(hits(&other, &own), [(wide, vec![0, 1, 3])]);
+
+        // Without it, the filter and the lines are as they were.
+        let before = lines_of(&layer, "low_kasra").split_off(1);
+        apply(&mut other, RuleEdit::Delete { rule_id: id });
+        assert_eq!(lines_of(&other, "low_kasra"), before);
+    }
+
+    #[test]
+    fn a_rule_for_a_mark_looked_past_stays_apart_with_the_same_amounts() {
+        let mut layer = fustat();
+        let RuleEdit::Create { kind, lookup, slots, .. } = low_kasra(&layer, &["reh-ar.fina"]) else {
+            unreachable!()
+        };
+        let edit =
+            RuleEdit::Create { kind, lookup, value: None, slots, look_past_marks: true, example: None };
+        let wide = apply(&mut layer, edit).rule_id.unwrap();
+        let before = feature_code(&layer, "mkmk").to_string();
+        let edit = RuleEdit::CreateOverride {
+            rule_id: wide,
+            slots: [("reh-ar.fina", Some(0)), ("kasra-ar", None), ("alef-ar.short", Some(1)), ("kasra-ar", Some(2))]
+                .into_iter()
+                .map(|(glyph, from)| OverrideSlot { glyph: glyph.into(), from })
+                .collect(),
+            example: None,
+        };
+        let id = apply(&mut layer, edit).rule_id.unwrap();
+        assert!(lines_of(&layer, "low_kasra").iter().all(|line| line.ends_with("<0 0 0 0>;")));
+        assert_eq!(rule(&layer, &id).slots.len(), 4);
+        assert_eq!(rule(&layer, &id.replace(":0", ":1")).slots.len(), 3);
+        let vowelled = ["reh-ar.fina", "kasra-ar", "alef-ar.short", "kasra-ar"];
+        assert_eq!(hits(&layer, &vowelled), [(id.clone(), vec![0, 1, 2, 3])]);
+        apply(&mut layer, RuleEdit::Delete { rule_id: id });
+        assert_eq!(feature_code(&layer, "mkmk"), before);
+    }
+
+    #[test]
+    fn lines_are_limited_and_single_ones_from_the_font_are_kept() {
+        let mut layer = fustat();
+        let edit = low_kasra(&layer, &["behDotless-ar.init", "behDotless-ar.medi", "behDotless-ar.medi", "reh-ar.fina"]);
+        let id = apply(&mut layer, edit).rule_id.unwrap();
+        assert_eq!(lines_of(&layer, "low_kasra").len(), 8);
+        let rule_now = rule(&layer, &id);
+        assert!(rule_now.unignored.unwrap().is_limited);
+        assert_eq!(rule_now.slots.len(), 6);
+
+        // One line written by hand stays one line until the user asks for more.
+        let mut layer = fustat();
+        let mkmk = layer.features().features.iter().position(|(tag, _)| tag == "mkmk");
+        let line = "pos reh-ar.fina alef-ar.short kasra-ar' <0 -9 0 0>;";
+        let mut plan = EditPlan::default();
+        plan.features.push(FeatureCodeEdit {
+            index: mkmk.unwrap_or(layer.features().features.len()),
+            tag: "mkmk".into(),
+            code: format!("lookup own {{\n    lookupflag UseMarkFilteringSet [kasra-ar];\n    {line}\n}} own;\n"),
+            insert: mkmk.is_none(),
+        });
+        apply_plan(&mut layer, &plan).unwrap();
+        let id = list_rules(&layer).rules.into_iter().find(|r| r.lookup == "own").unwrap().id;
+        assert!(rule(&layer, &id).unignored.is_some_and(|marks| !marks.is_limited));
+        let keep = |from, moves| SlotSpec { from: Some(from), ..spec("", moves) };
+        let slots = vec![spec("dal-ar.fina", false), keep(1, false), keep(2, true)];
+        apply(&mut layer, RuleEdit::SetSlots { rule_id: id.clone(), slots });
+        assert_eq!(lines_of(&layer, "own").len(), 1);
+        apply(&mut layer, RuleEdit::SetBetween { rule_id: id.clone(), look_past_marks: true });
+        assert_eq!(lines_of(&layer, "own").len(), 2);
+        assert!(rule(&layer, &id).unignored.is_none());
+    }
+
+    #[test]
+    fn a_loose_rule_keeps_its_comments_when_another_goes_ahead_of_it() {
+        let mut layer = fustat();
+        let own = "# Example: AVA\npos @Uppercase V' -20 A;\n";
+        let kern = layer.features().features.iter().position(|(tag, _)| tag == "kern");
+        let mut plan = EditPlan::default();
+        plan.features.push(FeatureCodeEdit {
+            index: kern.unwrap_or(layer.features().features.len()),
+            tag: "kern".into(),
+            code: own.into(),
+            insert: kern.is_none(),
+        });
+        apply_plan(&mut layer, &plan).unwrap();
+        let wide = list_rules(&layer).rules.into_iter().find(|r| r.feature_tag == "kern").unwrap();
+        let slots = named(&["L", "V", "A"]);
+        let example = Some(RuleExample { text: "LVA".into(), features: vec![] });
+        apply(&mut layer, RuleEdit::CreateOverride { rule_id: wide.id, slots, example });
+        assert_eq!(feature_code(&layer, "kern"), format!("# Example: LVA\npos L V' -20 A;\n{own}"));
     }
 
     #[cfg(all(feature = "compiler", feature = "shaping"))]

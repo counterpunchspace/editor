@@ -47,6 +47,7 @@
     --autorun-active-text: #1a1a1a;
     --accent-red: #ff3300;
     --accent-magenta: #ff00ff;
+    --accent-magenta-dark: #b800b8;
     --accent-green: #00ff00;
     --accent-yellow: #ffff00;
     --accent-blue: #0066ff;
@@ -151,6 +152,7 @@
     --autorun-active-text: #004d00;
     --accent-red: #cc2600;
     --accent-magenta: #b000b0;
+    --accent-magenta-dark: #580058;
     --accent-green: #009000;
     --accent-yellow: #a0a000;
     --accent-blue: #0052cc;
