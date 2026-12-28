@@ -182,7 +182,15 @@ import 'tippy.js/dist/tippy.css';
 import { getTheme } from './tippy-utils';
 
 /** Files written for a folder source, by path relative to its folder. */
-type FolderSourceEntries = { files: Record<string, string>; removed: string[] };
+type FolderSourceEntries = {
+    files: Record<string, string>;
+    removed: string[];
+    /**
+     * Files a full save leaves as they are: the glyphs that only a UFO's
+     * extra layers have, which the font doesn't hold.
+     */
+    kept?: string[];
+};
 
 const FOLDER_WRITE_CONCURRENCY = 8;
 
@@ -1315,8 +1323,11 @@ export class OpenedFont {
                     this.glyphsSaveVersion
                 )) as FolderSourceEntries;
             }
-            const written = new Set(Object.keys(entries.files));
-            stale = state.managedPaths().filter((path) => !written.has(path));
+            const current = new Set([
+                ...Object.keys(entries.files),
+                ...(entries.kept ?? [])
+            ]);
+            stale = state.managedPaths().filter((path) => !current.has(path));
         }
         if (useCachedLocalSparse) this.assertStillCurrent();
         // A designspace may have gained or lost UFOs; their files belong to

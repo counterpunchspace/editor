@@ -246,6 +246,68 @@ describe('saving folder sources file by file', () => {
         await font.save();
         expect(deletions).toEqual([]);
     });
+
+    test('a glyph only a UFO’s extra layer has survives a full save', async () => {
+        const name = 'YanoneKaffeesatz-Bold.ufo';
+        const root = `/fonts/${name}`;
+        const tree = loadExampleTree(name, root);
+        const layer = `${root}/glyphs.B_old A_ug 15 16, 16_35`;
+        const text = (file) => new TextDecoder().decode(tree.get(file));
+        const glif =
+            '<?xml version="1.0" encoding="UTF-8"?>\n' +
+            '<glyph name="only.here" format="2"><advance width="321"/></glyph>\n';
+        tree.set(`${layer}/sketch.glif`, new TextEncoder().encode(glif));
+        tree.set(
+            `${layer}/contents.plist`,
+            new TextEncoder().encode(
+                text(`${layer}/contents.plist`).replace(
+                    '</dict>',
+                    '<key>only.here</key><string>sketch.glif</string></dict>'
+                )
+            )
+        );
+        const { font, deletions } = await openFolderFiles(
+            name,
+            'ufo',
+            root,
+            tree
+        );
+        font.folderSaveTracker.requireFullSave();
+        font.hasUnsavedChanges = true;
+        await font.save();
+        expect(deletions).toEqual([]);
+        expect(text(`${layer}/sketch.glif`)).toBe(glif);
+        expect(text(`${layer}/contents.plist`)).toContain('sketch.glif');
+    });
+
+    test('an edited UFO glyph keeps its note, point names and binary lib', async () => {
+        const name = 'YanoneKaffeesatz-Bold.ufo';
+        const root = `/fonts/${name}`;
+        const tree = loadExampleTree(name, root);
+        const file = `${root}/glyphs/A_.glif`;
+        const kept = ['Check the apex', 'name="hr00"', '<data>', 'AAEC/w=='];
+        tree.set(
+            file,
+            new TextEncoder().encode(
+                new TextDecoder()
+                    .decode(tree.get(file))
+                    .replace('<point ', '<point name="hr00" ')
+                    .replace(/<lib>[^]*<\/lib>/, '')
+                    .replace(
+                        '</glyph>',
+                        '<note>Check the apex</note><lib><dict>' +
+                            '<key>com.example.hints</key>' +
+                            '<data>AAEC/w==</data></dict></lib></glyph>'
+                    )
+            )
+        );
+        const { font, writes } = await openFolderFiles(name, 'ufo', root, tree);
+        editWidth(font, 'A', 10);
+        await font.save();
+        expect(writes).toEqual([file]);
+        const saved = new TextDecoder().decode(tree.get(file));
+        for (const text of kept) expect(saved).toContain(text);
+    });
 });
 
 describe('folder sources too long for one string', () => {
