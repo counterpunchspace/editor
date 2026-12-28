@@ -3604,8 +3604,9 @@ pub fn store_font(babelfont_json: &str) -> Result<(), JsValue> {
     clear_caches_before_store_font();
     let _parse_span = PerfSpan::start("store_font.parse_json");
     if !babelfont_json.contains("\"offset\"") {
-        let mut de = serde_json::Deserializer::from_str(babelfont_json);
-        if let Ok(font) = serde_path_to_error::deserialize::<_, babelfont::Font>(&mut de) {
+        // Plain, without the failing path: the fallback below reports that. The
+        // path-tracking reader is a second copy of the whole font reader.
+        if let Ok(font) = serde_json::from_str::<babelfont::Font>(babelfont_json) {
             drop(_parse_span);
             finish_store_font(font);
             return Ok(());

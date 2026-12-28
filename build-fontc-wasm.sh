@@ -116,7 +116,17 @@ fi
 # Build shared-memory WASM so main thread (model + harfrust) and fontc-worker
 # share a single WebAssembly.Memory (SharedArrayBuffer) with zero font copies.
 echo "⚙️  Cargo profile: $CARGO_PROFILE (wasm-opt: $([ "$SKIP_WASM_OPT" = "1" ] && echo "skipped" || echo "enabled"))"
-RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals" \
+# Panic messages name source files. Shorten those paths: they take space, and
+# they would tell the world the builder's home folder.
+SYSROOT="$(rustup run nightly rustc --print sysroot)"
+CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+REMAP="--remap-path-prefix=$HOME=~ --remap-path-prefix=$WORKSPACE_DIR=ws"
+for dir in "$CARGO_DIR"/registry/src/*/; do
+    [ -d "$dir" ] && REMAP+=" --remap-path-prefix=${dir%/}=crates"
+done
+REMAP+=" --remap-path-prefix=$CARGO_DIR/git/checkouts=git"
+REMAP+=" --remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=rust"
+RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals $REMAP" \
     rustup run nightly cargo rustc --profile "$CARGO_PROFILE" --lib --target wasm32-unknown-unknown \
     -Z build-std=panic_abort,std -- \
     -C link-arg=--shared-memory \
