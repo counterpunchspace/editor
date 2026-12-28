@@ -4,6 +4,7 @@
 // Implements editing-font compilation architecture:
 // "editing" font: Recompiled on demand with subset of glyphs for display in canvas
 
+import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/interactive-edit-state';
 import APP_SETTINGS from './settings';
 import { ensureRustKernelReady } from './rust-kernel';
 import * as Y from './rust-yrs';
@@ -3177,6 +3178,18 @@ class FontManager {
         if (kept && diskHash) font.sourceFileHash = diskHash;
     }
     /**
+     * Whether an edit is open or still on its way into the font: a drag or
+     * held arrow key shows on the canvas before its transaction begins.
+     */
+    private isEditInProgress(): boolean {
+        return (
+            Boolean(window.patchSyncEngine?.txDepth) ||
+            isOutlineEditorInteractiveEditActive(
+                window.glyphCanvas?.outlineEditor
+            )
+        );
+    }
+    /**
      * Handle `paths` again once no edit is open: their reload met an edit, and
      * the font now may have unsaved changes to ask about.
      */
@@ -3192,7 +3205,7 @@ class FontManager {
                 ...this._externalReloadState,
                 retryTimer: null
             };
-            if (!isSupersededSession() && window.patchSyncEngine?.txDepth) {
+            if (!isSupersededSession() && this.isEditInProgress()) {
                 this.retryExternalSourceChanges([], isSupersededSession);
                 return;
             }
@@ -3451,7 +3464,7 @@ class FontManager {
         if (isSupersededSession()) return true;
         const wasClean = !font.hasUnsavedChanges;
         const result =
-            font.changeVersion === changeVersion
+            font.changeVersion === changeVersion && !this.isEditInProgress()
                 ? bridge.applyExternalGlyphReload(
                       canonicalizeImportedGlyphs(
                           glyphs,
@@ -3527,7 +3540,10 @@ class FontManager {
             );
             if (isSupersededSession()) return false;
             // An edit made while the source was read must not be replaced.
-            if (previousOpenedFont.changeVersion !== changeVersion)
+            if (
+                previousOpenedFont.changeVersion !== changeVersion ||
+                this.isEditInProgress()
+            )
                 return false;
             const canonicalImport = canonicalizeImportedFontJson(babelfontJson);
             this.recordFullFontCrossing();

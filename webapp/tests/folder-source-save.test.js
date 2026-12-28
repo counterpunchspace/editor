@@ -1185,6 +1185,61 @@ describe('saves that meet other changes', () => {
             expect(upm()).toBe(2000);
         });
 
+        test('PM-30: waits for a drag that has no transaction yet', async () => {
+            const { file } = await openChangedFile();
+            const read = jest.spyOn(fontManager, 'loadBabelfontJsonFromSource');
+            const { glyphCanvas } = window;
+            const outlineEditor = { draggingSomething: true };
+            window.glyphCanvas = { ...glyphCanvas, outlineEditor };
+            try {
+                await fontManager.handleExternalSourceChanges([file]);
+                await new Promise((resolve) => setTimeout(resolve, 700));
+                expect(upm()).toBe(1000);
+                expect(read).toHaveBeenCalledTimes(1);
+
+                outlineEditor.draggingSomething = false;
+                await until(() => upm() === 2000);
+                expect(upm()).toBe(2000);
+            } finally {
+                window.glyphCanvas = glyphCanvas;
+            }
+        });
+
+        test('PM-30: a changed glyph file waits for a drag, too', async () => {
+            const { font, files, root } = await openFolderSource(
+                'YanoneKaffeesatz-Bold.ufo',
+                'ufo'
+            );
+            const bridge = new ChangeBridge('drag-meets-glif');
+            bridge.initFromJson(font.babelfontData);
+            font.babelfontData = bridge.getDocView();
+            window.patchSyncEngine = bridge;
+            const file = `${root}/glyphs/A_.glif`;
+            files.set(
+                file,
+                new TextEncoder().encode(
+                    new TextDecoder()
+                        .decode(files.get(file))
+                        .replace('width="437"', 'width="555"')
+                )
+            );
+            const width = () =>
+                bridge.getDocView().glyphs.find((glyph) => glyph.name === 'A')
+                    .layers[0].width;
+            const { glyphCanvas } = window;
+            const outlineEditor = { draggingSomething: true };
+            window.glyphCanvas = { ...glyphCanvas, outlineEditor };
+            try {
+                await fontManager.handleExternalSourceChanges([file]);
+                expect(width()).toBe(437);
+                outlineEditor.draggingSomething = false;
+                await until(() => width() === 555);
+                expect(width()).toBe(555);
+            } finally {
+                window.glyphCanvas = glyphCanvas;
+            }
+        });
+
         test.each([
             ['keeps the edit', false],
             ['takes the disk version', true]
