@@ -87,5 +87,172 @@
       "*/Linefont*"
     ],
     "reason": "the names inside the .glif files don't match contents.plist, which counts"
+  },
+  {
+    "difference": "changed /.appVersion",
+    "new": [
+      "3168"
+    ],
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "Glyphs builds before 3168 change “Axis Mappings” when they read a file"
+  },
+  {
+    "difference": "gone /instances/[]/axesValues/[]",
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "the axis values of a variable font export mean nothing"
+  },
+  {
+    "difference": "gone */layers/[]/partSelection{}",
+    "old": [
+      ""
+    ],
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "nothing in it"
+  },
+  {
+    "difference": "gone /kerningLTR{}",
+    "old": [
+      ""
+    ],
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "nothing in it"
+  },
+  {
+    "difference": "gone */userData{}",
+    "old": [
+      ""
+    ],
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "nothing in it"
+  },
+  {
+    "difference": "gone /features[]",
+    "old": [
+      ""
+    ],
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "nothing in it"
+  },
+  {
+    "difference": "gone */layers/[]/vertWidth",
+    "sources": [
+      "*/42dotsans/*",
+      "*/astasans/*",
+      "*/diphylleia/*",
+      "*/orbit/*"
+    ],
+    "old": [
+      "1193",
+      "1000"
+    ],
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "the default: ascender less descender"
+  },
+  {
+    "difference": "gone fontinfo/version*",
+    "old": [
+      "0"
+    ],
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "the default, written out"
+  },
+  {
+    "difference": "gone */layers/[]/anchors/[]/pos/[]",
+    "old": [
+      "0"
+    ],
+    "sources": [
+      "*/lilex/*"
+    ],
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "the default, written out"
+  },
+  {
+    "difference": "gone /fontMaster/[]/metricValues/[]/over",
+    "old": [
+      "0"
+    ],
+    "sources": [
+      "*/lilex/*"
+    ],
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "the default, written out"
+  },
+  {
+    "difference": "gone */shapes/[]/scale/[]",
+    "old": [
+      "1"
+    ],
+    "sources": [
+      "*/bhavuka/*"
+    ],
+    "formats": [
+      ".glyphs",
+      ".glyphspackage"
+    ],
+    "cases": [
+      "save"
+    ],
+    "reason": "the default, written out"
   }
 ]

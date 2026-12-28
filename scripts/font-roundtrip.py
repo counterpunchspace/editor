@@ -30,6 +30,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,9 @@ def scalar(value):
     if isinstance(value, bool):
         return str(int(value))
     if isinstance(value, (int, float)):
+        # Fonts are kept in 32 bits, whose rounding can tip the last digit.
+        if abs(value) < 1e6:
+            value = struct.unpack("f", struct.pack("f", value))[0]
         return f"{value:.6g}" if abs(value) < 1e6 else repr(float(value))
     if isinstance(value, bytes):
         return "<" + value.hex() + ">"
