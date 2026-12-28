@@ -84,10 +84,46 @@ use counterpunch_core::update_integrity;
 /// Acquire a global cache mutex, recovering from `PoisonError` so a single
 /// unexpected panic never permanently wedges subsequent WASM calls or tests.
 /// Callers must still preserve CW-05 non-nested lock discipline.
+///
+/// The window and the workers share these mutexes. A browser doesn't let the
+/// window wait for one (`Atomics.wait` throws there), so it tries again until
+/// the worker is done.
 pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    loop {
+        if let Some(guard) = try_lock_unpoisoned(mutex) {
+            return guard;
+        }
+        if !on_window() {
+            return mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// The mutex, unless another thread has it.
+pub(crate) fn try_lock_unpoisoned<T>(mutex: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn on_window() -> bool {
+    thread_local! {
+        static ON_WINDOW: bool =
+            js_sys::Reflect::has(&js_sys::global(), &JsValue::from_str("document"))
+                .unwrap_or(false);
+    }
+    ON_WINDOW.with(|on_window| *on_window)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn on_window() -> bool {
+    false
 }
 
 // Precomputed GSUB layout closure graph (P3)
@@ -7073,10 +7109,11 @@ fn store_last_compiled_ttf(
     );
 }
 
+/// The window asks this only to save a copy, so a cache in use is a miss.
 /// CW-132: If `LAST_COMPILED_TTF_CACHE` holds identical bytes to `ttf_bytes`,
 /// return a shared `Arc<Vec<u8>>` so `harfrust_create_font` drops its transient copy.
 pub(crate) fn shared_last_compiled_ttf_if_eq(ttf_bytes: &[u8]) -> Option<Arc<Vec<u8>>> {
-    let guard_guard = WorkerCompileCache::lock(); let guard = &guard_guard.compiled_ttf;
+    let guard_guard = WorkerCompileCache::try_lock()?; let guard = &guard_guard.compiled_ttf;
     let entry = guard.as_ref()?;
     if entry.ttf_bytes.as_slice() == ttf_bytes {
         Some(Arc::clone(&entry.ttf_bytes))
@@ -7093,7 +7130,7 @@ pub(crate) fn shared_last_compiled_ttf_if_len_and_hash(
     expected_len: usize,
     expected_hash: u32,
 ) -> Option<Arc<Vec<u8>>> {
-    let guard_guard = WorkerCompileCache::lock(); let guard = &guard_guard.compiled_ttf;
+    let guard_guard = WorkerCompileCache::try_lock()?; let guard = &guard_guard.compiled_ttf;
     let entry = guard.as_ref()?;
     if entry.ttf_bytes.len() == expected_len && entry.ttf_hash == expected_hash {
         Some(Arc::clone(&entry.ttf_bytes))

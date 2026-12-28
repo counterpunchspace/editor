@@ -19753,6 +19753,12 @@ fn cw135_subset_header_cache_preserves_closure_and_ttf_when_subset_cache_cold() 
         shared_last_compiled_ttf_if_len_and_hash(ttf_arc.len(), ttf_hash ^ 1).is_none(),
         "CW-145: equal-length TTF with different content hash must be rejected"
     );
+    // The window may not wait for a cache the worker is using.
+    {
+        let _in_use = WorkerCompileCache::lock();
+        assert!(shared_last_compiled_ttf_if_len_and_hash(ttf_arc.len(), ttf_hash).is_none());
+        assert!(shared_last_compiled_ttf_if_eq(&ttf_arc).is_none());
+    }
 
     // 1. Off-subset edit (`B`) must preserve LAST_COMPILED_TTF_CACHE and NOT clear layout closure.
     let resp_off = sync_shared_font_on_worker(r#"["B"]"#, false, None, None, None, None).expect("sync B");

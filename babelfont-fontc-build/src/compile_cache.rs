@@ -323,6 +323,11 @@ impl WorkerCompileCache {
         lock_unpoisoned(&WORKER_COMPILE_CACHE)
     }
 
+    /// The cache, unless another thread is using it.
+    pub fn try_lock() -> Option<MutexGuard<'static, Self>> {
+        crate::try_lock_unpoisoned(&WORKER_COMPILE_CACHE)
+    }
+
     /// Read `features_epoch` and release the lock immediately (safe inside argument lists).
     #[cfg(test)]
     #[inline]

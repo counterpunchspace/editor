@@ -132,7 +132,7 @@ static HARFRUST_FONTS: LazyLock<Mutex<HashMap<u32, Arc<CachedShaperFont>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn lock_hf<'a>() -> MutexGuard<'a, HashMap<u32, Arc<CachedShaperFont>>> {
-    HARFRUST_FONTS.lock().unwrap_or_else(|e| e.into_inner())
+    crate::lock_unpoisoned(&HARFRUST_FONTS)
 }
 
 use crate::err_to_js;
