@@ -12232,7 +12232,7 @@ class GlyphCanvas {
                 this.fontUsesSmartComponents()
             ) {
                 fontManager.clearEditingCompileContext();
-                fontManager.currentFont?.markDirty('text-input-full-compile');
+                fontManager.currentFont?.requestRecompileWithoutDataChange();
                 window.autoCompileManager.checkAndSchedule();
             }
         }, 500);

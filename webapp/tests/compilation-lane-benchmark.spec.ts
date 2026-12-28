@@ -1361,7 +1361,7 @@ async function benchTextInput(page: Page): Promise<void> {
         await page.evaluate(() => {
             const win = window as any;
             win.fontManager?.clearEditingCompileContext?.();
-            win.fontManager?.currentFont?.markDirty('text-input-full-compile');
+            win.fontManager?.currentFont?.requestRecompileWithoutDataChange();
             win.autoCompileManager?.checkAndSchedule?.();
         });
         await waitForPipeline(page, 'text-input-full-compile', fullBefore);
