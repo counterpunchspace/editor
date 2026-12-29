@@ -298,6 +298,6 @@ describe('binary font export with the real compiler', () => {
                 { state: bridge.encodeBridgeState() },
                 { skip_kerning: false, skip_features: false }
             )
-        ).toThrow(/unreachable|No master at default location/);
+        ).toThrow(/No station is at the default location/);
     });
 });
