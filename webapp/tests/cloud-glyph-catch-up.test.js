@@ -1517,6 +1517,12 @@ describe('glyph catch-up for edits outside the receiver subset', () => {
             documentId,
             writer.encodeDocumentState(documentId)
         );
+        // Both ways: otherwise the writer's edits are concurrent with the
+        // receiver's own start values, and random client ids pick the winner.
+        writer.applyDocumentCatchUp(
+            documentId,
+            receiver.encodeDocumentState(documentId)
+        );
         const doc = writer.getDocumentInstance(documentId);
         const write = (revision, width) => {
             const rows = [];
