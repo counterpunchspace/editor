@@ -114,11 +114,13 @@ describe('designspace projects', () => {
     test('keep the document and UFO layouts for the serializer', () => {
         const state = new FolderSourceState(layout, {
             'Font.designspace': bytes('<designspace/>'),
+            'Font-Light.ufo/metainfo.plist': bytes('<plist></plist>'),
             'Font-Light.ufo/layercontents.plist': bytes('<plist/>'),
             'Font-Light.ufo/glyphs/A_.glif': bytes('<glyph/>')
         });
         expect(state.documentText()).toBe('<designspace/>');
         expect(state.layoutEntries()).toEqual({
+            'Font-Light.ufo/metainfo.plist': '<plist></plist>',
             'Font-Light.ufo/layercontents.plist': '<plist/>'
         });
     });

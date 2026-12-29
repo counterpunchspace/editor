@@ -194,8 +194,8 @@ export function isManagedFolderSourceFile(
         relativePath,
         (inner) =>
             UFO_TOP_LEVEL_FILES.has(inner) ||
-            // Not layerinfo.plist: layer colors and libs are not modelled, so
-            // a save never writes it, and must not delete it either.
+            // Not layerinfo.plist: fonts opened by earlier versions don't have
+            // the layer colors and libs in it, so a save must not delete it.
             (isUfoLayerFile(inner) &&
                 (inner.endsWith('.glif') ||
                     inner.endsWith('/contents.plist')) &&
@@ -222,8 +222,8 @@ export function isGlyphFile(
 }
 
 /**
- * Files whose text the WASM side needs: a UFO's `layercontents.plist` and
- * `contents.plist` to keep its names, a package's `fontinfo.plist` and a
+ * Files whose text the WASM side needs: a UFO's `metainfo.plist`,
+ * `layercontents.plist` and `contents.plist` to keep its version and names, a package's `fontinfo.plist` and a
  * designspace document to load single glyphs.
  */
 function isLayoutFile(layout: FolderSourceLayout, relativePath: string) {
@@ -234,6 +234,7 @@ function isLayoutFile(layout: FolderSourceLayout, relativePath: string) {
         layout,
         relativePath,
         (inner) =>
+            inner === 'metainfo.plist' ||
             inner === 'layercontents.plist' ||
             (isUfoLayerFile(inner) && inner.endsWith('/contents.plist')),
         true
@@ -561,7 +562,7 @@ export class FolderSourceState {
         );
     }
 
-    /** `layercontents.plist` and `contents.plist` texts (UFO, designspace). */
+    /** Each UFO's layout file texts, see `isLayoutFile` (UFO, designspace). */
     layoutEntries(): Record<string, string> {
         return Object.fromEntries(
             [...this.layoutTexts].filter(

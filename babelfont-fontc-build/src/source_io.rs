@@ -971,7 +971,7 @@ pub fn save_cached_font_source_entries(
 /// The glyphs that changed `.glif` files of a UFO belong to, with every
 /// `.glif` file of each glyph across layers.
 ///
-/// `layout_entries_json` is the UFO's `layercontents.plist` and
+/// `layout_entries_json` is the UFO’s `metainfo.plist`, `layercontents.plist` and
 /// `contents.plist` files by path, `paths_json` the changed paths relative to
 /// the UFO. Returns `{ "glyphs": { name: [path] }, "unknown": [path] }`, where
 /// `unknown` lists paths that are not a known glyph's file.

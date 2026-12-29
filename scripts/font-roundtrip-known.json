@@ -17,28 +17,6 @@
     "reason": "minus zero is zero"
   },
   {
-    "difference": "gone layer/*/info/*",
-    "formats": [
-      ".ufo",
-      ".designspace"
-    ],
-    "cases": [
-      "save"
-    ],
-    "reason": "CW-32: layerinfo.plist isn't written by a save under a new name"
-  },
-  {
-    "difference": "gone layer/public.default/info/*",
-    "formats": [
-      ".ufo",
-      ".designspace"
-    ],
-    "cases": [
-      "save"
-    ],
-    "reason": "CW-32: layerinfo.plist isn't written by a save under a new name"
-  },
-  {
     "difference": "gone layer/*/[]/unicode/[]@hex",
     "formats": [
       ".ufo",
@@ -65,21 +43,6 @@
       "first"
     ],
     "reason": "the default, written out"
-  },
-  {
-    "difference": "new fontinfo/openTypeHeadCreated",
-    "formats": [
-      ".ufo",
-      ".designspace"
-    ],
-    "reason": "a UFO without a creation date gets one"
-  },
-  {
-    "difference": "new features",
-    "new": [
-      ""
-    ],
-    "reason": "an empty feature file is added"
   },
   {
     "difference": "changed layer/public.default/[]@name",
