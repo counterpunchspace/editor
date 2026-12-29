@@ -58,6 +58,7 @@ import {
 } from './sidebearing-utils';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import { runBridgeTransaction } from './bridge-transaction';
+import { trackPendingCommit } from './pending-edits';
 
 const console = new Logger('GlyphOverview');
 
@@ -2886,9 +2887,11 @@ class GlyphOverview extends GlyphOverviewView {
                       },
                       applyValue: (nextValue) => {
                           input.dataset.skipNextPropertyCommit = 'true';
-                          void this.commitOverviewSidebearing(
-                              side,
-                              String(nextValue)
+                          void trackPendingCommit(
+                              this.commitOverviewSidebearing(
+                                  side,
+                                  String(nextValue)
+                              )
                           );
                       },
                       findReplacementInput: () =>
@@ -2903,7 +2906,9 @@ class GlyphOverview extends GlyphOverviewView {
             if (arrowInputController?.isApplyingStep) {
                 return;
             }
-            void this.commitOverviewSidebearing(side, input.value);
+            void trackPendingCommit(
+                this.commitOverviewSidebearing(side, input.value)
+            );
         });
 
         return wrapper;

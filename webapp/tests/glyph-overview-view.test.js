@@ -63,6 +63,18 @@ describe('GlyphOverviewView second instance', () => {
         delete window.IntersectionObserver;
     });
 
+    test('text in the search box doesn’t count as an unsaved edit', () => {
+        const { commitPendingEditsNow } = require('../js/pending-edits');
+        const { searchInput } = new GlyphOverview(
+            document.getElementById('main-parent')
+        );
+        searchInput.focus();
+        searchInput.value = 'alef';
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        expect(document.activeElement).toBe(searchInput);
+        expect(commitPendingEditsNow()).toBe(false);
+    });
+
     test('mounts read-only beside the main overview with its own settings and controls', async () => {
         const main = new GlyphOverview(document.getElementById('main-parent'));
         const titleBar = document.querySelector('.view-title-right');

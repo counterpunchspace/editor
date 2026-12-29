@@ -57,6 +57,7 @@ import {
 } from './automatic-features-takeover';
 import { beginLoadingCursor, endLoadingCursor } from './loading-cursor';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
+import { trackPendingCommit } from './pending-edits';
 import {
     computeFontDiff,
     resolveDrawingShapesOnDemand
@@ -207,7 +208,7 @@ type TrackedRecord = {
     /** Station or instance id, or axis tag. */
     key: string | undefined;
     /** Run `commit` with the record’s index now, or not if it is gone. */
-    withIndex: (commit: (index: number) => void) => void;
+    withIndex: (commit: (index: number) => void | Promise<void>) => void;
 };
 type SyncableFontInfoTab = Exclude<FontInfoTab, 'compile_filters'>;
 const SYNCABLE_FONT_INFO_TABS: readonly SyncableFontInfoTab[] = [
@@ -1434,7 +1435,8 @@ class FontInfoManager {
                     i = 0;
                     while (i < count && keyOf(i) !== tracked.key) i += 1;
                 }
-                if (i < count) commit(i);
+                const commitDone = i < count ? commit(i) : undefined;
+                if (commitDone) void trackPendingCommit(commitDone);
             }
         };
         return tracked;
@@ -9976,7 +9978,9 @@ class FontInfoManager {
             error.remove();
             item.draggable = wasDraggable;
             if (commit && nextName !== oldName)
-                void this.renameNamedItem(type, oldName, nextName);
+                void trackPendingCommit(
+                    this.renameNamedItem(type, oldName, nextName)
+                );
         };
         for (const eventName of ['click', 'dblclick', 'mousedown']) {
             input.addEventListener(eventName, (event) =>

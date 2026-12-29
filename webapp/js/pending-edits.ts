@@ -31,12 +31,21 @@ type PendingEditsCanvas = {
 
 type TextField = HTMLInputElement | HTMLTextAreaElement;
 
-/** The focused field typed in since it last committed. */
+/** The focused field for the font typed in since it last committed. */
 let typedField: TextField | null = null;
 /** An input method is composing text in `typedField`. */
 let composing = false;
 
+/**
+ * Fields that say of themselves that their text never goes into the font.
+ * Any other field counts as one that may write to it.
+ */
+const NOT_FOR_THE_FONT =
+    '[type="search"], [role="searchbox"], [type="email"], [data-no-font-edits]';
+
 function asTextField(target: EventTarget | null): TextField | null {
+    if (target instanceof Element && target.matches(NOT_FOR_THE_FONT))
+        return null;
     // Ace commits its own text; its hidden textarea holds none of it.
     if (target instanceof HTMLTextAreaElement)
         return target.classList.contains('ace_text-input') ? null : target;
@@ -101,6 +110,22 @@ function commitActiveField(): boolean {
         }
     }
     return true;
+}
+
+const pendingCommits = new Set<Promise<void>>();
+
+/**
+ * For a field whose commit waits for something (glyphs to load, a question)
+ * before it writes to the font: saving waits for it, and closing asks.
+ */
+export function trackPendingCommit(commit: Promise<void>): Promise<void> {
+    const tracked = commit
+        .catch((error: unknown) =>
+            console.error('[PendingEdits]', 'Could not commit an edit:', error)
+        )
+        .finally(() => pendingCommits.delete(tracked));
+    pendingCommits.add(tracked);
+    return tracked;
 }
 
 const canvas = () =>
@@ -176,6 +201,7 @@ async function flushOwnPendingEdits(): Promise<void> {
         // Some fields write to the model a few promise turns later.
         await new Promise((resolve) => setTimeout(resolve, 0));
     }
+    while (pendingCommits.size) await Promise.all(pendingCommits);
     window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
     // Writes feature code too, so it follows the code typed before it.
     canvas()?.contextualPositioning?.commitPendingNudge?.();
@@ -238,7 +264,8 @@ function commitEditsOf(linked: Window): boolean {
 }
 
 function commitOwnPendingEditsNow(): boolean {
-    commitActiveField();
+    // Whatever the field does with its text may take it a moment.
+    const wasTyping = commitActiveField();
     window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
     // Writes feature code too, so it follows the code typed before it.
     canvas()?.contextualPositioning?.commitPendingNudge?.();
@@ -256,7 +283,7 @@ function commitOwnPendingEditsNow(): boolean {
             console.error('[PendingEdits]', 'Could not commit an edit:', error)
         );
     }
-    return writing.length > 0;
+    return wasTyping || pendingCommits.size > 0 || writing.length > 0;
 }
 
 /**

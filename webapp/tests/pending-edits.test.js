@@ -148,6 +148,32 @@ describe('PM-17: the focused field', () => {
         expect(event.defaultPrevented).toBe(true);
     });
 
+    test('is asked about when it writes to the font only later', () => {
+        const font = dirtyFont({ documentState: freshState() });
+        useFont(font);
+        typeInto('note', () =>
+            setTimeout(() => font.documentState.noteChange(), 0)
+        );
+        expect(pendingEdits.commitPendingEditsNow()).toBe(true);
+        expect(pendingEdits.commitPendingEditsNow()).toBe(false);
+    });
+
+    test.each([
+        ['a search box', { type: 'search' }, false],
+        ['a search box by role', { role: 'searchbox' }, false],
+        ['a field marked so', { 'data-no-font-edits': '' }, false],
+        ['any other field', {}, true]
+    ])('counts as unsaved on closing: %s', (_name, attributes, isUnsaved) => {
+        const field = document.createElement('input');
+        for (const [name, value] of Object.entries(attributes))
+            field.setAttribute(name, value);
+        document.body.append(field);
+        field.focus();
+        field.value = 'typed';
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        expect(pendingEdits.commitPendingEditsNow()).toBe(isUnsaved);
+    });
+
     test('keeps a window from reloading into an update', () => {
         const font = dirtyFont({ documentState: freshState() });
         useFont(font);

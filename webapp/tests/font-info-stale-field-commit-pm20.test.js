@@ -16,6 +16,10 @@ jest.mock('tippy.js', () =>
 
 const { fontInfoManager: manager } = require('../js/font-info');
 const { AxisMapEditor } = require('../js/axis-map-editor');
+const {
+    commitPendingEditsNow,
+    flushPendingEdits
+} = require('../js/pending-edits');
 
 const station = (id, ascender) => ({
     id,
@@ -268,6 +272,31 @@ describe('PM-20 Font info field commits', () => {
         window.currentFontModel = { ...font, note: 'Next font' };
         note.blur();
         expect(window.currentFontModel.note).toBe('Next font');
+    });
+
+    test('saving waits for an axis tag that waits for glyphs, closing asks', async () => {
+        open('axes', 0);
+        let load;
+        window.fontManager.usesLocalSparseHydration = () => true;
+        window.fontManager.hydrateAllLocalGlyphs = () =>
+            new Promise((resolve) => (load = resolve));
+        font.glyphs = [];
+        editDuring(field('axes.0.tag'), () => {}, 'WGHT');
+        expect(font.axes[0].tag).toBe('wght');
+        expect(commitPendingEditsNow()).toBe(true);
+        const saved = flushPendingEdits().then(() => font.axes[0].tag);
+        load();
+        expect(await saved).toBe('WGHT');
+        expect(commitPendingEditsNow()).toBe(false);
+    });
+
+    test('closing asks about an axis tag that is still being typed', () => {
+        open('axes', 0);
+        const tag = field('axes.0.tag');
+        tag.focus();
+        tag.value = 'WGHT';
+        tag.dispatchEvent(new Event('input', { bubbles: true }));
+        expect(commitPendingEditsNow()).toBe(true);
     });
 
     test('a removal that waits for glyphs deletes the axis chosen', async () => {

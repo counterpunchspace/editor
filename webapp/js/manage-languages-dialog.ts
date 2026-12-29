@@ -842,7 +842,7 @@ export class ManageLanguagesDialog {
                         <span class="ml-group-title">Skills</span>
                         <label class="ml-used-only"><input type="checkbox" id="ml-used-only" ${this.usedOnly ? 'checked' : ''} /> Used only</label>
                     </div>
-                    <input id="ml-skill-search" class="ml-input" placeholder="Filter skills" value="${escapeHtml(this.skillSearch)}" />
+                    <input id="ml-skill-search" role="searchbox" class="ml-input" placeholder="Filter skills" value="${escapeHtml(this.skillSearch)}" />
                     <div class="ml-skills-list">${skillsHtml || '<div style="font-size:12px;color:var(--text-muted);padding:6px">No skill matches.</div>'}</div>
                     <div style="font-size:11.5px;color:var(--text-muted);padding:4px 2px">A skill becomes used as soon as you tick one of its languages.</div>
                 </aside>
@@ -1054,7 +1054,7 @@ export class ManageLanguagesDialog {
                     <div style="font-size:15px;font-weight:600">Who should be able to read your font?</div>
                     <div style="font-size:12.5px;color:var(--text-secondary)">Tick the languages you want saved in the font and tracked for character updates.</div>
                 </div>
-                <input id="ml-lang-search" class="ml-input" style="width:240px" placeholder="Search languages or countries" value="${escapeHtml(this.search)}" />
+                <input id="ml-lang-search" role="searchbox" class="ml-input" style="width:240px" placeholder="Search languages or countries" value="${escapeHtml(this.search)}" />
             </div>
             ${targetsCard}
             ${missingBanner}

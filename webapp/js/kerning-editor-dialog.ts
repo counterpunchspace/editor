@@ -11,6 +11,7 @@ import {
 import { Logger } from './logger';
 import { runBridgeTransaction } from './bridge-transaction';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
+import { trackPendingCommit } from './pending-edits';
 import { escapeHtml } from './ui/escape-html';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
 import {
@@ -1219,16 +1220,18 @@ export class KerningEditorDialog {
                     delete element.dataset.skipNextCommit;
                     return;
                 }
-                void this.commitCellValue(element);
+                void trackPendingCommit(this.commitCellValue(element));
             });
             element.addEventListener('keydown', (event) => {
                 if (event.key === 'Enter') {
                     event.preventDefault();
                     element.dataset.skipNextCommit = 'true';
-                    void this.commitCellValue(element).then(() => {
-                        element.blur();
-                        delete element.dataset.skipNextCommit;
-                    });
+                    void trackPendingCommit(this.commitCellValue(element)).then(
+                        () => {
+                            element.blur();
+                            delete element.dataset.skipNextCommit;
+                        }
+                    );
                 }
             });
 
@@ -1259,7 +1262,9 @@ export class KerningEditorDialog {
                     applyValue: async (nextValue) => {
                         element.dataset.skipNextCommit = 'true';
                         element.value = String(nextValue);
-                        await this.commitCellValue(element, nextValue);
+                        await trackPendingCommit(
+                            this.commitCellValue(element, nextValue)
+                        );
                     },
                     findReplacementInput: () => {
                         const inputs = this.tableWrap?.querySelectorAll(

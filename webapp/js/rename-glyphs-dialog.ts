@@ -166,7 +166,7 @@ export class RenameGlyphsDialog {
         if (!this.content) return;
         this.content.innerHTML = `
             <div class="rename-glyphs-fields">
-                <label>Search<input type="text" class="rename-glyphs-input" data-role="search"></label>
+                <label>Search<input type="text" role="searchbox" class="rename-glyphs-input" data-role="search"></label>
                 <label>Replace<input type="text" class="rename-glyphs-input" data-role="replace"></label>
             </div>
             <label class="rename-glyphs-rewire" hidden>

@@ -381,6 +381,7 @@ function createOverviewControls(mainWindow: boolean): {
     searchIcon.textContent = 'search';
     const searchInput = document.createElement('input');
     searchInput.type = 'text';
+    searchInput.setAttribute('role', 'searchbox');
     searchInput.className = 'overview-search-input';
     if (mainWindow) searchInput.id = 'overview-search-input';
     searchInput.placeholder = 'Search glyphs...';
