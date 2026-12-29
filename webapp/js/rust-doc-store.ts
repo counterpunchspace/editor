@@ -983,6 +983,18 @@ export function getRustDocRevision(handle: number): number {
     }
 }
 
+/** The stored JSON behind a model object, or null for one not in a document. */
+export function readRustDocJson(value: unknown): string | null {
+    const handle = getRustDocHandle(value);
+    const path = getRustDocPath(value);
+    if (handle === null || !path) return null;
+    try {
+        return getRustDocBackend().doc_get_path_json(handle, encodePath(path));
+    } catch {
+        return null;
+    }
+}
+
 export function getRustDocMetaRevision(handle: number): number {
     try {
         const backend = getRustDocBackend();

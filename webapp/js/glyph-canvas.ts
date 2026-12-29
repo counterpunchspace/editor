@@ -6341,6 +6341,18 @@ class GlyphCanvas {
         return prepared instanceof Promise ? await prepared : prepared;
     }
     /**
+     * Call before resolving a selection index to a model item: a remote edit
+     * may have moved the items since the canvas showed them.
+     */
+    private beginSelectionPropertyEdit(): boolean {
+        const editor = this.outlineEditor;
+        // A nudge or drag under way was in step when it started.
+        if (editor.isInteractiveEditActive?.() ?? true) return true;
+        if (editor.beginCanvasEdit()) return true;
+        this.updatePropertyPanel();
+        return false;
+    }
+    /**
      * Replace a component reference in the normal component update transaction.
      */
     private async commitComponentReferenceChange(
@@ -6839,6 +6851,8 @@ class GlyphCanvas {
     private async commitGuideNamePropertyPanelValue(
         value: string
     ): Promise<void> {
+        if (!GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this))
+            return;
         if (this.outlineEditor.draggingSomething) return;
         const guide = this.getSelectedGuideModel();
         const nextName = value.trim() || undefined;
@@ -6854,6 +6868,8 @@ class GlyphCanvas {
         field: GuidePositionField,
         value: string
     ): Promise<void> {
+        if (!GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this))
+            return;
         if (this.outlineEditor.draggingSomething) return;
         const guide = this.getSelectedGuideModel();
         const trimmedValue = value.trim();
@@ -6879,6 +6895,8 @@ class GlyphCanvas {
     private async commitGuideGlobalPropertyPanelValue(
         isGlobal: boolean
     ): Promise<void> {
+        if (!GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this))
+            return;
         if (this.outlineEditor.draggingSomething) return;
         const handle = this.outlineEditor.selectedGuideHandle;
         const guide = this.getSelectedGuideModel();
@@ -6947,6 +6965,8 @@ class GlyphCanvas {
     private async commitAnchorNamePropertyPanelValue(
         value: string
     ): Promise<void> {
+        if (!GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this))
+            return;
         const selectedIndices = [...this.outlineEditor.selectedAnchors];
         const drawing =
             await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
@@ -7076,6 +7096,8 @@ class GlyphCanvas {
         field: AnchorPositionField,
         value: string
     ): Promise<void> {
+        if (!GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this))
+            return;
         const selectedIndices = [...this.outlineEditor.selectedAnchors];
         await this.commitNumericPropertyPanelEdit(
             value,
@@ -7108,6 +7130,8 @@ class GlyphCanvas {
         field: ComponentTransformField,
         value: string
     ): Promise<void> {
+        if (!GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this))
+            return;
         const selectedIndices = [...this.outlineEditor.selectedComponents];
         await this.commitNumericPropertyPanelEdit(
             value,
@@ -7151,6 +7175,8 @@ class GlyphCanvas {
     private async commitComponentAutoAlignmentPropertyPanelValue(
         checked: boolean
     ): Promise<void> {
+        if (!GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this))
+            return;
         const componentIndices = [...this.outlineEditor.selectedComponents];
         const currentDrawing =
             await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
@@ -7188,6 +7214,8 @@ class GlyphCanvas {
     private async commitComponentAnchorPropertyPanelValue(
         value: string
     ): Promise<void> {
+        if (!GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this))
+            return;
         const selectedIndices = [...this.outlineEditor.selectedComponents];
         const currentDrawing =
             await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
