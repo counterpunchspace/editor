@@ -22,6 +22,7 @@ import {
     type SaveOutcome
 } from './pending-edits';
 import type { SaveTicket } from './font-document-state';
+import type { LinkedEditsArrival } from './window-sync';
 
 declare const $: any;
 
@@ -109,24 +110,32 @@ class SaveButton {
     }
 
     /** For the main window: as above, and wait until `main` has the edits. */
-    handPendingEditsToMain(main: Window): Promise<boolean> {
+    handPendingEditsToMain(main: Window): Promise<LinkedEditsArrival> {
         return handPendingEditsToMain(main);
     }
 
     /**
      * Save the font, in place or through Save As. Resolves when that has
      * ended, with how: code that then discards the font needs `saved`.
+     * `alsoTell` shows why it failed in the linked window that asked, too.
      */
-    async handleSave(): Promise<SaveOutcome> {
+    async handleSave(
+        alsoTell?: (message: string) => void
+    ): Promise<SaveOutcome> {
         if (!this.saveEnabled) {
             return 'failed';
         }
+
+        const tell = (message: string) => {
+            showNotice(message);
+            alsoTell?.(message);
+        };
 
         // Before the font counts as changed or not.
         try {
             await flushPendingEdits();
         } catch (error) {
-            showNotice(
+            tell(
                 `Couldn’t save: ${error instanceof Error ? error.message : String(error)}`
             );
             return 'failed';
@@ -143,14 +152,21 @@ class SaveButton {
             const saveInMain = async () => {
                 // The main window saves what it has. This window’s last edits
                 // may still be on their way there.
-                if (!(await handPendingEditsToMain(main))) {
-                    showNotice(
-                        'Couldn’t save: the main window didn’t receive your latest edits. Try again in a moment.'
+                const arrival = await handPendingEditsToMain(main);
+                if (arrival.kind === 'old-main') {
+                    tell(
+                        'Couldn’t save from this window: the main window runs an older version of Counterpunch. Save in the main window, then reload it.'
+                    );
+                    return;
+                }
+                if (arrival.kind === 'incomplete') {
+                    tell(
+                        `Couldn’t save: the main window didn’t receive your latest edits. ${arrival.hint}`
                     );
                     return;
                 }
                 outcome = await withLoadingCursor<SaveOutcome>(() =>
-                    mainSaveButton.handleSave()
+                    mainSaveButton.handleSave(tell)
                 );
             };
             if (own) {
@@ -196,12 +212,12 @@ class SaveButton {
         if (!this.isDirty()) return 'saved';
         if (currentFont?.sourcePlugin.getId() === 'cloud') {
             // Every edit is on its way already; there is no file to write.
-            showNotice(
+            tell(
                 'Your latest edits are still being sent to the cloud. The font is saved as soon as they arrive.'
             );
             return 'failed';
         }
-        this.running = this.saveInPlace();
+        this.running = this.saveInPlace(tell);
         try {
             return await this.running;
         } finally {
@@ -209,7 +225,9 @@ class SaveButton {
         }
     }
 
-    private async saveInPlace(): Promise<SaveOutcome> {
+    private async saveInPlace(
+        tell: (message: string) => void
+    ): Promise<SaveOutcome> {
         const saveStartTime = performance.now();
         console.log('[SaveButton]', '🔵 Save button clicked');
 
@@ -279,7 +297,7 @@ class SaveButton {
             }
             if (!cancelled) {
                 // Say why: the button alone only flashes.
-                showNotice(
+                tell(
                     `Couldn’t save: ${error instanceof Error ? error.message : String(error)}`
                 );
             }

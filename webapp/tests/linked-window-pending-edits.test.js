@@ -170,9 +170,10 @@ describe('CT-91: text typed in a linked window', () => {
 
     test('fails the save when it doesn’t arrive, and says so', async () => {
         pair.main._channel.onmessage = null;
+        const alsoTell = jest.fn();
         jest.useFakeTimers();
         try {
-            const outcome = window.saveButton.handleSave();
+            const outcome = window.saveButton.handleSave(alsoTell);
             await jest.advanceTimersByTimeAsync(11000);
             expect(await outcome).toBe('failed');
         } finally {
@@ -183,6 +184,94 @@ describe('CT-91: text typed in a linked window', () => {
         ).toContain(
             'Couldn’t save: a linked window’s latest edits didn’t arrive.'
         );
+        // The linked window that asked for the save shows it, too.
+        expect(alsoTell).toHaveBeenCalledWith(
+            expect.stringContaining('latest edits didn’t arrive')
+        );
+    });
+
+    test('that was sent but hasn’t arrived is asked about on closing', async () => {
+        linked.type(null);
+        const { _channel: channel } = pair.main;
+        const read = channel.onmessage;
+        const unread = [];
+        channel.onmessage = (event) => unread.push(event);
+        pair.edit();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(font.documentState.isUnsaved).toBe(false);
+        expect(commitPendingEditsNow()).toBe(true);
+
+        unread.forEach(read);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(commitPendingEditsNow()).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(true);
+    });
+
+    test.each([
+        ['never answers', () => new Promise(() => {})],
+        [
+            'breaks off',
+            () =>
+                new Promise((_resolve, reject) =>
+                    setTimeout(() => reject(new Error('window gone')), 50)
+                )
+        ]
+    ])(
+        'arrives from a window that closes meanwhile and %s',
+        async (_name, answer) => {
+            linked.saveButton.handPendingEditsToMain = () => {
+                setTimeout(() => {
+                    pair.edit();
+                    linked.closed = true;
+                }, 20);
+                return answer();
+            };
+            expect(await window.saveButton.handleSave()).toBe('saved');
+            expect(file).toEqual(['typed']);
+        }
+    );
+
+    test('fails the save while it waits for its glyph, also once its window is closed', async () => {
+        pair.main._bridge.hasDocumentInstance = () => false;
+        pair.main._bridge.glyphNameForId = () => 'X';
+        pair.edit('glyph:id-X');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        linked.closed = true;
+        expect(commitPendingEditsNow()).toBe(true);
+        jest.useFakeTimers();
+        try {
+            const outcome = window.saveButton.handleSave();
+            await jest.advanceTimersByTimeAsync(6000);
+            expect(await outcome).toBe('failed');
+        } finally {
+            jest.useRealTimers();
+        }
+        expect(
+            document.querySelector('.font-window-notice').textContent
+        ).toContain('the glyph “X”');
+    });
+
+    test('that never arrives leaves it to the user to replace the font', async () => {
+        linked.saveButton.handPendingEditsToMain = async () => ({
+            kind: 'incomplete',
+            hint: 'Not today.',
+            mayStillArrive: true
+        });
+        const allowed = mayReplaceCurrentFont();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(
+            document.querySelector('.font-window-notice').textContent
+        ).toContain('Not today.');
+        document.querySelector('[data-action="discard"]').click();
+        expect(await allowed).toBe(true);
+    });
+
+    test('of a window on an older version fails the save and says so', async () => {
+        delete linked.saveButton.handPendingEditsToMain;
+        expect(await window.saveButton.handleSave()).toBe('failed');
+        expect(
+            document.querySelector('.font-window-notice').textContent
+        ).toContain('a linked window runs an older version of Counterpunch');
     });
 
     test('of another document, or in a closed window, is left alone', async () => {

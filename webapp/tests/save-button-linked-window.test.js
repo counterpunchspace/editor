@@ -217,6 +217,37 @@ describe('Save in a linked window', () => {
         document.querySelector('.font-window-notice').remove();
     });
 
+    test('CT-90: says to save in the main window when that is too old', async () => {
+        const windows = windowsWithPendingEdit();
+        pair = windows.pair;
+        windows.main.windowSync = {};
+
+        expect(await window.saveButton.handleSave()).toBe('failed');
+
+        expect(windows.main.saveButton.handleSave).not.toHaveBeenCalled();
+        expect(windows.linkedState.isUnsaved).toBe(true);
+        const notice = document.querySelector('.font-window-notice');
+        expect(notice.textContent).toContain(
+            'Save in the main window, then reload it.'
+        );
+        notice.remove();
+    });
+
+    test('CT-91: shows why the main window’s save failed', async () => {
+        const main = mainWindow({ savesCleanly: false });
+        main.saveButton.handleSave = async (alsoTell) => {
+            alsoTell('Couldn’t save: another window didn’t answer.');
+            return 'failed';
+        };
+        linkedWindow(main);
+
+        expect(await window.saveButton.handleSave()).toBe('failed');
+
+        const notice = document.querySelector('.font-window-notice');
+        expect(notice.textContent).toContain('another window didn’t answer');
+        notice.remove();
+    });
+
     test('finds the main window through another linked window', async () => {
         const main = mainWindow({ savesCleanly: true });
         const middle = {

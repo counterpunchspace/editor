@@ -6,6 +6,7 @@
 import { showUnsavedChangesDialog } from './ui/confirm-dialog';
 import { showNotice } from './font-windows/dialogs';
 import { reachableLinkedWindows } from './linked-windows';
+import type { LinkedEditsArrival } from './window-sync';
 
 /**
  * How a save ended. `cancelled`: the user stopped it. After anything but
@@ -107,6 +108,8 @@ const canvas = () =>
 
 /** How long a linked window may take to commit its edits and hand them over. */
 const HAND_OVER_TIMEOUT_MS = 10000;
+/** How often to look whether that window was closed. */
+const CLOSED_POLL_MS = 100;
 
 /**
  * Commit every pending edit to the font, those in linked windows included;
@@ -114,24 +117,56 @@ const HAND_OVER_TIMEOUT_MS = 10000;
  */
 export async function flushPendingEdits(): Promise<void> {
     await flushOwnPendingEdits();
+    if (!window.windowRole?.isMainWindow?.()) return;
     const linked = reachableLinkedWindows();
     if (linked.length) await Promise.all(linked.map(takePendingEditsOf));
+    // Edits from windows closed since may still wait for their glyph.
+    requireArrival(await window.windowSync?.waitForHeldLinkedEdits?.());
+}
+
+function requireArrival(arrival: LinkedEditsArrival | undefined): void {
+    if (arrival?.kind === 'incomplete')
+        throw new Error(
+            `a linked window’s latest edits didn’t arrive. ${arrival.hint}`
+        );
 }
 
 async function takePendingEditsOf(linked: Window): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const isReceived = await Promise.race([
-        linked.saveButton?.handPendingEditsToMain(window) ?? true,
-        new Promise<boolean>((resolve) => {
-            timer = setTimeout(() => resolve(false), HAND_OVER_TIMEOUT_MS);
-        })
-    ]);
-    clearTimeout(timer);
-    // A window that closed meanwhile sent what it had, and sends no more.
-    if (!isReceived && !linked.closed) {
+    const { saveButton, windowSync } = linked;
+    // Still starting: nothing was edited there yet.
+    if (!saveButton || !windowSync) return;
+    if (typeof saveButton.handPendingEditsToMain !== 'function') {
         throw new Error(
-            'a linked window’s latest edits didn’t arrive. Try again, or close that window first.'
+            'a linked window runs an older version of Counterpunch. Close that window, then try again.'
         );
+    }
+    const started = Date.now();
+    let watch: ReturnType<typeof setInterval> | undefined;
+    const arrival = new Promise<LinkedEditsArrival>((resolve, reject) => {
+        watch = setInterval(() => {
+            // Once a window is closed, its promise may never settle. What it
+            // sent on the way out still arrives.
+            if (linked.closed) {
+                clearInterval(watch);
+                resolve(windowSync.waitUntilMainHasAllSent(window.windowSync));
+            } else if (Date.now() - started > HAND_OVER_TIMEOUT_MS) {
+                resolve({
+                    kind: 'incomplete',
+                    hint: 'Try again, or close that window first.',
+                    mayStillArrive: true
+                });
+            }
+        }, CLOSED_POLL_MS);
+        saveButton
+            .handPendingEditsToMain(window)
+            .then(resolve, (error: unknown) => {
+                if (!linked.closed) reject(error);
+            });
+    });
+    try {
+        requireArrival(await arrival);
+    } finally {
+        clearInterval(watch);
     }
 }
 
@@ -154,14 +189,17 @@ async function flushOwnPendingEdits(): Promise<void> {
 
 /**
  * In a linked window: commit its pending edits, and wait until `main`, its
- * main window, has them. False when main didn’t get them in time.
+ * main window, has them.
  */
-export async function handPendingEditsToMain(main: Window): Promise<boolean> {
+export async function handPendingEditsToMain(
+    main: Window
+): Promise<LinkedEditsArrival> {
     await flushOwnPendingEdits();
     // Without a WindowSync this window has no document yet, so no edits.
     return (
-        (await window.windowSync?.waitUntilMainHasAllSent(main.windowSync)) ??
-        true
+        (await window.windowSync?.waitUntilMainHasAllSent(main.windowSync)) ?? {
+            kind: 'complete'
+        }
     );
 }
 
@@ -173,17 +211,22 @@ export async function handPendingEditsToMain(main: Window): Promise<boolean> {
 export function commitPendingEditsNow(): boolean {
     const isOwnWriting = commitOwnPendingEditsNow();
     const isLinkedWriting = reachableLinkedWindows().map(commitEditsOf);
-    return isOwnWriting || isLinkedWriting.includes(true);
+    return (
+        isOwnWriting ||
+        isLinkedWriting.includes(true) ||
+        (window.windowRole?.isMainWindow?.() === true &&
+            window.windowSync?.lacksLinkedEdits?.() === true)
+    );
 }
 
-/** Commit a linked window’s pending edits; true when there were any. */
+/** Commit a linked window’s pending edits; true when main lacks any of it. */
 function commitEditsOf(linked: Window): boolean {
-    const version = () =>
-        linked.fontManager?.currentFont?.documentState.changeVersion;
     try {
-        const before = version();
-        const isWriting = linked.saveButton?.commitPendingEdits() === true;
-        return isWriting || version() !== before;
+        const isWriting = linked.saveButton?.commitPendingEdits?.() === true;
+        return (
+            isWriting ||
+            window.windowSync?.lacksLinkedEdits(linked.windowSync) === true
+        );
     } catch (error) {
         console.error(
             '[PendingEdits]',
@@ -221,17 +264,20 @@ function commitOwnPendingEditsNow(): boolean {
  * true only when nothing would be lost, or the user chose to lose it.
  */
 export async function mayReplaceCurrentFont(): Promise<boolean> {
+    let isMissingEdits = false;
     try {
         await flushPendingEdits();
     } catch (error) {
+        // They may never arrive, so the user decides, as for other changes.
+        isMissingEdits = true;
         showNotice(
-            `Couldn’t close the font: ${error instanceof Error ? error.message : String(error)}`
+            `Not every change is in the font: ${error instanceof Error ? error.message : String(error)}`
         );
-        return false;
     }
     const manager = window.fontManager;
     const font = manager?.currentFont;
-    if (!font || !manager.hasUnsyncedChanges?.(font)) return true;
+    if (!font || !(isMissingEdits || manager.hasUnsyncedChanges?.(font)))
+        return true;
     const choice = await showUnsavedChangesDialog(font.name || 'Untitled');
     if (choice !== 'save') return choice === 'discard';
     // Save picks the way: in place, or Save As for a font without a file.

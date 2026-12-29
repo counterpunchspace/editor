@@ -254,6 +254,8 @@ interface SyncMsgBase {
 
 interface YjsUpdateMsg extends SyncMsgBase {
     type: 'yjs-update';
+    /** Counts the sender’s messages with edits, so main can tell if it has all. */
+    serial?: number;
     updates: YjsUpdatePacket[];
 }
 
@@ -345,8 +347,6 @@ interface MainHeartbeatMsg extends SyncMsgBase {
 
 interface MainPingMsg extends SyncMsgBase {
     type: 'main-ping';
-    /** Set by `waitUntilMainHasAllSent`, which waits for this very ping. */
-    pingId?: string;
 }
 
 /** Main dropped this document (it opens another font); linked windows wait read-only. */
@@ -462,11 +462,33 @@ function yieldToEventLoop(): Promise<void> {
 const MAIN_PING_INTERVAL_MS = 2000;
 const MAIN_PING_MISSES_BEFORE_LATCH = 3;
 const MAIN_CLAIM_PROBE_MS = 1000;
-/** How long a linked window waits until main has its edits. */
+/** How long to wait until main has a linked window’s edits. */
 export const MAIN_RECEIPT_TIMEOUT_MS = 5000;
 /** After a long task the timer can fire ahead of messages that came first. */
 const TIMEOUT_GRACE_MS = 500;
 const LINKED_BOOTSTRAP_HISTORY_LIMIT = 80;
+
+/** Whether main’s font holds a linked window’s edits. `hint` is for the user. */
+export type LinkedEditsArrival =
+    | { kind: 'complete' }
+    | { kind: 'incomplete'; hint: string; mayStillArrive: boolean }
+    /** Main runs a version that can’t tell. */
+    | { kind: 'old-main' };
+
+const NOT_ARRIVED: LinkedEditsArrival = {
+    kind: 'incomplete',
+    hint: 'Try again in a moment.',
+    mayStillArrive: true
+};
+
+type LinkedEditsWaiter = {
+    windowId: string;
+    /** The last message with edits that window sent before the wait. */
+    serial: number;
+    /** Documents with held edits once that message was in; later ones don’t count. */
+    heldDocumentIds: string[] | null;
+    settle: (arrival: LinkedEditsArrival) => void;
+};
 
 const WINDOW_SYNC_MESSAGE_TYPES = new Set([
     'yjs-update',
@@ -514,6 +536,8 @@ export class WindowSync {
     private _peers = new Set<string>();
     /** Documents whose packet failed to apply here; later ones are refused. */
     private readonly _stoppedDocuments = new Set<string>();
+    /** Those a save has told the user about; the next one goes on without. */
+    private readonly _reportedStoppedDocuments = new Set<string>();
     /**
      * Main only: linked-window packets main refused because the font was
      * read-only, per document in arrival order. Each one went on to the
@@ -596,12 +620,12 @@ export class WindowSync {
         kind: 'main',
         lockRelease: null
     };
-    /** Main only: linked windows waiting until main has what they sent. */
-    private readonly _receiptWaiters = new Map<
-        string,
-        { arrived: boolean; settle: (isReceived: boolean) => void }
-    >();
-    private _pingSerial = 0;
+    /** The serial of this window’s last message with edits. */
+    private _sentSerial = 0;
+    /** The serial of the last message with edits that came, per window. */
+    private readonly _receivedSerials = new Map<string, number>();
+    /** Main only: saves and the like that wait for linked windows’ edits. */
+    private readonly _receiptWaiters = new Set<LinkedEditsWaiter>();
     private _destroyed = false;
     private _localUpdateUnsubscribe: () => void = () => {};
     private _glyphRevisionFeedUnsubscribe: () => void = () => {};
@@ -2148,8 +2172,8 @@ export class WindowSync {
             pending.reject(destroyed);
         }
         this._inFlightHydrationByKey.clear();
-        for (const waiter of [...this._receiptWaiters.values()])
-            waiter.settle(false);
+        for (const waiter of [...this._receiptWaiters])
+            waiter.settle(NOT_ARRIVED);
         if (
             window.windowRole?.isMainWindow?.() === true &&
             this._inboundQueue.length > 0 &&
@@ -2164,6 +2188,7 @@ export class WindowSync {
         this._heldUntilLoaded.clear();
         this._refusedWhileReadOnly.clear();
         this._stoppedDocuments.clear();
+        this._reportedStoppedDocuments.clear();
         this._peers.clear();
         this._mainWindowClosingListeners.clear();
         if (
@@ -2347,6 +2372,9 @@ export class WindowSync {
     private _sendYjsUpdate(packets: YjsUpdatePacket[]): void {
         this._send({
             type: 'yjs-update',
+            // A message that fails to go out leaves a gap, and main then
+            // rightly counts as missing it.
+            serial: ++this._sentSerial,
             updates: packets
         });
     }
@@ -2879,6 +2907,8 @@ export class WindowSync {
                 break;
             case 'yjs-update':
                 this._peers.add(msg.windowId);
+                if (msg.serial)
+                    this._receivedSerials.set(msg.windowId, msg.serial);
                 this._queueYjsUpdate(msg);
                 break;
             case 'full-state-request':
@@ -3023,16 +3053,10 @@ export class WindowSync {
                 if (window.windowRole?.isMainWindow()) return;
                 this._noteMainAlive();
                 break;
-            case 'main-ping': {
-                const waiter = this._receiptWaiters.get(msg.pingId ?? '');
-                if (waiter) {
-                    waiter.arrived = true;
-                    this._reportReceipts();
-                }
+            case 'main-ping':
                 if (window.windowRole?.isMainWindow?.() === true)
                     this._sendMainHeartbeat();
                 break;
-            }
             case 'main-detached':
                 if (window.windowRole?.isLinkedWindow?.() !== true) return;
                 this._releaseMainLivenessTimersAndWatch();
@@ -3221,54 +3245,152 @@ export class WindowSync {
     }
     /**
      * Wait until `main`, the main window’s own WindowSync, holds every edit
-     * this window has made. False when it doesn’t in time.
-     *
-     * The windows can call each other, but edits travel on the channel,
-     * behind any call. One sender’s messages stay in order, so a ping sent
-     * now arrives after them. Main itself reports this ping: a heartbeat may
-     * answer another window, and a frozen linked window would never read it.
+     * this window has made. The windows can call each other, but edits travel
+     * on the channel, behind any call. Not `async`: main calls this for a
+     * window that just closed, where no code runs any more.
      */
-    waitUntilMainHasAllSent(main: WindowSync | undefined): Promise<boolean> {
-        // A main window of an older version can’t report it.
-        if (typeof main?._whenReceived !== 'function')
-            return Promise.resolve(false);
+    waitUntilMainHasAllSent(
+        main: WindowSync | undefined
+    ): Promise<LinkedEditsArrival> {
+        if (!main) return Promise.resolve(NOT_ARRIVED);
+        if (typeof main._whenEditsArrived !== 'function')
+            return Promise.resolve({ kind: 'old-main' });
         this._flushOutboundBroadcast();
-        const pingId = `${this._bridge.windowId}:${++this._pingSerial}`;
-        const received = main._whenReceived(pingId);
-        if (!this._send({ type: 'main-ping', pingId }))
-            main._receiptWaiters.get(pingId)?.settle(false);
-        return received;
+        return main._whenEditsArrived(this._bridge.windowId, this._sentSerial);
     }
-    /** Main only: resolves once this ping and all sent before it are in. */
-    private _whenReceived(pingId: string): Promise<boolean> {
+    /**
+     * Main only: wait until the edits that came from linked windows, open or
+     * closed since, are in the font.
+     */
+    waitForHeldLinkedEdits(): Promise<LinkedEditsArrival> {
+        return this._whenEditsArrived('', 0);
+    }
+    /**
+     * Main only: whether edits of linked windows aren’t in the font now: any
+     * that came, and those `linked` sent.
+     */
+    lacksLinkedEdits(linked?: WindowSync): boolean {
+        // A linked window of an older version can’t say what it sent.
+        if (linked && typeof linked._sentSerial !== 'number') return true;
+        linked?._flushOutboundBroadcast();
+        const arrival = this._linkedEditsArrival({
+            windowId: linked?._bridge.windowId ?? '',
+            serial: linked?._sentSerial ?? 0,
+            heldDocumentIds: null
+        });
+        return arrival.kind !== 'complete';
+    }
+    private _whenEditsArrived(
+        windowId: string,
+        serial: number
+    ): Promise<LinkedEditsArrival> {
+        if (this._destroyed) return Promise.resolve(NOT_ARRIVED);
         return new Promise((resolve) => {
-            let timer = setTimeout(() => {
-                timer = setTimeout(() => settle(false), TIMEOUT_GRACE_MS);
-            }, MAIN_RECEIPT_TIMEOUT_MS);
-            const settle = (isReceived: boolean): void => {
-                clearTimeout(timer);
-                this._receiptWaiters.delete(pingId);
-                resolve(isReceived);
+            const waiter: LinkedEditsWaiter = {
+                windowId,
+                serial,
+                heldDocumentIds: null,
+                settle: (arrival) => {
+                    clearTimeout(timer);
+                    this._receiptWaiters.delete(waiter);
+                    resolve(arrival);
+                }
             };
-            this._receiptWaiters.set(pingId, { arrived: false, settle });
+            let timer = setTimeout(() => {
+                timer = setTimeout(
+                    () => waiter.settle(this._linkedEditsArrival(waiter)),
+                    TIMEOUT_GRACE_MS
+                );
+            }, MAIN_RECEIPT_TIMEOUT_MS);
+            this._receiptWaiters.add(waiter);
+            this._reportReceipts();
         });
     }
     /**
-     * Report the pings that arrived, unless an edit that came before them
-     * still waits to be applied, or for its glyph to be loaded.
+     * Whether the font holds what the waiter waits for. An edit of a deleted
+     * glyph isn’t missing from the font. It stays held all the same, and
+     * applies if the deletion is undone.
      */
-    private _reportReceipts(): void {
-        if (!this._receiptWaiters.size || this._inboundQueue.length) return;
-        const isEditHeld = this._heldUntilLoaded
+    private _linkedEditsArrival(
+        waiter: Omit<LinkedEditsWaiter, 'settle'>
+    ): LinkedEditsArrival {
+        if (
+            (this._receivedSerials.get(waiter.windowId) ?? 0) < waiter.serial ||
+            this._inboundQueue.length
+        )
+            return NOT_ARRIVED;
+        const isInFont = (documentId: string) =>
+            this._bridge.isDeletedGlyphDocument?.(documentId) !== true;
+        const stopped = [...this._stoppedDocuments].filter(
+            (documentId) =>
+                isInFont(documentId) &&
+                !this._reportedStoppedDocuments.has(documentId)
+        );
+        if (stopped.length)
+            return {
+                kind: 'incomplete',
+                hint: `The main window couldn’t apply an edit of ${stopped
+                    .map((documentId) => this._describeDocument(documentId))
+                    .join(
+                        ', '
+                    )}, so the font doesn’t have it. Try again to go on without it.`,
+                mayStillArrive: false
+            };
+        if ([...this._refusedWhileReadOnly.keys()].some(isInFont))
+            return {
+                kind: 'incomplete',
+                hint: 'The font is read-only in the main window.',
+                mayStillArrive: false
+            };
+        const held = this._documentIdsWithHeldLinkedEdits().find(
+            (documentId) =>
+                isInFont(documentId) &&
+                waiter.heldDocumentIds?.includes(documentId) !== false
+        );
+        if (held)
+            return {
+                kind: 'incomplete',
+                hint: `The main window hasn’t loaded ${this._describeDocument(held)}. If you’re offline, reconnect, then try again.`,
+                mayStillArrive: true
+            };
+        return { kind: 'complete' };
+    }
+    private _documentIdsWithHeldLinkedEdits(): string[] {
+        return this._heldUntilLoaded
             .documentIds()
-            .some((documentId) =>
+            .filter((documentId) =>
                 this._heldUntilLoaded
                     .peek(documentId)
                     .some((packet) => packet.fromCollaborator !== true)
             );
-        if (isEditHeld) return;
-        for (const waiter of [...this._receiptWaiters.values()])
-            if (waiter.arrived) waiter.settle(true);
+    }
+    private _describeDocument(documentId: string): string {
+        if (!documentId.startsWith('glyph:')) return 'the font’s data';
+        const name = this._glyphNameForId(documentId.slice('glyph:'.length));
+        return name ? `the glyph “${name}”` : 'a glyph';
+    }
+    /** Settle the waiters whose edits are in the font, or can’t get there. */
+    private _reportReceipts(): void {
+        for (const waiter of [...this._receiptWaiters]) {
+            const hasArrived =
+                (this._receivedSerials.get(waiter.windowId) ?? 0) >=
+                    waiter.serial && !this._inboundQueue.length;
+            if (hasArrived && !waiter.heldDocumentIds) {
+                waiter.heldDocumentIds = this._documentIdsWithHeldLinkedEdits();
+                // Load them now rather than at the next, ever later, retry.
+                for (const documentId of waiter.heldDocumentIds)
+                    this._requestHydrationForHeldGlyph(documentId);
+            }
+            const arrival = this._linkedEditsArrival(waiter);
+            if (arrival.kind === 'incomplete' && arrival.mayStillArrive)
+                continue;
+            waiter.settle(arrival);
+            // These edits never arrive. Having said so once is enough:
+            // everything else in the font must stay possible to save.
+            if (arrival.kind === 'incomplete')
+                for (const documentId of this._stoppedDocuments)
+                    this._reportedStoppedDocuments.add(documentId);
+        }
     }
     private _sendMainHeartbeat(): void {
         this._send({
