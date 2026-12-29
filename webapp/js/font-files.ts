@@ -876,6 +876,10 @@ async function saveCurrentFontAsFolderSource(
         folderSource: currentFont.folderSource,
         sourceFileHash: currentFont.sourceFileHash
     };
+    existing.isOrigin =
+        previous.path === targetPath &&
+        previous.sourcePlugin === plugin &&
+        previous.folderSource?.isOrigin === true;
     const stripOwned = needsStripOwnedFontData(
         previous.sourcePlugin,
         plugin.getId()

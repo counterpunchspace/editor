@@ -464,6 +464,16 @@ export type UnreadSourceFiles = {
     include_places?: string[];
 };
 
+/** What a save tells the user about UFOs whose features it left alone. */
+export function describeOwnFeatures(ufos: string[]): string {
+    const names = ufos.slice(0, 5).join(', ');
+    const all =
+        ufos.length > 5 ? `${names} and ${ufos.length - 5} more` : names;
+    return ufos.length === 1
+        ? `One UFO had other features than the ones you edited and keeps them: ${all}.`
+        : `${ufos.length} UFOs had other features than the ones you edited and keep them: ${all}.`;
+}
+
 /** The file a UFO's features include, if the user gave access to it. */
 async function readIncludedFile(
     adapter: FileSystemAdapter,
@@ -589,6 +599,11 @@ export function describeUnread(unread: UnreadSourceFiles): string | null {
 export class FolderSourceState {
     readonly format: FolderSourceFormat;
     readonly layout: FolderSourceLayout;
+    /**
+     * Whether the font was read from here. A UFO's features can include files
+     * next to it, which another place doesn't have.
+     */
+    isOrigin = true;
     /** What opening the source left out. */
     unread: UnreadSourceFiles = { files: [], missing: [] };
     private hashes = new Map<string, string>();
