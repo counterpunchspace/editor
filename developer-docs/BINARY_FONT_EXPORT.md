@@ -37,7 +37,14 @@ shard: `font-core`, `font-deps` and each `glyph:<id>`. The `font-core` snapshot
 alone has stations and features but no glyphs, so it is used only when there
 is no bridge.
 
-Before choosing a destination, export checks
+The save picker opens before anything that takes time, because the browser
+allows it only shortly after the user’s click. Pending edits, those of linked
+windows included, and the glyphs of a font from this computer that aren’t
+loaded yet follow once there is a destination, right before the compile. If
+the export then stops, the empty file the picker made is removed.
+
+Before choosing a destination (or, for a font from this computer that is still
+loading glyphs, right before the compile), export checks
 `fontManager.getGlyphResidency()`:
 
 - **No loaded glyphs**: export stops with an error.

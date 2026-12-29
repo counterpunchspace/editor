@@ -624,6 +624,98 @@ describe('binary font export', () => {
         );
     });
 
+    describe('with a linked window that is slow to hand over its edits', () => {
+        const previousRole = window.windowRole;
+        let handOver;
+        let answer;
+        let file;
+
+        beforeEach(() => {
+            window.windowRole = {
+                isMainWindow: () => true,
+                isLinkedWindow: () => false
+            };
+            const windowSync = {
+                channelName: 'c',
+                waitForHeldLinkedEdits: async () => ({ kind: 'complete' })
+            };
+            window.windowSync = windowSync;
+            handOver = jest.fn(
+                () => new Promise((resolve) => (answer = resolve))
+            );
+            window.linkedEditorWindows = new Set([
+                {
+                    closed: false,
+                    windowRole: { isLinkedWindow: () => true },
+                    windowSync,
+                    saveButton: { handPendingEditsToMain: handOver }
+                }
+            ]);
+            window.fontManager.hydrateAllLocalGlyphs = jest.fn(async () => {});
+            file = {
+                name: 'Example.ttf',
+                createWritable: createWritableMock,
+                getFile: async () => ({ size: 0 }),
+                remove: jest.fn(async () => {})
+            };
+        });
+
+        afterEach(() => {
+            window.windowRole = previousRole;
+            delete window.windowSync;
+            delete window.linkedEditorWindows;
+        });
+
+        const until = async (condition) => {
+            for (let i = 0; i < 100 && !condition(); i += 1)
+                await new Promise((resolve) => setTimeout(resolve, 1));
+        };
+
+        test('the save picker opens first, and the font has the edits', async () => {
+            const { exportBinaryFont } = require('../js/binary-font-export');
+            const exported = exportBinaryFont();
+            await until(() => resolvePicker);
+            expect(showSaveFilePickerMock).toHaveBeenCalledTimes(1);
+            expect(handOver).not.toHaveBeenCalled();
+            resolvePicker(file);
+            await until(() => answer);
+            expect(compileCachedMock).not.toHaveBeenCalled();
+            answer({ kind: 'complete' });
+            await exported;
+            expect(compileCachedMock).toHaveBeenCalledTimes(1);
+            expect(file.remove).not.toHaveBeenCalled();
+        });
+
+        test('a cancelled picker does no work', async () => {
+            showSaveFilePickerMock.mockRejectedValue(
+                new DOMException('no', 'AbortError')
+            );
+            const { exportBinaryFont } = require('../js/binary-font-export');
+            await exportBinaryFont();
+            expect(handOver).not.toHaveBeenCalled();
+            expect(
+                window.fontManager.hydrateAllLocalGlyphs
+            ).not.toHaveBeenCalled();
+            expect(compileCachedMock).not.toHaveBeenCalled();
+            expect(alertSpy).not.toHaveBeenCalled();
+        });
+
+        test('missing edits stop the export and leave no empty file', async () => {
+            handOver.mockResolvedValue({
+                kind: 'incomplete',
+                hint: 'Try again in a moment.'
+            });
+            showSaveFilePickerMock.mockResolvedValue(file);
+            const { exportBinaryFont } = require('../js/binary-font-export');
+            await exportBinaryFont();
+            expect(compileCachedMock).not.toHaveBeenCalled();
+            expect(alertSpy).toHaveBeenCalledWith(
+                expect.stringContaining('latest edits didn’t arrive')
+            );
+            expect(file.remove).toHaveBeenCalledTimes(1);
+        });
+    });
+
     test('PM-404: flushes live kerning preview and pending keyboard preview commit before compiling', async () => {
         const previousCanvas = window.glyphCanvas;
         const order = [];

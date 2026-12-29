@@ -48,6 +48,7 @@ type CurrentFont = {
 } & object;
 
 type WritableFileSystemHandle = FileSystemFileHandle & {
+    remove?: () => Promise<void>;
     queryPermission?: (options: {
         mode: 'readwrite';
     }) => Promise<PermissionState>;
@@ -115,6 +116,23 @@ async function canWriteToDestination(
         (await writableHandle.requestPermission({ mode: 'readwrite' })) ===
         'granted'
     );
+}
+
+/**
+ * The save picker creates the file, or empties the one the user chose to
+ * replace, before there is a font to write. Remove what an export that then
+ * stopped would leave behind: an empty file that looks like a font.
+ */
+async function removeEmptyFile(handle: FileSystemFileHandle): Promise<void> {
+    try {
+        if ((await handle.getFile()).size === 0)
+            await (handle as WritableFileSystemHandle).remove?.();
+    } catch (error: unknown) {
+        console.warn(
+            'Could not remove the empty export:',
+            getErrorMessage(error)
+        );
+    }
 }
 
 /** Remove an unusable cached destination from memory and durable storage. */
@@ -397,9 +415,8 @@ async function runBinaryFontExport(
     exportInProgress = true;
     exportFeedbackReset?.();
     exportFeedbackReset = beginExportFeedback();
+    let emptyFile: FileSystemFileHandle | null = null;
     try {
-        await flushPendingEdits();
-
         const currentFont = getCurrentFont();
         const storageKey = getExportDestinationStorageKey(currentFont);
         const assertActiveFontUnchanged = (phase: string) => {
@@ -414,9 +431,13 @@ async function runBinaryFontExport(
             }
         };
 
-        await window.fontManager?.hydrateAllLocalGlyphs?.();
-        assertActiveFontUnchanged('preparing export');
-        if (!(await confirmExportableGlyphs())) {
+        // The browser opens the save picker only for a few seconds after the
+        // user’s click, so whatever takes time comes after it. A font from
+        // this computer loads all its glyphs then, so there is nothing to
+        // ask before.
+        const loadsEveryGlyph =
+            window.fontManager.usesLocalSparseHydration?.() === true;
+        if (!loadsEveryGlyph && !(await confirmExportableGlyphs())) {
             return;
         }
         assertActiveFontUnchanged('preparing export');
@@ -429,7 +450,15 @@ async function runBinaryFontExport(
         if (!handle) {
             return;
         }
+        if (!previousDestination) emptyFile = handle;
         assertActiveFontUnchanged('choosing an export destination');
+
+        await flushPendingEdits();
+        await window.fontManager.hydrateAllLocalGlyphs?.();
+        assertActiveFontUnchanged('preparing export');
+        if (loadsEveryGlyph && !(await confirmExportableGlyphs())) {
+            return;
+        }
 
         const compiled = await compileFullFont();
         assertActiveFontUnchanged('exporting the binary font');
@@ -439,6 +468,7 @@ async function runBinaryFontExport(
                 const writeBuffer = toTransferableArrayBuffer(compiled.bytes);
                 await writable.write(writeBuffer);
                 await writable.close();
+                emptyFile = null;
             } catch (writeError: unknown) {
                 await writable.abort?.().catch(() => undefined);
                 throw writeError;
@@ -471,6 +501,7 @@ async function runBinaryFontExport(
         console.error('Binary font export failed:', message);
         window.alert(`Unable to export binary font: ${message}`);
     } finally {
+        if (emptyFile) await removeEmptyFile(emptyFile);
         exportFeedbackReset?.();
         exportFeedbackReset = null;
         exportInProgress = false;
