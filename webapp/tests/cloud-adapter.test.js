@@ -64,6 +64,7 @@ function encodeTestReceiptFrame(receipt) {
 }
 const { createLogEntry } = require('../js/change-log');
 const {
+    createLinkedWindowCatchUpEnvelope,
     createCollaborationMessageEnvelopeFromChangeLogEntries,
     createCollaborationMessageEnvelope,
     collaborationMessageKey
@@ -1234,14 +1235,8 @@ describe('CloudAdapter outbound updates', () => {
         };
         adapter._applySyncCollaborationHistory([
             {
-                schemaVersion: 1,
-                transactionId: 'tx-9',
-                localSequence: 9,
-                glyphRevision: 'writer:9',
-                changes: [],
-                metadata: {},
-                summary: 'Edit',
-                timestamp: 1
+                ...createLinkedWindowCatchUpEnvelope('glyph:abc', 'writer'),
+                glyphRevision: 'writer:9'
             }
         ]);
         const row = new Uint8Array([1, 2, 3]);
