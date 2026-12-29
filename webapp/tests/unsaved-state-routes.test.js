@@ -650,6 +650,150 @@ describe.each(ROUTES)(
     }
 );
 
+// A UFO’s save writes these files alone. A second mark of an edit that the
+// engine has named must not turn it into a save of every file (PM-29).
+describe('a local font: the save plan stays partial after', () => {
+    const plan = () =>
+        fontManager.currentFont.documentState.changes.plan('ufo', true);
+    const ofGlyphs = (...names) => ({
+        glyphs: names,
+        fontLevel: false,
+        full: false
+    });
+    const OF_FONT = { glyphs: [], fontLevel: true, full: false };
+    const route = (name) => ROUTES.find((route) => route.name === name).edit;
+    const node = (index) => drawing('a').shapes[0].asPath().nodes[index];
+    const select = (...nodeIndexes) => {
+        const outlineEditor = editOnCanvas('a');
+        outlineEditor.selectedPoints = nodeIndexes.map((nodeIndex) => ({
+            contourIndex: 0,
+            nodeIndex
+        }));
+        return outlineEditor;
+    };
+
+    test.each([
+        ['a Font info name', route('font info name'), OF_FONT],
+        [
+            'a Font info value',
+            () => fontInfoManager.commitRootFontFieldValue('note', 'new'),
+            OF_FONT
+        ],
+        ['feature code', route('features editor'), OF_FONT],
+        [
+            'a feature class',
+            () => {
+                fontInfoManager.featuresEditor = null;
+                fontInfoManager.commitFeatureStructureChange({
+                    label: 'Add class',
+                    mutate: (features) => {
+                        features.classes.C = { code: 'a b', automatic: false };
+                    }
+                });
+            },
+            OF_FONT
+        ],
+        ['kerning', route('kerning on the canvas'), OF_FONT],
+        [
+            'a kerning group',
+            () =>
+                canvas.updateTextModeKerningGroupMembership(
+                    'first',
+                    'a',
+                    'G',
+                    true
+                ),
+            OF_FONT
+        ],
+        [
+            'a glyph’s codepoints',
+            () => (model().findGlyph('a').codepoints = [97, 170]),
+            { ...OF_FONT, glyphs: ['a'] }
+        ],
+        [
+            'a glyph’s export flag',
+            () => (model().findGlyph('a').exported = false),
+            { ...OF_FONT, glyphs: ['a'] }
+        ],
+        [
+            'an outline moved by key',
+            route('canvas outline edit (arrow key)'),
+            ofGlyphs('a')
+        ],
+        [
+            'a sidebearing',
+            route('sidebar value (left sidebearing)'),
+            ofGlyphs('a')
+        ],
+        [
+            'nodes deleted on the canvas',
+            () => select(1).deleteSelectedNodes(),
+            ofGlyphs('a')
+        ],
+        [
+            'a node made smooth',
+            async () => {
+                node(1).smooth = true;
+                await fontManager.currentFont.save();
+                const outlineEditor = select(1);
+                outlineEditor.togglePointSmoothSelection(
+                    outlineEditor.selectedPoints
+                );
+            },
+            ofGlyphs('a')
+        ],
+        [
+            'a drawing deleted on the canvas',
+            async () => {
+                const { id } = model().findGlyph('a').addDrawing(400, {
+                    type: 'AssociatedWithMaster',
+                    master: 'M1'
+                });
+                await fontManager.currentFont.save();
+                expect(
+                    await editOnCanvas('a').deleteDrawingById(id, {
+                        glyphName: 'a'
+                    })
+                ).toBe(true);
+            },
+            // Recorded as the whole glyph, which lib.plist mentions, too.
+            { ...OF_FONT, glyphs: ['a'] }
+        ],
+        [
+            'text typed on the canvas',
+            async () => {
+                await ensureStartupStateReady(canvas);
+                const before = version();
+                canvas.textRunEditor.insertText('b');
+                await until(() => version() > before);
+            },
+            OF_FONT
+        ],
+        [
+            'a linked window’s edit',
+            route('a linked window’s edit, in the main window'),
+            ofGlyphs('b')
+        ]
+    ])('%s', async (_name, edit, expected) => {
+        const before = version();
+        await edit(1);
+        await until(() => version() > before);
+        await settle(30);
+        expect(fontManager.currentFont.documentState.isUnsaved).toBe(true);
+        expect(plan()).toEqual(expected);
+    });
+
+    test('an undo that a metrics key passes on: both glyphs', async () => {
+        model().findGlyph('a').rightMetricsKey = '=b';
+        drawing('b').rsb = 77;
+        await fontManager.currentFont.save();
+        engine().undo();
+        const { glyphs: names, ...rest } = plan();
+        expect(names.sort()).toEqual(['a', 'b']);
+        expect(rest).toEqual({ fontLevel: false, full: false });
+    });
+});
+
 describe('a local font: changes that skip markDirty', () => {
     test('what the tabs look like is noted for the next save, and is no edit', async () => {
         canvas.editorTabs.loadFromFont(undefined, {
@@ -935,6 +1079,20 @@ describe('the font itself changes', () => {
             drawing('B').width = 500;
             await changeWidthOnDisk('B', 888);
             expect(unsaved()).toBe(false);
+        }, 60000);
+
+        test('not at all, but one was edited: a save writes no other', async () => {
+            const write = jest.spyOn(store.plugin.getAdapter(), 'writeFile');
+            const outlineEditor = editOnCanvas('A');
+            outlineEditor.selectedDrawingId = drawing('A').id;
+            outlineEditor.refreshSelectedDrawingFromModel();
+            await canvas.commitPropertyPanelValue('left', '60');
+            expect(unsaved()).toBe(true);
+            await fontManager.currentFont.save();
+            const written = write.mock.calls.map(([file]) => file);
+            expect(written.filter((file) => file.endsWith('.glif'))).toEqual([
+                `${root}/glyphs/A_.glif`
+            ]);
         }, 60000);
 
         test('undone, the font stays unsaved when another glyph is taken from disk', async () => {
