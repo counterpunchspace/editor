@@ -5332,6 +5332,17 @@ export class PatchSyncEngine {
             (id) => this._catalogGlyphName(id) || id
         );
     }
+    /**
+     * `glyphNames` and every glyph that an edit of them would rewrite. While
+     * all of these are resident, `listSparseWriteBlockers` lists none.
+     */
+    listSparseEditGlyphIds(glyphNames: Iterable<string>): string[] {
+        if (!this._sparseSession) return [];
+        const { sourceIds } = this._resolveSparseSourceGlyphIds(glyphNames);
+        const closureIds =
+            this._sparseWriteClosureGlyphIdsForSourceIds(sourceIds);
+        return [...new Set([...sourceIds, ...closureIds])];
+    }
     private _listNonResidentMetricsKeyReferences(
         rawKey: string
     ): Array<{ name: string; glyphId: string }> {

@@ -19946,6 +19946,37 @@ fn cw152_gsub_reachable_fip001_and_unexported_dep_detected_when_subset_cache_col
     clear_font_cache();
 }
 
+/// A UFO's features can include a file nobody can read here.
+#[test]
+fn features_with_an_unread_include_compile_without_it() {
+    clear_font_cache();
+    let mut font = babelfont::Font::new();
+    let m1 = babelfont::Master::new("Regular", "M1", Default::default());
+    font.masters.push(m1);
+    font.features = babelfont::Features::from_fea(
+        "include(../gone.fea);\nfeature liga { sub a b by a_b; } liga;",
+    );
+    for name in ["a", "b", "c", "a_b"] {
+        let mut g = babelfont::Glyph::new(name);
+        g.exported = true;
+        let mut l = babelfont::Layer::new(500.0);
+        l.id = Some("M1".to_string());
+        l.master = babelfont::LayerType::DefaultForMaster("M1".to_string());
+        g.layers.push(l);
+        font.glyphs.push(g);
+    }
+    assert!(gsub_closure::GsubClosureGraph::build_with_universe(&font, &[]).is_ok());
+    assert!(validate_feature_font(&font).is_ok());
+    let closure = ["a", "b", "a_b"].map(String::from);
+    let subset = subset_features_from_source(&font, &font.features, &closure).unwrap();
+    assert!(subset.to_fea().contains("sub a b by a_b"));
+    let compiled = babelfont::convertors::fontir::BabelfontIrSource::compile_filtered(
+        font,
+        Default::default(),
+    );
+    assert!(compiled.is_ok(), "{:?}", compiled.err());
+}
+
 #[test]
 fn cw153_pruned_features_cache_misses_when_closure_subset_changes() {
     clear_font_cache();

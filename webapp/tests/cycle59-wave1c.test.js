@@ -287,6 +287,151 @@ describe('Cycle 59 Wave 1C: compile-purpose sparse hydration preserves UI revers
         );
     });
 
+    // PM-31: the compile of a long text needs more glyphs than the budget. It
+    // unloaded those that an edit had asked for just before, so that the edit
+    // was refused.
+    test.each([
+        ['a queued compile', 'compile'],
+        ['a queued ui', 'ui'],
+        ['a compile that the end of the hydration starts', null]
+    ])(
+        '%s pass over the whole budget keeps the glyphs that an edit waits for',
+        async (_name, purpose) => {
+            const glyphCatalog = {};
+            const shards = new Map();
+            const liveDocs = new Map();
+            const add = (id, name, base) => {
+                glyphCatalog[id] = {
+                    glyphId: id,
+                    name,
+                    codepoints: [],
+                    ...(base ? { componentIds: [base.id] } : {})
+                };
+                const shapes = base
+                    ? [{ reference: base.name, transform: [1, 0, 0, 1, 0, 0] }]
+                    : [];
+                shards.set(
+                    glyphDocumentId(id),
+                    encodeGlyphShard({
+                        id,
+                        name,
+                        codepoints: [],
+                        layers: [{ id: 'm1', width: 600, shapes }]
+                    })
+                );
+            };
+            add('g-P', 'P');
+            add('g-peso', 'peso', { id: 'g-P', name: 'P' });
+            const textNames = [];
+            for (let i = 0; i <= SPARSE_RESIDENT_GLYPH_BUDGET; i++) {
+                add(`g-${i}`, `text_${i}`);
+                textNames.push(`text_${i}`);
+            }
+            const depsDoc = new Y.Doc();
+            depsDoc.getMap('deps').set('g-peso', { 'g-P': 'component' });
+
+            let working = [];
+            const load = (documentId, bytes) => {
+                const doc = new Y.Doc({ gc: false });
+                Y.applyUpdate(doc, bytes);
+                liveDocs.set(documentId, doc);
+                return true;
+            };
+            window.patchSyncEngine = {
+                depsDoc,
+                hasSparseWorkingSet: () => true,
+                listSparseWorkingGlyphIds: () => [...working],
+                replaceSparseWorkingGlyphIds: (ids) => {
+                    working = [...ids];
+                },
+                listSparseEditGlyphIds: (names) =>
+                    [...names].includes('P') ? ['g-P', 'g-peso'] : [],
+                listLiveGlyphDocumentIds: () => [...liveDocs.keys()],
+                hasResidentGlyphDocument: (id) => liveDocs.has(id),
+                getDocumentInstance: (id) => liveDocs.get(id) || null,
+                applyDocumentCatchUp: load,
+                unloadCleanGlyphDocuments: (keepIds) => {
+                    const keep = new Set([...keepIds].map(glyphDocumentId));
+                    const gone = [...liveDocs.keys()].filter(
+                        (id) => !keep.has(id)
+                    );
+                    for (const id of gone) liveDocs.delete(id);
+                    return gone;
+                },
+                encodeDocumentState: () => null,
+                setDocumentLogCursor: () => {},
+                getDocumentLogCursor: () => null
+            };
+            window.windowSync = { hasLinkedPeers: () => false };
+            window.glyphCanvas = {
+                outlineEditor: { active: false },
+                getCurrentGlyphName: () => null
+            };
+            const plugin = new CloudPlugin();
+            jest.spyOn(plugin, 'activeAssetId', 'get').mockReturnValue('a');
+            plugin._liveSession = {
+                getReusableCredentials: () => ({
+                    token: 'tok',
+                    roomUrl: 'https://rooms.test/a'
+                }),
+                getRetainedGlyphIds: () => []
+            };
+            jest.spyOn(plugin, '_shallowFontJsonForGlyphs').mockReturnValue({
+                upm: 1000,
+                masters: [{ id: 'm1', name: 'Regular', location: {} }],
+                glyphs: [],
+                format_specific: {
+                    'com.counterpunch.cloud': { schemaVersion: 1, glyphCatalog }
+                }
+            });
+            jest.spyOn(
+                CloudAdapter.prototype,
+                'hydrateDocumentSet'
+            ).mockImplementation(
+                async (_token, _roomUrl, ids) =>
+                    new Map(ids.map((id) => [id, shards.get(id)]))
+            );
+
+            const edit = plugin.ensureSparseHydration({
+                glyphNames: ['P'],
+                purpose: 'ui'
+            });
+            const compileText = () =>
+                plugin.ensureSparseHydration({
+                    glyphNames: textNames,
+                    purpose: purpose ?? 'compile'
+                });
+            let text = null;
+            if (purpose) text = compileText();
+            else {
+                // All of the text is there, so that the pass has no fetch to
+                // wait for.
+                for (const id of shards.keys()) load(id, shards.get(id));
+                window.addEventListener(
+                    'fontModelSync',
+                    () => (text = compileText()),
+                    { once: true }
+                );
+            }
+            await edit;
+            // The edit waits behind the font manager and other callers.
+            for (let i = 0; i < 10; i++) await Promise.resolve();
+            expect(liveDocs.has('glyph:g-P')).toBe(true);
+            expect(liveDocs.has('glyph:g-peso')).toBe(true);
+            expect(working).toEqual(expect.arrayContaining(['g-P', 'g-peso']));
+            expect(text).not.toBeNull();
+            await text;
+            await new Promise((resolve) => setTimeout(resolve));
+
+            // Nobody waits for an edit any more.
+            await plugin.ensureSparseHydration({
+                glyphNames: textNames,
+                purpose: 'compile'
+            });
+            expect(liveDocs.has('glyph:g-peso')).toBe(false);
+        }
+    );
+
     test('purpose:compile respects SPARSE_RESIDENT_GLYPH_BUDGET while always keeping active outline editor glyph', async () => {
         const totalPrevious = SPARSE_RESIDENT_GLYPH_BUDGET + 25;
         const glyphCatalog = {};

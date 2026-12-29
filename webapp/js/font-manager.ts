@@ -82,6 +82,7 @@ import {
 import { catalogFromCoreJson } from './filesystem-plugins/cloud-glyph-catalog';
 import {
     designspaceUfoDirs,
+    describeOwnFeatures,
     FolderSaveTracker,
     FolderSourceState,
     folderSourceFormatForPath,
@@ -126,6 +127,7 @@ import type {
     LivePreviewCompile,
     LivePreviewDrawingRecord
 } from './linked-live-preview';
+import { showNotice } from './font-windows/dialogs';
 import { showProceedDialog } from './ui/confirm-dialog';
 import { flushPendingEdits, mayReplaceCurrentFont } from './pending-edits';
 import {
@@ -190,9 +192,12 @@ type FolderSourceEntries = {
     removed: string[];
     /**
      * Files a full save leaves as they are: the glyphs that only a UFO's
-     * extra layers have, which the font doesn't hold.
+     * extra layers have, which the font doesn't hold, and its features unless
+     * they were edited.
      */
     kept?: string[];
+    /** UFOs that keep other features than those that were edited. */
+    own_features?: string[];
 };
 
 const FOLDER_WRITE_CONCURRENCY = 8;
@@ -493,6 +498,8 @@ export async function serializeFolderSourceEntries(
         glyphs: string[] | null;
         fontLevel: boolean;
         layoutEntries: Record<string, string>;
+        /** The font was read from there, see `FolderSourceState.isOrigin`. */
+        isOrigin: boolean;
         /** Designspace: the document's file name. */
         document?: string;
     },
@@ -1056,6 +1063,8 @@ export class OpenedFont {
             }
         }
     }
+    /** Every save after an edit of the features would say it again. */
+    private isToldOwnFeatures = false;
     /** The last save asked for, settled once it has ended. */
     private lastSave?: Promise<void>;
     /** Resolves once the saves asked for so far have ended. */
@@ -1237,6 +1246,7 @@ export class OpenedFont {
         const plan = changes.plan(format, this.hasUnsavedChanges);
         const root = folderSourceRoot(this.path, format);
         const layoutEntries = state.layoutEntries();
+        const { isOrigin } = state;
         const document = state.layout.document;
         let entries: FolderSourceEntries | null = null;
         if (window.fontManager?.isLinkedLocalSparseFont?.()) {
@@ -1263,6 +1273,7 @@ export class OpenedFont {
                             glyphs: plan.glyphs,
                             fontLevel: plan.fontLevel,
                             layoutEntries,
+                            isOrigin,
                             document,
                             ...glyphsSaveVersionField
                         })
@@ -1280,6 +1291,7 @@ export class OpenedFont {
                         glyphs: plan.glyphs,
                         fontLevel: plan.fontLevel,
                         layoutEntries,
+                        isOrigin,
                         document
                     },
                     this.glyphsSaveVersion
@@ -1313,6 +1325,7 @@ export class OpenedFont {
                             glyphs: null,
                             fontLevel: true,
                             layoutEntries,
+                            isOrigin,
                             document,
                             ...glyphsSaveVersionField
                         })
@@ -1322,7 +1335,13 @@ export class OpenedFont {
                 entries = (await serializeFolderSourceEntries(
                     format,
                     this.folderSourceJson(null, options?.stripOwned),
-                    { glyphs: null, fontLevel: true, layoutEntries, document },
+                    {
+                        glyphs: null,
+                        fontLevel: true,
+                        layoutEntries,
+                        isOrigin,
+                        document
+                    },
                     this.glyphsSaveVersion
                 )) as FolderSourceEntries;
             }
@@ -1404,6 +1423,10 @@ export class OpenedFont {
             for (const [relativePath, text] of changed)
                 state.record(relativePath, text);
             for (const relativePath of stale) state.forget(relativePath);
+        }
+        if (entries.own_features?.length && !this.isToldOwnFeatures) {
+            this.isToldOwnFeatures = true;
+            showNotice(describeOwnFeatures(entries.own_features));
         }
         console.log(
             `Saved ${this.path}: ${changed.length} file(s) written, ${stale.length} removed`

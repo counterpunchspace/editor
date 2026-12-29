@@ -2113,7 +2113,9 @@ fn replace_parsed_glyph_in_font_cache_indexed(
 
 /// Parse and validate features against an unpublished native font cache.
 fn validate_feature_font(font: &babelfont::Font) -> Result<(), JsValue> {
-    let fea = font.features.to_fea();
+    let fea = font
+        .features
+        .to_compilable_fea(font.source.as_deref());
     let glyph_names: Vec<String> = font
         .glyphs
         .iter()
@@ -5507,7 +5509,7 @@ fn subset_features_from_source(
         .map(String::as_str)
         .filter(|name| old_set.contains(name))
         .collect();
-    let fea_text = source_features.to_fea();
+    let fea_text = source_features.to_compilable_fea(font.source.as_deref());
     let has_include = fea_text.match_indices("include").any(|(idx, _)| {
         fea_text[idx + "include".len()..]
             .trim_start()
@@ -6536,7 +6538,9 @@ fn validate_feature_source_uncached(options: &CompilationOptions) -> Result<(), 
         apply_filter_pipeline_inner(validation_font, options, true, true)
     };
     let filtered_font = filtered_font.map_err(as_text)?;
-    let fea = filtered_font.features.to_fea();
+    let fea = filtered_font
+        .features
+        .to_compilable_fea(filtered_font.source.as_deref());
     let glyph_map = GlyphMap::new(filtered_font.glyphs.iter().map(|glyph| glyph.name.as_str()))
         .map_err(|error| format!("Feature validation failed: {:?}", error))?;
     let include_dir = filtered_font

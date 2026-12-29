@@ -72,7 +72,7 @@ impl GsubClosureGraph {
     /// full glyph universe (e.g. from catalog / glyphOrder in sparse cloud fonts
     /// where `font.glyphs` holds only the hydrated working set).
     pub fn build_with_universe(font: &Font, universe_names: &[String]) -> Result<Self, String> {
-        let fea_text = font.features.to_fea();
+        let fea_text = font.features.to_compilable_fea(font.source.as_deref());
         let mut seen: HashSet<&str> =
             HashSet::with_capacity(font.glyphs.len() + universe_names.len());
         let mut glyph_names: Vec<&str> =

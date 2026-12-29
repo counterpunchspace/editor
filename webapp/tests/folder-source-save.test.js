@@ -10,6 +10,7 @@ const {
     collectFolderSourceEntries,
     FolderSourceState,
     hashBytes,
+    describeOwnFeatures,
     describeUnread,
     readFolderSource
 } = require('../js/folder-source');
@@ -361,6 +362,85 @@ describe('saving folder sources file by file', () => {
         expect((await savedFeatures()).trim()).toBe('# edited');
         const outside = (file) => !file.startsWith(`${root}/`);
         expect([...writes, ...deletions].filter(outside)).toEqual([]);
+    });
+
+    test('Save As over another project never keeps its include statement', async () => {
+        const { saveCurrentFontAs } = require('../js/font-files');
+        const name = 'YanoneKaffeesatz-Bold.ufo';
+        const include = 'include(all.fea);\n';
+        const encode = (text) => new TextEncoder().encode(text);
+        const tree = new Map();
+        for (const [folder, code] of [
+            ['fonts', '# ours\n'],
+            ['others', '# theirs\n']
+        ]) {
+            for (const [file, bytes] of loadExampleTree(
+                name,
+                `/${folder}/${name}`
+            ))
+                tree.set(file, bytes);
+            tree.set(`/${folder}/${name}/features.fea`, encode(include));
+            tree.set(`/${folder}/all.fea`, encode(code));
+        }
+        const { files, plugin } = memoryDiskOf(tree);
+        const root = `/fonts/${name}`;
+        const { entries, state } = await readFolderSource(
+            plugin.getAdapter(),
+            root,
+            'ufo'
+        );
+        const texts = Object.fromEntries(
+            Object.entries(entries).map(([file, bytes]) => [
+                file,
+                new TextDecoder().decode(bytes)
+            ])
+        );
+        await fontManager.loadFont(
+            open_font_file(name, JSON.stringify(texts)),
+            root,
+            plugin
+        );
+        const font = fontManager.currentFont;
+        font.folderSource = state;
+        const features = (folder) =>
+            new TextDecoder().decode(
+                files.get(`/${folder}/${name}/features.fea`)
+            );
+        const { fontManager: previousManager } = window;
+        window.fontManager = fontManager;
+        try {
+            const saveAs = (folder) =>
+                saveCurrentFontAs(plugin, `/${folder}/${name}`, {
+                    exists: true
+                });
+            // Over itself, it is still where it was read.
+            await saveAs('fonts');
+            expect(features('fonts')).toBe(include);
+            await saveAs('others');
+            expect(features('others').trim()).toBe('# ours');
+            // Nor do the saves after it, once an edit is undone.
+            const prefix = font.babelfontData.features.prefixes.anonymous;
+            const read = prefix.code;
+            for (const code of ['# edited\n', read]) {
+                prefix.code = code;
+                font.folderSaveTracker.requireFullSave();
+                font.hasUnsavedChanges = true;
+                await font.save();
+                expect(features('others').trim()).toBe(code.trim());
+            }
+            expect(features('fonts')).toBe(include);
+        } finally {
+            window.fontManager = previousManager;
+        }
+    });
+
+    test('the notice names the UFOs that keep features of their own', () => {
+        expect(describeOwnFeatures(['Bold.ufo'])).toBe(
+            'One UFO had other features than the ones you edited and keeps them: Bold.ufo.'
+        );
+        expect(describeOwnFeatures([...'abcdefg'])).toBe(
+            '7 UFOs had other features than the ones you edited and keep them: a, b, c, d, e and 2 more.'
+        );
     });
 
     test('CW-36: the notice names what a font opens without', () => {
