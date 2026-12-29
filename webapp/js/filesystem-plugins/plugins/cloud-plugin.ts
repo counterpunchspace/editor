@@ -40,6 +40,7 @@ import {
     type CloudSeededShardAttestation,
     type CloudShardIoOptions
 } from '../../cloud-adapter';
+import type { HydratedShard } from '../../cloud-adapter-shard-io';
 import {
     CLOUD_SUBSCRIPTION_LAPSED_CODE,
     CloudRoomTokenError,
@@ -3253,7 +3254,7 @@ export class CloudPlugin extends FilesystemPlugin {
                         (bridge.listLiveGlyphDocumentIds?.() ?? []).map(
                             (documentId) => documentId.slice('glyph:'.length)
                         ),
-                    applyGlyphUpdate: (documentId, bytes) => {
+                    applyGlyphUpdate: (documentId, { bytes, logId }) => {
                         glyphRecordCache.delete(
                             documentId.slice('glyph:'.length)
                         );
@@ -3285,7 +3286,6 @@ export class CloudPlugin extends FilesystemPlugin {
                         // The document now holds the state through the
                         // log id its hydrate named; its next catch-up asks
                         // only for rows after it.
-                        const logId = hydrator.hydratedLogId(documentId);
                         if (logId === null) loadedWithoutLogId.push(documentId);
                         else {
                             rememberLoadedDocumentLogCursor(
@@ -5345,7 +5345,7 @@ export class CloudPlugin extends FilesystemPlugin {
         roomUrl: string,
         _assetId: string,
         ioOptions?: CloudShardIoOptions
-    ): Promise<Map<string, Uint8Array>> {
+    ): Promise<Map<string, HydratedShard>> {
         // Live rooms are the sole content truth — no published-pair alignment.
         return hydrator.hydrateDocumentSet(
             token,

@@ -10,6 +10,7 @@
  * pipeline on 401, error, cancel, or mismatch.
  */
 import { CloudAdapter } from '../../cloud-adapter';
+import type { HydratedShard } from '../../cloud-adapter-shard-io';
 import {
     fetchCloudRoomToken,
     type CloudRoomTokenResult
@@ -44,22 +45,17 @@ export const INITIAL_STRUCTURAL_DOCUMENT_IDS = [
 ] as const;
 
 export interface SpeculativeStructuralPackResult {
-    shards: Map<string, Uint8Array>;
-    logIds: Map<string, number | null>;
+    shards: Map<string, HydratedShard>;
     durationMs: number;
 }
 
 export interface SpeculativeGlyphPackResult {
     requestedIds: string[];
-    shards: Map<string, Uint8Array>;
-    logIds: Map<string, number | null>;
+    shards: Map<string, HydratedShard>;
     durationMs: number;
 }
 
-export interface SpeculativeGlyphBatch {
-    shards: Map<string, Uint8Array>;
-    logIds: Map<string, number | null>;
-}
+export type SpeculativeGlyphBatch = Map<string, HydratedShard>;
 
 export type SpeculativeGlyphBatchSubscriber = (
     batch: SpeculativeGlyphBatch
@@ -189,13 +185,8 @@ export function startSpeculativeCloudOpenPrefetch(
                 [...INITIAL_STRUCTURAL_DOCUMENT_IDS],
                 controller ? { signal: controller.signal } : undefined
             );
-            const logIds = new Map<string, number | null>();
-            for (const documentId of shards.keys()) {
-                logIds.set(documentId, hydrator.hydratedLogId(documentId));
-            }
             return {
                 shards,
-                logIds,
                 durationMs: nowMs() - t0
             };
         } finally {
@@ -299,39 +290,17 @@ export function startSpeculativeCloudOpenPrefetch(
                                 ) {
                                     return;
                                 }
-                                const batchLogIds = new Map<
-                                    string,
-                                    number | null
-                                >();
-                                for (const documentId of batchShards.keys()) {
-                                    batchLogIds.set(
-                                        documentId,
-                                        hydrator.hydratedLogId(documentId)
-                                    );
-                                }
-                                const batch: SpeculativeGlyphBatch = {
-                                    shards: batchShards,
-                                    logIds: batchLogIds
-                                };
                                 if (glyphBatchSubscriber) {
-                                    glyphBatchSubscriber(batch);
+                                    glyphBatchSubscriber(batchShards);
                                 } else {
-                                    bufferedGlyphBatches.push(batch);
+                                    bufferedGlyphBatches.push(batchShards);
                                 }
                             }
                         }
                     );
-                    const logIds = new Map<string, number | null>();
-                    for (const documentId of shards.keys()) {
-                        logIds.set(
-                            documentId,
-                            hydrator.hydratedLogId(documentId)
-                        );
-                    }
                     return {
                         requestedIds: [...glyphShardIds],
                         shards,
-                        logIds,
                         durationMs: nowMs() - t0
                     };
                 } finally {

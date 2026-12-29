@@ -17,6 +17,7 @@ import {
     CloudDocumentSet,
     hydrateSparseGlyphsToFixedPoint
 } from '../js/filesystem-plugins/cloud-document-set';
+import { hydratedShards } from './helpers/hydrated-shards';
 
 describe('Mega-Round 23 Collab audit fixes (#1246.1–.8)', () => {
     const originalFetch = global.fetch;
@@ -105,7 +106,9 @@ describe('Mega-Round 23 Collab audit fixes (#1246.1–.8)', () => {
                 }),
                 _hydrateCoreDepsConsistent: jest
                     .fn()
-                    .mockResolvedValue(new Map([['font-core', coreBytes]])),
+                    .mockResolvedValue(
+                        hydratedShards([['font-core', coreBytes]])
+                    ),
                 _syncEngineReadOnly: jest.fn(),
                 _attachLiveSession: attachMock,
                 syncCatalogGlyphCount: syncCatalogMock
@@ -338,7 +341,7 @@ describe('Mega-Round 23 Collab audit fixes (#1246.1–.8)', () => {
                     };
                 },
                 loadedGlyphIds: () => loaded.keys(),
-                applyGlyphUpdate: (documentId, bytes) => {
+                applyGlyphUpdate: (documentId, { bytes }) => {
                     loaded.set(documentId.slice('glyph:'.length), bytes);
                 },
                 depsMap: () => docSet.depsDoc.getMap('deps'),
@@ -350,7 +353,7 @@ describe('Mega-Round 23 Collab audit fixes (#1246.1–.8)', () => {
                 { glyphId: 'gA', name: 'A' },
                 { glyphId: 'gB', name: 'B' }
             ],
-            fetchGlyphs: async () => new Map([['glyph:gA', glyphBytes]])
+            fetchGlyphs: async () => hydratedShards([['glyph:gA', glyphBytes]])
         });
 
         expect(result.loadedIds).toEqual(['gA']);

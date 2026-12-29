@@ -55,8 +55,6 @@ describe('Cycle 24 Wave 1 Collab & Memory fixes', () => {
 
     test('CT-94: _hydratePackOnce only commits receipt-confirmed shards when stream fails mid-flight', async () => {
         const adapter = new CloudAdapter({ assetId: 'asset-ct94' });
-        const noteSpy = jest.fn();
-        adapter._noteHydratedLogId = noteSpy;
         const accumulated = new Map();
 
         const shard1 = encodePackShardFrame('glyph:g1', new Uint8Array([1, 2]));
@@ -113,11 +111,7 @@ describe('Cycle 24 Wave 1 Collab & Memory fixes', () => {
             // g1 had a RECEIPT frame -> committed; g2 had no RECEIPT before stream broke -> NOT committed.
             expect(accumulated.has('glyph:g1')).toBe(true);
             expect(accumulated.has('glyph:g2')).toBe(false);
-            expect(noteSpy).toHaveBeenCalledWith('glyph:g1', 7);
-            expect(noteSpy).not.toHaveBeenCalledWith(
-                'glyph:g2',
-                expect.anything()
-            );
+            expect(accumulated.get('glyph:g1').logId).toBe(7);
         } finally {
             global.fetch = prevFetch;
             adapter.disconnect();

@@ -10,6 +10,7 @@
  *    invalidation of stale async non-fused staging.
  */
 const Y = require('yjs');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const {
     CloudPlugin
 } = require('../js/filesystem-plugins/plugins/cloud-plugin');
@@ -241,7 +242,7 @@ describe('Cycle 59 Wave 1C: compile-purpose sparse hydration preserves UI revers
                 const bytes = shardBytesByDocId.get(docId);
                 if (bytes) out.set(docId, bytes);
             }
-            return out;
+            return hydratedShards(out);
         });
 
         // Start a `purpose: 'ui'` hydration for `O` (whose reverse closure
@@ -387,9 +388,8 @@ describe('Cycle 59 Wave 1C: compile-purpose sparse hydration preserves UI revers
             jest.spyOn(
                 CloudAdapter.prototype,
                 'hydrateDocumentSet'
-            ).mockImplementation(
-                async (_token, _roomUrl, ids) =>
-                    new Map(ids.map((id) => [id, shards.get(id)]))
+            ).mockImplementation(async (_token, _roomUrl, ids) =>
+                hydratedShards(ids.map((id) => [id, shards.get(id)]))
             );
 
             const edit = plugin.ensureSparseHydration({
@@ -544,7 +544,7 @@ describe('Cycle 59 Wave 1C: compile-purpose sparse hydration preserves UI revers
                 const bytes = shardBytesByDocId.get(docId);
                 if (bytes) out.set(docId, bytes);
             }
-            return out;
+            return hydratedShards(out);
         });
 
         await plugin.ensureSparseHydration({
@@ -625,27 +625,30 @@ describe('Cycle 59 Wave 1C: cloud-open-prefetch abort & incremental onBatchReady
             })
         }));
 
-        jest.spyOn(CloudAdapter.prototype, 'hydratedLogId').mockImplementation(
-            (docId) =>
-                docId === 'glyph:g1' ? 11 : docId === 'glyph:g2' ? 22 : 33
-        );
-
         jest.spyOn(
             CloudAdapter.prototype,
             'hydrateDocumentSet'
         ).mockImplementation(async (_token, _roomUrl, documentIds, options) => {
             if (documentIds.includes(FONT_CORE_DOCUMENT_ID)) {
-                return new Map([[FONT_CORE_DOCUMENT_ID, new Uint8Array([1])]]);
+                return hydratedShards([
+                    [FONT_CORE_DOCUMENT_ID, new Uint8Array([1])]
+                ]);
             }
-            const chunk1 = new Map([['glyph:g1', new Uint8Array([10])]]);
+            const chunk1 = hydratedShards(
+                [['glyph:g1', new Uint8Array([10])]],
+                { 'glyph:g1': 11 }
+            );
             options?.onBatchReady?.(chunk1, ['glyph:g1'], 0);
 
             await batch2Gate.promise;
 
-            const chunk2 = new Map([
-                ['glyph:g2', new Uint8Array([20])],
-                ['glyph:g3', new Uint8Array([30])]
-            ]);
+            const chunk2 = hydratedShards(
+                [
+                    ['glyph:g2', new Uint8Array([20])],
+                    ['glyph:g3', new Uint8Array([30])]
+                ],
+                { 'glyph:g2': 22, 'glyph:g3': 33 }
+            );
             options?.onBatchReady?.(chunk2, ['glyph:g2', 'glyph:g3'], 1);
 
             return new Map([...chunk1, ...chunk2]);
@@ -659,8 +662,10 @@ describe('Cycle 59 Wave 1C: cloud-open-prefetch abort & incremental onBatchReady
 
         const unsubscribe = entry.subscribeGlyphBatches((batch) => {
             delivered.push({
-                ids: [...batch.shards.keys()],
-                logIds: Object.fromEntries(batch.logIds)
+                ids: [...batch.keys()],
+                logIds: Object.fromEntries(
+                    [...batch].map(([id, shard]) => [id, shard.logId])
+                )
             });
         });
 

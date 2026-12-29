@@ -1,4 +1,5 @@
 const Y = require('yjs');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const { CloudAdapter } = require('../js/cloud-adapter.ts');
 const { CloudDurableWal, recordKey } = require('../js/cloud-durable-wal.ts');
 const { CloudLiveSession } = require('../js/cloud-live-session.ts');
@@ -390,8 +391,8 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
         const coreDoc = new Y.Doc();
         coreDoc.getMap('font').set('units_per_em', 1000);
         const coreBytes = Y.encodeStateAsUpdate(coreDoc);
-        plugin._hydrateCoreDepsConsistent = jest.fn(
-            async () => new Map([[FONT_CORE_DOCUMENT_ID, coreBytes]])
+        plugin._hydrateCoreDepsConsistent = jest.fn(async () =>
+            hydratedShards([[FONT_CORE_DOCUMENT_ID, coreBytes]])
         );
 
         const origDispatch = window.dispatchEvent.bind(window);

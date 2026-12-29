@@ -160,7 +160,6 @@ describe('Mega-Round 10 cloud collab audit fixes', () => {
                 _websiteBaseUrl: 'https://example.test',
                 _assetId: 'asset-1',
                 _noteTransferActivity: jest.fn(),
-                _noteHydratedLogId: jest.fn(),
                 _hydratePack: cloudAdapterShardIoMethods._hydratePack,
                 _hydratePackOnce: cloudAdapterShardIoMethods._hydratePackOnce
             };
@@ -178,7 +177,7 @@ describe('Mega-Round 10 cloud collab audit fixes', () => {
                 cursor
             );
             expect(attempt).toBe(2);
-            expect(result.get('glyph:g1')).toEqual(
+            expect(result.get('glyph:g1').bytes).toEqual(
                 new Uint8Array([10, 20, 30])
             );
             expect(cursor.completed).toBe(1);

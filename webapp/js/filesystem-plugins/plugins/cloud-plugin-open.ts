@@ -34,6 +34,7 @@ import {
 } from '../../rust-doc-store';
 import type * as Y from '../../rust-yrs';
 import { CloudAdapter } from '../../cloud-adapter';
+import type { HydratedShard } from '../../cloud-adapter-shard-io';
 import type { FontModelReadyDetail } from '../../change-bridge-init';
 import {
     CloudDocumentSet,
@@ -189,7 +190,7 @@ export interface CloudPluginOpenHost {
         roomUrl: string,
         assetId: string,
         io?: CloudShardIoOptions
-    ): Promise<Map<string, Uint8Array>>;
+    ): Promise<Map<string, HydratedShard>>;
     _syncEngineReadOnly(): void;
     _attachLiveSession(options: {
         assetId: string;
@@ -658,21 +659,6 @@ export const cloudPluginOpenMethods = {
         let usedSparseHydration = options?.sparseHydration === true;
         let hydratedSparsePreviewOnly = false;
         let hydratedUrlText: string | null = null;
-        // The log id each loaded room state holds every row through (null
-        // when its load path named none), recorded as the document's
-        // catch-up cursor once the bridge holds the state.
-        const loadedLogIds = new Map<string, number | null>();
-        const noteHydratedLogIds = (
-            loaded: Map<string, Uint8Array>
-        ): Map<string, Uint8Array> => {
-            for (const documentId of loaded.keys()) {
-                loadedLogIds.set(
-                    documentId,
-                    hydrator.hydratedLogId(documentId)
-                );
-            }
-            return loaded;
-        };
         const hasOwnCoreDepsOverride = Object.prototype.hasOwnProperty.call(
             this,
             '_hydrateCoreDepsConsistent'
@@ -689,7 +675,7 @@ export const cloudPluginOpenMethods = {
                         progressTotal: initialDocumentIds.length
                     });
                     const structuralT0 = nowMs();
-                    let initialShards: Map<string, Uint8Array> | null = null;
+                    let initialShards: Map<string, HydratedShard> | null = null;
                     if (
                         !hasOwnCoreDepsOverride &&
                         usedPrefetchedToken &&
@@ -701,15 +687,9 @@ export const cloudPluginOpenMethods = {
                             if (
                                 !session.signal.aborted &&
                                 prefetchedPack.shards.get(FONT_CORE_DOCUMENT_ID)
-                                    ?.byteLength
+                                    ?.bytes.byteLength
                             ) {
                                 initialShards = prefetchedPack.shards;
-                                for (const [
-                                    docId,
-                                    logId
-                                ] of prefetchedPack.logIds) {
-                                    loadedLogIds.set(docId, logId);
-                                }
                                 prefetchedHit = true;
                                 phaseTimings.structuralPrefetchMs =
                                     prefetchedPack.durationMs;
@@ -724,26 +704,24 @@ export const cloudPluginOpenMethods = {
                         }
                     }
                     if (!initialShards) {
-                        initialShards = noteHydratedLogIds(
-                            hasOwnCoreDepsOverride
-                                ? await this._hydrateCoreDepsConsistent(
-                                      hydrator,
-                                      token,
-                                      roomUrl,
-                                      assetId,
-                                      io
-                                  )
-                                : await hydrator.hydrateDocumentSet(
-                                      token,
-                                      roomUrl,
-                                      initialDocumentIds,
-                                      io
-                                  )
-                        );
+                        initialShards = hasOwnCoreDepsOverride
+                            ? await this._hydrateCoreDepsConsistent(
+                                  hydrator,
+                                  token,
+                                  roomUrl,
+                                  assetId,
+                                  io
+                              )
+                            : await hydrator.hydrateDocumentSet(
+                                  token,
+                                  roomUrl,
+                                  initialDocumentIds,
+                                  io
+                              );
                     }
                     phaseTimings.structuralPackMs = nowMs() - structuralT0;
-                    const coreBytes = initialShards.get(FONT_CORE_DOCUMENT_ID);
-                    if (!coreBytes?.byteLength) {
+                    const coreShard = initialShards.get(FONT_CORE_DOCUMENT_ID);
+                    if (!coreShard?.bytes.byteLength) {
                         speculativePrefetch?.abort();
                         return;
                     }
@@ -753,25 +731,25 @@ export const cloudPluginOpenMethods = {
                     const coreDecodeT0 = nowMs();
                     const documentSet = new CloudDocumentSet();
                     const applyUpdates = (
-                        entries: Iterable<readonly [string, Uint8Array]>
+                        entries: Iterable<readonly [string, HydratedShard]>
                     ): void => {
-                        for (const [documentId, bytes] of entries) {
+                        for (const [documentId, { bytes }] of entries) {
                             documentSet.applyRemoteUpdate(documentId, bytes);
                         }
                     };
                     let transferredNonGlyphDocs = false;
                     let transferredDepsDoc = false;
                     try {
-                        const depsBytes = initialShards.get(
+                        const depsShard = initialShards.get(
                             FONT_DEPS_DOCUMENT_ID
                         );
                         const coreEntries: Array<
-                            readonly [string, Uint8Array]
-                        > = [[FONT_CORE_DOCUMENT_ID, coreBytes]];
-                        if (depsBytes?.byteLength) {
+                            readonly [string, HydratedShard]
+                        > = [[FONT_CORE_DOCUMENT_ID, coreShard]];
+                        if (depsShard?.bytes.byteLength) {
                             coreEntries.push([
                                 FONT_DEPS_DOCUMENT_ID,
-                                depsBytes
+                                depsShard
                             ]);
                         }
                         applyUpdates(coreEntries);
@@ -779,12 +757,12 @@ export const cloudPluginOpenMethods = {
                         // in their own rooms; the font is not whole without them.
                         const layoutDocumentIds =
                             documentSet.layoutDocumentIds();
-                        const layoutBytes = new Map<string, Uint8Array>();
+                        const layoutShards = new Map<string, HydratedShard>();
                         const unfetchedLayoutIds: string[] = [];
                         for (const documentId of layoutDocumentIds) {
                             const prefetched = initialShards.get(documentId);
-                            if (prefetched?.byteLength) {
-                                layoutBytes.set(documentId, prefetched);
+                            if (prefetched?.bytes.byteLength) {
+                                layoutShards.set(documentId, prefetched);
                             } else if (!initialRequestedIds.has(documentId)) {
                                 unfetchedLayoutIds.push(documentId);
                             }
@@ -798,7 +776,7 @@ export const cloudPluginOpenMethods = {
                                     total: structuralTotal,
                                     message: 'Loading font…'
                                 });
-                                const extraLayoutBytes = noteHydratedLogIds(
+                                const extraLayoutShards =
                                     await hydrator.hydrateDocumentSet(
                                         token,
                                         roomUrl,
@@ -807,20 +785,20 @@ export const cloudPluginOpenMethods = {
                                             progressOffset: session.completed,
                                             progressTotal: session.total
                                         })
-                                    )
-                                );
+                                    );
                                 for (const [
                                     documentId,
-                                    bytes
-                                ] of extraLayoutBytes) {
-                                    if (bytes?.byteLength) {
-                                        layoutBytes.set(documentId, bytes);
+                                    shard
+                                ] of extraLayoutShards) {
+                                    if (shard.bytes.byteLength) {
+                                        layoutShards.set(documentId, shard);
                                     }
                                 }
                             }
                             const missingLayoutIds = layoutDocumentIds.filter(
                                 (documentId) =>
-                                    !layoutBytes.get(documentId)?.byteLength
+                                    !layoutShards.get(documentId)?.bytes
+                                        .byteLength
                             );
                             if (missingLayoutIds.length) {
                                 const fallbackStates = await mapPool(
@@ -849,18 +827,11 @@ export const cloudPluginOpenMethods = {
                                         console.warn(
                                             `Cloud: the pack left out layout room ${documentId}; loaded it from its state`
                                         );
-                                        layoutBytes.set(
-                                            documentId,
-                                            state.bytes
-                                        );
-                                        loadedLogIds.set(
-                                            documentId,
-                                            state.logId
-                                        );
+                                        layoutShards.set(documentId, state);
                                     }
                                 }
                             }
-                            applyUpdates(layoutBytes);
+                            applyUpdates(layoutShards);
                         }
                         const coreJson = documentSet.assembleFontJson();
                         phaseTimings.coreDecodeMs = nowMs() - coreDecodeT0;
@@ -876,8 +847,8 @@ export const cloudPluginOpenMethods = {
                         // concurrently with glyph /pack fetches so checkpointSha256
                         // is already ready when glyphs land.
                         const structuralSha256Promise = Promise.all(
-                            [...coreEntries, ...layoutBytes].map(
-                                async ([documentId, bytes]) =>
+                            [...coreEntries, ...layoutShards].map(
+                                async ([documentId, { bytes }]) =>
                                     [
                                         documentId,
                                         bytes?.byteLength
@@ -889,32 +860,28 @@ export const cloudPluginOpenMethods = {
                         // Prevent unhandled rejection if glyph fetching throws before
                         // `await structuralSha256Promise` is reached (await still rejects).
                         structuralSha256Promise.catch(() => {});
-                        let glyphBytes = new Map<string, Uint8Array>();
+                        let glyphShards = new Map<string, HydratedShard>();
                         const preassembledGlyphShards: PredecodedEncodedShard[] =
                             [];
                         const fetchGlyphs = async (
                             documentIds: string[],
                             onBatchReady?: (
-                                batchResult: Map<string, Uint8Array>,
+                                batchResult: Map<string, HydratedShard>,
                                 batchIds: string[],
                                 index: number
                             ) => void
                         ) =>
-                            noteHydratedLogIds(
-                                await hydrator.hydrateDocumentSet(
-                                    token,
-                                    roomUrl,
-                                    documentIds,
-                                    {
-                                        ...shardIoOptionsFromSession(session, {
-                                            progressOffset: session.completed,
-                                            progressTotal: session.total
-                                        }),
-                                        ...(onBatchReady
-                                            ? { onBatchReady }
-                                            : {})
-                                    }
-                                )
+                            await hydrator.hydrateDocumentSet(
+                                token,
+                                roomUrl,
+                                documentIds,
+                                {
+                                    ...shardIoOptionsFromSession(session, {
+                                        progressOffset: session.completed,
+                                        progressTotal: session.total
+                                    }),
+                                    ...(onBatchReady ? { onBatchReady } : {})
+                                }
                             );
                         if (options?.deferGlyphHydration) {
                             // Linked windows take glyph residency from the main
@@ -950,31 +917,14 @@ export const cloudPluginOpenMethods = {
                                 }
                             }
                             const ingestGlyphBatch = (
-                                batchResult: Map<string, Uint8Array>,
-                                explicitLogIds?: Map<string, number | null>
+                                batchResult: Map<string, HydratedShard>
                             ): void => {
-                                if (explicitLogIds) {
-                                    for (const documentId of batchResult.keys()) {
-                                        if (!catalogDocIdSet.has(documentId)) {
-                                            continue;
-                                        }
-                                        if (explicitLogIds.has(documentId)) {
-                                            loadedLogIds.set(
-                                                documentId,
-                                                explicitLogIds.get(
-                                                    documentId
-                                                ) ?? null
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    noteHydratedLogIds(batchResult);
-                                }
                                 const laneGlyphs: Array<{
                                     glyphId: string;
                                     bytes: Uint8Array;
                                 }> = [];
-                                for (const [documentId, bytes] of batchResult) {
+                                for (const [documentId, shard] of batchResult) {
+                                    const { bytes, logId } = shard;
                                     if (
                                         !bytes?.byteLength ||
                                         !catalogDocIdSet.has(documentId) ||
@@ -983,10 +933,11 @@ export const cloudPluginOpenMethods = {
                                         continue;
                                     }
                                     ingestedDocIds.add(documentId);
-                                    glyphBytes.set(documentId, bytes);
+                                    glyphShards.set(documentId, shard);
                                     preassembledGlyphShards.push({
                                         documentId,
-                                        bytes
+                                        bytes,
+                                        logId
                                     });
                                     if (
                                         prehydratedRustDocHandle !== null &&
@@ -1056,16 +1007,16 @@ export const cloudPluginOpenMethods = {
                             ) {
                                 const unsubscribeGlyphBatches =
                                     speculativePrefetch.subscribeGlyphBatches?.(
-                                        ({ shards, logIds }) => {
+                                        (shards) => {
                                             if (session.signal.aborted) return;
-                                            ingestGlyphBatch(shards, logIds);
-                                            if (glyphBytes.size > 0) {
+                                            ingestGlyphBatch(shards);
+                                            if (glyphShards.size > 0) {
                                                 glyphPrefetchedHit = true;
                                             }
                                             session.update({
                                                 completed:
                                                     structuralTotal +
-                                                    glyphBytes.size,
+                                                    glyphShards.size,
                                                 total:
                                                     structuralTotal +
                                                     documentIds.length
@@ -1081,16 +1032,15 @@ export const cloudPluginOpenMethods = {
                                         prefetchedGlyphPack.shards.size > 0
                                     ) {
                                         ingestGlyphBatch(
-                                            prefetchedGlyphPack.shards,
-                                            prefetchedGlyphPack.logIds
+                                            prefetchedGlyphPack.shards
                                         );
-                                        if (glyphBytes.size > 0) {
+                                        if (glyphShards.size > 0) {
                                             glyphPrefetchedHit = true;
                                         }
                                         missingIds = documentIds.filter(
                                             (documentId) =>
-                                                !glyphBytes.get(documentId)
-                                                    ?.byteLength
+                                                !glyphShards.get(documentId)
+                                                    ?.bytes.byteLength
                                         );
                                         session.update({
                                             completed:
@@ -1102,25 +1052,25 @@ export const cloudPluginOpenMethods = {
                                                 documentIds.length
                                         });
                                     } else if (
-                                        glyphBytes.size > 0 &&
+                                        glyphShards.size > 0 &&
                                         !session.signal.aborted
                                     ) {
                                         missingIds = documentIds.filter(
                                             (documentId) =>
-                                                !glyphBytes.get(documentId)
-                                                    ?.byteLength
+                                                !glyphShards.get(documentId)
+                                                    ?.bytes.byteLength
                                         );
                                     }
                                 } catch {
                                     // Fall back cleanly to a fresh glyph /pack fetch.
                                     if (
-                                        glyphBytes.size > 0 &&
+                                        glyphShards.size > 0 &&
                                         !session.signal.aborted
                                     ) {
                                         missingIds = documentIds.filter(
                                             (documentId) =>
-                                                !glyphBytes.get(documentId)
-                                                    ?.byteLength
+                                                !glyphShards.get(documentId)
+                                                    ?.bytes.byteLength
                                         );
                                     }
                                 } finally {
@@ -1137,32 +1087,16 @@ export const cloudPluginOpenMethods = {
                                         ingestGlyphBatch(batchResult);
                                     }
                                 );
-                                const uningestedDelta = new Map<
-                                    string,
-                                    Uint8Array
-                                >();
-                                for (const [
-                                    documentId,
-                                    bytes
-                                ] of fetchedDelta) {
-                                    if (
-                                        bytes?.byteLength &&
-                                        catalogDocIdSet.has(documentId) &&
-                                        !ingestedDocIds.has(documentId)
-                                    ) {
-                                        uningestedDelta.set(documentId, bytes);
-                                    }
-                                }
-                                if (uningestedDelta.size > 0) {
-                                    ingestGlyphBatch(uningestedDelta);
-                                }
+                                // Skips what a batch already brought.
+                                ingestGlyphBatch(fetchedDelta);
                             }
                             phaseTimings.glyphPackWallMs =
                                 nowMs() - glyphPackT0;
                             phaseTimings.rustStreamCpuMs = prehydrateTotalMs;
                             const missingPublished = documentIds.filter(
                                 (documentId) =>
-                                    !glyphBytes.get(documentId)?.byteLength
+                                    !glyphShards.get(documentId)?.bytes
+                                        .byteLength
                             );
                             if (missingPublished.length) {
                                 throw new Error(
@@ -1217,7 +1151,7 @@ export const cloudPluginOpenMethods = {
                                         requireFetchedGlyphs: true,
                                         fetchGlyphs
                                     });
-                                glyphBytes = hydrateResult.glyphBytes;
+                                glyphShards = hydrateResult.glyphShards;
                                 sparseWorkingGlyphIds =
                                     hydrateResult.workingIds;
                                 hydratedSparsePreviewOnly =
@@ -1225,7 +1159,7 @@ export const cloudPluginOpenMethods = {
                                 if (urlText) {
                                     hydratedUrlText = urlText;
                                 }
-                                if (glyphBytes.size >= 8 && isRustDocReady()) {
+                                if (glyphShards.size >= 8 && isRustDocReady()) {
                                     try {
                                         const sparseEntries: Array<{
                                             glyphId: string;
@@ -1233,8 +1167,8 @@ export const cloudPluginOpenMethods = {
                                         }> = [];
                                         for (const [
                                             documentId,
-                                            bytes
-                                        ] of glyphBytes) {
+                                            { bytes }
+                                        ] of glyphShards) {
                                             if (
                                                 bytes?.byteLength &&
                                                 documentId.startsWith('glyph:')
@@ -1299,16 +1233,16 @@ export const cloudPluginOpenMethods = {
                             string | undefined
                         >(await structuralSha256Promise);
                         const toShards = (
-                            entries: Iterable<readonly [string, Uint8Array]>,
+                            entries: Iterable<readonly [string, HydratedShard]>,
                             requireNonEmpty = false,
                             docForId?: (id: string) => Y.Doc | undefined
                         ): PredecodedEncodedShard[] =>
                             [...entries]
                                 .filter(
-                                    ([, bytes]) =>
+                                    ([, { bytes }]) =>
                                         !requireNonEmpty || bytes?.byteLength
                                 )
-                                .map(([documentId, bytes]) => {
+                                .map(([documentId, { bytes, logId }]) => {
                                     const predecodedDoc =
                                         docForId?.(documentId);
                                     const checkpointSha256 =
@@ -1316,6 +1250,7 @@ export const cloudPluginOpenMethods = {
                                     return {
                                         documentId,
                                         bytes,
+                                        logId,
                                         ...(predecodedDoc
                                             ? { predecodedDoc }
                                             : {}),
@@ -1324,7 +1259,9 @@ export const cloudPluginOpenMethods = {
                                             : {})
                                     };
                                 });
-                        transferredDepsDoc = Boolean(depsBytes?.byteLength);
+                        transferredDepsDoc = Boolean(
+                            depsShard?.bytes.byteLength
+                        );
                         hydratedShards = [
                             ...toShards(coreEntries, false, (id) =>
                                 id === FONT_CORE_DOCUMENT_ID
@@ -1334,14 +1271,14 @@ export const cloudPluginOpenMethods = {
                                       ? documentSet.depsDoc
                                       : undefined
                             ),
-                            ...toShards(layoutBytes, true, (id) =>
+                            ...toShards(layoutShards, true, (id) =>
                                 documentSet.layoutDocs.get(id)
                             ),
                             ...(preassembledGlyphShards.length ===
-                                glyphBytes.size &&
+                                glyphShards.size &&
                             preassembledGlyphShards.length > 0
                                 ? preassembledGlyphShards
-                                : toShards(glyphBytes))
+                                : toShards(glyphShards))
                         ];
                         transferredNonGlyphDocs = true;
                     } finally {
@@ -1631,9 +1568,7 @@ export const cloudPluginOpenMethods = {
                                                 (shard) =>
                                                     [
                                                         shard.documentId,
-                                                        loadedLogIds.get(
-                                                            shard.documentId
-                                                        ) ?? null
+                                                        shard.logId
                                                     ] as const
                                             ),
                                             'open-hydrate'

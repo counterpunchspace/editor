@@ -1,4 +1,5 @@
 const Y = require('yjs');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const {
     cloudPluginCatchUpMethods
 } = require('../js/filesystem-plugins/plugins/cloud-plugin-catch-up');
@@ -428,7 +429,7 @@ describe('Mega-Round 5 cloud collab hardening fixes', () => {
             }),
             _hydrateCoreDepsConsistent: jest
                 .fn()
-                .mockResolvedValue(new Map([['font-core', coreBytes]]))
+                .mockResolvedValue(hydratedShards([['font-core', coreBytes]]))
         };
         jest.spyOn(
             CloudAdapter.prototype,

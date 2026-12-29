@@ -2,6 +2,7 @@
  * Cycle 80 cloud/collab audit regression tests (CL-1).
  */
 const { webcrypto } = require('crypto');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const Y = require('yjs');
 const {
     CloudPlugin
@@ -66,7 +67,9 @@ describe('Cycle 80 cloud/collab audit fixes (CL-1)', () => {
         });
         plugin._hydrateCoreDepsConsistent = jest
             .fn()
-            .mockResolvedValue(new Map([['font-core', makeCoreBytes()]]));
+            .mockResolvedValue(
+                hydratedShards([['font-core', makeCoreBytes()]])
+            );
         plugin._attachLiveSession = jest.fn(onAttach);
         return plugin;
     }

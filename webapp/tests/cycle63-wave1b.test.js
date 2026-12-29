@@ -13,6 +13,7 @@
  */
 
 const Y = require('yjs');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const { Font } = require('../js/babelfont-model');
 const {
     CloudPlugin
@@ -359,7 +360,7 @@ describe('Cycle 63/64 Wave 1B: cloud-open-prefetch 25ms structural head-start st
             if (documentIds.includes(FONT_CORE_DOCUMENT_ID)) {
                 return await structuralGate.promise;
             }
-            return new Map([
+            return hydratedShards([
                 ['glyph:g1', new Uint8Array([1])],
                 ['glyph:g2', new Uint8Array([2])]
             ]);

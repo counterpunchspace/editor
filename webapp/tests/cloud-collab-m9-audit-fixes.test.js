@@ -1,4 +1,5 @@
 const { CloudDurableWal } = require('../js/cloud-durable-wal');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const { CloudAdapter } = require('../js/cloud-adapter');
 const {
     CloudRefusalError,
@@ -360,7 +361,7 @@ describe('Mega-Round 9 cloud collab audit fixes', () => {
 
             plugin._hydrateCoreDepsConsistent = jest
                 .fn()
-                .mockResolvedValue(new Map([['font-core', coreBytes]]));
+                .mockResolvedValue(hydratedShards([['font-core', coreBytes]]));
 
             let fontLoadedFired = false;
             const onFontLoaded = () => {

@@ -14,6 +14,7 @@ const {
     consumeSpeculativeCloudOpenPrefetch,
     startSpeculativeCloudOpenPrefetch
 } = require('../js/filesystem-plugins/plugins/cloud-open-prefetch');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const {
     FONT_CORE_DOCUMENT_ID
 } = require('../js/filesystem-plugins/cloud-document-set');
@@ -68,7 +69,7 @@ describe('Cycle 64 Wave 1B: cloud-open-prefetch 25ms structural head-start stagg
             if (documentIds.includes(FONT_CORE_DOCUMENT_ID)) {
                 return await structuralGate.promise;
             }
-            return new Map([
+            return hydratedShards([
                 ['glyph:g1', new Uint8Array([1])],
                 ['glyph:g2', new Uint8Array([2])]
             ]);
@@ -123,7 +124,7 @@ describe('Cycle 64 Wave 1B: cloud-open-prefetch 25ms structural head-start stagg
             if (documentIds.includes(FONT_CORE_DOCUMENT_ID)) {
                 return await structuralGate.promise;
             }
-            return new Map([['glyph:g1', new Uint8Array([1])]]);
+            return hydratedShards([['glyph:g1', new Uint8Array([1])]]);
         });
 
         const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
@@ -176,7 +177,7 @@ describe('Cycle 64 Wave 1B: cloud-open-prefetch 25ms structural head-start stagg
             if (documentIds.includes(FONT_CORE_DOCUMENT_ID)) {
                 return await structuralGate.promise;
             }
-            return new Map([['glyph:g1', new Uint8Array([1])]]);
+            return hydratedShards([['glyph:g1', new Uint8Array([1])]]);
         });
 
         const setTimeoutSpy = jest.spyOn(global, 'setTimeout');

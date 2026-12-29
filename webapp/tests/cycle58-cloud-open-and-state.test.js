@@ -100,11 +100,10 @@ describe('Cycle 58: cloud-open-prefetch mismatch abort, TTL, and glyphShardIds',
             hydrateCalls.push([...documentIds]);
             const map = new Map();
             for (const id of documentIds) {
-                map.set(id, new Uint8Array([1, 2, 3]));
+                map.set(id, { bytes: new Uint8Array([1, 2, 3]), logId: 17 });
             }
             return map;
         });
-        jest.spyOn(CloudAdapter.prototype, 'hydratedLogId').mockReturnValue(17);
 
         global.fetch = jest.fn(async () => ({
             ok: true,
@@ -127,7 +126,7 @@ describe('Cycle 58: cloud-open-prefetch mismatch abort, TTL, and glyphShardIds',
             'glyph:A',
             'glyph:B'
         ]);
-        expect(glyphPack.logIds.get('glyph:A')).toBe(17);
+        expect(glyphPack.shards.get('glyph:A').logId).toBe(17);
         expect(
             hydrateCalls.some((ids) => ids.length === 2 && ids[0] === 'glyph:A')
         ).toBe(true);
@@ -248,7 +247,7 @@ describe('Cycle 58: CT-94 receipt-gated incremental /pack streaming', () => {
                         new Map(
                             Array.from(chunk.entries()).map(([k, v]) => [
                                 k,
-                                Array.from(v)
+                                Array.from(v.bytes)
                             ])
                         )
                     );
@@ -260,8 +259,8 @@ describe('Cycle 58: CT-94 receipt-gated incremental /pack streaming', () => {
         // Attempt 1's stale bytes must NEVER have been emitted.
         expect(emittedChunks).toHaveLength(1);
         expect(emittedChunks[0].get('glyph:A')).toEqual([9, 8, 7, 6]);
-        expect(Array.from(hydrated.get('glyph:A'))).toEqual([9, 8, 7, 6]);
-        expect(adapter.hydratedLogId('glyph:A')).toBe(42);
+        expect(Array.from(hydrated.get('glyph:A').bytes)).toEqual([9, 8, 7, 6]);
+        expect(hydrated.get('glyph:A').logId).toBe(42);
     });
 });
 

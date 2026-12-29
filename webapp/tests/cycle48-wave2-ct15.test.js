@@ -11,9 +11,6 @@ jest.mock('../js/cloud-adapter', () => {
     const actual = jest.requireActual('../js/cloud-adapter');
     class CloudAdapter {
         constructor() {}
-        hydratedLogId() {
-            return null;
-        }
         hydrateDocumentSet(...args) {
             return global.__ct15HydrateDocumentSet(...args);
         }
@@ -30,6 +27,7 @@ import {
     resetGlyphLogCursors
 } from '../js/cloud-adapter-support';
 import { CloudPlugin } from '../js/filesystem-plugins/plugins/cloud-plugin';
+import { hydratedShards } from './helpers/hydrated-shards';
 
 function encodeFrame(type, logId, payload = new Uint8Array(0)) {
     const out = new Uint8Array(16 + payload.byteLength);
@@ -139,7 +137,7 @@ describe('CT-15: post-hydrate catch-up and empty /live tail at logId 0', () => {
             ) => {
                 // Collaborator edit lands on font-core while POST /pack is in flight.
                 coreRevisions.set('id-a', 'rev-a-2');
-                return new Map(
+                return hydratedShards(
                     documentIds.map((documentId) => [
                         documentId,
                         new Uint8Array([9, 9])
@@ -227,7 +225,7 @@ describe('CT-15: post-hydrate catch-up and empty /live tail at logId 0', () => {
                 _roomUrl,
                 documentIds
             ) =>
-                new Map(
+                hydratedShards(
                     documentIds.map((documentId) => [
                         documentId,
                         new Uint8Array([9, 9])

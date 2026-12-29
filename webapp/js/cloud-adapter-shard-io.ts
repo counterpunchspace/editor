@@ -478,6 +478,30 @@ export interface SaveGrantInFlight {
     activeCallers: number;
 }
 
+/**
+ * A room document’s state as one load returned it. The two belong together:
+ * a later load of the same document has its own log id, so never take the
+ * bytes of one and the log id of another (CT-92).
+ */
+export interface HydratedShard {
+    bytes: Uint8Array;
+    /**
+     * `bytes` hold every row of the room’s log through this id; null when
+     * the room named none. Becomes the document’s catch-up cursor once the
+     * bytes are applied.
+     */
+    logId: number | null;
+}
+
+export function hydratedShard(
+    bytes: Uint8Array,
+    logId: number | null | undefined
+): HydratedShard {
+    const valid =
+        typeof logId === 'number' && Number.isSafeInteger(logId) && logId > 0;
+    return { bytes, logId: valid ? logId : null };
+}
+
 export interface CloudAdapterShardIoHost {
     _assetId: string;
     _websiteBaseUrl: string;
@@ -485,7 +509,6 @@ export interface CloudAdapterShardIoHost {
     _saveGrantGlyphCount?: number;
     _saveGrantInFlight?: SaveGrantInFlight | null;
     _noteTransferActivity(activity: 'sending' | 'receiving'): void;
-    _noteHydratedLogId?(documentId: string, logId: number | null): void;
     _ensureSaveGrant(glyphCount: number, signal?: AbortSignal): Promise<void>;
     _runPackSlots<T, R>(
         batches: T[][],
@@ -511,29 +534,29 @@ export interface CloudAdapterShardIoHost {
             ...ShardIoHydrateArgs,
             countedShards?: Set<string>,
             maxAttempts?: number,
-            accumulated?: Map<string, Uint8Array>,
+            accumulated?: Map<string, HydratedShard>,
             missingShards?: Set<string>,
             streamChunk?: {
                 emittedShards: Set<string>;
-                onChunk: (chunk: Map<string, Uint8Array>) => void;
+                onChunk: (chunk: Map<string, HydratedShard>) => void;
             }
         ]
-    ): Promise<Map<string, Uint8Array>>;
+    ): Promise<Map<string, HydratedShard>>;
     _hydratePackOnce(
         ...args: [
             ...ShardIoHydrateArgs,
             countedShards?: Set<string>,
-            accumulated?: Map<string, Uint8Array>,
+            accumulated?: Map<string, HydratedShard>,
             missingShards?: Set<string>,
             streamChunk?: {
                 emittedShards: Set<string>;
-                onChunk: (chunk: Map<string, Uint8Array>) => void;
+                onChunk: (chunk: Map<string, HydratedShard>) => void;
             }
         ]
-    ): Promise<Map<string, Uint8Array>>;
+    ): Promise<Map<string, HydratedShard>>;
     _hydratePerShard(
         ...args: ShardIoHydrateArgs
-    ): Promise<Map<string, Uint8Array>>;
+    ): Promise<Map<string, HydratedShard>>;
 }
 
 const SAVE_GRANT_EXPIRY_MARGIN_MS = 5_000;
@@ -1285,6 +1308,10 @@ export const cloudAdapterShardIoMethods = {
         }
         return { coreCheckpointLogId, attestation };
     },
+    /**
+     * Load the states of these documents. A document the room doesn’t have
+     * is left out.
+     */
     async hydrateDocumentSet(
         this: CloudAdapterShardIoHost,
         token: string,
@@ -1292,12 +1319,12 @@ export const cloudAdapterShardIoMethods = {
         documentIds: string[],
         options?: CloudShardIoOptions & {
             onBatchReady?: (
-                batchResult: Map<string, Uint8Array>,
+                batchResult: Map<string, HydratedShard>,
                 batchIds: string[],
                 index: number
             ) => void;
         }
-    ): Promise<Map<string, Uint8Array>> {
+    ): Promise<Map<string, HydratedShard>> {
         const maxItems = Math.min(
             options?.maxRequests ?? HYDRATE_BATCH_MAX_REQUESTS,
             SEED_PACK_MAX_SHARDS
@@ -1349,7 +1376,7 @@ export const cloudAdapterShardIoMethods = {
                   }
                 : { ...options, maxSlots: hydrateConcurrency },
             () => ({
-                accumulated: new Map<string, Uint8Array>(),
+                accumulated: new Map<string, HydratedShard>(),
                 countedShards: new Set<string>(),
                 missingShards: new Set<string>(),
                 emittedShards: new Set<string>()
@@ -1380,10 +1407,10 @@ export const cloudAdapterShardIoMethods = {
             (batch) =>
                 this._hydratePerShard(token, roomUrl, batch, options, cursor)
         );
-        const result = new Map<string, Uint8Array>();
+        const result = new Map<string, HydratedShard>();
         for (const batchResult of batchResults) {
-            for (const [documentId, bytes] of batchResult)
-                result.set(documentId, bytes);
+            for (const [documentId, shard] of batchResult)
+                result.set(documentId, shard);
         }
         return result;
     },
@@ -1396,13 +1423,16 @@ export const cloudAdapterShardIoMethods = {
         cursor: CloudShardIoProgress,
         countedShards: Set<string> = new Set<string>(),
         maxAttempts = 4,
-        accumulated: Map<string, Uint8Array> = new Map<string, Uint8Array>(),
+        accumulated: Map<string, HydratedShard> = new Map<
+            string,
+            HydratedShard
+        >(),
         missingShards: Set<string> = new Set<string>(),
         streamChunk?: {
             emittedShards: Set<string>;
-            onChunk: (chunk: Map<string, Uint8Array>) => void;
+            onChunk: (chunk: Map<string, HydratedShard>) => void;
         }
-    ): Promise<Map<string, Uint8Array>> {
+    ): Promise<Map<string, HydratedShard>> {
         return runPackAttempts({
             attempts: maxAttempts,
             channel: 'pack hydrate failed',
@@ -1437,8 +1467,8 @@ export const cloudAdapterShardIoMethods = {
                     streamChunk
                 );
                 if (batchResult && batchResult !== accumulated) {
-                    for (const [documentId, bytes] of batchResult)
-                        accumulated.set(documentId, bytes);
+                    for (const [documentId, shard] of batchResult)
+                        accumulated.set(documentId, shard);
                 }
                 return accumulated;
             }
@@ -1452,13 +1482,13 @@ export const cloudAdapterShardIoMethods = {
         options: CloudShardIoOptions | undefined,
         cursor: CloudShardIoProgress,
         countedShards: Set<string> = new Set<string>(),
-        accumulated?: Map<string, Uint8Array>,
+        accumulated?: Map<string, HydratedShard>,
         missingShards?: Set<string>,
         streamChunk?: {
             emittedShards: Set<string>;
-            onChunk: (chunk: Map<string, Uint8Array>) => void;
+            onChunk: (chunk: Map<string, HydratedShard>) => void;
         }
-    ): Promise<Map<string, Uint8Array>> {
+    ): Promise<Map<string, HydratedShard>> {
         this._noteTransferActivity('receiving');
         const { body } = await fetchPackResponseStream(
             normalizeCloudShardPackUrl(
@@ -1481,7 +1511,9 @@ export const cloudAdapterShardIoMethods = {
             'pack hydrate failed',
             'shard pack hydrate failed'
         );
-        const result = new Map<string, Uint8Array>();
+        const result = new Map<string, HydratedShard>();
+        // Shard bytes no receipt or clean stream end has confirmed yet.
+        const received = new Map<string, Uint8Array>();
         // Shards the room left out to stay within its subrequest budget.
         const deferred: string[] = [];
         // Log ids named by shard receipts, by shard.
@@ -1491,7 +1523,7 @@ export const cloudAdapterShardIoMethods = {
         let streamCompleted = false;
         const HYDRATE_STREAM_CHUNK_SIZE = 64;
         let pendingStreamChunk = streamChunk
-            ? new Map<string, Uint8Array>()
+            ? new Map<string, HydratedShard>()
             : null;
         const flushStreamChunk = (): void => {
             if (
@@ -1502,7 +1534,7 @@ export const cloudAdapterShardIoMethods = {
                 return;
             }
             const chunk = pendingStreamChunk;
-            pendingStreamChunk = new Map<string, Uint8Array>();
+            pendingStreamChunk = new Map<string, HydratedShard>();
             for (const shardId of chunk.keys()) {
                 streamChunk.emittedShards.add(shardId);
             }
@@ -1515,15 +1547,19 @@ export const cloudAdapterShardIoMethods = {
         ): void => {
             if (committedShards.has(shardId)) return;
             committedShards.add(shardId);
-            this._noteHydratedLogId?.(shardId, throughLogId);
-            accumulated?.set(shardId, bytes);
+            // Confirmed by an attempt that broke before END and emitted since:
+            // the first copy stands, with the log id that belongs to it (CT-92).
+            if (accumulated?.has(shardId)) return;
+            const shard = hydratedShard(bytes, throughLogId);
+            result.set(shardId, shard);
+            accumulated?.set(shardId, shard);
             if (
                 streamChunk &&
                 pendingStreamChunk &&
                 !streamChunk.emittedShards.has(shardId) &&
                 !pendingStreamChunk.has(shardId)
             ) {
-                pendingStreamChunk.set(shardId, bytes);
+                pendingStreamChunk.set(shardId, shard);
                 if (pendingStreamChunk.size >= HYDRATE_STREAM_CHUNK_SIZE) {
                     flushStreamChunk();
                 }
@@ -1563,7 +1599,7 @@ export const cloudAdapterShardIoMethods = {
                                     ? receipt.throughLogId
                                     : null;
                             receiptLogIds.set(shardId, throughLogId);
-                            const bufferedBytes = result.get(shardId);
+                            const bufferedBytes = received.get(shardId);
                             if (bufferedBytes?.byteLength) {
                                 commitConfirmedShard(
                                     shardId,
@@ -1577,7 +1613,7 @@ export const cloudAdapterShardIoMethods = {
                             ? 0
                             : frame.payload.byteLength;
                         if (byteLength > 0) {
-                            result.set(frame.shardId, frame.payload);
+                            received.set(frame.shardId, frame.payload);
                             if (receiptLogIds.has(frame.shardId)) {
                                 commitConfirmedShard(
                                     frame.shardId,
@@ -1600,7 +1636,7 @@ export const cloudAdapterShardIoMethods = {
             );
             streamCompleted = true;
             // Clean stream end confirms any non-receipted legacy frames (CT-94).
-            for (const [documentId, bytes] of result) {
+            for (const [documentId, bytes] of received) {
                 if (!committedShards.has(documentId)) {
                     commitConfirmedShard(
                         documentId,
@@ -1634,8 +1670,8 @@ export const cloudAdapterShardIoMethods = {
                 streamChunk
             );
             if (!accumulated) {
-                for (const [documentId, bytes] of rest)
-                    result.set(documentId, bytes);
+                for (const [documentId, shard] of rest)
+                    result.set(documentId, shard);
             }
         }
         return accumulated ?? result;
@@ -1647,8 +1683,8 @@ export const cloudAdapterShardIoMethods = {
         documentIds: string[],
         options: CloudShardIoOptions | undefined,
         cursor: CloudShardIoProgress
-    ): Promise<Map<string, Uint8Array>> {
-        const result = new Map<string, Uint8Array>();
+    ): Promise<Map<string, HydratedShard>> {
+        const result = new Map<string, HydratedShard>();
         const rows = await mapPool(
             documentIds,
             shardIoConcurrency(options, HYDRATE_SHARD_CONCURRENCY),
@@ -1675,22 +1711,20 @@ export const cloudAdapterShardIoMethods = {
                         0,
                         options
                     );
-                    return { documentId, bytes: null as Uint8Array | null };
+                    return { documentId, shard: null };
                 }
                 const { bytes, logId } = fetched;
-                // The state holds every row through this log id.
-                this._noteHydratedLogId?.(documentId, logId);
                 await advancePerShardProgress(
                     cursor,
                     documentId,
                     bytes.byteLength,
                     options
                 );
-                return { documentId, bytes };
+                return { documentId, shard: hydratedShard(bytes, logId) };
             }
         );
         for (const row of rows) {
-            if (row.bytes) result.set(row.documentId, row.bytes);
+            if (row.shard) result.set(row.documentId, row.shard);
         }
         return result;
     }

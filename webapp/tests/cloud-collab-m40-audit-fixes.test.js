@@ -414,9 +414,9 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
                 ).rejects.toThrow('mid-stream reset');
                 expect(cancelSpy).toHaveBeenCalledTimes(1);
                 expect(releaseSpy).toHaveBeenCalledTimes(1);
-                expect(Array.from(accumulated.get('glyph:g1') || [])).toEqual([
-                    9, 8, 7
-                ]);
+                expect(
+                    Array.from(accumulated.get('glyph:g1')?.bytes || [])
+                ).toEqual([9, 8, 7]);
             } finally {
                 global.fetch = originalFetch;
                 adapter.disconnect();

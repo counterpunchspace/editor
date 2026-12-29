@@ -1,4 +1,5 @@
 const Y = require('yjs');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 
 /** A real (complete) Yjs state: snapshots refuse bytes that are not one. */
 function wholeDocState(tag) {
@@ -378,7 +379,7 @@ describe('linked window resident snapshot', () => {
                         result.set(documentId, shardBytes);
                     }
                 }
-                return result;
+                return hydratedShards(result);
             });
         try {
             await plugin._hydrateOverviewGlyphs({

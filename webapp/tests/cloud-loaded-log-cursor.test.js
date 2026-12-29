@@ -217,12 +217,15 @@ describe('catch-up cursor from a loaded room state', () => {
             [DOCUMENT_ID],
             { transport: 'per-shard' }
         );
-        expect(hydrator.hydratedLogId(DOCUMENT_ID)).toBe(42);
-        receiver.applyDocumentCatchUp(DOCUMENT_ID, loaded.get(DOCUMENT_ID));
+        expect(loaded.get(DOCUMENT_ID).logId).toBe(42);
+        receiver.applyDocumentCatchUp(
+            DOCUMENT_ID,
+            loaded.get(DOCUMENT_ID).bytes
+        );
         rememberLoadedDocumentLogCursor(
             receiver,
             DOCUMENT_ID,
-            hydrator.hydratedLogId(DOCUMENT_ID),
+            loaded.get(DOCUMENT_ID).logId,
             'sparse-hydrate'
         );
         hydrator.disconnect();
@@ -251,12 +254,14 @@ describe('catch-up cursor from a loaded room state', () => {
             'wss://rooms.example/room/asset-1',
             [DOCUMENT_ID]
         );
-        expect(loaded.get(DOCUMENT_ID)?.byteLength).toBe(state.byteLength);
-        expect(hydrator.hydratedLogId(DOCUMENT_ID)).toBe(17);
+        expect(loaded.get(DOCUMENT_ID)?.bytes.byteLength).toBe(
+            state.byteLength
+        );
+        expect(loaded.get(DOCUMENT_ID).logId).toBe(17);
         rememberLoadedDocumentLogCursor(
             receiver,
             DOCUMENT_ID,
-            hydrator.hydratedLogId(DOCUMENT_ID),
+            loaded.get(DOCUMENT_ID).logId,
             'open-hydrate'
         );
         expect(loadedDocumentLogCursor(receiver, DOCUMENT_ID)).toBe(17);
@@ -276,15 +281,15 @@ describe('catch-up cursor from a loaded room state', () => {
             return packResponse([encodePackShardFrame(DOCUMENT_ID, state)]);
         });
         const hydrator = makeHydrator();
-        await hydrator.hydrateDocumentSet(
+        const loaded = await hydrator.hydrateDocumentSet(
             'token',
             'wss://rooms.example/room/asset-1',
             [DOCUMENT_ID]
         );
-        expect(hydrator.hydratedLogId(DOCUMENT_ID)).toBeNull();
+        expect(loaded.get(DOCUMENT_ID).logId).toBeNull();
         rememberLoadedDocumentLogCursors(
             receiver,
-            [[DOCUMENT_ID, hydrator.hydratedLogId(DOCUMENT_ID)]],
+            [[DOCUMENT_ID, loaded.get(DOCUMENT_ID).logId]],
             'open-hydrate'
         );
         hydrator.disconnect();
@@ -303,7 +308,7 @@ describe('catch-up cursor from a loaded room state', () => {
         expect(new URL(urls[0]).searchParams.get('afterLogId')).toBe('0');
     });
 
-    test('a later load without a log id drops the earlier one', async () => {
+    test('each load names its own log id, or none', async () => {
         const { writer } = makeWriterAndReceiver();
         const state = writer.encodeDocumentState(DOCUMENT_ID);
         let header = '9';
@@ -323,11 +328,9 @@ describe('catch-up cursor from a loaded room state', () => {
                 [DOCUMENT_ID],
                 { transport: 'per-shard' }
             );
-        await load();
-        expect(hydrator.hydratedLogId(DOCUMENT_ID)).toBe(9);
+        expect((await load()).get(DOCUMENT_ID).logId).toBe(9);
         header = '';
-        await load();
-        expect(hydrator.hydratedLogId(DOCUMENT_ID)).toBeNull();
+        expect((await load()).get(DOCUMENT_ID).logId).toBeNull();
         hydrator.disconnect();
     });
 

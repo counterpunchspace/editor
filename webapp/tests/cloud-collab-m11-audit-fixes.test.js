@@ -2,6 +2,7 @@
  * Regression tests for Mega-Round 11 cloud collab audit fixes (#899.1–#899.9).
  */
 const Y = require('yjs');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const { CloudLiveSession } = require('../js/cloud-live-session.ts');
 const {
     cloudAdapterTimeoutMethods,
@@ -288,7 +289,9 @@ describe('Mega-Round 11 cloud collab audit fixes', () => {
                 _fetchRoomToken: fetchRoomToken,
                 _hydrateCoreDepsConsistent: jest
                     .fn()
-                    .mockResolvedValue(new Map([['font-core', coreBytes]])),
+                    .mockResolvedValue(
+                        hydratedShards([['font-core', coreBytes]])
+                    ),
                 _syncEngineReadOnly: syncEngineReadOnly,
                 _attachLiveSession: attachLiveSession,
                 syncCatalogGlyphCount: jest.fn()

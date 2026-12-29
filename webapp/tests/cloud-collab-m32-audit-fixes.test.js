@@ -33,6 +33,7 @@ import {
 } from '../js/filesystem-plugins/cloud-document-set';
 import { CloudLiveSession } from '../js/cloud-live-session';
 import { CloudWalPersistError } from '../js/cloud-durable-wal';
+import { hydratedShards } from './helpers/hydrated-shards';
 
 function makeTailPayload(chunkIndex, totalChunks, txnId, blobBytes) {
     const txnBytes = new TextEncoder().encode(txnId);
@@ -357,7 +358,7 @@ describe('Mega-Round 32 collab/storage/WAL audit fixes (#1464.1 - #1464.9)', () 
                     { glyphId: 'g2', name: 'A' }
                 ],
                 fetchGlyphs: async (docIds) =>
-                    new Map(docIds.map((id) => [id, bytesByDoc.get(id)]))
+                    hydratedShards(docIds.map((id) => [id, bytesByDoc.get(id)]))
             });
 
             expect(result.fetchPasses).toEqual([['g1'], ['g2']]);

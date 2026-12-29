@@ -10,9 +10,6 @@ jest.mock('../js/cloud-adapter', () => {
     const actual = jest.requireActual('../js/cloud-adapter');
     class CloudAdapter {
         constructor() {}
-        hydratedLogId() {
-            return null;
-        }
         hydrateDocumentSet(...args) {
             return global.__hydrateDocumentSet(...args);
         }
@@ -22,6 +19,7 @@ jest.mock('../js/cloud-adapter', () => {
 });
 
 const Y = require('yjs');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const {
     CloudPlugin
 } = require('../js/filesystem-plugins/plugins/cloud-plugin');
@@ -132,7 +130,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
         );
 
         global.__hydrateDocumentSet = async () =>
-            new Map([
+            hydratedShards([
                 ['glyph:id-a', makeGlyphUpdate('id-a', 'A')],
                 ['glyph:id-b', makeGlyphUpdate('id-b', 'B', { deleted: true })]
             ]);
@@ -184,7 +182,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
         );
 
         global.__hydrateDocumentSet = async () =>
-            new Map([
+            hydratedShards([
                 ['glyph:id-a', makeGlyphUpdate('id-a', 'A')],
                 ['glyph:id-b', makeGlyphUpdate('id-b', 'B', { deleted: true })]
             ]);
@@ -226,7 +224,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
         // Yjs) and hydrate fetched the cleared shard 27ms BEFORE catalog:2's
         // deleted=true tombstone arrived on O2.
         global.__hydrateDocumentSet = async () =>
-            new Map([
+            hydratedShards([
                 ['glyph:id-a', makeGlyphUpdate('id-a', 'A')],
                 ['glyph:id-b', makeGlyphUpdate('id-b', 'B', { deleted: true })]
             ]);
@@ -271,7 +269,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
             }
         );
         global.__hydrateDocumentSet = async () =>
-            new Map([
+            hydratedShards([
                 ['glyph:id-a', makeGlyphUpdate('id-a', 'A')],
                 ['glyph:id-b', makeGlyphUpdate('id-b', 'B')]
             ]);
@@ -320,7 +318,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
             }
         );
         global.__hydrateDocumentSet = async () =>
-            new Map([
+            hydratedShards([
                 ['glyph:id-a', makeGlyphUpdate('id-a', 'A')],
                 ['glyph:id-b', makeGlyphUpdate('id-b', 'B')]
             ]);

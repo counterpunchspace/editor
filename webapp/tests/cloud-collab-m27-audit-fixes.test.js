@@ -1,4 +1,5 @@
 const Y = require('yjs');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const { CloudAdapter } = require('../js/cloud-adapter.ts');
 const { CloudDurableWal, recordKey } = require('../js/cloud-durable-wal.ts');
 const { CloudLiveSession } = require('../js/cloud-live-session.ts');
@@ -240,7 +241,7 @@ describe('Mega-Round 27 collab audit fixes (#1339)', () => {
             ],
             requireFetchedGlyphs: true,
             fetchGlyphs: async (docIds) =>
-                new Map(
+                hydratedShards(
                     docIds
                         .filter((id) => glyphShards.has(id))
                         .map((id) => [id, glyphShards.get(id)])

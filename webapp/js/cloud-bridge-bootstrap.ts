@@ -14,6 +14,8 @@ import type { HydratedCloudGlyphBatchEntry } from './rust-doc-store';
 import type * as Y from './rust-yrs';
 
 export type PredecodedEncodedShard = EncodedShard & {
+    /** The log id `bytes` hold every room row through (`HydratedShard`). */
+    logId?: number | null;
     predecodedDoc?: Y.Doc;
 };
 

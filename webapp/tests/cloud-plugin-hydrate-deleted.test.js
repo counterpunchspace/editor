@@ -5,9 +5,6 @@ jest.mock('../js/cloud-adapter', () => {
     const actual = jest.requireActual('../js/cloud-adapter');
     class CloudAdapter {
         constructor() {}
-        hydratedLogId() {
-            return null;
-        }
         hydrateDocumentSet(...args) {
             return global.__hydrateDocumentSet(...args);
         }
@@ -17,6 +14,7 @@ jest.mock('../js/cloud-adapter', () => {
 });
 
 const Y = require('yjs');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const {
     CloudPlugin
 } = require('../js/filesystem-plugins/plugins/cloud-plugin');
@@ -74,7 +72,7 @@ test('a glyph deleted during a sparse hydrate gets no document and no broadcast'
     global.__hydrateDocumentSet = async (_token, _roomUrl, documentIds) => {
         // B's deletion (its catalog tombstone) lands while the fetch runs.
         deleted.add('glyph:id-b');
-        return new Map(
+        return hydratedShards(
             documentIds.map((documentId) => [
                 documentId,
                 new Uint8Array([9, 9])

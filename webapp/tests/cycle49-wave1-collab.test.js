@@ -19,9 +19,6 @@ jest.mock('../js/cloud-adapter', () => {
     const actual = jest.requireActual('../js/cloud-adapter');
     class CloudAdapter {
         constructor() {}
-        hydratedLogId() {
-            return null;
-        }
         hydrateDocumentSet(...args) {
             return global.__ct16HydrateDocumentSet(...args);
         }
@@ -41,6 +38,7 @@ import {
     getRustDocBackend,
     getRustDocHandle
 } from '../js/rust-doc-store';
+import { hydratedShards } from './helpers/hydrated-shards';
 
 function makeMinimalFontJson() {
     return {
@@ -195,7 +193,7 @@ describe('Cycle 49 Wave 1: CT-16, CT-17b, CT-18b, CT-19', () => {
             ) => {
                 // Only id-b is fetched in /pack; its revision advances in flight.
                 coreRevisions.set('id-b', 'rev-b-2');
-                return new Map(
+                return hydratedShards(
                     documentIds.map((documentId) => [
                         documentId,
                         new Uint8Array([7, 7])

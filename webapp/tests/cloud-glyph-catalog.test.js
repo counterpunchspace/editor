@@ -11,6 +11,7 @@ const {
     stripOwnedFontData,
     tombstoneCloudOwnedGlyphs
 } = require('../js/filesystem-plugins/cloud-glyph-catalog');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const {
     buildFontDepsIndex,
     buildFontDepsForGlyph,
@@ -2536,7 +2537,7 @@ describe('sparse hydration fixed point', () => {
                 for (const documentId of documentIds) {
                     fetched.set(documentId, shards.get(documentId));
                 }
-                return fetched;
+                return hydratedShards(fetched);
             }
         });
 
@@ -2604,7 +2605,7 @@ describe('sparse hydration fixed point', () => {
                 for (const documentId of documentIds) {
                     fetched.set(documentId, shards.get(documentId));
                 }
-                return fetched;
+                return hydratedShards(fetched);
             }
         });
 
@@ -2783,7 +2784,7 @@ describe('sparse hydration fixed point', () => {
                 for (const documentId of documentIds) {
                     fetched.set(documentId, shards.get(documentId));
                 }
-                return fetched;
+                return hydratedShards(fetched);
             }
         });
 
@@ -3043,7 +3044,7 @@ describe('sparse hydration fixed point', () => {
                 for (const documentId of documentIds) {
                     fetched.set(documentId, shards.get(documentId));
                 }
-                return fetched;
+                return hydratedShards(fetched);
             }
         });
 
@@ -3092,7 +3093,7 @@ describe('sparse hydration fixed point', () => {
                 for (const documentId of documentIds) {
                     fetched.set(documentId, shards.get(documentId));
                 }
-                return fetched;
+                return hydratedShards(fetched);
             }
         });
         const expectedPromoteFetch = [ids.ntilde, ids.tildecomb, ids.h];
@@ -3206,7 +3207,7 @@ describe('sparse hydration fixed point', () => {
                 for (const documentId of documentIds) {
                     fetched.set(documentId, shards.get(documentId));
                 }
-                return fetched;
+                return hydratedShards(fetched);
             }
         });
 
@@ -3295,7 +3296,7 @@ describe('sparse hydration fixed point', () => {
                 for (const documentId of documentIds) {
                     fetched.set(documentId, shards.get(documentId));
                 }
-                return fetched;
+                return hydratedShards(fetched);
             }
         });
         const catalogAfter = catalogFromCoreJson(

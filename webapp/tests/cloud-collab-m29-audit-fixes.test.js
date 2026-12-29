@@ -195,7 +195,6 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
         const ownedCloseSpy = jest.spyOn(ownedAdapter._wal, 'close');
         ownedAdapter._pendingDurabilityMessages = [{ transactionId: 't1' }];
         ownedAdapter._partedOutboundProgress.set('t1', 1);
-        ownedAdapter._hydratedLogIds.set('font-core', 5);
         ownedAdapter._glyphRevisionFeedState.pages = [
             { glyphId: 'g1', revision: 'r1' }
         ];
@@ -205,7 +204,6 @@ describe('Mega-Round 29 collab/network/WAL/storage audit fixes (#1395)', () => {
         expect(ownedCloseSpy).toHaveBeenCalledTimes(1);
         expect(ownedAdapter._pendingDurabilityMessages).toEqual([]);
         expect(ownedAdapter._partedOutboundProgress.size).toBe(0);
-        expect(ownedAdapter._hydratedLogIds.size).toBe(0);
         expect(ownedAdapter.glyphRevisionFeedState.pages).toEqual([]);
         expect(ownedAdapter._seqByTransactionId.size).toBe(0);
 

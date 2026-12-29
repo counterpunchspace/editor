@@ -3,6 +3,7 @@
  */
 
 const { webcrypto } = require('crypto');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const Y = require('yjs');
 const {
     CloudPlugin
@@ -284,7 +285,7 @@ describe('Mega-Round 16 cloud-collab audit fixes (#1057)', () => {
                 throw new Error('shard pack hydrate failed: 401 expired');
             }
             expect(tok).toBe(refreshedToken);
-            return new Map(ids.map((id) => [id, glyphBytes]));
+            return hydratedShards(ids.map((id) => [id, glyphBytes]));
         });
 
         const bridge = {
@@ -335,9 +336,8 @@ describe('Mega-Round 16 cloud-collab audit fixes (#1057)', () => {
         jest.spyOn(
             CloudAdapter.prototype,
             'hydrateDocumentSet'
-        ).mockImplementation(
-            async (_tok, _roomUrl, ids) =>
-                new Map(ids.map((id) => [id, glyphBytes]))
+        ).mockImplementation(async (_tok, _roomUrl, ids) =>
+            hydratedShards(ids.map((id) => [id, glyphBytes]))
         );
 
         const bridge = {

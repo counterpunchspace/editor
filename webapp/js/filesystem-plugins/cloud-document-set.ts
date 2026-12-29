@@ -69,7 +69,7 @@ export function sparseHydrationSessionFromDocumentSet(
             return json;
         },
         loadedGlyphIds: () => ds.glyphDocs.keys(),
-        applyGlyphUpdate: (id, bytes) => ds.applyRemoteUpdate(id, bytes),
+        applyGlyphUpdate: (id, shard) => ds.applyRemoteUpdate(id, shard.bytes),
         depsMap: () => ds.depsDoc.getMap('deps'),
         glyphRevision: (gid) =>
             ds.glyphDocs

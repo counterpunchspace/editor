@@ -102,12 +102,11 @@ jest.mock('../js/cloud-adapter', () => ({
                 for (const id of ids) {
                     const bytes = mockHydrateCache.get(id);
                     if (bytes) {
-                        result.set(id, bytes);
+                        result.set(id, { bytes, logId: null });
                     }
                 }
                 return result;
             }),
-            hydratedLogId: jest.fn(() => null),
             disconnect: jest.fn(() => {
                 mockDisconnect();
                 adapter.status = 'disconnected';

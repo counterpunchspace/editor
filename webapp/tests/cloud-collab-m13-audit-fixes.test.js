@@ -2,6 +2,7 @@
  * Regression tests for Mega-Round 13 cloud collab audit fixes (#955.1, #955.2b, #955.3–#955.9).
  */
 const Y = require('yjs');
+const { hydratedShards } = require('./helpers/hydrated-shards');
 const { CloudAdapter } = require('../js/cloud-adapter.ts');
 const {
     decodeCollabLiveFrames,
@@ -112,7 +113,9 @@ describe('Mega-Round 13 cloud collab audit fixes', () => {
                 }),
                 _hydrateCoreDepsConsistent: jest
                     .fn()
-                    .mockResolvedValue(new Map([['font-core', coreBytes]])),
+                    .mockResolvedValue(
+                        hydratedShards([['font-core', coreBytes]])
+                    ),
                 _attachLiveSession: jest
                     .fn()
                     .mockImplementation(async (opts) => {

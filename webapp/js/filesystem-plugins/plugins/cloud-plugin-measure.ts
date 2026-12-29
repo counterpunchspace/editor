@@ -149,7 +149,7 @@ export const cloudPluginMeasureMethods = {
             );
             const hydrateMs = performance.now() - startedAt;
             let byteLength = 0;
-            for (const bytes of shards.values()) {
+            for (const { bytes } of shards.values()) {
                 byteLength += bytes.byteLength;
             }
             return {

@@ -13,6 +13,7 @@ import {
     listGlyphRecords,
     liveCatalogGlyphIds
 } from './cloud-glyph-catalog';
+import type { HydratedShard } from '../cloud-adapter-shard-io';
 import { getPathSegments, unpackReplayValue } from '../change-log';
 import {
     getRustDocHandle,
@@ -1744,12 +1745,12 @@ export function depsNeedUpdate(path: Array<string | number>): boolean {
 
 export type SparseGlyphHydrationFetch = (
     documentIds: string[]
-) => Promise<Map<string, Uint8Array>>;
+) => Promise<Map<string, HydratedShard>>;
 export type SparseHydrationSession = {
     assembleFontJson: () => Record<string, unknown>;
     getGlyphRecord?: (glyphId: string) => Record<string, unknown> | null;
     loadedGlyphIds: () => Iterable<string>;
-    applyGlyphUpdate: (documentId: string, bytes: Uint8Array) => void;
+    applyGlyphUpdate: (documentId: string, shard: HydratedShard) => void;
     depsMap: () => Y.Map<unknown>;
     glyphRevision: (glyphId: string) => unknown;
     isCurrent?: () => boolean;
@@ -1785,7 +1786,7 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
     workingIds: string[];
     hiddenIds: string[];
     fetchPasses: string[][];
-    glyphBytes: Map<string, Uint8Array>;
+    glyphShards: Map<string, HydratedShard>;
     previewOnly: boolean;
 }> {
     const session =
@@ -1815,7 +1816,7 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
                 ])
             )
     ).filter((id) => session.isDeletedGlyphDocument?.(gDocId(id)) !== true);
-    const glyphBytes = new Map<string, Uint8Array>();
+    const glyphShards = new Map<string, HydratedShard>();
     const loadedIds = new Set(session.loadedGlyphIds());
     const fetchPasses: string[][] = [],
         appliedIds: string[] = [];
@@ -1958,7 +1959,7 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
             if (options.requireFetchedGlyphs) {
                 const miss = documentIds.filter(
                     (d) =>
-                        !fetched.get(d)?.byteLength &&
+                        !fetched.get(d)?.bytes.byteLength &&
                         session.isDeletedGlyphDocument?.(d) !== true
                 );
                 if (miss.length)
@@ -1969,18 +1970,18 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
             const appliedPass: string[] = [],
                 skippedPass: string[] = [];
             for (const documentId of documentIds) {
-                const bytes = fetched.get(documentId),
+                const shard = fetched.get(documentId),
                     gid = documentId.slice(6);
                 if (session.isDeletedGlyphDocument?.(documentId) === true) {
                     loadedIds.add(gid);
                     skippedPass.push(gid);
-                    if (bytes?.byteLength)
-                        session.applyGlyphUpdate(documentId, bytes);
+                    if (shard?.bytes.byteLength)
+                        session.applyGlyphUpdate(documentId, shard);
                     continue;
                 }
-                if (!bytes?.byteLength) continue;
-                session.applyGlyphUpdate(documentId, bytes);
-                glyphBytes.set(documentId, bytes);
+                if (!shard?.bytes.byteLength) continue;
+                session.applyGlyphUpdate(documentId, shard);
+                glyphShards.set(documentId, shard);
                 loadedIds.add(gid);
                 appliedPass.push(gid);
             }
@@ -2022,7 +2023,7 @@ export async function hydrateSparseGlyphsToFixedPoint(options: {
             : liveWorkingIds,
         hiddenIds: previewOnly ? [] : liveHiddenIds,
         fetchPasses,
-        glyphBytes,
+        glyphShards,
         previewOnly
     };
 }

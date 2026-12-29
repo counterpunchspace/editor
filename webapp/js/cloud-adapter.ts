@@ -501,8 +501,6 @@ export class CloudAdapter {
     private _appliedLogId: number | null = null;
     /** Monotonic counter invalidating superseded async `_connectWebSocket` attempts. */
     private _connectGenerationCounter = 0;
-    /** Log id each state `hydrateDocumentSet` returned holds, by document. */
-    private _hydratedLogIds = new Map<string, number>();
     /** Explicit state machine for the font-core glyph revision feed. */
     private _glyphRevisionFeedState: GlyphRevisionFeedState = {
         kind: 'collecting-snapshot',
@@ -1472,7 +1470,6 @@ export class CloudAdapter {
         this._pendingDurabilityMessages = [];
         this._pendingDurabilityMessageKeys.clear();
         this._partedOutboundProgress.clear();
-        this._hydratedLogIds.clear();
         if (this._glyphRevisionFeedState.kind === 'collecting-snapshot')
             this._glyphRevisionFeedState.pages = [];
         this._seqByTransactionId.clear();
@@ -2776,24 +2773,6 @@ export class CloudAdapter {
             `CloudAdapter: seeded ${bridgeState.length} bytes via HTTP (checkpointLogId=${checkpointLogId})`
         );
         return checkpointLogId;
-    }
-    /**
-     * Log id the room said the state `hydrateDocumentSet` returned for
-     * `documentId` holds every row through, or null when the load path
-     * carried none (the pack names no log ids yet). Record it as the
-     * document’s catch-up cursor only after those bytes are applied.
-     */
-    hydratedLogId(documentId: string): number | null {
-        return this._hydratedLogIds.get(documentId) ?? null;
-    }
-    /** Called by the hydrate paths in cloud-adapter-shard-io.ts. */
-    _noteHydratedLogId(documentId: string, logId: number | null): void {
-        if (typeof logId === 'number' && Number.isInteger(logId) && logId > 0)
-            this._hydratedLogIds.set(documentId, logId);
-        else {
-            // A later load without a log id must not keep an older one.
-            this._hydratedLogIds.delete(documentId);
-        }
     }
     private async _openWebSocket(token: string, wsUrl: string): Promise<void> {
         if (this._isStopped()) return;
