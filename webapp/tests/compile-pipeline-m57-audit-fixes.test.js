@@ -103,7 +103,7 @@ describe('Cycle 57 Compile Pipeline Audit Fixes (CM-1, CM-2)', () => {
             plugin
         );
         font.folderSource = makeFolderSourceStub();
-        font.hasUnsavedChanges = true;
+        font.documentState.noteChange();
 
         window.fontManager.currentFont = font;
         const savePromise = font.save();
@@ -123,7 +123,7 @@ describe('Cycle 57 Compile Pipeline Audit Fixes (CM-1, CM-2)', () => {
             'worker-ready-resolved',
             'worker-op:save_cached_font_source_entries'
         ]);
-        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(false);
     });
 
     test('CM-2: serializeCachedLocalFontForSourceSave forwards glyphsSaveVersion via save_cached_font_as_glyphs_with_version', async () => {
@@ -184,7 +184,7 @@ describe('Cycle 57 Compile Pipeline Audit Fixes (CM-1, CM-2)', () => {
             glyphsPlugin
         );
         glyphsFont.glyphsSaveVersion = 4;
-        glyphsFont.hasUnsavedChanges = true;
+        glyphsFont.documentState.noteChange();
         window.fontManager.currentFont = glyphsFont;
         await glyphsFont.save();
 
@@ -203,7 +203,7 @@ describe('Cycle 57 Compile Pipeline Audit Fixes (CM-1, CM-2)', () => {
         );
         pkgFont.folderSource = makeFolderSourceStub();
         pkgFont.glyphsSaveVersion = 4;
-        pkgFont.hasUnsavedChanges = true;
+        pkgFont.documentState.noteChange();
         window.fontManager.currentFont = pkgFont;
         await pkgFont.save();
 

@@ -1,6 +1,7 @@
 /**
  * Cycle 45 cloud-collab audit regression tests (FG-1..FG-4, CO-1..CO-5, SY-2).
  */
+const { freshState } = require('./helpers/document-state');
 import { CloudAdapter } from '../js/cloud-adapter';
 import {
     catchUpCloudDocument,
@@ -488,7 +489,8 @@ describe('Cycle 45 cloud-collab audit fixes', () => {
             currentFont: {
                 name: 'TestFont',
                 sourcePlugin: { getId: () => 'cloud' },
-                path: `/cloud/${assetId}`
+                path: `/cloud/${assetId}`,
+                documentState: freshState()
             },
             updateFontDisplay: jest.fn(),
             updateDirtyIndicator: jest.fn()

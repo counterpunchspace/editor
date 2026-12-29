@@ -19,6 +19,7 @@ import {
     flushPendingEdits,
     type SaveOutcome
 } from './pending-edits';
+import type { SaveTicket } from './font-document-state';
 
 declare const $: any;
 
@@ -148,21 +149,28 @@ class SaveButton {
         const main = this.reachableMainWindow();
         if (main?.saveButton) {
             // The main window shows its own busy cursor; so does this one.
-            const own = window.fontManager?.currentFont;
-            const ownVersion = own?.changeVersion;
+            const own = window.fontManager?.currentFont?.documentState;
             const mainSaveButton = main.saveButton;
-            const outcome = await withLoadingCursor<SaveOutcome>(() =>
-                mainSaveButton.handleSave()
-            );
-            if (
-                own &&
-                own.changeVersion === ownVersion &&
-                !main.fontManager?.currentFont?.hasUnsavedChanges
-            ) {
-                own.hasUnsavedChanges = false;
-                own.folderSaveTracker.reset();
+            let outcome: SaveOutcome = 'failed';
+            const saveInMain = async () => {
+                outcome = await withLoadingCursor<SaveOutcome>(() =>
+                    mainSaveButton.handleSave()
+                );
+            };
+            if (own) {
+                await own.runSave(async (ticket: SaveTicket) => {
+                    await saveInMain();
+                    // An edit made meanwhile may not have reached the main
+                    // window, so a clean font there says nothing about it.
+                    return (
+                        outcome === 'saved' &&
+                        own.changeVersion === ticket.version &&
+                        main.fontManager?.currentFont?.documentState
+                            .isUnsaved === false
+                    );
+                });
                 await window.fontManager?.updateDirtyIndicator();
-            }
+            } else await saveInMain();
             this.updateButtonState();
             return outcome;
         }
@@ -190,6 +198,13 @@ class SaveButton {
         while (this.running) await this.running;
         if (!this.hasFontOpen()) return 'failed';
         if (!this.isDirty()) return 'saved';
+        if (currentFont?.sourcePlugin.getId() === 'cloud') {
+            // Every edit is on its way already; there is no file to write.
+            showNotice(
+                'Your latest edits are still being sent to the cloud. The font is saved as soon as they arrive.'
+            );
+            return 'failed';
+        }
         this.running = this.saveInPlace();
         try {
             return await this.running;

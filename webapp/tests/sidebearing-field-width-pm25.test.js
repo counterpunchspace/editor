@@ -1,4 +1,5 @@
 /** PM-25: the sidebearing fields change the width, with or without a selected handle. */
+const { freshState } = require('./helpers/document-state');
 const { Font } = require('../js/babelfont-model');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
 const fontManager = require('../js/font-manager').default;
@@ -148,7 +149,12 @@ describe('PM-25 sidebearing fields', () => {
         );
         const babelfontData = engine.getDocView();
         const fontModel = Font.fromData(babelfontData);
-        const opened = { babelfontData, fontModel, markDirty: jest.fn() };
+        const opened = {
+            babelfontData,
+            fontModel,
+            documentState: freshState(),
+            markDirty: jest.fn()
+        };
         jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue(opened);
         window.fontManager = fontManager;
         window.currentFontModel = fontModel;

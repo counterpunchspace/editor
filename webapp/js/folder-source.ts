@@ -790,20 +790,25 @@ export class FolderSaveTracker {
         return this.full || this.glyphs.has(glyphName);
     }
 
+    private get nothingRecorded(): boolean {
+        return this.glyphs.size === 0 && !this.fontLevel;
+    }
+
+    /** Whether no change is recorded, nor a full save asked for. */
+    get isEmpty(): boolean {
+        return this.nothingRecorded && !this.full;
+    }
+
     /**
-     * The save to make. `hasUnsavedChanges` covers edits that bypassed the
-     * change log: unsaved changes with nothing recorded save everything.
+     * The save to make. `isUnsaved` covers edits that bypassed the change
+     * log: an unsaved font with nothing recorded is saved whole.
      */
-    plan(
-        format: FolderSourceFormat,
-        hasUnsavedChanges: boolean
-    ): FolderSavePlan {
-        const nothingRecorded = this.glyphs.size === 0 && !this.fontLevel;
+    plan(format: FolderSourceFormat, isUnsaved: boolean): FolderSavePlan {
         // A .glyphspackage keeps kerning group membership in the glyph files.
         const full =
             this.full ||
             (this.kerningGroups && format === 'glyphspackage') ||
-            (nothingRecorded && hasUnsavedChanges);
+            (this.nothingRecorded && isUnsaved);
         return {
             glyphs: [...this.glyphs],
             fontLevel: this.fontLevel,
@@ -813,14 +818,13 @@ export class FolderSaveTracker {
 
     /**
      * What a save of the recorded changes covers, to describe it. Like
-     * `plan`, unsaved changes with nothing recorded count as everything.
+     * `plan`, an unsaved font with nothing recorded counts as everything.
      */
-    summary(hasUnsavedChanges: boolean): {
+    summary(isUnsaved: boolean): {
         glyphs: string[] | null;
         fontLevel: boolean;
     } {
-        const nothingRecorded = this.glyphs.size === 0 && !this.fontLevel;
-        if (this.full || (nothingRecorded && hasUnsavedChanges)) {
+        if (this.full || (this.nothingRecorded && isUnsaved)) {
             return { glyphs: null, fontLevel: true };
         }
         return { glyphs: [...this.glyphs].sort(), fontLevel: this.fontLevel };

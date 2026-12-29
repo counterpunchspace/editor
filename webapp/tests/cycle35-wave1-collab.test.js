@@ -1,3 +1,4 @@
+const { editedState } = require('./helpers/document-state');
 import { WindowSync } from '../js/window-sync';
 import { CloudAdapter } from '../js/cloud-adapter';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
@@ -298,7 +299,12 @@ describe('Cycle 35 Wave 1 — Collab & Memory Fixes', () => {
             documentIdForPath: (path) => `glyph:${path[1]}`
         };
         const originalFontManager = window.fontManager;
-        window.fontManager = { currentFont: { fontModel } };
+        window.fontManager = {
+            currentFont: {
+                documentState: editedState(),
+                fontModel
+            }
+        };
         try {
             recomposeCollaboratorCascade(fakeBridge, [
                 {

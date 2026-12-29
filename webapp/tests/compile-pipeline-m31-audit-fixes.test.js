@@ -91,7 +91,7 @@ describe('Mega-Round 31 compile-pipeline audit fixes', () => {
         const origAutoCompile = window.autoCompileManager;
         try {
             const currentFont = {
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 compileRequestVersion: 1,
                 requestRecompileWithoutDataChange() {
                     this.compileRequestVersion += 1;

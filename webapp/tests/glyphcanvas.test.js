@@ -4270,7 +4270,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             width: 500,
             isAutomaticAlignedDrawing: jest.fn(() => false),
             applySidebearingInput: jest.fn(() => {
-                fontManager.currentFont.changeVersion = 2;
+                fontManager.currentFont.documentState.changeVersion = 2;
                 drawing.width = 640;
                 return {
                     affectedGlyphNames: ['a'],
@@ -4284,7 +4284,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     requestRecompileWithoutDataChange
                 }
             ]
@@ -4343,7 +4343,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             width: 500,
             isAutomaticAlignedDrawing: jest.fn(() => false),
             applySidebearingInput: jest.fn(() => {
-                fontManager.currentFont.changeVersion = 2;
+                fontManager.currentFont.documentState.changeVersion = 2;
                 drawing.width = 640;
                 return {
                     affectedGlyphNames: ['a'],
@@ -4357,7 +4357,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     requestRecompileWithoutDataChange
                 }
             ]
@@ -4423,7 +4423,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     requestRecompileWithoutDataChange
                 }
             ]
@@ -4533,7 +4533,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             width: 500,
             isAutomaticAlignedDrawing: jest.fn(() => false),
             applySidebearingInput: jest.fn(() => {
-                fontManager.currentFont.changeVersion = 2;
+                fontManager.currentFont.documentState.changeVersion = 2;
                 drawing.width = 640;
                 return {
                     affectedGlyphNames: ['a', 'adieresis'],
@@ -4547,7 +4547,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     requestRecompileWithoutDataChange
                 }
             ]
@@ -4599,7 +4599,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             parent: jest.fn(() => ({ name: 'baseComponent' })),
             isAutomaticAlignedDrawing: jest.fn(() => false),
             applySidebearingInput: jest.fn(() => {
-                fontManager.currentFont.changeVersion = 2;
+                fontManager.currentFont.documentState.changeVersion = 2;
                 drawing.width = 640;
                 return {
                     affectedGlyphNames: [],
@@ -4613,7 +4613,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1
+                    documentState: { changeVersion: 1 }
                 }
             ]
         ]);
@@ -4657,7 +4657,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             width: 500,
             isAutomaticAlignedDrawing: jest.fn(() => true),
             applySidebearingInput: jest.fn(() => {
-                fontManager.currentFont.changeVersion = 2;
+                fontManager.currentFont.documentState.changeVersion = 2;
                 return {
                     affectedGlyphNames: ['a'],
                     error: null,
@@ -4672,7 +4672,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     requestRecompileWithoutDataChange
                 }
             ]
@@ -4724,7 +4724,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             width: 500,
             isAutomaticAlignedDrawing: jest.fn(() => false),
             applySidebearingInput: jest.fn(() => {
-                fontManager.currentFont.changeVersion = 2;
+                fontManager.currentFont.documentState.changeVersion = 2;
                 drawing.width = 640;
                 return {
                     affectedGlyphNames: ['o', 'odieresis', 'oslashacute'],
@@ -4738,7 +4738,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     requestRecompileWithoutDataChange
                 }
             ]
@@ -4775,7 +4775,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             width: 500,
             isAutomaticAlignedDrawing: jest.fn(() => false),
             applySidebearingInput: jest.fn(() => {
-                fontManager.currentFont.changeVersion = 2;
+                fontManager.currentFont.documentState.changeVersion = 2;
                 return {
                     affectedGlyphNames: ['a', 'adieresis'],
                     error: null,
@@ -4788,7 +4788,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     requestRecompileWithoutDataChange
                 }
             ]
@@ -4846,7 +4846,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     requestRecompileWithoutDataChange
                 }
             ]
@@ -4895,7 +4895,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             width: 500,
             isAutomaticAlignedDrawing: jest.fn(() => false),
             applySidebearingInput: jest.fn(() => {
-                fontManager.currentFont.changeVersion = 2;
+                fontManager.currentFont.documentState.changeVersion = 2;
                 drawing.width = 520;
                 return {
                     affectedGlyphNames: ['a'],
@@ -4909,7 +4909,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1
+                    documentState: { changeVersion: 1 }
                 }
             ]
         ]);
@@ -4952,7 +4952,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
                 guides: []
             })),
             applySidebearingInput: jest.fn(() => {
-                fontManager.currentFont.changeVersion = 2;
+                fontManager.currentFont.documentState.changeVersion = 2;
                 drawing.width = 520;
                 return {
                     affectedGlyphNames: ['a'],
@@ -4966,7 +4966,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1
+                    documentState: { changeVersion: 1 }
                 }
             ]
         ]);
@@ -5028,7 +5028,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
                 guides: []
             })),
             applySidebearingInput: jest.fn(() => {
-                fontManager.currentFont.changeVersion = 2;
+                fontManager.currentFont.documentState.changeVersion = 2;
                 return {
                     affectedGlyphNames: ['adieresis'],
                     error: null,
@@ -5042,7 +5042,7 @@ describe('GlyphCanvas property panel metrics edits', () => {
             [
                 'test-font',
                 {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     requestRecompileWithoutDataChange
                 }
             ]
@@ -10076,7 +10076,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
                 fontModel: font,
                 markDirty: jest.fn(),
                 syncJsonFromModel: jest.fn(),
-                hasUnsavedChanges: false
+                documentState: { isUnsaved: false }
             });
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
@@ -10264,7 +10264,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
                 fontModel: font,
                 markDirty: jest.fn(),
                 syncJsonFromModel: jest.fn(),
-                hasUnsavedChanges: false
+                documentState: { isUnsaved: false }
             });
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
@@ -10421,7 +10421,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
                 fontModel: font,
                 markDirty: jest.fn(),
                 syncJsonFromModel: jest.fn(),
-                hasUnsavedChanges: false
+                documentState: { isUnsaved: false }
             });
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
@@ -10602,7 +10602,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
                 fontModel: font,
                 markDirty: jest.fn(),
                 syncJsonFromModel: jest.fn(),
-                hasUnsavedChanges: false
+                documentState: { isUnsaved: false }
             });
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
@@ -10762,7 +10762,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
                 fontModel: font,
                 markDirty: jest.fn(),
                 syncJsonFromModel: jest.fn(),
-                hasUnsavedChanges: false
+                documentState: { isUnsaved: false }
             });
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
@@ -10923,7 +10923,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
                 babelfontData: font.toJSON(),
                 markDirty: jest.fn(),
                 syncJsonFromModel: jest.fn(),
-                hasUnsavedChanges: false
+                documentState: { isUnsaved: false }
             });
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
@@ -11099,7 +11099,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
                 fontModel: font,
                 markDirty: jest.fn(),
                 syncJsonFromModel: jest.fn(),
-                hasUnsavedChanges: false
+                documentState: { isUnsaved: false }
             });
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
@@ -11467,7 +11467,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         };
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -11654,7 +11654,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         };
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -11849,7 +11849,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         };
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -12108,7 +12108,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         };
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -12304,7 +12304,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         };
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -12496,7 +12496,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         };
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -12673,7 +12673,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         };
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -12871,7 +12871,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         };
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -13084,7 +13084,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         };
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -13211,7 +13211,7 @@ describe('OutlineEditor structural outline compile scheduling', () => {
             babelfontData: { glyphs: [] },
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         };
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
@@ -13908,7 +13908,7 @@ describe('GlyphCanvas decompose component', () => {
                 fontModel: font,
                 markDirty: jest.fn(),
                 syncJsonFromModel: jest.fn(),
-                hasUnsavedChanges: false
+                documentState: { isUnsaved: false }
             });
         jest.spyOn(fontManager, 'updateDirtyIndicator').mockResolvedValue();
         window.currentFontModel = font;
@@ -13972,7 +13972,7 @@ describe('GlyphCanvas decompose component', () => {
                 fontModel: font,
                 markDirty: jest.fn(),
                 syncJsonFromModel: jest.fn(),
-                hasUnsavedChanges: false
+                documentState: { isUnsaved: false }
             });
         jest.spyOn(fontManager, 'updateDirtyIndicator').mockResolvedValue();
         window.currentFontModel = font;
@@ -16405,9 +16405,8 @@ describe('GlyphCanvas property panel', () => {
             .mockReturnValue({
                 fontModel: makePanelFont(),
                 isCloudBacked: () => false,
-                hasUnsavedChanges: false,
-                markDirty: jest.fn(),
-                changeVersion: 0
+                documentState: { changeVersion: 0, isUnsaved: false },
+                markDirty: jest.fn()
             });
         canvas.getCurrentGlyphName = jest.fn(() => 'panelGlyph');
         canvas.outlineEditor.active = true;
@@ -25265,7 +25264,7 @@ describe('Linked component structural edits', () => {
             .spyOn(fontManager, 'currentFont', 'get')
             .mockReturnValue({
                 fontModel: font,
-                hasUnsavedChanges: false,
+                documentState: { isUnsaved: false },
                 isCloudBacked: () => false,
                 babelfontData: { glyphs: [] }
             });

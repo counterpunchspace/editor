@@ -298,7 +298,7 @@ describe('Cycle 9 Wave 1 App Fixes', () => {
                 features: { features: [], prefixes: [] }
             });
             const fakeCurrentFont = {
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 fontModel: font,
                 babelfontData: null
             };
@@ -322,7 +322,7 @@ describe('Cycle 9 Wave 1 App Fixes', () => {
                 expect(findByCpSpy).toHaveBeenCalledTimes(1);
 
                 // Visual edit bumps changeVersion only — must still hit cache!
-                fakeCurrentFont.changeVersion = 2;
+                fakeCurrentFont.documentState.changeVersion = 2;
                 const second = fm.deriveSubsetGlyphsFromText('a');
                 expect(second).toEqual(['a']);
                 expect(findByCpSpy).toHaveBeenCalledTimes(1);

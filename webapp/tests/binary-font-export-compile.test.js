@@ -153,7 +153,7 @@ function openInEditor(fontJson, glyphOrder = null) {
     window.patchSyncEngine = bridge;
     fontManager.openedFonts.set('fustat', {
         path: '/user/Fustat.glyphs',
-        changeVersion: 0,
+        documentState: { changeVersion: 0 },
         babelfontData: fontJson,
         fontModel: Font.fromData(fontJson)
     });

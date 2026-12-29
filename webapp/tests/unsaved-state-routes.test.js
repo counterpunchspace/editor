@@ -4,8 +4,6 @@
  * a save runs. The fonts, the engine and its wiring, the canvas, Font info,
  * the Save button and the cloud plugin are the real ones; only the storage,
  * the compile worker and the room behind them are stand-ins.
- *
- * These tests hold today’s behavior. “Wrong today:” marks what should change.
  */
 const fs = require('fs');
 const path = require('path');
@@ -305,7 +303,7 @@ async function readers() {
     await fontManager.updateDirtyIndicator();
     const { dirtyIndicator } = fontManager;
     return {
-        flag: font.hasUnsavedChanges,
+        state: font.documentState.isUnsaved,
         unsynced: fontManager.hasUnsyncedChanges(font),
         saveButton: window.saveButton.canSave(),
         dot: dirtyIndicator.classList.contains('visible'),
@@ -315,7 +313,7 @@ async function readers() {
     };
 }
 const all = (value) => ({
-    flag: value,
+    state: value,
     unsynced: value,
     saveButton: value,
     dot: value,
@@ -325,17 +323,18 @@ const all = (value) => ({
 });
 const UNSAVED = all(true);
 const CLEAN = all(false);
-/** A cloud font never sets the flag: it counts what is not in the cloud. */
-const UNSENT = { ...UNSAVED, flag: false };
+/** A cloud font has no file to differ from: it counts what isn’t sent. */
+const UNSENT = { ...UNSAVED, state: false };
 
 const NOTHING = { glyphs: [], fontLevel: false };
 const EVERYTHING = { glyphs: null, fontLevel: true };
 const FONT_LEVEL = { glyphs: [], fontLevel: true };
 const glyphs = (...names) => ({ glyphs: names, fontLevel: false });
 const topology = (...names) => ({ glyphs: names, fontLevel: true });
-/** What the save tracker names, without the flag’s “then everything”. */
-const tracked = () => fontManager.currentFont.folderSaveTracker.summary(false);
-const version = () => fontManager.currentFont.changeVersion;
+/** What the save tracker names, without “nothing named: everything”. */
+const tracked = () =>
+    fontManager.currentFont.documentState.changes.summary(false);
+const version = () => fontManager.currentFont.documentState.changeVersion;
 
 // ── Edits, each through the code its UI runs ───────────────────
 
@@ -670,14 +669,14 @@ describe('a local font: changes that skip markDirty', () => {
     });
 
     test('text typed on the canvas is an edit, through its tab', async () => {
-        // To decide: PM-29 says typed text is no edit to the font, but the
-        // tab holding it is written as one 800 ms later (editor-tabs.ts).
+        // The tab holding the text is written 800 ms later (editor-tabs.ts),
+        // and every source format stores the tabs, so a save has to write it.
         await ensureStartupStateReady(canvas);
         const before = version();
         canvas.textRunEditor.insertText('b');
         await settle(50);
         expect(version()).toBe(before);
-        expect(fontManager.currentFont.hasUnsavedChanges).toBe(false);
+        expect(fontManager.currentFont.documentState.isUnsaved).toBe(false);
         await until(() => version() > before);
         expect(version()).toBe(before + 1);
         expect(tracked()).toEqual(FONT_LEVEL);
@@ -713,21 +712,19 @@ describe('a local font: changes that skip markDirty', () => {
             expect(tracked()).toEqual(NOTHING);
             // Nothing is named, so the save covers everything.
             expect(
-                fontManager.currentFont.folderSaveTracker.summary(true)
+                fontManager.currentFont.documentState.changes.summary(true)
             ).toEqual(EVERYTHING);
             expect(await readers()).toEqual(UNSAVED);
         });
 
         test.each(edits)('%s changes a width', async (_by, run) => {
-            // Wrong today: the change is in the font, and nothing says so,
-            // so Save writes nothing. Only the bridge reports what the Rust
-            // cascade behind the metrics changes.
             await run(() => (drawing('a').width = 444));
-            expect(drawing('a').width).toBe(444);
-            expect(version()).toBe(0);
-            expect(await readers()).toEqual(CLEAN);
+            expect(version()).toBeGreaterThan(0);
+            expect(tracked()).toEqual(NOTHING);
+            expect(await readers()).toEqual(UNSAVED);
             expect(await window.saveButton.handleSave()).toBe('saved');
-            expect(store.writes).toBe(0);
+            expect(storedGlyph(store.json(), 'a').layers[0].width).toBe(444);
+            expect(await readers()).toEqual(CLEAN);
         });
     });
 
@@ -915,10 +912,8 @@ describe('the font itself changes', () => {
             drawing('B').width = 500;
             await changeWidthOnDisk('B', 888);
             expect(dialog).toHaveBeenCalledTimes(1);
-            // Wrong today: the font is what the files hold, but reads as
-            // unsaved, and with nothing named the next save writes it all.
             expect(tracked()).toEqual(NOTHING);
-            expect(await readers()).toEqual(UNSAVED);
+            expect(await readers()).toEqual(CLEAN);
         }, 60000);
     });
 
@@ -987,9 +982,7 @@ describe('saves', () => {
         ).toBe(420);
         expect(version()).toBe(2);
         expect(await readers()).toEqual(CLEAN);
-        // Wrong today: a Save As to one file leaves the saved glyphs named,
-        // so the next save counts them again (GitHub’s commit message).
-        expect(tracked().glyphs).toEqual(['a', 'b']);
+        expect(tracked()).toEqual(NOTHING);
 
         drawing('b').width = 430;
         target.failure = new Error('disk full');
@@ -1065,11 +1058,11 @@ describe('a linked window', () => {
         expect(version()).toBe(1);
         expect(tracked()).toEqual(glyphs('a'));
         expect(await readers()).toEqual(LINKED_UNSAVED);
-        expect(mainFont.hasUnsavedChanges).toBe(true);
+        expect(mainFont.documentState.isUnsaved).toBe(true);
 
         expect(await window.saveButton.handleSave()).toBe('saved');
         expect(storedGlyph(store.json(), 'a').layers[0].width).toBe(444);
-        expect(mainFont.hasUnsavedChanges).toBe(false);
+        expect(mainFont.documentState.isUnsaved).toBe(false);
         expect(version()).toBe(1);
         expect(tracked()).toEqual(NOTHING);
         expect(await readers()).toEqual(CLEAN);
@@ -1084,13 +1077,13 @@ describe('a linked window', () => {
         held.release();
         expect(await saving).toBe('saved');
         expect(storedGlyph(store.json(), 'a').layers[0].width).toBe(444);
-        expect(mainFont.hasUnsavedChanges).toBe(true);
+        expect(mainFont.documentState.isUnsaved).toBe(true);
         expect(tracked().glyphs).toEqual(['a']);
         expect(await readers()).toEqual(LINKED_UNSAVED);
 
         expect(await window.saveButton.handleSave()).toBe('saved');
         expect(storedGlyph(store.json(), 'a').layers[0].width).toBe(455);
-        expect(mainFont.hasUnsavedChanges).toBe(false);
+        expect(mainFont.documentState.isUnsaved).toBe(false);
         expect(await readers()).toEqual(CLEAN);
     });
 
@@ -1103,7 +1096,7 @@ describe('a linked window', () => {
         drawing('b').width = 455;
         held.release();
         expect(await saving).toBe('saved');
-        expect(mainFont.hasUnsavedChanges).toBe(false);
+        expect(mainFont.documentState.isUnsaved).toBe(false);
         expect(tracked().glyphs).toEqual(['a', 'b']);
         expect(await readers()).toEqual(LINKED_UNSAVED);
     });
@@ -1175,8 +1168,7 @@ describe('a cloud font', () => {
         expect(version()).toBe(1);
         expect(tracked()).toEqual(glyphs('a'));
         expect(await readers()).toEqual(UNSENT);
-        // Wrong today: the dot shows, and its tooltip says all is synced.
-        expect(tooltip()).toBe(SYNCED);
+        expect(tooltip()).toBe('Syncing changes…');
 
         written();
         await persisted();
@@ -1200,13 +1192,13 @@ describe('a cloud font', () => {
         const error = jest.spyOn(console, 'error').mockImplementation(() => {});
         drawing('a').width = 444;
         await persisted();
-        // Wrong today: ⌘S treats the asset id as a file name and fails with
-        // “Cannot save asset-a in its original format”. Nothing is lost.
+        // Not saved yet, so that nothing discards the font (PM-36).
         expect(await window.saveButton.handleSave()).toBe('failed');
-        expect(String(error.mock.calls[0])).toContain(
-            'Cannot save asset-a in its original format'
+        expect(error).not.toHaveBeenCalled();
+        const notices = document.querySelectorAll('.font-window-notice');
+        expect(notices[notices.length - 1].textContent).toMatch(
+            /^Your latest edits are still being sent to the cloud\./
         );
-        expect(document.body.textContent).toContain('Couldn’t save');
         await persisted();
         expect(await readers()).toEqual(UNSENT);
 
@@ -1247,7 +1239,7 @@ describe('a cloud font', () => {
             id === 'memory' ? store.plugin : get(id)
         );
         plugin.handleDeletedAsset(ASSET);
-        // No version, no glyph says so: only the flag, set from outside.
+        // No version, no glyph says so: the font has no saved version.
         expect(version()).toBe(0);
         expect(tracked()).toEqual(NOTHING);
         expect(await readers()).toEqual(UNSAVED);
@@ -1339,6 +1331,7 @@ describe('Save As to the cloud', () => {
         await settle(20);
         expect(fontManager.currentFont.path).toBe(COPY);
         expect(relayed).toEqual([]);
+        expect(tracked()).toEqual(NOTHING);
         expect(await readers()).toEqual(CLEAN);
     });
 

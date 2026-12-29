@@ -1,3 +1,4 @@
+const { editedState } = require('./helpers/document-state');
 const {
     handleCommittedChangeRefresh,
     handleRemoteChangeRefresh,
@@ -2038,7 +2039,7 @@ describe('handleRemoteChangeRefresh', () => {
 
         window.fontManager = {
             currentFont: {
-                changeVersion: 0,
+                documentState: { changeVersion: 0 },
                 requestRecompileWithoutDataChange,
                 fontModel: {
                     collectComponentDependentGlyphs: jest.fn(() => new Set())
@@ -2073,7 +2074,7 @@ describe('handleRemoteChangeRefresh', () => {
 
         window.fontManager = {
             currentFont: {
-                changeVersion: 0,
+                documentState: { changeVersion: 0 },
                 requestRecompileWithoutDataChange,
                 fontModel: {
                     collectComponentDependentGlyphs: jest.fn(() => new Set())
@@ -3211,6 +3212,7 @@ describe('bridge Yjs worker callback', () => {
         window.fontManager = {
             awaitWorkerCacheUpdate: jest.fn(async () => {}),
             currentFont: {
+                documentState: editedState(),
                 requestRecompileWithoutDataChange: jest.fn(),
                 fontModel: {
                     findGlyph: jest.fn(() => ({
@@ -3298,7 +3300,10 @@ describe('bridge Yjs worker callback', () => {
             pendingBabelfontJsonSyncAfterDrag: false,
             updateDirtyIndicator,
             currentFont: {
-                changeVersion: 1,
+                documentState: {
+                    changeVersion: 1,
+                    changes: { recordEntries() {} }
+                },
                 compileRequestVersion: 1,
                 markDirty,
                 requestRecompileWithoutDataChange,
@@ -3480,7 +3485,10 @@ describe('bridge Yjs worker callback', () => {
         window.fontManager = {
             clearEditingCompileContext: jest.fn(),
             currentFont: {
-                changeVersion: 1,
+                documentState: {
+                    changeVersion: 1,
+                    changes: { recordEntries() {} }
+                },
                 compileRequestVersion: 1,
                 requestRecompileWithoutDataChange,
                 markDirty: jest.fn(),
@@ -5394,7 +5402,7 @@ describe('committed undo/redo compile requests', () => {
             setEditingCompileContext() {},
             clearEditingCompileContext() {},
             currentFont: {
-                changeVersion: 2,
+                documentState: { changeVersion: 2 },
                 compileRequestVersion: 4,
                 requestRecompileWithoutDataChange
             }
@@ -5461,7 +5469,7 @@ describe('committed undo/redo compile requests', () => {
                 setEditingCompileContext() {},
                 clearEditingCompileContext() {},
                 currentFont: {
-                    changeVersion: 2,
+                    documentState: { changeVersion: 2 },
                     compileRequestVersion: 4,
                     requestRecompileWithoutDataChange
                 }
@@ -5512,7 +5520,7 @@ describe('committed undo/redo compile requests', () => {
             setEditingCompileContext() {},
             clearEditingCompileContext() {},
             currentFont: {
-                changeVersion: 2,
+                documentState: { changeVersion: 2 },
                 compileRequestVersion: 4,
                 requestRecompileWithoutDataChange
             }
@@ -5560,7 +5568,7 @@ describe('committed undo/redo compile requests', () => {
             setEditingCompileContext() {},
             clearEditingCompileContext() {},
             currentFont: {
-                changeVersion: 2,
+                documentState: { changeVersion: 2 },
                 compileRequestVersion: 4,
                 requestRecompileWithoutDataChange
             }
@@ -5624,6 +5632,7 @@ describe('committed undo/redo compile requests', () => {
             refreshWorkerCacheForReplayTargets,
             awaitWorkerCacheUpdate: jest.fn(async () => {}),
             currentFont: {
+                documentState: editedState(),
                 compileRequestVersion: 1,
                 requestRecompileWithoutDataChange
             }
@@ -6649,6 +6658,7 @@ describe('PM-37: syncedEntriesTouchGlyphTopology and Font.carryPureTopologyCache
         window.fontManager = {
             awaitWorkerCacheUpdate: jest.fn(async () => {}),
             currentFont: {
+                documentState: editedState(),
                 compileRequestVersion: 1,
                 requestRecompileWithoutDataChange: jest.fn(),
                 fontModel: { findGlyph: jest.fn(() => null) }

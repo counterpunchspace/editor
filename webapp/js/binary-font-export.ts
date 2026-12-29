@@ -40,7 +40,7 @@ type ExportedBinaryFontMetadata = {
 };
 
 type CurrentFont = {
-    changeVersion: number;
+    documentState: { changeVersion: number };
     path?: string;
     sourcePlugin?: {
         getId?: () => string;
@@ -244,7 +244,7 @@ async function compileFullFont(): Promise<{
                 fontManager.workerCacheUpdatePromise,
             getFontRevisionKey: () => {
                 const activeFont = fontManager.currentFont;
-                return `${activeFont?.path ?? ''}\u0000${activeFont?.changeVersion ?? ''}`;
+                return `${activeFont?.path ?? ''}\u0000${activeFont?.documentState.changeVersion ?? ''}`;
             }
         },
         {
@@ -258,7 +258,7 @@ async function compileFullFont(): Promise<{
     );
 
     const currentFont = getCurrentFont();
-    const changeVersion = currentFont.changeVersion;
+    const changeVersion = currentFont.documentState.changeVersion;
     const filename = getSuggestedFilename(currentFont.path);
     const seedMessages = {
         unavailable:

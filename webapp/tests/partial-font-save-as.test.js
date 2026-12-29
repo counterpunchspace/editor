@@ -10,6 +10,8 @@ function jqueryStub() {
     return chain;
 }
 
+const { freshState } = require('./helpers/document-state');
+
 describe('Save As of a partially loaded font', () => {
     beforeAll(() => {
         global.$ = jqueryStub();
@@ -20,7 +22,7 @@ describe('Save As of a partially loaded font', () => {
         window.fontManager = {
             currentFont: {
                 path: 'cloud:///asset-1',
-                hasUnsavedChanges: false,
+                documentState: { isUnsaved: false },
                 sourcePlugin: { getId: () => 'cloud' }
             }
         };
@@ -75,7 +77,7 @@ describe('Save As of a partially loaded font', () => {
         window.fontManager = {
             currentFont: {
                 path: '/user/Fustat.glyphs',
-                hasUnsavedChanges: false,
+                documentState: { isUnsaved: false },
                 isCloudBacked: () => false,
                 sourcePlugin: { getId: () => 'memory' }
             },
@@ -479,9 +481,8 @@ describe('SparseResidencyMode and local sparse full-hydration transitions', () =
                 sourcePlugin: { getId: () => 'memory' },
                 syncJsonFromModel,
                 babelfontJsonSource: () => JSON.stringify({ glyphs: [] }),
-                folderSaveTracker: { reset: jest.fn() },
-                runExclusiveSave: (save) => save(),
-                markSaved: jest.fn()
+                documentState: freshState(),
+                runExclusiveSave: (save) => save()
             }
         };
         const plugin = {

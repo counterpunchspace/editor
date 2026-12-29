@@ -22,6 +22,7 @@
  *          metrics-key caches via invalidateReverseComponentIndex().
  */
 
+const { freshState } = require('./helpers/document-state');
 const fs = require('fs');
 const path = require('path');
 const { Font } = require('../js/babelfont-model');
@@ -174,6 +175,7 @@ describe('SY-2: Chained explicit glyph tokens & unhydrated sparse catalog tokens
         const manager = Object.create(Object.getPrototypeOf(fontManager));
         Object.defineProperty(manager, 'currentFont', {
             value: {
+                documentState: freshState(),
                 fontModel,
                 babelfontData: fontJson
             },

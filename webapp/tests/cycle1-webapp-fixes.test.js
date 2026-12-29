@@ -262,7 +262,10 @@ describe('Cycle 1 Webapp Fixes', () => {
 
             window.currentFontModel = fontA;
             window.fontManager = {
-                currentFont: { fontModel: fontA, changeVersion: 5 }
+                currentFont: {
+                    fontModel: fontA,
+                    documentState: { changeVersion: 5 }
+                }
             };
             const resA = await prepareCompileFilters(['A']);
             expect(resA.features).toBe('# features from call 1');
@@ -276,7 +279,10 @@ describe('Cycle 1 Webapp Fixes', () => {
             // Call with Font B (same changeVersion, same activeIds, same subset, same settings) must NOT hit Font A's cache
             window.currentFontModel = fontB;
             window.fontManager = {
-                currentFont: { fontModel: fontB, changeVersion: 5 }
+                currentFont: {
+                    fontModel: fontB,
+                    documentState: { changeVersion: 5 }
+                }
             };
             const resB = await prepareCompileFilters(['A']);
             expect(resB.features).toBe('# features from call 2');
@@ -302,7 +308,10 @@ describe('Cycle 1 Webapp Fixes', () => {
             const font = makeMockFilterFont('FontPreview');
             window.currentFontModel = font;
             window.fontManager = {
-                currentFont: { fontModel: font, changeVersion: 7 }
+                currentFont: {
+                    fontModel: font,
+                    documentState: { changeVersion: 7 }
+                }
             };
 
             // Simulate uncommitted drag preview

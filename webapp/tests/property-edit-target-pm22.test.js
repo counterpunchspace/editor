@@ -74,7 +74,11 @@ describe('PM-22 edits after an await', () => {
     const drawingOf = (name, font = opened.fontModel) =>
         font.findGlyph(name).drawings[0];
     const openFont = (fontModel) => {
-        opened = { fontModel, changeVersion: 1, markDirty: jest.fn() };
+        opened = {
+            fontModel,
+            documentState: { changeVersion: 1 },
+            markDirty: jest.fn()
+        };
         window.fontManager.openedFonts = new Map([['f', opened]]);
         window.fontManager.currentFontId = 'f';
         window.currentFontModel = fontModel;

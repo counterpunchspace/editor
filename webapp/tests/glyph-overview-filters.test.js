@@ -156,6 +156,7 @@ describe('GlyphOverviewFilterManager simple filters', () => {
         window.currentFontModel = { glyphs: [] };
         window.fontManager = {
             currentFont: {
+                documentState: { changeVersion: 1 },
                 babelfontData: {
                     glyphOrder: ['A', 'C'],
                     glyphCatalog: {
@@ -398,7 +399,9 @@ describe('GlyphOverviewFilterManager combined filters', () => {
             glyph('a', 'Ll'),
             glyph('dotabove-ar', null)
         ];
-        window.fontManager = { currentFont: { changeVersion: 1 } };
+        window.fontManager = {
+            currentFont: { documentState: { changeVersion: 1 } }
+        };
         const upper = {
             ...makePathFilter('categories', 'lu', []),
             unicodeCategories: new Set(['Lu', 'Lt'])

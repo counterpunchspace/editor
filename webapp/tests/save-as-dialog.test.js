@@ -11,7 +11,7 @@ describe('Save As dialog destination probes', () => {
             currentFont: {
                 name: 'TestFont',
                 path: '/TestFont.glyphs',
-                hasUnsavedChanges: false,
+                documentState: { isUnsaved: false },
                 sourcePlugin: { getId: () => 'memory' }
             }
         };
@@ -67,7 +67,7 @@ describe('Save As dialog destination probes', () => {
                 currentFont: {
                     name: 'TestFont',
                     path: '/TestFont.glyphs',
-                    hasUnsavedChanges: false,
+                    documentState: { isUnsaved: false },
                     sourcePlugin: { getId: () => 'memory' }
                 }
             };

@@ -554,12 +554,12 @@ describe('Mega-Round 42 sync/model/overview/font-info audit fixes', () => {
             const fontManagerSingleton = require('../js/font-manager').default;
             const fm = new fontManagerSingleton.constructor();
             const fontA = {
-                changeVersion: 0,
+                documentState: { changeVersion: 0 },
                 isCloudBacked: () => true,
                 fontModel: null
             };
             const fontB = {
-                changeVersion: 0,
+                documentState: { changeVersion: 0 },
                 isCloudBacked: () => true,
                 fontModel: null
             };

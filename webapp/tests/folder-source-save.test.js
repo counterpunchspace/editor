@@ -146,7 +146,7 @@ function drawingWidthEntry(glyphName, drawingId) {
 function editWidth(font, glyphName, delta) {
     const glyph = font.babelfontData.glyphs.find((g) => g.name === glyphName);
     glyph.layers[0].width += delta;
-    font.folderSaveTracker.recordEntries([
+    font.documentState.changes.recordEntries([
         drawingWidthEntry(glyphName, glyph.layers[0].id)
     ]);
     font.markDirty();
@@ -174,7 +174,7 @@ describe('saving folder sources file by file', () => {
             'YanoneKaffeesatz.glyphspackage',
             'glyphspackage'
         );
-        font.folderSaveTracker.requireFullSave();
+        font.documentState.changes.requireFullSave();
         await font.save();
         // Glyph files and order.plist come out as Glyphs wrote them, except
         // for the few glyphs whose metrics keys opening recomputes, and
@@ -183,11 +183,11 @@ describe('saving folder sources file by file', () => {
         expect(writes).not.toContain(`${root}/order.plist`);
         expect(writes.length).toBeLessThan(20); // of 676 files
         expect(deletions).toEqual([]);
-        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(false);
 
         // A second whole save finds nothing left to write.
         writes.length = 0;
-        font.folderSaveTracker.requireFullSave();
+        font.documentState.changes.requireFullSave();
         await font.save();
         expect(writes).toEqual([]);
     });
@@ -227,10 +227,10 @@ describe('saving folder sources file by file', () => {
         font.fontModel = require('../js/babelfont-model').Font.fromData(
             font.babelfontData
         );
-        font.folderSaveTracker.recordEntries([
+        font.documentState.changes.recordEntries([
             { path: 'glyphs.A:', op: 'remove', glyphRenames: [] }
         ]);
-        font.hasUnsavedChanges = true;
+        font.documentState.noteChange();
         await font.save();
         expect(deletions).toEqual([`${root}/glyphs/A_.glyph`]);
         expect(files.has(`${root}/glyphs/A_.glyph`)).toBe(false);
@@ -246,7 +246,7 @@ describe('saving folder sources file by file', () => {
         expect(writes).toEqual([`${root}/glyphs/A_.glif`]);
 
         // A whole save keeps every file: nothing is deleted or renamed.
-        font.folderSaveTracker.requireFullSave();
+        font.documentState.changes.requireFullSave();
         await font.save();
         expect(deletions).toEqual([]);
     });
@@ -276,8 +276,8 @@ describe('saving folder sources file by file', () => {
             root,
             tree
         );
-        font.folderSaveTracker.requireFullSave();
-        font.hasUnsavedChanges = true;
+        font.documentState.changes.requireFullSave();
+        font.documentState.noteChange();
         await font.save();
         expect(deletions).toEqual([]);
         expect(text(`${layer}/sketch.glif`)).toBe(glif);
@@ -308,8 +308,8 @@ describe('saving folder sources file by file', () => {
             );
             expect(state.unread).toEqual({ files: [orphan], missing: [] });
             font.folderSource = state;
-            font.folderSaveTracker.requireFullSave();
-            font.hasUnsavedChanges = true;
+            font.documentState.changes.requireFullSave();
+            font.documentState.noteChange();
             await font.save();
 
             expect(deletions).not.toContain(`${root}/${orphan}`);
@@ -352,8 +352,8 @@ describe('saving folder sources file by file', () => {
         );
 
         const savedFeatures = async () => {
-            font.folderSaveTracker.requireFullSave();
-            font.hasUnsavedChanges = true;
+            font.documentState.changes.requireFullSave();
+            font.documentState.noteChange();
             await font.save();
             return new TextDecoder().decode(files.get(`${root}/features.fea`));
         };
@@ -423,8 +423,8 @@ describe('saving folder sources file by file', () => {
             const read = prefix.code;
             for (const code of ['# edited\n', read]) {
                 prefix.code = code;
-                font.folderSaveTracker.requireFullSave();
-                font.hasUnsavedChanges = true;
+                font.documentState.changes.requireFullSave();
+                font.documentState.noteChange();
                 await font.save();
                 expect(features('others').trim()).toBe(code.trim());
             }
@@ -483,7 +483,7 @@ describe('saving folder sources file by file', () => {
             root,
             files
         );
-        font.folderSaveTracker.requireFullSave();
+        font.documentState.changes.requireFullSave();
         await font.save();
         expect(writes.length).toBeGreaterThan(3);
         expect(writes.slice(0, 2)).toEqual([
@@ -650,13 +650,15 @@ describe('following external changes to folder sources', () => {
         for (const entry of committed) {
             expect(entry.path).toMatch(/^glyphs\.A:/);
         }
-        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(false);
         // The font now matches the file: saving writes nothing.
-        expect(font.folderSaveTracker.plan('glyphspackage', false)).toEqual({
-            glyphs: [],
-            fontLevel: false,
-            full: false
-        });
+        expect(font.documentState.changes.plan('glyphspackage', false)).toEqual(
+            {
+                glyphs: [],
+                fontLevel: false,
+                full: false
+            }
+        );
 
         // The same file reported again (e.g. a second observer record) is a no-op.
         committed.length = 0;
@@ -689,7 +691,7 @@ describe('following external changes to folder sources', () => {
             expect.stringMatching(/^glyphs\.A:layers\..*:width$/)
         ]);
         const glyph = font.babelfontData.glyphs.find((g) => g.name === 'A');
-        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(false);
         expect(glyph.layers[0].width).toBe(
             Number(
                 new TextDecoder()
@@ -875,10 +877,10 @@ describe('Glyphs 4 packages', () => {
         font.fontModel = require('../js/babelfont-model').Font.fromData(
             font.babelfontData
         );
-        font.folderSaveTracker.recordEntries([
+        font.documentState.changes.recordEntries([
             { path: 'features', op: 'set', glyphRenames: [] }
         ]);
-        font.hasUnsavedChanges = true;
+        font.documentState.noteChange();
         await font.save();
 
         expect(deletions).toHaveLength(1);
@@ -973,14 +975,14 @@ describe('designspace projects', () => {
     test('saves file by file and keeps every layer', async () => {
         const { font, writes, deletions } = await openProject();
         expect(font.babelfontData.masters).toHaveLength(2);
-        font.folderSaveTracker.requireFullSave();
+        font.documentState.changes.requireFullSave();
         await font.save();
         // Nothing of the UFOs is lost, history layers included.
         expect(deletions).toEqual([]);
         expect(writes).toContain(`${ROOT}/${DOCUMENT}`);
 
         writes.length = 0;
-        font.folderSaveTracker.requireFullSave();
+        font.documentState.changes.requireFullSave();
         await font.save();
         expect(writes).toEqual([]);
 
@@ -992,14 +994,14 @@ describe('designspace projects', () => {
                 l.master.master === bold
         );
         drawing.width += 10;
-        font.folderSaveTracker.recordEntries([
+        font.documentState.changes.recordEntries([
             {
                 path: `glyphs.A:layers.${drawing.id}:width`,
                 op: 'set',
                 glyphRenames: []
             }
         ]);
-        font.hasUnsavedChanges = true;
+        font.documentState.noteChange();
         await font.save();
         expect(writes).toEqual([
             `${ROOT}/YanoneKaffeesatz-Bold.ufo/glyphs/A_.glif`
@@ -1027,7 +1029,7 @@ describe('designspace projects', () => {
         expect(committed.map((entry) => entry.path)).toEqual([
             expect.stringMatching(/^glyphs\.A:layers\..*:width$/)
         ]);
-        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(false);
         reloadSpy.mockRestore();
     });
 
@@ -1167,10 +1169,10 @@ describe('saves that meet other changes', () => {
         });
 
         await font.save();
-        expect(font.hasUnsavedChanges).toBe(true);
+        expect(font.documentState.isUnsaved).toBe(true);
 
         await font.save();
-        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(false);
         expect(textOf(files, `${root}/glyphs/B_.glyph`)).toContain(
             `width = ${width};`
         );
@@ -1187,7 +1189,7 @@ describe('saves that meet other changes', () => {
             throw new Error('disk full');
         };
         await expect(font.save()).rejects.toThrow('disk full');
-        expect(font.hasUnsavedChanges).toBe(true);
+        expect(font.documentState.isUnsaved).toBe(true);
 
         await font.save();
         expect(writes.sort()).toEqual([
@@ -1207,12 +1209,12 @@ describe('saves that meet other changes', () => {
             width = editWidth(font, 'B', 33);
         });
         await font.save();
-        expect(font.hasUnsavedChanges).toBe(true);
+        expect(font.documentState.isUnsaved).toBe(true);
         // The hash is of what was written, not of the newer font.
         expect(font.sourceFileHash).toBe(hashBytes(files.get(file)));
 
         await font.save();
-        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(false);
         expect(savedWidth(files, file, 'B')).toBe(width);
     });
 
@@ -1245,7 +1247,7 @@ describe('saves that meet other changes', () => {
 
         expect(written).toHaveLength(2);
         expect(savedWidth(files, file, 'A')).toBe(width);
-        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(false);
     });
 
     test('PM-14: Save As keeps an edit made while it writes', async () => {
@@ -1268,7 +1270,7 @@ describe('saves that meet other changes', () => {
             window.fontManager = previousManager;
         }
         expect(font.path).toBe('/Copy.babelfont');
-        expect(font.hasUnsavedChanges).toBe(true);
+        expect(font.documentState.isUnsaved).toBe(true);
     });
 
     test('PM-14: an edit made while a reload settles stays unsaved', async () => {
@@ -1293,8 +1295,8 @@ describe('saves that meet other changes', () => {
         try {
             expect(await fontManager.reloadCurrentFontFromSource()).toBe(true);
             expect(settle).toHaveBeenCalled();
-            expect(font.hasUnsavedChanges).toBe(true);
-            expect(font.folderSaveTracker.isGlyphDirty('B')).toBe(true);
+            expect(font.documentState.isUnsaved).toBe(true);
+            expect(font.documentState.changes.isGlyphDirty('B')).toBe(true);
         } finally {
             settle.mockRestore();
             compile.mockRestore();
@@ -1464,13 +1466,13 @@ describe('saves that meet other changes', () => {
             await fontManager.handleExternalSourceChanges([file]);
             expect(showProceedDialog).not.toHaveBeenCalled();
             expect(upm()).toBe(1000);
-            expect(font.hasUnsavedChanges).toBe(true);
+            expect(font.documentState.isUnsaved).toBe(true);
 
             await until(() => showProceedDialog.mock.calls.length > 0);
             await until(() => fontManager.externalReloadState.kind === 'idle');
             expect(showProceedDialog).toHaveBeenCalledTimes(1);
             expect(upm()).toBe(takeDisk ? 2000 : 1000);
-            expect(font.hasUnsavedChanges).toBe(!takeDisk);
+            expect(font.documentState.isUnsaved).toBe(!takeDisk);
             if (!takeDisk) {
                 await font.save();
                 expect(showProceedDialog).toHaveBeenCalledTimes(1);
@@ -1519,7 +1521,7 @@ describe('saves that meet other changes', () => {
                     .width
             ).toBe(edited);
             expect(showProceedDialog).toHaveBeenCalledTimes(1);
-            expect(font.folderSaveTracker.isGlyphDirty('A')).toBe(true);
+            expect(font.documentState.changes.isGlyphDirty('A')).toBe(true);
         });
     });
 
@@ -1536,7 +1538,7 @@ describe('saves that meet other changes', () => {
             if (file.endsWith('zz2.glyph') && fail) throw new Error('busy');
             files.delete(file);
         };
-        font.folderSaveTracker.requireFullSave();
+        font.documentState.changes.requireFullSave();
         font.markDirty();
         await expect(font.save()).rejects.toThrow('busy');
         expect(font.folderSource.has('glyphs/zz1.glyph')).toBe(false);
@@ -1545,7 +1547,7 @@ describe('saves that meet other changes', () => {
         // Somebody else removes the other one first.
         files.delete(`${root}/glyphs/zz2.glyph`);
         await font.save();
-        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(false);
         expect(font.folderSource.has('glyphs/zz2.glyph')).toBe(false);
     });
 
@@ -1607,9 +1609,9 @@ describe('saves that meet other changes', () => {
 
         expect(widthOf('A')).toBe(localWidth);
         expect(widthOf('B')).toBe(before + 7);
-        expect(font.folderSaveTracker.isGlyphDirty('A')).toBe(true);
-        expect(font.folderSaveTracker.isGlyphDirty('B')).toBe(false);
-        expect(font.hasUnsavedChanges).toBe(true);
+        expect(font.documentState.changes.isGlyphDirty('A')).toBe(true);
+        expect(font.documentState.changes.isGlyphDirty('B')).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(true);
     });
 
     test('PM-19: a save asks before it overwrites a file changed elsewhere', async () => {
@@ -1621,12 +1623,12 @@ describe('saves that meet other changes', () => {
         showProceedDialog.mockResolvedValue(false);
         await expect(font.save()).rejects.toMatchObject({ name: 'AbortError' });
         expect(files.get(file)).toBe(theirs);
-        expect(font.hasUnsavedChanges).toBe(true);
+        expect(font.documentState.isUnsaved).toBe(true);
 
         showProceedDialog.mockResolvedValue(true);
         await font.save();
         expect(written).toHaveLength(1);
-        expect(font.hasUnsavedChanges).toBe(false);
+        expect(font.documentState.isUnsaved).toBe(false);
 
         // Counterpunch’s own file raises no question.
         showProceedDialog.mockClear();

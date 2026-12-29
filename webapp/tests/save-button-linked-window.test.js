@@ -1,6 +1,14 @@
 // Save in a linked window saves through the font's main window, which holds
 // the file, its folder layout and the access to it.
 
+const { editedState } = require('./helpers/document-state');
+
+function unsavedState() {
+    const state = editedState();
+    state.changes.requireFullSave();
+    return state;
+}
+
 /** A jQuery stand-in: every call returns itself; `ready` runs at once. */
 function jqueryStub() {
     const chain = new Proxy(function () {}, {
@@ -17,13 +25,16 @@ function mainWindow({ savesCleanly }) {
         fontManager: {
             currentFont: {
                 path: '/o/r/A.glyphspackage',
-                hasUnsavedChanges: true
+                documentState: unsavedState()
             }
         },
         saveButton: {
             handleSave: jest.fn(async () => {
-                if (savesCleanly)
-                    main.fontManager.currentFont.hasUnsavedChanges = false;
+                if (!savesCleanly) return 'failed';
+                await main.fontManager.currentFont.documentState.runSave(
+                    async () => true
+                );
+                return 'saved';
             })
         }
     };
@@ -42,9 +53,8 @@ function linkedWindow(opener) {
     window.fontManager = {
         currentFont: {
             path: '/o/r/A.glyphspackage',
-            hasUnsavedChanges: true,
             sourcePlugin: { getId: () => 'memory' },
-            folderSaveTracker: { reset: jest.fn() }
+            documentState: unsavedState()
         },
         updateDirtyIndicator: jest.fn(async () => {}),
         hasUnsyncedChanges: () => true
@@ -74,10 +84,12 @@ describe('Save in a linked window', () => {
         await window.saveButton.handleSave();
 
         expect(main.saveButton.handleSave).toHaveBeenCalledTimes(1);
-        expect(window.fontManager.currentFont.hasUnsavedChanges).toBe(false);
+        expect(window.fontManager.currentFont.documentState.isUnsaved).toBe(
+            false
+        );
         expect(
-            window.fontManager.currentFont.folderSaveTracker.reset
-        ).toHaveBeenCalled();
+            window.fontManager.currentFont.documentState.changes.isEmpty
+        ).toBe(true);
     });
 
     test('stays changed when the main window could not save', async () => {
@@ -87,7 +99,39 @@ describe('Save in a linked window', () => {
         await window.saveButton.handleSave();
 
         expect(main.saveButton.handleSave).toHaveBeenCalledTimes(1);
-        expect(window.fontManager.currentFont.hasUnsavedChanges).toBe(true);
+        const { documentState } = window.fontManager.currentFont;
+        expect(documentState.isUnsaved).toBe(true);
+        expect(documentState.changes.isEmpty).toBe(false);
+    });
+
+    test('stays changed when the main window failed, clean as it reads', async () => {
+        const main = mainWindow({ savesCleanly: false });
+        main.fontManager.currentFont.documentState.matchSource();
+        linkedWindow(main);
+
+        await window.saveButton.handleSave();
+
+        expect(window.fontManager.currentFont.documentState.isUnsaved).toBe(
+            true
+        );
+    });
+
+    test('stays changed when the main window got an edit while it saved', async () => {
+        const main = mainWindow({ savesCleanly: true });
+        const { documentState } = main.fontManager.currentFont;
+        const save = main.saveButton.handleSave;
+        main.saveButton.handleSave = async () => {
+            const outcome = await save();
+            documentState.noteChange();
+            return outcome;
+        };
+        linkedWindow(main);
+
+        await window.saveButton.handleSave();
+
+        expect(window.fontManager.currentFont.documentState.isUnsaved).toBe(
+            true
+        );
     });
 
     test('finds the main window through another linked window', async () => {
@@ -108,7 +152,7 @@ describe('Save in a linked window', () => {
         window.fontManager = {
             currentFont: {
                 path: '/o/r/A.glyphs',
-                hasUnsavedChanges: true,
+                documentState: { isUnsaved: true },
                 sourcePlugin: { getId: () => 'github', getIcon: () => '' },
                 syncJsonFromModel: () => {},
                 save: async () => {
@@ -157,7 +201,7 @@ describe('Save in a linked window', () => {
             currentFontId: 'f1',
             currentFont: {
                 path: '/local/Test.glyphs',
-                hasUnsavedChanges: false,
+                documentState: { isUnsaved: false },
                 sourcePlugin: { getId: () => 'memory', getIcon: () => '' },
                 syncJsonFromModel: jest.fn(() => {
                     order.push('syncJsonFromModel');

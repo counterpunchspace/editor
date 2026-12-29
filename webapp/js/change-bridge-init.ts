@@ -3630,9 +3630,8 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         ) {
             return;
         }
-        const tracker = window.fontManager?.currentFont?.folderSaveTracker;
-        if (!tracker) return;
-        tracker.recordEntries(
+        const { currentFont } = window.fontManager ?? {};
+        currentFont?.documentState.changes.recordEntries(
             entries.filter(
                 (entry) =>
                     entry.compileChangeSource !== EXTERNAL_SOURCE_RELOAD_SOURCE

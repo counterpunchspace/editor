@@ -1,3 +1,4 @@
+const { editedState } = require('../helpers/document-state');
 const {
     handleCommittedChangeRefresh,
     runBridgeUndoRedo
@@ -417,6 +418,7 @@ describe('Sidebearing undo viewport stability', () => {
         };
 
         const currentFont = {
+            documentState: editedState(),
             fontModel: {
                 findGlyph: jest.fn(() => ({
                     findDrawingById: jest.fn(() => ({ width: previousWidth }))
@@ -595,6 +597,7 @@ describe('Sidebearing undo viewport stability', () => {
             originalWindow.glyphCanvas = glyphCanvas;
             originalWindow.fontManager = {
                 currentFont: {
+                    documentState: editedState(),
                     fontModel: {
                         findGlyph: jest.fn(() => ({
                             findDrawingById: jest.fn(() => modelDrawing)
@@ -724,6 +727,7 @@ describe('Sidebearing undo viewport stability', () => {
 
         let currentWidth = previousWidth;
         const currentFont = {
+            documentState: editedState(),
             fontModel: {
                 findGlyph: jest.fn(() => ({
                     findDrawingById: jest.fn(() => ({ width: currentWidth }))

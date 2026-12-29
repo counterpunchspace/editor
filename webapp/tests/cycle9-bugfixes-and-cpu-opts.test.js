@@ -1,3 +1,4 @@
+const { editedState } = require('./helpers/document-state');
 const { GlyphCanvas } = require('../js/glyph-canvas');
 const fontManager = require('../js/font-manager').default;
 const { fontCompilation } = require('../js/font-compilation');
@@ -386,6 +387,7 @@ describe('PM-C7: Generalized recompileEditingFont subset cache for steady-state 
         };
         const mockFont = {
             fontModel: mockFontModel,
+            documentState: editedState(),
             needsRecompile: true,
             compileRequestVersion: 1,
             lastEditType: 'outline-edit',

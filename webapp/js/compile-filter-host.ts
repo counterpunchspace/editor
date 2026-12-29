@@ -990,9 +990,8 @@ async function prepareCompileFiltersAsync(
             : '*';
     const openedFont = window.fontManager?.currentFont;
     const currentChangeVersion =
-        openedFont?.fontModel === font &&
-        typeof openedFont.changeVersion === 'number'
-            ? openedFont.changeVersion
+        openedFont?.fontModel === font
+            ? openedFont.documentState.changeVersion
             : null;
     // Uncommitted live previews mutate the in-memory model before changeVersion
     // increments on commit; bypass the O(1) changeVersion shortcut so live

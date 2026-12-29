@@ -1,4 +1,5 @@
 /** PM-29: text typed on the canvas is not an edit to the font. */
+const { freshState } = require('./helpers/document-state');
 const { GlyphCanvas } = require('../js/glyph-canvas.ts');
 const { default: fontManager, OpenedFont } = require('../js/font-manager');
 
@@ -6,8 +7,7 @@ test('the full compile after typing leaves the font saved', () => {
     jest.useFakeTimers();
     const font = Object.assign(Object.create(OpenedFont.prototype), {
         sourcePlugin: { getId: () => 'disk' },
-        hasUnsavedChanges: false,
-        changeVersion: 3,
+        documentState: freshState(),
         compileRequestVersion: 7,
         needsRecompile: false,
         fontModel: {
@@ -33,8 +33,8 @@ test('the full compile after typing leaves the font saved', () => {
     expect(checkAndSchedule).toHaveBeenCalledTimes(1);
     expect(font.needsRecompile).toBe(true);
     expect(font.compileRequestVersion).toBe(8);
-    expect(font.hasUnsavedChanges).toBe(false);
-    expect(font.changeVersion).toBe(3);
+    expect(font.documentState.isUnsaved).toBe(false);
+    expect(font.documentState.changeVersion).toBe(0);
     jest.useRealTimers();
     jest.restoreAllMocks();
 });

@@ -364,8 +364,8 @@ describe('Cycle 72 General App audit fixes', () => {
         }
 
         test('aborts export when switching between two unsaved fonts while picker is open', async () => {
-            const unsavedA = { changeVersion: 1 };
-            const unsavedB = { changeVersion: 1 };
+            const unsavedA = { documentState: { changeVersion: 1 } };
+            const unsavedB = { documentState: { changeVersion: 1 } };
             const ctx = setupBinaryExportMocks(unsavedA);
             const { exportBinaryFontAs } = require('../js/binary-font-export');
 
@@ -389,12 +389,12 @@ describe('Cycle 72 General App audit fixes', () => {
         test('aborts write and destination caching when active font switches during compileFullFont()', async () => {
             const fontA = {
                 path: '/fonts/A.babelfont',
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 sourcePlugin: { getId: () => 'disk' }
             };
             const fontB = {
                 path: '/fonts/B.babelfont',
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 sourcePlugin: { getId: () => 'disk' }
             };
             const ctx = setupBinaryExportMocks(fontA);

@@ -1,3 +1,4 @@
+const { freshState } = require('./helpers/document-state');
 const fs = require('fs');
 const path = require('path');
 const Y = require('yjs');
@@ -8,7 +9,7 @@ const {
     setStartupEditingCompileGateForTests
 } = require('../js/font-manager');
 const { PatchSyncEngine: ChangeBridge } = require('../js/patch-sync-engine');
-const { FolderSaveTracker, hashBytes } = require('../js/folder-source');
+const { hashBytes } = require('../js/folder-source');
 const { fontCompilation } = require('../js/font-compilation');
 const { Font, withSuppressedModelRecording } = require('../js/babelfont-model');
 const {
@@ -1539,7 +1540,7 @@ describe('FontManager editing subset inclusion', () => {
             fontModel: Font.fromData(fontData),
             name: 'Sukoon',
             compileRequestVersion: 1,
-            changeVersion: 1,
+            documentState: { changeVersion: 1 },
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(function () {
                 this.babelfontJson = this.fontModel.toJSONString();
@@ -3384,7 +3385,7 @@ describe('FontManager loadFont', () => {
 
         expect(freeDrawing.resolveMetricsKey('right').value).toBe(94);
         expect(freeDrawing.rsb).toBe(94);
-        expect(currentFont.hasUnsavedChanges).toBe(false);
+        expect(currentFont.documentState.isUnsaved).toBe(false);
         expect(currentFont.needsRecompile).toBe(false);
         expect(
             JSON.parse(currentFont.babelfontJson)
@@ -5201,7 +5202,7 @@ describe('FontManager handleNewFont', () => {
             babelfontData: fontData,
             fontModel: Font.fromData(fontData),
             name: 'Sukoon',
-            hasUnsavedChanges: false,
+            documentState: { isUnsaved: false },
             isCloudBacked: () => false,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(function () {
@@ -5316,7 +5317,7 @@ describe('FontManager handleNewFont', () => {
             babelfontData: fontData,
             fontModel: Font.fromData(fontData),
             name: 'Untitled',
-            hasUnsavedChanges: false,
+            documentState: { isUnsaved: false },
             isCloudBacked: () => false
         };
         fontManager.openedFonts = new Map([['empty-font', fakeCurrentFont]]);
@@ -5378,7 +5379,7 @@ describe('FontManager handleNewFont', () => {
             babelfontData: fontData,
             fontModel: Font.fromData(fontData),
             name: 'Subset Fea',
-            hasUnsavedChanges: false,
+            documentState: { isUnsaved: false },
             isCloudBacked: () => false
         };
         fontManager.openedFonts = new Map([['subset-fea', fakeCurrentFont]]);
@@ -5467,7 +5468,7 @@ describe('FontManager handleNewFont', () => {
             babelfontData: fontData,
             fontModel: Font.fromData(fontData),
             name: 'Nested Components',
-            hasUnsavedChanges: false,
+            documentState: { isUnsaved: false },
             isCloudBacked: () => false
         };
         fontManager.openedFonts = new Map([['nested-comp', fakeCurrentFont]]);
@@ -5570,7 +5571,7 @@ describe('FontManager handleNewFont', () => {
             fontModel: Font.fromData(fontData),
             name: 'Cloud Source',
             path: 'cloud://asset-cloud-source',
-            hasUnsavedChanges: false,
+            documentState: { isUnsaved: false },
             isCloudBacked: () => true,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(function () {
@@ -5916,9 +5917,8 @@ describe('FontManager external source reload', () => {
             babelfontData: originalData,
             path: '/fonts/external-change.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const bridge = new ChangeBridge('font-manager-external-reload');
         bridge.initFromJson(openedFont.babelfontData);
@@ -6072,9 +6072,8 @@ describe('FontManager external source reload', () => {
                 getAdapter: () => sourceAdapter,
                 afterSave: async () => {}
             },
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const bridge = new ChangeBridge('font-manager-node-reload');
         bridge.initFromJson(openedFont.babelfontData);
@@ -6207,18 +6206,16 @@ describe('FontManager external source reload', () => {
             babelfontData: originalData,
             path: '/fonts/font-a.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const fontB = {
             babelfontJson: JSON.stringify(cloneJson(originalData)),
             babelfontData: cloneJson(originalData),
             path: '/fonts/font-b.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const bridge = new ChangeBridge('font-manager-reload-abort');
         bridge.initFromJson(fontA.babelfontData);
@@ -6288,18 +6285,16 @@ describe('FontManager external source reload', () => {
             babelfontData: originalData,
             path: '/fonts/font-a.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const fontB = {
             babelfontJson: JSON.stringify(cloneJson(originalData)),
             babelfontData: cloneJson(originalData),
             path: '/fonts/font-b.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const bridge = new ChangeBridge('font-manager-reload-catch-fence');
         bridge.initFromJson(fontA.babelfontData);
@@ -6367,9 +6362,8 @@ describe('FontManager external source reload', () => {
             babelfontData: originalData,
             path: '/fonts/font-a.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const events = [];
         let hydrated = false;
@@ -6458,18 +6452,16 @@ describe('FontManager external source reload', () => {
             babelfontData: originalData,
             path: '/fonts/font-a.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const fontB = {
             babelfontJson: JSON.stringify(cloneJson(originalData)),
             babelfontData: cloneJson(originalData),
             path: '/fonts/font-b.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const bridge = {
             encodeBridgeStateVector: jest.fn(() => new Uint8Array([1])),
@@ -6527,10 +6519,8 @@ describe('FontManager external source reload', () => {
         const font = {
             path: '/fonts/test.glyphspackage',
             sourcePlugin: { getId: () => 'disk' },
-            hasUnsavedChanges: false,
-            folderSaveTracker: new FolderSaveTracker(),
+            documentState: freshState(),
             savesSettled: async () => {},
-            markSaved: jest.fn(),
             folderSource: {
                 fontinfoText: () => '{}',
                 record
@@ -6598,10 +6588,8 @@ describe('FontManager external source reload', () => {
         const fontA = {
             path: '/fonts/test-a.glyphspackage',
             sourcePlugin: { getId: () => 'disk' },
-            hasUnsavedChanges: false,
-            folderSaveTracker: new FolderSaveTracker(),
+            documentState: freshState(),
             savesSettled: async () => {},
-            markSaved: jest.fn(),
             folderSource: {
                 fontinfoText: () => '{}',
                 record
@@ -6616,10 +6604,8 @@ describe('FontManager external source reload', () => {
         const fontB = {
             path: '/fonts/test-b.glyphspackage',
             sourcePlugin: { getId: () => 'disk' },
-            hasUnsavedChanges: false,
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const bridge = {
             applyExternalGlyphReload: jest.fn(() => ({
@@ -6713,10 +6699,8 @@ describe('FontManager external source reload', () => {
                 getId: () => 'disk',
                 getAdapter: () => ({ readFile })
             },
-            hasUnsavedChanges: false,
-            folderSaveTracker: new FolderSaveTracker(),
+            documentState: freshState(),
             savesSettled: async () => {},
-            markSaved: jest.fn(),
             folderSource: {
                 layout: { format: 'glyphspackage' },
                 has: () => true,
@@ -6728,11 +6712,10 @@ describe('FontManager external source reload', () => {
         const fontB = {
             path: '/fonts/test-b.glyphspackage',
             sourcePlugin: { getId: () => 'disk' },
-            hasUnsavedChanges: true,
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
+        fontB.documentState.noteChange();
         fontManager.openedFonts = new Map([
             ['font-a', fontA],
             ['font-b', fontB]
@@ -6764,7 +6747,7 @@ describe('FontManager external source reload', () => {
             expect(reloadGlyphFilesSpy).not.toHaveBeenCalled();
             expect(reloadWholeSpy).not.toHaveBeenCalled();
             expect(reloadCurrentSpy).not.toHaveBeenCalled();
-            expect(fontB.hasUnsavedChanges).toBe(true);
+            expect(fontB.documentState.isUnsaved).toBe(true);
         } finally {
             reloadGlyphFilesSpy.mockRestore();
             reloadWholeSpy.mockRestore();
@@ -6776,12 +6759,12 @@ describe('FontManager external source reload', () => {
         const fontA = {
             path: '/fonts/test-a.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            hasUnsavedChanges: true
+            documentState: { isUnsaved: true }
         };
         const fontB = {
             path: '/fonts/test-b.glyphs',
             sourcePlugin: { getId: () => 'disk' },
-            hasUnsavedChanges: true
+            documentState: { isUnsaved: true }
         };
         fontManager.openedFonts = new Map([
             ['font-a', fontA],
@@ -6814,7 +6797,7 @@ describe('FontManager external source reload', () => {
             await pending;
 
             expect(reloadCurrentSpy).not.toHaveBeenCalled();
-            expect(fontB.hasUnsavedChanges).toBe(true);
+            expect(fontB.documentState.isUnsaved).toBe(true);
         } finally {
             dialogSpy.mockRestore();
             reloadCurrentSpy.mockRestore();
@@ -6825,10 +6808,8 @@ describe('FontManager external source reload', () => {
         const fontA = {
             path: '/fonts/test-a.glyphspackage',
             sourcePlugin: { getId: () => 'disk' },
-            hasUnsavedChanges: false,
-            folderSaveTracker: new FolderSaveTracker(),
+            documentState: freshState(),
             savesSettled: async () => {},
-            markSaved: jest.fn(),
             folderSource: {
                 fontinfoText: () => '{}',
                 record: jest.fn()
@@ -6843,10 +6824,8 @@ describe('FontManager external source reload', () => {
         const fontB = {
             path: '/fonts/test-b.glyphspackage',
             sourcePlugin: { getId: () => 'disk' },
-            hasUnsavedChanges: false,
-            folderSaveTracker: new FolderSaveTracker(),
-            savesSettled: async () => {},
-            markSaved: jest.fn()
+            documentState: freshState(),
+            savesSettled: async () => {}
         };
         const bridge = {
             applyExternalGlyphReload: jest.fn(() => ({
@@ -7302,7 +7281,7 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
 
         const fakeFont = {
             path: '/user/Test.babelfont',
-            changeVersion: 1,
+            documentState: { changeVersion: 1 },
             compileRequestVersion: 42,
             fontModel: {
                 glyphs: [{ name: 'a', drawings: [{ id: 'M1' }] }]
@@ -7400,7 +7379,7 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
 
         const fakeFont = {
             path: '/user/Test.babelfont',
-            changeVersion: 2,
+            documentState: { changeVersion: 2 },
             compileRequestVersion: 43,
             fontModel: {
                 glyphs: [{ name: 'a', drawings: [{ id: 'M1' }] }]
@@ -7706,9 +7685,8 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
             fontModel: Font.fromData(fontData),
             name: 'Untitled',
             path: 'test.babelfont',
-            changeVersion: 1,
+            documentState: { changeVersion: 1, isUnsaved: false },
             compileRequestVersion: 1,
-            hasUnsavedChanges: false,
             isCloudBacked: () => false,
             syncJsonFromModel: () => {},
             serializedFontData: () => fontData,
@@ -7793,9 +7771,8 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
             fontModel: Font.fromData(fontData),
             name: 'Untitled',
             path: 'test.babelfont',
-            changeVersion: 2,
+            documentState: { changeVersion: 2, isUnsaved: false },
             compileRequestVersion: 2,
-            hasUnsavedChanges: false,
             isCloudBacked: () => false,
             syncJsonFromModel: () => {},
             serializedFontData: () => fontData,
@@ -7862,10 +7839,9 @@ describe('CC-1: compileEditingFontUnqueued and recompileEditingFont session-epoc
             fontModel: Font.fromData(fontData),
             name,
             path: pathName,
-            changeVersion: 1,
+            documentState: { changeVersion: 1, isUnsaved: false },
             compileRequestVersion: 1,
             needsRecompile: true,
-            hasUnsavedChanges: false,
             isCloudBacked: () => false,
             syncJsonFromModel: () => {},
             serializedFontData: () => fontData,

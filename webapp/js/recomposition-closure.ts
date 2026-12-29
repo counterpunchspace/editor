@@ -359,7 +359,8 @@ export function computeDrawingRecompositionClosure(opts: {
         topoV >= 0
             ? topoV
             : typeof window !== 'undefined'
-              ? (window.fontManager?.currentFont?.changeVersion ?? -1)
+              ? (window.fontManager?.currentFont?.documentState.changeVersion ??
+                -1)
               : -1;
     const canCache = scope === 'visible' && !!visSet && ver >= 0 && geom;
     const key = canCache

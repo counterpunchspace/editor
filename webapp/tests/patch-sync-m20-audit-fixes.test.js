@@ -16,6 +16,7 @@
  *     `JSON.stringify(drawing.toJSON())` (PM-93).
  */
 
+const { editedState } = require('./helpers/document-state');
 import * as Y from 'yjs';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
 import { LiveDragEditFunnel } from '../js/live-drag-edit-funnel';
@@ -405,7 +406,12 @@ describe('Mega-Round 20 sync, live-drag & cascade regression tests', () => {
             },
             recomputeMetricsKeys: () => new Set()
         };
-        window.fontManager = { currentFont: { fontModel } };
+        window.fontManager = {
+            currentFont: {
+                documentState: editedState(),
+                fontModel
+            }
+        };
         const fakeBridge = {
             glyphDocumentIdForName: (name) => `glyph:${name}`,
             hasResidentGlyphDocument: () => true,

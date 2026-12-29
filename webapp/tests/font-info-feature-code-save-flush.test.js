@@ -227,14 +227,14 @@ describe('PM-13: flushPendingFeatureCodeCommit on save', () => {
 
         const currentFont = {
             path: '/demo/Test.glyphs',
-            hasUnsavedChanges: false,
+            documentState: { isUnsaved: false },
             sourcePlugin: {
                 getId: () => 'memory',
                 getIcon: () => ''
             },
             markDirty: jest.fn(() => {
                 isDirty = true;
-                currentFont.hasUnsavedChanges = true;
+                currentFont.documentState.isUnsaved = true;
             }),
             syncJsonFromModel: jest.fn(() => {
                 syncedCodeAtSave = featureEntry.code;

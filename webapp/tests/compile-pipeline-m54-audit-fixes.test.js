@@ -71,7 +71,7 @@ describe('Cycle 54 compile-pipeline fixes (CM-1, CM-2, FG-3)', () => {
             window.fontManager = {
                 currentFont: {
                     fontModel,
-                    changeVersion: 7
+                    documentState: { changeVersion: 7 }
                 }
             };
             window.glyphCanvas = undefined;

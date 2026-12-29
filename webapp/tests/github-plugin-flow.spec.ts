@@ -227,10 +227,10 @@ test.describe('GitHub plugin in-browser open and save flow', () => {
             const glyph = model.findGlyph('A');
             const drawing = glyph.drawings[0];
             drawing.width = 650;
-            fm.currentFont.folderSaveTracker.recordEntries([
+            fm.currentFont.documentState.changes.recordEntries([
                 { path: 'glyphs:A:layers:0:width' }
             ]);
-            fm.currentFont.hasUnsavedChanges = true;
+            fm.currentFont.documentState.noteChange();
             fm.updateDirtyIndicator();
             (window as any).saveButton?.updateButtonState?.();
         });
@@ -246,7 +246,9 @@ test.describe('GitHub plugin in-browser open and save flow', () => {
             () => !document.querySelector('.github-setup-dialog')
         );
         const stillDirty = await page.evaluate(
-            () => (window as any).fontManager?.currentFont?.hasUnsavedChanges
+            () =>
+                (window as any).fontManager?.currentFont?.documentState
+                    .isUnsaved
         );
         expect(stillDirty).toBe(true);
 
@@ -271,8 +273,8 @@ test.describe('GitHub plugin in-browser open and save flow', () => {
         // Wait for save to complete and dirty flag to clear.
         await page.waitForFunction(
             () =>
-                (window as any).fontManager?.currentFont?.hasUnsavedChanges ===
-                false,
+                (window as any).fontManager?.currentFont?.documentState
+                    .isUnsaved === false,
             undefined,
             { timeout: 30000 }
         );
@@ -321,10 +323,10 @@ test.describe('GitHub plugin in-browser open and save flow', () => {
             const model = (window as any).currentFontModel;
             const glyph = model.findGlyph('A');
             glyph.drawings[0].width = 680;
-            fm.currentFont.folderSaveTracker.recordEntries([
+            fm.currentFont.documentState.changes.recordEntries([
                 { path: 'glyphs:A:layers:0:width' }
             ]);
-            fm.currentFont.hasUnsavedChanges = true;
+            fm.currentFont.documentState.noteChange();
             fm.updateDirtyIndicator();
             (window as any).saveButton?.updateButtonState?.();
             void (window as any).saveButton?.handleSave?.();
@@ -332,8 +334,8 @@ test.describe('GitHub plugin in-browser open and save flow', () => {
 
         await page.waitForFunction(
             () =>
-                (window as any).fontManager?.currentFont?.hasUnsavedChanges ===
-                false,
+                (window as any).fontManager?.currentFont?.documentState
+                    .isUnsaved === false,
             undefined,
             { timeout: 30000 }
         );

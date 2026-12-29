@@ -75,7 +75,7 @@ describe('Cycle 76 General App audit fixes', () => {
             setupSaveButton({
                 path: '/MyFont.ufo',
                 name: 'MyFont.ufo',
-                hasUnsavedChanges: true,
+                documentState: { isUnsaved: true },
                 fileHandle: undefined,
                 folderSource: { format: 'ufo' },
                 sourcePlugin: { getId: () => 'disk', getIcon: () => '' },
@@ -94,7 +94,7 @@ describe('Cycle 76 General App audit fixes', () => {
             setupSaveButton({
                 path: '/MyFont.glyphs',
                 name: 'MyFont.glyphs',
-                hasUnsavedChanges: true,
+                documentState: { isUnsaved: true },
                 fileHandle: undefined,
                 folderSource: undefined,
                 sourcePlugin: { getId: () => 'memory', getIcon: () => '' },
@@ -113,7 +113,7 @@ describe('Cycle 76 General App audit fixes', () => {
             setupSaveButton({
                 path: 'untitled.babelfont',
                 name: 'Untitled',
-                hasUnsavedChanges: true,
+                documentState: { isUnsaved: true },
                 fileHandle: undefined,
                 folderSource: undefined,
                 sourcePlugin: { getId: () => 'memory', getIcon: () => '' },
@@ -132,7 +132,7 @@ describe('Cycle 76 General App audit fixes', () => {
             setupSaveButton({
                 path: '/owner/repo/Test.ttf',
                 name: 'Test.ttf',
-                hasUnsavedChanges: true,
+                documentState: { isUnsaved: true },
                 fileHandle: undefined,
                 folderSource: undefined,
                 sourcePlugin: { getId: () => 'github', getIcon: () => '' },

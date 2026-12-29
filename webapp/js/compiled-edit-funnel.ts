@@ -131,7 +131,7 @@ export async function processCommittedEdit(
     // Bootstrap guard: skip no-data commits before the first editing font exists.
     if (
         changeSource === 'change-bridge-local' &&
-        fm.currentFont.changeVersion === 0 &&
+        fm.currentFont.documentState.changeVersion === 0 &&
         !fm.editingFont
     ) {
         return;

@@ -176,7 +176,7 @@ describe('First-time glyph catch-up hydration triggers editing font recompile', 
         };
         const mockFontManager = {
             currentFont: {
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 get compileRequestVersion() {
                     return compileRequestVersion;
                 },

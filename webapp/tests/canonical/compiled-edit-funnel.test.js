@@ -20,7 +20,7 @@ beforeEach(() => {
     funnel = require('../../js/compiled-edit-funnel');
     window.fontManager = {
         currentFont: {
-            changeVersion: 5,
+            documentState: { changeVersion: 5 },
             compileRequestVersion: 10,
             requestRecompileWithoutDataChange: jest.fn(),
             syncJsonFromModel: jest.fn()
@@ -163,7 +163,7 @@ describe('CompiledEditFunnel', () => {
         });
 
         test('bootstrap guard skips no-data commits before first editing font', async () => {
-            window.fontManager.currentFont.changeVersion = 0;
+            window.fontManager.currentFont.documentState.changeVersion = 0;
             delete window.fontManager.editingFont;
 
             await process('change-bridge-local', 'outline');
@@ -177,7 +177,7 @@ describe('CompiledEditFunnel', () => {
         });
 
         test('bootstrap guard does not skip when editing font already exists', async () => {
-            window.fontManager.currentFont.changeVersion = 0;
+            window.fontManager.currentFont.documentState.changeVersion = 0;
             window.fontManager.editingFont = new Uint8Array([1, 2, 3]);
 
             await process('change-bridge-local', 'outline');
@@ -448,7 +448,7 @@ describe('CompiledEditFunnel', () => {
             // Previous architecture had a guard here that blocked the funnel.
             // The guard is removed — the funnel always processes.
             window.fontManager.lastFullCompiledDataVersion = 100;
-            window.fontManager.currentFont.changeVersion = 100;
+            window.fontManager.currentFont.documentState.changeVersion = 100;
 
             await process('keyboard-kerning-value', 'kerning-value');
 

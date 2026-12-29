@@ -83,7 +83,6 @@ import { catalogFromCoreJson } from './filesystem-plugins/cloud-glyph-catalog';
 import {
     designspaceUfoDirs,
     describeOwnFeatures,
-    FolderSaveTracker,
     FolderSourceState,
     folderSourceFormatForPath,
     folderSourceRoot,
@@ -96,6 +95,7 @@ import {
     folderWritePhase,
     FOLDER_WRITE_PHASES
 } from './folder-source';
+import { FontDocumentState, type SaveTicket } from './font-document-state';
 import { compilationPlan, type CompileEditStamp } from './edit-intent';
 import { jsonToYDoc, fromYDrawing, getYPath } from './change-bridge-ydoc';
 import {
@@ -859,16 +859,14 @@ export class OpenedFont {
     name: string;
     path: string;
     needsRecompile: boolean;
-    hasUnsavedChanges: boolean;
     sourcePlugin: FilesystemPlugin;
     fileHandle?: FileSystemFileHandle;
     directoryHandle?: FileSystemDirectoryHandle;
-    changeVersion: number; // Counter incremented on every change to track data freshness
+    /** The version of the font’s data and what of it is saved. */
+    documentState = new FontDocumentState(() => this.isCloudBacked());
     compileRequestVersion: number; // Counter incremented on every editing-font compile request
     /** A folder source's (.ufo, .glyphspackage) files as last read or written. */
     folderSource?: FolderSourceState;
-    /** What changed since the last save, so that saving writes only that. */
-    folderSaveTracker: FolderSaveTracker;
     /** A single-file source's content hash as last read or written. */
     sourceFileHash?: string;
     /**
@@ -897,10 +895,7 @@ export class OpenedFont {
         this.name =
             this.babelfontData?.names?.family_name?.dflt || 'Untitled Font';
         this.needsRecompile = false;
-        this.hasUnsavedChanges = false;
-        this.changeVersion = 0;
         this.compileRequestVersion = 0;
-        this.folderSaveTracker = new FolderSaveTracker();
     }
     /**
      * The font as `.babelfont` JSON. Import and sync do not build it: for a
@@ -958,16 +953,16 @@ export class OpenedFont {
             (fontData as { names?: { family_name?: { dflt?: string } } })?.names
                 ?.family_name?.dflt || 'Untitled Font';
         opened.needsRecompile = false;
-        opened.hasUnsavedChanges = false;
-        opened.changeVersion = 0;
         opened.compileRequestVersion = 0;
-        opened.folderSaveTracker = new FolderSaveTracker();
+        opened.documentState = new FontDocumentState(() =>
+            opened.isCloudBacked()
+        );
         return opened;
     }
     /**
      * Mark font as changed:
      * - needsRecompile: auto-compile pipeline should rebuild editing font
-     * - hasUnsavedChanges: save indicator and unload warnings
+     * - documentState: save indicator and unload warnings
      * This allows tracking whether data changed during compilation
      */
     markDirty(
@@ -982,8 +977,7 @@ export class OpenedFont {
         this.needsRecompile =
             requestEditingCompile ||
             (options?.keepPendingCompile === true && this.needsRecompile);
-        if (!this.isCloudBacked()) this.hasUnsavedChanges = true;
-        this.changeVersion++;
+        this.documentState.noteChange();
         if (requestEditingCompile) {
             this.compileRequestVersion++;
             (window as any).fontManager?.recordEditingCompileRequestContext?.(
@@ -1078,14 +1072,6 @@ export class OpenedFont {
         return result;
     }
     /**
-     * A save holding the font of `changeVersion` has ended. Changes made
-     * since then are still unsaved.
-     */
-    markSaved(changeVersion: number): void {
-        this.hasUnsavedChanges =
-            this.changeVersion !== changeVersion && !this.isCloudBacked();
-    }
-    /**
      * Save font using the source plugin's adapter. Every save, from any
      * backend, shows the busy cursor while it runs. `exclusive`: the caller
      * is already in `runExclusiveSave`.
@@ -1106,19 +1092,13 @@ export class OpenedFont {
         stripOwned?: (fontJson: unknown) => unknown;
     }): Promise<void> {
         if (window.fontManager?.currentFont === this) await flushPendingEdits();
-        // Edits made from here on belong to the next save.
-        const { changeVersion } = this;
-        const changes = this.folderSaveTracker.take();
         const folderFormat = folderSourceFormatForPath(this.path);
-        try {
+        await this.documentState.runSave(async (ticket) => {
             if (folderFormat)
-                await this.saveFolderSource(folderFormat, changes, options);
-            else await this.saveSingleFileSource(changes);
-        } catch (error) {
-            this.folderSaveTracker.restore(changes);
-            throw error;
-        }
-        this.markSaved(changeVersion);
+                await this.saveFolderSource(folderFormat, ticket, options);
+            else await this.saveSingleFileSource(ticket);
+            return true;
+        });
     }
     /** The compile worker's font was read for this save: is it still this one? */
     private assertStillCurrent(): void {
@@ -1144,9 +1124,7 @@ export class OpenedFont {
         if (!overwrite)
             throw new DOMException('Overwriting declined', 'AbortError');
     }
-    private async saveSingleFileSource(
-        changes: FolderSaveTracker
-    ): Promise<void> {
+    private async saveSingleFileSource(ticket: SaveTicket): Promise<void> {
         const pluginId = this.sourcePlugin.getId();
         let serializedFont: string | Uint8Array<ArrayBuffer>;
         if (window.fontManager?.isLocalSparseFont?.()) {
@@ -1216,7 +1194,7 @@ export class OpenedFont {
         this.sourceFileHash = hashBytes(fileContentsBytes(serializedFont));
         await this.sourcePlugin.afterSave({
             fontName: this.name,
-            ...changes.summary(this.hasUnsavedChanges)
+            ...ticket.changes.summary(ticket.wasUnsaved)
         });
     }
     /**
@@ -1226,7 +1204,7 @@ export class OpenedFont {
      */
     private async saveFolderSource(
         format: FolderSourceFormat,
-        changes: FolderSaveTracker,
+        ticket: SaveTicket,
         options?: { stripOwned?: (fontJson: unknown) => unknown }
     ): Promise<void> {
         const state = this.folderSource;
@@ -1243,7 +1221,7 @@ export class OpenedFont {
             )
                 throw new Error('Write permission not granted');
         }
-        const plan = changes.plan(format, this.hasUnsavedChanges);
+        const plan = ticket.changes.plan(format, ticket.wasUnsaved);
         const root = folderSourceRoot(this.path, format);
         const layoutEntries = state.layoutEntries();
         const { isOrigin } = state;
@@ -2690,12 +2668,12 @@ class FontManager {
     /**
      * Check whether a font has unsynced changes.
      *
-     * For non-cloud fonts this checks the `hasUnsavedChanges` flag.
-     * For cloud-backed fonts this checks the pending outgoing sync packet count.
+     * A cloud font has them while edits are on their way to the cloud, any
+     * other font while it differs from its file.
      */
     hasUnsyncedChanges(font: OpenedFont | null): boolean {
         if (!font) return false;
-        if (!font.isCloudBacked()) return !!font.hasUnsavedChanges;
+        if (!font.isCloudBacked()) return font.documentState.isUnsaved;
         const assetId = font.path.replace(/^cloud:\/\//, '');
         if (
             font === this.currentFont &&
@@ -2892,7 +2870,9 @@ class FontManager {
             this.dirtyIndicator!.title =
                 pendingCount > 0
                     ? `Syncing ${pendingCount} change${pendingCount !== 1 ? 's' : ''}…`
-                    : 'Cloud font — changes sync continuously';
+                    : this.hasUnsyncedChanges(this.currentFont)
+                      ? 'Syncing changes…'
+                      : 'Cloud font — changes sync continuously';
         } else this.dirtyIndicator!.title = 'File has unsaved changes';
         // Update visual indicator
         if (shouldShowIndicator) this.dirtyIndicator!.classList.add('visible');
@@ -3254,7 +3234,7 @@ class FontManager {
         isSupersededSession: () => boolean = this.createSessionFence()
     ): Promise<boolean> {
         if (isSupersededSession()) return false;
-        if (font.hasUnsavedChanges) {
+        if (font.documentState.isUnsaved) {
             const shouldReload = await showProceedDialog(
                 'Font changed on disk',
                 `${font.path.split('/').pop()} changed on disk, and you have unsaved changes. Reload it from disk and discard them, or keep your changes?`,
@@ -3341,7 +3321,7 @@ class FontManager {
             if (bytes) state.record(path, bytes);
             else state.forget(path);
         }
-        font.folderSaveTracker.requireFullSave();
+        font.documentState.changes.requireFullSave();
         state.unread = onDisk.unread;
     }
     /**
@@ -3469,10 +3449,11 @@ class FontManager {
             glyphs = loaded.glyphs;
         }
         // An edit from here on is not covered by the question below.
-        const { changeVersion } = font;
+        const { documentState } = font;
+        const { changeVersion } = documentState;
         const locallyEdited = glyphs
             .map((glyph) => glyph.name)
-            .filter((name) => font.folderSaveTracker.isGlyphDirty(name));
+            .filter((name) => documentState.changes.isGlyphDirty(name));
         if (locallyEdited.length > 0) {
             const takeDisk = await showProceedDialog(
                 'Glyphs changed on disk',
@@ -3498,17 +3479,20 @@ class FontManager {
         }
         await this.ensureLocalGlyphsHydrated(glyphs.map((g) => g.name));
         if (isSupersededSession()) return true;
-        const wasClean = !font.hasUnsavedChanges;
-        const result =
-            font.changeVersion === changeVersion && !this.isEditInProgress()
-                ? bridge.applyExternalGlyphReload(
-                      canonicalizeImportedGlyphs(
-                          glyphs,
-                          stations
-                      ) as unknown as Array<Record<string, unknown>>
-                  )
-                : null;
-        if (!result || result.status === 'stale') {
+        const isReloaded =
+            documentState.changeVersion === changeVersion &&
+            !this.isEditInProgress() &&
+            documentState.reloadGlyphs(
+                glyphs.map((glyph) => glyph.name),
+                () =>
+                    bridge.applyExternalGlyphReload(
+                        canonicalizeImportedGlyphs(
+                            glyphs,
+                            stations
+                        ) as unknown as Array<Record<string, unknown>>
+                    ).status !== 'stale'
+            );
+        if (!isReloaded) {
             this.retryExternalSourceChanges(
                 changed.map(({ path }) => joinSourcePath(sourceRoot, path)),
                 isSupersededSession
@@ -3516,17 +3500,10 @@ class FontManager {
             return true;
         }
         for (const { path, bytes } of changed) state.record(path, bytes);
-        for (const glyph of glyphs)
-            font.folderSaveTracker.markGlyphClean(glyph.name);
-        if (wasClean) {
-            font.hasUnsavedChanges = false;
-            await this.updateDirtyIndicator();
-            if (isSupersededSession()) return true;
-            window.saveButton?.updateButtonState();
-        }
-        console.log(
-            `Reloaded ${glyphs.length} glyph(s) from ${font.path}: ${result.status}`
-        );
+        await this.updateDirtyIndicator();
+        if (isSupersededSession()) return true;
+        window.saveButton?.updateButtonState();
+        console.log(`Reloaded ${glyphs.length} glyph(s) from ${font.path}`);
         return true;
     }
     async reloadCurrentFontFromSource(
@@ -3546,7 +3523,7 @@ class FontManager {
         const bridge = window.patchSyncEngine;
         const reloadGeneration = this._externalReloadState.generation;
         const prevReloadState = this._externalReloadState;
-        const { changeVersion } = previousOpenedFont;
+        const { changeVersion } = previousOpenedFont.documentState;
         const enteredFromProcessing =
             prevReloadState.kind === 'processing-changes';
         this._externalReloadState = {
@@ -3577,7 +3554,8 @@ class FontManager {
             if (isSupersededSession()) return false;
             // An edit made while the source was read must not be replaced.
             if (
-                previousOpenedFont.changeVersion !== changeVersion ||
+                previousOpenedFont.documentState.changeVersion !==
+                    changeVersion ||
                 this.isEditInProgress()
             )
                 return false;
@@ -3585,11 +3563,9 @@ class FontManager {
             this.recordFullFontCrossing();
             let reloadedFont = previousOpenedFont;
             // The font holds what the source holds; later edits are unsaved.
-            let matchedVersion = reloadedFont.changeVersion;
             const sourceMatched = () => {
                 applySourceSnapshot(reloadedFont, snapshot);
-                reloadedFont.folderSaveTracker.reset();
-                matchedVersion = reloadedFont.changeVersion;
+                reloadedFont.documentState.matchSource();
             };
             if (bridge && bridgeStateVector) {
                 const reloadResult = bridge.applyExternalSourceReload(
@@ -3629,7 +3605,6 @@ class FontManager {
                 isSupersededSession = this.createSessionFence();
                 sourceMatched();
             }
-            reloadedFont.markSaved(matchedVersion);
             this.editingFont = null;
             this.glyphOrderCache = null;
             this.editingSubsetSnapshotGlyphs = [];
@@ -4457,7 +4432,7 @@ class FontManager {
         return {
             fontRef: new WeakRef(fontModel),
             topologyVersion: tv,
-            changeVersion: this.currentFont?.changeVersion ?? 0,
+            changeVersion: this.currentFont?.documentState.changeVersion ?? 0,
             sparseTopologyVersion: this._sparseTopologyVersion,
             sparseHydrationSetVersion: this._sparseHydrationSetVersion,
             isHydrationSparse: isSparse,
@@ -6206,7 +6181,7 @@ class FontManager {
         if (isSupersededSession())
             return Boolean(this.currentFont?.needsRecompile);
         // Capture change version at start of compilation
-        const startChangeVersion = this.currentFont.changeVersion;
+        const startChangeVersion = this.currentFont.documentState.changeVersion;
         const startCompileRequestVersion =
             this.currentFont.compileRequestVersion;
         const startCompileContext = this.getEditingCompileContextForRequest(
@@ -6326,7 +6301,7 @@ class FontManager {
             // Keep the compile flag enabled so the auto-compile loop produces
             // a fresh result, even when the new request did not mutate font data.
             console.log(
-                `[FontManager] Compile request changed during compilation (data v${startChangeVersion} → v${this.currentFont.changeVersion}, compile v${startCompileRequestVersion} → v${this.currentFont.compileRequestVersion}), marking for recompile...`
+                `[FontManager] Compile request changed during compilation (data v${startChangeVersion} → v${this.currentFont.documentState.changeVersion}, compile v${startCompileRequestVersion} → v${this.currentFont.compileRequestVersion}), marking for recompile...`
             );
             return true; // Indicates recompilation needed
         } else {

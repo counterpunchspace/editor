@@ -900,7 +900,7 @@ async function saveCurrentFontAsFolderSource(
     currentFont.directoryHandle = diskDirectoryHandleOf(plugin);
     currentFont.folderSource = existing;
     currentFont.sourceFileHash = undefined;
-    currentFont.folderSaveTracker.requireFullSave();
+    currentFont.documentState.changes.requireFullSave();
     try {
         await currentFont.save({ stripOwned, exclusive: true });
     } catch (error) {
@@ -968,8 +968,6 @@ async function saveCurrentFontAsIn(
     const previousSourcePluginId = currentFont.sourcePlugin?.getId?.();
     const adapter = plugin.getAdapter();
     await flushPendingEdits();
-    // Edits made from here on are not in what is written below.
-    const { changeVersion } = currentFont;
     if (
         pluginId === 'cloud' &&
         (window.fontManager?.usesLocalSparseHydration?.() ??
@@ -987,75 +985,80 @@ async function saveCurrentFontAsIn(
             options.exists
         );
     } else {
-        const sourcePlugin = currentFont.sourcePlugin;
-        const needsStripOwned = needsStripOwnedFontData(sourcePlugin, pluginId);
-        let serializedFont: string | Uint8Array<ArrayBuffer>;
-        if (
-            pluginId !== 'cloud' &&
-            !needsStripOwned &&
-            window.fontManager?.isLocalSparseFont?.()
-        ) {
-            serializedFont = await serializeCachedLocalFontForSourceSave(
-                path,
-                currentFont.glyphsSaveVersion
+        await currentFont.documentState.runSave(async () => {
+            const sourcePlugin = currentFont.sourcePlugin;
+            const needsStripOwned = needsStripOwnedFontData(
+                sourcePlugin,
+                pluginId
             );
-        } else {
+            let serializedFont: string | Uint8Array<ArrayBuffer>;
             if (
-                (needsStripOwned &&
-                    (window.fontManager?.usesLocalSparseHydration?.() ??
-                        window.fontManager?.isLocalSparseFont?.())) ||
-                window.fontManager?.isLinkedLocalSparseFont?.()
+                pluginId !== 'cloud' &&
+                !needsStripOwned &&
+                window.fontManager?.isLocalSparseFont?.()
             ) {
-                await window.fontManager.hydrateAllLocalGlyphs();
-            }
-            currentFont.syncJsonFromModel();
-            let babelfontJson: BabelfontJsonSource =
-                currentFont.babelfontJsonSource();
-            if (needsStripOwned) {
-                babelfontJson = JSON.stringify(
-                    sourcePlugin.stripOwnedFontData!(
-                        currentFont.serializedFontData()
-                    )
+                serializedFont = await serializeCachedLocalFontForSourceSave(
+                    path,
+                    currentFont.glyphsSaveVersion
+                );
+            } else {
+                if (
+                    (needsStripOwned &&
+                        (window.fontManager?.usesLocalSparseHydration?.() ??
+                            window.fontManager?.isLocalSparseFont?.())) ||
+                    window.fontManager?.isLinkedLocalSparseFont?.()
+                ) {
+                    await window.fontManager.hydrateAllLocalGlyphs();
+                }
+                currentFont.syncJsonFromModel();
+                let babelfontJson: BabelfontJsonSource =
+                    currentFont.babelfontJsonSource();
+                if (needsStripOwned) {
+                    babelfontJson = JSON.stringify(
+                        sourcePlugin.stripOwnedFontData!(
+                            currentFont.serializedFontData()
+                        )
+                    );
+                }
+                serializedFont = await serializeFontForSourceSave(
+                    path,
+                    babelfontJson,
+                    currentFont.glyphsSaveVersion
                 );
             }
-            serializedFont = await serializeFontForSourceSave(
-                path,
-                babelfontJson,
-                currentFont.glyphsSaveVersion
-            );
-        }
-        if (pluginId === 'disk') {
-            markManagedFileInternalWrite(pluginId, path);
-        }
-        try {
-            await adapter.writeFile(path, serializedFont);
-        } catch (error) {
             if (pluginId === 'disk') {
-                cancelManagedFileInternalWrite(pluginId, path);
+                markManagedFileInternalWrite(pluginId, path);
             }
-            throw error;
-        }
+            try {
+                await adapter.writeFile(path, serializedFont);
+            } catch (error) {
+                if (pluginId === 'disk') {
+                    cancelManagedFileInternalWrite(pluginId, path);
+                }
+                throw error;
+            }
 
-        const nextFileHandle =
-            pluginId === 'disk'
-                ? ((await (adapter as NativeAdapter).getFileHandle(path)) ??
-                  undefined)
-                : undefined;
-        await plugin.afterSave({
-            fontName: currentFont.name,
-            glyphs: null,
-            fontLevel: true
+            const nextFileHandle =
+                pluginId === 'disk'
+                    ? ((await (adapter as NativeAdapter).getFileHandle(path)) ??
+                      undefined)
+                    : undefined;
+            await plugin.afterSave({
+                fontName: currentFont.name,
+                glyphs: null,
+                fontLevel: true
+            });
+
+            currentFont.path = path;
+            currentFont.sourcePlugin = plugin;
+            currentFont.fileHandle = nextFileHandle;
+            currentFont.directoryHandle = diskDirectoryHandleOf(plugin);
+            currentFont.folderSource = undefined;
+            currentFont.sourceFileHash = hashBytes(
+                fileContentsBytes(serializedFont)
+            );
+            return true;
         });
-
-        currentFont.path = path;
-        currentFont.sourcePlugin = plugin;
-        currentFont.fileHandle = nextFileHandle;
-        currentFont.directoryHandle = diskDirectoryHandleOf(plugin);
-        currentFont.folderSource = undefined;
-        currentFont.sourceFileHash = hashBytes(
-            fileContentsBytes(serializedFont)
-        );
-        currentFont.markSaved(changeVersion);
     }
     if (previousSourcePluginId === 'cloud' && pluginId !== 'cloud') {
         window.cloudPlugin?.disconnectFromRoom?.();

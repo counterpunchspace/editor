@@ -487,10 +487,7 @@ handover.addEventListener(
         const dirty =
             stillWriting ||
             window.saveButton?.isSaving === true ||
-            (font !== null &&
-                (font.hasUnsavedChanges === true ||
-                    manager?.shouldShowDirtyState?.(font) === true ||
-                    manager?.hasUnsyncedChanges?.(font) === true));
+            manager?.hasUnsyncedChanges?.(font) === true;
         handover.postMessage({
             type: 'reply',
             key: data.key,

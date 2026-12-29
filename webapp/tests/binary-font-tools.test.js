@@ -159,7 +159,7 @@ describe('split binary-font assistant tools', () => {
             currentFont: {
                 sourcePlugin: { getId: jest.fn(() => 'memory') },
                 path: 'memory:///font.glyphs',
-                changeVersion: 1
+                documentState: { changeVersion: 1 }
             },
             deriveSubsetGlyphsFromText: jest.fn(function () {
                 if (!this || !this.currentFont) {
@@ -787,7 +787,7 @@ describe('split binary-font assistant tools', () => {
         window.fontManager.currentFont = {
             sourcePlugin: { getId: jest.fn(() => 'memory') },
             path: 'memory:///other-font.glyphs',
-            changeVersion: 1
+            documentState: { changeVersion: 1 }
         };
         hydration.resolve();
 

@@ -66,7 +66,7 @@ describe('Cycle 56 Compile Pipeline Audit Fixes (CM-2)', () => {
         try {
             compiledEditFunnel.reset();
             const font = {
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 compileRequestVersion: 1,
                 requestRecompileWithoutDataChange: jest.fn(() => {
                     font.compileRequestVersion += 1;

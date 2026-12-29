@@ -143,7 +143,7 @@ describe('Cycle 5 Webapp Fixes', () => {
                 value: {
                     fontModel,
                     babelfontData: { glyphs: [] },
-                    changeVersion: 10
+                    documentState: { changeVersion: 10 }
                 },
                 writable: true,
                 configurable: true
@@ -158,7 +158,7 @@ describe('Cycle 5 Webapp Fixes', () => {
             expect(findGlyphByCodepoint).toHaveBeenCalledTimes(1);
 
             // Visual edit bumps changeVersion -> cache still hits (PM-74)
-            fm.currentFont.changeVersion = 11;
+            fm.currentFont.documentState.changeVersion = 11;
             expect(fm.deriveSubsetGlyphsFromText('A')).toEqual(['A']);
             expect(findGlyphByCodepoint).toHaveBeenCalledTimes(1);
 
@@ -189,7 +189,7 @@ describe('Cycle 5 Webapp Fixes', () => {
                 value: {
                     fontModel,
                     babelfontData: { glyphs: [] },
-                    changeVersion: 1
+                    documentState: { changeVersion: 1 }
                 },
                 writable: true,
                 configurable: true

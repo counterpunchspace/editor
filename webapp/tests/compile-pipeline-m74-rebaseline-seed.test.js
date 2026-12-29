@@ -215,7 +215,7 @@ describe('CW-230: concurrent CT-186 resetWorkerDocumentTracking during fullFontC
         window.fontManager = {
             currentFont: {
                 path: '/fonts/Rebaseline.babelfont',
-                changeVersion: 42,
+                documentState: { changeVersion: 42 },
                 sourcePlugin: { getId: () => 'disk' }
             },
             workerCacheUpdatePromise: null,

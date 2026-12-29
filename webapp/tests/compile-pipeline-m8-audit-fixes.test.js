@@ -33,7 +33,7 @@ describe('Mega-Round 8 compile-pipeline hardening regressions', () => {
             fontManager.fonts = [
                 {
                     path: 'memory:///test.babelfont',
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     fontModel: {
                         glyphs: [
                             {
@@ -127,7 +127,7 @@ describe('Mega-Round 8 compile-pipeline hardening regressions', () => {
             fontManager.fonts = [
                 {
                     path: 'memory:///test.babelfont',
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     fontModel: { glyphs: [] }
                 }
             ];

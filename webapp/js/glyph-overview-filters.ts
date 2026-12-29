@@ -2706,7 +2706,8 @@ export class GlyphOverviewFilterManager {
         plugin.cachedDataVersion = this.getCurrentDataVersion() ?? undefined;
     }
     private getCurrentDataVersion(): number | null {
-        const version = window.fontManager?.currentFont?.changeVersion;
+        const version =
+            window.fontManager?.currentFont?.documentState.changeVersion;
         return typeof version === 'number' ? version : null;
     }
     /** Compatibility sentinel for count-refresh callers; no font is serialized. */

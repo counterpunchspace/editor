@@ -267,10 +267,10 @@ class TabLifecycleManager {
             }
 
             // Check if there are unsaved changes
-            const hasUnsavedChanges =
+            const isUnsaved =
                 commitPendingEditsNow() || this.checkUnsavedChanges();
 
-            if (hasUnsavedChanges) {
+            if (isUnsaved) {
                 // Modern browsers ignore custom messages, but we still need to set returnValue
                 e.preventDefault();
                 e.returnValue =
