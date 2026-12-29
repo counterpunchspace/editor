@@ -173,6 +173,7 @@ describe('Cycle 43 Wave 1 — Pure-TS Final Commit Peak Pass', () => {
             plugin._activeAssetId = 'asset-1';
             plugin._hydrationGeneration = 1;
             plugin._overviewHydrationState = { kind: 'idle' };
+            plugin._glyphNamesAwaitingEdit = new Set();
             plugin._lastOverviewHydrationChangedResidency = null;
             plugin._hydrateOverviewGlyphs = jest.fn(async () => {
                 plugin._lastOverviewHydrationChangedResidency = false;
@@ -210,6 +211,7 @@ describe('Cycle 43 Wave 1 — Pure-TS Final Commit Peak Pass', () => {
             plugin._activeAssetId = 'asset-1';
             plugin._hydrationGeneration = 1;
             plugin._overviewHydrationState = { kind: 'idle' };
+            plugin._glyphNamesAwaitingEdit = new Set();
             plugin._lastOverviewHydrationChangedResidency = null;
             plugin._hydrateOverviewGlyphs = jest.fn(async () => {
                 plugin._lastOverviewHydrationChangedResidency = true;

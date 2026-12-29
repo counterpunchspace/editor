@@ -2862,6 +2862,8 @@ export class CloudPlugin extends FilesystemPlugin {
         };
         this._overviewHydrationState = hydratingState;
         let residencyChanged = false;
+        const editGlyphNames = new Set<string>();
+        this._glyphNamesAwaitingEdit.add(editGlyphNames);
         const hydrate = (async (): Promise<string[]> => {
             const loaded: string[] = [];
             // Protect UI-hydrated working glyphs (and their reverse dependents)
@@ -2885,6 +2887,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     const text = batch
                         .map((entry) => entry.text || '')
                         .join('');
+                    if (purpose === 'ui')
+                        for (const name of glyphNames) editGlyphNames.add(name);
                     this._lastOverviewHydrationChangedResidency = null;
                     const batchLoaded = await this._hydrateOverviewGlyphs({
                         text,
@@ -2932,6 +2936,11 @@ export class CloudPlugin extends FilesystemPlugin {
         try {
             return await hydrate;
         } finally {
+            // The callers go on in this task, after the listeners below, which
+            // may start a compile pass.
+            setTimeout(() =>
+                this._glyphNamesAwaitingEdit.delete(editGlyphNames)
+            );
             if (residencyChanged) {
                 if (generation === this._hydrationGeneration)
                     window.dispatchEvent(new CustomEvent('fontModelSync'));
@@ -2942,6 +2951,11 @@ export class CloudPlugin extends FilesystemPlugin {
         }
     }
     private _lastOverviewHydrationChangedResidency: boolean | null = null;
+    /**
+     * What `ui` hydrations asked for, one set for each loop that callers wait
+     * for: a caller may edit these glyphs as soon as its wait ends.
+     */
+    private readonly _glyphNamesAwaitingEdit = new Set<ReadonlySet<string>>();
     private async _hydrateOverviewGlyphs(input: {
         text?: string;
         glyphNames?: string[];
@@ -3140,9 +3154,22 @@ export class CloudPlugin extends FilesystemPlugin {
             }
             return preserved;
         };
+        // What a waiting edit needs stays, whatever the budget says: without
+        // one of these glyphs the edit is refused. Read again each time,
+        // because a glyph that was just loaded can name more of them.
+        const idsForEdits = (): string[] => {
+            const names = new Set(
+                [...this._glyphNamesAwaitingEdit].flatMap((set) => [...set])
+            );
+            if (!names.size) return [];
+            return (bridge.listSparseEditGlyphIds?.(names) ?? []).filter(
+                (id) => !isDeletedOrEmptied(glyphDocumentId(id))
+            );
+        };
         const rememberWorkingIds = (workingIds: string[]): boolean => {
             if (!isCurrent() || !isSparseSession) return false;
             const previousList = bridge.listSparseWorkingGlyphIds?.() ?? [];
+            const wasWorking = new Set(previousList);
             // The plan only decided about glyphs in `plannedIds`. Keep any
             // working glyph outside `plannedIds` (such as a newly added
             // collaborator glyph loaded by catch-up before its catalog entry
@@ -3159,13 +3186,13 @@ export class CloudPlugin extends FilesystemPlugin {
             const mergedWorkingIds = [
                 ...new Set([
                     ...baseWorkingIds,
-                    ...preservedCompileWorkingIds(previousList, baseWorkingIds)
+                    ...preservedCompileWorkingIds(previousList, baseWorkingIds),
+                    ...idsForEdits().filter((id) => wasWorking.has(id))
                 ])
             ];
-            const previous = new Set(previousList);
             if (
-                mergedWorkingIds.length === previous.size &&
-                mergedWorkingIds.every((id) => previous.has(id))
+                mergedWorkingIds.length === wasWorking.size &&
+                mergedWorkingIds.every((id) => wasWorking.has(id))
             )
                 return false;
             bridge.replaceSparseWorkingGlyphIds?.(mergedWorkingIds);
@@ -3490,7 +3517,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     ...preservedCompileWorkingIds(
                         previousWorkingIds,
                         compileRequiredIds
-                    )
+                    ),
+                    ...idsForEdits()
                 ]);
                 // Also shield any resident glyph whose revision-feed stamp has
                 // arrived ahead of its body catch-up (e.g. a resurrection whose
