@@ -28,16 +28,6 @@
     "reason": "a glyph of an extra layer has the Unicode values of the glyph"
   },
   {
-    "difference": "gone layer/*/[]*",
-    "sources": [
-      "*/raleway/sources/Raleway.designspace"
-    ],
-    "cases": [
-      "save"
-    ],
-    "reason": "a .glif file its contents.plist doesn't list"
-  },
-  {
     "difference": "new designspace/rules/[]@processing",
     "new": [
       "first"
