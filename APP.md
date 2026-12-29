@@ -70,7 +70,7 @@ A reload from disk never replaces an edit made while the file was being read, an
 
 An action that replaces the open font (a new font, a tour) goes on only if the font was saved or the user chose to discard the changes. A save that failed or was cancelled stops it.
 
-Save in a linked window (Window → Open In New Window) saves through the font's main window, which holds the file, a folder source's layout and the access to them; the linked window is clean afterwards only if the main window's save succeeded. While the main window can't be reached, the linked window saves as it would on its own.
+Save in a linked window (Window → Open In New Window) saves through the font's main window, which holds the file, a folder source's layout and the access to them; the linked window is clean afterwards only if the main window's save succeeded. It first commits its own pending edits and waits until the main window has applied everything it sent (`WindowSync.waitUntilMainHasAllSent`); if that takes too long, nothing is saved and Save says so. While the main window can't be reached, the linked window saves as it would on its own.
 
 In Python, `OtherFonts()` returns the fonts of the other linked font windows. Changes to them land in that window's own history, sync and compile, as if a script had run there: each window opens an edit session the first time a script asks for it, and the sessions close when the script ends.
 

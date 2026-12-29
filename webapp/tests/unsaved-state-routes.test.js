@@ -27,6 +27,7 @@ const fontManagerModule = require('../js/font-manager');
 const fontManager = fontManagerModule.default;
 const { OpenedFont } = fontManagerModule;
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const { WindowSync } = require('../js/window-sync');
 require('../js/change-bridge-init');
 require('../js/save-button');
 require('../js/tab-lifecycle');
@@ -1244,6 +1245,7 @@ describe('saves', () => {
 describe('a linked window', () => {
     let mainFont;
     let mainEngine;
+    let mainSync;
     let delivering;
 
     /** The main window: its own font and engine, fed by this window’s. */
@@ -1272,9 +1274,19 @@ describe('a linked window', () => {
                 { fromLinkedWindow: true }
             );
         });
+        // Edits arrive by the lines above; this one only reports the pings.
+        mainSync = new WindowSync(
+            {
+                windowId: 'main-window',
+                onLocalUpdate() {},
+                applyRemoteUpdate() {}
+            },
+            window.windowSync.channelName
+        );
         window.windowRole = LINKED;
         const main = {
             windowRole: MAIN,
+            windowSync: mainSync,
             fontManager: { currentFont: mainFont },
             saveButton: {
                 handleSave: async () => {
@@ -1289,6 +1301,7 @@ describe('a linked window', () => {
         });
     });
     afterEach(() => {
+        mainSync.destroy();
         mainEngine.destroy();
         Object.defineProperty(window, 'opener', {
             value: null,

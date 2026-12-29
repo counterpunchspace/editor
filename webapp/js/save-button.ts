@@ -17,6 +17,7 @@ import { showNotice } from './font-windows/dialogs';
 import {
     commitPendingEditsNow,
     flushPendingEdits,
+    handPendingEditsToMain,
     type SaveOutcome
 } from './pending-edits';
 import type { SaveTicket } from './font-document-state';
@@ -153,6 +154,14 @@ class SaveButton {
             const mainSaveButton = main.saveButton;
             let outcome: SaveOutcome = 'failed';
             const saveInMain = async () => {
+                // The main window saves what it has. This window’s last edits
+                // may still be on their way there.
+                if (!(await handPendingEditsToMain(main))) {
+                    showNotice(
+                        'Couldn’t save: the main window didn’t receive your latest edits. Try again in a moment.'
+                    );
+                    return;
+                }
                 outcome = await withLoadingCursor<SaveOutcome>(() =>
                     mainSaveButton.handleSave()
                 );

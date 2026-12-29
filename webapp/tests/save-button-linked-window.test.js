@@ -1,7 +1,8 @@
 // Save in a linked window saves through the font's main window, which holds
 // the file, its folder layout and the access to it.
 
-const { editedState } = require('./helpers/document-state');
+const { editedState, freshState } = require('./helpers/document-state');
+const { makeWindowPair } = require('./helpers/linked-window-pair');
 
 function unsavedState() {
     const state = editedState();
@@ -61,13 +62,62 @@ function linkedWindow(opener) {
     };
 }
 
+/**
+ * A linked window whose last arrow-key edit is still pending, beside a main
+ * window without unsaved changes. `file` is what main’s saves wrote.
+ */
+function windowsWithPendingEdit() {
+    const main = mainWindow({ savesCleanly: true });
+    const mainState = freshState();
+    const font = [];
+    const file = [];
+    main.fontManager.currentFont.documentState = mainState;
+    // Main’s own Save: nothing to write means saved.
+    main.saveButton.handleSave = jest.fn(async () => {
+        if (mainState.isUnsaved)
+            await mainState.runSave(async () => {
+                file.splice(0, file.length, ...font);
+                return true;
+            });
+        return 'saved';
+    });
+    linkedWindow(main);
+    const linkedState = freshState();
+    window.fontManager.currentFont.documentState = linkedState;
+    const pair = makeWindowPair({
+        onMainEdit: () => {
+            font.push('nudge');
+            mainState.noteChange(['q']);
+        }
+    });
+    main.windowSync = pair.main;
+    window.windowSync = pair.linked;
+    let isPending = true;
+    window.glyphCanvas = {
+        outlineEditor: {
+            flushPendingKeyboardPreviewCommit: async () => {
+                if (!isPending) return;
+                isPending = false;
+                linkedState.noteChange(['q']);
+                pair.edit();
+            }
+        }
+    };
+    return { main, mainState, linkedState, file, pair };
+}
+
 describe('Save in a linked window', () => {
+    let pair = null;
+
     beforeAll(() => {
         global.$ = jqueryStub();
         require('../js/save-button');
     });
 
     afterEach(() => {
+        pair?.destroy();
+        pair = null;
+        delete window.windowSync;
         delete window.windowRole;
         delete window.fontManager;
         delete window.glyphCanvas;
@@ -132,6 +182,39 @@ describe('Save in a linked window', () => {
         expect(window.fontManager.currentFont.documentState.isUnsaved).toBe(
             true
         );
+    });
+
+    test('CT-90: waits until the main window has the last edit', async () => {
+        const windows = windowsWithPendingEdit();
+        pair = windows.pair;
+
+        expect(await window.saveButton.handleSave()).toBe('saved');
+
+        expect(windows.file).toEqual(['nudge']);
+        expect(windows.mainState.isUnsaved).toBe(false);
+        expect(windows.linkedState.isUnsaved).toBe(false);
+    });
+
+    test('CT-90: fails when the main window doesn’t get the last edit', async () => {
+        const windows = windowsWithPendingEdit();
+        pair = windows.pair;
+        // Main doesn’t read its channel.
+        pair.main._channel.onmessage = null;
+        jest.useFakeTimers();
+        try {
+            const outcome = window.saveButton.handleSave();
+            await jest.advanceTimersByTimeAsync(6000);
+            expect(await outcome).toBe('failed');
+        } finally {
+            jest.useRealTimers();
+        }
+
+        expect(windows.main.saveButton.handleSave).not.toHaveBeenCalled();
+        expect(windows.linkedState.isUnsaved).toBe(true);
+        expect(
+            document.querySelector('.font-window-notice').textContent
+        ).toContain('the main window didn’t receive your latest edits');
+        document.querySelector('.font-window-notice').remove();
     });
 
     test('finds the main window through another linked window', async () => {

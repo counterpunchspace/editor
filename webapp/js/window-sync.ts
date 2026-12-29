@@ -345,6 +345,8 @@ interface MainHeartbeatMsg extends SyncMsgBase {
 
 interface MainPingMsg extends SyncMsgBase {
     type: 'main-ping';
+    /** Set by `waitUntilMainHasAllSent`, which waits for this very ping. */
+    pingId?: string;
 }
 
 /** Main dropped this document (it opens another font); linked windows wait read-only. */
@@ -460,6 +462,10 @@ function yieldToEventLoop(): Promise<void> {
 const MAIN_PING_INTERVAL_MS = 2000;
 const MAIN_PING_MISSES_BEFORE_LATCH = 3;
 const MAIN_CLAIM_PROBE_MS = 1000;
+/** How long a linked window waits until main has its edits. */
+export const MAIN_RECEIPT_TIMEOUT_MS = 5000;
+/** After a long task the timer can fire ahead of messages that came first. */
+const TIMEOUT_GRACE_MS = 500;
 const LINKED_BOOTSTRAP_HISTORY_LIMIT = 80;
 
 const WINDOW_SYNC_MESSAGE_TYPES = new Set([
@@ -590,6 +596,12 @@ export class WindowSync {
         kind: 'main',
         lockRelease: null
     };
+    /** Main only: linked windows waiting until main has what they sent. */
+    private readonly _receiptWaiters = new Map<
+        string,
+        { arrived: boolean; settle: (isReceived: boolean) => void }
+    >();
+    private _pingSerial = 0;
     private _destroyed = false;
     private _localUpdateUnsubscribe: () => void = () => {};
     private _glyphRevisionFeedUnsubscribe: () => void = () => {};
@@ -2136,6 +2148,8 @@ export class WindowSync {
             pending.reject(destroyed);
         }
         this._inFlightHydrationByKey.clear();
+        for (const waiter of [...this._receiptWaiters.values()])
+            waiter.settle(false);
         if (
             window.windowRole?.isMainWindow?.() === true &&
             this._inboundQueue.length > 0 &&
@@ -2380,6 +2394,7 @@ export class WindowSync {
             durationMs: this._elapsed(startTime)
         });
         this._applyHistoryTakeBacks();
+        this._reportReceipts();
     }
     /**
      * The packets to apply now for one that arrived: none while its
@@ -3008,10 +3023,16 @@ export class WindowSync {
                 if (window.windowRole?.isMainWindow()) return;
                 this._noteMainAlive();
                 break;
-            case 'main-ping':
+            case 'main-ping': {
+                const waiter = this._receiptWaiters.get(msg.pingId ?? '');
+                if (waiter) {
+                    waiter.arrived = true;
+                    this._reportReceipts();
+                }
                 if (window.windowRole?.isMainWindow?.() === true)
                     this._sendMainHeartbeat();
                 break;
+            }
             case 'main-detached':
                 if (window.windowRole?.isLinkedWindow?.() !== true) return;
                 this._releaseMainLivenessTimersAndWatch();
@@ -3197,6 +3218,57 @@ export class WindowSync {
     }
     private _sendMainPing(): void {
         this._send({ type: 'main-ping' });
+    }
+    /**
+     * Wait until `main`, the main window’s own WindowSync, holds every edit
+     * this window has made. False when it doesn’t in time.
+     *
+     * The windows can call each other, but edits travel on the channel,
+     * behind any call. One sender’s messages stay in order, so a ping sent
+     * now arrives after them. Main itself reports this ping: a heartbeat may
+     * answer another window, and a frozen linked window would never read it.
+     */
+    waitUntilMainHasAllSent(main: WindowSync | undefined): Promise<boolean> {
+        // A main window of an older version can’t report it.
+        if (typeof main?._whenReceived !== 'function')
+            return Promise.resolve(false);
+        this._flushOutboundBroadcast();
+        const pingId = `${this._bridge.windowId}:${++this._pingSerial}`;
+        const received = main._whenReceived(pingId);
+        if (!this._send({ type: 'main-ping', pingId }))
+            main._receiptWaiters.get(pingId)?.settle(false);
+        return received;
+    }
+    /** Main only: resolves once this ping and all sent before it are in. */
+    private _whenReceived(pingId: string): Promise<boolean> {
+        return new Promise((resolve) => {
+            let timer = setTimeout(() => {
+                timer = setTimeout(() => settle(false), TIMEOUT_GRACE_MS);
+            }, MAIN_RECEIPT_TIMEOUT_MS);
+            const settle = (isReceived: boolean): void => {
+                clearTimeout(timer);
+                this._receiptWaiters.delete(pingId);
+                resolve(isReceived);
+            };
+            this._receiptWaiters.set(pingId, { arrived: false, settle });
+        });
+    }
+    /**
+     * Report the pings that arrived, unless an edit that came before them
+     * still waits to be applied, or for its glyph to be loaded.
+     */
+    private _reportReceipts(): void {
+        if (!this._receiptWaiters.size || this._inboundQueue.length) return;
+        const isEditHeld = this._heldUntilLoaded
+            .documentIds()
+            .some((documentId) =>
+                this._heldUntilLoaded
+                    .peek(documentId)
+                    .some((packet) => packet.fromCollaborator !== true)
+            );
+        if (isEditHeld) return;
+        for (const waiter of [...this._receiptWaiters.values()])
+            if (waiter.arrived) waiter.settle(true);
     }
     private _sendMainHeartbeat(): void {
         this._send({

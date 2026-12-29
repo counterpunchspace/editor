@@ -122,6 +122,19 @@ export async function flushPendingEdits(): Promise<void> {
 }
 
 /**
+ * In a linked window: commit its pending edits, and wait until `main`, its
+ * main window, has them. False when main didn’t get them in time.
+ */
+export async function handPendingEditsToMain(main: Window): Promise<boolean> {
+    await flushPendingEdits();
+    // Without a WindowSync this window has no document yet, so no edits.
+    return (
+        (await window.windowSync?.waitUntilMainHasAllSent(main.windowSync)) ??
+        true
+    );
+}
+
+/**
  * Commit pending edits without waiting, for a window about to close.
  * Returns true when some are still being written: the font isn’t clean then.
  */
