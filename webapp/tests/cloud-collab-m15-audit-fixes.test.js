@@ -452,9 +452,9 @@ describe('Mega-Round 15 cloud-collab audit fixes (#1028)', () => {
                 new Uint8Array([10, 11]),
                 new Uint8Array([20, 21])
             ]);
-            expect(applyDocumentCatchUp.mock.calls[0][2]).toEqual([
-                { id: 'm1', changes: [] }
-            ]);
+            // The history can name writes whose rows are not in the answer, so
+            // it must not reach the engine as applied (CT-74).
+            expect(applyDocumentCatchUp.mock.calls[0][2]).toBeUndefined();
         } finally {
             globalThis.fetch = originalFetch;
         }
