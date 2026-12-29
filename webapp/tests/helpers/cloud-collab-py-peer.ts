@@ -129,6 +129,8 @@ export type PyPeerFaultReport = {
     postLiveTxnIds?: string[];
     postLiveSeqs?: number[];
     roomTokenRequests: number;
+    /** How each of those requests ended, with its duration. */
+    roomTokenOutcomes: string[];
     remainingRules: number;
 };
 

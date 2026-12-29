@@ -1220,6 +1220,27 @@ describe('CloudAdapter outbound updates', () => {
         expect(adapter._appliedLogId).toBe(9);
     });
 
+    it('a glyph’s sync page never marks writes as applied that its history only names', () => {
+        // A deployed room can name writes of later pages there (CT-75).
+        const adapter = new CloudAdapter({
+            assetId: 'asset-123',
+            documentId: 'glyph:abc'
+        });
+        const applyDocumentCatchUp = jest.fn(() => true);
+        adapter._bridge = {
+            applyDocumentCatchUp,
+            mergeImportedChangeLog: jest.fn(),
+            mergeImportedCollaborationMessages: jest.fn()
+        };
+        adapter._applySyncCollaborationHistory([
+            { transactionId: 'tx-9', glyphRevision: 'writer:9' }
+        ]);
+        const row = new Uint8Array([1, 2, 3]);
+        expect(adapter._applyServerStateToBridge(row)).toBe(true);
+        expect(applyDocumentCatchUp).toHaveBeenCalledTimes(1);
+        expect(applyDocumentCatchUp).toHaveBeenCalledWith('glyph:abc', row);
+    });
+
     it('a sync page missing a chunk of a transaction applies nothing', () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         adapter._appliedLogId = 3;

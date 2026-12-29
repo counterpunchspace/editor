@@ -599,8 +599,6 @@ export class CloudAdapter {
     private readonly _transientRefusedSeqs = new Set<number>();
     private _serverBusyCount = 0;
     private _documentId: string;
-    private _lastSyncCollaborationMessages:
-        CollaborationMessageEnvelope[] | undefined;
     constructor(options: CloudAdapterOptions) {
         this._assetId = options.assetId;
         this._websiteBaseUrl =
@@ -1475,7 +1473,6 @@ export class CloudAdapter {
         this._pendingDurabilityMessageKeys.clear();
         this._partedOutboundProgress.clear();
         this._hydratedLogIds.clear();
-        this._lastSyncCollaborationMessages = undefined;
         if (this._glyphRevisionFeedState.kind === 'collecting-snapshot')
             this._glyphRevisionFeedState.pages = [];
         this._seqByTransactionId.clear();
@@ -3001,7 +2998,6 @@ export class CloudAdapter {
     private _applySyncCollaborationHistory(
         collaborationMessageHistory: CollaborationMessageEnvelope[] | undefined
     ): void {
-        this._lastSyncCollaborationMessages = collaborationMessageHistory;
         this._reconcileDurableCollaborationMessageHistory(
             collaborationMessageHistory ?? []
         );
@@ -3833,12 +3829,12 @@ export class CloudAdapter {
         const bridge = this._bridge;
         if (this._documentId !== FONT_CORE_DOCUMENT_ID) {
             if (typeof bridge.applyDocumentCatchUp === 'function') {
-                const syncMessages = this._lastSyncCollaborationMessages;
-                this._lastSyncCollaborationMessages = undefined;
+                // Not with the page's message history: a room can name writes
+                // of later pages there. The rows carry their own revision
+                // stamps (CT-74, CT-75).
                 const applied = bridge.applyDocumentCatchUp(
                     this._documentId,
-                    update,
-                    syncMessages
+                    update
                 );
                 reapplyUnsent((row) => {
                     bridge.applyDocumentCatchUp(this._documentId, row.update);

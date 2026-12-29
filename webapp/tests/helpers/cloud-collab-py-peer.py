@@ -20,6 +20,7 @@ import math
 import struct
 import sys
 import threading
+import time
 import traceback
 from typing import Any
 import urllib.error
@@ -41,6 +42,7 @@ class _FaultInjector:
         self._post_live_txn_ids: list[str] = []
         self._post_live_seqs: list[int] = []
         self._room_token_requests: int = 0
+        self._room_token_outcomes: list[str] = []
         self._total_room_token_requests: int = 0
         self._total_get_glyph_live_requests: int = 0
         self._total_pack_requests: int = 0
@@ -68,6 +70,7 @@ class _FaultInjector:
             self._post_live_txn_ids: list[str] = []
             self._post_live_seqs: list[int] = []
             self._room_token_requests = 0
+            self._room_token_outcomes = []
 
     def get_report(self, *, clear: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -76,6 +79,7 @@ class _FaultInjector:
                 "postLiveTxnIds": list(self._post_live_txn_ids),
                 "postLiveSeqs": list(self._post_live_seqs),
                 "roomTokenRequests": self._room_token_requests,
+                "roomTokenOutcomes": list(self._room_token_outcomes),
                 "remainingRules": sum(
                     max(0, int(r.get("remaining", 0))) for r in self._rules
                 ),
@@ -85,6 +89,7 @@ class _FaultInjector:
                 self._post_live_txn_ids = []
                 self._post_live_seqs = []
                 self._room_token_requests = 0
+                self._room_token_outcomes = []
             return report
 
     def snapshot_traffic(self) -> dict[str, int]:
@@ -219,7 +224,22 @@ class _FaultInjector:
                 io.BytesIO(body_bytes),
             )
 
-        return self._orig_urlopen(url, *args, **kwargs)
+        if req_method != "POST" or "/room-token" not in req_url:
+            return self._orig_urlopen(url, *args, **kwargs)
+        # How each token request ended: a repeat after a failed one counts as
+        # a request, too, and looks like a missed coalescing without this.
+        started = time.monotonic()
+        outcome = "ok"
+        try:
+            return self._orig_urlopen(url, *args, **kwargs)
+        except Exception as exc:
+            outcome = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            with self._lock:
+                self._room_token_outcomes.append(
+                    f"{outcome} ({(time.monotonic() - started) * 1000:.0f} ms)"
+                )
 
 
 def _round3(value: Any) -> Any:

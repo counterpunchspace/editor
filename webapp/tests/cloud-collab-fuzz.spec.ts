@@ -31108,7 +31108,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ).toBeGreaterThanOrEqual(1);
                         expect(
                             b2Report.roomTokenRequests,
-                            'FH-11 (b2): coalesced concurrent 401 token refreshes (<= 2 requests)'
+                            `FH-11 (b2): coalesced concurrent 401 token refreshes (<= 2 requests): ${b2Report.roomTokenOutcomes.join(', ')}`
                         ).toBeLessThanOrEqual(2);
                         expect(
                             (
