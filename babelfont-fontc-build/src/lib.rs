@@ -348,9 +348,9 @@ fn hash_f64_canonical<H: Hasher>(val: f64, state: &mut H) {
 }
 
 /// CW-16: Count distinct `feature_variation_rules()` JSON values across resting
-/// layers. `GlyphsBracketLayers` iterates a `HashMap`, so `>= 2` rulesets have
-/// non-deterministic `.VAR.<n>` numbering, whereas `<= 1` ruleset is
-/// deterministically `<name>.VAR.1`.
+/// layers. `GlyphsBracketLayers` numbers `.VAR.<n>` in layer order and skips an
+/// incomplete ruleset, so with `>= 2` rulesets an edit can renumber them;
+/// `<= 1` ruleset is always `<name>.VAR.1`.
 fn glyph_distinct_feature_variation_ruleset_count(glyph: &babelfont::Glyph) -> usize {
     let mut distinct_rulesets: Vec<&[serde_json::Value]> = Vec::new();
     for layer in &glyph.layers {
