@@ -1233,7 +1233,16 @@ describe('CloudAdapter outbound updates', () => {
             mergeImportedCollaborationMessages: jest.fn()
         };
         adapter._applySyncCollaborationHistory([
-            { transactionId: 'tx-9', glyphRevision: 'writer:9' }
+            {
+                schemaVersion: 1,
+                transactionId: 'tx-9',
+                localSequence: 9,
+                glyphRevision: 'writer:9',
+                changes: [],
+                metadata: {},
+                summary: 'Edit',
+                timestamp: 1
+            }
         ]);
         const row = new Uint8Array([1, 2, 3]);
         expect(adapter._applyServerStateToBridge(row)).toBe(true);
