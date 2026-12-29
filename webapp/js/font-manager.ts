@@ -91,7 +91,9 @@ import {
     isGlyphFile,
     joinSourcePath,
     readFolderSource,
-    type FolderSourceFormat
+    type FolderSourceFormat,
+    folderWritePhase,
+    FOLDER_WRITE_PHASES
 } from './folder-source';
 import { compilationPlan, type CompileEditStamp } from './edit-intent';
 import { jsonToYDoc, fromYDrawing, getYPath } from './change-bridge-ydoc';
@@ -1360,21 +1362,24 @@ export class OpenedFont {
         // half way can be repeated. Staged writes are done once committed.
         const staged = typeof adapter.discardPending === 'function';
         try {
-            await mapPool(
-                changed,
-                FOLDER_WRITE_CONCURRENCY,
-                async ([relativePath, text]) => {
-                    const path = joinSourcePath(root, relativePath);
-                    markManagedFileInternalWrite(pluginId, path);
-                    try {
-                        await adapter.writeFile(path, text);
-                    } catch (error) {
-                        cancelManagedFileInternalWrite(pluginId, path);
-                        throw error;
+            for (const phase of FOLDER_WRITE_PHASES)
+                await mapPool(
+                    changed.filter(
+                        ([path]) => folderWritePhase(path) === phase
+                    ),
+                    FOLDER_WRITE_CONCURRENCY,
+                    async ([relativePath, text]) => {
+                        const path = joinSourcePath(root, relativePath);
+                        markManagedFileInternalWrite(pluginId, path);
+                        try {
+                            await adapter.writeFile(path, text);
+                        } catch (error) {
+                            cancelManagedFileInternalWrite(pluginId, path);
+                            throw error;
+                        }
+                        if (!staged) state.record(relativePath, text);
                     }
-                    if (!staged) state.record(relativePath, text);
-                }
-            );
+                );
             for (const relativePath of stale) {
                 try {
                     await adapter.deleteItem(

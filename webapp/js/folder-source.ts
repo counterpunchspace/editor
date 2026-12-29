@@ -223,8 +223,8 @@ export function isGlyphFile(
 
 /**
  * Files whose text the WASM side needs: a UFO's `metainfo.plist`,
- * `layercontents.plist` and `contents.plist` to keep its version and names, a package's `fontinfo.plist` and a
- * designspace document to load single glyphs.
+ * `layercontents.plist` and `contents.plist` to keep its version and names, a
+ * package's `fontinfo.plist` and a designspace document to load single glyphs.
  */
 function isLayoutFile(layout: FolderSourceLayout, relativePath: string) {
     if (layout.format === 'glyphspackage') {
@@ -239,6 +239,30 @@ function isLayoutFile(layout: FolderSourceLayout, relativePath: string) {
             (isUfoLayerFile(inner) && inner.endsWith('/contents.plist')),
         true
     );
+}
+
+/** In this order, one after the other, see `folderWritePhase`. */
+export const FOLDER_WRITE_PHASES = [0, 1, 2, 3] as const;
+
+/**
+ * When a save writes a file, compared with the others: a UFO 2 that becomes a
+ * UFO 3 opens with its kerning whenever that is interrupted, and is known by
+ * its first file until the last one is there. babelfont's `write_order`
+ * (`convertors/folder_source.rs`) has the same order.
+ */
+export function folderWritePhase(
+    relativePath: string
+): (typeof FOLDER_WRITE_PHASES)[number] {
+    switch (relativePath.split('/').pop()) {
+        case 'layercontents.plist':
+            return 0;
+        case 'groups.plist':
+            return 1;
+        case 'metainfo.plist':
+            return 3;
+        default:
+            return 2;
+    }
 }
 
 /**

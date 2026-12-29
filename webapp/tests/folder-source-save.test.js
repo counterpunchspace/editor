@@ -331,6 +331,39 @@ describe('saving folder sources file by file', () => {
         );
     });
 
+    test('CW-33: a UFO 2 that becomes a UFO 3 gets its files in an order that opens', async () => {
+        const name = 'YanoneKaffeesatz-Bold.ufo';
+        const root = `/fonts/${name}`;
+        const files = loadExampleTree(name, root);
+        const metainfo = `${root}/metainfo.plist`;
+        const text = new TextDecoder().decode(files.get(metainfo));
+        expect(text).toContain('<integer>3</integer>');
+        const older = text.replace('<integer>3<', '<integer>1<');
+        files.set(metainfo, new TextEncoder().encode(older));
+        files.delete(`${root}/layercontents.plist`);
+        // Written with its new text, so with the others
+        files.set(
+            `${root}/groups.plist`,
+            new TextEncoder().encode(
+                '<plist version="1.0"><dict><key>@MMK_L_A</key><array><string>A</string></array></dict></plist>'
+            )
+        );
+        const { font, writes } = await openFolderFiles(
+            name,
+            'ufo',
+            root,
+            files
+        );
+        font.folderSaveTracker.requireFullSave();
+        await font.save();
+        expect(writes.length).toBeGreaterThan(3);
+        expect(writes.slice(0, 2)).toEqual([
+            `${root}/layercontents.plist`,
+            `${root}/groups.plist`
+        ]);
+        expect(writes.at(-1)).toBe(metainfo);
+    });
+
     test('an edited UFO glyph keeps its note, point names and binary lib', async () => {
         const name = 'YanoneKaffeesatz-Bold.ufo';
         const root = `/fonts/${name}`;
