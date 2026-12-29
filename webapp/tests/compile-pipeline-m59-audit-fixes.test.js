@@ -7,7 +7,7 @@
  *   poisoned worker cache whose `_docSyncTail` was cleared (e.g. a queued
  *   `mirrorYjsUpdate` short-circuiting after an earlier failure, or
  *   `setWorkerCacheDocumentReady(false)`) silently writes stale `FONT_CACHE`
- *   to disk and clears `hasUnsavedChanges`.
+ *   to disk and marks the font as saved.
  */
 
 const {
@@ -161,7 +161,7 @@ describe('Cycle 59 Compile Pipeline Audit Fixes (CM-1)', () => {
         expect(posted.length).toBe(postCountBeforeSave);
     });
 
-    test('CM-1: queued-mirror-after-failure poisoned cache rejects OpenedFont.saveFolderSource and preserves hasUnsavedChanges', async () => {
+    test('CM-1: queued-mirror-after-failure poisoned cache rejects OpenedFont.saveFolderSource and keeps the font unsaved', async () => {
         const posted = await poisonViaQueuedMirrorAfterFailure();
         const postCountBeforeSave = posted.length;
 
@@ -173,7 +173,7 @@ describe('Cycle 59 Compile Pipeline Audit Fixes (CM-1)', () => {
             plugin
         );
         font.folderSource = makeFolderSourceStub();
-        font.hasUnsavedChanges = true;
+        font.documentState.noteChange();
 
         await expect(font.save()).rejects.toThrow(
             /worker document cache is not ready/i
@@ -181,7 +181,7 @@ describe('Cycle 59 Compile Pipeline Audit Fixes (CM-1)', () => {
 
         expect(posted.length).toBe(postCountBeforeSave);
         expect(plugin.writes).toEqual([]);
-        expect(font.hasUnsavedChanges).toBe(true);
+        expect(font.documentState.isUnsaved).toBe(true);
     });
 
     test('CM-1: setWorkerCacheDocumentReady(false) rejects serializeCachedLocalFontForSourceSave and OpenedFont.saveFolderSource', async () => {
@@ -206,13 +206,13 @@ describe('Cycle 59 Compile Pipeline Audit Fixes (CM-1)', () => {
             plugin
         );
         font.folderSource = makeFolderSourceStub();
-        font.hasUnsavedChanges = true;
+        font.documentState.noteChange();
 
         await expect(font.save()).rejects.toThrow(
             /worker document cache is not ready/i
         );
         expect(fontCompilation.sendMessage).not.toHaveBeenCalled();
         expect(plugin.writes).toEqual([]);
-        expect(font.hasUnsavedChanges).toBe(true);
+        expect(font.documentState.isUnsaved).toBe(true);
     });
 });

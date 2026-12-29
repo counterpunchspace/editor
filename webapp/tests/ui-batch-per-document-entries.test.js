@@ -5,7 +5,7 @@
  * commits whose shards all share the exact same `entries` array.
  *
  * Non-final shards in a per-document `uiBatch` MUST NOT be skipped: both
- * `glyphChanged` overview invalidation and `folderSaveTracker.recordEntries`
+ * `glyphChanged` overview invalidation and `documentState.changes.recordEntries`
  * must receive every glyph in the batch, not only the final shard.
  */
 
@@ -91,12 +91,14 @@ describe('local uiBatch per-document entries vs sharedEntries', () => {
         };
         window.fontManager = {
             currentFont: {
-                folderSaveTracker: {
-                    recordEntries: jest.fn((entries) => {
-                        for (const e of entries) {
-                            if (e?.path) recordedTrackerPaths.push(e.path);
-                        }
-                    })
+                documentState: {
+                    changes: {
+                        recordEntries: jest.fn((entries) => {
+                            for (const e of entries) {
+                                if (e?.path) recordedTrackerPaths.push(e.path);
+                            }
+                        })
+                    }
                 },
                 markDirty: jest.fn(),
                 requestRecompileWithoutDataChange: jest.fn()
@@ -115,7 +117,7 @@ describe('local uiBatch per-document entries vs sharedEntries', () => {
         jest.restoreAllMocks();
     });
 
-    test('multi-glyph local transaction dispatches glyphChanged and records folderSaveTracker for ALL shards, not just the last', async () => {
+    test('multi-glyph local transaction dispatches glyphChanged and records the save tracker for ALL shards, not just the last', async () => {
         const fontData = makeThreeGlyphFont();
         window.dispatchEvent(
             new CustomEvent('fontModelReady', {
@@ -180,7 +182,7 @@ describe('local uiBatch per-document entries vs sharedEntries', () => {
         expect(notifiedGlyphs.has('o')).toBe(true);
         expect(notifiedGlyphs.has('odieresis')).toBe(true);
 
-        // folderSaveTracker must also see every glyph's entry, not just the last shard.
+        // the save tracker must also see every glyph's entry, not just the last shard.
         expect(recordedTrackerPaths.some((p) => p.includes('glyphs.a_o'))).toBe(
             true
         );
@@ -192,7 +194,7 @@ describe('local uiBatch per-document entries vs sharedEntries', () => {
         ).toBe(true);
     });
 
-    test('sharedEntries bulk uiBatch deduplicates folderSaveTracker and still dispatches glyphChanged for all glyphs', async () => {
+    test('sharedEntries bulk uiBatch deduplicates the save tracker and still dispatches glyphChanged for all glyphs', async () => {
         const fontData = makeThreeGlyphFont();
         window.dispatchEvent(
             new CustomEvent('fontModelReady', {
@@ -233,7 +235,7 @@ describe('local uiBatch per-document entries vs sharedEntries', () => {
         // Emit a synthetic 2-shard sharedEntries uiBatch directly through
         // PatchSyncEngine's committed-change listeners.
         const recordEntriesSpy =
-            window.fontManager.currentFont.folderSaveTracker.recordEntries;
+            window.fontManager.currentFont.documentState.changes.recordEntries;
         const dummyUpdate = new Uint8Array([0]);
         for (const cb of bridge._committedChangeListeners) {
             cb(sharedEntries, {
@@ -264,7 +266,7 @@ describe('local uiBatch per-document entries vs sharedEntries', () => {
 
         await new Promise((r) => setTimeout(r, 30));
 
-        // folderSaveTracker only ran once (shard 0), not twice.
+        // the save tracker only ran once (shard 0), not twice.
         expect(recordEntriesSpy).toHaveBeenCalledTimes(1);
 
         // Both glyphs in the shared commit received glyphChanged.

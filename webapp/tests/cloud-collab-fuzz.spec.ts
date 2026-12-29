@@ -24971,12 +24971,13 @@ test.describe('cloud collaboration fuzz', () => {
                         await fm.ensureSparseHydrationForCompile('', [
                             targetName
                         ]);
-                        const versionBefore = fm.currentFont.changeVersion;
+                        const versionBefore =
+                            fm.currentFont.documentState.changeVersion;
                         const residentBefore =
                             bridge.hasResidentGlyphDocument?.(targetDocId) ===
                             true;
                         // Evict only `reh-ar` without mutating the font so
-                        // `currentFont.changeVersion` stays unchanged.
+                        // `currentFont.documentState.changeVersion` stays unchanged.
                         const keepIds = (
                             bridge.listLiveGlyphDocumentIds?.() ?? []
                         )
@@ -24994,7 +24995,8 @@ test.describe('cloud collaboration fuzz', () => {
                         const residentAfterUnload =
                             bridge.hasResidentGlyphDocument?.(targetDocId) ===
                             true;
-                        const versionAfterUnload = fm.currentFont.changeVersion;
+                        const versionAfterUnload =
+                            fm.currentFont.documentState.changeVersion;
                         await fm.ensureSparseHydrationForCompile('', [
                             targetName
                         ]);

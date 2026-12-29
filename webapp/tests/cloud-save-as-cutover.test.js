@@ -6,6 +6,7 @@
  * asset is finalized. Before that, a failure or Cancel changes nothing in
  * the original font; after it, the font is the new asset whatever happens.
  */
+const { FontDocumentState } = require('../js/font-document-state');
 const Y = require('yjs');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
 const { CloudAdapter } = require('../js/cloud-adapter');
@@ -133,7 +134,7 @@ describe('Save As to the cloud: finalize is the commit point', () => {
             currentFont: {
                 name: 'Source',
                 path,
-                changeVersion: 1,
+                documentState: new FontDocumentState(() => path === 'asset-a'),
                 babelfontData: json,
                 fontModel: window.currentFontModel,
                 isCloudBacked: () => path === 'asset-a',
@@ -442,7 +443,7 @@ describe('Save As to the cloud: finalize is the commit point', () => {
                 '_applyDeferredSeedNormalizationAfterDisconnect'
             ).mockImplementation((seed) => {
                 deferred.call(plugin, seed);
-                window.fontManager.currentFont.changeVersion += 1;
+                window.fontManager.currentFont.documentState.noteChange();
                 for (const shard of seed.shards) {
                     shard.bytes = Y.mergeUpdates([
                         shard.bytes,
@@ -458,7 +459,7 @@ describe('Save As to the cloud: finalize is the commit point', () => {
             duringSeed = () => {
                 duringSeed = () => {};
                 bridge.yDoc.getMap('font').delete('note');
-                window.fontManager.currentFont.changeVersion += 1;
+                window.fontManager.currentFont.documentState.noteChange();
             };
             await expect(plugin.handleSaveAs('Copy')).resolves.toBe(true);
             expect(session.relayed.map((row) => row.documentId)).toEqual([

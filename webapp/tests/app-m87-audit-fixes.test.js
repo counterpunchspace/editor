@@ -90,7 +90,7 @@ describe('AP-1: saveCurrentFontAsIn preserves currentFont when afterSave fails',
         font.folderSource = fakeFolderSource;
         font.sourceFileHash = 'orig-hash-123';
         font.glyphsSaveVersion = 3;
-        const resetSpy = jest.spyOn(font.folderSaveTracker, 'reset');
+        font.documentState.changes.recordEntries([{ path: 'note' }]);
 
         window.fontManager = {
             currentFont: font,
@@ -113,7 +113,7 @@ describe('AP-1: saveCurrentFontAsIn preserves currentFont when afterSave fails',
         expect(font.folderSource).toBe(fakeFolderSource);
         expect(font.sourceFileHash).toBe('orig-hash-123');
         expect(font.glyphsSaveVersion).toBe(3);
-        expect(resetSpy).not.toHaveBeenCalled();
+        expect(font.documentState.changes.isEmpty).toBe(false);
         expect(disconnectFromRoom).not.toHaveBeenCalled();
     });
 

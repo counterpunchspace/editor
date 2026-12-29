@@ -11,6 +11,7 @@ How many cloud fonts and glyphs a font can have depends on the **owner’s** pla
 ## Saving, opening, and inviting collaborators
 
 - **Upload a font**: Choose **File → Save As…**, pick **Cloud**, and Counterpunch uploads and verifies your font before opening it live. You can always export a local backup later with **Save As → This computer**.
+- **Saving**: You don’t need to save a cloud font: every edit is sent as you make it. A dot next to the font’s name means that some edits are still on their way.
 - **Invite teammates**: The owner can invite up to **32 simultaneous collaborators** as either **editor** (can edit) or **viewer** (read-only). Extra linked windows in your own browser share your Main window’s connection.
 - **How it stays fast**: Cloud fonts are split into three parts — **Core** (names, features, kerning, glyph list), individual **Glyphs** (so editing `a` never rewrites `b`), and **Dependencies** (how components reference each other). Each part has a **5 MiB** limit, with a warning at 75%.
 

@@ -7325,7 +7325,8 @@ class GlyphCanvas {
         const previousWidth = drawing.width;
         const previousChangeSource = fontManager.lastChangeSource;
         const previousEditType = fontManager.lastEditType;
-        const previousChangeVersion = fontManager.currentFont?.changeVersion;
+        const previousChangeVersion =
+            fontManager.currentFont?.documentState.changeVersion;
         this.setSidebearingKeyCompileContext();
         let resolution;
         try {
@@ -7378,7 +7379,8 @@ class GlyphCanvas {
         );
         const modelChanged =
             previousChangeVersion === undefined ||
-            fontManager.currentFont?.changeVersion !== previousChangeVersion;
+            fontManager.currentFont?.documentState.changeVersion !==
+                previousChangeVersion;
         const shouldRecompileAfterRefresh =
             !resolution.error &&
             !isPlainNumericInputValue(trimmedValue) &&

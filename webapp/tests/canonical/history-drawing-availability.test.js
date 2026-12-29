@@ -3,6 +3,7 @@
  * glyph that the item actually wrote, not only from the first recorded layer.
  */
 
+const { editedState } = require('../helpers/document-state');
 const { PatchSyncEngine: ChangeBridge } = require('../../js/patch-sync-engine');
 const { getYPath } = require('../../js/change-bridge-ydoc');
 const {
@@ -405,6 +406,7 @@ describe('history layer availability', () => {
         let compositeIsAutomatic = true;
         window.fontManager = {
             currentFont: {
+                documentState: editedState(),
                 fontModel: {
                     findGlyph: (name) => ({
                         findDrawingById: (id) => {
@@ -494,6 +496,7 @@ describe('history layer availability', () => {
 
         window.fontManager = {
             currentFont: {
+                documentState: editedState(),
                 fontModel: {
                     findGlyph: (name) => ({
                         findDrawingById: (id) => {

@@ -998,7 +998,7 @@ describe('PatchSyncEngine arrival-order permutation matrix (Layout 2 & Catch-Up 
             });
             window.fontManager = {
                 currentFont: {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     get compileRequestVersion() {
                         return compileRequestVersion;
                     },

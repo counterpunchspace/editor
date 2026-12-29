@@ -33,7 +33,7 @@ describe('binary font export', () => {
 
         currentFont = {
             path: '/fonts/Example.babelfont',
-            changeVersion: 7,
+            documentState: { changeVersion: 7 },
             sourcePlugin: {
                 getId: () => 'disk'
             }
@@ -211,7 +211,7 @@ describe('binary font export', () => {
 
         currentFont = {
             path: '/fonts/Other.babelfont',
-            changeVersion: 8,
+            documentState: { changeVersion: 8 },
             sourcePlugin: {
                 getId: () => 'disk'
             }
@@ -548,7 +548,7 @@ describe('binary font export', () => {
         const { exportBinaryFont } = require('../js/binary-font-export.ts');
         window.fontManager.currentFont = {
             path: undefined,
-            changeVersion: 1,
+            documentState: { changeVersion: 1 },
             sourcePlugin: undefined
         };
 
@@ -559,7 +559,7 @@ describe('binary font export', () => {
 
         window.fontManager.currentFont = {
             path: undefined,
-            changeVersion: 2,
+            documentState: { changeVersion: 2 },
             sourcePlugin: undefined
         };
 
@@ -579,7 +579,7 @@ describe('binary font export', () => {
             observedBeforeSwitch = deps.getFontRevisionKey();
             window.fontManager.currentFont = {
                 ...window.fontManager.currentFont,
-                changeVersion: 42
+                documentState: { changeVersion: 42 }
             };
             observedAfterSwitch = deps.getFontRevisionKey();
         });
@@ -587,7 +587,7 @@ describe('binary font export', () => {
         const exportPromise = exportBinaryFont();
         await flushAsyncWork();
         // Edit happens while the OS Save picker is open.
-        window.fontManager.currentFont.changeVersion = 19;
+        window.fontManager.currentFont.documentState.changeVersion = 19;
         finishPicker();
         await exportPromise;
 
@@ -607,7 +607,7 @@ describe('binary font export', () => {
         // Switch to a different font while the Save picker is open.
         window.fontManager.currentFont = {
             path: '/fonts/OtherFont.glyphs',
-            changeVersion: 1,
+            documentState: { changeVersion: 1 },
             sourcePlugin: undefined
         };
         finishPicker();

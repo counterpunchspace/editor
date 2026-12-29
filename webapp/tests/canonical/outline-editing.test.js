@@ -4274,7 +4274,6 @@ describe('Outline Editing canonical behavior', () => {
         });
         font.markDirty = jest.fn();
         font.syncJsonFromModel = jest.fn();
-        font.hasUnsavedChanges = false;
         font.fontModel = font;
 
         currentFontSpy.mockRestore();

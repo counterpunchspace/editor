@@ -207,7 +207,7 @@ type BinaryFontManagerState = {
     currentFont?: {
         sourcePlugin?: { getId?: () => string };
         path?: string;
-        changeVersion?: number;
+        documentState: { changeVersion: number };
     };
 };
 
@@ -4032,9 +4032,7 @@ if '_assistant_output_buffer' in dir():
                         pluginId: currentFont?.sourcePlugin?.getId?.() || '',
                         fontPath: currentFont?.path || '',
                         changeVersion:
-                            typeof currentFont?.changeVersion === 'number'
-                                ? currentFont.changeVersion
-                                : null
+                            currentFont?.documentState.changeVersion ?? null
                     };
                 };
                 await prepareBinaryFontAnalysisWorker(

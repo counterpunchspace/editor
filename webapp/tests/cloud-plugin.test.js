@@ -6,6 +6,8 @@ jest.mock('../js/logger', () => ({
     }
 }));
 
+const { FontDocumentState } = require('../js/font-document-state');
+const { freshState } = require('./helpers/document-state');
 const mockConnectDirect = jest.fn().mockResolvedValue();
 const mockConnect = jest.fn().mockResolvedValue();
 const mockDisconnect = jest.fn();
@@ -852,6 +854,7 @@ describe('CloudPlugin.openAsset', () => {
         };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 name: 'Save Source',
                 path: '/user/Save Source.babelfont',
                 babelfontJson: JSON.stringify(defaultCloudFontJson),
@@ -954,7 +957,9 @@ describe('CloudPlugin.openAsset', () => {
 
         expect(window.fontManager.currentFont.path).toBe('asset-save');
         expect(window.fontManager.currentFont.sourcePlugin).toBe(plugin);
-        expect(window.fontManager.currentFont.hasUnsavedChanges).toBe(false);
+        expect(window.fontManager.currentFont.documentState.isUnsaved).toBe(
+            false
+        );
         expect(plugin.activeAssetId).toBe('asset-save');
         expect(plugin.getAssetConnectionStatus('asset-save')).toBe('connected');
         expect(mockConnectDirect).toHaveBeenCalledTimes(2);
@@ -1003,6 +1008,7 @@ describe('CloudPlugin.openAsset', () => {
         };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 name: 'Save Source',
                 path: '/user/Save Source.babelfont',
                 babelfontJson: JSON.stringify(defaultCloudFontJson),
@@ -1113,6 +1119,7 @@ describe('CloudPlugin.openAsset', () => {
         const syncJsonFromModel = jest.fn();
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 babelfontJson: JSON.stringify({ glyphs: [] }),
                 babelfontData: { glyphs: [] },
                 syncJsonFromModel
@@ -1152,6 +1159,7 @@ describe('CloudPlugin.openAsset', () => {
         window.glyphCanvas = { initialFontLoaded: false };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 babelfontJson: JSON.stringify({ glyphs: [] }),
                 babelfontData: { glyphs: [] },
                 syncJsonFromModel: jest.fn()
@@ -1252,6 +1260,7 @@ describe('CloudPlugin.openAsset', () => {
         window.glyphCanvas = { initialFontLoaded: false };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 babelfontJson: JSON.stringify({ glyphs: [] }),
                 babelfontData: { glyphs: [] },
                 syncJsonFromModel: jest.fn()
@@ -1318,6 +1327,7 @@ describe('CloudPlugin.openAsset', () => {
         };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 name: 'Save Source',
                 path: '/user/Save Source.babelfont',
                 babelfontJson: JSON.stringify(defaultCloudFontJson),
@@ -1370,6 +1380,7 @@ describe('CloudPlugin.openAsset', () => {
         };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 name: 'Save Source',
                 path: '/user/Save Source.babelfont',
                 babelfontJson: JSON.stringify(defaultCloudFontJson),
@@ -1414,6 +1425,7 @@ describe('CloudPlugin.openAsset', () => {
         };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 name: 'Save Source',
                 path: '/user/Save Source.babelfont',
                 babelfontJson: JSON.stringify(defaultCloudFontJson),
@@ -1532,6 +1544,7 @@ describe('CloudPlugin.openAsset', () => {
         };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 name: 'Save Source',
                 path: '/user/Save Source.babelfont',
                 babelfontJson: JSON.stringify(defaultCloudFontJson),
@@ -1645,6 +1658,7 @@ describe('CloudPlugin.openAsset', () => {
         };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 name: 'Save Source',
                 path: '/user/Save Source.babelfont',
                 babelfontJson: JSON.stringify(defaultCloudFontJson),
@@ -1972,7 +1986,7 @@ describe('CloudPlugin.openAsset', () => {
             window.fontManager = {
                 currentFont: {
                     path: 'cloud://asset-1',
-                    changeVersion: 12,
+                    documentState: { changeVersion: 12 },
                     compileRequestVersion: 13,
                     isCloudBacked: jest.fn(() => true)
                 },
@@ -2016,7 +2030,11 @@ describe('CloudPlugin.openAsset', () => {
             },
             fileHandle: 'handle',
             directoryHandle: 'dir',
-            hasUnsavedChanges: false
+            documentState: new FontDocumentState(
+                () =>
+                    window.fontManager.currentFont.sourcePlugin.getId() ===
+                    'cloud'
+            )
         };
         window.fontManager = {
             currentFont,
@@ -2038,7 +2056,7 @@ describe('CloudPlugin.openAsset', () => {
         expect(currentFont.path).toBe('/user/Deleted Shared Font.babelfont');
         expect(currentFont.fileHandle).toBeUndefined();
         expect(currentFont.directoryHandle).toBeUndefined();
-        expect(currentFont.hasUnsavedChanges).toBe(true);
+        expect(currentFont.documentState.isUnsaved).toBe(true);
         expect(updateFontDisplay).toHaveBeenCalled();
         expect(updateDirtyIndicator).toHaveBeenCalled();
         expect(window.saveButton.updateButtonState).toHaveBeenCalled();
@@ -2062,7 +2080,11 @@ describe('CloudPlugin.openAsset', () => {
                 sourcePlugin: {
                     getId: jest.fn(() => 'cloud')
                 },
-                hasUnsavedChanges: false
+                documentState: new FontDocumentState(
+                    () =>
+                        window.fontManager.currentFont.sourcePlugin.getId() ===
+                        'cloud'
+                )
             },
             updateFontDisplay: jest.fn(),
             updateDirtyIndicator: jest.fn()
@@ -3318,6 +3340,7 @@ describe('cloud save seed capture', () => {
         window.fontManager = {
             editingFont: null,
             currentFont: {
+                documentState: freshState(),
                 babelfontData: { glyphs: [] }
             }
         };
@@ -6004,6 +6027,7 @@ describe('CloudPlugin Phase B hardening', () => {
         };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 name: 'Existing',
                 path: 'existing-asset',
                 babelfontJson: JSON.stringify(defaultCloudFontJson),
@@ -6255,6 +6279,7 @@ describe('CloudPlugin Phase B hardening', () => {
         };
         window.fontManager = {
             currentFont: {
+                documentState: freshState(),
                 name: 'Existing',
                 path: 'existing-asset',
                 babelfontJson: JSON.stringify(defaultCloudFontJson),
@@ -6462,7 +6487,7 @@ describe('CloudPlugin Phase B hardening', () => {
                 currentFont: {
                     name: 'Legacy Font',
                     path: 'legacy-font-a',
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     babelfontJson: JSON.stringify(layout1FontJson),
                     babelfontData: layout1FontJson,
                     fontModel: window.currentFontModel,
@@ -6635,7 +6660,7 @@ describe('CloudPlugin Phase B hardening', () => {
             currentFont: {
                 name: 'Legacy Font',
                 path: 'legacy-font-a',
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 babelfontJson: JSON.stringify(layout1FontJson),
                 babelfontData: layout1FontJson,
                 fontModel: window.currentFontModel,
@@ -6834,7 +6859,7 @@ describe('CloudPlugin Phase B hardening', () => {
             currentFont: {
                 name: 'Legacy Font',
                 path: 'legacy-font-a',
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 babelfontJson: JSON.stringify(layout1FontJson),
                 babelfontData: layout1FontJson,
                 fontModel: window.currentFontModel,

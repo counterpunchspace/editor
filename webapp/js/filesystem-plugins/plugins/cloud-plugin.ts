@@ -681,7 +681,7 @@ export class CloudPlugin extends FilesystemPlugin {
         currentFont.path = recoveryPath;
         currentFont.fileHandle = undefined;
         currentFont.directoryHandle = undefined;
-        currentFont.hasUnsavedChanges = true;
+        currentFont.documentState.loseSource();
         const prevAlertedError =
             this._assetConnectionState.get(assetId)?.lastAlertedError;
         this._disconnectCurrent();
@@ -2303,7 +2303,7 @@ export class CloudPlugin extends FilesystemPlugin {
         const liveBridge = window.patchSyncEngine ?? seed.bridge;
         if (typeof liveBridge?.adoptPreparedSeedShards !== 'function') return;
         const preNormChangeVersion =
-            window.fontManager?.currentFont?.changeVersion;
+            window.fontManager?.currentFont?.documentState.changeVersion;
         const preNormCoreStateVector = encodeCoreDocStateVector(liveBridge);
         const wasUnchangedBeforeNormalization =
             liveBridge === seed.bridge &&
@@ -2322,7 +2322,7 @@ export class CloudPlugin extends FilesystemPlugin {
         if (wasUnchangedBeforeNormalization) {
             seed.normalizedNonGlyphOnly = true;
             const postNormChangeVersion =
-                window.fontManager?.currentFont?.changeVersion;
+                window.fontManager?.currentFont?.documentState.changeVersion;
             if (typeof postNormChangeVersion === 'number') {
                 seed.postNormalizationChangeVersion = postNormChangeVersion;
             }
@@ -2468,7 +2468,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     shards,
                     glyphCount: layoutCounts.glyphs,
                     changeVersion:
-                        window.fontManager?.currentFont?.changeVersion,
+                        window.fontManager?.currentFont?.documentState
+                            .changeVersion,
                     coreStateVector: encodeCoreDocStateVector(bridge),
                     deferredNormalization: true
                 };
@@ -5284,7 +5285,7 @@ export class CloudPlugin extends FilesystemPlugin {
             `activeAssetId: ${activeAssetId ?? 'none'}`,
             `fontPath: ${String(currentFont?.path || 'none')}`,
             `cloudBacked: ${currentFont?.isCloudBacked?.() ? 'yes' : 'no'}`,
-            `fontChangeVersion: ${currentFont?.changeVersion ?? 'none'}`,
+            `fontChangeVersion: ${currentFont?.documentState.changeVersion ?? 'none'}`,
             `compileRequestVersion: ${currentFont?.compileRequestVersion ?? 'none'}`,
             `workerCacheReady: ${workerCacheReady === undefined ? 'unknown' : workerCacheReady ? 'yes' : 'no'}`,
             `workerCacheUpdatePending: ${fontManager?.workerCacheUpdatePromise ? 'yes' : 'no'}`,

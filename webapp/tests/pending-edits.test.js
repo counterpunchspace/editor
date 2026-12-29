@@ -2,6 +2,8 @@
 // close and replacement (pending-edits.ts), and a font is replaced only when
 // its save really happened.
 
+const { editedState, freshState } = require('./helpers/document-state');
+
 function jqueryStub() {
     const chain = new Proxy(function () {}, {
         get: (_target, key) =>
@@ -15,15 +17,12 @@ function dirtyFont(overrides = {}) {
     const font = {
         name: 'Mine',
         path: '/Mine.ufo',
-        changeVersion: 0,
-        hasUnsavedChanges: true,
+        documentState: editedState(),
         folderSource: {},
         sourcePlugin: { getId: () => 'disk', getIcon: () => '' },
         isCloudBacked: () => false,
         syncJsonFromModel: jest.fn(),
-        save: jest.fn(async () => {
-            font.hasUnsavedChanges = false;
-        }),
+        save: jest.fn(() => font.documentState.runSave(async () => true)),
         ...overrides
     };
     return font;
@@ -33,9 +32,9 @@ function useFont(font) {
     window.fontManager = {
         currentFont: font,
         openedFonts: new Map([['f', font]]),
-        hasUnsyncedChanges: (f) => f.hasUnsavedChanges,
-        shouldShowDirtyState: (f) => f.hasUnsavedChanges,
-        hasAnyDirtyState: () => font.hasUnsavedChanges,
+        hasUnsyncedChanges: (f) => f.documentState.isUnsaved,
+        shouldShowDirtyState: (f) => f.documentState.isUnsaved,
+        hasAnyDirtyState: () => font.documentState.isUnsaved,
         updateDirtyIndicator: async () => {}
     };
 }
@@ -120,37 +119,37 @@ describe('PM-17: the focused field', () => {
     });
 
     test('is in the font before Save looks for changes', async () => {
-        const font = dirtyFont({ hasUnsavedChanges: false });
+        const font = dirtyFont({ documentState: freshState() });
         useFont(font);
         require('../js/save-button');
         typeInto(
             'note',
             (value) => {
                 font.note = value;
-                font.hasUnsavedChanges = true;
+                font.documentState.noteChange();
             },
             'textarea'
         );
         font.save.mockImplementation(async () => {
             expect(font.note).toBe('note');
-            font.hasUnsavedChanges = false;
+            await font.documentState.runSave(async () => true);
         });
         expect(await window.saveButton.handleSave()).toBe('saved');
         expect(font.save).toHaveBeenCalledTimes(1);
     });
 
     test('is asked about when the window closes', () => {
-        const font = dirtyFont({ hasUnsavedChanges: false });
+        const font = dirtyFont({ documentState: freshState() });
         useFont(font);
         require('../js/link-navigation').initLinkNavigationGuard();
-        typeInto('note', () => (font.hasUnsavedChanges = true));
+        typeInto('note', () => font.documentState.noteChange());
         const event = new Event('beforeunload', { cancelable: true });
         window.dispatchEvent(event);
         expect(event.defaultPrevented).toBe(true);
     });
 
     test('keeps a window from reloading into an update', () => {
-        const font = dirtyFont({ hasUnsavedChanges: false });
+        const font = dirtyFont({ documentState: freshState() });
         useFont(font);
         require('../js/save-button');
         let activate;
@@ -161,7 +160,7 @@ describe('PM-17: the focused field', () => {
             shouldReloadForUpdate
         }));
         require('../js/font-windows/update-reload');
-        typeInto('note', () => (font.hasUnsavedChanges = true));
+        typeInto('note', () => font.documentState.noteChange());
         activate();
         expect(shouldReloadForUpdate).toHaveBeenCalledWith(
             expect.objectContaining({ hasUnsavedWork: true })
@@ -218,17 +217,18 @@ describe('PM-14: saves from the Save button', () => {
     });
 
     test('a linked window keeps an edit made while its main window saves', async () => {
-        const font = dirtyFont({ folderSaveTracker: { reset: jest.fn() } });
+        const font = dirtyFont();
+        font.documentState.changes.requireFullSave();
         useFont(font);
         window.windowRole = { isLinkedWindow: () => true };
         const main = {
             windowRole: { isMainWindow: () => true },
             fontManager: {
-                currentFont: { path: font.path, hasUnsavedChanges: false }
+                currentFont: { path: font.path, documentState: freshState() }
             },
             saveButton: {
                 handleSave: async () => {
-                    font.changeVersion += 1;
+                    font.documentState.noteChange();
                     return 'saved';
                 }
             }
@@ -239,8 +239,8 @@ describe('PM-14: saves from the Save button', () => {
         });
         require('../js/save-button');
         expect(await window.saveButton.handleSave()).toBe('saved');
-        expect(font.hasUnsavedChanges).toBe(true);
-        expect(font.folderSaveTracker.reset).not.toHaveBeenCalled();
+        expect(font.documentState.isUnsaved).toBe(true);
+        expect(font.documentState.changes.isEmpty).toBe(false);
         Object.defineProperty(window, 'opener', {
             value: null,
             configurable: true
@@ -296,7 +296,8 @@ describe('PM-15: replacing the current font', () => {
         });
         useFont(font);
         window.saveFontAs = jest.fn(async () => {
-            if (outcome === 'saved') font.hasUnsavedChanges = false;
+            if (outcome === 'saved')
+                await font.documentState.runSave(async () => true);
             return outcome;
         });
         require('../js/save-button');

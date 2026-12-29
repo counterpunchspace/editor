@@ -116,7 +116,9 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
         const origBridge = window.patchSyncEngine;
         const origFontManager = window.fontManager;
         window.patchSyncEngine = bridge;
-        window.fontManager = { currentFont: { changeVersion: 42 } };
+        window.fontManager = {
+            currentFont: { documentState: { changeVersion: 42 } }
+        };
         try {
             const reused = await captureCloudSaveSeedState(bridge, {
                 bridge,
@@ -130,7 +132,7 @@ describe('Mega-Round 20 cloud collab audit fixes', () => {
             expect(reused.fontJson).toEqual(snapshot);
 
             // CT-90: if changeVersion moved after prepareToSeed, re-encode!
-            window.fontManager.currentFont.changeVersion = 43;
+            window.fontManager.currentFont.documentState.changeVersion = 43;
             const reencoded = await captureCloudSaveSeedState(bridge, {
                 bridge,
                 shards: preEncodedShards,

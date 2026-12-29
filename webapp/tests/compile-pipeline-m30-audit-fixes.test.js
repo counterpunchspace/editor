@@ -149,7 +149,7 @@ describe('Mega-Round 30 compile-pipeline regressions', () => {
         } = require('../js/compiled-edit-funnel.ts');
 
         const makeFont = () => ({
-            changeVersion: 1,
+            documentState: { changeVersion: 1 },
             compileRequestVersion: 1,
             requestRecompileWithoutDataChange: jest.fn(function () {
                 this.compileRequestVersion += 1;

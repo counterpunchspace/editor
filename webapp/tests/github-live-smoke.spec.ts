@@ -201,10 +201,10 @@ test.describe('GitHub plugin live sandbox smoke', () => {
                 const model = (window as any).currentFontModel;
                 const glyph = model.findGlyph('A');
                 glyph.drawings[0].width = 666;
-                fm.currentFont.folderSaveTracker.recordEntries([
+                fm.currentFont.documentState.changes.recordEntries([
                     { path: 'glyphs:A:layers:0:width' }
                 ]);
-                fm.currentFont.hasUnsavedChanges = true;
+                fm.currentFont.documentState.noteChange();
                 fm.updateDirtyIndicator();
                 (window as any).saveButton?.updateButtonState?.();
                 void (window as any).saveButton?.handleSave?.();
@@ -231,8 +231,8 @@ test.describe('GitHub plugin live sandbox smoke', () => {
 
             await page.waitForFunction(
                 () =>
-                    (window as any).fontManager?.currentFont
-                        ?.hasUnsavedChanges === false,
+                    (window as any).fontManager?.currentFont?.documentState
+                        .isUnsaved === false,
                 undefined,
                 { timeout: 60000 }
             );
@@ -250,10 +250,10 @@ test.describe('GitHub plugin live sandbox smoke', () => {
                 const model = (window as any).currentFontModel;
                 const glyph = model.findGlyph('A');
                 glyph.drawings[0].width = 699;
-                fm.currentFont.folderSaveTracker.recordEntries([
+                fm.currentFont.documentState.changes.recordEntries([
                     { path: 'glyphs:A:layers:0:width' }
                 ]);
-                fm.currentFont.hasUnsavedChanges = true;
+                fm.currentFont.documentState.noteChange();
                 fm.updateDirtyIndicator();
                 (window as any).saveButton?.updateButtonState?.();
                 void (window as any).saveButton?.handleSave?.();
@@ -261,8 +261,8 @@ test.describe('GitHub plugin live sandbox smoke', () => {
 
             await page.waitForFunction(
                 () =>
-                    (window as any).fontManager?.currentFont
-                        ?.hasUnsavedChanges === false,
+                    (window as any).fontManager?.currentFont?.documentState
+                        .isUnsaved === false,
                 undefined,
                 { timeout: 60000 }
             );

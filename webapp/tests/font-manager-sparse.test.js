@@ -245,7 +245,7 @@ describe('FontManager sparse hydration', () => {
         };
         window.cloudPlugin = plugin;
         const host = {
-            currentFont: { changeVersion: 7 },
+            currentFont: { documentState: { changeVersion: 7 } },
             _sparseHydrationState: { kind: 'idle' },
             _ensureSparseHydrationForCompileFast:
                 fontManager._ensureSparseHydrationForCompileFast,
@@ -297,7 +297,7 @@ describe('FontManager sparse hydration', () => {
             isSparseWorkingGlyphName: (name) => resident.has(name)
         };
         const host = {
-            currentFont: { changeVersion: 9 },
+            currentFont: { documentState: { changeVersion: 9 } },
             _sparseHydrationState: { kind: 'idle' },
             _ensureSparseHydrationForCompileFast:
                 fontManager._ensureSparseHydrationForCompileFast,

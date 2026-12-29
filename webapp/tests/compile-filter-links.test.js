@@ -331,7 +331,7 @@ describe('compile filter links', () => {
         });
         window.fontManager = {
             currentFont: {
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 compileRequestVersion: 1,
                 needsRecompile: true,
                 requestRecompileWithoutDataChange
@@ -548,7 +548,7 @@ describe('compile filter links', () => {
             this.needsRecompile = true;
         });
         const currentFont = {
-            changeVersion: 1,
+            documentState: { changeVersion: 1 },
             compileRequestVersion: 1,
             needsRecompile: false,
             requestRecompileWithoutDataChange
@@ -665,7 +665,7 @@ describe('compile filter links', () => {
         };
         window.currentFontModel = fontModel;
         const prevFontManager = window.fontManager;
-        const openedFont = { fontModel, changeVersion: 7 };
+        const openedFont = { fontModel, documentState: { changeVersion: 7 } };
         window.fontManager = { currentFont: openedFont };
 
         const stringifySpy = jest.spyOn(JSON, 'stringify');
@@ -685,7 +685,7 @@ describe('compile filter links', () => {
             expect(stringifySpy).not.toHaveBeenCalled();
 
             // Advancing changeVersion bypasses O(1) fast-path and re-runs Python.
-            openedFont.changeVersion = 8;
+            openedFont.documentState.changeVersion = 8;
             const third = await prepareCompileFilters(['a', 'b']);
             expect(third.features).toBe('feature mkmk { } mkmk;');
             expect(stringifySpy).toHaveBeenCalled();
@@ -757,7 +757,9 @@ describe('compile filter links', () => {
         };
         window.currentFontModel = fontModel;
         const prevFontManager = window.fontManager;
-        window.fontManager = { currentFont: { fontModel, changeVersion: 3 } };
+        window.fontManager = {
+            currentFont: { fontModel, documentState: { changeVersion: 3 } }
+        };
 
         try {
             await discoverCompileFilters();

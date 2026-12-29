@@ -66,7 +66,10 @@ function makeMinimalFontJson() {
                         name: 'Regular',
                         width: 600,
                         isInterpolated: false,
-                        master: { type: 'DefaultForMaster', master: 'master-1' },
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: 'master-1'
+                        },
                         shapes: [],
                         anchors: [],
                         guides: []
@@ -83,7 +86,10 @@ function makeMinimalFontJson() {
                         name: 'Regular',
                         width: 620,
                         isInterpolated: false,
-                        master: { type: 'DefaultForMaster', master: 'master-1' },
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: 'master-1'
+                        },
                         shapes: [],
                         anchors: [],
                         guides: []
@@ -351,7 +357,9 @@ describe('Cycle 49 Wave 1: CT-16, CT-17b, CT-18b, CT-19', () => {
             };
 
             window.patchSyncEngine = fakeBridge;
-            window.fontManager = { currentFont: { changeVersion: 1 } };
+            window.fontManager = {
+                currentFont: { documentState: { changeVersion: 1 } }
+            };
 
             const plugin = new CloudPlugin();
             plugin._liveSession = {};

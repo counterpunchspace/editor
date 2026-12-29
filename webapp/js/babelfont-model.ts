@@ -1958,6 +1958,14 @@ function runDirectRustCascadeOnDrawing(
     const mutated = mutate(addr);
     if (!mutated) return false;
     drawing?.invalidateLayoutCache();
+    // Without a bridge nothing else reports what Rust wrote.
+    if (
+        mutated.length > 0 &&
+        drawing &&
+        !isModelRecordingSuppressed(drawing) &&
+        !bridgeHasRecording(getPatchSyncEngine())
+    )
+        markFontDirty();
     const font = drawing?.parent()?.parent() as Font | null;
     for (const name of mutated) {
         const g = font?.findGlyph(name);
@@ -2402,8 +2410,7 @@ function setFormatSpecificKey(
                     [...modelObj.getPath(), 'format_specific', key],
                     oldValue
                 );
-            }
-            markFontDirty();
+            } else markFontDirty();
         } catch (error) {
             data.format_specific[key] = oldValue;
             throw error;

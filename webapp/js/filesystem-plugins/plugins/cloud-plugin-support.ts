@@ -1077,7 +1077,8 @@ export async function captureCloudSaveSeedState(
     if (!snapshot) {
         throw new Error('No active font data to save to cloud');
     }
-    const currentChangeVersion = window.fontManager?.currentFont?.changeVersion;
+    const currentChangeVersion =
+        window.fontManager?.currentFont?.documentState.changeVersion;
     const currentCoreStateVector = encodeCoreDocStateVector(bridge);
     const canReusePreEncoded =
         !!preEncoded &&
@@ -1169,7 +1170,8 @@ export async function recaptureCloudSaveSeedAfterDisconnect(
         liveBridge && liveBridge !== capture.bridge
             ? liveBridge
             : capture.bridge;
-    const currentChangeVersion = window.fontManager?.currentFont?.changeVersion;
+    const currentChangeVersion =
+        window.fontManager?.currentFont?.documentState.changeVersion;
     const currentCoreStateVector = encodeCoreDocStateVector(bridge);
     if (
         bridge === capture.bridge &&

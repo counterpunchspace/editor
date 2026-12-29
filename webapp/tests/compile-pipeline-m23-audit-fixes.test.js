@@ -332,7 +332,7 @@ describe('Mega-Round 23 compile-pipeline regressions', () => {
 
             window.fontManager = {
                 currentFont: {
-                    changeVersion: 1,
+                    documentState: { changeVersion: 1 },
                     path: 'test.babelfont'
                 },
                 getGlyphResidency: () => ({ resident: 10, total: 10 }),

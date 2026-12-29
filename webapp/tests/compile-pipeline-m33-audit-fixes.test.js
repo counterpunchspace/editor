@@ -19,14 +19,14 @@ describe('Mega-Round 33 compile-pipeline audit fixes', () => {
         funnel.reset();
 
         const fontA = {
-            changeVersion: 1,
+            documentState: { changeVersion: 1 },
             compileRequestVersion: 1,
             requestRecompileWithoutDataChange() {
                 this.compileRequestVersion += 1;
             }
         };
         const fontB = {
-            changeVersion: 1,
+            documentState: { changeVersion: 1 },
             compileRequestVersion: 1,
             requestRecompileWithoutDataChange() {
                 this.compileRequestVersion += 1;

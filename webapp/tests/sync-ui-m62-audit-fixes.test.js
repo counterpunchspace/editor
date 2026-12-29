@@ -634,7 +634,7 @@ describe('SY-4: GlyphCanvas paste rollback on endTransaction throw & property-pa
         jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue({
             babelfontData: font.getRustDocView(),
             fontModel: font,
-            changeVersion: 1
+            documentState: { changeVersion: 1 }
         });
         fontManager.lastChangeSource = 'initial-source';
         fontManager.lastEditType = 'outline-only';

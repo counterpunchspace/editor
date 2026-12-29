@@ -1,3 +1,4 @@
+const { editedState } = require('./helpers/document-state');
 const { TextRunEditor } = require('../js/glyph-canvas/textrun');
 const { runBridgeUndoRedo } = require('../js/change-bridge-init');
 const { applyLiveSidebearingVisualSync } = require('../js/sidebearing-utils');
@@ -641,6 +642,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         });
 
         const currentFont = {
+            documentState: editedState(),
             fontModel: makeFontModel(500),
             requestRecompileWithoutDataChange: jest.fn()
         };
@@ -760,6 +762,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         });
 
         const currentFont = {
+            documentState: editedState(),
             fontModel: makeFontModel(),
             requestRecompileWithoutDataChange: jest.fn()
         };
@@ -821,6 +824,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         const glyphChangedHandler = jest.fn();
 
         const currentFont = {
+            documentState: editedState(),
             fontModel: {
                 findGlyph: jest.fn(() => ({
                     findDrawingById: jest.fn(() => ({ width: 500 }))
@@ -904,6 +908,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         const glyphChangedHandler = jest.fn();
 
         const currentFont = {
+            documentState: editedState(),
             fontModel: {
                 findGlyph: jest.fn(() => ({
                     findDrawingById: jest.fn(() => ({ width: 500 }))
@@ -1021,6 +1026,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         };
 
         const currentFont = {
+            documentState: editedState(),
             fontModel: fontModelBeforeUndo,
             requestRecompileWithoutDataChange: jest.fn()
         };
@@ -1112,6 +1118,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         });
 
         const currentFont = {
+            documentState: editedState(),
             fontModel: makeFontModel(500, 480),
             requestRecompileWithoutDataChange: jest.fn()
         };
@@ -1260,6 +1267,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         };
 
         const currentFont = {
+            documentState: editedState(),
             fontModel: fontModelBeforeUndo,
             requestRecompileWithoutDataChange: jest.fn()
         };
@@ -1376,6 +1384,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         };
 
         const currentFont = {
+            documentState: editedState(),
             fontModel: fontModelBeforeUndo,
             requestRecompileWithoutDataChange: jest.fn()
         };
@@ -1476,6 +1485,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         });
 
         const currentFont = {
+            documentState: editedState(),
             babelfontJson: '{"glyphs":[]}',
             fontModel: makeFontModel(500),
             requestRecompileWithoutDataChange: jest.fn(),
@@ -1606,6 +1616,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         });
 
         const currentFont = {
+            documentState: editedState(),
             babelfontJson: '{"glyphs":[]}',
             fontModel: makeFontModel(),
             requestRecompileWithoutDataChange: jest.fn(),
@@ -1754,6 +1765,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         });
 
         const currentFont = {
+            documentState: editedState(),
             babelfontJson: '{"glyphs":[]}',
             fontModel: makeFontModel(),
             requestRecompileWithoutDataChange: jest.fn(),
@@ -1869,6 +1881,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
             .mockResolvedValue(true);
 
         const currentFont = {
+            documentState: editedState(),
             babelfontJson: '{"glyphs":[]}',
             fontModel: {
                 rebuildAutomaticCompositesForGlyphs: jest.fn(
@@ -2124,6 +2137,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         const fetchDrawingData = jest.fn().mockResolvedValue();
 
         const currentFont = {
+            documentState: editedState(),
             babelfontJson: '{"glyphs":[]}',
             fontModel: {
                 findGlyph: jest.fn(() => ({
@@ -2262,6 +2276,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
 
         originalWindow.fontManager = {
             currentFont: {
+                documentState: editedState(),
                 fontModel: {
                     findGlyph: jest.fn(() => ({
                         findDrawingById: jest.fn(() => ({
@@ -2319,6 +2334,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         const requestRecompileWithoutDataChange = jest.fn();
 
         const currentFont = {
+            documentState: editedState(),
             babelfontJson: '{"glyphs":[]}',
             fontModel: {
                 findGlyph: jest.fn(() => ({
@@ -2424,6 +2440,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
         const requestRecompileWithoutDataChange = jest.fn();
 
         const currentFont = {
+            documentState: editedState(),
             babelfontJson: '{"glyphs":[]}',
             fontModel: {
                 rebuildAutomaticCompositesForGlyphs: jest.fn(
@@ -2566,6 +2583,7 @@ describe('runBridgeUndoRedo sidebearing sync', () => {
             .mockResolvedValue(true);
 
         const currentFont = {
+            documentState: editedState(),
             babelfontJson: '{"glyphs":[{"name":"stale"}]}',
             fontModel: {
                 findGlyph: jest.fn(() => ({

@@ -8995,7 +8995,12 @@ export class OutlineEditor {
     ): boolean {
         const currentFont = fontManager.currentFont;
         if (!currentFont) return true;
-        currentFont.markDirty?.(changeSource);
+        const targets =
+            options?.layerTargets ??
+            this.getCurrentGlyphStructuralDrawingTargets();
+        currentFont.markDirty?.(changeSource, {
+            change: targets.map((target) => target.glyphName)
+        });
         void fontManager.updateDirtyIndicator();
         return true;
     }
@@ -11138,7 +11143,7 @@ export class OutlineEditor {
         return newDrawing;
     }
     private async refreshAfterStructuralDrawingEdit(
-        _glyphName: string,
+        glyphName: string | null,
         changeSource: string,
         options: {
             scheduleCompile?: boolean;
@@ -11147,7 +11152,10 @@ export class OutlineEditor {
     ): Promise<void> {
         const currentFont = fontManager.currentFont;
         if (!currentFont) return;
-        currentFont.markDirty(changeSource);
+        // Null: the engine has already said which glyphs changed.
+        if (glyphName !== null)
+            currentFont.markDirty(changeSource, { change: [glyphName] });
+        else currentFont.requestRecompileWithoutDataChange();
         await fontManager.updateDirtyIndicator();
         if (options.scheduleCompile !== false) {
             this.prepareStructuralOutlineCompile(changeSource);
@@ -11687,7 +11695,7 @@ export class OutlineEditor {
                 window.patchSyncEngine !== bridge,
             afterApply: () =>
                 this.refreshAfterStructuralDrawingEdit(
-                    'batch',
+                    null,
                     'station-reinterpolate-batch',
                     {
                         scheduleCompile: false,
@@ -22617,14 +22625,16 @@ export class OutlineEditor {
     ): void {
         const currentFont = fontManager.currentFont;
         if (!currentFont) return;
+        const targets = this.getCurrentGlyphStructuralDrawingTargets();
         if (
-            !this.syncDrawingTargetsToCanonicalStorage(
-                this.getCurrentGlyphStructuralDrawingTargets(),
-                { contextLabel: 'structural preview drawing' }
-            )
+            !this.syncDrawingTargetsToCanonicalStorage(targets, {
+                contextLabel: 'structural preview drawing'
+            })
         )
             return;
-        currentFont.markDirty?.('keyboard-outline');
+        currentFont.markDirty?.('keyboard-outline', {
+            change: targets.map((target) => target.glyphName)
+        });
         void fontManager.updateDirtyIndicator();
     }
     private finalizePendingCommandPathEdit(): void {

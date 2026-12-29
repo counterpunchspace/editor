@@ -24,6 +24,7 @@
  *   and axis-changing commits.
  */
 
+const { editedState } = require('./helpers/document-state');
 import * as Y from '../js/rust-yrs';
 import { PatchSyncEngine } from '../js/patch-sync-engine';
 import { CloudPlugin } from '../js/filesystem-plugins/plugins/cloud-plugin';
@@ -175,12 +176,14 @@ describe('Cycle 50 Wave 1: CT-21, CT-22, CT-23, PM-27', () => {
                     rebuildAutomaticCompositesForGlyphs: jest.fn(() => ['B']),
                     recomputeMetricsKeys: jest.fn(() => ['B'])
                 };
-                window.fontManager = { currentFont: { fontModel } };
+                window.fontManager = {
+                    currentFont: {
+                        documentState: editedState(),
+                        fontModel
+                    }
+                };
 
-                const getDrawingSpy = jest.spyOn(
-                    engine,
-                    '_getFontJsonDrawing'
-                );
+                const getDrawingSpy = jest.spyOn(engine, '_getFontJsonDrawing');
                 const applySettledSpy = jest
                     .spyOn(engine, '_applySettledDrawingsForDocument')
                     .mockImplementation(() => []);
@@ -201,11 +204,10 @@ describe('Cycle 50 Wave 1: CT-21, CT-22, CT-23, PM-27', () => {
                     touchedPaths: ['glyphs.A.layers.layer-id-a.width']
                 };
 
-                const result =
-                    engine._resettleDerivedDrawingsAfterOriginReplay(
-                        historyItem,
-                        new Set()
-                    );
+                const result = engine._resettleDerivedDrawingsAfterOriginReplay(
+                    historyItem,
+                    new Set()
+                );
 
                 expect(getDrawingSpy).not.toHaveBeenCalled();
                 expect(applySettledSpy).toHaveBeenCalledTimes(1);
@@ -275,10 +277,7 @@ describe('Cycle 50 Wave 1: CT-21, CT-22, CT-23, PM-27', () => {
                     }
                 };
 
-                const getDrawingSpy = jest.spyOn(
-                    engine,
-                    '_getFontJsonDrawing'
-                );
+                const getDrawingSpy = jest.spyOn(engine, '_getFontJsonDrawing');
                 const persistSpy = jest
                     .spyOn(engine, '_persistSettledReplayTarget')
                     .mockImplementation(() => {});
@@ -582,7 +581,9 @@ describe('Cycle 50 Wave 1: CT-21, CT-22, CT-23, PM-27', () => {
                     'prepareDetachedSeedShards'
                 );
                 window.patchSyncEngine = engine;
-                window.fontManager = { currentFont: { changeVersion: 1 } };
+                window.fontManager = {
+                    currentFont: { documentState: { changeVersion: 1 } }
+                };
 
                 const plugin = new CloudPlugin();
                 plugin._liveSession = { assetId: 'asset-a' };

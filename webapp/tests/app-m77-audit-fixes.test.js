@@ -239,10 +239,10 @@ describe('Cycle 77 General App audit fixes', () => {
             return { fontWindow, closeSpy };
         }
 
-        test('refuses handover and does not close when cloud font has unsynced changes (hasUnsavedChanges is false)', async () => {
+        test('refuses handover and does not close when cloud font has unsynced changes (documentState.isUnsaved is false)', async () => {
             const { fontWindow, closeSpy } = setupHandoverTest({
                 currentFont: {
-                    hasUnsavedChanges: false,
+                    documentState: { isUnsaved: false },
                     isCloudBacked: () => true
                 },
                 hasUnsyncedChanges: () => true,
@@ -271,7 +271,7 @@ describe('Cycle 77 General App audit fixes', () => {
             const { fontWindow, closeSpy } = setupHandoverTest({
                 documentKey: 'disk://doc-1/Test.ufo',
                 currentFont: {
-                    hasUnsavedChanges: false,
+                    documentState: { isUnsaved: false },
                     isCloudBacked: () => false
                 },
                 isSaving: true

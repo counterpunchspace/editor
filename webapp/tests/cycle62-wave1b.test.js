@@ -115,7 +115,9 @@ describe('Cycle 62 Wave 1B Task 1: deferred normalization avoids full glyph re-e
         });
 
         window.patchSyncEngine = bridge;
-        window.fontManager = { currentFont: { changeVersion: 7 } };
+        window.fontManager = {
+            currentFont: { documentState: { changeVersion: 7 } }
+        };
 
         const seed = {
             bridge,
@@ -162,7 +164,9 @@ describe('Cycle 62 Wave 1B Task 1: deferred normalization avoids full glyph re-e
         });
 
         window.patchSyncEngine = bridge;
-        window.fontManager = { currentFont: { changeVersion: 7 } };
+        window.fontManager = {
+            currentFont: { documentState: { changeVersion: 7 } }
+        };
 
         const seed = {
             bridge,
@@ -213,7 +217,9 @@ describe('Cycle 62 Wave 1B Task 1: deferred normalization avoids full glyph re-e
         });
 
         window.patchSyncEngine = bridge;
-        window.fontManager = { currentFont: { changeVersion: 8 } };
+        window.fontManager = {
+            currentFont: { documentState: { changeVersion: 8 } }
+        };
 
         const seed = {
             bridge,

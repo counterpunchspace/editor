@@ -216,7 +216,9 @@ describe('Cycle 2 Wave 1: CT-6 rebase delete preservation, Gate C, Gate B', () =
                 encodeDocumentStateVector: () => new Uint8Array([1, 2, 3]),
                 encodeDocumentSetForSeed: jest.fn(() => [])
             };
-            window.fontManager = { currentFont: { changeVersion: 7 } };
+            window.fontManager = {
+                currentFont: { documentState: { changeVersion: 7 } }
+            };
             window.patchSyncEngine = bridge;
 
             const validCoreDoc = new Y.Doc();

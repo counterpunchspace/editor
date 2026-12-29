@@ -142,7 +142,7 @@ describe('clipboard cut', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         });
         window.currentFontModel = font;
         window.glyphOverviewInstance = {
@@ -174,7 +174,7 @@ describe('clipboard cut', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         });
         window.currentFontModel = font;
         document.getElementById('view-editor').classList.add('focused');
@@ -215,7 +215,7 @@ describe('clipboard cut', () => {
             fontModel: font,
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn(),
-            hasUnsavedChanges: false
+            documentState: { isUnsaved: false }
         });
         window.currentFontModel = font;
         canvas.outlineEditor.active = true;

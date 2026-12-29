@@ -243,14 +243,14 @@ describe('Cycle 48 compile-pipeline audit fixes', () => {
 
         test('cancels deferred full compile if currentFont switches before timer fires', async () => {
             const fontA = {
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 compileRequestVersion: 1,
                 requestRecompileWithoutDataChange: jest.fn(() => {
                     fontA.compileRequestVersion += 1;
                 })
             };
             const fontB = {
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 compileRequestVersion: 1,
                 requestRecompileWithoutDataChange: jest.fn(() => {
                     fontB.compileRequestVersion += 1;
@@ -286,7 +286,7 @@ describe('Cycle 48 compile-pipeline audit fixes', () => {
 
         test('postpones and re-arms while live interaction is active (CW-147)', async () => {
             const fontA = {
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 compileRequestVersion: 1,
                 requestRecompileWithoutDataChange: jest.fn(() => {
                     fontA.compileRequestVersion += 1;

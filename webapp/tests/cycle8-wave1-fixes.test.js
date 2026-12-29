@@ -179,7 +179,7 @@ sub be-cy by be-cy.alt;
                 glyphs: [{ name: 'a' }, { name: 'b' }]
             };
             const fakeCurrentFont = {
-                changeVersion: 1,
+                documentState: { changeVersion: 1 },
                 fontModel: fakeFontModel,
                 babelfontData: {}
             };
@@ -205,7 +205,7 @@ sub be-cy by be-cy.alt;
                 expect(hydratedSpy).toHaveBeenCalledTimes(1);
 
                 // Visual edit bumps changeVersion only — must still hit cache.
-                fakeCurrentFont.changeVersion = 2;
+                fakeCurrentFont.documentState.changeVersion = 2;
                 const second = fm.getGlyphResidency();
                 expect(second).toEqual({ resident: 2, total: 5 });
                 expect(hydratedSpy).toHaveBeenCalledTimes(1);
@@ -233,7 +233,7 @@ sub be-cy by be-cy.alt;
                     fakeFontModel.glyphs.find((g) => g.name === name) || null
             };
             const fakeCurrentFont = {
-                changeVersion: 10,
+                documentState: { changeVersion: 10 },
                 fontModel: fakeFontModel,
                 babelfontData: {}
             };
@@ -261,7 +261,7 @@ sub be-cy by be-cy.alt;
 
                 // Visual edit bumps changeVersion — constrainSubsetToHydratedGlyphs
                 // must hit _constrainedSubsetCache BEFORE calling getHydratedGlyphNames().
-                fakeCurrentFont.changeVersion = 11;
+                fakeCurrentFont.documentState.changeVersion = 11;
                 const second = fm.constrainSubsetToHydratedGlyphs([
                     'a',
                     'missing'
