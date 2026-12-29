@@ -1212,11 +1212,11 @@ pub fn rewrite_feature_code_for_rename(
                 out.push_str(&line[i..]);
                 break;
             }
-            if b == b'"' || b == b'\'' {
+            // Only `"` quotes in feature code: `'` marks a glyph (`sub a' b by c`).
+            if b == b'"' {
                 let start = i;
-                let quote = b;
                 i += 1;
-                while i < bytes.len() && bytes[i] != quote {
+                while i < bytes.len() && bytes[i] != b'"' {
                     if bytes[i] == b'\\' {
                         i = (i + 2).min(bytes.len());
                         continue;
@@ -1592,10 +1592,9 @@ fn strip_fea_comments_and_strings(line: &str) -> String {
         if b == b'#' {
             break;
         }
-        if b == b'"' || b == b'\'' {
-            let quote = b;
+        if b == b'"' {
             i += 1;
-            while i < bytes.len() && bytes[i] != quote {
+            while i < bytes.len() && bytes[i] != b'"' {
                 if bytes[i] == b'\\' {
                     i += 2;
                     continue;
@@ -2138,5 +2137,24 @@ mod tests {
             rewrite_feature_code_for_rename(code_multiline, &map),
             "sub A_renamed by B; \"unterminated\\\nsub A_renamed by C;"
         );
+    }
+
+    #[test]
+    fn cw49_rename_reaches_glyphs_after_a_context_mark() {
+        let map = HashMap::from([
+            (SmolStr::new("a"), SmolStr::new("a.new")),
+            (SmolStr::new("b"), SmolStr::new("b.new")),
+        ]);
+        for (code, expected) in [
+            ("sub a' b by c;", "sub a.new' b.new by c;"),
+            ("sub a' b' by c;", "sub a.new' b.new' by c;"),
+            ("sub [a b]' x a;", "sub [a.new b.new]' x a.new;"),
+            ("pos x' 10 a' 20 b;", "pos x' 10 a.new' 20 b.new;"),
+            ("sub a' lookup L b' b;", "sub a.new' lookup L b.new' b.new;"),
+            ("name \"a's b\"; sub a by b;", "name \"a's b\"; sub a.new by b.new;"),
+            ("sub a' b; # a' b", "sub a.new' b.new; # a' b"),
+        ] {
+            assert_eq!(rewrite_feature_code_for_rename(code, &map), expected);
+        }
     }
 }
