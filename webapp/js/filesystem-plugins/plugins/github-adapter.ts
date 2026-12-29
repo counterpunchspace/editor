@@ -15,6 +15,7 @@
 
 import { Logger } from '../../logger';
 import type { FileInfo, FileSystemAdapter } from '../../file-system-adapter';
+import { resolveRelativePath } from '../../relative-path';
 import {
     currentGitHubRateLimit,
     GitHubApiError,
@@ -654,6 +655,25 @@ export class GitHubAdapter implements FileSystemAdapter {
                 authenticated: rateLimit.authenticated,
                 secondary: false
             });
+        }
+    }
+
+    /** Never leads into another repository. */
+    async readNearby(
+        folder: string,
+        relativePath: string
+    ): Promise<string | Uint8Array | null> {
+        try {
+            const ctx = await this.resolvePath(folder);
+            const relative = resolveRelativePath(ctx.relative, relativePath);
+            if (!relative) return null;
+            const path = this.adapterPath(ctx.prefix, relative);
+            // A failed read would switch from raw contents to GitHub’s API.
+            return (await this.fileExists(path))
+                ? await this.readFile(path)
+                : null;
+        } catch {
+            return null;
         }
     }
 

@@ -28,6 +28,15 @@ export interface FileSystemAdapter {
     checkPermission?(): Promise<PermissionState>;
     requestPermission?(): Promise<PermissionState>;
     /**
+     * The file at `relativePath` from `folder`, which `../` may lead out of,
+     * or null if there is none that the user gave access to. Only in adapters
+     * for which that isn't the same as what is below their root.
+     */
+    readNearby?(
+        folder: string,
+        relativePath: string
+    ): Promise<string | Uint8Array | null>;
+    /**
      * Only in adapters that stage writes until the plugin's `afterSave`
      * commits them: drop what is staged.
      */

@@ -13,6 +13,7 @@ import {
     CORE_CODEPOINT_INDEX_KEY,
     CORE_GLYPH_CATALOG_KEY
 } from './filesystem-plugins/cloud-glyph-catalog';
+import { resolveRelativePath } from './relative-path';
 import { callSourceWasmOp } from './source-wasm-ops';
 
 export type FolderSourceFormat = 'ufo' | 'glyphspackage' | 'designspace';
@@ -223,8 +224,8 @@ export function isGlyphFile(
 
 /**
  * Files whose text the WASM side needs: a UFO's `metainfo.plist`,
- * `layercontents.plist` and `contents.plist` to keep its version and names, a
- * package's `fontinfo.plist` and a designspace document to load single glyphs.
+ * `layercontents.plist` and `contents.plist` to keep its version and names, and
+ * its `features.fea` to know which files that includes, a package's `fontinfo.plist` and a designspace document to load single glyphs.
  */
 function isLayoutFile(layout: FolderSourceLayout, relativePath: string) {
     if (layout.format === 'glyphspackage') {
@@ -235,6 +236,7 @@ function isLayoutFile(layout: FolderSourceLayout, relativePath: string) {
         relativePath,
         (inner) =>
             inner === 'metainfo.plist' ||
+            inner === 'features.fea' ||
             inner === 'layercontents.plist' ||
             (isUfoLayerFile(inner) && inner.endsWith('/contents.plist')),
         true
@@ -391,7 +393,9 @@ export async function designspaceUfoDirs(document: string): Promise<string[]> {
 /**
  * Reads a folder source the way opening it needs: for a designspace, the
  * document and its UFOs, by path relative to the document's folder. Returns
- * the files and what they hold on disk.
+ * the files and what they hold on disk. The files also have those outside of
+ * the source that a UFO's features include, but the state doesn't: a save
+ * never touches them.
  */
 export async function readFolderSource(
     adapter: FileSystemAdapter,
@@ -401,7 +405,7 @@ export async function readFolderSource(
     if (format !== 'designspace') {
         const entries = await collectFolderSourceEntries(adapter, path, format);
         const state = new FolderSourceState(format, entries);
-        await rememberUnread(state, entries);
+        await rememberUnread(state, entries, adapter, path);
         return { entries, state };
     }
     const root = folderSourceRoot(path, format);
@@ -438,7 +442,7 @@ export async function readFolderSource(
         }
     }
     const state = new FolderSourceState({ format, document, ufoDirs }, entries);
-    await rememberUnread(state, entries);
+    await rememberUnread(state, entries, adapter, root);
     return { entries, state };
 }
 
@@ -451,14 +455,60 @@ export type UnreadSourceFiles = {
     files: string[];
     /** Glyphs a package's glyph list names that have no file. */
     missing: string[];
+    /**
+     * Files a UFO's features include and that can't be read, as the features
+     * name them. Their `include` statements stay in the feature code.
+     */
+    includes?: string[];
+    /** Files that aren't in the source and that its features may include. */
+    include_places?: string[];
 };
 
+/** The file a UFO's features include, if the user gave access to it. */
+async function readIncludedFile(
+    adapter: FileSystemAdapter,
+    root: string,
+    relativePath: string
+): Promise<Uint8Array | null> {
+    if (adapter.readNearby) {
+        const content = await adapter.readNearby(root, relativePath);
+        return content === null ? null : toBytes(content);
+    }
+    const path = resolveRelativePath(root, relativePath);
+    if (!path) return null;
+    try {
+        return toBytes(await adapter.readFile(`/${path}`));
+    } catch {
+        return null;
+    }
+}
+
+/** Also adds the files to `entries` that a UFO's features include. */
 async function rememberUnread(
     state: FolderSourceState,
-    entries: Record<string, Uint8Array>
+    entries: Record<string, Uint8Array>,
+    adapter: FileSystemAdapter,
+    root: string
 ): Promise<void> {
     try {
         state.unread = await findUnread(state, entries);
+        // An included file can include others.
+        const tried = new Set<string>();
+        for (;;) {
+            const places = (state.unread.include_places ?? []).filter(
+                (place) => !tried.has(place)
+            );
+            let isAnyFound = false;
+            for (const place of places) {
+                tried.add(place);
+                const bytes = await readIncludedFile(adapter, root, place);
+                if (!bytes) continue;
+                entries[place] = bytes;
+                isAnyFound = true;
+            }
+            if (!isAnyFound) break;
+            state.unread = await findUnread(state, entries);
+        }
     } catch (error) {
         // A damaged glyph list: opening the font fails on it and says so, but
         // saving another font over it must still work.
@@ -474,6 +524,11 @@ async function findUnread(
     const texts = state.layoutEntries();
     if (entries['order.plist'])
         texts['order.plist'] = decoder.decode(entries['order.plist']);
+    if (state.format !== 'glyphspackage')
+        // Any of these can be a file that the features include.
+        for (const [file, bytes] of Object.entries(entries))
+            if (!/\.(glif|plist|designspace)$/.test(file))
+                texts[file] ??= decoder.decode(bytes);
     const find = async () =>
         JSON.parse(
             await callSourceWasmOp('unread_source_files', [
@@ -516,6 +571,13 @@ export function describeUnread(unread: UnreadSourceFiles): string | null {
     if (unread.missing.length > 0)
         messages.push(
             `${unread.missing.length === 1 ? 'A glyph in the font’s glyph list has no file and isn’t' : `${unread.missing.length} glyphs in the font’s glyph list have no file and aren’t`} shown: ${list(unread.missing)}.`
+        );
+    const includes = unread.includes ?? [];
+    if (includes.length > 0)
+        messages.push(
+            includes.length === 1
+                ? `The font’s features include a file that Counterpunch can’t read: ${list(includes)}. The include statement stays in the feature code. To use the file, open the folder that has both it and the font.`
+                : `The font’s features include ${includes.length} files that Counterpunch can’t read: ${list(includes)}. The include statements stay in the feature code. To use the files, open the folder that has both them and the font.`
         );
     return messages.length > 0 ? messages.join(' ') : null;
 }

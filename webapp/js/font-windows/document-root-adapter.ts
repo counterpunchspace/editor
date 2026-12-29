@@ -6,8 +6,13 @@
 // folder), which is all a font opened by itself can reach.
 
 import { NativeAdapter } from '../file-system-adapter';
-import type { DiskDocument } from './document-store';
-import type { PermissionHandle as PermissionCapable } from './file-access';
+import { resolveRelativePath } from '../relative-path';
+import { allGrantedFolders, type DiskDocument } from './document-store';
+import {
+    queryPermission,
+    resolveInside,
+    type PermissionHandle as PermissionCapable
+} from './file-access';
 
 function notFound(name: string): DOMException {
     return new DOMException(`${name} is not in this folder`, 'NotFoundError');
@@ -102,6 +107,45 @@ export class DocumentRootAdapter extends NativeAdapter {
 
     override async initialize(): Promise<boolean> {
         return this.directoryHandle !== null;
+    }
+
+    /**
+     * Also finds files above the font's own folder, or next to a font opened
+     * by itself, if the user granted a folder that holds both.
+     */
+    async readNearby(
+        folder: string,
+        relativePath: string
+    ): Promise<string | Uint8Array | null> {
+        const path = resolveRelativePath(folder, relativePath);
+        if (path !== null) {
+            const content = await this.readFile(`/${path}`).catch(() => null);
+            if (content) return content;
+        }
+        if (!this.document) return null;
+        for (const { handle } of await allGrantedFolders()) {
+            if ((await queryPermission(handle)) !== 'granted') continue;
+            const font = await resolveInside(handle, this.document.handle);
+            if (!font?.length) continue;
+            const fontFolder = font.slice(0, -1).join('/');
+            const inGranted = resolveRelativePath(
+                `${fontFolder}/${folder}`,
+                relativePath
+            );
+            if (!inGranted) continue;
+            try {
+                const parts = inGranted.split('/');
+                const name = parts.pop()!;
+                let parent = handle;
+                for (const part of parts)
+                    parent = await parent.getDirectoryHandle(part);
+                const file = await (await parent.getFileHandle(name)).getFile();
+                return new Uint8Array(await file.arrayBuffer());
+            } catch {
+                // Not in this folder.
+            }
+        }
+        return null;
     }
 
     /** The real handle to watch for outside changes. */

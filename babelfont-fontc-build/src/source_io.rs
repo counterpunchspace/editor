@@ -1003,8 +1003,9 @@ pub fn ufo_glyph_files_for_paths(
 ///
 /// `request_json` is `{ "format", "ufoDirs": [path], "paths": [path],
 /// "texts": { path: text } }`: the source's files, and the text of a
-/// package's `order.plist` or the UFOs' `layercontents.plist` and
-/// `contents.plist`. Returns `{ "files": [path], "missing": [glyph name] }`.
+/// package's `order.plist` or the UFOs' `layercontents.plist`,
+/// `contents.plist` and feature files. Returns `{ "files": [path],
+/// "missing": [glyph name], "includes": [name], "include_places": [path] }`.
 /// A package's glyph can be in a file by another name, which takes the texts
 /// of `files` to find out.
 #[wasm_bindgen]

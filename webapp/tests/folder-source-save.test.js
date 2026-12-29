@@ -84,6 +84,8 @@ function memoryDisk(files) {
     };
 }
 
+const memoryDiskOf = (files) => ({ files, ...memoryDisk(files) });
+
 function loadExampleTree(name, root) {
     const files = new Map();
     const walk = (dir) => {
@@ -313,6 +315,53 @@ describe('saving folder sources file by file', () => {
             expect(files.get(`${root}/${orphan}`)).toBe(content);
         }
     );
+
+    test('CW-43: included files next to a UFO are read and never written', async () => {
+        const name = 'YanoneKaffeesatz-Bold.ufo';
+        const root = `/fonts/${name}`;
+        const tree = loadExampleTree(name, root);
+        const put = (path, text) =>
+            tree.set(path, new TextEncoder().encode(text));
+        const features = 'include(caps.fea);\ninclude(gone.fea);\n';
+        put(`${root}/features.fea`, features);
+        put('/fonts/caps.fea', 'include(../fonts/list.fea);\n');
+        put('/fonts/list.fea', '@caps = [A B];\n');
+        const { files, writes, deletions, plugin } = memoryDiskOf(tree);
+        const { entries, state } = await readFolderSource(
+            plugin.getAdapter(),
+            root,
+            'ufo'
+        );
+        expect(state.unread.includes).toEqual(['gone.fea']);
+        const texts = Object.fromEntries(
+            Object.entries(entries).map(([file, bytes]) => [
+                file,
+                new TextDecoder().decode(bytes)
+            ])
+        );
+        await fontManager.loadFont(
+            open_font_file(name, JSON.stringify(texts)),
+            root,
+            plugin
+        );
+        const font = fontManager.currentFont;
+        font.folderSource = state;
+        expect(font.babelfontData.features.prefixes.anonymous.code).toBe(
+            '@caps = [A B];\ninclude(gone.fea);\n'
+        );
+
+        const savedFeatures = async () => {
+            font.folderSaveTracker.requireFullSave();
+            font.hasUnsavedChanges = true;
+            await font.save();
+            return new TextDecoder().decode(files.get(`${root}/features.fea`));
+        };
+        expect(await savedFeatures()).toBe(features);
+        font.babelfontData.features.prefixes.anonymous.code = '# edited\n';
+        expect((await savedFeatures()).trim()).toBe('# edited');
+        const outside = (file) => !file.startsWith(`${root}/`);
+        expect([...writes, ...deletions].filter(outside)).toEqual([]);
+    });
 
     test('CW-36: the notice names what a font opens without', () => {
         expect(describeUnread({ files: [], missing: [] })).toBeNull();
