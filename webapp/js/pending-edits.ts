@@ -1,10 +1,11 @@
 // Edits the font doesn’t hold yet: text still in a focused field, feature
 // code and tabs waiting for their debounce, live kerning, arrow-key nudges.
 // Everything that saves, exports, replaces or closes a font commits them
-// here first.
+// here first. A main window has its linked windows commit theirs, too.
 
 import { showUnsavedChangesDialog } from './ui/confirm-dialog';
 import { showNotice } from './font-windows/dialogs';
+import { reachableLinkedWindows } from './linked-windows';
 
 /**
  * How a save ended. `cancelled`: the user stopped it. After anything but
@@ -104,8 +105,38 @@ function commitActiveField(): boolean {
 const canvas = () =>
     window.glyphCanvas as unknown as PendingEditsCanvas | undefined;
 
-/** Commit every pending edit to the font; resolves once the font has them. */
+/** How long a linked window may take to commit its edits and hand them over. */
+const HAND_OVER_TIMEOUT_MS = 10000;
+
+/**
+ * Commit every pending edit to the font, those in linked windows included;
+ * resolves once the font has them. Throws when a linked window’s are missing.
+ */
 export async function flushPendingEdits(): Promise<void> {
+    await flushOwnPendingEdits();
+    const linked = reachableLinkedWindows();
+    if (linked.length) await Promise.all(linked.map(takePendingEditsOf));
+}
+
+async function takePendingEditsOf(linked: Window): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const isReceived = await Promise.race([
+        linked.saveButton?.handPendingEditsToMain(window) ?? true,
+        new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), HAND_OVER_TIMEOUT_MS);
+        })
+    ]);
+    clearTimeout(timer);
+    // A window that closed meanwhile sent what it had, and sends no more.
+    if (!isReceived && !linked.closed) {
+        throw new Error(
+            'a linked window’s latest edits didn’t arrive. Try again, or close that window first.'
+        );
+    }
+}
+
+/** Commit the pending edits of this window alone. */
+async function flushOwnPendingEdits(): Promise<void> {
     if (commitActiveField()) {
         // Some fields write to the model a few promise turns later.
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -126,7 +157,7 @@ export async function flushPendingEdits(): Promise<void> {
  * main window, has them. False when main didn’t get them in time.
  */
 export async function handPendingEditsToMain(main: Window): Promise<boolean> {
-    await flushPendingEdits();
+    await flushOwnPendingEdits();
     // Without a WindowSync this window has no document yet, so no edits.
     return (
         (await window.windowSync?.waitUntilMainHasAllSent(main.windowSync)) ??
@@ -135,10 +166,35 @@ export async function handPendingEditsToMain(main: Window): Promise<boolean> {
 }
 
 /**
- * Commit pending edits without waiting, for a window about to close.
- * Returns true when some are still being written: the font isn’t clean then.
+ * Commit pending edits without waiting, for a window about to close; in a
+ * main window, those of its linked windows, too. Returns true when some are
+ * still being written or on their way from there: the font isn’t clean then.
  */
 export function commitPendingEditsNow(): boolean {
+    const isOwnWriting = commitOwnPendingEditsNow();
+    const isLinkedWriting = reachableLinkedWindows().map(commitEditsOf);
+    return isOwnWriting || isLinkedWriting.includes(true);
+}
+
+/** Commit a linked window’s pending edits; true when there were any. */
+function commitEditsOf(linked: Window): boolean {
+    const version = () =>
+        linked.fontManager?.currentFont?.documentState.changeVersion;
+    try {
+        const before = version();
+        const isWriting = linked.saveButton?.commitPendingEdits() === true;
+        return isWriting || version() !== before;
+    } catch (error) {
+        console.error(
+            '[PendingEdits]',
+            'Could not commit a linked window’s edits:',
+            error
+        );
+        return !linked.closed;
+    }
+}
+
+function commitOwnPendingEditsNow(): boolean {
     commitActiveField();
     window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
     // Writes feature code too, so it follows the code typed before it.
@@ -165,7 +221,14 @@ export function commitPendingEditsNow(): boolean {
  * true only when nothing would be lost, or the user chose to lose it.
  */
 export async function mayReplaceCurrentFont(): Promise<boolean> {
-    await flushPendingEdits();
+    try {
+        await flushPendingEdits();
+    } catch (error) {
+        showNotice(
+            `Couldn’t close the font: ${error instanceof Error ? error.message : String(error)}`
+        );
+        return false;
+    }
     const manager = window.fontManager;
     const font = manager?.currentFont;
     if (!font || !manager.hasUnsyncedChanges?.(font)) return true;

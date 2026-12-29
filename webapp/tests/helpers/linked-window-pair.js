@@ -23,6 +23,9 @@ function makeWindowPair({
         { windowId: 'linked', onLocalUpdate: (send) => (sendUpdate = send) },
         channel
     );
+    // The two share one `window.windowRole` here. Knowing a peer, the linked
+    // one sends its edits even while that says “main”.
+    linked._peers.add('main');
     return {
         main,
         linked,

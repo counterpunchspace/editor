@@ -46,6 +46,8 @@ declare global {
             events: () => Array<Record<string, unknown>>;
         };
         windowSync: WindowSync | undefined;
+        /** A main window’s linked windows (linked-windows.ts). */
+        linkedEditorWindows: Set<Window> | undefined;
         windowRole: WindowRoleManager | undefined;
         /** Links the launcher and font windows (font-windows/window-registry.ts). */
         counterpunchWindows: CounterpunchWindowApi | undefined;

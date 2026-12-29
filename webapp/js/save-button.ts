@@ -14,6 +14,7 @@ import {
     savesInPlace
 } from './font-windows/font-formats';
 import { showNotice } from './font-windows/dialogs';
+import { reachableMainWindow } from './linked-windows';
 import {
     commitPendingEditsNow,
     flushPendingEdits,
@@ -102,35 +103,14 @@ class SaveButton {
         );
     }
 
-    /**
-     * The main window of this linked window's font, while it can be reached.
-     * Linked windows are opened from it with window.open, so they share its
-     * objects and can call into it directly.
-     */
-    private reachableMainWindow(): Window | null {
-        if (!window.windowRole?.isLinkedWindow?.()) return null;
-        const path = window.fontManager?.currentFont?.path;
-        let candidate: Window | null = window.opener;
-        // A linked window may have been opened from another linked window.
-        for (let hops = 0; candidate && hops < 8; hops += 1) {
-            try {
-                if (
-                    candidate.windowRole?.isMainWindow?.() &&
-                    candidate.fontManager?.currentFont?.path === path
-                ) {
-                    return candidate;
-                }
-                candidate = candidate.opener;
-            } catch {
-                return null;
-            }
-        }
-        return null;
-    }
-
     /** For another window: commit what this one hasn’t yet (pending-edits.ts). */
     commitPendingEdits(): boolean {
         return commitPendingEditsNow();
+    }
+
+    /** For the main window: as above, and wait until `main` has the edits. */
+    handPendingEditsToMain(main: Window): Promise<boolean> {
+        return handPendingEditsToMain(main);
     }
 
     /**
@@ -143,11 +123,18 @@ class SaveButton {
         }
 
         // Before the font counts as changed or not.
-        await flushPendingEdits();
+        try {
+            await flushPendingEdits();
+        } catch (error) {
+            showNotice(
+                `Couldn’t save: ${error instanceof Error ? error.message : String(error)}`
+            );
+            return 'failed';
+        }
 
         // A linked window shows its main window's font. The main window holds
         // the file, its folder layout and the access to it, so it saves.
-        const main = this.reachableMainWindow();
+        const main = reachableMainWindow();
         if (main?.saveButton) {
             // The main window shows its own busy cursor; so does this one.
             const own = window.fontManager?.currentFont?.documentState;

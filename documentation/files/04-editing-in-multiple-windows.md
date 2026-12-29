@@ -10,6 +10,7 @@ Choose **Window → Open In New Window** to open another window on the same live
 - **One live session**: All windows share the exact same font and undo history. An edit in a linked window is a real edit — it appears immediately in Main and every other linked window.
 - **Independent layouts**: Each window remembers its own pan, zoom, panel sizes, Overview mode (Normal or Matrix), active filter, and Docs panel state. Theme, snapping, and Python script buffers stay global across windows.
 - **Keep Main open**: Linked windows run through Main’s session (including cloud sync for cloud fonts). Closing Main closes its linked windows too.
+- **Save from any window**: Save always writes the font as it is in all its windows, including text you are still typing in one of them. Closing Main asks first if a linked window holds something that isn’t saved.
 
 ## Working with several different fonts
 
