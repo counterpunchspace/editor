@@ -117,6 +117,8 @@ Full-document transport is reserved for bootstrap from external sources only, su
 
 **Edit fields.** A field in Font info or in the property panel commits only text the user edited, and writes it to the station, instance, axis, glyph or drawing it showed when the edit began. A collaborator can change, move or delete that record while the field has focus, and the user can switch glyphs while the commit waits. Leaving an untouched field writes nothing, and an edit whose record or font is gone is dropped. Localized names merge per language.
 
+**Canvas edits.** The canvas edits a working copy of the drawing (`OutlineEditor.drawingData`) and writes it back whole. A remote edit is in the model before the queued refresh shows it on the canvas. Everything that starts an edit on the canvas therefore calls `OutlineEditor.beginCanvasEdit()` first, before it reads the selection or an index: it reloads a copy that is behind and points the selection at the same items again. `canvas-edit-start-guard.test.js` fails when a new edit start leaves it out.
+
 ### Cloud sync vs. local window sync
 
 Font data is a **document set**: `font-core`, `font-deps`, and one Y.Doc per
