@@ -13395,7 +13395,8 @@ describe('OutlineEditor structural outline compile scheduling', () => {
                 window.autoCompileManager.checkAndSchedule
             ).not.toHaveBeenCalled();
             expect(env.currentFont.markDirty).toHaveBeenCalledWith(
-                'keyboard-outline'
+                'keyboard-outline',
+                { change: ['A', 'A'] }
             );
             expect(env.currentFont.syncJsonFromModel).not.toHaveBeenCalled();
         } finally {
@@ -21627,7 +21628,8 @@ describe('OutlineEditor exact selected layers', () => {
             expect(recreatedDrawing.id).toBe('brace-layer');
             expect(recreatedDrawing.width).toBe(889);
             expect(currentFont.markDirty).toHaveBeenCalledWith(
-                'drawing-reinterpolate'
+                'drawing-reinterpolate',
+                { change: ['A'] }
             );
         } finally {
             window.currentFontModel = originalFontModel;
@@ -21641,6 +21643,7 @@ describe('OutlineEditor exact selected layers', () => {
         const font = makeComponentFont();
         const currentFont = {
             fontModel: font,
+            requestRecompileWithoutDataChange: jest.fn(),
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn()
         };

@@ -3323,7 +3323,12 @@ describe('bridge Yjs worker callback', () => {
 
         expect(markDirty).toHaveBeenCalledWith(undefined, {
             requestEditingCompile: false,
-            keepPendingCompile: true
+            keepPendingCompile: true,
+            change: [
+                expect.objectContaining({
+                    path: 'glyphs.A:layers.layer-1:width'
+                })
+            ]
         });
         expect(requestRecompileWithoutDataChange).not.toHaveBeenCalled();
         expect(updateDirtyIndicator).toHaveBeenCalledTimes(1);

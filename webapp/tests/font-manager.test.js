@@ -543,7 +543,7 @@ describe('FontManager saveDrawingData', () => {
         ).not.toHaveBeenCalled();
         expect(fontManager.currentFont.markDirty).toHaveBeenCalledWith(
             'mouse-drag-outline',
-            { requestEditingCompile: false }
+            { requestEditingCompile: false, change: ['a'] }
         );
         expect(fontManager.lastChangeSource).toBeNull();
         expect(fontManager.lastEditType).toBeNull();
@@ -574,7 +574,7 @@ describe('FontManager saveDrawingData', () => {
         ).not.toHaveBeenCalled();
         expect(fontManager.currentFont.markDirty).toHaveBeenCalledWith(
             'mouse-drag-anchor',
-            { requestEditingCompile: false }
+            { requestEditingCompile: false, change: ['a'] }
         );
         expect(fontManager.lastChangeSource).toBeNull();
         expect(fontManager.lastEditType).toBeNull();

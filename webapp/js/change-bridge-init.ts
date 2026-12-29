@@ -15,7 +15,6 @@ import { BrokenDocumentError, onDocumentBroken } from './yjs-update-integrity';
 import {
     CATCH_UP_COMPILE_SOURCE,
     FONT_DEPS_ENTRY_PATH,
-    EXTERNAL_SOURCE_RELOAD_SOURCE,
     PatchSyncEngine,
     type CommittedChangeOrigin,
     type CommittedUiBatch
@@ -3607,21 +3606,24 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     // Wire dirty marking: when PatchSyncEngine records a change, also mark
     // the font as unsaved. The committed-change funnel owns editing compile
     // requests so every request carries packet-explicit context.
-    bridge.onDirty(() => {
+    bridge.onDirty((entries) => {
         const fontManager = window.fontManager;
         if (fontManager?.currentFont) {
             // A compile already in flight must still rerun on the new data.
             fontManager.currentFont.markDirty(undefined, {
                 requestEditingCompile: false,
-                keepPendingCompile: true
+                keepPendingCompile: true,
+                change: entries
             });
             void fontManager.updateDirtyIndicator();
             window.saveButton?.updateButtonState?.();
         }
     });
     // Collect what each commit changed, so that saving a folder source
-    // (.ufo, .glyphspackage) rewrites only those files. Glyphs reloaded from
-    // their files already match them.
+    // (.ufo, .glyphspackage) rewrites only those files. `onDirty` names an
+    // edit’s changes too; this one also hears of commits that are no edit. A
+    // reload takes its own entries back (`reloadGlyphs`, `matchSource`); its
+    // undo carries the same source and must be saved.
     bridge.onCommittedChange((entries, context) => {
         if (
             context.uiBatch?.sharedEntries &&
@@ -3631,12 +3633,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             return;
         }
         const { currentFont } = window.fontManager ?? {};
-        currentFont?.documentState.changes.recordEntries(
-            entries.filter(
-                (entry) =>
-                    entry.compileChangeSource !== EXTERNAL_SOURCE_RELOAD_SOURCE
-            )
-        );
+        currentFont?.documentState.changes.recordEntries(entries);
     });
     // Rules made on the canvas, kerning groups and others write feature code.
     bridge.onCommittedChange((entries) => {

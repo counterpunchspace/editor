@@ -95,6 +95,7 @@ import {
     folderWritePhase,
     FOLDER_WRITE_PHASES
 } from './folder-source';
+import type { ChangeLogEntry } from './change-log';
 import { FontDocumentState, type SaveTicket } from './font-document-state';
 import { compilationPlan, type CompileEditStamp } from './edit-intent';
 import { jsonToYDoc, fromYDrawing, getYPath } from './change-bridge-ydoc';
@@ -971,13 +972,15 @@ export class OpenedFont {
             requestEditingCompile?: boolean;
             keepPendingCompile?: boolean;
             compileContext?: EditingCompileContext | null;
+            /** What changed, see `FontDocumentState.noteChange`. */
+            change?: ChangeLogEntry[] | string[];
         }
     ): void {
         const requestEditingCompile = options?.requestEditingCompile !== false;
         this.needsRecompile =
             requestEditingCompile ||
             (options?.keepPendingCompile === true && this.needsRecompile);
-        this.documentState.noteChange();
+        this.documentState.noteChange(options?.change);
         if (requestEditingCompile) {
             this.compileRequestVersion++;
             (window as any).fontManager?.recordEditingCompileRequestContext?.(
@@ -1079,6 +1082,8 @@ export class OpenedFont {
     save(options?: {
         stripOwned?: (fontJson: unknown) => unknown;
         exclusive?: boolean;
+        /** Write the whole font: `path` was just set to a new place. */
+        isFull?: boolean;
     }): Promise<void> {
         if (isSandboxWriteGuardActive()) {
             return Promise.reject(
@@ -1090,6 +1095,7 @@ export class OpenedFont {
     }
     private async saveToSource(options?: {
         stripOwned?: (fontJson: unknown) => unknown;
+        isFull?: boolean;
     }): Promise<void> {
         if (window.fontManager?.currentFont === this) await flushPendingEdits();
         const folderFormat = folderSourceFormatForPath(this.path);
@@ -1098,7 +1104,7 @@ export class OpenedFont {
                 await this.saveFolderSource(folderFormat, ticket, options);
             else await this.saveSingleFileSource(ticket);
             return true;
-        });
+        }, options);
     }
     /** The compile worker's font was read for this save: is it still this one? */
     private assertStillCurrent(): void {
@@ -3321,8 +3327,9 @@ class FontManager {
             if (bytes) state.record(path, bytes);
             else state.forget(path);
         }
-        font.documentState.changes.requireFullSave();
+        font.documentState.noteChange();
         state.unread = onDisk.unread;
+        await this.updateDirtyIndicator();
     }
     /**
      * Update the glyphs whose files changed, from those files alone. Returns
@@ -3454,6 +3461,7 @@ class FontManager {
         const locallyEdited = glyphs
             .map((glyph) => glyph.name)
             .filter((name) => documentState.changes.isGlyphDirty(name));
+        let kept: string[] = [];
         if (locallyEdited.length > 0) {
             const takeDisk = await showProceedDialog(
                 'Glyphs changed on disk',
@@ -3467,31 +3475,27 @@ class FontManager {
             if (isSupersededSession()) return true;
             // Keeping the local glyphs: the next save writes them over their
             // files. The other glyphs still follow the disk.
-            if (!takeDisk)
-                glyphs = glyphs.filter(
-                    (glyph) => !locallyEdited.includes(glyph.name)
-                );
-            if (glyphs.length === 0) {
-                for (const { path, bytes } of changed)
-                    state.record(path, bytes);
-                return true;
+            if (!takeDisk) {
+                kept = locallyEdited;
+                glyphs = glyphs.filter((glyph) => !kept.includes(glyph.name));
             }
         }
         await this.ensureLocalGlyphsHydrated(glyphs.map((g) => g.name));
         if (isSupersededSession()) return true;
         const isReloaded =
-            documentState.changeVersion === changeVersion &&
-            !this.isEditInProgress() &&
-            documentState.reloadGlyphs(
-                glyphs.map((glyph) => glyph.name),
-                () =>
-                    bridge.applyExternalGlyphReload(
-                        canonicalizeImportedGlyphs(
-                            glyphs,
-                            stations
-                        ) as unknown as Array<Record<string, unknown>>
-                    ).status !== 'stale'
-            );
+            glyphs.length === 0 ||
+            (documentState.changeVersion === changeVersion &&
+                !this.isEditInProgress() &&
+                documentState.reloadGlyphs(
+                    glyphs.map((glyph) => glyph.name),
+                    () =>
+                        bridge.applyExternalGlyphReload(
+                            canonicalizeImportedGlyphs(
+                                glyphs,
+                                stations
+                            ) as unknown as Array<Record<string, unknown>>
+                        ).status !== 'stale'
+                ));
         if (!isReloaded) {
             this.retryExternalSourceChanges(
                 changed.map(({ path }) => joinSourcePath(sourceRoot, path)),
@@ -3499,6 +3503,7 @@ class FontManager {
             );
             return true;
         }
+        if (kept.length > 0) documentState.noteChange(kept);
         for (const { path, bytes } of changed) state.record(path, bytes);
         await this.updateDirtyIndicator();
         if (isSupersededSession()) return true;
@@ -8155,11 +8160,12 @@ class FontManager {
         if (isInteractiveEdit || suppressCompile) {
             this.clearEditingCompileContext();
             this.currentFont!.markDirty(changeSource, {
-                requestEditingCompile: false
+                requestEditingCompile: false,
+                change: [glyphName]
             });
         } else {
             this.setEditingCompileContext(changeSource, null);
-            this.currentFont!.markDirty(changeSource);
+            this.currentFont!.markDirty(changeSource, { change: [glyphName] });
         }
         if (!options?.skipDirtyIndicator) {
             await this.updateDirtyIndicator();

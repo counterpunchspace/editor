@@ -268,6 +268,8 @@ afterEach(async () => {
     document.body.innerHTML = '';
 });
 
+const unsaved = () => fontManager.hasUnsyncedChanges(fontManager.currentFont);
+
 // ── Readers ────────────────────────────────────────────────────
 
 /** Does the browser ask before this window is closed? */
@@ -709,18 +711,15 @@ describe('a local font: changes that skip markDirty', () => {
         test.each(edits)('%s changes a font value', async (_by, run) => {
             await run(() => (model().note = 'changed'));
             expect(version()).toBeGreaterThan(0);
-            expect(tracked()).toEqual(NOTHING);
             // Nothing is named, so the save covers everything.
-            expect(
-                fontManager.currentFont.documentState.changes.summary(true)
-            ).toEqual(EVERYTHING);
+            expect(tracked()).toEqual(EVERYTHING);
             expect(await readers()).toEqual(UNSAVED);
         });
 
         test.each(edits)('%s changes a width', async (_by, run) => {
             await run(() => (drawing('a').width = 444));
             expect(version()).toBeGreaterThan(0);
-            expect(tracked()).toEqual(NOTHING);
+            expect(tracked()).toEqual(EVERYTHING);
             expect(await readers()).toEqual(UNSAVED);
             expect(await window.saveButton.handleSave()).toBe('saved');
             expect(storedGlyph(store.json(), 'a').layers[0].width).toBe(444);
@@ -915,6 +914,98 @@ describe('the font itself changes', () => {
             expect(tracked()).toEqual(NOTHING);
             expect(await readers()).toEqual(CLEAN);
         }, 60000);
+
+        const widthOnDisk = (glyphName) =>
+            Number(
+                textOf(`${root}/glyphs/${glyphName}_.glif`).match(
+                    /<advance width="([^"]*)"/
+                )[1]
+            );
+
+        test('and replaces the only edited glyph, with tab looks noted', async () => {
+            canvas.editorTabs.loadFromFont(undefined, {
+                fallbackText: 'abc',
+                applyToCanvas: false
+            });
+            canvas.editorTabs.flushToFont({ force: true });
+            expect(unsaved()).toBe(false);
+            jest.spyOn(confirmDialog, 'showProceedDialog').mockResolvedValue(
+                true
+            );
+            drawing('B').width = 500;
+            await changeWidthOnDisk('B', 888);
+            expect(unsaved()).toBe(false);
+        }, 60000);
+
+        test('undone, the font stays unsaved when another glyph is taken from disk', async () => {
+            const before = drawing('A').width;
+            await changeWidthOnDisk('A', 777);
+            engine().undo();
+            expect(drawing('A').width).toBe(before);
+            expect(unsaved()).toBe(true);
+            jest.spyOn(confirmDialog, 'showProceedDialog').mockResolvedValue(
+                true
+            );
+            drawing('B').width = 500;
+            await changeWidthOnDisk('B', 888);
+            expect(drawing('A').width).toBe(before);
+            expect(widthOnDisk('A')).toBe(777);
+            // The font’s A differs from the file’s A.
+            expect(unsaved()).toBe(true);
+        }, 60000);
+
+        test('undone, the next save writes the glyph back', async () => {
+            const before = drawing('A').width;
+            drawing('B').width = 500;
+            await changeWidthOnDisk('A', 777);
+            engine().undo();
+            expect(drawing('A').width).toBe(before);
+            await fontManager.currentFont.save();
+            expect(widthOnDisk('B')).toBe(500);
+            expect({
+                unsaved: unsaved(),
+                onDisk: widthOnDisk('A')
+            }).toEqual({ unsaved: false, onDisk: before });
+        }, 60000);
+
+        test('after a failed Save As: the font follows the file', async () => {
+            const target = storage('memory');
+            target.failure = new Error('disk full');
+            await expect(
+                saveCurrentFontAs(target.plugin, '/Copy.ufo', { exists: false })
+            ).rejects.toThrow('disk full');
+            expect(unsaved()).toBe(false);
+            const dialog = jest.spyOn(confirmDialog, 'showProceedDialog');
+            await changeWidthOnDisk('A', 777);
+            expect(dialog).not.toHaveBeenCalled();
+            expect(unsaved()).toBe(false);
+        }, 60000);
+
+        test('and the user keeps their glyph: unsaved until it is saved', async () => {
+            jest.spyOn(confirmDialog, 'showProceedDialog').mockResolvedValue(
+                false
+            );
+            drawing('A').width = 500;
+            // As an undone edit does: named, but the font reads as saved.
+            fontManager.currentFont.documentState.matchSource();
+            fontManager.currentFont.documentState.changes.recordGlyphs(['A']);
+            const file = `${root}/glyphs/A_.glif`;
+            store.files.set(
+                file,
+                bytesOf(
+                    textOf(file).replace(
+                        /<advance width="[^"]*"/,
+                        '<advance width="777"'
+                    )
+                )
+            );
+            await fontManager.handleExternalSourceChanges([file]);
+            expect(drawing('A').width).toBe(500);
+            expect(await readers()).toEqual(UNSAVED);
+            await fontManager.currentFont.save();
+            expect(widthOnDisk('A')).toBe(500);
+            expect(await readers()).toEqual(CLEAN);
+        }, 60000);
     });
 
     test('a new font is clean until its first edit, which Save As saves', async () => {
@@ -1009,7 +1100,9 @@ describe('a linked window', () => {
         mainEngine.setFontJson(mainFont.babelfontData);
         mainEngine.applyDocumentSetState(engine().encodeDocumentSet());
         mainFont.babelfontData = mainEngine.getDocView();
-        mainEngine.onDirty(() => mainFont.markDirty());
+        mainEngine.onDirty((change) =>
+            mainFont.markDirty(undefined, { change })
+        );
         delivering = true;
         engine().onLocalUpdate((update, message, _entries, documentId) => {
             if (!delivering) return;
@@ -1254,6 +1347,25 @@ describe('a cloud font', () => {
         expect(await window.saveButton.handleSave()).toBe('saved');
         expect([...store.files.keys()]).toEqual(['/user/Routes.babelfont']);
         expect(await readers()).toEqual(CLEAN);
+    });
+
+    test('a font saved to a file while its asset is deleted is saved', async () => {
+        const get = pluginRegistry.get.bind(pluginRegistry);
+        jest.spyOn(pluginRegistry, 'get').mockImplementation((id) =>
+            id === 'memory' ? store.plugin : get(id)
+        );
+        const held = store.hold();
+        const saving = saveCurrentFontAs(store.plugin, '/Copy.babelfont', {
+            exists: false
+        });
+        await until(() => store.writes > 0);
+        plugin.handleDeletedAsset(ASSET);
+        expect(fontManager.currentFont.path).toBe('/user/Routes.babelfont');
+        held.release();
+        await saving;
+        expect(fontManager.currentFont.path).toBe('/Copy.babelfont');
+        expect(store.json('/Copy.babelfont').glyphs).toHaveLength(3);
+        expect(unsaved()).toBe(false);
     });
 });
 

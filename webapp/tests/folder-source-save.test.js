@@ -146,10 +146,9 @@ function drawingWidthEntry(glyphName, drawingId) {
 function editWidth(font, glyphName, delta) {
     const glyph = font.babelfontData.glyphs.find((g) => g.name === glyphName);
     glyph.layers[0].width += delta;
-    font.documentState.changes.recordEntries([
-        drawingWidthEntry(glyphName, glyph.layers[0].id)
-    ]);
-    font.markDirty();
+    font.markDirty(undefined, {
+        change: [drawingWidthEntry(glyphName, glyph.layers[0].id)]
+    });
     return glyph.layers[0].width;
 }
 
@@ -227,10 +226,9 @@ describe('saving folder sources file by file', () => {
         font.fontModel = require('../js/babelfont-model').Font.fromData(
             font.babelfontData
         );
-        font.documentState.changes.recordEntries([
+        font.documentState.noteChange([
             { path: 'glyphs.A:', op: 'remove', glyphRenames: [] }
         ]);
-        font.documentState.noteChange();
         await font.save();
         expect(deletions).toEqual([`${root}/glyphs/A_.glyph`]);
         expect(files.has(`${root}/glyphs/A_.glyph`)).toBe(false);
@@ -877,10 +875,9 @@ describe('Glyphs 4 packages', () => {
         font.fontModel = require('../js/babelfont-model').Font.fromData(
             font.babelfontData
         );
-        font.documentState.changes.recordEntries([
+        font.documentState.noteChange([
             { path: 'features', op: 'set', glyphRenames: [] }
         ]);
-        font.documentState.noteChange();
         await font.save();
 
         expect(deletions).toHaveLength(1);
@@ -994,14 +991,13 @@ describe('designspace projects', () => {
                 l.master.master === bold
         );
         drawing.width += 10;
-        font.documentState.changes.recordEntries([
+        font.documentState.noteChange([
             {
                 path: `glyphs.A:layers.${drawing.id}:width`,
                 op: 'set',
                 glyphRenames: []
             }
         ]);
-        font.documentState.noteChange();
         await font.save();
         expect(writes).toEqual([
             `${ROOT}/YanoneKaffeesatz-Bold.ufo/glyphs/A_.glif`

@@ -1821,7 +1821,7 @@ export class PatchSyncEngine {
         reverseDependents: Map<string, string[]>;
     } | null = null;
     /** Callback to trigger dirty marking on the font manager side */
-    private _onDirty: (() => void) | null = null;
+    private _onDirty: ((entries: ChangeLogEntry[]) => void) | null = null;
     /** Callback after _syncJsonFromYDoc (undo/redo/remote) for external resync */
     private _onAfterSync:
         | ((options?: {
@@ -2786,7 +2786,8 @@ export class PatchSyncEngine {
             for (const key of touchedKeys)
                 this._syncTopLevelFontKeyFromYDoc(key);
             this._emitAfterSync();
-            this._onDirty?.();
+            // Only a cloud font has room layouts, and it saves no file.
+            this._onDirty?.([]);
         }
         return written;
     }
@@ -2890,7 +2891,8 @@ export class PatchSyncEngine {
                     this.materializeResidentCatalogGlyph(documentId);
             }
             this._emitAfterSync();
-            this._onDirty?.();
+            // Only a cloud font has room layouts, and it saves no file.
+            this._onDirty?.([]);
         }
         for (const [listener, { rowIds, names }] of lost)
             listener?.([...rowIds], [...names]);
@@ -11872,8 +11874,11 @@ export class PatchSyncEngine {
     offCommittedChange(cb: CommittedChangeListener): void {
         this._committedChangeListeners.delete(cb);
     }
-    /** Register a callback to mark the font as dirty. */
-    onDirty(cb: () => void): void {
+    /**
+     * Register a callback to mark the font as dirty. It gets what the commit
+     * changed, or an empty list when that is unknown.
+     */
+    onDirty(cb: (entries: ChangeLogEntry[]) => void): void {
         this._onDirty = cb;
     }
     /** Register a callback for after _syncJsonFromYDoc (undo/redo/remote). */
@@ -14805,7 +14810,7 @@ export class PatchSyncEngine {
                         ? { drawingScoped: true, syncedEntries }
                         : { syncedEntries }
                 );
-                this._onDirty?.();
+                this._onDirty?.(syncedEntries);
                 if (!this._isApplyingRemote) {
                     const sentGlyphIds = this._glyphIdsFromDocumentIds(
                         localUpdateBaselines
@@ -15538,7 +15543,8 @@ export class PatchSyncEngine {
                                             `${CORE_CODEPOINT_INDEX_KEY}.`
                                         )))))
                 );
-            if (!isPassiveMetadataUpdate) this._onDirty?.();
+            if (!isPassiveMetadataUpdate)
+                this._onDirty?.(effectiveRemoteEntries ?? []);
             if (replayEntriesToAppend) {
                 this._appendChangeLogEntries(replayEntriesToAppend);
                 this._lastLocalUpdateLogIndex = this._changeLog.length;
@@ -18131,7 +18137,7 @@ export class PatchSyncEngine {
                 { silent: true }
             );
             this._onAfterSync?.({ syncedEntries: changeLogEntries });
-            this._onDirty?.();
+            this._onDirty?.(changeLogEntries);
             if (
                 this._lastLocalUpdateLogIndex ===
                 localUpdateLogIndexBeforeCommit
@@ -20291,7 +20297,7 @@ export class PatchSyncEngine {
                 (op) => op.compileChangeSource === 'editor-tabs-passive'
             );
         if (!isPassiveMetadataCommit) {
-            this._onDirty?.();
+            this._onDirty?.(changeLogEntries);
         }
         if (this._liveBurstDrawings.size > 0 && !this._isApplyingRemote) {
             this._finalizeLiveBursts(

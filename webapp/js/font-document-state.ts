@@ -2,6 +2,7 @@
 // always derived from two versions, never stored, so no writer can call an
 // edited font saved.
 
+import type { ChangeLogEntry } from './change-log';
 import { FolderSaveTracker } from './folder-source';
 
 /** What one save holds. Edits made after it was taken belong to the next. */
@@ -18,7 +19,11 @@ export class FontDocumentState {
     private version = 0;
     /** The version the source holds; null while no source holds the font. */
     private savedVersion: number | null = 0;
-    private readonly openTickets = new Set<SaveTicket>();
+    /**
+     * The running saves. Each with what a reload replaced since: the font has
+     * it from the source as it was, and the save writes over that.
+     */
+    private readonly openTickets = new Map<SaveTicket, FolderSaveTracker>();
     /** What changed since the last save, so that saving writes only that. */
     readonly changes = new FolderSaveTracker();
 
@@ -38,33 +43,53 @@ export class FontDocumentState {
         return !this.isCloudBacked() && this.version !== this.savedVersion;
     }
 
-    noteChange(): void {
+    /**
+     * The font changed, and `change` says where: the engine’s entries, or the
+     * names of the glyphs. If that is unknown (nothing or an empty list), the
+     * next save writes everything, and until then only a reload of the whole
+     * font makes it saved.
+     */
+    noteChange(change: ChangeLogEntry[] | string[] = []): void {
         this.version++;
+        const [first] = change;
+        if (first === undefined) this.changes.requireFullSave();
+        else if (typeof first === 'string')
+            this.changes.recordGlyphs(change as string[]);
+        else this.changes.recordEntries(change as ChangeLogEntry[]);
     }
 
     /**
      * Run a save of the font as it is now. The ticket’s version counts as
      * saved once `save` resolves true; otherwise its changes are given back.
+     * `isFull`: the target holds nothing of the font yet.
      */
     async runSave(
-        save: (ticket: SaveTicket) => Promise<boolean>
+        save: (ticket: SaveTicket) => Promise<boolean>,
+        options?: { isFull?: boolean }
     ): Promise<void> {
+        const taken = this.changes.take();
         const ticket: SaveTicket = {
             version: this.version,
             wasUnsaved: this.isUnsaved,
-            changes: this.changes.take()
+            changes: taken.copy()
         };
-        // Nothing of the font is in a source yet.
-        if (this.savedVersion === null) ticket.changes.requireFullSave();
-        this.openTickets.add(ticket);
+        // Asked of this save only: if it fails, the font’s own source still
+        // lacks no more than `taken`.
+        if (options?.isFull || this.savedVersion === null)
+            ticket.changes.requireFullSave();
+        const reloaded = new FolderSaveTracker();
+        this.openTickets.set(ticket, reloaded);
         let saved = false;
         try {
             saved = await save(ticket);
         } finally {
-            // Void once `loseSource` ran: what was written is not the font’s.
-            if (this.openTickets.delete(ticket)) {
-                if (saved) this.savedVersion = ticket.version;
-                else this.changes.restore(ticket.changes);
+            this.openTickets.delete(ticket);
+            if (saved) this.savedVersion = ticket.version;
+            else this.changes.restore(taken);
+            // Even a failed save may have written over what was reloaded.
+            if (!reloaded.isEmpty) {
+                if (!saved) this.version++;
+                if (this.isUnsaved) this.changes.restore(reloaded);
             }
         }
     }
@@ -73,11 +98,16 @@ export class FontDocumentState {
     matchSource(): void {
         this.changes.reset();
         this.savedVersion = this.version;
+        for (const reloaded of this.openTickets.values())
+            reloaded.requireFullSave();
     }
 
-    /** The source is gone: the font is unsaved until a save, edited or not. */
+    /**
+     * The source is gone: the font is unsaved until a save, edited or not. A
+     * save that is running writes elsewhere (Save As), so it counts: a cloud
+     * font, the only one that can lose its source, is never saved in place.
+     */
     loseSource(): void {
-        this.openTickets.clear();
         this.savedVersion = null;
     }
 
@@ -88,15 +118,30 @@ export class FontDocumentState {
      */
     reloadGlyphs(names: string[], reload: () => boolean): boolean {
         const wasSaved = this.version === this.savedVersion;
-        // With nothing recorded the change could be anywhere (see `plan`), and
-        // what a running save took may still come back.
-        const isEveryChangeKnown =
-            this.savedVersion !== null &&
-            this.openTickets.size === 0 &&
-            names.some((name) => this.changes.isGlyphDirty(name));
-        if (!reload()) return false;
+        // What a running save took isn’t in its file yet, and may come back.
+        const isEveryChangeHere =
+            this.savedVersion !== null && this.openTickets.size === 0;
+        // The reload’s own entries name the glyphs that now match their files.
+        const before = this.changes.take();
+        let isReloaded = false;
+        let others: string[] = [];
+        try {
+            isReloaded = reload();
+        } finally {
+            const during = this.changes.take();
+            this.changes.restore(before);
+            if (!isReloaded) this.changes.restore(during);
+            else others = during.glyphsBeside(names);
+        }
+        if (!isReloaded) return false;
         for (const name of names) this.changes.markGlyphClean(name);
-        if (wasSaved || (isEveryChangeKnown && this.changes.isEmpty))
+        this.changes.recordGlyphs(others);
+        for (const reloaded of this.openTickets.values())
+            reloaded.recordGlyphs(names);
+        if (
+            others.length === 0 &&
+            (wasSaved || (isEveryChangeHere && this.changes.isEmpty))
+        )
             this.savedVersion = this.version;
         return true;
     }

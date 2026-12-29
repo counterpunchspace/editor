@@ -900,9 +900,8 @@ async function saveCurrentFontAsFolderSource(
     currentFont.directoryHandle = diskDirectoryHandleOf(plugin);
     currentFont.folderSource = existing;
     currentFont.sourceFileHash = undefined;
-    currentFont.documentState.changes.requireFullSave();
     try {
-        await currentFont.save({ stripOwned, exclusive: true });
+        await currentFont.save({ stripOwned, exclusive: true, isFull: true });
     } catch (error) {
         Object.assign(currentFont, previous);
         throw error;

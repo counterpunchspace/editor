@@ -711,6 +711,8 @@ export class FolderSaveTracker {
     private fontLevel = false;
     private kerningGroups = false;
     private full = false;
+    /** Tab looks go along with the next save, but are no edit. */
+    private tabsNoted = false;
 
     recordEntries(entries: ChangeLogEntry[]): void {
         for (const entry of entries) {
@@ -723,6 +725,10 @@ export class FolderSaveTracker {
     }
 
     private recordEntry(entry: ChangeLogEntry): void {
+        if (entry.compileChangeSource === 'editor-tabs-passive') {
+            this.tabsNoted = true;
+            return;
+        }
         for (const rename of entry.glyphRenames || []) {
             this.glyphs.add(rename.oldName);
             this.glyphs.add(rename.newName);
@@ -776,7 +782,15 @@ export class FolderSaveTracker {
         this.fontLevel = true;
     }
 
-    /** Make the next save write the whole source, e.g. into a new folder. */
+    /** Record these glyphs as different from their files. */
+    recordGlyphs(glyphNames: Iterable<string>): void {
+        for (const name of glyphNames) this.glyphs.add(name);
+    }
+
+    /**
+     * Make the next save write the whole source, e.g. into a new folder or
+     * because nobody can say what changed.
+     */
     requireFullSave(): void {
         this.full = true;
     }
@@ -794,9 +808,14 @@ export class FolderSaveTracker {
         return this.glyphs.size === 0 && !this.fontLevel;
     }
 
-    /** Whether no change is recorded, nor a full save asked for. */
+    /** Whether no edit is recorded, nor a full save asked for. */
     get isEmpty(): boolean {
         return this.nothingRecorded && !this.full;
+    }
+
+    /** The recorded glyphs that are not among `glyphNames`. */
+    glyphsBeside(glyphNames: string[]): string[] {
+        return [...this.glyphs].filter((name) => !glyphNames.includes(name));
     }
 
     /**
@@ -811,7 +830,7 @@ export class FolderSaveTracker {
             (this.nothingRecorded && isUnsaved);
         return {
             glyphs: [...this.glyphs],
-            fontLevel: this.fontLevel,
+            fontLevel: this.fontLevel || this.tabsNoted,
             full
         };
     }
@@ -827,15 +846,23 @@ export class FolderSaveTracker {
         if (this.full || (this.nothingRecorded && isUnsaved)) {
             return { glyphs: null, fontLevel: true };
         }
-        return { glyphs: [...this.glyphs].sort(), fontLevel: this.fontLevel };
+        return {
+            glyphs: [...this.glyphs].sort(),
+            fontLevel: this.fontLevel || this.tabsNoted
+        };
     }
 
     /** Hand over what is recorded so far and start afresh. */
     take(): FolderSaveTracker {
-        const taken = new FolderSaveTracker();
-        taken.restore(this);
+        const taken = this.copy();
         this.reset();
         return taken;
+    }
+
+    copy(): FolderSaveTracker {
+        const copy = new FolderSaveTracker();
+        copy.restore(this);
+        return copy;
     }
 
     /** Add back what `take` handed over, after a save that failed. */
@@ -844,6 +871,7 @@ export class FolderSaveTracker {
         this.fontLevel ||= taken.fontLevel;
         this.kerningGroups ||= taken.kerningGroups;
         this.full ||= taken.full;
+        this.tabsNoted ||= taken.tabsNoted;
     }
 
     reset(): void {
@@ -851,5 +879,6 @@ export class FolderSaveTracker {
         this.fontLevel = false;
         this.kerningGroups = false;
         this.full = false;
+        this.tabsNoted = false;
     }
 }

@@ -2410,8 +2410,7 @@ function setFormatSpecificKey(
                     [...modelObj.getPath(), 'format_specific', key],
                     oldValue
                 );
-            }
-            markFontDirty();
+            } else markFontDirty();
         } catch (error) {
             data.format_specific[key] = oldValue;
             throw error;
