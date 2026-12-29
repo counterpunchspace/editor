@@ -22,6 +22,7 @@ describe('Cycle 33 Wave 1 — Collab, App, Speed & Memory TS fixes', () => {
         sync._logTiming = () => {};
         sync._applyInboundYjsMessages = jest.fn();
         sync._applyHistoryTakeBacks = jest.fn();
+        sync._receiptWaiters = new Map();
 
         // Without force, returns early without draining queue.
         sync._flushPendingYjsUpdates();
