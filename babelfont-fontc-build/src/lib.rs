@@ -143,6 +143,7 @@ use compile_cache::{
 use compile_cache::{PrunedFeaturesCacheEntry, SubsetFontCacheEntry};
 
 // Phase 3: Pure-Rust counterpunch-core model bridge + shared-memory ArcSwap + harfrust shaping
+mod json_error;
 mod model_bridge;
 pub use model_bridge::*;
 
@@ -1993,7 +1994,7 @@ fn validate_layer_json_for_native_cache(
             ));
         }
     }
-    match serde_path_to_error::deserialize::<_, babelfont::Layer>(layer_json) {
+    match json_error::read::<babelfont::Layer>(layer_json) {
         Ok(mut layer) => {
             if layer_json
                 .get("_offsetApplied")
@@ -2010,19 +2011,14 @@ fn validate_layer_json_for_native_cache(
             }
             Ok(layer)
         }
-        Err(path_error) => {
+        Err((error, place)) => {
             let shapes_dump = layer_json
                 .get("shapes")
                 .map(|shapes| compact_json_for_error(shapes, LAYER_SHAPES_DUMP_MAX_CHARS))
                 .unwrap_or_else(|| "missing".to_string());
             Err(format!(
-                "Layer deserialization error for {}::{}: {}; path {}: {}; shapes {}",
-                glyph_name,
-                layer_id,
-                path_error.inner(),
-                path_error.path(),
-                path_error.inner(),
-                shapes_dump
+                "Layer deserialization error for {}::{}: {}; path {}; shapes {}",
+                glyph_name, layer_id, error, place, shapes_dump
             ))
         }
     }
@@ -2056,17 +2052,14 @@ fn validate_glyph_json_for_native_cache(
             ));
         }
     }
-    match serde_path_to_error::deserialize::<_, babelfont::Glyph>(glyph_json) {
+    match json_error::read::<babelfont::Glyph>(glyph_json) {
         Ok(mut glyph) => {
             preserve_layer_offsets_into_glyph(&mut glyph, glyph_json);
             Ok(glyph)
         }
-        Err(path_error) => Err(format!(
-            "Glyph deserialization error for {}: {}; path {}: {}",
-            glyph_name,
-            path_error.inner(),
-            path_error.path(),
-            path_error.inner()
+        Err((error, place)) => Err(format!(
+            "Glyph deserialization error for {}: {}; path {}",
+            glyph_name, error, place
         )),
     }
 }
@@ -2368,8 +2361,9 @@ fn apply_glyph_rename_transaction_native(
 
     if input.refresh_masters {
         if let Some(masters_val) = input.masters_json.as_ref() {
-            candidate_native.masters = serde_path_to_error::deserialize(masters_val)
-                .map_err(|e| format!("glyph rename transaction: invalid masters: {e}"))?;
+            candidate_native.masters = json_error::read(masters_val).map_err(|(error, place)| {
+                format!("glyph rename transaction: invalid masters: {error}; path {place}")
+            })?;
         }
     }
     if input.refresh_master_kerning || input.refresh_kern_groups {
@@ -2395,8 +2389,9 @@ fn apply_glyph_rename_transaction_native(
     }
     if input.refresh_axes {
         if let Some(axes_val) = input.axes_json.as_ref() {
-            candidate_native.axes = serde_path_to_error::deserialize(axes_val)
-                .map_err(|e| format!("glyph rename transaction: invalid axes: {e}"))?;
+            candidate_native.axes = json_error::read(axes_val).map_err(|(error, place)| {
+                format!("glyph rename transaction: invalid axes: {error}; path {place}")
+            })?;
         }
     }
 

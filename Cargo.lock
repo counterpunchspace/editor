@@ -158,7 +158,6 @@ dependencies = [
  "read-fonts 0.43.3",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "skrifa",
  "smol_str",
  "wasm-bindgen",

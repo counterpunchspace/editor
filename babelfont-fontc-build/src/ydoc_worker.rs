@@ -3479,36 +3479,17 @@ pub(crate) fn deserialize_font_from_value_str(
                 serde_json::Value::Object(serde_json::Map::new()),
             )
         });
-        let res: Result<babelfont::Font, _> = serde_path_to_error::deserialize(&*json_value);
+        let res = crate::json_error::read::<babelfont::Font>(json_value);
         if let (Some(obj), Some(orig_vs)) = (json_value.as_object_mut(), saved_vs) {
             obj.insert("variation_sequences".to_string(), orig_vs);
         }
-        let mut font = res.map_err(|e| {
-            let path = e.path().to_string();
-            format!(
-                "Font deserialization error: {} (path: {}{})",
-                e.inner(),
-                path,
-                glyph_name_for_error_path(json_value, &path)
-                    .map(|name| format!(", glyph {}", name))
-                    .unwrap_or_default()
-            )
-        })?;
+        let mut font = res.map_err(|e| font_error_text(json_value, e))?;
         font.variation_sequences = vs;
         preserve_layer_offsets_into_font(&mut font, json_value);
         return Ok(font);
     }
-    let mut font: babelfont::Font = serde_path_to_error::deserialize(&*json_value).map_err(|e| {
-        let path = e.path().to_string();
-        format!(
-            "Font deserialization error: {} (path: {}{})",
-            e.inner(),
-            path,
-            glyph_name_for_error_path(json_value, &path)
-                .map(|name| format!(", glyph {}", name))
-                .unwrap_or_default()
-        )
-    })?;
+    let mut font: babelfont::Font =
+        crate::json_error::read(json_value).map_err(|e| font_error_text(json_value, e))?;
     preserve_layer_offsets_into_font(&mut font, json_value);
     Ok(font)
 }
@@ -3519,6 +3500,13 @@ pub(crate) fn deserialize_font_from_value(
     json_value: &mut serde_json::Value,
 ) -> Result<babelfont::Font, JsValue> {
     deserialize_font_from_value_str(json_value).map_err(|msg| JsValue::from_str(&msg))
+}
+
+fn font_error_text(json_value: &serde_json::Value, (error, place): (String, String)) -> String {
+    let glyph = glyph_name_for_error_path(json_value, &place)
+        .map(|name| format!(", glyph {}", name))
+        .unwrap_or_default();
+    format!("Font deserialization error: {} (path: {}{})", error, place, glyph)
 }
 
 /// The glyph a `glyphs[N]…` error path points into, so the error names it.
