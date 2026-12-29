@@ -61,3 +61,7 @@ ofl/notosansmro/sources/NotoSansMro-Regular.ufo
 ofl/notosanscarian/sources/NotoSansCarian-Regular.ufo
 ofl/notoserifdisplay/sources/NotoSerif.glyphspackage
 ofl/agbalumo/sources/Agbalumo.glyphspackage
+ofl/alyamama/sources/Alyamama.glyphs
+ofl/noticiatext/source/NoticiaText-Regular.glyphs
+ofl/shrikhand/masters/Shrikhand.glyphs
+ofl/sometypemono/sources/SometypeMono.glyphs

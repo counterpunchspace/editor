@@ -1107,7 +1107,6 @@ dependencies = [
  "openstep-plist",
  "paste",
  "serde",
- "serde_path_to_error",
  "serde_with",
  "thiserror 2.0.20",
 ]
