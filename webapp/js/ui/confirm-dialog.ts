@@ -121,6 +121,12 @@ export type DialogChoice = {
     style?: 'primary' | 'danger';
 };
 
+const openQuestions: string[] = [];
+
+/** The title of the question that waits for the user’s answer, if any. */
+export const openQuestion = (): string | undefined =>
+    openQuestions[openQuestions.length - 1];
+
 function showActionDialog<T>(
     title: string,
     bodyHtml: string,
@@ -140,8 +146,11 @@ function showActionDialog<T>(
         )
         .join('');
     return new Promise((resolve) => {
+        openQuestions.push(title);
         const { overlay, close } = mountModalOverlay({
             zIndex: '10002',
+            onCleanup: () =>
+                openQuestions.splice(openQuestions.lastIndexOf(title), 1),
             innerHTML: renderConfirmDialogHtml(title, bodyHtml, actionsHtml),
             focusSelector: opts.focusSelector,
             onDismiss: () => resolve(opts.onDismiss())

@@ -3,7 +3,12 @@
 // GitHub saves into the repository and folder chosen here.
 
 import { Logger } from '../logger';
-import { flushPendingEdits, type SaveOutcome } from '../pending-edits';
+import { MissingEditsError } from '../missing-edits';
+import {
+    flushPendingEdits,
+    requireNoKnownMissingEdits,
+    type SaveOutcome
+} from '../pending-edits';
 import type { OpenedFont } from '../font-manager';
 import { pluginRegistry } from '../filesystem-plugins/registry';
 import type { DiskPlugin } from '../filesystem-plugins/plugins/disk-plugin';
@@ -36,6 +41,7 @@ import {
 import { diskDocumentKey } from './disk-documents';
 import {
     isAbortError,
+    emptiedFileNote,
     showDirectoryPicker,
     showSaveFilePicker,
     supportsFileAccess
@@ -352,7 +358,29 @@ async function saveToDisk(
 ): Promise<void> {
     const disk = diskPlugin();
     if (!disk) throw new Error('Saving to this computer is not available.');
+    // Choosing a file empties it, so stop before that if possible.
+    requireNoKnownMissingEdits();
     const { doc, exists } = await chooseDiskLocation(fileName, format);
+    try {
+        await writeToDisk(disk, doc, exists, glyphsVersion);
+    } catch (error) {
+        const note =
+            fontFormatKind(format) === 'file' && !isAbortError(error)
+                ? await emptiedFileNote(doc.handle as FileSystemFileHandle)
+                : '';
+        if (!note) throw error;
+        if (error instanceof MissingEditsError) throw error.withNote(note);
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`${message} ${note}`);
+    }
+}
+
+async function writeToDisk(
+    disk: DiskPlugin,
+    doc: DiskDocument,
+    exists: boolean,
+    glyphsVersion: GlyphsFormatVersion | undefined
+): Promise<void> {
     ensureNotOpenElsewhere(diskDocumentKey(doc), doc.name);
     // A save still running writes through the old document's folder.
     await window.fontManager?.currentFont?.savesSettled();

@@ -3,12 +3,17 @@
 // Everything that saves, exports, replaces or closes a font commits them
 // here first. A main window has its linked windows commit theirs, too.
 
-import { showUnsavedChangesDialog } from './ui/confirm-dialog';
+import { openQuestion, showUnsavedChangesDialog } from './ui/confirm-dialog';
 import { showNotice } from './font-windows/dialogs';
 import {
     closedLinkedWindowsStillSending,
     reachableLinkedWindows
 } from './linked-windows';
+import {
+    MissingEditsError,
+    messageToShow,
+    noteFontLacksEdits
+} from './missing-edits';
 import type { LinkedEditsArrival } from './window-sync';
 
 /**
@@ -117,7 +122,7 @@ function commitActiveField(): boolean {
 
 const pendingCommits = new Set<Promise<void>>();
 /** Why commits failed that the user wasn’t told about yet. */
-let failedCommits: string[] = [];
+const failedCommits = new Set<{ reason: string }>();
 
 const messageOf = (error: unknown) =>
     error instanceof Error ? error.message : String(error);
@@ -131,43 +136,86 @@ const messageOf = (error: unknown) =>
 export function trackPendingCommit(commit: Promise<void>): Promise<void> {
     const tracked = commit
         .catch((error: unknown) => {
-            failedCommits.push(messageOf(error));
+            failedCommits.add({ reason: messageOf(error) });
         })
         .finally(() => pendingCommits.delete(tracked));
     pendingCommits.add(tracked);
     return commit.then();
 }
 
-/** Fail once for edits that didn’t get into the font. */
-function reportFailedCommits(): void {
-    if (!failedCommits.length) return;
-    const reasons = [...new Set(failedCommits)].join(', ');
-    failedCommits = [];
-    throw new Error(
-        `an edit didn’t get into the font (${reasons}). Make it again, or try again to go on without it.`
+/** Why commits failed, until the user was told. */
+function requireNoFailedCommits(): void {
+    if (!failedCommits.size) return;
+    const failed = [...failedCommits];
+    const reasons = new Set(failed.map(({ reason }) => reason));
+    throw new MissingEditsError(
+        `an edit didn’t get into the font (${[...reasons].join(', ')}). Make it again, or try again to go on without it.`,
+        () => {
+            for (const commit of failed) failedCommits.delete(commit);
+            noteFontLacksEdits();
+        }
     );
+}
+
+/** Wait for the commits that wait for something, but not without limit. */
+async function waitForPendingCommits(): Promise<void> {
+    if (!pendingCommits.size) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+            const question = openQuestion();
+            const role = window.windowRole;
+            const where = role?.isLinkedWindow?.()
+                ? ` in the window “${role.getRoleLabel()}”`
+                : '';
+            reject(
+                new Error(
+                    question
+                        ? `“${question}”${where} waits for your answer. Answer it, then try again.`
+                        : `an edit${where} isn’t finished yet. Try again in a moment.`
+                )
+            );
+        }, COMMIT_TIMEOUT_MS);
+    });
+    try {
+        while (pendingCommits.size)
+            await Promise.race([Promise.all(pendingCommits), limit]);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 const canvas = () =>
     window.glyphCanvas as unknown as PendingEditsCanvas | undefined;
 
-const notInFont = (error: unknown) =>
-    `Not every change is in the font: ${messageOf(error)}`;
-
-/** How long a linked window may take to commit its edits and hand them over. */
-const HAND_OVER_TIMEOUT_MS = 10000;
+/** How long a field’s commit may take, for example waiting for an answer. */
+const COMMIT_TIMEOUT_MS = 10000;
+/**
+ * How long a linked window may take to commit its edits and hand them over.
+ * Longer than it takes itself to give up and say why.
+ */
+const HAND_OVER_TIMEOUT_MS = 20000;
 /** How often to look whether that window was closed. */
 const CLOSED_POLL_MS = 100;
 
+let runningFlush: Promise<void> | null = null;
+
 /**
  * Commit every pending edit to the font, those in linked windows included;
- * resolves once the font has them. Throws when some are missing: once for
- * those that can’t be waited for any longer, so that the next try goes on.
- * The linked windows show it, too, unless one of them asked and does.
+ * resolves once the font has them. Throws when some are missing. Those that
+ * can’t be waited for count as reported once the error was shown through
+ * `messageToShow`; the next flush then goes on without them. So only call
+ * this for something whose failure the user sees.
  */
-export async function flushPendingEdits(
-    isAskedByLinked = false
-): Promise<void> {
+export async function flushPendingEdits(): Promise<void> {
+    // A running flush that fails does so for this caller, too. After one that
+    // succeeds, there may be edits made since it began.
+    while (runningFlush) await runningFlush;
+    runningFlush = flushAllPendingEdits().finally(() => (runningFlush = null));
+    await runningFlush;
+}
+
+async function flushAllPendingEdits(): Promise<void> {
     await flushOwnPendingEdits();
     if (!window.windowRole?.isMainWindow?.()) return;
     requireArrivals(
@@ -176,15 +224,13 @@ export async function flushPendingEdits(
             ...closedLinkedWindowsStillSending().map((sync) =>
                 sync.waitUntilMainHasAllSent(window.windowSync)
             )
-        ]),
-        isAskedByLinked
+        ])
     );
     // Edits from windows closed since may still wait for their glyph.
     requireArrivals(
         await Promise.allSettled([
             window.windowSync?.waitForHeldLinkedEdits?.()
-        ]),
-        isAskedByLinked
+        ])
     );
 }
 
@@ -193,7 +239,7 @@ export async function flushPendingEdits(
  * callers that must do something in between that can’t be undone.
  */
 export function requireNoKnownMissingEdits(): void {
-    reportFailedCommits();
+    requireNoFailedCommits();
     if (!window.windowRole?.isMainWindow?.()) return;
     if (reachableLinkedWindows().some(isOlderVersion))
         throw new Error(OLDER_VERSION);
@@ -202,25 +248,33 @@ export function requireNoKnownMissingEdits(): void {
 }
 
 function requireArrivals(
-    results: PromiseSettledResult<LinkedEditsArrival | undefined>[],
-    isAskedByLinked = false
+    results: PromiseSettledResult<LinkedEditsArrival | undefined>[]
 ): void {
     const missing = new Set<string>();
+    const reports: (() => void)[] = [];
     for (const result of results) {
-        if (result.status === 'rejected') missing.add(messageOf(result.reason));
-        else if (result.value?.kind === 'incomplete') {
+        if (result.status === 'rejected') {
+            const { reason } = result;
+            missing.add(messageOf(reason));
+            if (typeof reason?.noteShown === 'function')
+                reports.push(() => messageToShow(reason));
+        } else if (result.value?.kind === 'incomplete') {
+            const { hint, noteReported } = result.value;
             missing.add(
-                `a linked window’s latest edits didn’t arrive. ${result.value.hint}`
+                `a linked window’s latest edits didn’t arrive. ${hint}`
             );
-            result.value.noteReported?.();
+            if (noteReported) reports.push(noteReported);
         }
     }
     if (!missing.size) return;
     const message = [...missing].join(' ');
-    if (!isAskedByLinked)
-        for (const linked of reachableLinkedWindows())
-            linked.saveButton?.tellMissingEdits?.(message);
-    throw new Error(message);
+    throw new MissingEditsError(message, (isShownInLinked) => {
+        for (const report of reports) report();
+        if (reports.length) noteFontLacksEdits();
+        if (!isShownInLinked)
+            for (const linked of reachableLinkedWindows())
+                linked.saveButton?.tellMissingEdits?.(message);
+    });
 }
 
 const OLDER_VERSION =
@@ -238,7 +292,6 @@ async function takePendingEditsOf(
     if (!saveButton || !windowSync) return undefined;
     if (isOlderVersion(linked)) throw new Error(OLDER_VERSION);
     const started = Date.now();
-    let isTooLate = false;
     let watch: ReturnType<typeof setInterval> | undefined;
     const arrival = new Promise<LinkedEditsArrival>((resolve, reject) => {
         watch = setInterval(() => {
@@ -248,7 +301,6 @@ async function takePendingEditsOf(
                 clearInterval(watch);
                 resolve(windowSync.waitUntilMainHasAllSent(window.windowSync));
             } else if (Date.now() - started > HAND_OVER_TIMEOUT_MS) {
-                isTooLate = true;
                 resolve({
                     kind: 'incomplete',
                     hint: 'Try again, or close that window first.',
@@ -259,9 +311,7 @@ async function takePendingEditsOf(
         saveButton
             .handPendingEditsToMain(window)
             .then(resolve, (error: unknown) => {
-                // Nobody waits any more, but the user must still know.
-                if (isTooLate) showNotice(notInFont(error));
-                else if (!linked.closed) reject(error);
+                if (!linked.closed) reject(error);
             });
     });
     try {
@@ -277,7 +327,7 @@ async function flushOwnPendingEdits(): Promise<void> {
         // Some fields write to the model a few promise turns later.
         await new Promise((resolve) => setTimeout(resolve, 0));
     }
-    while (pendingCommits.size) await Promise.all(pendingCommits);
+    await waitForPendingCommits();
     window.fontInfoManager?.flushPendingFeatureCodeCommit?.();
     // Writes feature code too, so it follows the code typed before it.
     canvas()?.contextualPositioning?.commitPendingNudge?.();
@@ -287,7 +337,7 @@ async function flushOwnPendingEdits(): Promise<void> {
     if (kerning) await kerning;
     canvas()?.editorTabs?.flushToFont?.({ force: true });
     await canvas()?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
-    reportFailedCommits();
+    requireNoFailedCommits();
 }
 
 /**
@@ -310,29 +360,38 @@ export async function handPendingEditsToMain(
  * Commit pending edits without waiting, for a window about to close; in a
  * main window, those of its linked windows, too. Returns true when some are
  * still being written or on their way from there: the font isn’t clean then.
+ * `ignoreReported`: not for edits the user knows are missing.
  */
-export function commitPendingEditsNow(): boolean {
+export function commitPendingEditsNow(
+    options: { ignoreReported?: boolean } = {}
+): boolean {
+    const { ignoreReported = false } = options;
     const isOwnWriting = commitOwnPendingEditsNow();
-    const isLinkedWriting = reachableLinkedWindows().map(commitEditsOf);
+    const isLinkedWriting = reachableLinkedWindows().map((linked) =>
+        commitEditsOf(linked, ignoreReported)
+    );
     return (
         isOwnWriting ||
         isLinkedWriting.includes(true) ||
         closedLinkedWindowsStillSending().length > 0 ||
-        lacksEditsOfLinkedWindows()
+        lacksEditsOfLinkedWindows(ignoreReported)
     );
 }
 
-const lacksEditsOfLinkedWindows = () =>
+const lacksEditsOfLinkedWindows = (ignoreReported = false) =>
     window.windowRole?.isMainWindow?.() === true &&
-    window.windowSync?.lacksLinkedEdits?.() === true;
+    window.windowSync?.lacksLinkedEdits?.(undefined, ignoreReported) === true;
 
 /** Commit a linked window’s pending edits; true when main lacks any of it. */
-function commitEditsOf(linked: Window): boolean {
+function commitEditsOf(linked: Window, ignoreReported: boolean): boolean {
     try {
         const isWriting = linked.saveButton?.commitPendingEdits?.() === true;
         return (
             isWriting ||
-            window.windowSync?.lacksLinkedEdits(linked.windowSync) === true
+            window.windowSync?.lacksLinkedEdits(
+                linked.windowSync,
+                ignoreReported
+            ) === true
         );
     } catch (error) {
         console.error(
@@ -367,7 +426,7 @@ function commitOwnPendingEditsNow(): boolean {
     return (
         wasTyping ||
         pendingCommits.size > 0 ||
-        failedCommits.length > 0 ||
+        failedCommits.size > 0 ||
         writing.length > 0
     );
 }
@@ -383,7 +442,7 @@ export async function mayReplaceCurrentFont(): Promise<boolean> {
     } catch (error) {
         // They may never arrive, so the user decides, as for other changes.
         isMissingEdits = true;
-        showNotice(notInFont(error));
+        showNotice(`Not every change is in the font: ${messageToShow(error)}`);
     }
     // Known to be missing, but they could still come: ask all the same.
     isMissingEdits ||= lacksEditsOfLinkedWindows();

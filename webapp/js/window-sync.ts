@@ -500,6 +500,8 @@ type LinkedEditsWaiter = {
     serial: number;
     /** That window lost its main window. */
     isCutOff: boolean;
+    /** How often main had reported missing edits when the wait began. */
+    reportCount: number;
     /** The edits held once that message was in; later ones don’t count. */
     held: Set<YjsUpdatePacket> | null;
     settle: (arrival: LinkedEditsArrival) => void;
@@ -562,7 +564,9 @@ export class WindowSync {
      */
     private readonly _lostEdits = new Set<{ documentId: string | null }>();
     /** Main only: held or refused edits the user was told about. */
-    private readonly _reportedEdits = new WeakSet<YjsUpdatePacket>();
+    private readonly _reportedEdits = new WeakMap<YjsUpdatePacket, number>();
+    /** Counts the reports, so that a wait begun before one still fails. */
+    private _reportCount = 0;
     /**
      * Main only: linked-window packets main refused because the font was
      * read-only, per document in arrival order. Each one went on to the
@@ -647,11 +651,13 @@ export class WindowSync {
     };
     /** The serial of this window’s last message with edits. */
     private _sentSerial = 0;
-    /**
-     * Per window, the last message with edits that came, or that the user
-     * was told is missing.
-     */
-    private readonly _settledSerials = new Map<string, number>();
+    /** The serial of the last message with edits that came, per window. */
+    private readonly _receivedSerials = new Map<string, number>();
+    /** Per window, up to where the user knows that messages are missing. */
+    private readonly _reportedSerials = new Map<
+        string,
+        { serial: number; report: number }
+    >();
     /** Main only: saves and the like that wait for linked windows’ edits. */
     private readonly _receiptWaiters = new Set<LinkedEditsWaiter>();
     private _destroyed = false;
@@ -3331,32 +3337,34 @@ export class WindowSync {
             mayStillArrive: false,
             noteReported: () => {
                 for (const edit of lost) this._lostEdits.delete(edit);
-                for (const packet of refused) this._reportedEdits.add(packet);
+                this._noteEditsReported(refused);
             }
         };
     }
     /** Main only: whether edits `linked` sent are still on their way. */
     hasUnreadEditsOf(linked: WindowSync): boolean {
         linked._flushOutboundBroadcast();
-        return (
-            (this._settledSerials.get(linked._bridge.windowId) ?? 0) <
+        return !this._isSerialSettled(
+            linked._bridge.windowId,
             linked._sentSerial
         );
     }
     /**
      * Main only: whether closing would lose edits of linked windows: any
      * that came, and those `linked` sent. Those that can still get into the
-     * font count even when the user knows about them.
+     * font count even when the user knows about them, unless
+     * `ignoreReported`.
      */
-    lacksLinkedEdits(linked?: WindowSync): boolean {
+    lacksLinkedEdits(linked?: WindowSync, ignoreReported = false): boolean {
         // A linked window of an older version can’t say what it sent.
         if (linked && typeof linked._sentSerial !== 'number') return true;
         return (
             (linked !== undefined && this.hasUnreadEditsOf(linked)) ||
             this._inboundQueue.length > 0 ||
             this.unreportedLostEdits().kind !== 'complete' ||
-            this._refusedLinkedEdits().length > 0 ||
-            this._heldLinkedEdits().length > 0
+            [...this._refusedLinkedEdits(), ...this._heldLinkedEdits()].some(
+                (packet) => !ignoreReported || !this._reportedEdits.has(packet)
+            )
         );
     }
     private _whenEditsArrived(
@@ -3370,6 +3378,7 @@ export class WindowSync {
                 windowId,
                 serial,
                 isCutOff,
+                reportCount: this._reportCount,
                 held: null,
                 settle: (arrival) => {
                     clearTimeout(timer);
@@ -3389,8 +3398,8 @@ export class WindowSync {
     }
     /** Whether the font holds what the waiter waits for. */
     private _linkedEditsArrival(waiter: LinkedEditsWaiter): LinkedEditsArrival {
-        const { windowId, serial, isCutOff } = waiter;
-        if ((this._settledSerials.get(windowId) ?? 0) < serial)
+        const { windowId, serial, isCutOff, reportCount } = waiter;
+        if (!this._isSerialSettled(windowId, serial, reportCount))
             return {
                 kind: 'incomplete',
                 hint: isCutOff
@@ -3398,9 +3407,12 @@ export class WindowSync {
                     : 'They may still come. If they don’t, the next try goes on without them.',
                 mayStillArrive: true,
                 noteReported: () => {
-                    const settled = this._settledSerials.get(windowId) ?? 0;
-                    if (settled < serial)
-                        this._settledSerials.set(windowId, serial);
+                    const reported =
+                        this._reportedSerials.get(windowId)?.serial ?? 0;
+                    this._reportedSerials.set(windowId, {
+                        serial: Math.max(reported, serial),
+                        report: ++this._reportCount
+                    });
                 }
             };
         if (this._inboundQueue.length) return notArrived(isCutOff);
@@ -3408,7 +3420,7 @@ export class WindowSync {
         if (lost.kind !== 'complete') return lost;
         const held = this._heldLinkedEdits().filter(
             (packet) =>
-                !this._reportedEdits.has(packet) &&
+                (this._reportedEdits.get(packet) ?? Infinity) > reportCount &&
                 waiter.held?.has(packet) !== false
         );
         if (!held.length) return { kind: 'complete' };
@@ -3417,15 +3429,38 @@ export class WindowSync {
             hint: `The main window hasn’t loaded ${this._describeDocuments(held.map(documentIdOf))}. If you’re offline, reconnect first: the next try goes on without the edit if it’s still missing.`,
             mayStillArrive: true,
             noteReported: () => {
-                for (const packet of held) this._reportedEdits.add(packet);
+                this._noteEditsReported(held);
             }
         };
     }
     /** A window’s messages arrive in order, so one that is skipped is lost. */
     private _noteSerial(windowId: string, serial: number): void {
-        const settled = this._settledSerials.get(windowId) ?? 0;
-        if (serial > settled + 1) this._noteLostEdit(null);
-        if (serial > settled) this._settledSerials.set(windowId, serial);
+        if (!this._isSerialSettled(windowId, serial - 1))
+            this._noteLostEdit(null);
+        if (serial > (this._receivedSerials.get(windowId) ?? 0))
+            this._receivedSerials.set(windowId, serial);
+    }
+    /**
+     * Whether a window’s messages up to `serial` came, or are known to the
+     * user as missing since one of the first `reportCount` reports.
+     */
+    private _isSerialSettled(
+        windowId: string,
+        serial: number,
+        reportCount = Infinity
+    ): boolean {
+        const reported = this._reportedSerials.get(windowId);
+        return (
+            (this._receivedSerials.get(windowId) ?? 0) >= serial ||
+            (reported !== undefined &&
+                reported.serial >= serial &&
+                reported.report <= reportCount)
+        );
+    }
+    private _noteEditsReported(packets: YjsUpdatePacket[]): void {
+        this._reportCount += 1;
+        for (const packet of packets)
+            this._reportedEdits.set(packet, this._reportCount);
     }
     private _noteLostEdit(documentId: string | null): void {
         if (window.windowRole?.isMainWindow?.() === true)
@@ -3468,8 +3503,11 @@ export class WindowSync {
     private _reportReceipts(): void {
         for (const waiter of [...this._receiptWaiters]) {
             const hasArrived =
-                (this._settledSerials.get(waiter.windowId) ?? 0) >=
-                    waiter.serial && !this._inboundQueue.length;
+                this._isSerialSettled(
+                    waiter.windowId,
+                    waiter.serial,
+                    waiter.reportCount
+                ) && !this._inboundQueue.length;
             if (hasArrived && !waiter.held) {
                 waiter.held = new Set(this._heldLinkedEdits());
                 // Load them now rather than at the next, ever later, retry.

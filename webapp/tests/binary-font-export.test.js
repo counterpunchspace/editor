@@ -700,7 +700,7 @@ describe('binary font export', () => {
             expect(alertSpy).not.toHaveBeenCalled();
         });
 
-        test('missing edits stop the export and leave no empty file', async () => {
+        test('missing edits stop the export and say that the file is empty', async () => {
             handOver.mockResolvedValue({
                 kind: 'incomplete',
                 hint: 'Try again in a moment.'
@@ -712,20 +712,6 @@ describe('binary font export', () => {
             expect(alertSpy).toHaveBeenCalledWith(
                 expect.stringContaining('latest edits didn’t arrive')
             );
-            expect(file.remove).toHaveBeenCalledTimes(1);
-            expect(alertSpy).toHaveBeenCalledWith(
-                expect.stringContaining('“Example.ttf” was removed')
-            );
-        });
-
-        test('a file this font was exported to before is not removed', async () => {
-            handOver.mockResolvedValue({ kind: 'incomplete', hint: '' });
-            file.kind = 'file';
-            file.isSameEntry = async (other) => other === file;
-            persistedDestinations.set('disk:///fonts/Example.babelfont', file);
-            showSaveFilePickerMock.mockResolvedValue(file);
-            const { exportBinaryFontAs } = require('../js/binary-font-export');
-            await exportBinaryFontAs();
             expect(file.remove).not.toHaveBeenCalled();
             expect(alertSpy).toHaveBeenCalledWith(
                 expect.stringContaining('“Example.ttf” is empty now')

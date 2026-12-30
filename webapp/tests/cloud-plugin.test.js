@@ -3356,7 +3356,8 @@ describe('cloud save seed capture', () => {
 
         const capture = await captureCloudSaveSeedState();
 
-        expect(flush).toHaveBeenCalledTimes(1);
+        // Saves flush before it; the size check must not.
+        expect(flush).not.toHaveBeenCalled();
         expect(capture.bridge).toBe(bridge);
         expect(capture.glyphCount).toBe(1);
         expect(capture.byteLength).toBe(

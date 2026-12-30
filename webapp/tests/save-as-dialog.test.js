@@ -91,4 +91,158 @@ describe('Save As dialog destination probes', () => {
             document.querySelector('[data-close]')?.click();
         }
     });
+
+    describe('edits the font lacks', () => {
+        const { makeWindowPair } = require('./helpers/linked-window-pair');
+        const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+        const notices = () =>
+            [...document.querySelectorAll('.font-window-notice')].map(
+                (notice) => notice.textContent
+            );
+        let pair;
+
+        beforeEach(async () => {
+            // Loading it sets up a font manager of its own.
+            const { fontManager, authManager } = window;
+            window.showOpenFilePicker = window.showDirectoryPicker = () => {};
+            jest.doMock('../js/font-windows/document-store', () => ({
+                ...jest.requireActual('../js/font-windows/document-store'),
+                upsertDiskDocument: async (fields) => ({ id: 'd', ...fields })
+            }));
+            require('../js/font-windows/save-as-dialog');
+            require('../js/filesystem-plugins/plugins/cloud-plugin-support');
+            window.fontManager = fontManager;
+            window.authManager = authManager;
+            window.windowRole = {
+                isMainWindow: () => true,
+                isLinkedWindow: () => false
+            };
+            pair = makeWindowPair({
+                onMainEdit: () => {
+                    throw new Error('broken');
+                },
+                mainBridge: { markDocumentBroken: () => {} }
+            });
+            window.windowSync = pair.main;
+            pair.edit();
+            await settle();
+        });
+
+        afterEach(() => {
+            document.querySelector('[data-close]')?.click();
+            pair.destroy();
+            jest.dontMock('../js/font-windows/document-store');
+            delete window.windowSync;
+            delete window.windowRole;
+            delete window.showSaveFilePicker;
+            delete window.showOpenFilePicker;
+            delete window.showDirectoryPicker;
+            delete window.patchSyncEngine;
+        });
+
+        test('the size check for the cloud leaves them for a save to report', async () => {
+            const {
+                pluginRegistry
+            } = require('../js/filesystem-plugins/registry');
+            const {
+                captureCloudSaveSeedState
+            } = require('../js/filesystem-plugins/plugins/cloud-plugin-support');
+            const { flushPendingEdits } = require('../js/pending-edits');
+            const checked = jest.fn(() =>
+                captureCloudSaveSeedState().then(() => null)
+            );
+            jest.spyOn(pluginRegistry, 'get').mockImplementation((id) =>
+                id === 'cloud'
+                    ? {
+                          getId: () => 'cloud',
+                          isVisibleInUI: () => true,
+                          checkEligibility: async () => ({
+                              cloudHostingEnabled: true,
+                              maxFontsOwned: 10,
+                              fontsOwnedCount: 1
+                          }),
+                          getSaveAsBlocker: async () => null,
+                          getCurrentSaveAsWarningState: checked
+                      }
+                    : null
+            );
+            // No font to measure: the check fails, but not for these edits.
+            window.patchSyncEngine = {};
+            const {
+                showSaveAsDialog
+            } = require('../js/font-windows/save-as-dialog');
+            void showSaveAsDialog();
+            await settle();
+            expect(checked).toHaveBeenCalled();
+            await expect(checked.mock.results[0].value).rejects.not.toThrow(
+                'apply an edit'
+            );
+            await expect(flushPendingEdits()).rejects.toThrow('apply an edit');
+        });
+
+        /** Save As to this computer, clicked. */
+        async function saveToDisk() {
+            const {
+                pluginRegistry
+            } = require('../js/filesystem-plugins/registry');
+            jest.spyOn(pluginRegistry, 'get').mockImplementation((id) =>
+                id === 'disk'
+                    ? {
+                          getId: () => 'disk',
+                          getAdapter: () => ({}),
+                          document: null,
+                          attachDocument() {},
+                          detachDocument() {}
+                      }
+                    : null
+            );
+            const {
+                showSaveAsDialog
+            } = require('../js/font-windows/save-as-dialog');
+            void showSaveAsDialog({ destination: 'disk' });
+            await settle();
+            document.querySelector('[data-go]').click();
+            await settle();
+            await settle();
+        }
+
+        test('stop Save As before its picker, once', async () => {
+            window.showSaveFilePicker = jest.fn(async () => {
+                throw new DOMException('no', 'AbortError');
+            });
+            await saveToDisk();
+            expect(window.showSaveFilePicker).not.toHaveBeenCalled();
+            expect(notices()).toEqual([
+                expect.stringContaining('couldn’t apply an edit')
+            ]);
+            document.querySelector('[data-go]').click();
+            await settle();
+            expect(window.showSaveFilePicker).toHaveBeenCalledTimes(1);
+        });
+
+        test('found after the picker: says that the file is empty', async () => {
+            const { flushPendingEdits } = require('../js/pending-edits');
+            const { messageToShow } = require('../js/missing-edits');
+            await flushPendingEdits().catch(messageToShow);
+            window.fontManager.currentFont.savesSettled = async () => {};
+            window.fontManager.currentFont.runExclusiveSave = (save) => save();
+            window.showSaveFilePicker = jest.fn(async () => {
+                pair.edit();
+                await settle();
+                return {
+                    kind: 'file',
+                    name: 'TestFont.glyphs',
+                    isSameEntry: async () => false,
+                    getFile: async () => ({ size: 0 })
+                };
+            });
+            await saveToDisk();
+            expect(notices()).toEqual([
+                expect.stringMatching(
+                    /couldn’t apply an edit.*“TestFont.glyphs” is empty now/
+                )
+            ]);
+            await flushPendingEdits();
+        });
+    });
 });

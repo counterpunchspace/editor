@@ -10,10 +10,13 @@ global.$ = new Proxy(function () {}, {
         key === 'ready' ? (callback) => callback() : () => global.$,
     apply: () => global.$
 });
+const { messageToShow } = require('../js/missing-edits');
+const { ReadOnlyFontError } = require('../js/patch-sync-engine.ts');
 const {
     commitPendingEditsNow,
     flushPendingEdits,
-    mayReplaceCurrentFont
+    mayReplaceCurrentFont,
+    requireNoKnownMissingEdits
 } = require('../js/pending-edits');
 require('../js/save-button');
 require('../js/font-windows/font-window');
@@ -117,7 +120,8 @@ describe('CT-91: text typed in a linked window', () => {
         linked.closed = true;
         pair.destroy();
         for (const key of KEYS) window[key] = previous[key];
-        document.querySelector('.font-window-notice')?.remove();
+        for (const notice of document.querySelectorAll('.font-window-notice'))
+            notice.remove();
     });
 
     test('is in the file when the main window saves', async () => {
@@ -250,8 +254,74 @@ describe('CT-91: text typed in a linked window', () => {
             document.querySelector('.font-window-notice').textContent
         ).toContain('the glyph “X”');
         // The user knows now: the next save goes on, but closing still asks.
+        font.documentState.noteChange();
         expect(await window.saveButton.handleSave()).toBe('saved');
+        expect(font.documentState.isUnsaved).toBe(false);
         expect(commitPendingEditsNow()).toBe(true);
+        // A hand-over goes on, too.
+        expect(commitPendingEditsNow({ ignoreReported: true })).toBe(false);
+
+        // The edit applies after all: the font has to be saved again.
+        pair.main._bridge.hasDocumentInstance = () => true;
+        pair.main.drainDeltasHeldUntilLoaded();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(font.documentState.isUnsaved).toBe(true);
+        expect(await window.saveButton.handleSave()).toBe('saved');
+        expect(file).toEqual(['typed']);
+    });
+
+    test('fails two overlapping saves alike', async () => {
+        linked.type(null);
+        pair.main._bridge.hasDocumentInstance = () => false;
+        pair.edit('glyph:id-X');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        jest.useFakeTimers();
+        try {
+            const first = flushPendingEdits().catch((error) => error);
+            await jest.advanceTimersByTimeAsync(300);
+            const second = flushPendingEdits().catch((error) => error);
+            // One that a linked window waits for, too.
+            const other = pair.linked.waitUntilMainHasAllSent(pair.main);
+            await jest.advanceTimersByTimeAsync(5300);
+            messageToShow(await first);
+            expect(await second).toBe(await first);
+            expect((await first).message).toContain('hasn’t loaded');
+            await jest.advanceTimersByTimeAsync(300);
+            expect((await other).kind).toBe('incomplete');
+        } finally {
+            jest.useRealTimers();
+        }
+        await flushPendingEdits();
+    });
+
+    test('is reported until the user saw it', async () => {
+        linked.type(null);
+        pair.main._bridge.markDocumentBroken = () => {};
+        pair.main._bridge.applyRemoteUpdate = () => {
+            throw new Error('broken');
+        };
+        pair.edit();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await expect(flushPendingEdits()).rejects.toThrow('apply an edit');
+        expect(() => requireNoKnownMissingEdits()).toThrow('apply an edit');
+        await flushPendingEdits().catch(messageToShow);
+        await flushPendingEdits();
+    });
+
+    test('that was refused: Save says that nothing was written', async () => {
+        linked.type(null);
+        pair.main._bridge.applyRemoteUpdate = () => {
+            throw new ReadOnlyFontError('You can only view it.', 'edit');
+        };
+        pair.edit();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const alsoTell = jest.fn();
+        expect(await window.saveButton.handleSave(alsoTell)).toBe('failed');
+        expect(await window.saveButton.handleSave(alsoTell)).toBe('failed');
+        expect(alsoTell).toHaveBeenLastCalledWith(
+            expect.stringContaining('Nothing was saved')
+        );
+        expect(file).toEqual([]);
     });
 
     test('is waited for when its window closed before the main window read it', async () => {
@@ -297,6 +367,7 @@ describe('CT-91: text typed in a linked window', () => {
         expect(linked.saveButton.tellMissingEdits).toHaveBeenCalledWith(
             expect.stringContaining('couldn’t apply an edit')
         );
+        font.documentState.noteChange();
         expect(await window.saveButton.handleSave()).toBe('saved');
         expect(linked.saveButton.tellMissingEdits).toHaveBeenCalledTimes(1);
     });
@@ -309,6 +380,7 @@ describe('CT-91: text typed in a linked window', () => {
         expect(
             document.querySelector('.font-window-notice').textContent
         ).toContain('an edit didn’t get in');
+        font.documentState.noteChange();
         expect(await window.saveButton.handleSave()).toBe('saved');
     });
 

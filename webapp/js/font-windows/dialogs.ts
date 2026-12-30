@@ -2,6 +2,7 @@
 // Dialogs use the editor's `.info-popup` structure with the
 // `font-window-dialog` look (css/ui/font-windows.css).
 
+import { messageToShow } from '../missing-edits';
 import { escapeHtml } from '../ui/escape-html';
 import { bindModalEscape } from '../ui/modal-escape';
 
@@ -107,7 +108,7 @@ export function showNotice(
 export function reportError(error: unknown): void {
     if (error instanceof DOMException && error.name === 'AbortError') return;
     console.error(error);
-    showNotice(error instanceof Error ? error.message : String(error));
+    showNotice(messageToShow(error));
 }
 
 type HistoryReplayNoticeDetail = {

@@ -15,6 +15,7 @@ import {
 } from './font-windows/font-formats';
 import { showNotice } from './font-windows/dialogs';
 import { reachableMainWindow } from './linked-windows';
+import { messageToShow, noteFontLacksEdits } from './missing-edits';
 import {
     commitPendingEditsNow,
     flushPendingEdits,
@@ -117,6 +118,7 @@ class SaveButton {
     /** For another window: say here, too, which edits the font misses. */
     tellMissingEdits(message: string): void {
         showNotice(`Not every change is in the font: ${message}`);
+        noteFontLacksEdits();
     }
 
     /**
@@ -138,10 +140,10 @@ class SaveButton {
 
         // Before the font counts as changed or not.
         try {
-            await flushPendingEdits(alsoTell !== undefined);
+            await flushPendingEdits();
         } catch (error) {
             tell(
-                `Couldn’t save: ${error instanceof Error ? error.message : String(error)}`
+                `Couldn’t save: ${messageToShow(error, alsoTell !== undefined)}`
             );
             return 'failed';
         }
@@ -157,7 +159,13 @@ class SaveButton {
             const saveInMain = async () => {
                 // The main window saves what it has. This window’s last edits
                 // may still be on their way there.
-                const arrival = await handPendingEditsToMain(main);
+                let arrival: LinkedEditsArrival;
+                try {
+                    arrival = await handPendingEditsToMain(main);
+                } catch (error) {
+                    tell(`Couldn’t save: ${messageToShow(error)}`);
+                    return;
+                }
                 if (arrival.kind === 'old-main') {
                     tell(
                         'Couldn’t save from this window: the main window runs an older version of Counterpunch. Save in the main window, then reload it.'
@@ -218,7 +226,13 @@ class SaveButton {
         // since then after it.
         while (this.running) await this.running;
         if (!this.hasFontOpen()) return 'failed';
-        if (!this.isDirty()) return 'saved';
+        if (!this.isDirty()) {
+            if (!currentFont?.documentState.lacksReportedEdits) return 'saved';
+            tell(
+                'Nothing was saved: the font has no changes but the edits it’s missing.'
+            );
+            return 'failed';
+        }
         if (currentFont?.sourcePlugin.getId() === 'cloud') {
             // Every edit is on its way already; there is no file to write.
             tell(
@@ -226,7 +240,7 @@ class SaveButton {
             );
             return 'failed';
         }
-        this.running = this.saveInPlace(tell);
+        this.running = this.saveInPlace(tell, alsoTell !== undefined);
         try {
             return await this.running;
         } finally {
@@ -235,7 +249,8 @@ class SaveButton {
     }
 
     private async saveInPlace(
-        tell: (message: string) => void
+        tell: (message: string) => void,
+        isToldInLinked: boolean
     ): Promise<SaveOutcome> {
         const saveStartTime = performance.now();
         console.log('[SaveButton]', '🔵 Save button clicked');
@@ -306,9 +321,7 @@ class SaveButton {
             }
             if (!cancelled) {
                 // Say why: the button alone only flashes.
-                tell(
-                    `Couldn’t save: ${error instanceof Error ? error.message : String(error)}`
-                );
+                tell(`Couldn’t save: ${messageToShow(error, isToldInLinked)}`);
             }
             return cancelled ? 'cancelled' : 'failed';
         } finally {
