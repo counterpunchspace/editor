@@ -896,13 +896,64 @@ export function checkStructuralBurst(
     }
 
     // ── Every write does what its action says, and no more ──
-    const structures = new Map<string, StructureWrite & { window: string }>();
+    const structures = new Map<
+        string,
+        StructureWrite & { window: string; write: BurstWrite }
+    >();
     for (const write of writes)
         for (const structure of write.structures)
             structures.set(structure.item, {
                 ...structure,
-                window: write.window
+                window: write.window,
+                write
             });
+    const hadSeen = (later: BurstWrite, earlier: BurstWrite) =>
+        (later.seen[earlier.client] ?? 0) >= earlier.clock;
+    const areSimultaneous = (one: BurstWrite, other: BurstWrite) =>
+        one !== other && !hadSeen(one, other) && !hadSeen(other, one);
+    /**
+     * Of two simultaneous edits a window shows one before the other comes in
+     * and wins. Undoing the winner there brings back the first, whosever it
+     * was: it was replaced by the edit that is now undone.
+     */
+    const bringsBackStructure = (
+        { drawing, base, structure }: StructureWrite,
+        person: string
+    ) => {
+        const undone = structures.get(base ?? '');
+        return (
+            !!undone &&
+            personOf(undone.window) === person &&
+            [...structures.values()].some(
+                (other) =>
+                    other.drawing === drawing &&
+                    areSimultaneous(other.write, undone.write) &&
+                    contentOf(other.structure) === contentOf(structure)
+            )
+        );
+    };
+    const bringsBackPlace = (
+        { drawing, part, id, from, to }: ItemWrite,
+        undo: BurstWrite
+    ) => {
+        const here = (value: string | null) =>
+            writes.filter(
+                (write) =>
+                    hadSeen(undo, write) &&
+                    write.items.some(
+                        (item) =>
+                            item.drawing === drawing &&
+                            item.part === part &&
+                            item.id === id &&
+                            item.to === value
+                    )
+            );
+        return here(from).some(
+            (undone) =>
+                personOf(undone.window) === personOf(undo.window) &&
+                here(to).some((other) => areSimultaneous(other, undone))
+        );
+    };
     /** By person: the ids their edits removed and added, and old places. */
     const history = new Map<
         string,
@@ -919,7 +970,8 @@ export function checkStructuralBurst(
         };
         history.set(person, own);
         const where = `${window}: ${write.action}`;
-        for (const { drawing, structure, baseStructure } of write.structures) {
+        for (const changed of write.structures) {
+            const { drawing, structure, baseStructure } = changed;
             const [before, after] = [idsOf(baseStructure), idsOf(structure)];
             const removed = before.filter((id) => !after.includes(id));
             const added = after.filter((id) => !before.includes(id));
@@ -931,8 +983,9 @@ export function checkStructuralBurst(
                     !targets.some((id) => before.includes(id)));
             const isRight =
                 kind === 'undo'
-                    ? removed.every((id) => own.added.has(id)) &&
-                      added.every((id) => own.removed.has(id))
+                    ? (removed.every((id) => own.added.has(id)) &&
+                          added.every((id) => own.removed.has(id))) ||
+                      bringsBackStructure(changed, person)
                     : kind === 'insert-point'
                       ? !removed.length && added.length === 1
                       : kind === 'add-contour'
@@ -944,11 +997,13 @@ export function checkStructuralBurst(
             for (const id of removed) own.removed.add(id);
             for (const id of added) own.added.add(id);
         }
-        for (const { drawing, part, id, from, to } of write.items) {
+        for (const item of write.items) {
+            const { drawing, part, id, from, to } = item;
             const place = `${drawing} ${part} ${id}`;
             const isRight =
                 kind === 'undo'
-                    ? own.places.has(`${place} ${to}`)
+                    ? own.places.has(`${place} ${to}`) ||
+                      bringsBackPlace(item, write)
                     : from === null || targets.includes(id.split('/')[0]);
             if (!isRight)
                 wrong.push(`${where} moved ${place} from ${from} to ${to}`);

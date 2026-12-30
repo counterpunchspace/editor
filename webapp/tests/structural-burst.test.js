@@ -365,3 +365,104 @@ describe('what the checks find', () => {
         ).toEqual(['M1: box0 has no place']);
     });
 });
+
+// I and L2 are one person’s windows, O2 is somebody else’s.
+describe('what an undo may bring back', () => {
+    const contour = (id) => ({ id, k: 'P', c: true, n: [], t: [], s: [] });
+    const text = (...ids) =>
+        JSON.stringify({ v: 1, g: 1, shapes: ids.map(contour) });
+    const clients = { I: 1, L2: 2, O2: 3 };
+    const write = (at, window, seen, kind, change) => ({
+        at,
+        window,
+        client: clients[window],
+        clock: at,
+        seen,
+        action: kind,
+        kind,
+        targets: [],
+        structures: [],
+        items: [],
+        ...change
+    });
+    const check = (writes, drawing) => {
+        const state = { drawings: { M1: drawing }, drift: [], notices: [] };
+        return checkStructuralBurst(
+            { writes, losses: [], problems: [] },
+            { I: state, O2: state },
+            { losses: [], notices: {} }
+        ).filter((line) => line.includes('undo'));
+    };
+    const stored = (structure, anchors = {}) => ({
+        item: '1:9',
+        structure,
+        nodes: {},
+        shapes: {},
+        anchors
+    });
+
+    test.each([
+        ['a simultaneous move', {}, []],
+        ['one that the undone move had seen', { 3: 1 }, ['I: undo moved']]
+    ])('%s of a collaborator', (_name, seenByL2, expected) => {
+        const move = (from, to) => ({
+            items: [{ drawing: 'M1', part: 'anchor', id: 'a/x', from, to }]
+        });
+        const found = check(
+            [
+                write(1, 'O2', {}, 'move-anchor', {
+                    targets: ['a'],
+                    ...move('0', '10')
+                }),
+                write(2, 'L2', seenByL2, 'move-anchor', {
+                    targets: ['a'],
+                    ...move('0', '30')
+                }),
+                write(3, 'I', { 2: 2, 3: 1 }, 'undo', move('30', '10'))
+            ],
+            stored(text(), { 'a/x': '10' })
+        );
+        expect(found).toEqual(
+            expected.map((line) => expect.stringContaining(line))
+        );
+    });
+
+    test.each([
+        ['the own edit that lost to the undone one', 'L2', text('B'), 0],
+        ['what nobody had drawn', 'L2', text('C'), 1],
+        ['it by undoing a collaborator’s edit', 'O2', text('B'), 1]
+    ])('%s', (_name, winner, restored, problems) => {
+        const structure = (item, base, now, before) => ({
+            structures: [
+                {
+                    drawing: 'M1',
+                    item,
+                    base,
+                    structure: now,
+                    baseStructure: before
+                }
+            ]
+        });
+        const found = check(
+            [
+                write(1, 'I', {}, 'delete-contour', {
+                    targets: ['A'],
+                    ...structure('1:1', '0:0', text('B'), text('A', 'B'))
+                }),
+                write(2, winner, {}, 'delete-contour', {
+                    targets: ['B'],
+                    ...structure('2:2', '0:0', text('A'), text('A', 'B'))
+                }),
+                write(
+                    9,
+                    'I',
+                    { [clients[winner]]: 2, 1: 1 },
+                    'undo',
+                    structure('1:9', '2:2', restored, text('A'))
+                )
+            ],
+            stored(restored)
+        );
+        expect(found).toHaveLength(problems);
+    });
+});

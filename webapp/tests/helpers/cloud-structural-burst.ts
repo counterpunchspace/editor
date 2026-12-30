@@ -59,6 +59,13 @@ const inWindow = {
         page.evaluate((): BurstNotes =>
             (window as any).__structuralBurst.takeNotes()
         ),
+    /** Editing compiles that were called off or never came. */
+    compiles: (page: Page) =>
+        page.evaluate((): Array<{ at: number; kind: string; detail: object }> =>
+            ((window as any).__collabTrace?.entries ?? []).filter(
+                ({ kind }: any) => kind.startsWith('editing-compile-')
+            )
+        ),
     dismissNotices: (page: Page) =>
         page.evaluate(() => (window as any).__structuralBurst.dismissNotices())
 };
@@ -71,6 +78,9 @@ const SUBSET_NOTE =
     '[FontWorker] Subset key changed during outline incremental compile';
 /** Said with each undo that a collaborator’s edit rules out. */
 const REFUSED_UNDO = 'Skipping undo: a collaborator changed the same data';
+
+/** When each window was ready for the burst, on its own clock. */
+const openedAt = new WeakMap<Page, number>();
 
 /** Contours to reverse and cut, a curve, an open path and a component. */
 async function addGlyph(page: Page, reference: string): Promise<void> {
@@ -231,6 +241,10 @@ async function openGlyph(
             { timeout: 15000, message: `${name} shows the burst glyph` }
         )
         .toBe('as stored');
+    openedAt.set(
+        page,
+        await page.evaluate(() => Math.round(performance.now()))
+    );
     await page.evaluate(installStructuralBurst, {
         windowName: name,
         glyphName: GLYPH,
@@ -465,6 +479,14 @@ export async function runStructuralBurst(
                 ).length
             );
         }
+        // The canvas’s font never waits in vain for an edit (CT-110).
+        for (const { name, page } of windows())
+            expect(
+                (await inWindow.compiles(page)).filter(
+                    ({ at }) => at >= (openedAt.get(page) ?? 0)
+                ),
+                `burst: ${name} compiled every edit it waited for`
+            ).toEqual([]);
         const written = notes.writes.flatMap(({ structures }) => structures);
         record(
             `burst: ${written.length} structures and ${notes.writes.length} edits written in ${Date.now() - started} ms`
