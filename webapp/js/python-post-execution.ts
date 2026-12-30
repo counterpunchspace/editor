@@ -149,13 +149,14 @@ export function commitPythonExecutionSyntheticChanges(
                     try {
                         commitResult = bridge?.endTransaction() ?? null;
                     } catch (error) {
-                        if (didApplyOperations) {
+                        if (historyContext.isRecorded) {
                             revertCurrentFontOnce();
                         }
                         throw error;
                     }
                     const isCommitted =
-                        (didApplyOperations && commitResult !== null) ||
+                        (historyContext.isRecorded === true &&
+                            commitResult !== null) ||
                         historyContext.isPartCommitted === true;
                     if (isCommitted) {
                         window.dispatchEvent(new CustomEvent('fontModelSync'));

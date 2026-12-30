@@ -70,7 +70,12 @@ const FIELDS = [
     })
 ];
 
-function play(seed, { isStructural }) {
+/**
+ * `isStructural` adds edits of the structure. With `isShared`, people change
+ * each other’s fields and cancel edits: then each window notes in `seen`
+ * which values each field had, and `authors` who made them.
+ */
+function play(seed, { isStructural = false, isShared = false }) {
     const { below, chance } = random(seed);
     const count = 2 + below(2);
     const first = openWindow('W0', null, 100);
@@ -123,13 +128,25 @@ function play(seed, { isStructural }) {
     const items = people.map(() => 0);
     let value = 1000;
 
-    const change = (font, who, held, at = below(FIELDS.length)) => {
-        const field = FIELDS[at](who);
+    const authors = new Map();
+    const look = (win) => {
+        win.seen ??= new Map();
+        for (const [name, now] of allValues(win)) {
+            const values = win.seen.get(name) ?? [];
+            if (values.at(-1) !== now) values.push(now);
+            win.seen.set(name, values);
+        }
+    };
+    const change = (font, who, held, index = below(FIELDS.length)) => {
+        const owner = isShared ? below(3) : who;
+        const at = isShared ? `${index} ${owner}` : index;
+        const field = FIELDS[index](owner);
         // Half the time by the object it got before it waited.
         const target = (chance(0.5) && held.get(at)) || field.get(font);
         held.set(at, target);
         value += 1;
         target[field.key] = value;
+        authors.set(value, who);
         expected[who].set(at, value);
     };
     const structure = (win) =>
@@ -177,12 +194,22 @@ function play(seed, { isStructural }) {
             if (at < room.length) take(win, at + 1 + below(room.length - at));
         } else close(win, who);
         send(win);
+        if (isShared) look(win);
     }
     function close(win, who) {
         const isLast = win.isEditing || win.scripts?.length === 1;
         if (win.isEditing) {
             use(win);
-            win.engine.endTransaction();
+            if (isShared && chance(0.4)) {
+                look(win);
+                onlyOwnGoes(win, who, authors, () =>
+                    win.engine.abortTransaction({
+                        restoreModel: true,
+                        glyphNames: ['A', 'b']
+                    })
+                );
+                expect(clone(win.engine.getDocView())).toEqual(document(win));
+            } else win.engine.endTransaction();
             win.isEditing = false;
         } else if (win.scripts?.length)
             win.scripts.splice(below(win.scripts.length), 1)[0].end();
@@ -193,6 +220,7 @@ function play(seed, { isStructural }) {
     const settle = () => {
         people.forEach(send);
         for (const win of people) take(win, room.length);
+        if (isShared) people.forEach(look);
         // Nobody answers what they took.
         for (const win of people) expect(win.out).toEqual([]);
     };
@@ -201,7 +229,7 @@ function play(seed, { isStructural }) {
         send(win);
     }
     settle();
-    return { people, start, expected, items, settle };
+    return { people, start, expected, items, settle, authors };
 }
 
 /** What each person’s fields are in a window. */
@@ -212,6 +240,29 @@ const valuesIn = (win, who) => {
         return get(win.model)[key];
     });
 };
+function allValues(win) {
+    return FIELDS.flatMap((_field, at) =>
+        [0, 1, 2].map((owner) => [`${at} ${owner}`, valuesIn(win, owner)[at]])
+    );
+}
+/** `takeBack` changes no value but `who`’s, and to none from before another’s. */
+function onlyOwnGoes(win, who, authors, takeBack) {
+    const before = new Map(allValues(win));
+    takeBack();
+    for (const [name, now] of allValues(win)) {
+        const was = before.get(name);
+        if (now === was) continue;
+        const values = win.seen.get(name);
+        const since = values.slice(values.lastIndexOf(now) + 1);
+        expect([name, was, now, since.map((v) => authors.get(v))]).toEqual([
+            name,
+            was,
+            now,
+            since.map(() => who)
+        ]);
+        values.push(now);
+    }
+}
 function agree(people) {
     const json = document(people[0]);
     for (const win of people) {
@@ -271,4 +322,27 @@ test.each(seeds)('seed %i: values, with structural edits between', (seed) => {
     const { people, expected } = play(seed, { isStructural: true });
     agree(people);
     holdsEveryValue(people, expected);
+});
+
+test.each(seeds)('seed %i: people who change the same values', (seed) => {
+    const { people, settle, authors } = play(seed, { isShared: true });
+    agree(people);
+    for (const [who, win] of people.entries()) {
+        const items = buildHistoryStackItems(win.engine.getChangeLog());
+        for (const { id } of items.reverse()) {
+            use(win);
+            const before = document(win);
+            let result = null;
+            onlyOwnGoes(win, who, authors, () => {
+                result = win.engine._replayHistoryAction(
+                    'undo',
+                    ...[undefined, null, null, null],
+                    id
+                );
+            });
+            if (!result) expect(document(win)).toEqual(before);
+        }
+        settle();
+        agree(people);
+    }
 });

@@ -13,13 +13,22 @@ const {
     commitDrawing,
     compacted,
     deliver,
+    drawingOf,
     edit,
+    fontJson,
     openPair,
+    openWindow,
     path,
+    receive,
     stored,
     use
 } = require('./helpers/structural-edits');
-const { startScript } = require('./helpers/python-script');
+const { startScript, useFont } = require('./helpers/python-script');
+const {
+    commitPythonExecutionSyntheticChanges
+} = require('../js/python-post-execution');
+const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const { getRustDocBackend } = require('../js/rust-doc-store');
 
 afterEach(() => {
     closeWindows();
@@ -418,4 +427,327 @@ describe('a script whose last commit is refused', () => {
         expect(model(a)).toEqual(document(a));
         expect(node(a, 'q', 'q1').x).toBe(471);
     });
+});
+
+test('a packet costs what changed since the last one, not the font', () => {
+    const font = fontJson();
+    const extra = font.glyphs.find(({ name }) => name === 'A');
+    for (let i = 0; i < 2000; i += 1)
+        font.glyphs.push({
+            ...clone(extra),
+            id: `extra-${i}`,
+            name: `extra${i}`,
+            codepoints: []
+        });
+    const seed = new PatchSyncEngine('seed');
+    seed.initFromJson(font);
+    const state = seed.encodeDocumentSet();
+    seed.destroy();
+    const [a, b] = [openWindow('A', state, 100), openWindow('B', state, 900)];
+    const script = startScript(a);
+    const widen = (count, width) =>
+        script.run((model) => {
+            for (let i = 0; i < count; i += 1)
+                model.findGlyph(`extra${i}`).drawings[0].width = width;
+        });
+    widen(1000, 600);
+    theirs(b, 471);
+    deliver(b, a);
+    // Nothing it could lose: no write to the rooms.
+    expect(a.out).toEqual([]);
+
+    const read = jest.spyOn(getRustDocBackend(), 'doc_get_path_json');
+    const wholeGlyphs = () =>
+        read.mock.calls.filter(([, at]) => /^\["glyphs",\d+\]$/.test(at))
+            .length;
+    for (let packet = 0; packet < 10; packet += 1) {
+        read.mockClear();
+        widen(1, 700 + packet);
+        theirs(b, 480 + packet);
+        read.mockClear();
+        deliver(b, a);
+        // The script’s one glyph and the collaborator’s, before and after.
+        expect(wholeGlyphs()).toBeLessThanOrEqual(8);
+    }
+    script.end();
+    expect(a.engine.getChangeLog().length).toBeGreaterThanOrEqual(1000);
+    expect(historyItems(a)).toHaveLength(1);
+});
+
+test.each([
+    ['another glyph', 'b', [1, 0]],
+    ['the same glyph', 'A', [1, 1]]
+])(
+    'two scripts that wait don’t set each other off: %s',
+    (_what, glyphName, sent) => {
+        const [a, b] = openPair(true);
+        const c = openWindow('C', a.engine.encodeDocumentSet(), 300);
+        const scripts = [startScript(a), startScript(b)];
+        scripts[0].run((font) => mine(font, 311));
+        scripts[1].run((font) => {
+            font.findGlyph(glyphName).drawings[1].width = 610;
+        });
+        const counts = [0, 0];
+        const exchange = () => {
+            while (a.out.length || b.out.length) {
+                counts[0] += a.out.length;
+                counts[1] += b.out.length;
+                expect(counts[0] + counts[1]).toBeLessThan(10);
+                const fromB = b.out.splice(0);
+                deliver(a, b);
+                receive(a, fromB);
+            }
+        };
+        for (let packet = 0; packet < 5; packet += 1) {
+            theirs(c, 471 + packet);
+            const packets = c.out.slice();
+            deliver(c, a);
+            receive(b, packets);
+            exchange();
+        }
+        // One write each, at most, for one change each.
+        expect(counts).toEqual(sent);
+        expect(node(b, 'p', 'p1').x).toBe(311);
+        for (const script of scripts) script.end();
+        exchange();
+        expect(counts).toEqual([1, 1]);
+        expect(document(a)).toEqual(document(b));
+        for (const win of [a, b]) expect(model(win)).toEqual(document(win));
+    }
+);
+
+describe('undo of an edit that was committed in parts', () => {
+    const changeBetween = (change) => {
+        const [a, b] = openPair(true);
+        const script = startScript(a);
+        script.run((font) => mine(font, 311));
+        theirs(b, 471);
+        deliver(b, a);
+        deliver(a, b);
+        change(b);
+        deliver(b, a);
+        return { a, b, script };
+    };
+
+    test('never brings back a value from before a collaborator’s', () => {
+        const { a, script } = changeBetween((b) =>
+            edit(b, (d) => {
+                path(d, 'p').nodes[1].x = 312;
+            })
+        );
+        script.run((font) => mine(font, 400));
+        script.end();
+        const before = document(a);
+        expect(a.engine.undo('A', 'M1')).toBeNull();
+        expect(a.problems).toEqual(['blocked:collaborator-edit']);
+        expect(document(a)).toEqual(before);
+    });
+
+    test('never leaves a drawing that a collaborator added out of step', () => {
+        const [a, b] = openPair(true);
+        const script = startScript(a);
+        script.run((font) => {
+            for (const drawing of font.findGlyph('A').drawings)
+                path(drawing, 'q').removeNode(1);
+        });
+        theirs(b, 471);
+        deliver(b, a);
+        deliver(a, b);
+        use(b);
+        b.engine.beginTransaction('add', null, {
+            compileChangeSource: 'font-info',
+            compileEditType: null
+        });
+        const source = clone(stored(b));
+        b.engine.applySyntheticChangeSet(
+            'add',
+            [
+                {
+                    op: 'add',
+                    path: ['glyphs', 'A', 'layers', 'free'],
+                    oldValue: undefined,
+                    newValue: {
+                        ...source,
+                        id: 'free',
+                        master: { type: 'FreeFloating' },
+                        location: { wght: 5 }
+                    }
+                }
+            ],
+            { compileChangeSource: 'font-info', compileEditType: null }
+        );
+        b.engine.endTransaction();
+        deliver(b, a);
+        script.run((font) => {
+            font.findGlyph('A').drawings[0].width = 640;
+        });
+        script.end();
+        const before = document(a);
+        expect(a.engine.undo('A', 'M1')).toBeNull();
+        expect(a.problems).toEqual(['blocked:collaborator-edit']);
+        expect(document(a)).toEqual(before);
+    });
+});
+
+describe('an edit that is cancelled after a part was committed', () => {
+    /** Opens an editor transaction, and commits a part of it. */
+    const openEdit = (historyItemId = null) => {
+        const [a, b] = openPair(true);
+        if (historyItemId) {
+            use(a);
+            a.engine.beginTransaction('earlier', null, {
+                historyItemId,
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
+            });
+            drawingOf(a).anchors[0].x = 111;
+            a.engine.endTransaction();
+            deliver(a, b);
+        }
+        const start = document(a);
+        use(a);
+        a.engine.beginTransaction('drag', null, {
+            historyItemId,
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: null
+        });
+        path(drawingOf(a), 'p').nodes[1].x = 311;
+        drawingOf(a).width = 640;
+        theirs(b, 471);
+        deliver(b, a);
+        expect(a.out.length).toBeGreaterThan(0);
+        deliver(a, b);
+        const cancel = () => {
+            use(a);
+            a.engine.abortTransaction({
+                restoreModel: true,
+                glyphNames: ['A']
+            });
+            deliver(a, b);
+        };
+        const expected = clone(start);
+        const drawing = expected.glyphs.find(({ name }) => name === 'A')
+            .layers[0];
+        drawing.shapes.find(({ id }) => id === 'q').nodes[1].x = 471;
+        return { a, b, cancel, expected, drawing };
+    };
+
+    test('is gone, and can’t be redone', () => {
+        const { a, b, cancel, expected } = openEdit();
+        cancel();
+        for (const win of [a, b]) {
+            expect(document(win)).toEqual(expected);
+            expect(model(win)).toEqual(expected);
+        }
+        expect(a.problems).toEqual([]);
+        expect(a.engine.canRedo('A', 'M1')).toBe(false);
+        expect(a.engine.canUndo('A', 'M1')).toBe(false);
+    });
+
+    test('leaves the earlier edits of its history item, and their undo', () => {
+        const { a, cancel, expected } = openEdit('burst');
+        cancel();
+        expect(document(a)).toEqual(expected);
+        expect(a.engine.canRedo('A', 'M1')).toBe(false);
+        expect(a.engine.undo('A', 'M1')).not.toBeNull();
+        expect(stored(a).anchors[0].x).toBe(100);
+        expect(a.engine.redo('A', 'M1')).not.toBeNull();
+        expect(document(a)).toEqual(expected);
+    });
+
+    test('keeps only what a collaborator changed since, and says so', () => {
+        const { a, b, cancel, expected, drawing } = openEdit();
+        edit(b, (d) => {
+            path(d, 'p').nodes[1].x = 312;
+        });
+        deliver(b, a);
+        cancel();
+        drawing.shapes.find(({ id }) => id === 'p').nodes[1].x = 312;
+        for (const win of [a, b]) {
+            expect(document(win)).toEqual(expected);
+            expect(model(win)).toEqual(expected);
+        }
+        expect(a.problems).toEqual(['blocked:edit-partly-kept']);
+        expect(a.engine.canUndo('A', 'M1')).toBe(false);
+    });
+
+    test('is the same in the user’s other window', () => {
+        const [main, collaborator] = openPair(true);
+        const linked = openWindow('L', main.engine.encodeDocumentSet(), 500);
+        use(linked);
+        linked.engine.beginTransaction('drag', null, {
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: null
+        });
+        drawingOf(linked).width = 640;
+        theirs(collaborator, 471);
+        const packets = collaborator.out.slice();
+        deliver(collaborator, main);
+        receive(linked, packets);
+        deliver(linked, main, FROM_LINKED);
+        use(linked);
+        linked.engine.abortTransaction({
+            restoreModel: true,
+            glyphNames: ['A']
+        });
+        deliver(linked, main, FROM_LINKED);
+        expect(document(main)).toEqual(document(linked));
+        expect(stored(main).width).toBe(500);
+        for (const win of [main, linked]) {
+            expect(win.engine.canUndo('A', 'M1')).toBe(false);
+            expect(win.engine.canRedo('A', 'M1')).toBe(false);
+        }
+    });
+});
+
+test('a script isn’t told that a part was committed when it was refused', () => {
+    const [a, b] = openPair(true);
+    const script = startScript(a);
+    script.run((font) => mine(font, 311));
+    jest.spyOn(a.engine, '_commitOperationsInner').mockImplementationOnce(
+        () => {
+            throw new Error('no');
+        }
+    );
+    theirs(b, 471);
+    deliver(b, a);
+    expect(script.context.isPartCommitted).not.toBe(true);
+    expect(() => script.end()).toThrow('no');
+});
+
+test('what a listener takes from the model while a change comes in stays itself', () => {
+    const [a, b] = openPair(true);
+    const script = startScript(a);
+    script.run((font) => mine(font, 311));
+    let held = null;
+    a.engine.onAfterSync(() => {
+        held = path(a.model.findGlyph('A').drawings[0], 'p').nodes[2];
+    });
+    edit(b, (d) => path(d, 'p').removeNode(0));
+    deliver(b, a);
+    const { id, x } = path(a.model.findGlyph('A').drawings[0], 'p').nodes[2];
+    expect(held.id).toBe(id);
+    expect(held.x).toBe(x);
+    script.end();
+});
+
+test('another font opened meanwhile isn’t touched by the script’s end', () => {
+    const [a, b] = openPair(true);
+    const script = startScript(a);
+    script.run((font) => mine(font, 311));
+    theirs(b, 471);
+    deliver(b, a);
+    // Opening a font ends the engine of the one before.
+    a.engine.destroy();
+    const other = openWindow('other');
+    const untouched = document(other);
+    useFont(other);
+    commitPythonExecutionSyntheticChanges(
+        window.fontManager.currentFont,
+        script.context,
+        other.engine
+    );
+    expect(document(other)).toEqual(untouched);
+    expect(model(other)).toEqual(untouched);
+    expect(other.out).toEqual([]);
 });

@@ -84,6 +84,8 @@ export type PythonEditContext = PythonEditBaseline & {
     releaseRecordingSuppression?: (() => void) | null;
     font?: PythonEditFont | null;
     bridge?: PythonEditBridge | null;
+    /** Some of it was recorded in the transaction. */
+    isRecorded?: boolean;
     /** Some of it was committed while the script waited. */
     isPartCommitted?: boolean;
     /** It changed a font that can’t be changed. */
@@ -605,6 +607,7 @@ export function recordPythonEdits(
             compileEditType: null
         }
     );
+    context.isRecorded = true;
     return true;
 }
 
@@ -614,6 +617,12 @@ function followHeldItems(): void {
     const follow = followItems;
     followItems = null;
     follow?.();
+}
+function watchHeldItems(): void {
+    const handle = getRustDocHandle(
+        window.fontManager?.currentFont?.babelfontData
+    );
+    followItems = handle === null ? null : watchItemMoves(handle);
 }
 
 /** One for all scripts of the window: a transaction has it once. */
@@ -625,15 +634,19 @@ const participant: OpenTransactionParticipant = {
             PythonEditBridge | null | undefined;
         if (!font || !bridge) return;
         const [context] = contextsOf(font, bridge);
-        if (context && recordPythonEdits(context, font, bridge))
-            context.isPartCommitted = true;
+        if (context) recordPythonEdits(context, font, bridge);
     },
-    beforeModelRewrite: () => {
-        const data = window.fontManager?.currentFont?.babelfontData;
-        const handle = getRustDocHandle(data);
-        followItems = handle === null ? null : watchItemMoves(handle);
+    partsCommitted: (isAny) => {
+        for (const context of openContexts)
+            if (context.isRecorded && context.bridge === window.patchSyncEngine)
+                context.isPartCommitted = isAny;
     },
-    afterModelRewrite: followHeldItems,
+    beforeModelRewrite: watchHeldItems,
+    // Listeners can still change the model.
+    afterModelRewrite: () => {
+        followHeldItems();
+        watchHeldItems();
+    },
     modelSettled: () => {
         followHeldItems();
         renewBaselines();

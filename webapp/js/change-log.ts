@@ -715,6 +715,8 @@ export type ChangeLogEntryLike = ChangeLogCoreFields &
 export interface HistoryStackItem {
     id: string;
     entries: ChangeLogEntry[];
+    /** Change-log index of each entry; an open edit commits in parts. */
+    entrySeqs: number[];
     timestamp: number;
     transactionDurationMs: number | null;
     windowRoleLabel: string;
@@ -1262,6 +1264,60 @@ export function isReplayableHistoryEntry(entry: ChangeLogEntry): boolean {
     return rawOld !== undefined || rawNew !== undefined;
 }
 
+/** The item with `replace(entry)` in place of each of its entries. */
+export function withHistoryEntries(
+    item: HistoryStackItem,
+    replace: (entry: ChangeLogEntry) => ChangeLogEntry[]
+): HistoryStackItem {
+    const entries: ChangeLogEntry[] = [];
+    const entrySeqs: number[] = [];
+    for (const [index, entry] of item.entries.entries())
+        for (const next of replace(entry)) {
+            entries.push(next);
+            entrySeqs.push(item.entrySeqs[index]);
+        }
+    const touchedPaths = [...new Set(entries.map(({ path }) => path))];
+    return { ...item, entries, entrySeqs, touchedPaths };
+}
+
+export const filterHistoryItem = (
+    item: HistoryStackItem,
+    keeps: (entry: ChangeLogEntry) => boolean
+): HistoryStackItem =>
+    withHistoryEntries(item, (entry) => (keeps(entry) ? [entry] : []));
+
+/**
+ * An undo that names a transaction is of an edit that was cancelled or
+ * failed after a part of it was committed. It takes those entries out of the
+ * item for good: they can’t be redone, and what else the item holds stays.
+ */
+const takesTransactionBack = (entry: ChangeLogEntry): boolean =>
+    entry.historyAction === 'undo' && entry.transactionId !== null;
+
+function takeTransactionBack(
+    item: MutableHistoryStackItem,
+    { transactionId, windowId }: ChangeLogEntry,
+    state: HistoryState
+): void {
+    const { entries, entrySeqs } = withHistoryEntries(item, (entry) =>
+        entry.transactionId === transactionId && entry.windowId === windowId
+            ? []
+            : [entry]
+    );
+    // Each entry of the same undo comes here.
+    if (entries.length === item.entries.length) return;
+    const place = state.orderedItemIds.indexOf(item.id);
+    state.orderedItemIds.splice(place, 1);
+    state.itemsById.delete(item.id);
+    for (const scopeKey of item.scopeKeys)
+        for (const stacks of [state.activeByScope, state.undoneByScope])
+            removeFromStack(getStack(stacks, scopeKey), item.id);
+    if (!entries.length) return;
+    for (const [index, entry] of entries.entries())
+        processHistoryEntry(entry, state, entrySeqs[index]);
+    state.orderedItemIds.splice(place, 0, state.orderedItemIds.pop()!);
+}
+
 function processHistoryEntry(
     entry: ChangeLogEntry,
     state: HistoryState,
@@ -1275,6 +1331,7 @@ function processHistoryEntry(
             item = {
                 id: entry.historyItemId,
                 entries: [],
+                entrySeqs: [],
                 timestamp: entry.timestamp,
                 transactionDurationMs: entry.transactionDurationMs ?? null,
                 windowRoleLabel: entry.windowRoleLabel,
@@ -1325,6 +1382,7 @@ function processHistoryEntry(
         }
         const item = ensureItem(entry);
         item.entries.push(entry);
+        item.entrySeqs.push(seq);
         item.timestamp = entry.timestamp;
         item.transactionDurationMs =
             entry.transactionDurationMs ?? item.transactionDurationMs;
@@ -1467,6 +1525,10 @@ function processHistoryEntry(
     }
 
     const item = itemsById.get(targetItemId);
+    if (takesTransactionBack(entry)) {
+        if (item) takeTransactionBack(item, entry, state);
+        return;
+    }
     if (item) {
         const itemScopeKeys =
             item.scopeKeys.size > 0 ? [...item.scopeKeys] : [glyphScopeKey];
