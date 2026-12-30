@@ -481,7 +481,7 @@ handover.addEventListener(
         if (data?.type !== 'request' || !api || data.key !== api.documentKey)
             return;
         if (data.instance === api.instance) return;
-        const stillWriting = commitPendingEditsNow();
+        const stillWriting = commitPendingEditsNow({ ignoreReported: true });
         const manager = window.fontManager;
         const font = manager?.currentFont ?? null;
         const dirty =

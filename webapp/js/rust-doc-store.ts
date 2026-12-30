@@ -20,6 +20,7 @@ export type RustDocBackend = typeof webWasm & {
     doc_batch_outline_compatibility_summary?(handle: number): string;
     doc_wrong_contour_direction_glyph_names?(handle: number): string;
     doc_meta_revision?(handle: number): number;
+    doc_glyph_revision?(handle: number, glyphName: string): number;
     doc_array_splice_discard?(
         handle: number,
         pathJson: string,
@@ -978,6 +979,24 @@ export function getRustGlyphLayerCount(
 export function getRustDocRevision(handle: number): number {
     try {
         return getRustDocBackend().doc_revision(handle);
+    } catch {
+        return 0;
+    }
+}
+
+/**
+ * A number that changes with every write to the glyph, whoever makes it, and
+ * never comes back; 0 when the document has no such glyph.
+ */
+export function getRustDocGlyphRevision(
+    handle: number,
+    glyphName: string
+): number {
+    try {
+        const backend = getRustDocBackend();
+        return typeof backend.doc_glyph_revision === 'function'
+            ? backend.doc_glyph_revision(handle, glyphName)
+            : backend.doc_revision(handle);
     } catch {
         return 0;
     }

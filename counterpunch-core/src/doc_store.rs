@@ -14,6 +14,7 @@
 //! `Arc<babelfont::Glyph>` pointers zero-copy; mutating a glyph clones only
 //! that single glyph via `Arc::make_mut`.
 
+use crate::glyph_slots::GlyphSlots;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use smol_str::SmolStr;
@@ -1360,7 +1361,7 @@ pub struct RustDoc {
     pub meta: Arc<Map<String, Value>>,
     /// Ordered glyph records, CoW-shared via `GlyphSlot::Typed(Arc<babelfont::Glyph>)`
     /// (or `GlyphSlot::Raw` for partial test fixtures).
-    pub glyphs: Vec<GlyphSlot>,
+    pub glyphs: GlyphSlots,
     /// First index of each glyph name in `glyphs`.
     pub glyph_index: HashMap<SmolStr, usize>,
     /// Monotonic revision counter bumped on every mutation.
@@ -1399,7 +1400,7 @@ impl RustDoc {
             Some(Value::Array(arr)) => arr,
             _ => Vec::new(),
         };
-        let mut glyphs = Vec::with_capacity(raw_glyphs.len());
+        let mut glyphs = GlyphSlots::with_capacity(raw_glyphs.len());
         let mut glyph_index = HashMap::with_capacity(raw_glyphs.len());
         for (i, g) in raw_glyphs.into_iter().enumerate() {
             let slot = GlyphSlot::from_value(g);
@@ -2053,6 +2054,11 @@ impl RustDoc {
             }
         }
         out
+    }
+
+    /// The revision of one glyph: another number after every write to it.
+    pub fn glyph_revision(&self, name: &str) -> Option<u64> {
+        self.glyphs.revision(*self.glyph_index.get(name)?)
     }
 
     /// Invalidate cached dependency maps (call on structural/component/metrics-key writes).
@@ -3593,7 +3599,7 @@ impl RustDoc {
             .into_iter()
             .map(Some)
             .collect();
-        let mut next = Vec::with_capacity(keep_indices.len());
+        let mut next = GlyphSlots::with_capacity(keep_indices.len());
         for &idx in keep_indices {
             if let Some(slot) = slots[idx].take() {
                 next.push(slot);
@@ -4349,6 +4355,7 @@ impl RustDoc {
                         let out = if collect_removed {
                             self.glyphs
                                 .splice(s..end, replacement)
+                                .into_iter()
                                 .map(|g| g.to_value())
                                 .collect()
                         } else {

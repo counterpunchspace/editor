@@ -205,18 +205,115 @@ describe('edits main has received but not in its font', () => {
         pair.edit();
         expect(await arrival()).toMatchObject({
             kind: 'incomplete',
-            hint: 'The font is read-only in the main window.'
+            hint: 'The font is read-only in the main window. Try again to go on without it.'
         });
+    });
+
+    /** Wait as a save does, which then tells the user what is missing. */
+    const report = async () => {
+        const result = await arrival();
+        result.noteReported?.();
+        return result.kind === 'incomplete' ? result.hint : result.kind;
+    };
+
+    test('an edit refused while read-only is reported once, and counts on closing until it applies', async () => {
+        state.error = new ReadOnlyFontError('You can only view it.', 'edit');
+        pair.edit();
+        expect(await report()).toContain('read-only');
+        expect(await report()).toBe('complete');
+        expect(pair.main.lacksLinkedEdits()).toBe(true);
+        pair.edit();
+        expect(await report()).toContain('read-only');
+
+        state.error = null;
+        pair.main._replayAllRefusedLinkedPackets();
+        expect(pair.main.lacksLinkedEdits()).toBe(false);
+        expect(applied).toHaveLength(2);
+    });
+
+    test('each later edit of a glyph that failed is reported again', async () => {
+        state.loaded.add('glyph:id-X').add('glyph:id-Y');
+        state.error = new Error('broken');
+        pair.edit('glyph:id-X');
+        expect(await report()).toContain('the glyph “X”');
+        state.error = null;
+        pair.edit('glyph:id-X');
+        pair.edit('glyph:id-Y');
+        expect(await report()).toContain('the glyph “X”');
+        expect(await report()).toBe('complete');
+        expect(pair.main.lacksLinkedEdits(pair.linked)).toBe(false);
+        expect(applied).toEqual(['glyph:id-Y']);
+    });
+
+    test('an edit that got lost before others is reported once', async () => {
+        const { _channel: channel } = pair.linked;
+        const post = channel.postMessage;
+        channel.postMessage = () => {
+            throw new Error('can’t be cloned');
+        };
+        pair.edit();
+        await settle();
+        channel.postMessage = post;
+        pair.edit();
+        expect(await report()).toContain('An edit got lost');
+        expect(await report()).toBe('complete');
+        expect(applied).toHaveLength(1);
+    });
+
+    test.each([
+        [
+            'never comes',
+            () => (pair.main._channel.onmessage = null),
+            'font-core'
+        ],
+        ['waits for a glyph that never loads', () => {}, 'glyph:id-X']
+    ])(
+        'an edit that %s is reported once, then saving goes on',
+        async (_name, prepare, documentId) => {
+            prepare();
+            pair.edit(documentId);
+            await settle();
+            jest.useFakeTimers();
+            try {
+                const wait = report();
+                await jest.advanceTimersByTimeAsync(6000);
+                expect(await wait).toContain('the next try goes on without');
+                expect(await report()).toBe('complete');
+            } finally {
+                jest.useRealTimers();
+            }
+        }
+    );
+
+    test('a window that lost its main window says to close or reload it', async () => {
+        pair.main._channel.onmessage = null;
+        pair.edit();
+        pair.linked._mainLiveness = { kind: 'linked-detached' };
+        jest.useFakeTimers();
+        try {
+            const wait = arrival();
+            await jest.advanceTimersByTimeAsync(6000);
+            expect((await wait).hint).toContain('close or reload');
+        } finally {
+            jest.useRealTimers();
+        }
+        const without = await pair.linked.waitUntilMainHasAllSent(undefined);
+        expect(without.hint).toContain('close or reload');
     });
 
     test('an edit that failed to apply is reported once, then saving goes on', async () => {
         state.loaded.add('glyph:id-X');
         state.error = new Error('broken');
         pair.edit('glyph:id-X');
-        expect(await arrival()).toMatchObject({
+        const failed = {
             kind: 'incomplete',
             hint: expect.stringContaining('an edit of the glyph “X”')
-        });
+        };
+        // Nobody told the user yet.
+        expect(await arrival()).toMatchObject(failed);
+        const told = await arrival();
+        expect(told).toMatchObject(failed);
+        told.noteReported();
         expect(await arrival()).toEqual(COMPLETE);
     });
 });

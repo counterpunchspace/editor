@@ -198,6 +198,7 @@ describe('Save in a linked window', () => {
     test('CT-90: fails when the main window doesn’t get the last edit', async () => {
         const windows = windowsWithPendingEdit();
         pair = windows.pair;
+        windows.main.saveButton.tellMissingEdits = jest.fn();
         // Main doesn’t read its channel.
         pair.main._channel.onmessage = null;
         jest.useFakeTimers();
@@ -211,6 +212,9 @@ describe('Save in a linked window', () => {
 
         expect(windows.main.saveButton.handleSave).not.toHaveBeenCalled();
         expect(windows.linkedState.isUnsaved).toBe(true);
+        expect(windows.main.saveButton.tellMissingEdits).toHaveBeenCalledWith(
+            expect.stringContaining('latest edits didn’t arrive')
+        );
         expect(
             document.querySelector('.font-window-notice').textContent
         ).toContain('the main window didn’t receive your latest edits');

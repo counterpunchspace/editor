@@ -105,6 +105,22 @@ export async function resolveInside(
     }
 }
 
+/**
+ * What to tell the user when nothing was written to a file from
+ * `showSaveFilePicker`. The browser empties a file that exists as soon as the
+ * user chooses it. It is never removed: nothing tells whether it’s new.
+ */
+export async function emptiedFileNote(
+    handle: FileSystemFileHandle
+): Promise<string> {
+    try {
+        if ((await handle.getFile()).size > 0) return '';
+    } catch {
+        return ''; // gone
+    }
+    return `“${handle.name}” is empty now, because the browser empties a file as soon as you choose it. Try again to fill it.`;
+}
+
 export async function isSameEntry(
     a: FileSystemHandle | undefined,
     b: FileSystemHandle | undefined

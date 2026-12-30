@@ -21,6 +21,7 @@ import {
     showLostEditsOfClosedWindow
 } from './structural-edit-notices';
 import { unwrapRustDocProxiesForStructuredClone } from './rust-doc-store';
+import { forgetClosedLinkedWindows } from './linked-windows';
 import { Logger } from './logger';
 import { endLoadingCursor } from './loading-cursor';
 import APP_SETTINGS from './settings';
@@ -477,22 +478,38 @@ const LINKED_BOOTSTRAP_HISTORY_LIMIT = 80;
 /** Whether main’s font holds a linked window’s edits. `hint` is for the user. */
 export type LinkedEditsArrival =
     | { kind: 'complete' }
-    | { kind: 'incomplete'; hint: string; mayStillArrive: boolean }
+    | {
+          kind: 'incomplete';
+          hint: string;
+          mayStillArrive: boolean;
+          /**
+           * To call once the user was told. The next wait then goes on
+           * without these edits, so that nothing blocks saving for ever.
+           */
+          noteReported?: () => void;
+      }
     /** Main runs a version that can’t tell. */
     | { kind: 'old-main' };
 
-const NOT_ARRIVED: LinkedEditsArrival = {
+const CUT_OFF_HINT =
+    'The linked window lost its main window: close or reload the linked window.';
+
+const notArrived = (isCutOff: boolean): LinkedEditsArrival => ({
     kind: 'incomplete',
-    hint: 'Try again in a moment.',
+    hint: isCutOff ? CUT_OFF_HINT : 'Try again in a moment.',
     mayStillArrive: true
-};
+});
 
 type LinkedEditsWaiter = {
     windowId: string;
     /** The last message with edits that window sent before the wait. */
     serial: number;
-    /** Documents with held edits once that message was in; later ones don’t count. */
-    heldDocumentIds: string[] | null;
+    /** That window lost its main window. */
+    isCutOff: boolean;
+    /** How often main had reported missing edits when the wait began. */
+    reportCount: number;
+    /** The edits held once that message was in; later ones don’t count. */
+    held: Set<YjsUpdatePacket> | null;
     settle: (arrival: LinkedEditsArrival) => void;
 };
 
@@ -533,6 +550,10 @@ export function parseWindowSyncMessage(raw: unknown): SyncMessage | null {
     return msg as unknown as SyncMessage;
 }
 
+function documentIdOf(packet: YjsUpdatePacket): string {
+    return packet.documentId || FONT_CORE_DOCUMENT_ID;
+}
+
 // ── WindowSync class ────────────────────────────────────────────────
 
 export class WindowSync {
@@ -542,8 +563,16 @@ export class WindowSync {
     private _peers = new Set<string>();
     /** Documents whose packet failed to apply here; later ones are refused. */
     private readonly _stoppedDocuments = new Set<string>();
-    /** Those a save has told the user about; the next one goes on without. */
-    private readonly _reportedStoppedDocuments = new Set<string>();
+    /**
+     * Main only: linked windows’ edits that will never be in the font and
+     * that the user wasn’t told about yet. An edit that got lost on its way
+     * here has no known document.
+     */
+    private readonly _lostEdits = new Set<{ documentId: string | null }>();
+    /** Main only: held or refused edits the user was told about. */
+    private readonly _reportedEdits = new WeakMap<YjsUpdatePacket, number>();
+    /** Counts the reports, so that a wait begun before one still fails. */
+    private _reportCount = 0;
     /**
      * Main only: linked-window packets main refused because the font was
      * read-only, per document in arrival order. Each one went on to the
@@ -630,6 +659,11 @@ export class WindowSync {
     private _sentSerial = 0;
     /** The serial of the last message with edits that came, per window. */
     private readonly _receivedSerials = new Map<string, number>();
+    /** Per window, up to where the user knows that messages are missing. */
+    private readonly _reportedSerials = new Map<
+        string,
+        { serial: number; report: number }
+    >();
     /** Main only: saves and the like that wait for linked windows’ edits. */
     private readonly _receiptWaiters = new Set<LinkedEditsWaiter>();
     private _destroyed = false;
@@ -2182,7 +2216,7 @@ export class WindowSync {
         }
         this._inFlightHydrationByKey.clear();
         for (const waiter of [...this._receiptWaiters])
-            waiter.settle(NOT_ARRIVED);
+            waiter.settle(notArrived(waiter.isCutOff));
         if (
             window.windowRole?.isMainWindow?.() === true &&
             this._inboundQueue.length > 0 &&
@@ -2197,7 +2231,8 @@ export class WindowSync {
         this._heldUntilLoaded.clear();
         this._refusedWhileReadOnly.clear();
         this._stoppedDocuments.clear();
-        this._reportedStoppedDocuments.clear();
+        this._lostEdits.clear();
+        forgetClosedLinkedWindows();
         this._peers.clear();
         this._mainWindowClosingListeners.clear();
         if (
@@ -2381,8 +2416,8 @@ export class WindowSync {
     private _sendYjsUpdate(packets: YjsUpdatePacket[]): void {
         this._send({
             type: 'yjs-update',
-            // A message that fails to go out leaves a gap, and main then
-            // rightly counts as missing it.
+            // A message that fails to go out leaves a gap, by which main
+            // knows that it misses one.
             serial: ++this._sentSerial,
             updates: packets
         });
@@ -2441,7 +2476,10 @@ export class WindowSync {
      */
     private _packetsReadyToApply(packet: YjsUpdatePacket): YjsUpdatePacket[] {
         const documentId = packet.documentId || FONT_CORE_DOCUMENT_ID;
-        if (this._stoppedDocuments.has(documentId)) return [];
+        if (this._stoppedDocuments.has(documentId)) {
+            this._noteLostEdit(documentId);
+            return [];
+        }
         if (documentIsLoaded(this._bridge, documentId)) {
             return this._heldUntilLoaded.has(documentId)
                 ? [...this._heldUntilLoaded.take(documentId), packet]
@@ -2572,6 +2610,7 @@ export class WindowSync {
                     // An earlier packet of this document failed to apply:
                     // nothing after it applies or goes on to the room ahead
                     // of it. The document is broken until reload.
+                    this._noteLostEdit(packetDocumentId);
                     continue;
                 }
                 const update = toUint8Array(packet.update);
@@ -2717,6 +2756,7 @@ export class WindowSync {
      */
     private _stopDocument(packetDocumentId: string, error: unknown): void {
         this._stoppedDocuments.add(packetDocumentId);
+        this._noteLostEdit(packetDocumentId);
         this._refusedWhileReadOnly.delete(packetDocumentId);
         this._heldUntilLoaded.take(packetDocumentId);
         this._bridge.markDocumentBroken(packetDocumentId, toError(error));
@@ -2916,8 +2956,7 @@ export class WindowSync {
                 break;
             case 'yjs-update':
                 this._peers.add(msg.windowId);
-                if (msg.serial)
-                    this._receivedSerials.set(msg.windowId, msg.serial);
+                if (msg.serial) this._noteSerial(msg.windowId, msg.serial);
                 this._queueYjsUpdate(msg);
                 break;
             case 'full-state-request':
@@ -3265,44 +3304,95 @@ export class WindowSync {
     waitUntilMainHasAllSent(
         main: WindowSync | undefined
     ): Promise<LinkedEditsArrival> {
-        if (!main) return Promise.resolve(NOT_ARRIVED);
+        const isCutOff = this.mainMissingLatched;
+        if (!main) return Promise.resolve(notArrived(isCutOff));
         if (typeof main._whenEditsArrived !== 'function')
             return Promise.resolve({ kind: 'old-main' });
         this._flushOutboundBroadcast();
-        return main._whenEditsArrived(this._bridge.windowId, this._sentSerial);
+        return main._whenEditsArrived(
+            this._bridge.windowId,
+            this._sentSerial,
+            isCutOff
+        );
     }
     /**
      * Main only: wait until the edits that came from linked windows, open or
      * closed since, are in the font.
      */
     waitForHeldLinkedEdits(): Promise<LinkedEditsArrival> {
-        return this._whenEditsArrived('', 0);
+        return this._whenEditsArrived('', 0, false);
     }
     /**
-     * Main only: whether edits of linked windows aren’t in the font now: any
-     * that came, and those `linked` sent.
+     * Main only: why a save would fail at once, whatever it waits for:
+     * edits that will never come, or not while the font is read-only.
      */
-    lacksLinkedEdits(linked?: WindowSync): boolean {
+    unreportedLostEdits(): LinkedEditsArrival {
+        const lost = [...this._lostEdits].filter(
+            ({ documentId }) =>
+                documentId === null || this._isInFont(documentId)
+        );
+        const refused = this._refusedLinkedEdits().filter(
+            (packet) => !this._reportedEdits.has(packet)
+        );
+        if (!lost.length && !refused.length) return { kind: 'complete' };
+        const failed = lost.flatMap(({ documentId }) => documentId ?? []);
+        const reasons = [
+            lost.length > failed.length &&
+                'An edit got lost on its way to the main window.',
+            failed.length &&
+                `The main window couldn’t apply an edit of ${this._describeDocuments(failed)}, so the font doesn’t have it.`,
+            refused.length && 'The font is read-only in the main window.',
+            'Try again to go on without it.'
+        ];
+        return {
+            kind: 'incomplete',
+            hint: reasons.filter(Boolean).join(' '),
+            mayStillArrive: false,
+            noteReported: () => {
+                for (const edit of lost) this._lostEdits.delete(edit);
+                this._noteEditsReported(refused);
+            }
+        };
+    }
+    /** Main only: whether edits `linked` sent are still on their way. */
+    hasUnreadEditsOf(linked: WindowSync): boolean {
+        linked._flushOutboundBroadcast();
+        return !this._isSerialSettled(
+            linked._bridge.windowId,
+            linked._sentSerial
+        );
+    }
+    /**
+     * Main only: whether closing would lose edits of linked windows: any
+     * that came, and those `linked` sent. Those that can still get into the
+     * font count even when the user knows about them, unless
+     * `ignoreReported`.
+     */
+    lacksLinkedEdits(linked?: WindowSync, ignoreReported = false): boolean {
         // A linked window of an older version can’t say what it sent.
         if (linked && typeof linked._sentSerial !== 'number') return true;
-        linked?._flushOutboundBroadcast();
-        const arrival = this._linkedEditsArrival({
-            windowId: linked?._bridge.windowId ?? '',
-            serial: linked?._sentSerial ?? 0,
-            heldDocumentIds: null
-        });
-        return arrival.kind !== 'complete';
+        return (
+            (linked !== undefined && this.hasUnreadEditsOf(linked)) ||
+            this._inboundQueue.length > 0 ||
+            this.unreportedLostEdits().kind !== 'complete' ||
+            [...this._refusedLinkedEdits(), ...this._heldLinkedEdits()].some(
+                (packet) => !ignoreReported || !this._reportedEdits.has(packet)
+            )
+        );
     }
     private _whenEditsArrived(
         windowId: string,
-        serial: number
+        serial: number,
+        isCutOff: boolean
     ): Promise<LinkedEditsArrival> {
-        if (this._destroyed) return Promise.resolve(NOT_ARRIVED);
+        if (this._destroyed) return Promise.resolve(notArrived(isCutOff));
         return new Promise((resolve) => {
             const waiter: LinkedEditsWaiter = {
                 windowId,
                 serial,
-                heldDocumentIds: null,
+                isCutOff,
+                reportCount: this._reportCount,
+                held: null,
                 settle: (arrival) => {
                     clearTimeout(timer);
                     this._receiptWaiters.delete(waiter);
@@ -3319,90 +3409,127 @@ export class WindowSync {
             this._reportReceipts();
         });
     }
-    /**
-     * Whether the font holds what the waiter waits for. An edit of a deleted
-     * glyph isn’t missing from the font. It stays held all the same, and
-     * applies if the deletion is undone.
-     */
-    private _linkedEditsArrival(
-        waiter: Omit<LinkedEditsWaiter, 'settle'>
-    ): LinkedEditsArrival {
-        if (
-            (this._receivedSerials.get(waiter.windowId) ?? 0) < waiter.serial ||
-            this._inboundQueue.length
-        )
-            return NOT_ARRIVED;
-        const isInFont = (documentId: string) =>
-            this._bridge.isDeletedGlyphDocument?.(documentId) !== true;
-        const stopped = [...this._stoppedDocuments].filter(
-            (documentId) =>
-                isInFont(documentId) &&
-                !this._reportedStoppedDocuments.has(documentId)
+    /** Whether the font holds what the waiter waits for. */
+    private _linkedEditsArrival(waiter: LinkedEditsWaiter): LinkedEditsArrival {
+        const { windowId, serial, isCutOff, reportCount } = waiter;
+        if (!this._isSerialSettled(windowId, serial, reportCount))
+            return {
+                kind: 'incomplete',
+                hint: isCutOff
+                    ? CUT_OFF_HINT
+                    : 'They may still come. If they don’t, the next try goes on without them.',
+                mayStillArrive: true,
+                noteReported: () => {
+                    const reported =
+                        this._reportedSerials.get(windowId)?.serial ?? 0;
+                    this._reportedSerials.set(windowId, {
+                        serial: Math.max(reported, serial),
+                        report: ++this._reportCount
+                    });
+                }
+            };
+        if (this._inboundQueue.length) return notArrived(isCutOff);
+        const lost = this.unreportedLostEdits();
+        if (lost.kind !== 'complete') return lost;
+        const held = this._heldLinkedEdits().filter(
+            (packet) =>
+                (this._reportedEdits.get(packet) ?? Infinity) > reportCount &&
+                waiter.held?.has(packet) !== false
         );
-        if (stopped.length)
-            return {
-                kind: 'incomplete',
-                hint: `The main window couldn’t apply an edit of ${stopped
-                    .map((documentId) => this._describeDocument(documentId))
-                    .join(
-                        ', '
-                    )}, so the font doesn’t have it. Try again to go on without it.`,
-                mayStillArrive: false
-            };
-        if ([...this._refusedWhileReadOnly.keys()].some(isInFont))
-            return {
-                kind: 'incomplete',
-                hint: 'The font is read-only in the main window.',
-                mayStillArrive: false
-            };
-        const held = this._documentIdsWithHeldLinkedEdits().find(
-            (documentId) =>
-                isInFont(documentId) &&
-                waiter.heldDocumentIds?.includes(documentId) !== false
-        );
-        if (held)
-            return {
-                kind: 'incomplete',
-                hint: `The main window hasn’t loaded ${this._describeDocument(held)}. If you’re offline, reconnect, then try again.`,
-                mayStillArrive: true
-            };
-        return { kind: 'complete' };
+        if (!held.length) return { kind: 'complete' };
+        return {
+            kind: 'incomplete',
+            hint: `The main window hasn’t loaded ${this._describeDocuments(held.map(documentIdOf))}. If you’re offline, reconnect first: the next try goes on without the edit if it’s still missing.`,
+            mayStillArrive: true,
+            noteReported: () => {
+                this._noteEditsReported(held);
+            }
+        };
     }
-    private _documentIdsWithHeldLinkedEdits(): string[] {
+    /** A window’s messages arrive in order, so one that is skipped is lost. */
+    private _noteSerial(windowId: string, serial: number): void {
+        if (!this._isSerialSettled(windowId, serial - 1))
+            this._noteLostEdit(null);
+        if (serial > (this._receivedSerials.get(windowId) ?? 0))
+            this._receivedSerials.set(windowId, serial);
+    }
+    /**
+     * Whether a window’s messages up to `serial` came, or are known to the
+     * user as missing since one of the first `reportCount` reports.
+     */
+    private _isSerialSettled(
+        windowId: string,
+        serial: number,
+        reportCount = Infinity
+    ): boolean {
+        const reported = this._reportedSerials.get(windowId);
+        return (
+            (this._receivedSerials.get(windowId) ?? 0) >= serial ||
+            (reported !== undefined &&
+                reported.serial >= serial &&
+                reported.report <= reportCount)
+        );
+    }
+    private _noteEditsReported(packets: YjsUpdatePacket[]): void {
+        this._reportCount += 1;
+        for (const packet of packets)
+            this._reportedEdits.set(packet, this._reportCount);
+    }
+    private _noteLostEdit(documentId: string | null): void {
+        if (window.windowRole?.isMainWindow?.() === true)
+            this._lostEdits.add({ documentId });
+    }
+    /**
+     * An edit of a deleted glyph isn’t missing from the font. It stays held
+     * all the same, and applies if the deletion is undone.
+     */
+    private _isInFont(documentId: string): boolean {
+        return this._bridge.isDeletedGlyphDocument?.(documentId) !== true;
+    }
+    private _refusedLinkedEdits(): YjsUpdatePacket[] {
+        return [...this._refusedWhileReadOnly.values()]
+            .flat()
+            .filter((packet) => this._isInFont(documentIdOf(packet)));
+    }
+    private _heldLinkedEdits(): YjsUpdatePacket[] {
         return this._heldUntilLoaded
             .documentIds()
-            .filter((documentId) =>
-                this._heldUntilLoaded
-                    .peek(documentId)
-                    .some((packet) => packet.fromCollaborator !== true)
-            );
+            .filter((documentId) => this._isInFont(documentId))
+            .flatMap((documentId) => this._heldUntilLoaded.peek(documentId))
+            .filter((packet) => packet.fromCollaborator !== true);
     }
-    private _describeDocument(documentId: string): string {
-        if (!documentId.startsWith('glyph:')) return 'the font’s data';
-        const name = this._glyphNameForId(documentId.slice('glyph:'.length));
-        return name ? `the glyph “${name}”` : 'a glyph';
+    /** The documents for the user: a few by name, the others as a count. */
+    private _describeDocuments(documentIds: string[]): string {
+        const names = [...new Set(documentIds)].map((documentId) => {
+            if (!documentId.startsWith('glyph:')) return 'the font’s data';
+            const name = this._glyphNameForId(
+                documentId.slice('glyph:'.length)
+            );
+            return name ? `the glyph “${name}”` : 'a glyph';
+        });
+        const shown = names.slice(0, 5).join(', ');
+        return names.length > 5
+            ? `${shown} and ${names.length - 5} more`
+            : shown;
     }
     /** Settle the waiters whose edits are in the font, or can’t get there. */
     private _reportReceipts(): void {
         for (const waiter of [...this._receiptWaiters]) {
             const hasArrived =
-                (this._receivedSerials.get(waiter.windowId) ?? 0) >=
-                    waiter.serial && !this._inboundQueue.length;
-            if (hasArrived && !waiter.heldDocumentIds) {
-                waiter.heldDocumentIds = this._documentIdsWithHeldLinkedEdits();
+                this._isSerialSettled(
+                    waiter.windowId,
+                    waiter.serial,
+                    waiter.reportCount
+                ) && !this._inboundQueue.length;
+            if (hasArrived && !waiter.held) {
+                waiter.held = new Set(this._heldLinkedEdits());
                 // Load them now rather than at the next, ever later, retry.
-                for (const documentId of waiter.heldDocumentIds)
-                    this._requestHydrationForHeldGlyph(documentId);
+                for (const id of new Set([...waiter.held].map(documentIdOf)))
+                    this._requestHydrationForHeldGlyph(id);
             }
             const arrival = this._linkedEditsArrival(waiter);
-            if (arrival.kind === 'incomplete' && arrival.mayStillArrive)
-                continue;
-            waiter.settle(arrival);
-            // These edits never arrive. Having said so once is enough:
-            // everything else in the font must stay possible to save.
-            if (arrival.kind === 'incomplete')
-                for (const documentId of this._stoppedDocuments)
-                    this._reportedStoppedDocuments.add(documentId);
+            if (arrival.kind !== 'incomplete' || !arrival.mayStillArrive)
+                waiter.settle(arrival);
         }
     }
     private _sendMainHeartbeat(): void {

@@ -172,6 +172,7 @@ Do it in the same change. Never hand-edit generated docs.
     - `model-rebuild-deferred-kept`: a rebuild after a catch-up was held back because the editor couldn’t commit its pending edit first; it runs at the next chance.
     - `relay-staged-kept`: a linked window’s held edit stays staged on the device because its relay wasn’t confirmed saved.
     - `preview-edit-lost`: an arrow-key preview edit wasn’t committed, with the cause, and the user was told (`outline-editor.ts`).
+    - `pen-steps-lost`: a remote edit changed the contour the user was drawing with the pen, so its uncommitted steps were dropped, and the user was told (`outline-editor.ts`).
     - `history-take-back-sent`: after a failed undo or redo, main told its linked windows to take back the history entry (`window-sync.ts`).
     - `history-take-back-unsent`: a failed undo or redo came without its history item, so no take-back could be sent.
     - `history-entry-taken-back`: a linked window removed the history entry another window took back.

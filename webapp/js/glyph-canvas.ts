@@ -57,11 +57,18 @@ import { StackPreviewAnimator } from './glyph-canvas/stack-preview-animator';
 import { get_glyph_name } from './opentype-table-reader';
 import { adoptTransferredUint8Array } from './font-compilation';
 import fontManager from './font-manager';
+import { cloneJsonValue } from './model-helpers';
 import {
     OutlineEditor,
     isOutlineEditorInteractiveEditActive,
-    notifyGuidePositionCommitted
+    notifyGuidePositionCommitted,
+    type CanvasEdit
 } from './glyph-canvas/outline-editor';
+import {
+    keepMapped,
+    mapDrawingIndices,
+    mapItemIndices
+} from './glyph-canvas/canvas-selection-remap';
 import { transformBoundsWithAffine } from './glyph-path-geometry';
 import { applyDrawingOffsetToWorkingCopy } from './x-translation-utils';
 import { shortcutKeyToStickyEditTool } from './glyph-canvas/edit-tools';
@@ -238,6 +245,23 @@ type ActivePropertyInputState = {
     selectionEnd: number | null;
 };
 
+/** Proof that the selection was brought in step before it is used. */
+type SelectionEdit = {
+    begun: CanvasEdit | 'edit-under-way';
+    /**
+     * Indices in the model of the items that were selected when the edit
+     * began. Ask after the last await: a remote edit may move them meanwhile.
+     */
+    anchors: () => number[];
+    components: () => number[];
+};
+/** A guide in the live model, with the drawing and station it belongs to. */
+type FoundGuide = {
+    guide: Guide;
+    index: number;
+    drawing: Drawing;
+    station: Station | null;
+};
 type AnchorPositionField = 'x' | 'y';
 
 type GuidePositionField = 'x' | 'y' | 'angle';
@@ -6201,6 +6225,19 @@ class GlyphCanvas {
         drawing: Drawing,
         component: Component
     ): void {
+        // The panel may have been drawn before a remote edit.
+        const edit = this.beginSelectionPropertyEdit();
+        if (!edit) return;
+        const [selected] = this.getSelectedComponentModels(
+            drawing,
+            edit.components()
+        );
+        if (!selected) {
+            this.updatePropertyPanel();
+            return;
+        }
+        component = selected;
+        const findComponent = this.holdComponent(drawing, component);
         window.findGlyphDialog.open({
             selectionMode: 'single',
             selectedGlyphNames: [component.reference],
@@ -6213,7 +6250,8 @@ class GlyphCanvas {
                         this.commitComponentReferenceChange(
                             drawing,
                             component,
-                            reference
+                            reference,
+                            findComponent
                         )
                     );
                 }
@@ -6341,49 +6379,137 @@ class GlyphCanvas {
         return prepared instanceof Promise ? await prepared : prepared;
     }
     /**
+     * Call before resolving a selection index to a model item: a remote edit
+     * may have moved the items since the canvas showed them. The commit
+     * functions ask for the result.
+     */
+    private beginSelectionPropertyEdit(): SelectionEdit | null {
+        const editor = this.outlineEditor;
+        const begun: SelectionEdit['begun'] | null =
+            // A nudge or drag under way was in step when it started.
+            (editor.isInteractiveEditActive?.() ?? true)
+                ? 'edit-under-way'
+                : editor.beginCanvasEdit();
+        if (!begun) {
+            this.updatePropertyPanel();
+            return null;
+        }
+        const anchors = [...(editor.selectedAnchors ?? [])];
+        const components = [...(editor.selectedComponents ?? [])];
+        // Only the commit of a nudge makes the caller wait.
+        const follow =
+            GlyphCanvas.prototype.hasPendingKeyboardPreviewCommitToFlush.call(
+                this
+            )
+                ? editor.holdCanvasItems?.()
+                : null;
+        return {
+            begun,
+            anchors: () =>
+                follow ? keepMapped(anchors, follow().anchor) : anchors,
+            components: () =>
+                follow ? keepMapped(components, follow().shape) : components
+        };
+    }
+    /** Remember the selected guide, to find the same one after an await. */
+    private holdSelectedGuide(): () => FoundGuide | null {
+        const editor = this.outlineEditor;
+        const handle = editor.selectedGuideHandle;
+        const drawing = this.getGuideOwningDrawingModel();
+        const station = this.getCurrentEditingStationModel();
+        const isGlobal = handle?.scope === 'station';
+        const owner = isGlobal ? station : drawing;
+        if (!handle || !drawing || !owner) return () => null;
+        const itemsOf = ({ guides }: Drawing | Station) =>
+            (guides ?? []).map(({ id, name, pos }) => ({
+                id,
+                name,
+                pos: { x: pos.x, y: pos.y, angle: pos.angle }
+            }));
+        const shown = editor.readShownGuides?.() ?? itemsOf(owner);
+        const resolveDrawing = this.trackDrawing(drawing);
+        return () => {
+            const liveDrawing = resolveDrawing();
+            const liveStation =
+                fontManager.currentFont?.fontModel?.stations?.find(
+                    ({ id }) => id === station?.id
+                ) ?? null;
+            const liveOwner = isGlobal ? liveStation : liveDrawing;
+            if (!liveDrawing || !liveOwner) return null;
+            const index = mapItemIndices(
+                shown,
+                itemsOf(liveOwner)
+            )(handle.index);
+            const guide = index === null ? null : liveOwner.guides?.[index];
+            return guide && index !== null
+                ? { guide, index, drawing: liveDrawing, station: liveStation }
+                : null;
+        };
+    }
+    /**
+     * Remember a component, to find the same one later. The model object only
+     * names a place in the list, which another component may have by then.
+     */
+    private holdComponent(
+        drawing: Drawing,
+        component: Component
+    ): () => { drawing: Drawing; index: number } | null {
+        const shapesOf = ({ shapes }: Drawing) =>
+            cloneJsonValue(shapes?.map((shape) => shape.toJSON()) ?? []);
+        const resolveDrawing = this.trackDrawing(drawing);
+        const shapes = shapesOf(drawing);
+        const path = component.getPath();
+        const oldIndex = Number(path[path.lastIndexOf('shapes') + 1]);
+        return () => {
+            const live = resolveDrawing();
+            const index =
+                live && shapes[oldIndex]
+                    ? mapDrawingIndices(
+                          { shapes },
+                          { shapes: shapesOf(live) }
+                      ).shape(oldIndex)
+                    : null;
+            return live && index !== null ? { drawing: live, index } : null;
+        };
+    }
+    /**
      * Replace a component reference in the normal component update transaction.
      */
     private async commitComponentReferenceChange(
         drawing: Drawing,
         component: Component,
-        reference: string
+        reference: string,
+        findComponent = this.holdComponent(drawing, component)
     ): Promise<void> {
-        const resolveDrawing = this.trackDrawing(drawing);
-        const selectedComponents = [...this.outlineEditor.selectedComponents];
         await GlyphCanvas.prototype.awaitPendingKeyboardPreviewFlush.call(this);
-        const liveDrawing = resolveDrawing();
-        if (!liveDrawing) {
+        const edit =
+            GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this);
+        if (!edit) return;
+        const found = findComponent();
+        if (!found) {
             this.updatePropertyPanel();
             return;
         }
-        drawing = liveDrawing;
-        if (!reference || component.reference === reference) {
-            this.updatePropertyPanel();
-            return;
-        }
+        drawing = found.drawing;
+        const targetComponentIndex = found.index;
         const glyphName = drawing.parent()?.name;
         if (!glyphName) return;
-        const componentIndex = drawing.shapes?.findIndex(
-            (shape) => shape.isComponent() && shape.asComponent() === component
-        );
-        const selectedComponentIndex = selectedComponents.find((shapeIndex) => {
-            const shape = drawing.shapes?.[shapeIndex];
-            if (!shape?.isComponent()) return false;
-            return component.id
-                ? shape.asComponent().id === component.id
-                : shape.asComponent().reference === component.reference;
-        });
-        const targetComponentIndex =
-            componentIndex !== undefined && componentIndex >= 0
-                ? componentIndex
-                : selectedComponentIndex;
-        if (targetComponentIndex === undefined) return;
+        const target = drawing.shapes?.[targetComponentIndex];
+        if (
+            !target?.isComponent() ||
+            !reference ||
+            target.asComponent().reference === reference
+        ) {
+            this.updatePropertyPanel();
+            return;
+        }
         const linkedDrawings = drawing._getLinkedDrawings?.() || [];
         const targetComponents = [drawing, ...linkedDrawings].map(
             (targetDrawing) => targetDrawing.shapes?.[targetComponentIndex]
         );
         if (targetComponents.some((shape) => !shape?.isComponent())) return;
         await this.commitAndFinalizeDrawingMutation({
+            edit,
             label: 'Replace component reference',
             compileChangeSource: 'keyboard-outline',
             kind: 'component',
@@ -6597,6 +6723,7 @@ class GlyphCanvas {
         return { activeDrawing, glyphName };
     }
     private async commitAndFinalizeDrawingMutation(options: {
+        edit: SelectionEdit | 'adds-an-item';
         label: string;
         compileChangeSource: string;
         kind: 'component' | 'anchor';
@@ -6651,6 +6778,7 @@ class GlyphCanvas {
         beforeFinalize: () => void;
     }): Promise<void> {
         await this.commitAndFinalizeDrawingMutation({
+            edit: 'adds-an-item',
             label: options.label,
             compileChangeSource: options.compileChangeSource,
             kind: options.kind,
@@ -6811,19 +6939,15 @@ class GlyphCanvas {
         );
     }
     private async commitGuidePropertyPanelEdit(
+        _edit: SelectionEdit,
         label: string,
-        mutate: () => void
+        mutate: (found: FoundGuide) => void
     ): Promise<void> {
-        const drawing = this.getCurrentEditingDrawingModel();
-        const resolveDrawing = drawing && this.trackDrawing(drawing);
-        const fontModel = fontManager.currentFont?.fontModel;
+        const findGuide = this.holdSelectedGuide();
         await GlyphCanvas.prototype.awaitPendingKeyboardPreviewFlush.call(this);
         if (this.outlineEditor.draggingSomething) return;
-        // `mutate` holds a guide of this model, so a rebuilt one is no use.
-        if (
-            fontManager.currentFont?.fontModel !== fontModel ||
-            (resolveDrawing && !resolveDrawing())
-        ) {
+        const found = findGuide();
+        if (!found) {
             this.updatePropertyPanel();
             return;
         }
@@ -6831,14 +6955,18 @@ class GlyphCanvas {
             label,
             'keyboard-guide',
             'guide',
-            mutate
+            () => mutate(found)
         );
         if (!tx) return;
+        this.outlineEditor.noteSelectedGuideChanged?.();
         await this.finalizeGuidePropertyPanelMutation();
     }
     private async commitGuideNamePropertyPanelValue(
         value: string
     ): Promise<void> {
+        const edit =
+            GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this);
+        if (!edit) return;
         if (this.outlineEditor.draggingSomething) return;
         const guide = this.getSelectedGuideModel();
         const nextName = value.trim() || undefined;
@@ -6846,14 +6974,21 @@ class GlyphCanvas {
             this.updatePropertyPanel();
             return;
         }
-        await this.commitGuidePropertyPanelEdit('Rename guide', () => {
-            guide.name = nextName;
-        });
+        await this.commitGuidePropertyPanelEdit(
+            edit,
+            'Rename guide',
+            ({ guide }) => {
+                guide.name = nextName;
+            }
+        );
     }
     private async commitGuidePositionPropertyPanelValue(
         field: GuidePositionField,
         value: string
     ): Promise<void> {
+        const edit =
+            GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this);
+        if (!edit) return;
         if (this.outlineEditor.draggingSomething) return;
         const guide = this.getSelectedGuideModel();
         const trimmedValue = value.trim();
@@ -6869,8 +7004,9 @@ class GlyphCanvas {
             return;
         }
         await this.commitGuidePropertyPanelEdit(
+            edit,
             field === 'angle' ? 'Set guide angle' : 'Set guide position',
-            () => {
+            ({ guide }) => {
                 if (field === 'angle') guide.pos.angle = numericValue;
                 else guide.pos[field] = numericValue;
             }
@@ -6879,6 +7015,9 @@ class GlyphCanvas {
     private async commitGuideGlobalPropertyPanelValue(
         isGlobal: boolean
     ): Promise<void> {
+        const edit =
+            GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this);
+        if (!edit) return;
         if (this.outlineEditor.draggingSomething) return;
         const handle = this.outlineEditor.selectedGuideHandle;
         const guide = this.getSelectedGuideModel();
@@ -6894,22 +7033,25 @@ class GlyphCanvas {
             this.updatePropertyPanel();
             return;
         }
-        const pos = {
-            x: guide.pos.x,
-            y: guide.pos.y,
-            ...(guide.pos.angle !== undefined ? { angle: guide.pos.angle } : {})
-        };
-        const name = guide.name;
-        const color = guide.color ? { ...guide.color } : undefined;
-        const selectedIndex = handle.index;
         await this.commitGuidePropertyPanelEdit(
+            edit,
             isGlobal ? 'Make guide global' : 'Make guide local',
-            () => {
+            ({ guide, index, drawing, station }) => {
+                if (!station) return;
+                const pos = {
+                    x: guide.pos.x,
+                    y: guide.pos.y,
+                    ...(guide.pos.angle !== undefined
+                        ? { angle: guide.pos.angle }
+                        : {})
+                };
+                const name = guide.name;
+                const color = guide.color ? { ...guide.color } : undefined;
                 let newIndex: number;
                 if (isGlobal) {
                     const selectedName = guide.name;
                     const linkedDrawings = drawing._getLinkedDrawings?.() || [];
-                    drawing.removeGuide(selectedIndex);
+                    drawing.removeGuide(index);
                     if (selectedName) {
                         for (const linkedDrawing of linkedDrawings) {
                             const linkedGuideIndex =
@@ -6927,7 +7069,7 @@ class GlyphCanvas {
                     station.addGuide(pos, name, color);
                     newIndex = (station.guides?.length ?? 1) - 1;
                 } else {
-                    station.removeGuide(selectedIndex);
+                    station.removeGuide(index);
                     drawing.addGuide(pos, name, color);
                     newIndex = (drawing.guides?.length ?? 1) - 1;
                 }
@@ -6947,13 +7089,16 @@ class GlyphCanvas {
     private async commitAnchorNamePropertyPanelValue(
         value: string
     ): Promise<void> {
-        const selectedIndices = [...this.outlineEditor.selectedAnchors];
+        const edit =
+            GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this);
+        if (!edit) return;
         const drawing =
             await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
                 this,
                 { skipIfDragging: true }
             );
         if (!drawing) return;
+        const selectedIndices = edit.anchors();
         if (selectedIndices.length !== 1) {
             this.updatePropertyPanel();
             return;
@@ -6990,6 +7135,7 @@ class GlyphCanvas {
             return;
         }
         await this.commitAndFinalizeDrawingMutation({
+            edit,
             label: 'Rename anchor',
             compileChangeSource: 'keyboard-anchor',
             kind: 'anchor',
@@ -7021,7 +7167,8 @@ class GlyphCanvas {
         finalize: (
             affectedGlyphNames: string[],
             drawingId: string | null
-        ) => Promise<void>
+        ) => Promise<void>,
+        _edit: SelectionEdit
     ): Promise<void> {
         const drawing =
             await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
@@ -7076,7 +7223,9 @@ class GlyphCanvas {
         field: AnchorPositionField,
         value: string
     ): Promise<void> {
-        const selectedIndices = [...this.outlineEditor.selectedAnchors];
+        const edit =
+            GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this);
+        if (!edit) return;
         await this.commitNumericPropertyPanelEdit(
             value,
             'Set anchor position',
@@ -7084,7 +7233,7 @@ class GlyphCanvas {
             (drawing, numericValue) => {
                 const selectedAnchors = this.getSelectedAnchorModels(
                     drawing,
-                    selectedIndices
+                    edit.anchors()
                 );
                 if (selectedAnchors.length === 0) return null;
                 let changed = false;
@@ -7101,14 +7250,17 @@ class GlyphCanvas {
                     'anchor',
                     affectedGlyphNames,
                     drawingId
-                )
+                ),
+            edit
         );
     }
     private async commitComponentTransformPropertyPanelValue(
         field: ComponentTransformField,
         value: string
     ): Promise<void> {
-        const selectedIndices = [...this.outlineEditor.selectedComponents];
+        const edit =
+            GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this);
+        if (!edit) return;
         await this.commitNumericPropertyPanelEdit(
             value,
             'Set component transform',
@@ -7116,7 +7268,7 @@ class GlyphCanvas {
             (drawing, numericValue) => {
                 const selectedComponents = this.getSelectedComponentModels(
                     drawing,
-                    selectedIndices
+                    edit.components()
                 );
                 if (selectedComponents.length === 0) return null;
                 if (
@@ -7145,13 +7297,16 @@ class GlyphCanvas {
                     'component',
                     affectedGlyphNames,
                     drawingId
-                )
+                ),
+            edit
         );
     }
     private async commitComponentAutoAlignmentPropertyPanelValue(
         checked: boolean
     ): Promise<void> {
-        const componentIndices = [...this.outlineEditor.selectedComponents];
+        const edit =
+            GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this);
+        if (!edit) return;
         const currentDrawing =
             await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
                 this
@@ -7159,8 +7314,10 @@ class GlyphCanvas {
         if (!currentDrawing) return;
         const glyph = currentDrawing.parent();
         if (!glyph) return;
+        const componentIndices = edit.components();
         if (componentIndices.length === 0) return;
         await this.commitAndFinalizeDrawingMutation({
+            edit,
             label: 'Set component automatic alignment',
             compileChangeSource: 'keyboard-outline',
             kind: 'component',
@@ -7188,7 +7345,9 @@ class GlyphCanvas {
     private async commitComponentAnchorPropertyPanelValue(
         value: string
     ): Promise<void> {
-        const selectedIndices = [...this.outlineEditor.selectedComponents];
+        const edit =
+            GlyphCanvas.prototype.beginSelectionPropertyEdit.call(this);
+        if (!edit) return;
         const currentDrawing =
             await GlyphCanvas.prototype.awaitPreparedPropertyPanelDrawing.call(
                 this
@@ -7196,7 +7355,7 @@ class GlyphCanvas {
         if (!currentDrawing) return;
         const selectedComponents = this.getSelectedComponentModels(
             currentDrawing,
-            selectedIndices
+            edit.components()
         );
         if (selectedComponents.length !== 1) return;
         const component = selectedComponents[0];
@@ -7207,6 +7366,7 @@ class GlyphCanvas {
             return;
         }
         await this.commitAndFinalizeDrawingMutation({
+            edit,
             label: 'Set component anchor override',
             compileChangeSource: 'keyboard-anchor',
             kind: 'component',

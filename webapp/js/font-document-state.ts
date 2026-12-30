@@ -24,6 +24,11 @@ export class FontDocumentState {
      * it from the source as it was, and the save writes over that.
      */
     private readonly openTickets = new Map<SaveTicket, FolderSaveTracker>();
+    /**
+     * The user was told that the font lacks edits (missing-edits.ts), and
+     * nothing was changed or written since.
+     */
+    lacksReportedEdits = false;
     /** What changed since the last save, so that saving writes only that. */
     readonly changes = new FolderSaveTracker();
 
@@ -51,6 +56,7 @@ export class FontDocumentState {
      */
     noteChange(change: ChangeLogEntry[] | string[] = []): void {
         this.version++;
+        this.lacksReportedEdits = false;
         const [first] = change;
         if (first === undefined) this.changes.requireFullSave();
         else if (typeof first === 'string')
@@ -84,8 +90,10 @@ export class FontDocumentState {
             saved = await save(ticket);
         } finally {
             this.openTickets.delete(ticket);
-            if (saved) this.savedVersion = ticket.version;
-            else this.changes.restore(taken);
+            if (saved) {
+                this.savedVersion = ticket.version;
+                this.lacksReportedEdits = false;
+            } else this.changes.restore(taken);
             // Even a failed save may have written over what was reloaded.
             if (!reloaded.isEmpty) {
                 if (!saved) this.version++;
@@ -97,6 +105,7 @@ export class FontDocumentState {
     /** The font is now what its source holds: reloaded, or moved to a room. */
     matchSource(): void {
         this.changes.reset();
+        this.lacksReportedEdits = false;
         this.savedVersion = this.version;
         for (const reloaded of this.openTickets.values())
             reloaded.requireFullSave();

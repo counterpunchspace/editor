@@ -195,6 +195,54 @@ describe('PM-17: the focused field', () => {
     });
 });
 
+test('a field commit that fails is reported by the next save, once', async () => {
+    const font = dirtyFont();
+    useFont(font);
+    require('../js/save-button');
+    const commit = Promise.reject(new Error('glyphs didn’t load'));
+    // Left to the caller, and so to the `unhandledrejection` handlers.
+    await expect(pendingEdits.trackPendingCommit(commit)).rejects.toThrow(
+        'glyphs didn’t load'
+    );
+    expect(pendingEdits.commitPendingEditsNow()).toBe(true);
+    expect(await window.saveButton.handleSave()).toBe('failed');
+    expect(font.save).not.toHaveBeenCalled();
+    expect(document.querySelector('.font-window-notice').textContent).toContain(
+        'an edit didn’t get into the font (glyphs didn’t load)'
+    );
+    expect(pendingEdits.commitPendingEditsNow()).toBe(false);
+    expect(await window.saveButton.handleSave()).toBe('saved');
+});
+
+test.each([
+    ['a linked window', true, '“Rename Class” in the window “Linked 1” waits'],
+    ['a main window', false, '“Rename Class” waits']
+])(
+    'a commit in %s that waits for an answer names the question',
+    async (_name, isLinked, text) => {
+        window.windowRole = {
+            isLinkedWindow: () => isLinked,
+            getRoleLabel: () => 'Linked 1'
+        };
+        const { showChoiceDialog } = require('../js/ui/confirm-dialog');
+        const answered = showChoiceDialog('Rename Class', 'Update?', [
+            { id: 'keep', label: 'Keep' }
+        ]);
+        void pendingEdits.trackPendingCommit(answered.then(() => {}));
+        jest.useFakeTimers();
+        try {
+            const flush = pendingEdits.flushPendingEdits().catch((e) => e);
+            await jest.advanceTimersByTimeAsync(10000);
+            expect((await flush).message).toContain(text);
+            document.querySelector('[data-choice="keep"]').click();
+            await answered;
+            await pendingEdits.flushPendingEdits();
+        } finally {
+            jest.useRealTimers();
+        }
+    }
+);
+
 test('PM-17: every kind of pending edit is flushed, in order', async () => {
     const order = [];
     const later = (name) => async () => {

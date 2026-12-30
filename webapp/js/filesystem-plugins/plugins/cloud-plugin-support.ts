@@ -594,6 +594,7 @@ export async function prepareAndCreatePendingCloudAsset(
     void sizePolicyPrefetch;
     await host.prepareToSeed();
     const preEncoded = host._consumePreparedSeed?.() ?? null;
+    await flushPendingEdits();
     const seed = await captureCloudSaveSeedState(undefined, preEncoded);
     await beforeCreate?.(seed);
     const asset = await createPendingCloudAsset({
@@ -1059,6 +1060,10 @@ export function sameOptionalBytes(
     return uint8ArraysEqual(a, b);
 }
 
+/**
+ * The font as it is now. A save flushes pending edits before; the size check
+ * of the Save As dialog must not, because nobody would see it fail.
+ */
 export async function captureCloudSaveSeedState(
     preferredBridge?: PatchSyncEngine | null,
     preEncoded?: CloudPreparedSeedShards | null
@@ -1067,7 +1072,6 @@ export async function captureCloudSaveSeedState(
         typeof performance !== 'undefined' && performance.now
             ? performance.now()
             : Date.now();
-    await flushPendingEdits();
     const liveBridge = window.patchSyncEngine;
     const bridge =
         preferredBridge && liveBridge === preferredBridge
@@ -1298,6 +1302,7 @@ export async function recaptureCloudSaveSeedIfBridgeChanged(
     if (liveBridge && liveBridge === capture.bridge) {
         return capture;
     }
+    await flushPendingEdits();
     return await captureCloudSaveSeedState(liveBridge);
 }
 

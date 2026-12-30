@@ -134,6 +134,11 @@ describe('Class 1: OutlineEditor model sync does not leak deleted optional prope
         editor.glyphStack = 'adieresis/layer-ad';
         editor.drawingData = null;
         editor.renderVerticalMetrics = null;
+        editor.selectedPoints = [];
+        editor.selectedComponents = [];
+        editor.selectedAnchors = [];
+        editor.selectedPenPointIds = new Set();
+        editor.performHitDetection = jest.fn();
         editor.getCurrentGlyphName = () => 'adieresis';
         editor.glyphCanvas = {
             getCurrentGlyphName: () => 'adieresis',

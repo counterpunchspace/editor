@@ -700,7 +700,7 @@ describe('binary font export', () => {
             expect(alertSpy).not.toHaveBeenCalled();
         });
 
-        test('missing edits stop the export and leave no empty file', async () => {
+        test('missing edits stop the export and say that the file is empty', async () => {
             handOver.mockResolvedValue({
                 kind: 'incomplete',
                 hint: 'Try again in a moment.'
@@ -712,7 +712,40 @@ describe('binary font export', () => {
             expect(alertSpy).toHaveBeenCalledWith(
                 expect.stringContaining('latest edits didn’t arrive')
             );
-            expect(file.remove).toHaveBeenCalledTimes(1);
+            expect(file.remove).not.toHaveBeenCalled();
+            expect(alertSpy).toHaveBeenCalledWith(
+                expect.stringContaining('“Example.ttf” is empty now')
+            );
+        });
+
+        test.each([
+            [
+                'an edit is known to be lost',
+                () => {
+                    window.windowSync.unreportedLostEdits = () => ({
+                        kind: 'incomplete',
+                        hint: 'Lost.',
+                        mayStillArrive: false
+                    });
+                },
+                'Lost.'
+            ],
+            [
+                'a linked window is too old',
+                () => {
+                    const [linked] = window.linkedEditorWindows;
+                    linked.saveButton = {};
+                },
+                'older version'
+            ]
+        ])('stops before the picker when %s', async (_name, prepare, text) => {
+            prepare();
+            const { exportBinaryFont } = require('../js/binary-font-export');
+            await exportBinaryFont();
+            expect(showSaveFilePickerMock).not.toHaveBeenCalled();
+            expect(alertSpy).toHaveBeenCalledWith(
+                expect.stringContaining(text)
+            );
         });
     });
 

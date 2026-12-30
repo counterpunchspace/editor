@@ -407,7 +407,8 @@ describe('Cycle 72 General App audit fixes', () => {
                 name: 'A.ttf',
                 createWritable: ctx.createWritableMock
             });
-            for (let i = 0; i < 12; i++) await Promise.resolve();
+            for (let i = 0; i < 100 && !ctx.getResolveCompile(); i++)
+                await Promise.resolve();
 
             // Switch font while compileCached is in flight.
             window.fontManager.currentFont = fontB;

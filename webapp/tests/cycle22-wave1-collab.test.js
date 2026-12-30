@@ -231,17 +231,19 @@ describe('Cycle 22 Wave 1 TS fixes', () => {
                 checkOutlineWriteAllowed: jest.fn(() => false)
             });
             const ev = { clientX: 10, clientY: 10, altKey: false };
+            const canvasEdit = Symbol('canvas edit');
             // Stale selection is cleared and falls back to all handles, then blocked by read-only check.
-            expect(oe.handlePenEditMouseDown(ev)).toBe(false);
+            expect(oe.handlePenEditMouseDown(ev, canvasEdit)).toBe(false);
             expect(oe.selectedPenPointIds.size).toBe(0);
             expect(oe.checkOutlineWriteAllowed).toHaveBeenCalledWith(
-                'Adjust pen thickness'
+                'Adjust pen thickness',
+                canvasEdit
             );
             expect(oe.activePenThicknessDrag).toBeNull();
 
             // When write is allowed, thickness drag starts with all handles.
             oe.checkOutlineWriteAllowed.mockReturnValue(true);
-            expect(oe.handlePenEditMouseDown(ev)).toBe(true);
+            expect(oe.handlePenEditMouseDown(ev, canvasEdit)).toBe(true);
             expect(oe.activePenThicknessDrag).not.toBeNull();
             expect(oe.activePenThicknessDrag.entries.length).toBeGreaterThan(0);
         } finally {
