@@ -21,7 +21,10 @@ import {
     showLostEditsOfClosedWindow
 } from './structural-edit-notices';
 import { unwrapRustDocProxiesForStructuredClone } from './rust-doc-store';
-import { forgetClosedLinkedWindows } from './linked-windows';
+import {
+    forgetClosedLinkedWindows,
+    letGoOfClosedWindows
+} from './linked-windows';
 import { Logger } from './logger';
 import { endLoadingCursor } from './loading-cursor';
 import APP_SETTINGS from './settings';
@@ -32,7 +35,8 @@ import {
 } from './linked-live-preview';
 import type {
     CollaborationLogItem,
-    CollaboratorTouchSnapshot
+    CollaboratorTouchSnapshot,
+    HistoryCorrection
 } from './patch-sync-engine';
 import {
     createLinkedWindowCatchUpEnvelope,
@@ -424,6 +428,12 @@ interface HistoryEntryTakenBackMsg extends SyncMsgBase {
     takeBack: HistoryEntryTakeBack;
 }
 
+/** Main holds an edit of a linked window otherwise than that window wrote it. */
+interface HistoryCorrectedMsg extends SyncMsgBase {
+    type: 'history-corrected';
+    correction: HistoryCorrection;
+}
+
 /** A drag or key burst in progress; the commit follows as a `yjs-update`. */
 interface LivePreviewMsg extends SyncMsgBase {
     type: 'live-preview';
@@ -438,6 +448,7 @@ interface LivePreviewEndMsg extends SyncMsgBase {
 
 type SyncMessage =
     | HistoryEntryTakenBackMsg
+    | HistoryCorrectedMsg
     | LivePreviewMsg
     | LivePreviewEndMsg
     | YjsUpdateMsg
@@ -552,8 +563,15 @@ const WINDOW_SYNC_MESSAGE_TYPES = new Set([
     'claim-main',
     'live-preview',
     'live-preview-end',
-    'history-entry-taken-back'
+    'history-entry-taken-back',
+    'history-corrected'
 ]);
+
+/**
+ * Corrections kept for an edit this window hasn’t got yet. One for an edit it
+ * never gets (it trimmed the edit away) stays until newer ones push it out.
+ */
+const MAX_PENDING_HISTORY_CORRECTIONS = 20;
 
 export function parseWindowSyncMessage(raw: unknown): SyncMessage | null {
     if (!raw || typeof raw !== 'object') return null;
@@ -620,6 +638,9 @@ export class WindowSync {
     /** Take-backs that already removed an entry while sibling shards remain held. */
     private readonly _matchedHistoryTakeBacks =
         new WeakSet<HistoryEntryTakeBack>();
+    /** Main’s corrections for edits this window hasn’t got yet. */
+    private _pendingHistoryCorrections: HistoryCorrection[] = [];
+    private _historyCorrectedUnsubscribe: () => void = () => {};
     private _livePreviewReceiver: LinkedLivePreviewReceiver | null = null;
     private _livePreviewSender: LivePreviewSenderState = { kind: 'idle' };
     private _livePreviewSerial = 0;
@@ -739,6 +760,21 @@ export class WindowSync {
             this._localUpdateUnsubscribe = () => {
                 bridge.offLocalUpdate?.(onLocalUpdate);
             };
+            this._historyCorrectedUnsubscribe =
+                bridge.onHistoryCorrected?.((correction) => {
+                    // After the packets with the edits it goes by.
+                    this._flushOutboundBroadcast();
+                    const sent = this._send({
+                        type: 'history-corrected',
+                        correction
+                    });
+                    recordCollabTrace('history-correction-sent', [], {
+                        historyItemId: correction.historyItemId,
+                        windowId: correction.windowId,
+                        entryCount: correction.entries.length,
+                        sent
+                    });
+                }) ?? (() => {});
             this._glyphRevisionFeedUnsubscribe =
                 bridge.onGlyphRevisionFeed?.((glyphIds) => {
                     this._sendGlyphRevisions(glyphIds);
@@ -817,8 +853,25 @@ export class WindowSync {
             sent
         });
     };
+    /** Take main’s entries for edits that this window has by now. */
+    private _applyHistoryCorrections(): void {
+        if (!this._pendingHistoryCorrections?.length) return;
+        this._pendingHistoryCorrections = this._pendingHistoryCorrections
+            .filter((correction) => {
+                const isApplied =
+                    this._bridge.correctHistoryEntries(correction);
+                if (isApplied)
+                    recordCollabTrace('history-corrected', [], {
+                        historyItemId: correction.historyItemId,
+                        windowId: correction.windowId
+                    });
+                return !isApplied;
+            })
+            .slice(-MAX_PENDING_HISTORY_CORRECTIONS);
+    }
     /** Take back relayed history entries once the packets before them applied. */
     private _applyHistoryTakeBacks(): void {
+        if (!this._destroyed) this._applyHistoryCorrections();
         if (this._destroyed || !this._pendingHistoryTakeBacks.length) return;
         const takeBacks = this._pendingHistoryTakeBacks;
         this._pendingHistoryTakeBacks = [];
@@ -877,13 +930,20 @@ export class WindowSync {
             return;
         }
         this._pendingHistoryTakeBacks.push(takeBack);
+        this._applyHistoryMessagesAfterPackets();
+    }
+    private _receiveHistoryCorrection(correction: HistoryCorrection): void {
+        this._pendingHistoryCorrections.push(correction);
+        this._applyHistoryMessagesAfterPackets();
+    }
+    private _applyHistoryMessagesAfterPackets(): void {
         if (
             this._inboundFlushScheduled ||
             this._hasBootstrapPromise() ||
             this._inboundQueue.length > 0
         ) {
             // Packets that arrived before it apply first; the inbound
-            // flush takes it back after them.
+            // flush takes it after them.
             return;
         }
         this._applyHistoryTakeBacks();
@@ -1115,7 +1175,8 @@ export class WindowSync {
             this._inboundFlushScheduled = true;
             queueMicrotask(() => this._flushPendingYjsUpdates());
         } else if (
-            this._pendingHistoryTakeBacks.length > 0 &&
+            (this._pendingHistoryTakeBacks.length > 0 ||
+                this._pendingHistoryCorrections.length > 0) &&
             !this._inboundFlushScheduled
         ) {
             // A take-back that arrived during the bootstrap waited for it;
@@ -2216,6 +2277,7 @@ export class WindowSync {
         this._destroyed = true;
         this._localUpdateUnsubscribe();
         this._glyphRevisionFeedUnsubscribe();
+        this._historyCorrectedUnsubscribe();
         this._documentLoadedUnsubscribe();
         this._readOnlyChangedUnsubscribe();
         window.removeEventListener?.(
@@ -2252,6 +2314,7 @@ export class WindowSync {
         this._inboundFlushScheduled = false;
         this._pendingResidency = null;
         this._pendingHistoryTakeBacks = [];
+        this._pendingHistoryCorrections = [];
         this._heldUntilLoaded.clear();
         this._refusedWhileReadOnly.clear();
         this._stoppedDocuments.clear();
@@ -3164,6 +3227,9 @@ export class WindowSync {
             case 'history-entry-taken-back':
                 this._receiveHistoryTakeBack(msg.takeBack);
                 break;
+            case 'history-corrected':
+                this._receiveHistoryCorrection(msg.correction);
+                break;
             case 'cloud-persist-failed':
                 if (window.windowRole?.isLinkedWindow?.() !== true) return;
                 window.dispatchEvent(
@@ -3287,6 +3353,8 @@ export class WindowSync {
         this._peers.delete(windowId);
         this._livePreviewReceiver?.endFromWindow(windowId);
         showLostEditsOfClosedWindow(windowId, readLostEdits);
+        // It says so shortly before the browser counts it as closed.
+        setTimeout(letGoOfClosedWindows, CLOSING_MESSAGE_MS);
     }
     private _releaseMainLivenessTimersAndWatch(): void {
         const state = this._mainLiveness;

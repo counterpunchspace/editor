@@ -104,10 +104,21 @@ function use(win) {
 /** Opens a window on `state` (a document set), or on the font itself. */
 function openWindow(name, state = null, clientId = null, font = fontJson()) {
     const engine = new PatchSyncEngine(name);
-    const win = { name, engine, out: [], problems: [] };
-    engine.onHistoryReplayProblem((problem) =>
-        win.problems.push(`${problem.kind}:${problem.reason}`)
+    const win = {
+        name,
+        engine,
+        out: [],
+        problems: [],
+        refusedItems: [],
+        corrections: []
+    };
+    engine.onHistoryCorrected((correction) =>
+        win.corrections.push(clone(correction))
     );
+    engine.onHistoryReplayProblem((problem) => {
+        win.problems.push(`${problem.kind}:${problem.reason}`);
+        win.refusedItems.push(problem.historyItemId);
+    });
     if (state) {
         engine.setFontJson(clone(font));
         engine.applyDocumentSetState(state);
@@ -159,18 +170,30 @@ function edit(win, change, stationId = 'M1') {
 function commitDrawing(win, change, stationId = 'M1', label = 'edit') {
     const drawingJson = stored(win, stationId);
     change(drawingJson);
+    commitDrawings(win, { A: drawingJson }, stationId, label);
+}
+
+/** Commits whole drawings of one station, by glyph name. */
+function commitDrawings(win, drawings, stationId, label) {
     use(win);
     win.engine.beginTransaction(label, null, {
         compileChangeSource: 'keyboard-outline',
         compileEditType: null
     });
     win.engine.syncDrawingSnapshotsFromJson(
-        [{ glyphName: 'A', layerId: stationId, drawingJson }],
+        Object.entries(drawings).map(([glyphName, drawingJson]) => ({
+            glyphName,
+            layerId: stationId,
+            drawingJson
+        })),
         label,
         undefined,
         undefined,
         null,
-        [{ glyphName: 'A', layerId: stationId }],
+        Object.keys(drawings).map((glyphName) => ({
+            glyphName,
+            layerId: stationId
+        })),
         null,
         'keyboard-outline',
         null
@@ -202,16 +225,23 @@ function receive(win, packets, options = FROM_COLLABORATOR) {
 function deliver(from, to, options) {
     const packets = from.out.splice(0);
     receive(to, packets, options);
+    if (options === FROM_MAIN) correct(from, to);
     return packets;
 }
 
-const drawingOf = (win, stationId = 'M1') =>
-    win.model.findGlyph('A').drawings.find(({ id }) => id === stationId);
+/** Main’s history entries take the place of the linked window’s. */
+function correct(main, linked) {
+    for (const correction of main.corrections.splice(0))
+        linked.engine.correctHistoryEntries(correction);
+}
 
-const stored = (win, stationId = 'M1') =>
+const drawingOf = (win, stationId = 'M1', glyphName = 'A') =>
+    win.model.findGlyph(glyphName).drawings.find(({ id }) => id === stationId);
+
+const stored = (win, stationId = 'M1', glyphName = 'A') =>
     win.engine
         .captureYDocFontJson()
-        .glyphs.find(({ name }) => name === 'A')
+        .glyphs.find(({ name }) => name === glyphName)
         ?.layers.find(({ id }) => id === stationId);
 
 const glyphState = (win) => Y.encodeStateAsUpdate(win.engine._docForId(GLYPH));
@@ -407,7 +437,9 @@ module.exports = {
     clone,
     closeWindows,
     commitDrawing,
+    commitDrawings,
     compacted,
+    correct,
     deliver,
     drawingOf,
     edit,

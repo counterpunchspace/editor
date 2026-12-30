@@ -2038,6 +2038,35 @@ test.describe('Linked window editing compile regression', () => {
         await context.close();
     });
 
+    test('a closed linked window’s memory is freed', async ({ browser }) => {
+        test.setTimeout(120000);
+        const { context, mainPage, linkedPage } = await openLinkedEditingPair(
+            browser,
+            loadTestFont
+        );
+        try {
+            await mainPage.evaluate(() => {
+                const [linked] = window.linkedEditorWindows!;
+                (window as any).__linkedFont = new WeakRef(
+                    (linked as any).currentFontModel
+                );
+            });
+            const isHeld = async () => {
+                const cdp = await context.newCDPSession(mainPage);
+                await cdp.send('HeapProfiler.collectGarbage');
+                await cdp.detach();
+                return mainPage.evaluate(
+                    () => (window as any).__linkedFont.deref() !== undefined
+                );
+            };
+            expect(await isHeld()).toBe(true);
+            await linkedPage.close();
+            await expect.poll(isHeld, { timeout: 20000 }).toBe(false);
+        } finally {
+            await context.close();
+        }
+    });
+
     test('editor anchor commit keeps compiled a/adieresis intact across linked windows', async ({
         browser
     }) => {

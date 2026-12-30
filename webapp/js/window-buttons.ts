@@ -21,7 +21,7 @@ import {
     isTextAlign,
     parseLineHeightPercent
 } from './glyph-canvas/text-run-layout';
-import { rememberLinkedWindow } from './linked-windows';
+import { onLinkedWindowClosed, rememberLinkedWindow } from './linked-windows';
 import { windowRole } from './window-role';
 import { SYNC_CHANNEL_QUERY_PARAM } from './window-sync';
 
@@ -133,6 +133,8 @@ function pruneClosedEditorChildWindows(): void {
         }
     }
 }
+
+onLinkedWindowClosed(pruneClosedEditorChildWindows);
 
 function registerEditorChildWindow(win: Window, linkedOrdinal?: number): void {
     editorChildWindows.add(win);

@@ -276,6 +276,15 @@ describe('Cycle 33 Wave 1 — Collab, App, Speed & Memory TS fixes', () => {
             );
         }
 
+        // The drawings leave out `smooth: false`, which the documents spell
+        // out: only the widths changed, so only they are in the history.
+        const paths = engine
+            .getChangeLog()
+            .filter((entry) => entry.historyAction === 'change')
+            .map((entry) => entry.path);
+        expect(paths).toHaveLength(5 * drawingTargets.length);
+        expect(paths.every((path) => path.endsWith(':width'))).toBe(true);
+
         // All 5 edits stay well below the 1.5 MB byte cap and remain undoable.
         expect(engine._changeLogApproxBytes).toBeLessThan(1200 * 1024);
         const undoBefore = buildHistoryStackItems(engine.getChangeLog()).filter(
@@ -304,7 +313,7 @@ describe('Cycle 33 Wave 1 — Collab, App, Speed & Memory TS fixes', () => {
                 );
             }
         }
-        expect(engine._changeLogApproxBytes).toBeLessThan(1600 * 1024);
+        expect(engine._changeLogApproxBytes).toBeLessThan(800 * 1024);
         engine.destroy();
     });
 });

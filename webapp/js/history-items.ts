@@ -154,6 +154,94 @@ function shapesOf(topology: unknown): ListItem[] {
     });
 }
 
+/** A drawing’s shapes as stored: the structure, positions and shape data. */
+export type StoredShapes = {
+    topology: unknown;
+    positions: Record<string, unknown>;
+    data: Record<string, unknown>;
+};
+
+export function storedShapes(drawing: unknown): StoredShapes {
+    const all = (key: string) => mapAt(drawing, key)?.toJSON() ?? {};
+    return {
+        topology:
+            drawing instanceof Y.Map ? drawing.get('geometryTopology') : null,
+        positions: all('nodePositionsById'),
+        data: all('shapeDataById')
+    };
+}
+
+/** Where two stored values differ, down to the single value. */
+function changedLeaves(before: unknown, after: unknown): string[][] {
+    if (before === after) return [];
+    const isList = Array.isArray(before) && Array.isArray(after);
+    if (isList ? before.length !== after.length : !isRecord(before))
+        return [[]];
+    if (!isList && !isRecord(after)) return [[]];
+    const [was, is] = [before, after].map(
+        (value) => new Map(Object.entries(value as object))
+    );
+    return [...new Set([...was.keys(), ...is.keys()])].flatMap((key) =>
+        changedLeaves(was.get(key), is.get(key)).map((rest) => [key, ...rest])
+    );
+}
+
+/** Kept with the shape’s data, but part of its nodes. */
+const NODE_DATA_KEY = '_nodeFormatSpecific';
+
+/**
+ * Paths, by id, of what differs between two states of a drawing’s shapes.
+ * The structure is stored as one value, and so is a node’s position, so one
+ * that somebody else writes also replaces what a simultaneous edit did to
+ * other contours and nodes, or to the node’s other coordinate.
+ */
+export function changedShapePaths(
+    before: StoredShapes,
+    after: StoredShapes
+): string[][] {
+    const shapes = shapesOf(after.topology);
+    const others =
+        before.topology === after.topology ? shapes : shapesOf(before.topology);
+    const was = new Map(others.map((shape) => [shape.id, shape]));
+    return shapes.flatMap((shape) => {
+        const other = was.get(shape.id);
+        if (!other) return [];
+        const id = String(shape.id);
+        const changed = changedLeaves(
+            before.data[id] ?? {},
+            after.data[id] ?? {}
+        ).map(([key, nodeId, ...rest]) =>
+            key === NODE_DATA_KEY && nodeId !== undefined
+                ? ['nodes', nodeId, 'format_specific', ...rest]
+                : [key, nodeId, ...rest].filter((part) => part !== undefined)
+        );
+        if (shape.closed !== other.closed) changed.push(['closed']);
+        const [nodes, nodesWere] = [items(shape.nodes), items(other.nodes)];
+        const isRebuilt =
+            nodes.length !== nodesWere.length ||
+            nodes.some((node, place) => node.id !== nodesWere[place].id);
+        // The list covers all its nodes.
+        if (isRebuilt) changed.push(['nodes']);
+        else
+            for (const [place, node] of nodes.entries()) {
+                const nodeId = String(node.id);
+                const [at, atBefore] = [after, before].map(
+                    ({ positions }) => positions[nodeId]
+                );
+                if (at !== atBefore) {
+                    const [x, y] = String(at).split(' ');
+                    const [xWas, yWas] = String(atBefore).split(' ');
+                    if (x !== xWas) changed.push(['nodes', nodeId, 'x']);
+                    if (y !== yWas) changed.push(['nodes', nodeId, 'y']);
+                }
+                for (const flag of ['nodetype', 'smooth'])
+                    if (node[flag] !== nodesWere[place][flag])
+                        changed.push(['nodes', nodeId, flag]);
+            }
+        return changed.map((path) => ['shapes', id, ...path]);
+    });
+}
+
 /** The stored ids of a list of the font. */
 function fontItems(list: unknown): ListItem[] {
     const entries: unknown[] =

@@ -2,9 +2,11 @@
  * Random simultaneous edits by three people, one with a linked window, on
  * real engines: every structural edit is in the final drawing’s ancestry, or
  * its author was told, or it is one of the limits named below; and nobody is
- * told without a loss (CT-95); and no undo or redo changes a position that
- * somebody else set last, as its window knows it (CT-106). Each sequence runs twice: with edits of the
- * model, and with whole drawings, as the canvas commits them.
+ * told without a loss (CT-95). No undo or redo, in any window, changes a
+ * position, flag or kerning value that somebody else set last, as its window
+ * knows it, and none is refused unless somebody else changed what it is about
+ * (CT-106). Each sequence runs twice: with edits of the model, and with whole
+ * drawings, as the canvas commits them.
  *
  * STRUCTURAL_FUZZ_SEEDS=2000 runs more sequences, STRUCTURAL_FUZZ_FIRST=17
  * starts at a seed.
@@ -16,7 +18,9 @@ const {
     FROM_MAIN,
     GLYPH,
     closeWindows,
+    commitDrawings,
     compacted,
+    correct,
     drawingOf,
     messageFor,
     openWindow,
@@ -71,18 +75,73 @@ const content = (structure) => {
 const drawn = (structure) =>
     JSON.parse(structure).shapes.map(({ k, c, t, s }) => ({ k, c, t, s }));
 
-/** Where every node and anchor of the window’s glyph is, by its id. */
-function positions(win) {
+const PAIRS = ['A:A', 'A:b', 'b:A'];
+
+/** What an undo must leave alone, by the area of the font it is in. */
+function values(win) {
     const found = new Map();
-    for (const station of ['M1', 'M2']) {
-        const drawing = stored(win, station);
-        if (!drawing) continue;
-        const nodes = drawing.shapes.flatMap((shape) => shape.nodes ?? []);
-        for (const { id, x, y } of [...nodes, ...drawing.anchors])
-            found.set(`${station} ${id}`, `${x} ${y}`);
+    const font = win.engine.captureYDocFontJson();
+    const note = (area, name, value) => {
+        found.set(`${area}|${name}`, JSON.stringify(value));
+    };
+    font.masters.forEach(({ kerning }, index) => {
+        for (const pair of PAIRS)
+            note(`masters ${index} kerning ${pair}`, '', kerning[pair] ?? null);
+    });
+    for (const { name, exported, layers } of font.glyphs) {
+        note(`glyphs ${name} exported`, '', exported);
+        for (const { id: station, shapes, anchors, width } of layers) {
+            const drawing = `glyphs ${name} layers ${station}`;
+            note(`${drawing} width`, '', width);
+            for (const { id, x, y } of anchors ?? [])
+                note(`${drawing} anchors`, id, [x, y]);
+            for (const { id, closed, transform, nodes = [] } of shapes) {
+                if (transform) note(`${drawing} shapes`, id, transform);
+                else note(`${drawing} shapes`, id, closed);
+                for (const { id: node, x, y, nodetype, smooth } of nodes) {
+                    note(`${drawing} shapes`, node, [x, y]);
+                    note(`${drawing} shapes`, `${node} flags`, [
+                        nodetype,
+                        !!smooth
+                    ]);
+                }
+            }
+        }
     }
     return found;
 }
+
+/** The area a history entry’s path is in; a part of a drawing counts whole. */
+function areaOf(path) {
+    const [root, item, key, ...rest] = path.split(/[.:]/);
+    if (root === 'masters')
+        return [root, item, key, rest.join(':')].join(' ').trim();
+    const [station, part] = rest;
+    // Points have their positions beside the structure.
+    const named = part === 'nodePositionsById' ? 'shapes positions' : part;
+    return [root, item, key, station, named].filter(Boolean).join(' ');
+}
+const overlaps = (one, other) =>
+    `${one} `.startsWith(`${other} `) || `${other} `.startsWith(`${one} `);
+/** A glyph gets or loses a drawing. */
+const isDrawingSet = (area) => /^glyphs \S+ layers \S+$/.test(area);
+/**
+ * An edit is about its own area. And a structural edit is about all drawings
+ * of the glyph, which must stay alike: one that was added or removed since
+ * wouldn’t get it, and one brought back wouldn’t have what the others got.
+ */
+const isAbout = (own, theirs) => {
+    if (overlaps(own, theirs)) return true;
+    const isOneGlyph =
+        own.split(' ').slice(0, 3).join() ===
+        theirs.split(' ').slice(0, 3).join();
+    return (
+        isOneGlyph &&
+        (isDrawingSet(own) ||
+            (isDrawingSet(theirs) && /(shapes|anchors)$/.test(own)))
+    );
+};
+const areasOf = (changes) => changes.map(({ path }) => areaOf(path));
 
 class Sequence {
     constructor(seed, commitsDrawings) {
@@ -101,8 +160,13 @@ class Sequence {
         this.windowCount = 0;
         this.deletions = 0;
         this.refused = 0;
-        /** By window: each position, and whether somebody else set it. */
-        this.positions = new WeakMap();
+        /** By window: each value, and whether somebody else set it. */
+        this.values = new WeakMap();
+        this.ticks = 0;
+        /** What others changed in the user’s windows, and when it got there. */
+        this.theirs = new Map();
+        /** Every edit by its history item: when it was made, and where. */
+        this.items = new Map();
         this.keptForOthers = 0;
         const author = openWindow('main-0', null, this.clientId());
         this.room = new Map(
@@ -122,15 +186,94 @@ class Sequence {
             this.base = entry.item;
     }
 
-    /** Notes who moved what since the last call; a gone item’s stays. */
-    noteMoves(win, isTheirs) {
-        const isNew = !this.positions.has(win);
-        const known = this.positions.get(win) ?? new Map();
-        for (const [id, at] of positions(win))
-            if (known.get(id)?.at !== at)
-                known.set(id, { at, isTheirs: isTheirs && !isNew });
-        this.positions.set(win, known);
+    /** Notes who set what since the last call; a gone item’s stays. */
+    noteValues(win, isTheirs) {
+        const isNew = !this.values.has(win);
+        const known = this.values.get(win) ?? new Map();
+        for (const [id, value] of values(win))
+            if (known.get(id)?.value !== value) {
+                known.set(id, { value, isTheirs: isTheirs && !isNew });
+                if (isTheirs && !isNew)
+                    this.noteTheirs(win, [id.split('|')[0]]);
+            }
+        this.values.set(win, known);
         return known;
+    }
+
+    /** What the user’s other window set to the same value is their own. */
+    noteAgreed(win, source) {
+        const sources = this.noteValues(source, false);
+        for (const [id, known] of this.values.get(win)) {
+            const same = sources.get(id);
+            if (same && !same.isTheirs && same.value === known.value)
+                known.isTheirs = false;
+        }
+    }
+
+    userOf(win) {
+        return win.name.startsWith('linked') ? 'main' : win.name.split('-')[0];
+    }
+
+    noteTheirs(win, areas) {
+        const user = this.userOf(win);
+        const known = this.theirs.get(user) ?? [];
+        this.ticks += 1;
+        for (const area of areas) known.push({ area, at: this.ticks });
+        this.theirs.set(user, known);
+    }
+
+    itemKey(win, id) {
+        return id.includes(':') ? id : `${win.name}:${id}`;
+    }
+
+    /** The areas of what the user’s other window has and this one hasn’t. */
+    waitingFor(user, win) {
+        const packets =
+            win === user.linked
+                ? user.toLinked.flatMap(([packet]) => packet ?? [])
+                : (user.linked?.out ?? []);
+        return packets.flatMap(({ message }) => areasOf(message.changes));
+    }
+
+    /**
+     * Two windows of one user can collide, too. Whatever either did there
+     * before may no longer stand.
+     */
+    noteCollisions(user, win, packets) {
+        const waiting = this.waitingFor(user, win);
+        const made = packets.flatMap(({ message }) => areasOf(message.changes));
+        this.noteTheirs(
+            win,
+            made.filter((area) => waiting.some((other) => isAbout(area, other)))
+        );
+    }
+
+    /** Notes the history items a window made since the last call. */
+    noteItems(user, win) {
+        const unaware = this.waitingFor(user, win);
+        this.ticks += 1;
+        for (const entry of win.engine.getChangeLog()) {
+            if (entry.historyAction !== 'change') continue;
+            const key = this.itemKey(win, entry.historyItemId);
+            const item = this.items.get(key) ?? {
+                at: this.ticks,
+                unaware,
+                areas: new Set()
+            };
+            item.areas.add(areaOf(entry.path));
+            this.items.set(key, item);
+        }
+    }
+
+    /** Whether a change from elsewhere met what an edit is about. */
+    isInTheWay(win, id) {
+        const item = this.items.get(this.itemKey(win, id));
+        const since = (this.theirs.get(this.userOf(win)) ?? []).flatMap(
+            ({ area, at }) => (at > item.at ? [area] : [])
+        );
+        return [...item.areas].some((area) =>
+            [...since, ...item.unaware].some((theirs) => isAbout(area, theirs))
+        );
     }
 
     pick(list) {
@@ -207,8 +350,12 @@ class Sequence {
     relay(user) {
         if (!user.linked) return;
         const packets = this.take(user, user.linked);
-        this.apply(user.win, packets, FROM_LINKED);
+        for (const packet of packets) {
+            this.apply(user.win, [packet], FROM_LINKED);
+            this.noteAgreed(user.win, user.linked);
+        }
         this.collect(user);
+        user.toLinked.push([null, user.win.corrections.splice(0)]);
         user.pending.push(...packets);
     }
 
@@ -227,9 +374,15 @@ class Sequence {
 
     apply(win, packets, options, batched = false) {
         if (!packets.length) return;
-        this.noteMoves(win, false);
+        this.noteValues(win, false);
         this.applyPackets(win, packets, options, batched);
-        this.noteMoves(win, options === FROM_COLLABORATOR);
+        const isTheirs = options === FROM_COLLABORATOR;
+        this.noteValues(win, isTheirs);
+        if (isTheirs)
+            this.noteTheirs(
+                win,
+                packets.flatMap(({ message }) => areasOf(message.changes))
+            );
     }
 
     applyPackets(win, packets, options, batched) {
@@ -266,18 +419,27 @@ class Sequence {
 
     toLinked(user) {
         for (const [packet, options] of user.toLinked.splice(0))
-            this.apply(user.linked, [packet], options);
+            if (packet) {
+                this.apply(user.linked, [packet], options);
+                if (options === FROM_MAIN)
+                    this.noteAgreed(user.linked, user.win);
+            } else correct({ corrections: options }, user.linked);
     }
 
     catchUp(user) {
         this.collect(user);
         const state = Y.encodeStateAsUpdate(this.room.get(GLYPH));
         const bytes = this.random() < 0.5 ? compacted(state) : state;
+        const missed = this.sent
+            .slice(user.cursor)
+            .filter(({ by }) => by !== user.name)
+            .flatMap(({ message }) => areasOf(message.changes));
         const bringUpToDate = (win) => {
-            this.noteMoves(win, false);
+            this.noteValues(win, false);
             use(win);
             win.engine.applyDocumentCatchUp(GLYPH, bytes);
-            this.noteMoves(win, true);
+            this.noteValues(win, true);
+            this.noteTheirs(win, missed);
         };
         bringUpToDate(user.win);
         if (user.linked) {
@@ -340,17 +502,24 @@ class Sequence {
         return session;
     }
 
-    edit(win) {
-        const station = this.pick(['M1', 'M1', 'M1', 'M2']);
+    edit(win, wanted = null) {
+        const station = wanted ? 'M1' : this.pick(['M1', 'M1', 'M1', 'M2']);
         if (!stored(win, station)) return null;
-        const name = this.pick([
-            ...Object.keys(this.edits),
-            'insertNode',
-            'moveNode',
-            'undo',
-            'undo',
-            'redo'
-        ]);
+        const name =
+            wanted ??
+            this.pick([
+                ...Object.keys(this.edits),
+                'insertNode',
+                'moveNode',
+                'moveBoth',
+                'moveOne',
+                'kern',
+                'exported',
+                'undo',
+                'undo',
+                'redo',
+                'redo'
+            ]);
         use(win);
         if (station === 'M2' && this.random() < 0.15) {
             win.engine.beginTransaction('removeDrawing', null, {
@@ -365,9 +534,14 @@ class Sequence {
             return `removeDrawing ${station}`;
         }
         if (name === 'undo' || name === 'redo') {
-            this.replay(win, name, station);
+            // Outside of a drawing, the last edit of all.
+            this.replay(win, name, this.random() < 0.3 ? null : station);
             return name;
         }
+        if (name === 'kern' || name === 'exported')
+            return this.editFont(win, name, station);
+        if (name === 'moveBoth' || name === 'moveOne')
+            return this.moveGlyphs(win, name, station);
         if (this.commitsDrawings) return this.commitDrawing(win, station, name);
         const drawing = drawingOf(win, station);
         const paths = drawing.shapes.flatMap((shape) =>
@@ -384,6 +558,67 @@ class Sequence {
         return `${name} ${station}`;
     }
 
+    editFont(win, name, station) {
+        const { engine } = win;
+        const font = engine.captureYDocFontJson();
+        const index = font.masters.findIndex(({ id }) => id === station);
+        const pair = this.pick(PAIRS);
+        const value = Math.floor(this.random() * 200) - 100;
+        engine.beginTransaction(name, null, {
+            compileChangeSource: 'font-info',
+            compileEditType: null
+        });
+        if (name === 'kern')
+            engine.recordChange(
+                ['masters', index, 'kerning'],
+                pair,
+                font.masters[index].kerning[pair],
+                value
+            );
+        else {
+            const { exported } = font.glyphs.find(({ name }) => name === 'A');
+            engine.recordChange(
+                ['glyphs', 'A'],
+                'exported',
+                exported,
+                !exported
+            );
+        }
+        engine.endTransaction();
+        return `${name} ${station}`;
+    }
+
+    /** One step over one or two glyphs, always at the same places. */
+    moveGlyphs(win, label, station) {
+        const both = this.random() < 0.5 ? ['A', 'b'] : ['b', 'A'];
+        const names = label === 'moveBoth' ? both : [both[0]];
+        const x = Math.floor(this.random() * 900);
+        if (this.commitsDrawings) {
+            const drawings = Object.fromEntries(
+                names.map((name) => [name, stored(win, station, name)])
+            );
+            for (const drawing of Object.values(drawings)) {
+                drawing.width = x;
+                const outline = drawing.shapes.find(({ nodes }) => nodes);
+                if (outline) outline.nodes[0].x = x;
+            }
+            commitDrawings(win, drawings, station, label);
+            return `${label} ${names} ${station} (canvas)`;
+        }
+        win.engine.beginTransaction(label, null, {
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: null
+        });
+        for (const name of names) {
+            const drawing = drawingOf(win, station, name);
+            drawing.width = x;
+            const outline = drawing.shapes.find((shape) => shape.isPath());
+            if (outline) outline.asPath().nodes[0].x = x;
+        }
+        win.engine.endTransaction();
+        return `${label} ${names} ${station}`;
+    }
+
     /**
      * Undo or redo; null when there was nothing to do, or it was refused.
      * Refused, it changed nothing, and nobody is sent anything.
@@ -392,24 +627,35 @@ class Sequence {
         use(win);
         const held = () => JSON.stringify(win.engine.captureYDocFontJson());
         const before = held();
-        const known = [...this.noteMoves(win, false)];
+        const known = [...this.noteValues(win, false)];
         const [sent, told] = [win.out.length, win.problems.length];
-        const done = win.engine[action]('A', station);
+        const args = station ? ['A', station] : [];
+        const done = win.engine[action](...args);
         if (!done) {
             expect(held()).toBe(before);
             expect(win.out).toHaveLength(sent);
         } else {
-            const now = positions(win);
+            const user = this.users.find(
+                ({ name }) => name === this.userOf(win)
+            );
+            this.noteCollisions(user, win, win.out.slice(sent));
+            const now = values(win);
             const theirs = known.filter(
                 ([id, { isTheirs }]) => isTheirs && now.has(id)
             );
             this.keptForOthers += theirs.length;
             expect(theirs.map(([id]) => [id, now.get(id)])).toEqual(
-                theirs.map(([id, { at }]) => [id, at])
+                theirs.map(([id, { value }]) => [id, value])
             );
         }
-        for (const problem of win.problems.slice(told)) {
+        for (const [index, problem] of win.problems.slice(told).entries()) {
             expect(problem).toBe('blocked:collaborator-edit');
+            const id = win.refusedItems[told + index];
+            expect([action, id, this.isInTheWay(win, id)]).toEqual([
+                action,
+                id,
+                true
+            ]);
             this.refused += 1;
         }
         return done;
@@ -481,6 +727,15 @@ class Sequence {
                 }),
             reverse: (_drawing, paths) =>
                 onPath(straight(paths), (nodes) => nodes.reverse()),
+            closed: (_drawing, paths) => {
+                const path = this.pick(straight(paths));
+                return (
+                    path &&
+                    (() => {
+                        path.closed = !path.closed;
+                    })
+                );
+            },
             addContour: (drawing) => {
                 const [x, y] = [number(900), number(900)];
                 const nodes = [line(x, y), line(x + 50, y), line(x, y + 50)];
@@ -523,25 +778,65 @@ class Sequence {
         return `same as ${other.name}: ${did.join(', ')}`;
     }
 
+    /** The user’s windows hand each other everything. */
+    share(user) {
+        this.relay(user);
+        this.toLinked(user);
+    }
+
     /**
      * Main has somebody’s edits already; its linked window edits before it
-     * hears of them, and main undoes that.
+     * hears of them, at times at the same place. Then one of the two undoes
+     * that, and one of them does it again.
      */
     editUnaware() {
         const [main, ...others] = this.users;
         const other = this.pick(others);
-        this.relay(main);
+        this.share(main);
         this.receive(other, Infinity);
-        const did = [1, 2].map(() => this.editAsUser(other, other.win));
+        const [theirs, ours] = this.pick([
+            [null, null],
+            ['moveOne', 'moveBoth'],
+            ['moveBoth', 'moveBoth'],
+            ['kern', 'kern']
+        ]);
+        const did = [1, 2].map(() => this.editAsUser(other, other.win, theirs));
         this.send(other);
         this.receive(main, Infinity);
-        const own = this.editAsUser(main, main.linked);
+        const own = this.editAsUser(main, main.linked, ours);
         this.relay(main);
-        const station = own?.includes('M2') ? 'M2' : 'M1';
-        const undone = this.replay(main.win, 'undo', station);
-        this.note(main, main.win);
-        this.collect(main);
-        return `${other.name} did ${did.join(', ')}; linked, unaware, ${own}${undone ? '; undo' : ''}`;
+        const steps = [
+            ...did.map((one) => `${other.name} did ${one}`),
+            `linked, unaware, ${own}`,
+            ...this.undoAndRedo(main, own)
+        ];
+        return steps.join('; ');
+    }
+
+    /** An edit in one of the user’s windows, undone and redone in any. */
+    editAndReplay() {
+        const [main] = this.users;
+        this.share(main);
+        const own = this.editAsUser(main, this.pick([main.win, main.linked]));
+        return [own, ...this.undoAndRedo(main, own)].join('; ');
+    }
+
+    undoAndRedo(user, edited) {
+        if (!edited) return [];
+        const station = edited.includes('M2') ? 'M2' : 'M1';
+        const done = [];
+        for (const action of ['undo', 'redo']) {
+            if (this.random() < 0.8) this.share(user);
+            const win = this.pick([user.win, user.linked]);
+            const target = stored(win, station) ? station : null;
+            const isDone = this.notingDeletions(win, () =>
+                this.replay(win, action, target)
+            );
+            this.note(user, win);
+            this.collect(user);
+            if (isDone) done.push(`${action} in ${win.name}`);
+        }
+        return done;
     }
 
     /**
@@ -556,14 +851,11 @@ class Sequence {
         this.settle();
     }
 
-    /** An edit, and what the checks need to know of it. */
-    editAsUser(user, win) {
+    /** Who deletes a drawing had seen what it was built on. */
+    notingDeletions(win, act) {
         const structures = () => win.engine._docForId(GLYPH).structureEntries();
         const before = structures();
-        const did = this.edit(win);
-        this.noteMoves(win, false);
-        this.note(user, win);
-        // Who deletes a drawing had seen what it was built on.
+        const done = act();
         const left = structures().map(({ map }) => keyOf(map));
         for (const { map, item } of before)
             if (!left.includes(keyOf(map))) {
@@ -573,6 +865,17 @@ class Sequence {
                     if (entry) entry.deletedKnowingly = true;
                 }
             }
+        return done;
+    }
+
+    /** An edit, and what the checks need to know of it. */
+    editAsUser(user, win, wanted = null) {
+        const sent = win.out.length;
+        const did = this.notingDeletions(win, () => this.edit(win, wanted));
+        this.noteValues(win, false);
+        this.noteItems(user, win);
+        this.noteCollisions(user, win, win.out.slice(sent));
+        this.note(user, win);
         // The window relays its edits in the order it made them.
         if (win === user.win) this.collect(user);
         return did;
@@ -611,6 +914,19 @@ class Sequence {
                 }),
             reverse: (_drawing, paths) =>
                 onPath(paths, (path) => path._reverseDirection()),
+            closed: (_drawing, paths) => {
+                const path = this.pick(
+                    paths.filter(({ nodes }) =>
+                        nodes.every(({ nodetype }) => nodetype !== 'OffCurve')
+                    )
+                );
+                return (
+                    path &&
+                    (() => {
+                        path.closed = !path.closed;
+                    })
+                );
+            },
             addContour: (drawing) => {
                 const [x, y] = [number(900), number(900)];
                 return () => {
@@ -661,10 +977,11 @@ class Sequence {
         } else if (dice < 0.95) {
             this.catchUp(user);
             did = 'catch-up';
-        } else if (dice < 0.98) {
+        } else if (dice < 0.965) {
             await this.reload(user);
             did = 'reload';
-        } else did = this.editUnaware();
+        } else if (dice < 0.98) did = this.editAndReplay();
+        else did = this.editUnaware();
         this.steps.push(`${user.name}: ${did}`);
     }
 
@@ -733,11 +1050,13 @@ class Sequence {
             ...this.users.map(({ win }) => win),
             this.users[0].linked
         ];
-        for (const win of states)
+        for (const win of states) {
             for (const station of ['M1', 'M2'])
                 expect(stored(win, station)).toEqual(
                     stored(states[0], station)
                 );
+            expect([...values(win)]).toEqual([...values(states[0])]);
+        }
         const kept = new Set(
             room
                 .structureEntries()
@@ -919,11 +1238,11 @@ test.each(
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     const sequence = new Sequence(seed, way === 'the canvas');
     const [user] = sequence.users;
-    const drawings = () => ['M1', 'M2'].map((id) => stored(user.win, id));
-    const share = () => {
-        sequence.relay(user);
-        sequence.toLinked(user);
-    };
+    const drawings = () => [
+        ...['M1', 'M2'].map((id) => stored(user.win, id)),
+        Object.fromEntries(values(user.win))
+    ];
+    const share = () => sequence.share(user);
     const start = drawings();
     for (let step = 0; step < 12; step += 1) {
         const win = sequence.pick([user.win, user.linked]);
@@ -934,7 +1253,7 @@ test.each(
     const all = (action) => {
         for (let count = 0; count < 40; count += 1) {
             const win = sequence.pick([user.win, user.linked]);
-            const done = ['M1', 'M2'].some((id) =>
+            const done = ['M1', 'M2', null].some((id) =>
                 sequence.replay(win, action, id)
             );
             share();
