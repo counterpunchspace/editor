@@ -2145,7 +2145,12 @@ export class CloudLiveSession {
                             existing?.revisionObligations || [],
                         state: 'applied',
                         createdAt: existing?.createdAt || Date.now(),
-                        attempts: existing?.attempts || 0
+                        attempts: existing?.attempts || 0,
+                        structuralBases:
+                            this._options.bridge.structuralBasesOf?.(
+                                resolvedDocumentId,
+                                update
+                            )
                     },
                     options.replaceId
                 );
@@ -3045,7 +3050,11 @@ export class CloudLiveSession {
                     : {}),
                 ...(existing?.revisionObligations
                     ? { revisionObligations: existing.revisionObligations }
-                    : {})
+                    : {}),
+                structuralBases: this._options.bridge.structuralBasesOf?.(
+                    documentId,
+                    packet.update
+                )
             };
             let durable = true;
             try {
@@ -4596,8 +4605,15 @@ export class CloudLiveSession {
             !waiting.some(
                 (row) => row.clientTransactionId === record.clientTransactionId
             )
-        )
+        ) {
             waiting.push(record);
+            bridge.noteUnsentStructuralEdit?.(
+                record.documentId,
+                update,
+                record.collaborationMessage,
+                record.structuralBases
+            );
+        }
         this._walRowsAwaitingState.set(record.documentId, waiting);
         return true;
     }

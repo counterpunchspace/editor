@@ -2,6 +2,7 @@ import { inspectYjsUpdateV1 } from './rust-yrs';
 import type { CollaborationMessageEnvelope } from './collaboration-message';
 import { recordCollabTrace } from './collab-trace';
 import { Logger } from './logger';
+import type { StructuralBase } from './structural-edit-watch';
 
 const console = new Logger('CloudDurableWal');
 
@@ -42,6 +43,13 @@ export type CloudWalRecord = {
      * those are. A copy is never loaded, so it is neither sent nor counted.
      */
     notCarriedOver?: string[];
+    /**
+     * The drawing structures this edit was written over, so that after a
+     * reload a simultaneous edit that replaced it is still told apart from
+     * one that changed nothing. Stays on this device; missing on rows of
+     * earlier releases and on edits that change no structure.
+     */
+    structuralBases?: StructuralBase[];
 };
 
 function copyUpdateBytes(bytes: Uint8Array): Uint8Array {
@@ -231,6 +239,10 @@ function normalizeLoadedRecord(record: CloudWalRecord): CloudWalRecord | null {
         lastError: record.lastError,
         ...(typeof record.userId === 'string' && record.userId
             ? { userId: record.userId }
+            : {}),
+        ...(Array.isArray(record.structuralBases) &&
+        record.structuralBases.length
+            ? { structuralBases: record.structuralBases }
             : {})
     };
 }
