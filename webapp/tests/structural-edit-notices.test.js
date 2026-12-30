@@ -4,17 +4,20 @@
  */
 const {
     EDITS,
+    GLYPH,
     clone,
     closeWindows,
     deliver,
     drawingOf,
     edit,
+    fontJson,
     openPair,
     openWindow,
     receive,
     stored,
     use
 } = require('./helpers/structural-edits');
+const { Font } = require('../js/babelfont-model');
 const { canonicalDrawing } = require('../js/collab-trace');
 const {
     installStructuralEditNotices,
@@ -199,7 +202,7 @@ test('a later loss of an edit built on a lost one replaces its notice', () => {
     edit(b, EDITS.insertNode.apply);
     deliver(b, a);
     const [first] = notices();
-    const lost = { documentId: 'glyph:id-A', glyphName: 'A', drawingId: 'M1' };
+    const lost = { documentId: GLYPH, glyphName: 'A', drawingId: 'M1' };
     window.dispatchEvent(
         new CustomEvent('structural-edit-lost', {
             detail: {
@@ -235,6 +238,121 @@ test('commits lost together share one notice, with every outline', async () => {
         [5, 4, 3],
         [5, 3]
     ]);
+});
+
+/** `B` replaces A’s edit of Regular and deletes Bold, which A had edited. */
+function loseBothDrawings() {
+    const [a, b] = openPair(false);
+    edit(a, EDITS.addContour.apply, 'M1');
+    edit(a, EDITS.deleteNode.apply, 'M2');
+    edit(b, EDITS.insertNode.apply, 'M1');
+    use(b);
+    b.engine.beginTransaction('remove', null, {
+        compileChangeSource: 'keyboard-outline',
+        compileEditType: null
+    });
+    const glyph = b.model.findGlyph('A');
+    glyph.removeDrawing(glyph.drawings.findIndex(({ id }) => id === 'M2'));
+    b.engine.endTransaction();
+    deliver(b, a);
+    return a;
+}
+const copied = async () => {
+    button('Copy my outline').click();
+    await settle();
+    return copiedText();
+};
+const nodeCounts = ({ layers }) =>
+    layers.map(({ layerId, master, paths }) => [
+        layerId,
+        master.masterIndex,
+        paths.map(({ nodes }) => nodes.length)
+    ]);
+const BOTH_OUTLINES = [
+    ['M1', 0, [5, 4, 3]],
+    ['M2', 1, [5, 3]]
+];
+
+test('a drawing that is gone is in the copy, at its station', async () => {
+    const a = loseBothDrawings();
+    expect(stored(a, 'M2')).toBeUndefined();
+    const { glyphs } = await copied();
+    expect(glyphs.map(nodeCounts)).toEqual([BOTH_OUTLINES]);
+    expect(texts()).toHaveLength(1);
+});
+
+test('the glyph is found under its new name', async () => {
+    const [a, b] = openPair(false);
+    edit(a, EDITS.addContour.apply, 'M1');
+    edit(a, EDITS.deleteNode.apply, 'M2');
+    edit(b, inBoth(EDITS.insertNode.apply));
+    deliver(b, a);
+    use(a);
+    a.model.renameGlyphs([['A', 'other']]);
+    a.model.renameGlyphs([['b', 'A']]);
+    const { glyphs } = await copied();
+    expect(glyphs.map(({ name }) => name)).toEqual(['other']);
+    expect(glyphs.map(nodeCounts)).toEqual([BOTH_OUTLINES]);
+});
+
+test('another font in the window doesn’t change the copy', async () => {
+    const a = loseBothDrawings();
+    const json = fontJson();
+    for (const glyph of json.glyphs) glyph.id = `other-${glyph.id}`;
+    json.masters.pop();
+    for (const glyph of json.glyphs) glyph.layers.pop();
+    window.currentFontModel = Font.fromData(json);
+    const { glyphs, masters } = await copied();
+    expect(masters.map(({ name }) => name)).toEqual(['Regular', 'Bold']);
+    expect(glyphs.map(nodeCounts)).toEqual([BOTH_OUTLINES]);
+    expect(glyphs[0].name).toBe('A');
+    use(a);
+});
+
+const report = (detail) =>
+    window.dispatchEvent(
+        new CustomEvent('structural-edit-lost', {
+            detail: {
+                documentId: GLYPH,
+                glyphName: 'A',
+                windowId: 'A',
+                commitId: 'one',
+                item: [100, 90],
+                lost: [[100, 90, 1]],
+                cause: 'collaborator',
+                shapes: null,
+                ...detail
+            }
+        })
+    );
+
+test('what can’t be copied is said', async () => {
+    const [a] = openPair(false);
+    const { shapes } = stored(a);
+    report({ drawingId: 'M1', item: [100, 90], shapes });
+    report({ drawingId: 'M2', item: [100, 91], lost: [[100, 91, 1]] });
+    const copy = await copied();
+    expect(copy.kind).toBe('selection');
+    expect(texts()).toContain(
+        'The outline of ‘A’ (Bold) isn’t in the copy. It can’t be rebuilt any more, or its station is gone.'
+    );
+});
+
+test('no outline, no button to copy it', () => {
+    openPair(false);
+    const isShown = () => button('Copy my outline').style.display !== 'none';
+    report({ drawingId: 'M2' });
+    expect(texts()).toHaveLength(1);
+    expect(isShown()).toBe(false);
+    expect(button('Show').style.display).toBe('');
+    report({
+        drawingId: 'M1',
+        item: [100, 91],
+        lost: [[100, 91, 1]],
+        shapes: fontJson().glyphs[1].layers[0].shapes
+    });
+    expect(texts()).toHaveLength(1);
+    expect(isShown()).toBe(true);
 });
 
 test('commits lost at different times have a notice each', () => {

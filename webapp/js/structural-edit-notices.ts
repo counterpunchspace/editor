@@ -11,18 +11,25 @@
 import {
     GLYPHS_COMPONENT_ALIGNMENT_KEY,
     type Drawing,
-    type Font
+    type Font,
+    type Glyph
 } from './babelfont-model';
 import {
     buildGlyphsClipboardDocument,
     buildSelectionClipboardDocument,
     serializeComponentForClipboard,
+    serializeDrawingForClipboard,
     serializeFontMastersForClipboard,
     serializeGlyphForClipboard,
     serializePathForClipboard,
     writeClipboardDocumentAsync,
     type CounterpunchClipboardDocument
 } from './clipboard';
+import type {
+    PasteClipboardStation,
+    PasteGlyph,
+    PasteGlyphDrawing
+} from './clipboard/json';
 import type { PasteComponent, PastePath } from './clipboard/types';
 import { showNotice, type Notice } from './font-windows/dialogs';
 import {
@@ -44,7 +51,20 @@ const MAX_SHOWN_GLYPHS = 50;
 const COPY_LABEL = 'Copy my outline';
 const COPIED_MS = 2000;
 
-export type LostEdit = LostStructuralEdit & { stationName: string | null };
+export type LostEdit = LostStructuralEdit & {
+    stationName: string | null;
+    /**
+     * Its drawing, all but the outline, and the font’s stations when the
+     * edit was lost: the drawing, or the font, may be gone when the user
+     * copies the outline. Null when it was gone already; no `stationId` for
+     * a free drawing.
+     */
+    frame: {
+        drawing: PasteGlyphDrawing;
+        stationId: string | null;
+        stations: PasteClipboardStation[];
+    } | null;
+};
 
 type OpenNotice = { edits: LostEdit[]; notice: Notice; addedAt: number };
 
@@ -57,10 +77,44 @@ const editKey = (edit: LostEdit): string =>
 
 const currentFont = (): Font | null => window.currentFontModel ?? null;
 
+const idOf = (edit: LostEdit): string => edit.documentId.slice('glyph:'.length);
+
+/** By id: the glyph may have another name by now, or another its name. */
+function findGlyph(edit: LostEdit, font = currentFont()): Glyph | undefined {
+    const names = [
+        window.patchSyncEngine?.glyphNameForId?.(idOf(edit)),
+        edit.glyphName
+    ];
+    for (const name of names) {
+        const glyph = name ? font?.findGlyph(name) : undefined;
+        if (glyph?.id === idOf(edit)) return glyph;
+    }
+    return undefined;
+}
+
 const findDrawing = (edit: LostEdit): Drawing | undefined =>
-    currentFont()
-        ?.findGlyph(edit.glyphName)
-        ?.drawings?.find(({ id }) => id === edit.drawingId);
+    findGlyph(edit)?.drawings?.find(({ id }) => id === edit.drawingId);
+
+/** Stations by id, each with its place in the font. */
+const placesOf = (stations: readonly { id: string }[]): Map<string, number> =>
+    new Map(stations.map(({ id }, index) => [id, index]));
+
+function frameOf(drawing: Drawing | undefined): LostEdit['frame'] {
+    const font = currentFont();
+    if (!font || !drawing) return null;
+    const stations = serializeFontMastersForClipboard(font);
+    const serialized = serializeDrawingForClipboard(
+        drawing,
+        placesOf(stations)
+    );
+    if (!serialized) return null;
+    const { station } = drawing;
+    return {
+        drawing: { ...serialized, paths: [], components: [] },
+        stationId: (station && 'master' in station && station.master) || null,
+        stations
+    };
+}
 
 function listed(names: string[]): string {
     if (names.length <= MAX_NAMES) return names.join(', ');
@@ -68,20 +122,26 @@ function listed(names: string[]): string {
     return `${shown.join(', ')} and ${names.length - shown.length} more`;
 }
 
-/** The notice for lost edits that came in together. */
-export function lostEditMessage(edits: readonly LostEdit[]): string {
+/** The drawings of `edits`, by glyph. */
+function namesOf(edits: readonly LostEdit[]): string {
     const stationsByGlyph = new Map<string, Set<string>>();
     for (const { glyphName, stationName } of edits) {
         const stations = stationsByGlyph.get(glyphName) ?? new Set();
         if (stationName) stations.add(stationName);
         stationsByGlyph.set(glyphName, stations);
     }
-    const glyphs = [...stationsByGlyph].map(([name, stations]) =>
-        stations.size ? `‘${name}’ (${listed([...stations])})` : `‘${name}’`
+    return listed(
+        [...stationsByGlyph].map(([name, stations]) =>
+            stations.size ? `‘${name}’ (${listed([...stations])})` : `‘${name}’`
+        )
     );
+}
+
+/** The notice for lost edits that came in together. */
+export function lostEditMessage(edits: readonly LostEdit[]): string {
     const isDeleted = ({ cause }: LostEdit): boolean =>
         cause === 'drawing-deleted' || cause === 'drawing-recreated';
-    const subject = `Your change to ${listed(glyphs)}`;
+    const subject = `Your change to ${namesOf(edits)}`;
     if (edits.every(isDeleted))
         return edits.length > 1
             ? `${subject} was lost because the drawings were deleted at the same time.`
@@ -118,55 +178,89 @@ function lostShapes(edit: LostEdit): {
     return { paths, components };
 }
 
+type LostEditCopy = {
+    document: CounterpunchClipboardDocument;
+    paths: PastePath[];
+    /** Those whose outline is not in it. */
+    leftOut: LostEdit[];
+};
+
+const hasOutline = ({ shapes }: LostEdit): boolean => !!shapes?.length;
+
+/** One outline, to paste into a drawing. */
+function selectionCopy(edits: readonly LostEdit[]): LostEditCopy | null {
+    const edit = edits.find(hasOutline);
+    if (!edit) return null;
+    const shapes = lostShapes(edit);
+    const document = buildSelectionClipboardDocument({
+        glyphName: edit.glyphName,
+        layerId: edit.drawingId,
+        ...shapes,
+        anchors: [],
+        guides: []
+    });
+    return (
+        document && {
+            document,
+            paths: shapes.paths,
+            leftOut: edits.filter((other) => other !== edit)
+        }
+    );
+}
+
 /**
  * What “Copy my outline” copies: the outline of one drawing, to paste into
- * it, or whole glyphs with the lost outlines in place of the present ones.
+ * it, or whole glyphs with the lost outlines in place of the present ones. A
+ * drawing that is gone comes back in its glyph at its station.
  */
 export function lostEditClipboardDocument(
     edits: readonly LostEdit[]
-): { document: CounterpunchClipboardDocument; paths: PastePath[] } | null {
-    const copyable = edits.filter(({ shapes }) => shapes !== null);
-    if (!copyable.length) return null;
-    if (copyable.length === 1) {
-        const [edit] = copyable;
-        const shapes = lostShapes(edit);
-        const document = buildSelectionClipboardDocument({
-            glyphName: edit.glyphName,
-            layerId: edit.drawingId,
-            ...shapes,
-            anchors: [],
-            guides: []
-        });
-        return document && { document, paths: shapes.paths };
-    }
+): LostEditCopy | null {
+    if (edits.filter(({ shapes }) => shapes !== null).length < 2)
+        return selectionCopy(edits);
     const font = currentFont();
-    if (!font) return null;
-    const names = [...new Set(copyable.map(({ glyphName }) => glyphName))];
+    const isFontOpen = edits.some((edit) => findGlyph(edit, font));
+    const stations =
+        font && isFontOpen
+            ? serializeFontMastersForClipboard(font)
+            : (edits.find(({ frame }) => frame)?.frame?.stations ?? []);
+    const places = placesOf(stations);
     const paths: PastePath[] = [];
-    const glyphs = names.flatMap((name) => {
-        const glyph = font.findGlyph(name);
-        if (!glyph) return [];
-        const pasted = serializeGlyphForClipboard(glyph);
-        const drawings = [
+    const glyphs = new Map<string, PasteGlyph>();
+    const leftOut = edits.filter((edit) => {
+        if (!edit.shapes) return true;
+        const present = glyphs.get(edit.documentId);
+        const glyph = findGlyph(edit, font);
+        const pasted =
+            present ??
+            (glyph
+                ? serializeGlyphForClipboard(glyph)
+                : { name: edit.glyphName, layers: [] });
+        let drawing = [
             ...pasted.layers,
             ...(pasted.featureVariations ?? []).flatMap(({ layers }) => layers)
-        ];
-        for (const edit of copyable) {
-            const drawing = drawings.find(
-                ({ layerId }) =>
-                    edit.glyphName === name && layerId === edit.drawingId
-            );
-            if (!drawing) continue;
-            Object.assign(drawing, lostShapes(edit));
-            paths.push(...drawing.paths);
+        ].find(({ layerId }) => layerId === edit.drawingId);
+        if (!drawing) {
+            const { frame } = edit;
+            if (!frame) return true;
+            drawing = { ...frame.drawing };
+            if (drawing.master.type !== 'FreeFloating') {
+                const place = places.get(frame.stationId ?? '');
+                if (place === undefined) return true;
+                drawing.master = { ...drawing.master, masterIndex: place };
+            }
+            pasted.layers.push(drawing);
         }
-        return [pasted];
+        Object.assign(drawing, lostShapes(edit));
+        paths.push(...drawing.paths);
+        glyphs.set(edit.documentId, pasted);
+        return false;
     });
     const document = buildGlyphsClipboardDocument(
-        glyphs,
-        serializeFontMastersForClipboard(font)
+        [...glyphs.values()],
+        stations
     );
-    return document && { document, paths };
+    return document ? { document, paths, leftOut } : selectionCopy(edits);
 }
 
 async function copyLostEdits(
@@ -177,10 +271,16 @@ async function copyLostEdits(
     const written =
         copied !== null &&
         (await writeClipboardDocumentAsync(copied.document, copied.paths));
-    if (written) {
-        button.textContent = 'Copied';
-        setTimeout(() => (button.textContent = COPY_LABEL), COPIED_MS);
-    } else showNotice('The outline couldn’t be copied to the clipboard.');
+    if (!written) {
+        showNotice('The outline couldn’t be copied to the clipboard.');
+        return;
+    }
+    button.textContent = 'Copied';
+    setTimeout(() => (button.textContent = COPY_LABEL), COPIED_MS);
+    if (copied.leftOut.length)
+        showNotice(
+            `The outline of ${namesOf(copied.leftOut)} isn’t in the copy. It can’t be rebuilt any more, or its station is gone.`
+        );
 }
 
 /**
@@ -196,19 +296,17 @@ async function showLostEdit(edits: readonly LostEdit[]): Promise<void> {
     }
     window.focusView?.('view-editor');
     if (canvas.outlineEditor.active) canvas.exitGlyphEditMode();
+    const nameOf = (other: LostEdit): string => findGlyph(other)!.name;
     const names = new Set([
-        edit.glyphName,
-        ...edits
-            .filter((other) => findDrawing(other))
-            .map(({ glyphName }) => glyphName)
+        nameOf(edit),
+        ...edits.filter((other) => findDrawing(other)).map(nameOf)
     ]);
     const shown = [...names].slice(0, MAX_SHOWN_GLYPHS);
     canvas.editorTabs.openTemporaryTab(
         shown.map((name) => `/${name} `).join('')
     );
     const isShaped = (): boolean =>
-        canvas.textRunEditor?.shapedGlyphs[0]?.explicitGlyphName ===
-        edit.glyphName;
+        canvas.textRunEditor?.shapedGlyphs[0]?.explicitGlyphName === shown[0];
     if (!(await waitForCondition(isShaped, GLYPH_READY_TIMEOUT_MS))) return;
     await canvas.textRunEditor!.selectGlyphByIndex(0);
     const drawing = findDrawing(edit);
@@ -266,37 +364,38 @@ function showLostEditNotice(edit: LostEdit): void {
         open.notice.setMessage(lostEditMessage(open.edits));
         return;
     }
-    const added: OpenNotice = {
-        edits: [edit],
-        addedAt: Date.now(),
-        notice: showNotice(
-            lostEditMessage([edit]),
-            [
-                {
-                    label: COPY_LABEL,
-                    keepsNotice: true,
-                    run: (button) => void copyLostEdits(added.edits, button)
-                },
-                {
-                    label: 'Show',
-                    keepsNotice: true,
-                    run: () => void showLostEdit(added.edits)
-                }
-            ],
-            () => {
-                markRead(added.edits);
-                openNotices = openNotices.filter((other) => other !== added);
+    const lost = { edits: [edit], addedAt: Date.now() };
+    const notice = showNotice(
+        lostEditMessage(lost.edits),
+        [
+            {
+                label: COPY_LABEL,
+                keepsNotice: true,
+                isAvailable: () => lost.edits.some(hasOutline),
+                run: (button) => void copyLostEdits(lost.edits, button)
+            },
+            {
+                label: 'Show',
+                keepsNotice: true,
+                run: () => void showLostEdit(lost.edits)
             }
-        )
-    };
+        ],
+        () => {
+            markRead(lost.edits);
+            openNotices = openNotices.filter((other) => other !== added);
+        }
+    );
+    const added: OpenNotice = Object.assign(lost, { notice });
     openNotices.push(added);
 }
 
 function onStructuralEditLost(event: Event): void {
     const lost = (event as CustomEvent<LostStructuralEdit>).detail;
-    const edit: LostEdit = { ...lost, stationName: null };
-    // Named now: a deleted drawing is about to leave the model.
-    edit.stationName = findDrawing(edit)?.getComputedName() ?? null;
+    const edit: LostEdit = { ...lost, stationName: null, frame: null };
+    // Read now: a deleted drawing is about to leave the model.
+    const drawing = findDrawing(edit);
+    edit.stationName = drawing?.getComputedName() ?? null;
+    edit.frame = frameOf(drawing);
     if (edit.windowId === window.patchSyncEngine?.windowId) {
         showLostEditNotice(edit);
         return;

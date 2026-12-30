@@ -72,6 +72,7 @@ export {
     buildSelectionClipboardDocument,
     serializeAnchorForClipboard,
     serializeComponentForClipboard,
+    serializeDrawingForClipboard,
     serializeFontStationsForClipboard as serializeFontMastersForClipboard,
     serializeGlyphForClipboard,
     serializeGuideForClipboard,

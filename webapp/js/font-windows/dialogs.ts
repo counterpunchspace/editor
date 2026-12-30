@@ -68,6 +68,8 @@ export type NoticeAction = {
     persistent?: boolean;
     /** The notice stays after this action, until it is dismissed. */
     keepsNotice?: boolean;
+    /** Hidden while this is false; asked again with every new message. */
+    isAvailable?: () => boolean;
 };
 
 export type Notice = {
@@ -95,7 +97,8 @@ export function showNotice(
     const text = document.createElement('span');
     text.textContent = message;
     notice.append(text);
-    for (const { label, run, keepsNotice } of actions) {
+    const showAvailable: (() => void)[] = [];
+    for (const { label, run, keepsNotice, isAvailable } of actions) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'dialog-button';
@@ -104,6 +107,10 @@ export function showNotice(
             if (!keepsNotice) notice.remove();
             run(button);
         });
+        if (isAvailable)
+            showAvailable.push(() => {
+                button.style.display = isAvailable() ? '' : 'none';
+            });
         notice.append(button);
     }
     if (!actions.some(({ persistent }) => persistent)) {
@@ -118,11 +125,13 @@ export function showNotice(
         });
         notice.append(dismiss);
     }
+    for (const show of showAvailable) show();
     noticeHost.append(notice);
     if (!actions.length) setTimeout(() => notice.remove(), 7000);
     return {
         setMessage: (next) => {
             text.textContent = next;
+            for (const show of showAvailable) show();
         },
         close: () => notice.remove()
     };
