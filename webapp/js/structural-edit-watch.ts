@@ -556,6 +556,22 @@ export class StructuralEditWatch {
             )
         ];
         const states = doc ? this._locate(doc, edits, seen) : [];
+        // Whoever deletes a drawing may have seen a twin’s own entry, and not
+        // the one that holds its result now.
+        const twins = deleted.length ? edits.filter(({ twin }) => twin) : [];
+        const twinStates =
+            doc && twins.length
+                ? doc.structureEntryStates(
+                      twins.map(({ item }) => item),
+                      seen
+                  ).states
+                : [];
+        const seenTwins = new Set(
+            twins.filter((_edit, index) => {
+                const state = twinStates[index];
+                return typeof state !== 'number' && state?.[2];
+            })
+        );
         const ofDrawing = new Map<string, Record<string, unknown>[] | null>();
         for (const [index, edit] of edits.entries()) {
             const state = states[index];
@@ -564,7 +580,8 @@ export class StructuralEditWatch {
                 if (isDeleted(edit.item)) edit.seenByDeleter = true;
                 continue;
             }
-            if (state.seen && isDeleted(drawing.map)) edit.seenByDeleter = true;
+            if ((state.seen || seenTwins.has(edit)) && isDeleted(drawing.map))
+                edit.seenByDeleter = true;
             if (!state.kept || drawing.deleted) continue;
             let outline = ofDrawing.get(drawing.drawing);
             if (outline === undefined) {

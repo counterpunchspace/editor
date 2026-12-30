@@ -670,6 +670,27 @@ describe.each([
         ]);
     });
 
+    test('who deletes the drawing after seeing either tells nobody', () => {
+        const [a, b] = openPair(firstWins);
+        const c = openWindow('C', a.engine.encodeDocumentSet(), 5000);
+        for (const win of [a, b]) edit(win, apply);
+        const packets = [a.out.splice(0), b.out.splice(0)];
+        const [loser, seen, unseen] = firstWins
+            ? [b, packets[1], packets[0]]
+            : [a, packets[0], packets[1]];
+        receive(loser, unseen);
+        receive(c, seen);
+        edit(c, () => {
+            const glyph = c.model.findGlyph('A');
+            glyph.removeDrawing(
+                glyph.drawings.findIndex(({ id }) => id === 'M1')
+            );
+        });
+        deliver(c, loser);
+        expect(stored(loser)).toBeUndefined();
+        expect(reports).toEqual([]);
+    });
+
     test('who goes on from it is not told of a later undo by themselves', () => {
         const { winner, loser } = twins();
         edit(loser, EDITS.addContour.apply);
@@ -692,4 +713,49 @@ test('one user’s windows make the same edit, and one takes it back', () => {
     deliver(linked, main, own);
     expect(EDITS.deleteNode.present(stored(main))).toBe(false);
     expect(reports).toEqual([]);
+});
+
+/** Blocks written over each other in a circle, and a structure over them. */
+function circle(clients) {
+    const text = [...Buffer.from('{"v":1,"g":1,"shapes":[]}')];
+    const structure = [0x88, clients[0], 0, 1, 119, text.length, ...text];
+    const blocks = clients.map((client, index) => {
+        const over = clients[(index + 1) % clients.length];
+        const deleted = [0x81, over, 0, 1];
+        return index
+            ? [1, client, 0, ...deleted]
+            : [2, client, 0, ...deleted, ...structure];
+    });
+    return Uint8Array.from([clients.length, ...blocks.flat(), 0]);
+}
+
+test.each([
+    ['one block', [77]],
+    ['two clients’ blocks', [77, 78]]
+])('a malformed packet, %s in a circle, ends', (_title, clients) => {
+    for (const level of ['warn', 'error'])
+        jest.spyOn(console, level).mockImplementation(() => {});
+    const [a, b] = openPair(false);
+    edit(a, EDITS.addContour.apply);
+    const before = stored(a);
+    const kinds = [];
+    window.__collabTrace = {
+        enabled: true,
+        entries: { length: 0, push: ({ kind }) => kinds.push(kind) }
+    };
+    use(a);
+    try {
+        a.engine.applyDocumentCatchUp(GLYPH, circle(clients));
+    } catch (error) {
+        // The gate’s to refuse, not the watch’s.
+        expect(error.name).toBe('ClockGapError');
+    }
+    delete window.__collabTrace;
+    expect(kinds).toContain('structural-edit-update-unreadable');
+    expect(stored(a)).toEqual(before);
+    if (clients.length > 1) return;
+    // The document took it, and the watch goes on.
+    edit(b, EDITS.insertNode.apply);
+    deliver(b, a);
+    expect(reports).toHaveLength(1);
 });

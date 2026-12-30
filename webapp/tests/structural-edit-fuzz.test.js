@@ -2,7 +2,8 @@
  * Random simultaneous edits by three people, one with a linked window, on
  * real engines: every structural edit is in the final drawing’s ancestry, or
  * its author was told, or it is one of the limits named below; and nobody is
- * told without a loss (CT-95).
+ * told without a loss (CT-95). Each sequence runs twice: with edits of the
+ * model, and with whole drawings, as the canvas commits them.
  *
  * STRUCTURAL_FUZZ_SEEDS=2000 runs more sequences, STRUCTURAL_FUZZ_FIRST=17
  * starts at a seed.
@@ -21,7 +22,7 @@ const {
 const { CloudLiveSession } = require('../js/cloud-live-session');
 const Y = require('../js/rust-yrs');
 
-const SEEDS = Number(process.env.STRUCTURAL_FUZZ_SEEDS ?? 60);
+const SEEDS = Number(process.env.STRUCTURAL_FUZZ_SEEDS ?? 40);
 const FIRST = Number(process.env.STRUCTURAL_FUZZ_FIRST ?? 1);
 const STEPS = 45;
 const OWN = { fromLinkedWindow: true };
@@ -68,12 +69,15 @@ const drawn = (structure) =>
     JSON.parse(structure).shapes.map(({ k, c, t, s }) => ({ k, c, t, s }));
 
 class Sequence {
-    constructor(seed) {
+    constructor(seed, commitsDrawings) {
+        this.commitsDrawings = commitsDrawings;
         this.random = randomFrom(seed);
         /** Every structure anyone wrote, by entry. */
         this.written = new Map();
         this.told = [];
         this.suppressed = [];
+        /** By entry, the structure it and a simultaneous twin replaced. */
+        this.twins = new Map();
         this.log = [];
         this.steps = [];
         /** Packets in the order the room took them. */
@@ -318,9 +322,10 @@ class Sequence {
             return `removeDrawing ${station}`;
         }
         if (name === 'undo' || name === 'redo') {
-            win.engine[name]('A', station);
+            this.replay(win, name, station);
             return name;
         }
+        if (this.commitsDrawings) return this.commitDrawing(win, station, name);
         const drawing = drawingOf(win, station);
         const paths = drawing.shapes.flatMap((shape) =>
             shape.isPath() ? [shape.asPath()] : []
@@ -334,6 +339,167 @@ class Sequence {
         change();
         win.engine.endTransaction();
         return `${name} ${station}`;
+    }
+
+    /** Undo or redo; null when there was nothing to do, or it was refused. */
+    replay(win, action, station) {
+        use(win);
+        try {
+            return win.engine[action]('A', station);
+        } catch (error) {
+            // Known fault of undo, not of the watch: main’s history has a
+            // linked window’s node moves by position in the shape list, and a
+            // structure that window hadn’t seen has other shapes there. Undo
+            // stops at the first node that isn’t there.
+            if (error.name !== 'MissingDrawingError') throw error;
+            expect(win.problems[win.problems.length - 1]).toMatch(/^failed:/);
+            return null;
+        }
+    }
+
+    /** What the canvas does: the whole drawing with the edit in it. */
+    commitDrawing(win, station, name) {
+        const drawingJson = stored(win, station);
+        const paths = drawingJson.shapes.filter(({ nodes }) => nodes);
+        const change = this.drawingEdits[name](drawingJson, paths);
+        if (!change) return null;
+        change();
+        const { engine } = win;
+        engine.beginTransaction(name, null, {
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: null
+        });
+        engine.syncDrawingSnapshotsFromJson(
+            [{ glyphName: 'A', layerId: station, drawingJson }],
+            name,
+            undefined,
+            undefined,
+            null,
+            [{ glyphName: 'A', layerId: station }],
+            null,
+            'keyboard-outline',
+            null
+        );
+        engine.endTransaction();
+        return `${name} ${station} (canvas)`;
+    }
+
+    /** The same edits as `edits`, on a drawing’s JSON. */
+    get drawingEdits() {
+        const number = (limit) => Math.floor(this.random() * limit);
+        const straight = (paths) =>
+            paths.filter(({ nodes }) =>
+                nodes.every(({ nodetype }) => nodetype !== 'OffCurve')
+            );
+        const line = (x, y) => ({ x, y, nodetype: 'Line', smooth: false });
+        const onPath = (paths, change, nodes = 0) => {
+            const usable = paths.filter((path) => path.nodes.length > nodes);
+            if (!usable.length) return null;
+            const path = this.pick(usable);
+            const index = number(path.nodes.length);
+            const [x, y] = [number(900), number(900)];
+            return () => change(path.nodes, index, x, y);
+        };
+        return {
+            moveNode: (_drawing, paths) =>
+                onPath(paths, (nodes, index, x) => {
+                    nodes[index].x = x;
+                }),
+            moveAnchor: (drawing) => {
+                const x = number(900);
+                return () => {
+                    drawing.anchors[0].x = x;
+                };
+            },
+            insertNode: (_drawing, paths) =>
+                onPath(straight(paths), (nodes, index, x, y) =>
+                    nodes.splice(index, 0, line(x, y))
+                ),
+            removeNode: (_drawing, paths) =>
+                onPath(
+                    straight(paths),
+                    (nodes, index) => nodes.splice(index, 1),
+                    3
+                ),
+            smooth: (_drawing, paths) =>
+                onPath(paths, (nodes, index) => {
+                    nodes[index].smooth = !nodes[index].smooth;
+                }),
+            reverse: (_drawing, paths) =>
+                onPath(straight(paths), (nodes) => nodes.reverse()),
+            addContour: (drawing) => {
+                const [x, y] = [number(900), number(900)];
+                const nodes = [line(x, y), line(x + 50, y), line(x, y + 50)];
+                return () => drawing.shapes.push({ closed: true, nodes });
+            },
+            removeShape: (drawing) => {
+                const index = number(drawing.shapes.length);
+                return drawing.shapes.length > 1
+                    ? () => drawing.shapes.splice(index, 1)
+                    : null;
+            },
+            reorder: (drawing) =>
+                drawing.shapes.length > 1
+                    ? () => drawing.shapes.splice(1, 0, drawing.shapes.shift())
+                    : null
+        };
+    }
+
+    /**
+     * Two people make the same edit, if their drawings are the same; then
+     * one of them, who hasn’t seen the other’s, may undo it.
+     */
+    sameEdit(user, isTakenBack = this.random() < 0.7) {
+        const other = this.pick(this.users.filter((one) => one !== user));
+        const seed = 1 + Math.floor(this.random() * 2 ** 31);
+        const { random } = this;
+        const did = [user, other].map((one) => {
+            this.random = randomFrom(seed);
+            return this.editAsUser(one, one.win);
+        });
+        this.random = random;
+        if (isTakenBack) {
+            this.send(user);
+            this.receive(other, Infinity);
+            const station = did[0]?.includes('M2') ? 'M2' : 'M1';
+            if (this.replay(user.win, 'undo', station)) did.push('undo');
+            this.note(user, user.win);
+            this.collect(user);
+        }
+        return `same as ${other.name}: ${did.join(', ')}`;
+    }
+
+    /**
+     * As the last thing: everyone has everything, and one of two people who
+     * make the same edit takes it back.
+     */
+    finish() {
+        this.settle();
+        this.settle();
+        const did = this.sameEdit(this.pick(this.users), true);
+        this.steps.push(did);
+        this.settle();
+    }
+
+    /** An edit, and what the checks need to know of it. */
+    editAsUser(user, win) {
+        const structures = () => win.engine._docForId(GLYPH).structureEntries();
+        const before = structures();
+        const did = this.edit(win);
+        this.note(user, win);
+        // Who deletes a drawing had seen what it was built on.
+        const left = structures().map(({ map }) => keyOf(map));
+        for (const { map, item } of before)
+            if (!left.includes(keyOf(map))) {
+                this.deletions += 1;
+                for (const key of this.ancestry(item)) {
+                    const entry = this.written.get(key);
+                    if (entry) entry.deletedKnowingly = true;
+                }
+            }
+        // The window relays its edits in the order it made them.
+        if (win === user.win) this.collect(user);
+        return did;
     }
 
     get edits() {
@@ -405,27 +571,13 @@ class Sequence {
         const user = this.pick(this.users);
         const dice = this.random();
         let did;
-        if (dice < 0.5) {
+        if (dice < 0.43) {
             const win =
                 user.linked && this.random() < 0.5 ? user.linked : user.win;
-            const structures = () =>
-                win.engine._docForId(GLYPH).structureEntries();
-            const before = structures();
-            did = this.edit(win);
+            did = this.editAsUser(user, win);
             if (win === user.linked) did += ' (linked)';
-            this.note(user, win);
-            // Who deletes a drawing had seen what it was built on.
-            const left = structures().map(({ map }) => keyOf(map));
-            for (const { map, item } of before)
-                if (!left.includes(keyOf(map))) {
-                    this.deletions += 1;
-                    for (const key of this.ancestry(item)) {
-                        const entry = this.written.get(key);
-                        if (entry) entry.deletedKnowingly = true;
-                    }
-                }
-            // The window relays its edits in the order it made them.
-            if (win === user.win) this.collect(user);
+        } else if (dice < 0.5) {
+            did = this.sameEdit(user);
         } else if (dice < 0.62) {
             this.send(user);
             did = 'send';
@@ -501,6 +653,11 @@ class Sequence {
             report.windowId === window.patchSyncEngine.windowId
         )
             expect(entry.deletedKnowingly).toBeUndefined();
+        // Told although the drawing shows it all the same?
+        if (current && !report.cause.startsWith('drawing-'))
+            expect(
+                content(this.written.get(keyOf(current.item)).structure)
+            ).not.toBe(content(entry.structure));
         this.told.push({ user, lost: report.lost });
     }
 
@@ -532,6 +689,42 @@ class Sequence {
             if (!isTold) silent.push({ key, user: entry.user });
         }
         expect(silent).toEqual([]);
+        this.checkTwins(room);
+    }
+
+    /**
+     * An edit that another did as well is lost once somebody takes that one
+     * back. Its author must know, by a notice or by doing it themselves.
+     */
+    checkTwins(room) {
+        const silent = [];
+        for (const [key, twin] of this.twins) {
+            const { base, drawing, standIn } = twin;
+            // Whoever deleted the drawing with the twin in it knew the result.
+            const isDeletedKnowingly =
+                this.written.get(standIn).deletedKnowingly;
+            const entry = this.written.get(key);
+            const current = room
+                .structureEntries()
+                .find((one) => one.drawing === drawing);
+            if (!current || !base || entry.forgotten || isDeletedKnowingly)
+                continue;
+            const now = this.written.get(keyOf(current.item));
+            if (content(now.structure) !== content(base)) continue;
+            const isTold = this.told.some(
+                ({ user, lost }) =>
+                    user === entry.user && inRanges(entry.item, lost)
+            );
+            // The author went on from the drawing as it was then: that edit
+            // stands for this one, and `check` asks after it.
+            const wentOn = [...this.written.values()].some(
+                (one) =>
+                    one.user === entry.user &&
+                    this.ancestry(one.item).has(standIn)
+            );
+            if (!isTold && !wentOn) silent.push({ key, user: entry.user });
+        }
+        expect(silent).toEqual([]);
     }
 
     /** A loss that is not told must have changed nothing. */
@@ -543,12 +736,19 @@ class Sequence {
                 expect(content(own.structure)).toBe(content(base.structure));
         } else if (reason === 'seen-by-deleter') {
             // Limit: the room’s state doesn’t tell an edit that came after
-            // the deletion from one the deleter had seen.
-            expect(own.deletedKnowingly || own.isInRoom).toBe(true);
+            // the deletion from one the deleter had seen. Or they had seen
+            // its twin, which did the same.
+            const twin = this.twins.get(item);
+            const known = [own, twin && this.written.get(twin.standIn)];
+            expect(
+                known.some(
+                    (entry) => entry?.deletedKnowingly || entry?.isInRoom
+                )
+            ).toBe(true);
         } else {
             expect(reason).toBe('same-result');
-            const current = window.patchSyncEngine
-                ._docForId(GLYPH)
+            const doc = window.patchSyncEngine._docForId(GLYPH);
+            const current = doc
                 .getMap('glyph')
                 .get('layers')
                 .get(drawing)
@@ -560,6 +760,15 @@ class Sequence {
             expect(
                 seen.map(({ structure }) => drawn(structure))
             ).toContainEqual(drawn(current));
+            this.twins.set(item, {
+                drawing,
+                standIn: keyOf(
+                    doc
+                        .structureEntries()
+                        .find((entry) => entry.drawing === drawing).item
+                ),
+                base: common && this.written.get(keyOf(common))?.structure
+            });
         }
         this.suppressed.push({ user: own.user, lost });
     }
@@ -575,9 +784,16 @@ afterEach(() => {
 });
 
 let toldInAll = 0;
-test.each(seeds)('sequence %i', async (seed) => {
+let twinsInAll = 0;
+let twinsTold = 0;
+test.each(
+    seeds.flatMap((seed) => [
+        [seed, 'the model'],
+        [seed, 'the canvas']
+    ])
+)('sequence %i through %s', async (seed, way) => {
     jest.spyOn(console, 'warn').mockImplementation(() => {});
-    const sequence = new Sequence(seed);
+    const sequence = new Sequence(seed, way === 'the canvas');
     const problems = [];
     window.__collabTrace = {
         enabled: true,
@@ -603,12 +819,20 @@ test.each(seeds)('sequence %i', async (seed) => {
     window.addEventListener('structural-edit-lost', onLost);
     try {
         for (let step = 0; step < STEPS; step += 1) await sequence.step();
-        sequence.settle();
+        sequence.finish();
         if (problems.length) throw problems[0];
         sequence.check();
         toldInAll += sequence.told.length;
+        twinsInAll += sequence.twins.size;
+        for (const key of sequence.twins.keys())
+            if (
+                sequence.told.some(({ lost }) =>
+                    inRanges(sequence.written.get(key).item, lost)
+                )
+            )
+                twinsTold += 1;
     } catch (error) {
-        error.message = `seed ${seed} after\n${sequence.steps.join('\n')}\n${error.message}`;
+        error.message = `seed ${seed} through ${way} after\n${sequence.steps.join('\n')}\n${error.message}`;
         throw error;
     } finally {
         window.removeEventListener('structural-edit-lost', onLost);
@@ -616,6 +840,9 @@ test.each(seeds)('sequence %i', async (seed) => {
 });
 
 test('the sequences do lose edits', () => {
-    // Sixty of them lose far more; a single one may lose none.
-    if (SEEDS >= 60) expect(toldInAll).toBeGreaterThan(SEEDS);
+    // Forty of them lose far more; a single one may lose none.
+    if (SEEDS < 40) return;
+    expect(toldInAll).toBeGreaterThan(2 * SEEDS);
+    expect(twinsInAll).toBeGreaterThan(SEEDS / 2);
+    expect(twinsTold).toBeGreaterThan(5);
 });
