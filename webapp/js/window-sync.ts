@@ -21,7 +21,10 @@ import {
     showLostEditsOfClosedWindow
 } from './structural-edit-notices';
 import { unwrapRustDocProxiesForStructuredClone } from './rust-doc-store';
-import { forgetClosedLinkedWindows } from './linked-windows';
+import {
+    forgetClosedLinkedWindows,
+    letGoOfClosedWindows
+} from './linked-windows';
 import { Logger } from './logger';
 import { endLoadingCursor } from './loading-cursor';
 import APP_SETTINGS from './settings';
@@ -3350,6 +3353,8 @@ export class WindowSync {
         this._peers.delete(windowId);
         this._livePreviewReceiver?.endFromWindow(windowId);
         showLostEditsOfClosedWindow(windowId, readLostEdits);
+        // It says so shortly before the browser counts it as closed.
+        setTimeout(letGoOfClosedWindows, CLOSING_MESSAGE_MS);
     }
     private _releaseMainLivenessTimersAndWatch(): void {
         const state = this._mainLiveness;

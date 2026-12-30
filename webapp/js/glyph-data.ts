@@ -166,21 +166,63 @@ function createEmptyInternedColumns(): Record<
 }
 
 /**
+ * Finds a record by one of its fields, like a Map from the field to the
+ * record’s place, but in an eighth of the memory: every window has its own
+ * tables for the whole catalog. Of records with the same field the last counts.
+ */
+class RecordTable {
+    /** The record’s place plus one; 0 is free. At most half are taken. */
+    private slots: Uint16Array | Uint32Array;
+
+    constructor(count: number) {
+        const size = 2 ** Math.ceil(Math.log2(count * 2 + 2));
+        this.slots =
+            count < 0xffff ? new Uint16Array(size) : new Uint32Array(size);
+    }
+
+    find(hash: number, isIt: (index: number) => boolean): number | undefined {
+        const index = this.slots[this.slotOf(hash, isIt)]! - 1;
+        return index < 0 ? undefined : index;
+    }
+
+    add(hash: number, index: number, isSame: (other: number) => boolean): void {
+        this.slots[this.slotOf(hash, isSame)] = index + 1;
+    }
+
+    /** The slot of the record that `isIt` accepts, or the free one for it. */
+    private slotOf(hash: number, isIt: (index: number) => boolean): number {
+        const last = this.slots.length - 1;
+        let slot = hash & last;
+        while (this.slots[slot] && !isIt(this.slots[slot]! - 1))
+            slot = (slot + 1) & last;
+        return slot;
+    }
+}
+
+function hashOfName(name: string): number {
+    let hash = 0x811c9dc5;
+    for (let at = 0; at < name.length; at += 1)
+        hash = Math.imul(hash ^ name.charCodeAt(at), 0x01000193);
+    return hash ^ (hash >>> 15);
+}
+
+/**
  * Loads the build-time Glyph Data JSON once and keeps a compact columnar
  * JavaScript search index for Add Glyphs and Glyph.glyphData lookups.
  */
 export class GlyphDataIndex {
     private count = 0;
     private codepoints = new Int32Array(0);
-    private glyphNames: string[] = [];
+    private glyphNamesBlob = '';
+    private glyphNameOffsets = new Uint32Array(1);
     private unicodeNamesBlob = '';
     private unicodeNameOffsets = new Uint32Array(0);
     private interned = createEmptyInternedColumns();
     private sparseExtrasBlob = '';
     private sparseExtraStarts = new Int32Array(0);
     private sparseExtraLengths = new Uint16Array(0);
-    private byCodepoint = new Map<number, number>();
-    private byName = new Map<string, number>();
+    private byCodepoint = new RecordTable(0);
+    private byName = new RecordTable(0);
     private scriptBySuffix: Map<string, string> | null = null;
     private readyPromise: Promise<void> | null = null;
 
@@ -207,12 +249,21 @@ export class GlyphDataIndex {
         if (!codepoints || codepoints.length !== 1) {
             return undefined;
         }
-        const index = this.byCodepoint.get(codepoints[0]!);
+        const index = this.byCodepoint.find(
+            codepoints[0]!,
+            (i) => this.codepoints[i] === codepoints[0]
+        );
         return index === undefined ? undefined : this.materialize(index);
     }
 
     getGlyphDataForName(name: string): GlyphDataSearchResult | undefined {
-        const index = this.byName.get(name);
+        const index = this.byName.find(
+            hashOfName(name),
+            (i) =>
+                this.glyphNameOffsets[i + 1]! - this.glyphNameOffsets[i]! ===
+                    name.length &&
+                this.glyphNamesBlob.startsWith(name, this.glyphNameOffsets[i])
+        );
         return index === undefined ? undefined : this.materialize(index);
     }
 
@@ -230,7 +281,7 @@ export class GlyphDataIndex {
                 if (!script || script === 'Common' || script === 'Inherited') {
                     continue;
                 }
-                const baseName = this.glyphNames[i]!.split('.', 1)[0] || '';
+                const baseName = this.glyphNameAt(i).split('.', 1)[0] || '';
                 const dash = baseName.lastIndexOf('-');
                 if (dash <= 0) continue;
                 const key = baseName.slice(dash + 1);
@@ -280,7 +331,7 @@ export class GlyphDataIndex {
         for (let i = 0; i < this.count; i++) {
             const cp = this.codepoints[i]!;
             const codepoint = cp.toString(16).toLowerCase();
-            const name = this.glyphNames[i]!.toLowerCase();
+            const name = this.glyphNameAt(i).toLowerCase();
             const unicodeName = this.unicodeNamesBlob
                 .slice(
                     this.unicodeNameOffsets[i]!,
@@ -327,8 +378,8 @@ export class GlyphDataIndex {
             .sort(
                 (left, right) =>
                     right.score - left.score ||
-                    this.glyphNames[left.index]!.localeCompare(
-                        this.glyphNames[right.index]!
+                    this.glyphNameAt(left.index).localeCompare(
+                        this.glyphNameAt(right.index)
                     ) ||
                     this.codepoints[left.index]! - this.codepoints[right.index]!
             )
@@ -348,6 +399,13 @@ export class GlyphDataIndex {
         this.readyPromise = null;
     }
 
+    private glyphNameAt(index: number): string {
+        return this.glyphNamesBlob.slice(
+            this.glyphNameOffsets[index]!,
+            this.glyphNameOffsets[index + 1]!
+        );
+    }
+
     private internedValue(key: InternedColumnKey, index: number): string {
         const col = this.interned[key];
         return col.table[col.ids[index]!]!;
@@ -357,7 +415,7 @@ export class GlyphDataIndex {
         const codepoint = this.codepoints[index]!;
         const record: GlyphDataSearchResult = {
             codepoint,
-            glyph_name: this.glyphNames[index]!,
+            glyph_name: this.glyphNameAt(index),
             name: this.unicodeNamesBlob.slice(
                 this.unicodeNameOffsets[index]!,
                 this.unicodeNameOffsets[index + 1]!
@@ -408,7 +466,9 @@ export class GlyphDataIndex {
     private applyRecords(records: GlyphData[]): void {
         const n = records.length;
         const codepoints = new Int32Array(n);
-        const glyphNames: string[] = new Array(n);
+        const glyphNames = records.map((record) => record.glyph_name);
+        const glyphNameOffsets = new Uint32Array(n + 1);
+        let glyphNameCursor = 0;
         const unicodeNameParts: string[] = new Array(n);
         const unicodeNameOffsets = new Uint32Array(n + 1);
         let unicodeNameCursor = 0;
@@ -424,13 +484,14 @@ export class GlyphDataIndex {
         const sparseExtraStarts = new Int32Array(n);
         const sparseExtraLengths = new Uint16Array(n);
         let sparseExtraCursor = 0;
-        const byCodepoint = new Map<number, number>();
-        const byName = new Map<string, number>();
+        const byCodepoint = new RecordTable(n);
+        const byName = new RecordTable(n);
 
         for (let i = 0; i < n; i++) {
             const record = records[i]!;
             codepoints[i] = record.codepoint;
-            glyphNames[i] = record.glyph_name;
+            glyphNameOffsets[i] = glyphNameCursor;
+            glyphNameCursor += record.glyph_name.length;
             const uname = record.name || '';
             unicodeNameParts[i] = uname;
             unicodeNameOffsets[i] = unicodeNameCursor;
@@ -475,9 +536,18 @@ export class GlyphDataIndex {
                 sparseExtraCursor += json.length;
             }
 
-            byCodepoint.set(record.codepoint, i);
-            byName.set(record.glyph_name, i);
+            byCodepoint.add(
+                record.codepoint,
+                i,
+                (other) => codepoints[other] === record.codepoint
+            );
+            byName.add(
+                hashOfName(record.glyph_name),
+                i,
+                (other) => glyphNames[other] === record.glyph_name
+            );
         }
+        glyphNameOffsets[n] = glyphNameCursor;
         unicodeNameOffsets[n] = unicodeNameCursor;
 
         const interned = {} as Record<InternedColumnKey, InternedColumn>;
@@ -487,7 +557,8 @@ export class GlyphDataIndex {
 
         this.count = n;
         this.codepoints = codepoints;
-        this.glyphNames = glyphNames;
+        this.glyphNamesBlob = glyphNames.join('');
+        this.glyphNameOffsets = glyphNameOffsets;
         this.unicodeNamesBlob = unicodeNameParts.join('');
         this.unicodeNameOffsets = unicodeNameOffsets;
         this.interned = interned;

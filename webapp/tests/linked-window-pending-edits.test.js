@@ -10,6 +10,7 @@ global.$ = new Proxy(function () {}, {
         key === 'ready' ? (callback) => callback() : () => global.$,
     apply: () => global.$
 });
+const { letGoOfClosedWindows } = require('../js/linked-windows');
 const { messageToShow } = require('../js/missing-edits');
 const { ReadOnlyFontError } = require('../js/patch-sync-engine.ts');
 const {
@@ -340,6 +341,23 @@ describe('CT-91: text typed in a linked window', () => {
         expect(await outcome).toBe('saved');
         expect(file).toEqual(['typed']);
         expect(commitPendingEditsNow()).toBe(false);
+        expect(window.linkedEditorWindows.has(linked)).toBe(false);
+    });
+
+    test('keeps its closed window only until the main window has read it', async () => {
+        linked.type(null);
+        const { _channel: channel } = pair.main;
+        const read = channel.onmessage;
+        const unread = [];
+        channel.onmessage = (event) => unread.push(event);
+        pair.edit();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        linked.closed = true;
+        letGoOfClosedWindows();
+        expect(window.linkedEditorWindows.has(linked)).toBe(true);
+        unread.forEach(read);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        letGoOfClosedWindows();
         expect(window.linkedEditorWindows.has(linked)).toBe(false);
     });
 

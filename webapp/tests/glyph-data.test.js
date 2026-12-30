@@ -1,3 +1,6 @@
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
 const { GlyphDataIndex, glyphDataIndex } = require('../js/glyph-data.ts');
 
 describe('GlyphDataIndex', () => {
@@ -46,6 +49,38 @@ describe('GlyphDataIndex', () => {
         expect(
             glyphDataIndex.getGlyphDataForUnicode([0x41, 0x61])
         ).toBeUndefined();
+    });
+
+    test('finds every record of the real catalog, and nothing else', () => {
+        const records = JSON.parse(
+            zlib.gunzipSync(
+                fs.readFileSync(
+                    path.join(__dirname, '../data/glyph-data.json.gz')
+                )
+            )
+        );
+        // Of records with the same name or code point the last one counts.
+        records.push({ ...records[7], codepoint: 0x10fffe, name: 'AGAIN' });
+        const index = new GlyphDataIndex();
+        index.loadRecordsForTests(records);
+        const byName = new Map(records.map((r) => [r.glyph_name, r]));
+        const byCodepoint = new Map(records.map((r) => [r.codepoint, r]));
+        const wrong = records.filter(
+            ({ glyph_name, codepoint }) =>
+                index.getGlyphDataForName(glyph_name)?.codepoint !==
+                    byName.get(glyph_name).codepoint ||
+                index.getGlyphDataForUnicode([codepoint])?.glyph_name !==
+                    byCodepoint.get(codepoint).glyph_name
+        );
+        expect(wrong).toEqual([]);
+        for (const name of ['', 'nope', 'A.nope', 'toString'])
+            if (!byName.has(name))
+                expect(index.getGlyphDataForName(name)).toBeUndefined();
+        for (const codepoint of [-1, 0x110000, 0xd800, NaN])
+            if (!byCodepoint.has(codepoint))
+                expect(
+                    index.getGlyphDataForUnicode([codepoint])
+                ).toBeUndefined();
     });
 
     test('search ranks exact glyph names and returns unicode catalog by default', () => {
