@@ -18,7 +18,9 @@
  * FUZZ_SEED (number, or `random`), FUZZ_STEPS and FUZZ_STOP_AT (stop after
  * that step, skip the later phases) repeat or narrow a run; FUZZ_KINDS
  * (comma-separated edit kinds, such as `node-insert,variation`) makes the
- * single steps only those. A failure prints the seed and every step before
+ * single steps only those. FUZZ_BURST_ONLY=1 goes from the setup straight to
+ * the last phase, the seed’s simultaneous edits of one drawing
+ * (helpers/structural-burst.ts). A failure prints the seed and every step before
  * it. `npm run fuzz:replay -- --seed <n>` runs it as the nightly does.
  */
 import fs from 'node:fs';
@@ -107,6 +109,8 @@ import {
     defaultBinaryNames
 } from './helpers/fuzz-binary-checks';
 import { makeSeededRandom } from './helpers/seeded-random';
+import { runStructuralBurst } from './helpers/cloud-structural-burst';
+import { planStructuralBurst } from './helpers/structural-burst';
 import {
     FUZZ_BASES_WITH_TOP,
     FUZZ_COMPARE_LOCATION,
@@ -165,6 +169,7 @@ const STOP_AT = process.env.FUZZ_STOP_AT
 const FUZZ_KINDS = process.env.FUZZ_KINDS
     ? new Set(process.env.FUZZ_KINDS.split(',').map((kind) => kind.trim()))
     : null;
+const BURST_ONLY = process.env.FUZZ_BURST_ONLY === '1';
 const KEYED_GLYPHS = new Set(['n', 'm', 'idotless']);
 /** Glyphs the fuzz kerns besides the fixture's pairs. */
 const FUZZ_PAIR_GLYPHS = ['a', 'o', 'l', 'n', 'm', 'idotless', 'i', 'p', 'q'];
@@ -6922,6 +6927,63 @@ test.describe('cloud collaboration fuzz', () => {
                     changeLog.push({ step, keys: changed, by: null });
                 }
             };
+
+            // ── Phase 6: all windows change one drawing at once ─────────
+            // Structure against structure and moves, offline, across a reload
+            // and with undo. It runs after the last measurement and draws its
+            // own random numbers, so it changes neither the timings nor the
+            // other phases of a seed.
+            const structuralBurst = async () => {
+                await setPeerRoomMetricsLabel('Phase 6 burst');
+                const { losses } = await runStructuralBurst({
+                    windows: () => windows,
+                    rounds: planStructuralBurst(SEED),
+                    reference: 'l',
+                    station: FUZZ_STATIONS[0],
+                    setOffline: (name, isOffline) =>
+                        (name === 'O2'
+                            ? ownerSecondContext
+                            : inviteeContext
+                        ).setOffline(isOffline),
+                    reopen: async () => {
+                        const { page, errors } = await openCloudWindow(
+                            ownerSecondContext,
+                            editorHref,
+                            {
+                                label: 'Phase 6: O2 reopens with unsent edits',
+                                maxRoomTokenRequests: 2
+                            }
+                        );
+                        const reopened = windows.find(
+                            ({ name }) => name === 'O2'
+                        )!;
+                        Object.assign(reopened, { page, errors });
+                        trafficNames.set(page, 'O2');
+                        await openEditor(page);
+                    },
+                    openFresh: async () => {
+                        const { page } = await openCloudWindow(
+                            await newContext(ownerSession),
+                            editorHref,
+                            { label: 'Phase 6: a window opened afterwards' }
+                        );
+                        trafficNames.set(page, 'after the burst');
+                        await openEditor(page);
+                        return page;
+                    },
+                    record,
+                    dumpPath: test.info().outputPath('structural-burst.json')
+                });
+                expect(
+                    losses.length,
+                    'Phase 6: simultaneous edits did replace one another'
+                ).toBeGreaterThan(0);
+            };
+            if (BURST_ONLY) {
+                await structuralBurst();
+                record(`done: only the burst, seed ${SEED}`);
+                return;
+            }
 
             // ── Phase 1: one window at a time ────────────────────────────
             let step = 0;
@@ -53545,6 +53607,7 @@ test.describe('cloud collaboration fuzz', () => {
                 'FH-33: L1 WASM linear memory growth across Phases 3b-paged..5 <= 8 MB'
             ).toBeLessThanOrEqual(8);
             await logAppMemory();
+            await structuralBurst();
             record(`done: ${items.length} edits, seed ${SEED}`);
         } catch (error) {
             failed = true;
