@@ -314,8 +314,6 @@ export class StructuralEditWatch {
             /** The document if it is live here; it is not woken for this. */
             liveDoc(documentId: string): Y.Doc | undefined;
             onLost(edit: LostStructuralEdit): void;
-            /** Drawings where someone else’s structure replaced this user’s. */
-            onReplaced(documentId: string, drawingIds: string[]): void;
         }
     ) {}
 
@@ -820,9 +818,6 @@ export class StructuralEditWatch {
                 watched.has(edit)
             )
         );
-        this._host.onReplaced(documentId, [
-            ...new Set(lost.flatMap(({ drawing }) => drawing?.drawing ?? []))
-        ]);
         for (const report of reports) {
             const inNewer = reports.some(
                 (other) =>

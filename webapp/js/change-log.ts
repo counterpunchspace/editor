@@ -530,6 +530,12 @@ export interface ChangeLogEntry {
     undoSurfaceAffinity: UndoSurfaceAffinity | null;
     /** Full dot-delimited path: "glyphs.A.layers.uuid-1.shapes.0.nodes.2.x" */
     path: string;
+    /**
+     * The stored id at each place `path` names in a list, in order, as the
+     * window that made the edit had it (see history-items.ts). Undo and redo
+     * go by these. Not part of the cloud’s protocol.
+     */
+    itemIds?: (string | null)[];
     /** Value before the change (undefined for "add" ops) */
     oldValue: unknown;
     /** Value after the change (undefined for "remove" ops) */
@@ -642,6 +648,7 @@ function buildChangeLogEntry(
         transactionId: fields.transactionId,
         op: fields.op,
         path: fields.path,
+        ...(fields.itemIds ? { itemIds: fields.itemIds } : {}),
         oldValue: fields.oldValue,
         newValue: fields.newValue,
         replayOldValue: fields.replayOldValue,

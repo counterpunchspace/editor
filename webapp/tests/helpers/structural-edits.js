@@ -5,6 +5,7 @@
  */
 const { Font } = require('../../js/babelfont-model');
 const { PatchSyncEngine } = require('../../js/patch-sync-engine');
+const { withFullReplayValues } = require('../../js/collaboration-message');
 const Y = require('../../js/rust-yrs');
 
 const GLYPH = 'glyph:id-A';
@@ -115,8 +116,14 @@ function openWindow(name, state = null, clientId = null) {
     use(win);
     win.model = Font.fromData(engine.getDocView());
     use(win);
-    engine.onLocalUpdate((update, message, _entries, documentId) =>
-        win.out.push({ update: update.slice(), message, documentId })
+    engine.onLocalUpdate((update, message, entries, documentId) =>
+        win.out.push({
+            update: update.slice(),
+            message,
+            // What window sync gives the user’s other windows.
+            shared: withFullReplayValues(message, entries),
+            documentId
+        })
     );
     windows.push(win);
     return win;
@@ -147,16 +154,45 @@ function edit(win, change, stationId = 'M1') {
     win.engine.endTransaction();
 }
 
+/** What the canvas does: commits the whole drawing with the edit in it. */
+function commitDrawing(win, change, stationId = 'M1', label = 'edit') {
+    const drawingJson = stored(win, stationId);
+    change(drawingJson);
+    use(win);
+    win.engine.beginTransaction(label, null, {
+        compileChangeSource: 'keyboard-outline',
+        compileEditType: null
+    });
+    win.engine.syncDrawingSnapshotsFromJson(
+        [{ glyphName: 'A', layerId: stationId, drawingJson }],
+        label,
+        undefined,
+        undefined,
+        null,
+        [{ glyphName: 'A', layerId: stationId }],
+        null,
+        'keyboard-outline',
+        null
+    );
+    win.engine.endTransaction();
+}
+
 const FROM_COLLABORATOR = { captureInUndo: false, fromCollaborator: true };
+/** Between windows of one user, who share a history. */
+const FROM_LINKED = { fromLinkedWindow: true };
+const FROM_MAIN = {};
+
+const messageFor = ({ message, shared }, options) =>
+    clone(options.fromCollaborator ? message : shared);
 
 function receive(win, packets, options = FROM_COLLABORATOR) {
     use(win);
-    for (const { update, message, documentId } of packets)
+    for (const packet of packets)
         win.engine.applyRemoteUpdate(
-            update,
+            packet.update,
             undefined,
-            [clone(message)],
-            documentId,
+            [messageFor(packet, options)],
+            packet.documentId,
             options
         );
 }
@@ -363,15 +399,20 @@ const SUCCESSIVE_PAIRS = Object.keys(EDITS)
 module.exports = {
     GLYPH,
     EDITS,
+    FROM_COLLABORATOR,
+    FROM_LINKED,
+    FROM_MAIN,
     SUCCESSIVE_PAIRS,
     clone,
     closeWindows,
+    commitDrawing,
     compacted,
     deliver,
     drawingOf,
     edit,
     fontJson,
     glyphState,
+    messageFor,
     openPair,
     openWindow,
     path,

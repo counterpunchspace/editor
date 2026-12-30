@@ -26,6 +26,8 @@ export type CollaborationChangeDescriptor = {
     workerReplayTargets?: WorkerReplayTarget[];
     replayOldValue?: unknown;
     replayNewValue?: unknown;
+    /** Only between windows of one user (`withFullReplayValues`). */
+    itemIds?: (string | null)[];
 };
 
 export type CollaborationMessageMetadata = {
@@ -250,7 +252,8 @@ export function collaborationWireReplayValue(value: unknown): unknown {
  * window shares its main window’s history, so it must get the full values,
  * objects included (a component’s `format_specific`, a drawing snapshot), or
  * it cannot undo or redo the other window’s edit. Fills them in from the
- * change-log entries the envelope was built from.
+ * change-log entries the envelope was built from, and the ids of the items
+ * their paths name by place.
  */
 export function withFullReplayValues(
     envelope: CollaborationMessageEnvelope,
@@ -283,15 +286,18 @@ export function withFullReplayValues(
             change.replayNewValue !== undefined
                 ? change.replayNewValue
                 : historyReplayValue(entry, 'redo');
+        const { itemIds } = entry;
         if (
             replayOldValue === change.replayOldValue &&
-            replayNewValue === change.replayNewValue
+            replayNewValue === change.replayNewValue &&
+            (!itemIds || change.itemIds)
         ) {
             return change;
         }
         filled = true;
         return {
             ...change,
+            ...(itemIds ? { itemIds } : {}),
             replayOldValue:
                 getRustDocHandle(replayOldValue) !== null
                     ? cloneValue(replayOldValue)
@@ -319,12 +325,14 @@ export function toWireReplayValues(
         );
         if (
             replayOldValue === change.replayOldValue &&
-            replayNewValue === change.replayNewValue
+            replayNewValue === change.replayNewValue &&
+            !change.itemIds
         ) {
             return change;
         }
         stripped = true;
-        return { ...change, replayOldValue, replayNewValue };
+        const { itemIds: _itemIds, ...wire } = change;
+        return { ...wire, replayOldValue, replayNewValue };
     });
     return stripped ? { ...envelope, changes } : envelope;
 }
@@ -518,6 +526,7 @@ export function createChangeLogEntriesFromCollaborationMessageEnvelope(
             op: change.op,
             undoScope: envelope.metadata.undoScope,
             path: change.path,
+            itemIds: change.itemIds,
             oldValue: undefined,
             newValue: undefined,
             editSource: envelope.metadata.editSource ?? null,

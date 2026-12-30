@@ -347,7 +347,7 @@ describe('linked windows', () => {
     test.each([
         ['in the shared history', FROM_LINKED],
         ['not in the history', { captureInUndo: false }]
-    ])('undo of an edit lost to one %s is refused', (_title, options) => {
+    ])('undo of an edit lost to one %s is refused', (title, options) => {
         const main = openWindow('main', null, 100);
         const linked = openWindow(
             'linked',
@@ -357,6 +357,9 @@ describe('linked windows', () => {
         edit(main, EDITS.addContour.apply);
         edit(linked, EDITS.insertNode.apply);
         deliver(linked, main, options);
+        // The edit that won is the last in a shared history, and comes first.
+        if (title === 'in the shared history')
+            expect(undo(main)).not.toBeNull();
         const before = stored(main);
         main.out.length = 0;
         expect(undo(main)).toBeNull();

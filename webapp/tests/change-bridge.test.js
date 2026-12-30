@@ -15978,7 +15978,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
                 });
             expect(resultLig).toEqual([]);
             expect(patchKerningSpy).toHaveBeenCalledWith([
-                { stationIndex: 0, kerningField: 'kerning', pair: 'A:A' }
+                { kerningField: 'kerning', pair: 'A:A' }
             ]);
             expect(syncTopLevelSpy).not.toHaveBeenCalledWith('masters');
         } finally {

@@ -148,6 +148,7 @@ export function getChangeLogEntryApproxBytes(
     let total =
         (isSubEntry ? 128 : 512) +
         (entry.path?.length ?? 0) * 2 +
+        (entry.itemIds?.length ?? 0) * 96 +
         (entry.transactionLabel?.length ?? 0) * 2 +
         (entry.glyphRenames?.length ?? 0) * 128 +
         (entry.workerReplayTargets?.length ?? 0) * 96;

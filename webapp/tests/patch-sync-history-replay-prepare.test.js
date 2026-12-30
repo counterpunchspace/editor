@@ -173,11 +173,11 @@ describe('undo that fails part way', () => {
         const logLength = engine.getChangeLog().length;
         const replayEntry = engine._applyHistoryReplayEntry.bind(engine);
         jest.spyOn(engine, '_applyHistoryReplayEntry').mockImplementation(
-            (entry, direction, renames) => {
+            (entry, direction, ...rest) => {
                 if (direction === 'undo' && entry.path.includes('width')) {
                     throw new Error('glyph write failed');
                 }
-                return replayEntry(entry, direction, renames);
+                return replayEntry(entry, direction, ...rest);
             }
         );
 
@@ -216,7 +216,7 @@ describe('undo that fails part way', () => {
         committed.length = 0;
         const replayEntry = engine._applyHistoryReplayEntry.bind(engine);
         jest.spyOn(engine, '_applyHistoryReplayEntry').mockImplementation(
-            (entry, direction, renames) => {
+            (entry, direction, ...rest) => {
                 if (direction === 'undo' && entry.path.includes('width')) {
                     // WindowSync took the undo entry with font-core's update.
                     const broadcast =
@@ -226,7 +226,7 @@ describe('undo that fails part way', () => {
                     ]);
                     throw new Error('glyph write failed');
                 }
-                return replayEntry(entry, direction, renames);
+                return replayEntry(entry, direction, ...rest);
             }
         );
         expect(() => engine.undo()).toThrow('glyph write failed');

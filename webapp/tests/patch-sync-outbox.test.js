@@ -411,18 +411,22 @@ describe('per-document outbox', () => {
 
     test('undo that would delete a drawing identity key throws', () => {
         const { bridge } = setup('outbox-identity-undo');
+        const entry = {
+            path: 'glyphs.A:layers.layer-1:width',
+            op: 'set',
+            replayOldValue: undefined,
+            replayNewValue: 610,
+            oldValue: undefined,
+            newValue: 610,
+            glyphRenames: []
+        };
+        const path = ['glyphs', 'A', 'layers', 'layer-1', 'width'];
         expect(() =>
             bridge._applyHistoryReplayEntry(
-                {
-                    path: 'glyphs.A:layers.layer-1:width',
-                    op: 'set',
-                    replayOldValue: undefined,
-                    replayNewValue: 610,
-                    oldValue: undefined,
-                    newValue: 610,
-                    glyphRenames: []
-                },
-                'undo'
+                entry,
+                'undo',
+                [],
+                new Map([[entry, path]])
             )
         ).toThrow(DrawingInvariantError);
         bridge.destroy();

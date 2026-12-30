@@ -221,6 +221,12 @@ import {
     type OwnEditSource,
     type StructuralBase
 } from './structural-edit-watch';
+import {
+    HistoryItems,
+    namesItemByPlace,
+    type EntryPath,
+    type ItemWrite
+} from './history-items';
 import { windowRole } from './window-role';
 import {
     cloneJsonValue,
@@ -441,7 +447,21 @@ type PreparedHistoryReplay = {
     itemRenames: GlyphRename[];
     /** Entries per document, font-core first; every document is held here. */
     buckets: Array<[string, ChangeLogEntry[]]>;
+    /** Where each entry writes, every item it names found by its id. */
+    paths: ReadonlyMap<ChangeLogEntry, EntryPath>;
 };
+
+/** What a replay does at an entry’s path. */
+function historyWrite(
+    entry: ChangeLogEntry,
+    direction: 'undo' | 'redo',
+    value: unknown
+): ItemWrite {
+    if (entry.op === 'add') return direction === 'undo' ? 'delete' : 'insert';
+    if (entry.op === 'remove')
+        return direction === 'undo' ? 'insert' : 'delete';
+    return entry.op === 'set' && value === undefined ? 'delete' : 'set';
+}
 
 /** A copy of the engine's glyph name index (see `_snapshotGlyphNameMaps`). */
 type GlyphNameMapsSnapshot = {
@@ -976,7 +996,6 @@ export type ApplyRemoteUpdateOptions = {
 const MAX_COLLABORATOR_TOUCHES = 2000;
 
 type KerningPairTarget = {
-    stationIndex: number;
     kerningField: 'kerning' | 'kerning_rtl';
     pair: string;
 };
@@ -997,7 +1016,6 @@ function parseKerningPairTarget(
     )
         return null;
     return {
-        stationIndex,
         kerningField: field,
         pair: pathSegments[3]
     };
@@ -1272,7 +1290,6 @@ export type CollaboratorTouchSnapshot = {
         glyphName: string;
     }>;
     droppedMaxSeq: number | null;
-    stationIdByHistoryEntryId?: Array<[number, string]>;
 };
 
 function jsonStringByteLength(str: string): number {
@@ -1565,12 +1582,6 @@ export class PatchSyncEngine {
     }
     private _changeLog: ChangeLogEntry[] = [];
     private _changeLogApproxBytes = 0;
-    /**
-     * In-memory station id recorded for each `masters.<idx>.*` change-log entry
-     * so history replay resolves the station by id even if stations were
-     * reordered after the edit (never mutating the wrong station).
-     */
-    private readonly _stationIdByHistoryEntryId = new Map<number, string>();
     /** Unique window identifier */
     readonly windowId: string;
     /** Reference to the raw babelfont JSON (the one babelfont-model.ts wraps) */
@@ -1791,25 +1802,6 @@ export class PatchSyncEngine {
         liveDoc: (documentId) => {
             const glyphId = glyphIdFromDocumentId(documentId);
             return glyphId ? this._liveGlyphDoc(glyphId) : undefined;
-        },
-        onReplaced: (documentId, drawingIds) => {
-            // Shape indices in this user's history mean another structure
-            // now, so undo must not write through them.
-            const glyphName = this._glyphNameById.get(
-                glyphIdFromDocumentId(documentId) ?? ''
-            );
-            if (!glyphName) return;
-            this._noteCollaboratorTouches(
-                drawingIds.map((drawingId) =>
-                    joinPathWithGlyphSeparator([
-                        'glyphs',
-                        glyphName,
-                        'layers',
-                        drawingId,
-                        'shapes'
-                    ])
-                )
-            );
         },
         onLost: (edit) => {
             window.dispatchEvent(
@@ -4506,47 +4498,57 @@ export class PatchSyncEngine {
         }
         return pathName;
     }
-    private _recordStationIdForHistoryEntry(entry: ChangeLogEntry): void {
-        if (entry.historyAction !== 'change' || !entry.path || !entry.id)
-            return;
-        const segments = this._parseEntryPath(entry.path);
-        if (
-            segments[0] !== 'masters' ||
-            segments.length < 3 ||
-            !/^\d+$/.test(String(segments[1]))
-        )
-            return;
-        const stationId = this._stationIdAt(Number(segments[1]));
-        if (stationId) this._stationIdByHistoryEntryId.set(entry.id, stationId);
+    /** The items of the documents as they are, for one run of writes. */
+    private _historyItems(): HistoryItems {
+        return new HistoryItems(
+            (documentId) => this._docForId(documentId),
+            this.fontMap
+        );
     }
+    /**
+     * Note the stored id of every item the operations name by its place,
+     * before they are written (see history-items.ts).
+     */
+    private _recordItemIds(
+        operations: TransactionBufferedOperation[],
+        entries: ChangeLogEntry[]
+    ): void {
+        const paths = operations.map((operation) =>
+            this._toYDocPath(operation.applyPath ?? operation.path)
+        );
+        if (!paths.some(namesItemByPlace)) return;
+        const items = this._historyItems();
+        operations.forEach((operation, index) => {
+            const path = paths[index];
+            const value =
+                operation.applyNewValue === undefined
+                    ? operation.newValue
+                    : operation.applyNewValue;
+            const write =
+                operation.op === 'remove'
+                    ? 'delete'
+                    : operation.op === 'add'
+                      ? 'insert'
+                      : 'set';
+            const documentId = this.documentIdForPath(path);
+            if (namesItemByPlace(path))
+                entries[index].itemIds = items.idsAt(
+                    documentId,
+                    path,
+                    write,
+                    value
+                );
+            items.wrote(documentId, path, write, value);
+        });
+    }
+    /** Which document a station’s entry goes to depends on where it is now. */
     private _resolveStationPathForHistoryEntry(
         entry: ChangeLogEntry,
-        path: Array<string | number>
-    ): Array<string | number> {
-        if (
-            path[0] === 'masters' &&
-            path.length >= 3 &&
-            typeof path[1] === 'number'
-        ) {
-            const recordedStationId = this._stationIdByHistoryEntryId.get(
-                entry.id
-            );
-            if (recordedStationId) {
-                const currentIndex =
-                    this._stationIds().indexOf(recordedStationId);
-                if (currentIndex < 0) {
-                    throw new Error(
-                        `Cannot replay ${entry.path}: station “${recordedStationId}” no longer exists`
-                    );
-                }
-                if (currentIndex !== path[1]) {
-                    const remapped = [...path];
-                    remapped[1] = currentIndex;
-                    return remapped;
-                }
-            }
-        }
-        return path;
+        path: EntryPath
+    ): EntryPath {
+        const stationId = path[0] === 'masters' ? entry.itemIds?.[0] : null;
+        const place = stationId ? this._stationIds().indexOf(stationId) : -1;
+        return place < 0 ? path : [path[0], place, ...path.slice(2)];
     }
     private _documentIdForHistoryEntry(
         entry: ChangeLogEntry,
@@ -17135,59 +17137,76 @@ export class PatchSyncEngine {
      * Patch individual kerning pair entries on `fontRecord.masters[idx]`
      * directly from the kerning shard (layout 2) or station Y.Map (legacy),
      * avoiding `_readAllKerningPairsByStation()` and a full `masters` rewrite.
+     * Reads each pair at every station: the station’s place in an edit’s
+     * path may be another one here.
      */
     private _patchKerningPairsFromYDoc(targets: KerningPairTarget[]): boolean {
         const fontRecord = this._docView() as Record<string, unknown> | null;
         if (!fontRecord || !Array.isArray(fontRecord.masters)) return false;
         const masters = fontRecord.masters as unknown[];
         const layout = this.roomLayout;
-        for (const { stationIndex, kerningField, pair } of targets) {
-            if (stationIndex < 0 || stationIndex >= masters.length)
-                return false;
-            const station = masters[stationIndex];
-            if (
-                !station ||
-                typeof station !== 'object' ||
-                Array.isArray(station)
-            )
-                return false;
-            const stationRecord = station as Record<string, unknown>;
-            let nextValue: unknown;
-            if (layout) {
-                const direction = kerningFieldDirection(kerningField);
-                if (!direction) return false;
-                const stationId = this._stationIdAt(stationIndex);
-                if (!stationId) return false;
-                nextValue = this._kerningBucketMap(pair).get(
-                    kerningKey(stationId, direction, pair)
-                );
-            } else {
-                const yVal = getYPath(this.fontMap, [
-                    'masters',
-                    stationIndex,
-                    kerningField,
-                    pair
-                ]);
-                nextValue = yVal === undefined ? undefined : fromYType(yVal);
-            }
-            const existingMap = stationRecord[kerningField];
-            if (nextValue === undefined || nextValue === null) {
+        const pairs = new Map(
+            targets.map((target) => [
+                `${target.kerningField}\0${target.pair}`,
+                target
+            ])
+        );
+        for (const { kerningField, pair } of pairs.values())
+            for (
+                let stationIndex = 0;
+                stationIndex < masters.length;
+                stationIndex += 1
+            ) {
+                const station = masters[stationIndex];
                 if (
-                    existingMap &&
-                    typeof existingMap === 'object' &&
-                    !Array.isArray(existingMap)
+                    !station ||
+                    typeof station !== 'object' ||
+                    Array.isArray(station)
                 )
-                    delete (existingMap as Record<string, unknown>)[pair];
-            } else {
-                if (
-                    !existingMap ||
-                    typeof existingMap !== 'object' ||
-                    Array.isArray(existingMap)
-                )
-                    stationRecord[kerningField] = { [pair]: nextValue };
-                else (existingMap as Record<string, unknown>)[pair] = nextValue;
+                    return false;
+                const stationRecord = station as Record<string, unknown>;
+                let nextValue: unknown;
+                if (layout) {
+                    const direction = kerningFieldDirection(kerningField);
+                    if (!direction) return false;
+                    const stationId = this._stationIdAt(stationIndex);
+                    if (!stationId) return false;
+                    nextValue = this._kerningBucketMap(pair).get(
+                        kerningKey(stationId, direction, pair)
+                    );
+                } else {
+                    const yVal = getYPath(this.fontMap, [
+                        'masters',
+                        stationIndex,
+                        kerningField,
+                        pair
+                    ]);
+                    nextValue =
+                        yVal === undefined ? undefined : fromYType(yVal);
+                }
+                const existingMap = stationRecord[kerningField];
+                if (nextValue === undefined || nextValue === null) {
+                    if (
+                        existingMap &&
+                        typeof existingMap === 'object' &&
+                        !Array.isArray(existingMap) &&
+                        pair in existingMap
+                    )
+                        delete (existingMap as Record<string, unknown>)[pair];
+                } else {
+                    if (
+                        !existingMap ||
+                        typeof existingMap !== 'object' ||
+                        Array.isArray(existingMap)
+                    )
+                        stationRecord[kerningField] = { [pair]: nextValue };
+                    else {
+                        const kerning = existingMap as Record<string, unknown>;
+                        if (kerning[pair] !== nextValue)
+                            kerning[pair] = nextValue;
+                    }
+                }
             }
-        }
         return true;
     }
     private _syncTopLevelFontKeyFromYDoc(
@@ -18271,6 +18290,7 @@ export class PatchSyncEngine {
                 );
             }
         }
+        this._recordItemIds(normalizedOperations, changeLogEntries);
         this._pushApplyKind(ApplyKind.ManualEmit);
         this._deferEvictSweepDepth += 1;
         try {
@@ -18448,7 +18468,6 @@ export class PatchSyncEngine {
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
         this._droppedCollaboratorTouchMaxSeq = null;
-        this._stationIdByHistoryEntryId.clear();
         if (collaboratorTouchState) {
             this.importCollaboratorTouchState(collaboratorTouchState);
         }
@@ -18457,7 +18476,7 @@ export class PatchSyncEngine {
         this._trimChangeLogIfNeeded();
     }
     /**
-     * Export collaborator-touch and station-id history metadata shifted to a
+     * Export collaborator-touch history metadata shifted to a
      * linked-window bootstrap change-log slice starting at `sliceStartIndex`.
      */
     exportCollaboratorTouchState(
@@ -18489,27 +18508,14 @@ export class PatchSyncEngine {
                 });
             }
         }
-        const stationIdByHistoryEntryId: Array<[number, string]> = [];
-        if (this._stationIdByHistoryEntryId.size > 0) {
-            for (let i = offset; i < this._changeLog.length; i += 1) {
-                const entryId = this._changeLog[i]?.id;
-                if (typeof entryId !== 'number') continue;
-                const stationId = this._stationIdByHistoryEntryId.get(entryId);
-                if (stationId)
-                    stationIdByHistoryEntryId.push([entryId, stationId]);
-            }
-        }
         return {
             touches,
             drawingSetTouches,
-            droppedMaxSeq: shiftedDroppedMaxSeq,
-            ...(stationIdByHistoryEntryId.length > 0
-                ? { stationIdByHistoryEntryId }
-                : undefined)
+            droppedMaxSeq: shiftedDroppedMaxSeq
         };
     }
     /**
-     * Install collaborator-touch and station-id history metadata received
+     * Install collaborator-touch history metadata received
      * alongside `importChangeLog` during linked-window bootstrap.
      */
     importCollaboratorTouchState(
@@ -18558,18 +18564,6 @@ export class PatchSyncEngine {
             snapshot.droppedMaxSeq >= 0
                 ? Math.min(maxSeq, Math.floor(snapshot.droppedMaxSeq))
                 : null;
-        this._stationIdByHistoryEntryId.clear();
-        if (Array.isArray(snapshot.stationIdByHistoryEntryId)) {
-            for (const pair of snapshot.stationIdByHistoryEntryId) {
-                if (
-                    Array.isArray(pair) &&
-                    typeof pair[0] === 'number' &&
-                    typeof pair[1] === 'string' &&
-                    pair[1].length > 0
-                )
-                    this._stationIdByHistoryEntryId.set(pair[0], pair[1]);
-            }
-        }
     }
     private _capCollaborationLog(): void {
         const MAX_COLLABORATION_LOG_ITEMS = 200;
@@ -18621,7 +18615,6 @@ export class PatchSyncEngine {
         this._clearEncodedDocCache();
         this._changeLog = [];
         this._changeLogApproxBytes = 0;
-        this._stationIdByHistoryEntryId.clear();
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
         this._droppedCollaboratorTouchMaxSeq = null;
@@ -19437,7 +19430,6 @@ export class PatchSyncEngine {
     truncateUndoHistory(): void {
         this._changeLog = [];
         this._changeLogApproxBytes = 0;
-        this._stationIdByHistoryEntryId.clear();
         this._collaboratorTouches = [];
         this._collaboratorDrawingSetTouches = [];
         this._droppedCollaboratorTouchMaxSeq = null;
@@ -20030,6 +20022,7 @@ export class PatchSyncEngine {
                     fallbackCompileEditType: activeTx?.compileEditType ?? null
                 })
         );
+        this._recordItemIds(routedOperations, changeLogEntries);
         if (changeLogEntries.length > 1) {
             const allReplayTargets = normalizeWorkerReplayTargets(
                 changeLogEntries.flatMap((entry) => entry.workerReplayTargets)
@@ -22084,7 +22077,94 @@ export class PatchSyncEngine {
         }
         for (const entry of replayEntries)
             this._assertHistoryReplayValue(entry, direction);
-        return { replayEntries, resettleDerivedDrawings, itemRenames, buckets };
+        const paths = this._locateHistoryEntries(buckets, direction);
+        if (!paths) {
+            console.warn(
+                `Skipping ${direction}: what history item ${item.id} changed is gone or was changed since`
+            );
+            this._announceHistoryReplayProblem({
+                kind: 'blocked',
+                reason: 'collaborator-edit',
+                historyAction: direction,
+                historyItemId: item.id
+            });
+            return null;
+        }
+        return {
+            replayEntries,
+            resettleDerivedDrawings,
+            itemRenames,
+            buckets,
+            paths
+        };
+    }
+    /**
+     * Where each entry of a replay writes, judged for all of them before the
+     * first write (Yjs can’t take back a transaction that stops half way).
+     * Null when one can’t be written: the item it names is gone, or the list
+     * it replaces holds someone else’s change by now.
+     */
+    private _locateHistoryEntries(
+        buckets: PreparedHistoryReplay['buckets'],
+        direction: 'undo' | 'redo'
+    ): Map<ChangeLogEntry, EntryPath> | null {
+        const items = this._historyItems();
+        const paths = new Map<ChangeLogEntry, EntryPath>();
+        for (const [documentId, entries] of buckets) {
+            let passingNodes: Set<string> | null = null;
+            const isSpare = (nodeId: string): boolean => {
+                passingNodes ??= this._nodesAddedOrRemoved(entries);
+                return passingNodes.has(nodeId);
+            };
+            for (const entry of entries) {
+                const path = this._toYDocPath(this._parseEntryPath(entry.path));
+                const value = this._getHistoryReplayValue(entry, direction);
+                const left = this._getHistoryReplayValue(
+                    entry,
+                    direction === 'undo' ? 'redo' : 'undo'
+                );
+                const write = historyWrite(entry, direction, value);
+                // An item whose id the entry changes goes by the other id.
+                const ids =
+                    path[path.length - 1] === 'id' && typeof left === 'string'
+                        ? [...(entry.itemIds?.slice(0, -1) ?? []), left]
+                        : entry.itemIds;
+                const found = items.find(
+                    documentId,
+                    path,
+                    ids,
+                    write,
+                    value,
+                    isSpare
+                );
+                if (
+                    !found ||
+                    (write === 'set' &&
+                        !items.isAsLeft(documentId, found, left, value))
+                )
+                    return null;
+                paths.set(entry, found);
+                items.wrote(documentId, found, write, value);
+            }
+        }
+        return paths;
+    }
+    private _nodesAddedOrRemoved(entries: ChangeLogEntry[]): Set<string> {
+        const operations = entries.map((entry) => ({
+            op: entry.op,
+            path: this._parseEntryPath(entry.path),
+            oldValue: this._getHistoryReplayValue(entry, 'undo'),
+            newValue: this._getHistoryReplayValue(entry, 'redo')
+        }));
+        const turned = operations.map((operation) => ({
+            ...operation,
+            oldValue: operation.newValue,
+            newValue: operation.oldValue
+        }));
+        return new Set([
+            ...this._collectRemovedNodeIds(operations),
+            ...this._collectRemovedNodeIds(turned)
+        ]);
     }
     /**
      * A drawing never loses its id, width or station: a replay value that
@@ -22160,7 +22240,7 @@ export class PatchSyncEngine {
      * before; the name index is put back. Everything both wrote is sent now
      * (Yjs keeps every operation, and later edits build on them), described
      * as whole documents since no history entry names it. A document whose
-     * own write threw part way was marked broken by `_transactOrMarkBroken`.
+     * own write threw part way has taken that back itself.
      */
     private _abandonHistoryReplay(
         replay: {
@@ -22182,7 +22262,6 @@ export class PatchSyncEngine {
         },
         failure: unknown
     ): void {
-        const reverse = replay.historyAction === 'undo' ? 'redo' : 'undo';
         const notRolledBack: string[] = [];
         for (const rollback of [...replay.dependentRollbacks].reverse()) {
             const doc = this._docForId(rollback.documentId);
@@ -22247,15 +22326,13 @@ export class PatchSyncEngine {
                 this._transactOrMarkBroken(
                     doc,
                     documentId,
-                    () => {
-                        for (const entry of [...entries].reverse()) {
-                            this._applyHistoryReplayEntry(
-                                entry,
-                                reverse,
-                                replay.prepared.itemRenames
-                            );
-                        }
-                    },
+                    () =>
+                        this._takeBackEntries(
+                            documentId,
+                            entries,
+                            replay.historyAction,
+                            replay.prepared.itemRenames
+                        ),
                     HISTORY_REPLAY_ORIGIN
                 );
             } catch (error) {
@@ -22343,7 +22420,6 @@ export class PatchSyncEngine {
                         getChangeLogEntryApproxBytes(removed)
                 );
             }
-            if (removed?.id) this._stationIdByHistoryEntryId.delete(removed.id);
             if (this._lastLocalUpdateLogIndex > index)
                 this._lastLocalUpdateLogIndex -= 1;
             for (const touch of this._collaboratorTouches) {
@@ -22426,6 +22502,26 @@ export class PatchSyncEngine {
         this._removeChangeLogEntriesAt(indices);
         return true;
     }
+    /** Writes the opposite of entries a replay in `direction` has written. */
+    private _takeBackEntries(
+        documentId: string,
+        entries: ChangeLogEntry[],
+        direction: 'undo' | 'redo',
+        itemRenames: GlyphRename[]
+    ): void {
+        const opposite = direction === 'undo' ? 'redo' : 'undo';
+        const written = [...entries].reverse();
+        const paths = this._locateHistoryEntries(
+            [[documentId, written]],
+            opposite
+        );
+        if (!paths)
+            throw new Error(
+                `The ${direction} of ${documentId} can’t be reversed`
+            );
+        for (const entry of written)
+            this._applyHistoryReplayEntry(entry, opposite, itemRenames, paths);
+    }
     /** Apply a prepared replay in the given direction, one Yjs transaction per document. */
     private _replayHistoryEntries(
         prepared: PreparedHistoryReplay,
@@ -22434,7 +22530,7 @@ export class PatchSyncEngine {
         collectDeletedContent = false,
         revisionByGlyphId?: Map<string, string>
     ): void {
-        const { replayEntries, itemRenames } = prepared;
+        const { replayEntries, itemRenames, paths } = prepared;
         const replayTouchesCatalog =
             Boolean(revisionByGlyphId && revisionByGlyphId.size > 0) &&
             prepared.buckets.some(
@@ -22458,104 +22554,116 @@ export class PatchSyncEngine {
                 this._structuralEdits.rememberCurrent(documentId, doc);
             // Yjs GCs a transaction's deletions at cleanup when doc.gc is set.
             doc.gc = keepGc || collectDeletedContent;
+            let entryIdx = 0;
+            const write = (): void => {
+                const glyphRootMap = glyphIdForDoc ? doc.getMap('glyph') : null;
+                while (entryIdx < entries.length) {
+                    if (glyphRootMap && glyphIdForDoc) {
+                        const first =
+                            this._extractHistoryReplayNodePositionSetOp(
+                                entries[entryIdx],
+                                direction,
+                                itemRenames,
+                                paths,
+                                glyphIdForDoc
+                            );
+                        if (first) {
+                            let runEnd = entryIdx + 1;
+                            const pairs: Array<[string, unknown]> = [
+                                [first.nodeId, first.value]
+                            ];
+                            while (runEnd < entries.length) {
+                                const next =
+                                    this._extractHistoryReplayNodePositionSetOp(
+                                        entries[runEnd],
+                                        direction,
+                                        itemRenames,
+                                        paths,
+                                        glyphIdForDoc
+                                    );
+                                if (!next || next.drawingId !== first.drawingId)
+                                    break;
+                                pairs.push([next.nodeId, next.value]);
+                                runEnd += 1;
+                            }
+                            if (pairs.length >= 2) {
+                                let batched = false;
+                                try {
+                                    batched = setYDrawingNodePositionsBatch(
+                                        glyphRootMap,
+                                        first.drawingId,
+                                        pairs
+                                    );
+                                } catch {
+                                    batched = false;
+                                }
+                                if (batched) {
+                                    entryIdx = runEnd;
+                                    continue;
+                                }
+                            }
+                            for (; entryIdx < runEnd; entryIdx += 1) {
+                                this._applyHistoryReplayEntry(
+                                    entries[entryIdx],
+                                    direction,
+                                    itemRenames,
+                                    paths
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                    this._applyHistoryReplayEntry(
+                        entries[entryIdx],
+                        direction,
+                        itemRenames,
+                        paths
+                    );
+                    entryIdx += 1;
+                }
+                if (stampRevision && glyphIdForDoc) {
+                    let generation =
+                        this._catalogGenerationForGlyphId(glyphIdForDoc);
+                    if (generation == null && replayTouchesCatalog) {
+                        if (!replayGlyphCatalogLoaded) {
+                            replayGlyphCatalogLoaded = true;
+                            replayGlyphCatalog = catalogFromCoreJson(
+                                this._docView() as Record<string, unknown>
+                            )?.glyphCatalog;
+                        }
+                        generation =
+                            replayGlyphCatalog?.[glyphIdForDoc]?.generation;
+                    }
+                    this._stampGlyphRevisionInTxn(
+                        doc,
+                        glyphIdForDoc,
+                        stampRevision,
+                        generation ?? null
+                    );
+                }
+            };
+            const stopped: { by: { error: unknown } | null } = { by: null };
             try {
                 this._transactOrMarkBroken(
                     doc,
                     documentId,
                     () => {
-                        const glyphRootMap = glyphIdForDoc
-                            ? doc.getMap('glyph')
-                            : null;
-                        for (let entryIdx = 0; entryIdx < entries.length;) {
-                            if (glyphRootMap && glyphIdForDoc) {
-                                const first =
-                                    this._extractHistoryReplayNodePositionSetOp(
-                                        entries[entryIdx],
-                                        direction,
-                                        itemRenames,
-                                        glyphIdForDoc
-                                    );
-                                if (first) {
-                                    let runEnd = entryIdx + 1;
-                                    const pairs: Array<[string, unknown]> = [
-                                        [first.nodeId, first.value]
-                                    ];
-                                    while (runEnd < entries.length) {
-                                        const next =
-                                            this._extractHistoryReplayNodePositionSetOp(
-                                                entries[runEnd],
-                                                direction,
-                                                itemRenames,
-                                                glyphIdForDoc
-                                            );
-                                        if (
-                                            !next ||
-                                            next.drawingId !== first.drawingId
-                                        )
-                                            break;
-                                        pairs.push([next.nodeId, next.value]);
-                                        runEnd += 1;
-                                    }
-                                    if (pairs.length >= 2) {
-                                        let batched = false;
-                                        try {
-                                            batched =
-                                                setYDrawingNodePositionsBatch(
-                                                    glyphRootMap,
-                                                    first.drawingId,
-                                                    pairs
-                                                );
-                                        } catch {
-                                            batched = false;
-                                        }
-                                        if (batched) {
-                                            entryIdx = runEnd;
-                                            continue;
-                                        }
-                                    }
-                                    for (let k = entryIdx; k < runEnd; k++) {
-                                        this._applyHistoryReplayEntry(
-                                            entries[k],
-                                            direction,
-                                            itemRenames
-                                        );
-                                    }
-                                    entryIdx = runEnd;
-                                    continue;
-                                }
-                            }
-                            this._applyHistoryReplayEntry(
-                                entries[entryIdx],
-                                direction,
-                                itemRenames
-                            );
-                            entryIdx += 1;
-                        }
-                        if (stampRevision && glyphIdForDoc) {
-                            let generation =
-                                this._catalogGenerationForGlyphId(
-                                    glyphIdForDoc
+                        try {
+                            write();
+                        } catch (error) {
+                            // Out again what it wrote before it stopped; if
+                            // that fails too, the document is broken.
+                            try {
+                                this._takeBackEntries(
+                                    documentId,
+                                    entries.slice(0, entryIdx),
+                                    direction,
+                                    itemRenames
                                 );
-                            if (generation == null && replayTouchesCatalog) {
-                                if (!replayGlyphCatalogLoaded) {
-                                    replayGlyphCatalogLoaded = true;
-                                    replayGlyphCatalog = catalogFromCoreJson(
-                                        this._docView() as Record<
-                                            string,
-                                            unknown
-                                        >
-                                    )?.glyphCatalog;
-                                }
-                                generation =
-                                    replayGlyphCatalog?.[glyphIdForDoc]
-                                        ?.generation;
+                            } catch {
+                                throw error;
                             }
-                            this._stampGlyphRevisionInTxn(
-                                doc,
-                                glyphIdForDoc,
-                                stampRevision,
-                                generation ?? null
-                            );
+                            stopped.by = { error };
                         }
                     },
                     HISTORY_REPLAY_ORIGIN
@@ -22563,6 +22671,7 @@ export class PatchSyncEngine {
             } finally {
                 doc.gc = keepGc;
             }
+            if (stopped.by) throw stopped.by.error;
             committed.push([documentId, entries]);
         }
         if (direction === 'redo')
@@ -22572,15 +22681,13 @@ export class PatchSyncEngine {
         entry: ChangeLogEntry,
         direction: 'undo' | 'redo',
         itemRenames: GlyphRename[],
+        paths: PreparedHistoryReplay['paths'],
         expectedGlyphId: string
     ): { drawingId: string; nodeId: string; value: unknown } | null {
         if (entry.op !== 'set' || entry.path === 'font') return null;
         const replayValue = this._getHistoryReplayValue(entry, direction);
         if (replayValue === undefined) return null;
-        const path = this._resolveStationPathForHistoryEntry(
-            entry,
-            this._toYDocPath(this._parseEntryPath(entry.path))
-        );
+        const path = [...(paths.get(entry) ?? [])];
         if (path[0] === 'glyphs' && path.length >= 2) {
             path[1] = this._liveGlyphName(String(path[1]), [
                 ...normalizeGlyphRenames(entry.glyphRenames),
@@ -22655,17 +22762,17 @@ export class PatchSyncEngine {
     private _applyHistoryReplayEntry(
         entry: ChangeLogEntry,
         direction: 'undo' | 'redo',
-        itemRenames: GlyphRename[] = []
+        itemRenames: GlyphRename[],
+        paths: PreparedHistoryReplay['paths']
     ): void {
         const replayValue = this._getHistoryReplayValue(entry, direction);
         if (entry.path === 'font') {
             this._applyFontSnapshot(replayValue);
             return;
         }
-        const path = this._resolveStationPathForHistoryEntry(
-            entry,
-            this._toYDocPath(this._parseEntryPath(entry.path))
-        );
+        const located = paths.get(entry);
+        if (!located) throw new Error(`Cannot replay ${entry.path}`);
+        const path = [...located];
         if (path[0] === 'glyphs' && path.length >= 2) {
             path[1] = this._liveGlyphName(String(path[1]), [
                 ...normalizeGlyphRenames(entry.glyphRenames),
@@ -22722,10 +22829,8 @@ export class PatchSyncEngine {
             }
             return;
         }
-        const isDelete =
-            (direction === 'undo' && entry.op === 'add') ||
-            (direction === 'redo' && entry.op === 'remove') ||
-            (entry.op === 'set' && replayValue === undefined);
+        const write = historyWrite(entry, direction, replayValue);
+        const isDelete = write === 'delete';
         const isDrawingOffsetPath =
             path.length === 5 &&
             path[0] === 'glyphs' &&
@@ -22742,13 +22847,10 @@ export class PatchSyncEngine {
             this._deleteRoutedYPath(path);
             return;
         }
-        const isInsert =
-            (direction === 'undo' && entry.op === 'remove') ||
-            (direction === 'redo' && entry.op === 'add');
         this._setRoutedYPath(
             path,
             replayValue,
-            isInsert ? { insert: true } : undefined
+            write === 'insert' ? { insert: true } : undefined
         );
     }
     private _getResettleFontModel(): FontModelLike | null {
@@ -24670,7 +24772,6 @@ export class PatchSyncEngine {
                         getChangeLogEntryApproxBytes(removed)
                 );
             }
-            if (removed?.id) this._stationIdByHistoryEntryId.delete(removed.id);
         }
         invalidateHistoryStateCache(this._changeLog);
         this._lastLocalUpdateLogIndex = Math.max(
@@ -24702,7 +24803,6 @@ export class PatchSyncEngine {
         const normalized = compactChangeLogEntryForStorage(
             normalizeChangeLogEntry(entry)
         );
-        this._recordStationIdForHistoryEntry(normalized);
         this._changeLog.push(normalized);
         this._changeLogApproxBytes += getChangeLogEntryApproxBytes(normalized);
         this._trimChangeLogIfNeeded();
@@ -24713,7 +24813,6 @@ export class PatchSyncEngine {
             const normalized = compactChangeLogEntryForStorage(
                 normalizeChangeLogEntry(entry)
             );
-            this._recordStationIdForHistoryEntry(normalized);
             this._changeLogApproxBytes +=
                 getChangeLogEntryApproxBytes(normalized);
             return normalized;

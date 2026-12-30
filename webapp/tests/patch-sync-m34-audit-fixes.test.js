@@ -386,12 +386,20 @@ describe('Mega-Round 34 sync / Y.Doc / undo / font-deps / station-reorder fixes'
         expect(mastersAfterKern[1].id).toBe('M1');
         expect(mastersAfterKern[1].kerning['a:b']).toBe(-20);
 
-        // If M1 is deleted, replaying its entry must fail cleanly without mutating M2.
+        // If M1 is deleted, replaying its entry is refused, and M2 stays.
         engine.yDoc.transact(() => {
             engine.fontMap.get('masters').delete(1, 1);
         });
         expect(engine._stationIds()).toEqual(['M2']);
-        expect(() => engine.redo()).toThrow(/station “M1” no longer exists/);
+        const problems = [];
+        engine.onHistoryReplayProblem((problem) => problems.push(problem));
+        expect(engine.redo()).toBeNull();
+        expect(problems).toEqual([
+            expect.objectContaining({
+                kind: 'blocked',
+                reason: 'collaborator-edit'
+            })
+        ]);
         expect(engine.fontMap.get('masters').toJSON()[0].kerning['a:b']).toBe(
             -40
         );
