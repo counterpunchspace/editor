@@ -122,17 +122,44 @@ describe.each(Object.keys(CHANGES))(
     }
 );
 
-test('an undo of node moves in a contour that is gone writes nothing', () => {
-    const { main, linked, other } = openThree();
+describe('an undo of node moves in a contour that is gone', () => {
+    const moveIn = (win, ids) =>
+        commitDrawing(win, (json) => {
+            for (const id of ids)
+                for (const entry of shape(json, id).nodes) entry.y += 20;
+        });
     // The contour before it is longer, so the first places still exist there.
-    edit(other, (d) => d.removeShape(1));
-    deliver(other, main);
-    commitDrawing(linked, (json) => {
-        for (const entry of shape(json, 'q').nodes) entry.y += 20;
-        for (const entry of shape(json, 'p').nodes) entry.y += 20;
+    const remove = (win) => edit(win, (d) => d.removeShape(1));
+
+    test('writes nothing', () => {
+        const { main, linked, other } = openThree();
+        remove(other);
+        deliver(other, main);
+        moveIn(linked, ['q']);
+        deliver(linked, main, FROM_LINKED);
+        expectRefused(main);
     });
-    deliver(linked, main, FROM_LINKED);
-    expectRefused(main);
+
+    test('writes nothing when it went after them', () => {
+        const { main, linked, other } = openThree();
+        moveIn(linked, ['q', 'p']);
+        deliver(linked, main, FROM_LINKED);
+        remove(other);
+        deliver(other, main);
+        expectRefused(main);
+    });
+
+    test('writes only the contour that was there to move', () => {
+        const { main, linked, other } = openThree();
+        remove(other);
+        deliver(other, main);
+        const before = document(main);
+        moveIn(linked, ['q', 'p']);
+        deliver(linked, main, FROM_LINKED);
+        expect(node(stored(main), 'p1').y).toBe(20);
+        expect(replay(main)).not.toBeNull();
+        expect(document(main)).toEqual(before);
+    });
 });
 
 test.each(['the model', 'the canvas'])(

@@ -41,19 +41,33 @@ function items(value: unknown): ListItem[] {
 const idOf = (item: unknown): string | null =>
     isRecord(item) && typeof item.id === 'string' && item.id ? item.id : null;
 
-/** Places by id. A list is never changed, only replaced. */
+/** Places by id, as they were when looked for; a write may shift them. */
 const placesByList = new WeakMap<ListItem[], Map<string, number>>();
-function placeOf(list: ListItem[], id: string): number {
+function placeOf(list: ListItem[], id: string, hint = -1): number {
+    const isAt = (place: number | undefined): place is number =>
+        place !== undefined && idOf(list[place]) === id;
+    if (isAt(hint)) return hint;
     let places = placesByList.get(list);
-    if (!places) {
-        places = new Map();
-        for (const [place, item] of list.entries()) {
-            const itemId = idOf(item);
-            if (itemId) places.set(itemId, place);
-        }
-        placesByList.set(list, places);
+    const known = places?.get(id);
+    if (places && known === undefined) return -1;
+    if (isAt(known)) return known;
+    places = new Map();
+    for (const [place, item] of list.entries()) {
+        const itemId = idOf(item);
+        if (itemId) places.set(itemId, place);
     }
+    placesByList.set(list, places);
     return places.get(id) ?? -1;
+}
+
+/** Lists made here, which a write may change; others are copied first. */
+const ownLists = new WeakSet<ListItem[]>();
+function owned(list: ListItem[]): ListItem[] {
+    if (ownLists.has(list)) return list;
+    const copy = [...list];
+    checkedLists.add(copy);
+    ownLists.add(copy);
+    return copy;
 }
 
 /** The list that segment `at` is a place in, or null. */
@@ -67,10 +81,32 @@ function listAt(path: EntryPath, at: number): 'font' | 'drawing' | null {
         : null;
 }
 
+/** The font’s stations, its instances, or a station’s guides. */
+const namesListOfFont = (path: EntryPath): boolean =>
+    listAt([...path, 0], path.length) === 'font';
+
 export function namesItemByPlace(path: EntryPath): boolean {
     return path.some(
         (segment, at) => typeof segment === 'number' && listAt(path, at)
     );
+}
+
+/** The value at `path` in `list`, the font’s stations or instances. */
+export function valueInFont(
+    list: unknown,
+    path: EntryPath,
+    ids: ItemIds | undefined
+): unknown {
+    let value = list;
+    let next = 0;
+    for (const [at, segment] of path.entries()) {
+        if (!at) continue;
+        if (listAt(path, at)) {
+            const id = typeof segment === 'number' ? ids?.[next++] : segment;
+            value = items(value).find((item) => item.id === id);
+        } else value = isRecord(value) ? value[segment] : undefined;
+    }
+    return value;
 }
 
 /** What tells two states of a list apart; null when a side doesn’t say. */
@@ -272,6 +308,8 @@ export class HistoryItems {
         value: unknown,
         isSpare: (nodeId: string) => boolean
     ): EntryPath | null {
+        // Without the ids, a place may be somebody else’s item by now.
+        if (!ids && namesItemByPlace(path)) return null;
         const found = [...path];
         let next = 0;
         if (path[0] === 'glyphs' && path[2] === 'layers' && path.length > 4) {
@@ -294,7 +332,9 @@ export class HistoryItems {
             const isInserted = write === 'insert' && at === path.length - 1;
             const recorded = isPlace ? ids?.[next++] : String(segment);
             const id = recorded ?? (isInserted ? idOf(value) : null);
-            const place = id ? placeOf(list, id) : Number(segment);
+            const place = id
+                ? placeOf(list, id, Number(segment))
+                : Number(segment);
             if (isInserted) {
                 if (id && place >= 0) return null;
                 if (isPlace) found[at] = Math.min(segment, list.length);
@@ -314,6 +354,19 @@ export class HistoryItems {
         left: unknown,
         value: unknown
     ): boolean {
+        const isFontList =
+            namesListOfFont(path) && Array.isArray(left) && isItemList(left);
+        if (isFontList) {
+            const now = this.list(documentId, path);
+            return (
+                now !== null &&
+                now.length === left.length &&
+                now.every((item, place) => {
+                    const [id, other] = [idOf(item), idOf(left[place])];
+                    return !id || !other || id === other;
+                })
+            );
+        }
         if (path[0] !== 'glyphs' || path[2] !== 'layers') return true;
         if (path.length === 4)
             return (
@@ -426,11 +479,13 @@ function spliced(
     write: ItemWrite,
     value: unknown
 ): ListItem[] {
-    return [
-        ...list.slice(0, place),
-        ...(write === 'delete' ? [] : items([value])),
-        ...list.slice(write === 'insert' ? place : place + 1)
-    ];
+    const next = owned(list);
+    const [item] = write === 'delete' ? [] : items([value]);
+    next.splice(place, write === 'insert' ? 0 : 1, ...(item ? [item] : []));
+    const places = placesByList.get(next);
+    const id = idOf(item);
+    if (id && !places?.has(id)) places?.set(id, place);
+    return next;
 }
 
 /** `list` after a write below it; only what is compared is followed. */

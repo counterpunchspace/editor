@@ -224,9 +224,11 @@ import {
 import {
     HistoryItems,
     namesItemByPlace,
+    valueInFont,
     type EntryPath,
     type ItemWrite
 } from './history-items';
+import { describesChange, drawingPart, holdsSame } from './relayed-history';
 import { windowRole } from './window-role';
 import {
     cloneJsonValue,
@@ -471,6 +473,8 @@ type GlyphNameMapsSnapshot = {
     removedNameById: Map<string, string>;
     pendingDestroyedIds: Set<string>;
 };
+/** Another window’s edit, ready for the history of this one. */
+type SettledRelayedEdit = { entries: ChangeLogEntry[]; isRefused: boolean };
 type OptionalDrawingField = 'anchors' | 'guides' | 'format_specific';
 
 type DrawingSnapshotSyncTarget = WorkerReplayTarget & {
@@ -15115,6 +15119,173 @@ export class PatchSyncEngine {
             return { ...entry, replayOldValue: before, replayNewValue: after };
         });
     }
+    /** The drawings, glyphs and font keys a collaborator changed. */
+    private _isTouchedByCollaborator(): (path: EntryPath) => boolean {
+        const rootOf = (path: readonly (string | number)[]) =>
+            path[0] === 'glyphs'
+                ? path.slice(0, path[2] === 'layers' ? 4 : 2).join('\0')
+                : String(path[0]);
+        const roots = new Set<string>();
+        for (const touch of this._collaboratorTouches) {
+            const segments = (touch.segments ??= historyPathSegments(
+                touch.path
+            ));
+            roots.add(rootOf(segments));
+            if (segments.length > 3 && segments[0] === 'glyphs')
+                roots.add(`in ${segments[1]}`);
+        }
+        if (this._droppedCollaboratorTouchMaxSeq !== null || roots.has('font'))
+            return () => true;
+        return (path) =>
+            roots.has(rootOf(path)) ||
+            (path[0] === 'glyphs' &&
+                (roots.has(rootOf(path.slice(0, 2))) ||
+                    (path.length < 4 && roots.has(`in ${path[1]}`))));
+    }
+    /** The value at a path of the font, as the documents hold it. */
+    private _readHistoryValue(path: EntryPath, entry: ChangeLogEntry): unknown {
+        if (this._isGlyphRootPath(path) || this._isDrawingRootPath(path))
+            return this._readReplaySnapshot(entry.path) ?? undefined;
+        if (path[0] === 'masters' || path[0] === 'instances')
+            return valueInFont(
+                this._readTopLevelJsonFromY(path[0]),
+                path,
+                entry.itemIds
+            );
+        const value = this.getYValue(path);
+        return value instanceof Y.Map || value instanceof Y.Array
+            ? fromYType(value)
+            : value;
+    }
+    /**
+     * Call before an edit of another window of this user is applied; what it
+     * returns, after. The edit’s history entries then hold what the edit
+     * changed here, whatever that window knew (see relayed-history.ts).
+     * Null when no collaborator changed anything near it.
+     */
+    private _watchRelayedEdit(
+        entries: ChangeLogEntry[]
+    ): ((filled: ChangeLogEntry[]) => SettledRelayedEdit) | null {
+        const isTouched = this._isTouchedByCollaborator();
+        type Group = {
+            /** Where the values are read and, corrected, written. */
+            path: EntryPath;
+            part: string | null;
+            indices: number[];
+            before: unknown;
+        };
+        const groups = new Map<string, Group>();
+        const read = (group: Pick<Group, 'path' | 'part' | 'indices'>) => {
+            const { path, part, indices } = group;
+            if (part === null)
+                return this._readHistoryValue(path, entries[indices[0]]);
+            const drawing = this._readReplaySnapshot(
+                joinPathWithGlyphSeparator(path.slice(0, 4))
+            );
+            return isPlainRecord(drawing) ? drawing[part] : undefined;
+        };
+        entries.forEach((entry, index) => {
+            if (entry.path === 'font' || !isReplayableHistoryEntry(entry))
+                return;
+            const path = this._toYDocPath(this._parseEntryPath(entry.path));
+            if (!isTouched(path)) return;
+            const isInDrawing =
+                path[0] === 'glyphs' && path[2] === 'layers' && path.length > 4;
+            const part = isInDrawing ? drawingPart(path) : null;
+            const target = part ? [...path.slice(0, 4), part] : path;
+            const key = target.join('\0');
+            const group = groups.get(key);
+            if (group) group.indices.push(index);
+            else {
+                const found = { path: target, part, indices: [index] };
+                groups.set(key, { ...found, before: read(found) });
+            }
+        });
+        if (!groups.size) return null;
+        return (filled) => {
+            const result: (ChangeLogEntry | null)[] = [...filled];
+            const asIs = { entries: filled, isRefused: true };
+            let lost = 0;
+            for (const group of groups.values()) {
+                const { path, part, indices, before } = group;
+                const after = read(group);
+                const own = indices.map((index) => filled[index]);
+                const [first] = own;
+                const relayed = own.map((entry) => ({
+                    entry,
+                    path: this._toYDocPath(this._parseEntryPath(entry.path)),
+                    oldValue: this._getHistoryReplayValue(entry, 'undo'),
+                    newValue: this._getHistoryReplayValue(entry, 'redo')
+                }));
+                if (
+                    own.some(({ historyAction }) => historyAction !== 'change')
+                ) {
+                    // An undo there: a redo here would write over what is
+                    // here now. Its entries hold the values of the edit.
+                    const done = relayed.map((one) =>
+                        one.entry.historyAction === 'undo'
+                            ? { ...one, newValue: one.oldValue }
+                            : one
+                    );
+                    if (!describesChange(done, part, null, after)) return asIs;
+                    continue;
+                }
+                if (describesChange(relayed, part, { before }, after)) continue;
+                const isWritable =
+                    part !== null ||
+                    path[0] !== 'features' ||
+                    typeof (after ?? before) !== 'object';
+                if (
+                    !isWritable ||
+                    own.some(
+                        ({ historyItemId }) =>
+                            historyItemId !== first.historyItemId
+                    )
+                )
+                    return asIs;
+                if (holdsSame(before, after)) lost += indices.length;
+                for (const index of indices) result[index] = null;
+                // A drawing’s entry may name only some of its fields.
+                const names =
+                    this._isDrawingRootPath(path) && first.op === 'set'
+                        ? relayed.flatMap(({ oldValue, newValue }) =>
+                              Object.keys({
+                                  ...(isPlainRecord(oldValue) ? oldValue : {}),
+                                  ...(isPlainRecord(newValue) ? newValue : {})
+                              })
+                          )
+                        : null;
+                const [was, is] = [before, after].map((value) =>
+                    compactReplayValueIfLarge(
+                        names && isPlainRecord(value)
+                            ? Object.fromEntries(
+                                  Object.entries(value).filter(([name]) =>
+                                      names.includes(name)
+                                  )
+                              )
+                            : value
+                    )
+                );
+                result[indices[0]] = {
+                    ...first,
+                    ...(part === null
+                        ? {}
+                        : {
+                              op: 'set' as const,
+                              path: joinPathWithGlyphSeparator(path),
+                              itemIds: undefined
+                          }),
+                    replayOldValue: was,
+                    replayNewValue: is
+                };
+            }
+            if (lost === filled.length) return asIs;
+            return {
+                entries: result.filter((entry) => entry !== null),
+                isRefused: false
+            };
+        };
+    }
     // ── Cross-window ─────────────────────────────────────────────
     /**
      * Apply a remote Y.Doc update from another window.
@@ -15408,6 +15579,10 @@ export class PatchSyncEngine {
             const snapshotsBefore = snapshotFillEntries.map((entry) =>
                 this._readReplaySnapshot(entry.path)
             );
+            const settleRelayedEdit =
+                undoableRemoteEntries.length > 0
+                    ? this._watchRelayedEdit(undoableRemoteEntries)
+                    : null;
             let didChange = false;
             const rollbackCreatedDocs = () => {
                 if (createdGlyphRollback) {
@@ -15677,7 +15852,7 @@ export class PatchSyncEngine {
             // CW-100: Compute replay snapshots BEFORE firing `_yjsWorkerCallback`
             // so main-thread snapshot serialization never overlaps with compile-worker
             // allocations in shared `__wasmMemory`.
-            const replayEntriesToAppend =
+            const filledEntries =
                 undoableRemoteEntries.length > 0
                     ? this._withRemoteReplaySnapshots(
                           undoableRemoteEntries,
@@ -15685,6 +15860,8 @@ export class PatchSyncEngine {
                           snapshotsBefore
                       )
                     : null;
+            const settled = filledEntries && settleRelayedEdit?.(filledEntries);
+            const replayEntriesToAppend = settled?.entries ?? filledEntries;
             if (this._yjsWorkerCallback) {
                 if (this._remoteAfterSyncBatch) {
                     for (let i = 0; i < parts.length; i += 1) {
@@ -15753,6 +15930,13 @@ export class PatchSyncEngine {
                 this._onDirty?.(effectiveRemoteEntries ?? []);
             if (replayEntriesToAppend) {
                 this._appendChangeLogEntries(replayEntriesToAppend);
+                // It wrote over a collaborator’s edit, or lost against it.
+                if (settled?.isRefused)
+                    this._noteCollaboratorTouches(
+                        replayEntriesToAppend.flatMap(
+                            conflictTouchPathsForEntry
+                        )
+                    );
                 this._lastLocalUpdateLogIndex = this._changeLog.length;
                 this._trimChangeLogIfNeeded();
             }
@@ -19702,9 +19886,12 @@ export class PatchSyncEngine {
         const seen: { transaction: Y.Transaction | null } = {
             transaction: null
         };
+        const unsent = this._outbox.get(documentId)?.length ?? 0;
         try {
             doc.transact((transaction) => {
                 seen.transaction = transaction;
+                // Read on first use: after a write it would hold that too.
+                void transaction.beforeState;
                 write();
             }, origin);
         } catch (error) {
@@ -19717,6 +19904,9 @@ export class PatchSyncEngine {
                     error instanceof Error ? error : new Error(String(error))
                 );
             }
+            // Half a write is never sent.
+            if (this.isDocumentIdBroken(documentId))
+                this._outbox.get(documentId)?.splice(unsent);
             throw error;
         }
     }
@@ -22522,6 +22712,41 @@ export class PatchSyncEngine {
         for (const entry of written)
             this._applyHistoryReplayEntry(entry, opposite, itemRenames, paths);
     }
+    /**
+     * Writes back what entries changed whose replay stopped at an unknown
+     * point: each part of it may be written or not.
+     */
+    private _takeBackStopped(
+        documentId: string,
+        entries: ChangeLogEntry[],
+        direction: 'undo' | 'redo',
+        itemRenames: GlyphRename[]
+    ): void {
+        const opposite = direction === 'undo' ? 'redo' : 'undo';
+        for (const entry of [...entries].reverse()) {
+            const path = this._toYDocPath(this._parseEntryPath(entry.path));
+            const value = this._getHistoryReplayValue(entry, opposite);
+            const write = historyWrite(entry, opposite, value);
+            const found = this._historyItems().find(
+                documentId,
+                path,
+                entry.itemIds,
+                write,
+                value,
+                () => true
+            );
+            if (found)
+                this._applyHistoryReplayEntry(
+                    entry,
+                    opposite,
+                    itemRenames,
+                    new Map([[entry, found]])
+                );
+            // Not there to delete, or there already: not written yet.
+            else if (write === 'set')
+                throw new Error(`${entry.path} can’t be written back`);
+        }
+    }
     /** Apply a prepared replay in the given direction, one Yjs transaction per document. */
     private _replayHistoryEntries(
         prepared: PreparedHistoryReplay,
@@ -22555,6 +22780,8 @@ export class PatchSyncEngine {
             // Yjs GCs a transaction's deletions at cleanup when doc.gc is set.
             doc.gc = keepGc || collectDeletedContent;
             let entryIdx = 0;
+            /** The first entry that no write was begun for. */
+            let reached = 0;
             const write = (): void => {
                 const glyphRootMap = glyphIdForDoc ? doc.getMap('glyph') : null;
                 while (entryIdx < entries.length) {
@@ -22586,6 +22813,7 @@ export class PatchSyncEngine {
                                 pairs.push([next.nodeId, next.value]);
                                 runEnd += 1;
                             }
+                            reached = runEnd;
                             if (pairs.length >= 2) {
                                 let batched = false;
                                 try {
@@ -22613,6 +22841,7 @@ export class PatchSyncEngine {
                             continue;
                         }
                     }
+                    reached = entryIdx + 1;
                     this._applyHistoryReplayEntry(
                         entries[entryIdx],
                         direction,
@@ -22652,8 +22881,15 @@ export class PatchSyncEngine {
                             write();
                         } catch (error) {
                             // Out again what it wrote before it stopped; if
-                            // that fails too, the document is broken.
+                            // that fails too, the document is broken, and
+                            // nothing of it is sent.
                             try {
+                                this._takeBackStopped(
+                                    documentId,
+                                    entries.slice(entryIdx, reached),
+                                    direction,
+                                    itemRenames
+                                );
                                 this._takeBackEntries(
                                     documentId,
                                     entries.slice(0, entryIdx),
@@ -22661,6 +22897,12 @@ export class PatchSyncEngine {
                                     itemRenames
                                 );
                             } catch {
+                                this.markDocumentBroken(
+                                    documentId,
+                                    error instanceof Error
+                                        ? error
+                                        : new Error(String(error))
+                                );
                                 throw error;
                             }
                             stopped.by = { error };

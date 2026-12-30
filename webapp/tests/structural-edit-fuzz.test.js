@@ -2,7 +2,8 @@
  * Random simultaneous edits by three people, one with a linked window, on
  * real engines: every structural edit is in the final drawing’s ancestry, or
  * its author was told, or it is one of the limits named below; and nobody is
- * told without a loss (CT-95). Each sequence runs twice: with edits of the
+ * told without a loss (CT-95); and no undo or redo changes a position that
+ * somebody else set last, as its window knows it (CT-106). Each sequence runs twice: with edits of the
  * model, and with whole drawings, as the canvas commits them.
  *
  * STRUCTURAL_FUZZ_SEEDS=2000 runs more sequences, STRUCTURAL_FUZZ_FIRST=17
@@ -70,6 +71,19 @@ const content = (structure) => {
 const drawn = (structure) =>
     JSON.parse(structure).shapes.map(({ k, c, t, s }) => ({ k, c, t, s }));
 
+/** Where every node and anchor of the window’s glyph is, by its id. */
+function positions(win) {
+    const found = new Map();
+    for (const station of ['M1', 'M2']) {
+        const drawing = stored(win, station);
+        if (!drawing) continue;
+        const nodes = drawing.shapes.flatMap((shape) => shape.nodes ?? []);
+        for (const { id, x, y } of [...nodes, ...drawing.anchors])
+            found.set(`${station} ${id}`, `${x} ${y}`);
+    }
+    return found;
+}
+
 class Sequence {
     constructor(seed, commitsDrawings) {
         this.commitsDrawings = commitsDrawings;
@@ -87,6 +101,9 @@ class Sequence {
         this.windowCount = 0;
         this.deletions = 0;
         this.refused = 0;
+        /** By window: each position, and whether somebody else set it. */
+        this.positions = new WeakMap();
+        this.keptForOthers = 0;
         const author = openWindow('main-0', null, this.clientId());
         this.room = new Map(
             author.engine.encodeDocumentSet().map(({ documentId, bytes }) => {
@@ -103,6 +120,17 @@ class Sequence {
         this.openLinked();
         for (const entry of author.engine._docForId(GLYPH).structureEntries())
             this.base = entry.item;
+    }
+
+    /** Notes who moved what since the last call; a gone item’s stays. */
+    noteMoves(win, isTheirs) {
+        const isNew = !this.positions.has(win);
+        const known = this.positions.get(win) ?? new Map();
+        for (const [id, at] of positions(win))
+            if (known.get(id)?.at !== at)
+                known.set(id, { at, isTheirs: isTheirs && !isNew });
+        this.positions.set(win, known);
+        return known;
     }
 
     pick(list) {
@@ -199,6 +227,12 @@ class Sequence {
 
     apply(win, packets, options, batched = false) {
         if (!packets.length) return;
+        this.noteMoves(win, false);
+        this.applyPackets(win, packets, options, batched);
+        this.noteMoves(win, options === FROM_COLLABORATOR);
+    }
+
+    applyPackets(win, packets, options, batched) {
         const glyph = packets.filter(({ documentId }) => documentId === GLYPH);
         if (!batched || glyph.length < packets.length || glyph.length < 2) {
             receive(win, packets, options);
@@ -239,12 +273,16 @@ class Sequence {
         this.collect(user);
         const state = Y.encodeStateAsUpdate(this.room.get(GLYPH));
         const bytes = this.random() < 0.5 ? compacted(state) : state;
-        use(user.win);
-        user.win.engine.applyDocumentCatchUp(GLYPH, bytes);
+        const bringUpToDate = (win) => {
+            this.noteMoves(win, false);
+            use(win);
+            win.engine.applyDocumentCatchUp(GLYPH, bytes);
+            this.noteMoves(win, true);
+        };
+        bringUpToDate(user.win);
         if (user.linked) {
             this.toLinked(user);
-            use(user.linked);
-            user.linked.engine.applyDocumentCatchUp(GLYPH, bytes);
+            bringUpToDate(user.linked);
         }
         this.collect(user);
     }
@@ -354,11 +392,21 @@ class Sequence {
         use(win);
         const held = () => JSON.stringify(win.engine.captureYDocFontJson());
         const before = held();
+        const known = [...this.noteMoves(win, false)];
         const [sent, told] = [win.out.length, win.problems.length];
         const done = win.engine[action]('A', station);
         if (!done) {
             expect(held()).toBe(before);
             expect(win.out).toHaveLength(sent);
+        } else {
+            const now = positions(win);
+            const theirs = known.filter(
+                ([id, { isTheirs }]) => isTheirs && now.has(id)
+            );
+            this.keptForOthers += theirs.length;
+            expect(theirs.map(([id]) => [id, now.get(id)])).toEqual(
+                theirs.map(([id, { at }]) => [id, at])
+            );
         }
         for (const problem of win.problems.slice(told)) {
             expect(problem).toBe('blocked:collaborator-edit');
@@ -476,6 +524,27 @@ class Sequence {
     }
 
     /**
+     * Main has somebody’s edits already; its linked window edits before it
+     * hears of them, and main undoes that.
+     */
+    editUnaware() {
+        const [main, ...others] = this.users;
+        const other = this.pick(others);
+        this.relay(main);
+        this.receive(other, Infinity);
+        const did = [1, 2].map(() => this.editAsUser(other, other.win));
+        this.send(other);
+        this.receive(main, Infinity);
+        const own = this.editAsUser(main, main.linked);
+        this.relay(main);
+        const station = own?.includes('M2') ? 'M2' : 'M1';
+        const undone = this.replay(main.win, 'undo', station);
+        this.note(main, main.win);
+        this.collect(main);
+        return `${other.name} did ${did.join(', ')}; linked, unaware, ${own}${undone ? '; undo' : ''}`;
+    }
+
+    /**
      * As the last thing: everyone has everything, and one of two people who
      * make the same edit takes it back.
      */
@@ -492,6 +561,7 @@ class Sequence {
         const structures = () => win.engine._docForId(GLYPH).structureEntries();
         const before = structures();
         const did = this.edit(win);
+        this.noteMoves(win, false);
         this.note(user, win);
         // Who deletes a drawing had seen what it was built on.
         const left = structures().map(({ map }) => keyOf(map));
@@ -594,7 +664,7 @@ class Sequence {
         } else if (dice < 0.98) {
             await this.reload(user);
             did = 'reload';
-        }
+        } else did = this.editUnaware();
         this.steps.push(`${user.name}: ${did}`);
     }
 
@@ -781,6 +851,7 @@ afterEach(() => {
 
 let toldInAll = 0;
 let refusedInAll = 0;
+let keptForOthersInAll = 0;
 let twinsInAll = 0;
 let twinsTold = 0;
 test.each(
@@ -821,6 +892,7 @@ test.each(
         sequence.check();
         toldInAll += sequence.told.length;
         refusedInAll += sequence.refused;
+        keptForOthersInAll += sequence.keptForOthers;
         twinsInAll += sequence.twins.size;
         for (const key of sequence.twins.keys())
             if (
@@ -887,4 +959,5 @@ test('the sequences do lose edits', () => {
     expect(twinsInAll).toBeGreaterThan(SEEDS / 2);
     expect(twinsTold).toBeGreaterThan(5);
     expect(refusedInAll).toBeGreaterThan(SEEDS);
+    expect(keptForOthersInAll).toBeGreaterThan(SEEDS);
 });
