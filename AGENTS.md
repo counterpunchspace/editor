@@ -176,6 +176,8 @@ Do it in the same change. Never hand-edit generated docs.
     - `history-entry-taken-back`: a linked window removed the history entry another window took back.
     - `history-take-back-unmatched`: a window received a take-back for an entry it never had.
     - `history-take-back-unsupported`: a window’s engine can’t take back history entries, so its history may still list the entry.
+    - `structural-edit-lost`: a simultaneous edit replaced this user’s structural edit of a drawing, with the author’s window, the commit, the lost entries and the cause (`structural-edit-watch.ts`).
+    - `structural-edit-loss-suppressed`: such an edit lost, and the user isn’t told, with the reason: `nothing-changed` (it had been undone), `same-result`, or `seen-by-deleter` (who deleted the drawing had seen the edit).
 - Quotas: website D1 is the only source of truth, and the **asset owner's** subscription counts, never the collaborator's. The CloudPlugin and the collab Worker both enforce; client-only checks are not enough. Basic quotas: website `webapp/js/pricing-config.js` (`null` = unlimited). Per-shard Y.Doc ceiling 5 MiB (warn at 75%; live commits that exceed it are reverted).
 
 ## Debugging and testing

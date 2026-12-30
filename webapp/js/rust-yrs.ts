@@ -13,6 +13,31 @@ export interface YjsUpdateInspection {
     parentSubs: string[];
     deleteRanges: Array<[number, number, number]>;
 }
+/** `[client, clock]` */
+export type YjsItemId = [number, number];
+/** `[client, clock, length]` */
+export type YjsItemRange = [number, number, number];
+/** The drawing structures and deletions an update carries. */
+export interface UpdateStructures {
+    written: Array<{
+        item: YjsItemId;
+        base: YjsItemId | null;
+        structure: string;
+    }>;
+    deleted: YjsItemRange[];
+}
+/**
+ * How a map entry stands to its key’s current entry. `lost` holds the asked
+ * entry and those it builds on that the current entry does not build on.
+ */
+export interface MapEntryRelation {
+    map: YjsItemId | null;
+    mapKey: string | null;
+    mapDeleted: boolean;
+    current: YjsItemId | null;
+    common: YjsItemId | null;
+    lost: YjsItemRange[];
+}
 export type RustUnsentRowVerdict =
     | { verdict: 'integrated' }
     | { verdict: 'ready' }
@@ -58,6 +83,8 @@ export const countEncodedStructsV1 = (u: Uint8Array): number =>
     b().yjs_count_encoded_structs(u);
 export const inspectYjsUpdateV1 = (u: Uint8Array): YjsUpdateInspection =>
     P(b().yjs_inspect_update_json(u));
+export const structuresInUpdateV1 = (u: Uint8Array): UpdateStructures =>
+    P(b().yjs_structures_in_update_json(u));
 export const splitYjsUpdateV1 = (
     u: Uint8Array,
     t: number,
@@ -934,6 +961,15 @@ export class RustYrsDoc {
         clk: number
     ): boolean =>
         b().yrs_doc_is_untouched_seed_entry(this.handle, r, k, c, clk);
+    /** Null when this document does not have the entry (any more). */
+    mapEntryRelation = ([c, clk]: YjsItemId): MapEntryRelation | null =>
+        P(b().yrs_doc_map_entry_relation_json(this.handle, c, clk) ?? 'null');
+    /** The current structure entry of every drawing of a glyph document. */
+    structureEntries = (): Array<{
+        drawing: string;
+        map: YjsItemId;
+        item: YjsItemId;
+    }> => P(b().yrs_doc_structure_entries_json(this.handle));
     getStateClock = (c: number): number =>
         b().yrs_doc_get_state_clock(this.handle, c);
     isUpdateNoop = (u: Uint8Array): boolean =>
