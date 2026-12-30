@@ -384,7 +384,8 @@ describe('OutlineEditor.createInterpolatedDrawing write-guard and stale-context 
 
         expect(created).toBeNull();
         expect(harness.editor.checkOutlineWriteAllowed).toHaveBeenCalledWith(
-            'Create drawing'
+            'Create drawing',
+            'model-only'
         );
         expect(interpolateGlyphSpy).not.toHaveBeenCalled();
         expect(

@@ -689,14 +689,18 @@ describe('Sidebearing keys: live recompute during mouse drags', () => {
         // Each refresh and save, with the dependent width it saw.
         const events = [];
         const editor = canvas.outlineEditor;
-        const sync = editor.syncCurrentExactDrawingDataFromModel.bind(editor);
-        jest.spyOn(
-            editor,
+        editor.active = true;
+        expect(editor.refreshSelectedDrawingFromModel()).toBe(true);
+        for (const load of [
+            'refreshSelectedDrawingFromModel',
             'syncCurrentExactDrawingDataFromModel'
-        ).mockImplementation((...args) => {
-            events.push(['refresh', nDrawing.width]);
-            return sync(...args);
-        });
+        ]) {
+            const refresh = editor[load].bind(editor);
+            jest.spyOn(editor, load).mockImplementation((...args) => {
+                events.push(['refresh', nDrawing.width]);
+                return refresh(...args);
+            });
+        }
         jest.spyOn(editor, 'saveDrawingData').mockImplementation(async () => {
             events.push(['save', nDrawing.width]);
         });
@@ -706,12 +710,14 @@ describe('Sidebearing keys: live recompute during mouse drags', () => {
             editable: true
         };
 
+        // Something else writes to the glyph after the canvas loaded it.
+        drawing.addGuide({ x: 0, y: 100, angle: 0 });
         expect(editor.setSidebearingValue('right', drawing.rsb + 17)).toBe(
             true
         );
         const nWidthAfterValue = nDrawing.width;
         expect(nWidthAfterValue).not.toBe(nWidthBefore);
-        // A typed value first loads what the model holds (PM-25), then
+        // A typed value first loads what the model holds by now (PM-25), then
         // refreshes the recomposed geometry before it is saved.
         expect(events).toEqual([
             ['refresh', nWidthBefore],

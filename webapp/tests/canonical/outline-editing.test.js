@@ -4700,6 +4700,7 @@ describe('Outline Editing canonical behavior', () => {
             nodeIndex: 1
         };
         canvas.outlineEditor.cmdKeyPressed = true;
+        const beginSpy = jest.spyOn(canvas.outlineEditor, 'beginCanvasEdit');
         const cutSpy = jest
             .spyOn(canvas.outlineEditor, 'cutPathAtNode')
             .mockReturnValue(true);
@@ -4714,10 +4715,13 @@ describe('Outline Editing canonical behavior', () => {
                 ctrlKey: false,
                 button: 0
             });
-            expect(cutSpy).toHaveBeenCalledWith({
-                contourIndex: 0,
-                nodeIndex: 1
-            });
+            expect(cutSpy).toHaveBeenCalledWith(
+                {
+                    contourIndex: 0,
+                    nodeIndex: 1
+                },
+                beginSpy.mock.results[0].value
+            );
             expect(canvas.outlineEditor.selectedPoints).toEqual([]);
         } finally {
             cutSpy.mockRestore();

@@ -9,6 +9,7 @@ pub mod contextual_positioning;
 pub mod convert;
 pub mod doc_store;
 pub mod expand_strokes;
+pub mod glyph_slots;
 pub mod inktrap;
 pub mod kerning_groups;
 pub mod model_ops;
