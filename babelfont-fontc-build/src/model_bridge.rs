@@ -1526,6 +1526,12 @@ pub fn doc_revision(handle: u32) -> f64 {
     with_doc(handle, |d| d.revision as f64).unwrap_or(0.0)
 }
 
+/// Another number after every write to the glyph; 0 when there is none.
+#[wasm_bindgen]
+pub fn doc_glyph_revision(handle: u32, glyph_name: &str) -> f64 {
+    with_doc(handle, |d| d.glyph_revision(glyph_name).unwrap_or(0) as f64).unwrap_or(0.0)
+}
+
 #[wasm_bindgen]
 pub fn doc_meta_revision(handle: u32) -> f64 {
     with_doc(handle, |d| d.meta_revision as f64).unwrap_or(0.0)
