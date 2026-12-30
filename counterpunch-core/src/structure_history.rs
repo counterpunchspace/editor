@@ -170,6 +170,61 @@ pub struct UpdateStructures {
     pub deleted: Vec<(u64, u32, u32)>,
 }
 
+/// The blocks without content of an update, which may come from anyone.
+struct OverwrittenEntries {
+    /// Id, length and origin, by client and clock.
+    blocks: Vec<(ID, u32, Option<ID>)>,
+    /// Per block, once asked: the newest entry before it that has content or
+    /// is not in the update.
+    before: Vec<Option<Option<EntryId>>>,
+    /// Blocks visited, so tests can hold the cost to one visit per block.
+    steps: usize,
+}
+
+impl OverwrittenEntries {
+    fn new(mut blocks: Vec<(ID, u32, Option<ID>)>) -> Self {
+        blocks.sort_unstable_by_key(|(id, ..)| (id.client, id.clock));
+        OverwrittenEntries {
+            before: vec![None; blocks.len()],
+            blocks,
+            steps: 0,
+        }
+    }
+
+    fn block_of(&self, at: EntryId) -> Option<usize> {
+        let after = self
+            .blocks
+            .partition_point(|(id, ..)| (id.client, id.clock) <= at);
+        let index = after.checked_sub(1)?;
+        let (id, len, _) = self.blocks[index];
+        (id.client == at.0 && at.1 - id.clock < len).then_some(index)
+    }
+
+    /// Err when the origins form a circle: no writer makes such an update,
+    /// and nothing can be told from it.
+    fn base_before(&mut self, base: EntryId) -> Result<Option<EntryId>, String> {
+        let mut visited = Vec::new();
+        let mut at = Some(base);
+        while let Some(index) = at.and_then(|at| self.block_of(at)) {
+            if let Some(known) = self.before[index] {
+                at = known;
+                break;
+            }
+            // Every block is visited once, so more is a circle.
+            if visited.len() == self.blocks.len() {
+                return Err("the update's origins form a circle".to_string());
+            }
+            self.steps += 1;
+            visited.push(index);
+            at = self.blocks[index].2.map(entry_id);
+        }
+        for index in visited {
+            self.before[index] = Some(at);
+        }
+        Ok(at)
+    }
+}
+
 /// The drawing structures and deletions an update carries. An entry that was
 /// written over another names no key on the wire, so a structure is told by
 /// its content.
@@ -232,23 +287,17 @@ pub fn structures_in_update(update: &[u8]) -> Result<UpdateStructures, String> {
     }
     let mut found = Found::default();
     let (_, _, deletions) = parse_update_structure_with_observer(update, "update", &mut found)?;
-    let base_before =
-        |mut at: EntryId| {
-            while let Some((_, _, origin)) = found.overwritten.iter().find(|(id, len, _)| {
-                id.client == at.0 && at.1 >= id.clock && at.1 - id.clock < *len
-            }) {
-                at = entry_id((*origin)?);
-            }
-            Some(at)
-        };
+    let mut overwritten = OverwrittenEntries::new(found.overwritten);
     let written = found
         .written
-        .iter()
-        .map(|structure| WrittenStructure {
-            base: structure.base.and_then(base_before),
-            ..structure.clone()
+        .into_iter()
+        .map(|mut structure| {
+            if let Some(base) = structure.base {
+                structure.base = overwritten.base_before(base)?;
+            }
+            Ok(structure)
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     let mut deleted = Vec::new();
     for (client, ranges) in deletions.iter() {
         for range in ranges.iter() {
@@ -458,6 +507,94 @@ mod tests {
         let found = structures_in_update(&update).unwrap();
         assert_eq!(found.written.len(), 1);
         assert_eq!(found.written[0].base, Some(base));
+    }
+
+    /// An update of overwritten blocks and one structure, as anyone could
+    /// send it: `(client, clock, origin)`, the structure last.
+    fn raw_update(blocks: &[(u8, u8, (u8, u8))]) -> Vec<u8> {
+        let text = structure("raw");
+        let mut bytes = Vec::new();
+        let mut clients: Vec<u8> = blocks.iter().map(|block| block.0).collect();
+        clients.dedup();
+        bytes.push(clients.len() as u8);
+        for client in clients {
+            let own: Vec<_> = blocks.iter().filter(|block| block.0 == client).collect();
+            bytes.extend([own.len() as u8, client, own[0].1]);
+            for block in own {
+                let is_structure = std::ptr::eq(block, blocks.last().unwrap());
+                let content = if is_structure {
+                    CONTENT_ANY
+                } else {
+                    CONTENT_DELETED
+                };
+                bytes.extend([HAS_ORIGIN | content, block.2 .0, block.2 .1, 1]);
+                if is_structure {
+                    bytes.extend([119, text.len() as u8]);
+                    bytes.extend(text.as_bytes());
+                }
+            }
+        }
+        bytes.push(0);
+        bytes
+    }
+
+    #[test]
+    fn origins_in_a_circle_end_and_tell_nothing() {
+        for blocks in [
+            // A block over itself, two over each other, and three.
+            &[(7, 0, (7, 0)), (7, 1, (7, 0))][..],
+            &[(7, 0, (7, 1)), (7, 1, (7, 0)), (7, 2, (7, 1))],
+            &[(8, 0, (7, 0)), (7, 0, (8, 0)), (7, 1, (7, 0))],
+            &[
+                (7, 0, (9, 0)),
+                (7, 1, (7, 0)),
+                (7, 2, (7, 1)),
+                (7, 3, (7, 2)),
+            ],
+        ] {
+            let found = structures_in_update(&raw_update(blocks));
+            if blocks[0].2 .0 == 9 {
+                assert_eq!(found.unwrap().written[0].base, Some((9, 0)));
+            } else {
+                assert!(found.is_err(), "{blocks:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_overwritten_block_is_visited_once() {
+        let blocks: Vec<_> = (0..5000u32)
+            .map(|clock| {
+                let origin = clock.checked_sub(1).map(|before| ID::new(1, before));
+                (ID::new(1, clock), 1, origin.or(Some(ID::new(2, 9))))
+            })
+            .rev()
+            .collect();
+        let mut overwritten = OverwrittenEntries::new(blocks);
+        for clock in (0..5000).rev() {
+            assert_eq!(overwritten.base_before((1, clock)), Ok(Some((2, 9))));
+        }
+        assert_eq!(overwritten.steps, 5000);
+    }
+
+    /// The gate lets a client's entry refer to a later one of its own. The
+    /// document collects such entries, so no chain in it is a circle and the
+    /// walks over it end.
+    #[test]
+    fn a_document_holds_no_origins_in_a_circle() {
+        let (a, _, _) = pair(1, 2);
+        for blocks in [
+            &[(7, 0, (7, 0)), (7, 1, (7, 0))][..],
+            &[(6, 0, (6, 1)), (6, 1, (6, 0)), (6, 2, (6, 1))],
+        ] {
+            apply(&a, &raw_update(blocks));
+            for (client, clock, _) in blocks {
+                let id = (u64::from(*client), u32::from(*clock));
+                let states = entry_states(&a, &[id], &[(id.0, 0, 9)]).unwrap();
+                assert_eq!(states.states, [EntryState::Missing(1)]);
+                assert_eq!(entry_relation(&a, id.0, id.1).unwrap(), None);
+            }
+        }
     }
 
     #[test]
