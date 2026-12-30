@@ -214,6 +214,13 @@ import {
     type CollaborationMessageEnvelope,
     type DerivedForwardChange
 } from './collaboration-message';
+import {
+    mayChangeStructure,
+    StructuralEditWatch,
+    type LostStructuralEdit,
+    type OwnEditSource,
+    type StructuralBase
+} from './structural-edit-watch';
 import { windowRole } from './window-role';
 import {
     cloneJsonValue,
@@ -1771,6 +1778,47 @@ export class PatchSyncEngine {
     private _glyphModelRebuiltListeners = new Set<GlyphModelRebuiltListener>();
     private _historyReplayProblemListeners =
         new Set<HistoryReplayProblemListener>();
+    /** Finds structural edits of this user that simultaneous ones replaced. */
+    private _structuralEdits = new StructuralEditWatch({
+        glyphName: (documentId) => {
+            const glyphId = glyphIdFromDocumentId(documentId) ?? documentId;
+            return (
+                this._glyphNameById.get(glyphId) ??
+                this._removedGlyphNameById.get(glyphId) ??
+                glyphId
+            );
+        },
+        liveDoc: (documentId) => {
+            const glyphId = glyphIdFromDocumentId(documentId);
+            return glyphId ? this._liveGlyphDoc(glyphId) : undefined;
+        },
+        onReplaced: (documentId, drawingIds) => {
+            // Shape indices in this user's history mean another structure
+            // now, so undo must not write through them.
+            const glyphName = this._glyphNameById.get(
+                glyphIdFromDocumentId(documentId) ?? ''
+            );
+            if (!glyphName) return;
+            this._noteCollaboratorTouches(
+                drawingIds.map((drawingId) =>
+                    joinPathWithGlyphSeparator([
+                        'glyphs',
+                        glyphName,
+                        'layers',
+                        drawingId,
+                        'shapes'
+                    ])
+                )
+            );
+        },
+        onLost: (edit) => {
+            window.dispatchEvent(
+                new CustomEvent<LostStructuralEdit>('structural-edit-lost', {
+                    detail: edit
+                })
+            );
+        }
+    });
     /** Open model-rebuild scopes, innermost last. */
     private _glyphModelRebuildScopes: GlyphModelRebuildScope[] = [];
     private _runningBeforeGlyphModelRebuild = false;
@@ -5810,8 +5858,10 @@ export class PatchSyncEngine {
             return { didChange: applied };
         }
         if (this._isReleasedLayoutRoom(documentId)) return { didChange: false };
-        if (this._isTombstonedGlyphDocument(documentId))
+        if (this._isTombstonedGlyphDocument(documentId)) {
+            this._reportRefusedStructures(documentId, parts);
             return { didChange: false };
+        }
         let repairedGlyphName: string | null = null;
         let didChange = false;
         const hadFontJsonBefore = this._docView() !== null;
@@ -5882,6 +5932,11 @@ export class PatchSyncEngine {
                           parts
                       )
                     : false;
+            const reportReplacedStructures = this._watchStructures(
+                documentId,
+                wasResidentGlyphBefore ? doc : null,
+                parts
+            );
             try {
                 didChange = applyUpdatesWithIntegrity(
                     doc,
@@ -5914,6 +5969,7 @@ export class PatchSyncEngine {
                 this._patchGlyphFromYDoc(glyphNameBefore);
             }
             this._stateLoadedDocumentIds.add(documentId);
+            reportReplacedStructures();
             if (documentId === FONT_CORE_DOCUMENT_ID) {
                 this._recentShardRenames.clear();
                 this._blockedShardPreviousName.clear();
@@ -6084,7 +6140,10 @@ export class PatchSyncEngine {
         // incoming deletion so the local Y.Doc and the compile worker drop it
         // from GLYPH_ID_BY_NAME and recompile without the stale glyph.
         if (this._isTombstonedGlyphDocument(documentId)) {
-            if (!this.hasResidentGlyphDocument(documentId)) return false;
+            if (!this.hasResidentGlyphDocument(documentId)) {
+                this._reportRefusedStructures(documentId, parts);
+                return false;
+            }
             const glyphId = glyphIdFromDocumentId(documentId);
             const doc = glyphId ? this._wakeGlyphDoc(glyphId) : null;
             if (!glyphId || !doc) return false;
@@ -6102,6 +6161,11 @@ export class PatchSyncEngine {
                     : null);
             let hasGlyphDataAfter = false;
             let didMutateModel = false;
+            const reportReplacedStructures = this._watchStructures(
+                documentId,
+                doc,
+                parts
+            );
             this._pushApplyKind(ApplyKind.Remote);
             try {
                 applyUpdatesWithIntegrity(
@@ -6111,6 +6175,7 @@ export class PatchSyncEngine {
                     SYSTEM_REMOTE_ORIGIN,
                     this._brokenScope
                 );
+                reportReplacedStructures();
                 const glyphMapAfter = doc.getMap('glyph');
                 hasGlyphDataAfter =
                     glyphMapAfter instanceof Y.Map && glyphMapAfter.size > 0;
@@ -8430,6 +8495,11 @@ export class PatchSyncEngine {
                   )
                 : null;
             const doc = adopted ?? this._docForShard(shard);
+            const reportReplacedStructures = this._watchStructures(
+                shard.documentId,
+                isGlyph && !wasAbsent ? doc : null,
+                [shard.bytes]
+            );
             if (!adopted) {
                 applyUpdateWithIntegrity(
                     doc,
@@ -8448,6 +8518,7 @@ export class PatchSyncEngine {
                 shard.documentId,
                 shard.bytes.byteLength
             );
+            reportReplacedStructures();
         }
     }
     private _applyDocumentSetState(
@@ -10033,6 +10104,12 @@ export class PatchSyncEngine {
             collaborationMessage = { ...collaborationMessage, glyphRevision };
         }
         onHandedOff();
+        this._noteOwnStructuralEdit(
+            documentId,
+            update,
+            collaborationMessage,
+            'local'
+        );
         const burstKey = this._currentBurstKey();
         const meta: LocalUpdateMeta = { burstKey };
         const deliver = (includeCloudListeners = true): void => {
@@ -10797,6 +10874,7 @@ export class PatchSyncEngine {
                 bytes
             });
             hydratedNames.push(glyphName);
+            this._watchStructures(documentId, null, [bytes])();
         }
     }
     hydrateLocalGlyphsFromWorker(
@@ -11570,6 +11648,97 @@ export class PatchSyncEngine {
         this._historyReplayProblemListeners.add(listener);
         return () => {
             this._historyReplayProblemListeners.delete(listener);
+        };
+    }
+    /**
+     * An edit this user made and the room has not acknowledged, read back
+     * from the write-ahead log. Its document need not be loaded yet. Once all
+     * rows are noted and those that fit applied, call
+     * `reportReplacedStructuralEdits`: only the last row says what the author
+     * was left with.
+     */
+    noteUnsentStructuralEdit(
+        documentId: string,
+        update: Uint8Array,
+        message: CollaborationMessageEnvelope | null | undefined,
+        bases?: readonly StructuralBase[]
+    ): void {
+        this._noteOwnStructuralEdit(
+            documentId,
+            update,
+            message,
+            'restored',
+            bases
+        );
+    }
+    /** For rows the document held already, and what replaced them. */
+    reportReplacedStructuralEdits(documentId: string): void {
+        const doc = this.hasResidentGlyphDocument(documentId)
+            ? this._docForId(documentId)
+            : null;
+        if (doc) this._structuralEdits.report(documentId, doc);
+    }
+    /** What the log keeps with an unsent edit; see `StructuralBase`. */
+    structuralBasesOf(
+        documentId: string,
+        update: Uint8Array
+    ): StructuralBase[] {
+        return this._structuralEdits.basesOf(documentId, update);
+    }
+    private _noteOwnStructuralEdit(
+        documentId: string,
+        update: Uint8Array,
+        message: CollaborationMessageEnvelope | null | undefined,
+        source: OwnEditSource,
+        bases?: readonly StructuralBase[]
+    ): void {
+        if (
+            !message ||
+            NON_UNDO_COMPILE_CHANGE_SOURCES.has(
+                message.metadata.compileChangeSource ?? ''
+            )
+        )
+            return;
+        this._structuralEdits.noteOwnEdit(
+            documentId,
+            update,
+            {
+                windowId: message.windowId ?? this.windowId,
+                commitId: resolveNamespacedHistoryItemId(
+                    message.metadata.historyItemId,
+                    message.windowId,
+                    this.windowId
+                ),
+                drawingIds: message.metadata.changedLayerIds
+            },
+            source,
+            bases
+        );
+    }
+    /** Remote bytes for a glyph that is deleted already, not applied. */
+    private _reportRefusedStructures(
+        documentId: string,
+        parts: readonly Uint8Array[]
+    ): void {
+        const doc = this.hasResidentGlyphDocument(documentId)
+            ? this._docForId(documentId)
+            : null;
+        this._structuralEdits.reportRefused(documentId, doc ?? null, parts);
+    }
+    /** `doc` is null when the bytes load a glyph that was not held. */
+    private _watchStructures(
+        documentId: string,
+        doc: Y.Doc | null,
+        parts: readonly Uint8Array[]
+    ): () => void {
+        const before = this._structuralEdits.beforeRemote(
+            documentId,
+            doc,
+            parts
+        );
+        return () => {
+            const after = before && this._docForId(documentId);
+            if (after) this._structuralEdits.report(documentId, after, before);
         };
     }
     private _announceHistoryReplayProblem(problem: HistoryReplayProblem): void {
@@ -15174,7 +15343,10 @@ export class PatchSyncEngine {
                 const catalog = catalogFromCoreJson(
                     this._docView() as Record<string, unknown>
                 )?.glyphCatalog;
-                if (isCatalogTombstone(catalog, glyphId)) return false;
+                if (isCatalogTombstone(catalog, glyphId)) {
+                    this._reportRefusedStructures(resolvedDocumentId, parts);
+                    return false;
+                }
                 // Only a complete state makes a glyph here: a new glyph's
                 // first packet (ClockGapError otherwise).
                 if (parts.length === 1) {
@@ -15274,6 +15446,23 @@ export class PatchSyncEngine {
                 !createdGlyphRollback
                     ? this._readCatchUpDescription(resolvedDocumentId)
                     : null;
+            if (!options?.fromCollaborator) {
+                const messages = remoteCollaborationMessages ?? [];
+                for (const [index, part] of parts.entries())
+                    this._noteOwnStructuralEdit(
+                        resolvedDocumentId,
+                        part,
+                        messages.length === parts.length
+                            ? messages[index]
+                            : messages[messages.length - 1],
+                        'relayed'
+                    );
+            }
+            const reportReplacedStructures = this._watchStructures(
+                resolvedDocumentId,
+                createdGlyphRollback ? null : targetDoc,
+                parts
+            );
             try {
                 didChange = applyUpdatesWithIntegrity(
                     targetDoc,
@@ -15330,6 +15519,7 @@ export class PatchSyncEngine {
                 }
                 return false;
             }
+            reportReplacedStructures();
             this._reconcileGlyphDocsAfterRemoteEntries(
                 effectiveRemoteEntries,
                 resolvedDocumentId
@@ -18089,6 +18279,11 @@ export class PatchSyncEngine {
             // and that is what is sent, with the revision stamp added below.
             for (const packet of packetsToApply) {
                 const targetDoc = this._requireDocForId(packet.documentId);
+                if (glyphIdFromDocumentId(packet.documentId))
+                    this._structuralEdits.rememberCurrent(
+                        packet.documentId,
+                        targetDoc
+                    );
                 applyUpdateWithIntegrity(
                     targetDoc,
                     packet.update,
@@ -19948,6 +20143,13 @@ export class PatchSyncEngine {
                 const stampRevision = glyphIdForDoc
                     ? revisionByGlyphId.get(glyphIdForDoc)
                     : undefined;
+                if (
+                    glyphIdForDoc &&
+                    geometryOps.some((op) =>
+                        mayChangeStructure(op.applyPath ?? op.path)
+                    )
+                )
+                    this._structuralEdits.rememberCurrent(documentId, doc);
                 this._transactOrMarkBroken(
                     doc,
                     documentId,
@@ -22252,6 +22454,8 @@ export class PatchSyncEngine {
             const stampRevision = glyphIdForDoc
                 ? revisionByGlyphId?.get(glyphIdForDoc)
                 : undefined;
+            if (glyphIdForDoc)
+                this._structuralEdits.rememberCurrent(documentId, doc);
             // Yjs GCs a transaction's deletions at cleanup when doc.gc is set.
             doc.gc = keepGc || collectDeletedContent;
             try {

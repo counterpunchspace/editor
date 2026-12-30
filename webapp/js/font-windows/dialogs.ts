@@ -62,14 +62,32 @@ export function openDialog(options: {
 
 let noticeHost: HTMLElement | null = null;
 
+export type NoticeAction = {
+    label: string;
+    run: (button: HTMLButtonElement) => void;
+    /** The notice can’t be dismissed: it stays until this action is taken. */
+    persistent?: boolean;
+    /** The notice stays after this action, until it is dismissed. */
+    keepsNotice?: boolean;
+    /** Hidden while this is false; asked again with every new message. */
+    isAvailable?: () => boolean;
+};
+
+export type Notice = {
+    setMessage: (message: string) => void;
+    close: () => void;
+};
+
 /**
- * A short message at the bottom of the window, with an optional action. A
- * persistent notice can't be dismissed; it stays until its action is taken.
+ * A short message at the bottom of the window. With actions it stays until
+ * it is dismissed or an action is taken.
  */
 export function showNotice(
     message: string,
-    action?: { label: string; run: () => void; persistent?: boolean }
-): void {
+    action?: NoticeAction | NoticeAction[],
+    onDismiss?: () => void
+): Notice {
+    const actions = action ? [action].flat() : [];
     noticeHost ??= Object.assign(document.createElement('div'), {
         className: 'font-window-notices'
     });
@@ -80,28 +98,44 @@ export function showNotice(
     const text = document.createElement('span');
     text.textContent = message;
     notice.append(text);
-    if (action) {
+    const showAvailable: (() => void)[] = [];
+    for (const { label, run, keepsNotice, isAvailable } of actions) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'dialog-button';
-        button.textContent = action.label;
+        button.textContent = label;
         button.addEventListener('click', () => {
-            notice.remove();
-            action.run();
+            if (!keepsNotice) notice.remove();
+            run(button);
         });
+        if (isAvailable)
+            showAvailable.push(() => {
+                button.style.display = isAvailable() ? '' : 'none';
+            });
         notice.append(button);
     }
-    if (!action?.persistent) {
+    if (!actions.some(({ persistent }) => persistent)) {
         const dismiss = document.createElement('button');
         dismiss.type = 'button';
         dismiss.className = 'info-popup-close';
         dismiss.setAttribute('aria-label', 'Dismiss');
         dismiss.innerHTML = icon('close');
-        dismiss.addEventListener('click', () => notice.remove());
+        dismiss.addEventListener('click', () => {
+            notice.remove();
+            onDismiss?.();
+        });
         notice.append(dismiss);
     }
+    for (const show of showAvailable) show();
     noticeHost.append(notice);
-    if (!action) setTimeout(() => notice.remove(), 7000);
+    if (!actions.length) setTimeout(() => notice.remove(), 7000);
+    return {
+        setMessage: (next) => {
+            text.textContent = next;
+            for (const show of showAvailable) show();
+        },
+        close: () => notice.remove()
+    };
 }
 
 /** Report an error to the user; a cancelled picker is not an error. */

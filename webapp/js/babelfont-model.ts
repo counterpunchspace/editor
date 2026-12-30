@@ -442,7 +442,8 @@ const GLYPHS_GLYPH_METRIC_LEFT_KEY = 'metric_left';
 const GLYPHS_GLYPH_METRIC_RIGHT_KEY = 'metric_right';
 const GLYPHS_LAYER_METRIC_LEFT_KEY = 'com.schriftgestalt.Glyphs.metricLeft';
 const GLYPHS_LAYER_METRIC_RIGHT_KEY = 'com.schriftgestalt.Glyphs.metricRight';
-const GLYPHS_COMPONENT_ALIGNMENT_KEY = 'com.schriftgestalt.Glyphs.alignment';
+export const GLYPHS_COMPONENT_ALIGNMENT_KEY =
+    'com.schriftgestalt.Glyphs.alignment';
 const GLYPHS_COMPONENT_ANCHOR_KEY = 'com.schriftgestalt.Glyphs.componentAnchor';
 
 export type ShapeZOrderCommand = 'forward' | 'backward' | 'front' | 'back';

@@ -1,4 +1,4 @@
-use crate::block::{BlockCell, ClientID, ItemContent, ItemPtr};
+use crate::block::{BlockCell, BlockRange, ClientID, ItemContent, ItemPtr};
 use crate::block_store::BlockStore;
 use crate::branch::{Branch, BranchPtr};
 use crate::doc::{DocAddr, Options};
@@ -20,6 +20,81 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
+
+/// See [Store::map_entry_relation].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapEntryRelation {
+    /// The key's current entry.
+    pub current: Option<ID>,
+    /// The newest entry both the asked one and the current one build on.
+    pub common: Option<ID>,
+    /// The entry the current one builds on that was written over `common`.
+    pub rival: Option<ID>,
+    /// The asked entry and those it builds on that the current entry does
+    /// not, newest first; empty when the current entry builds on all.
+    pub lost: Vec<BlockRange>,
+}
+
+/// One key of one map. See [Store::map_entry_states].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapEntrySlot {
+    /// The map's own entry in its parent, if it is nested.
+    pub map_id: Option<ID>,
+    pub map_key: Option<Arc<str>>,
+    pub map_deleted: bool,
+}
+
+/// Where a map entry stands. See [Store::map_entry_states].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapEntryState {
+    /// The document has no such entry (yet).
+    Absent,
+    /// Collected with its deleted parent, or no map entry.
+    Collected,
+    Held {
+        /// Index into [MapEntryStates::slots].
+        slot: usize,
+        /// The key's current entry builds on it, or is it.
+        kept: bool,
+        /// An entry in the given ranges builds on it, or is it.
+        seen: bool,
+    },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MapEntryStates {
+    pub slots: Vec<MapEntrySlot>,
+    pub states: Vec<MapEntryState>,
+    /// Blocks visited, so tests can hold the cost to one walk per key.
+    pub steps: usize,
+}
+
+/// The entries some entries build on: the newest clock per block.
+#[derive(Default)]
+struct MapEntryAncestry {
+    upto: HashMap<ID, u32>,
+    steps: usize,
+}
+
+impl MapEntryAncestry {
+    fn add(&mut self, blocks: &BlockStore, head: ID) {
+        let mut next = Some(head);
+        while let Some((at, item)) = next.and_then(|at| Some((at, blocks.held_item(&at)?))) {
+            self.steps += 1;
+            let known = self.upto.insert(item.id, at.clock);
+            if let Some(known) = known {
+                // Walked on from here before.
+                self.upto.insert(item.id, known.max(at.clock));
+                break;
+            }
+            next = item.origin;
+        }
+    }
+
+    fn has(&self, block: &ID, clock: u32) -> bool {
+        self.upto.get(block).is_some_and(|upto| clock <= *upto)
+    }
+}
 
 /// Store is a core element of a document. It contains all of the information, like block store
 /// map of root types, pending updates waiting to be applied once a missing update information
@@ -495,6 +570,157 @@ impl Store {
             true
         }
         walk(entry_ptr, seed_client, seed_clock)
+    }
+
+    /// How the map entry written as `id` stands to its key's current entry
+    /// (Counterpunch, CT-95). A map entry's `origin` is the entry its writer
+    /// overwrote, so the origin chain holds everything a writer had seen.
+    /// `None` when `id` is not here (yet), is no map entry, or was collected
+    /// with a deleted parent. Overwritten neighbours of one client merge into
+    /// one block, so entries are compared by id range.
+    pub fn map_entry_relation(&self, id: &ID) -> Option<MapEntryRelation> {
+        let current = Self::current_entry(self.map_entry_slot(id)?);
+        // Newest clock per block of the current chain, and the entry that
+        // was written over that one.
+        let mut seen: HashMap<ID, (u32, Option<ID>)> = HashMap::new();
+        let mut over = None;
+        let mut next = current;
+        while let Some((at, item)) = next.and_then(|at| Some((at, self.blocks.held_item(&at)?))) {
+            seen.insert(item.id, (at.clock, over));
+            over = Some(item.id);
+            next = item.origin;
+        }
+        let mut common = None;
+        // Nothing in common: the oldest entry of the current chain.
+        let mut rival = over;
+        let mut lost = Vec::new();
+        let mut next = Some(*id);
+        while let Some((at, item)) = next.and_then(|at| Some((at, self.blocks.held_item(&at)?))) {
+            let block = item.id;
+            let shared = seen.get(&block);
+            let first = shared.map_or(block.clock, |(upto, _)| (*upto).min(at.clock) + 1);
+            if first <= at.clock {
+                lost.push(BlockRange::new(
+                    ID::new(block.client, first),
+                    at.clock - first + 1,
+                ));
+            }
+            if let Some((upto, over)) = shared {
+                let clock = (*upto).min(at.clock);
+                common = Some(ID::new(block.client, clock));
+                rival = if clock < *upto {
+                    Some(ID::new(block.client, clock + 1))
+                } else {
+                    *over
+                };
+                break;
+            }
+            next = item.origin;
+        }
+        Some(MapEntryRelation {
+            current,
+            common,
+            rival,
+            lost,
+        })
+    }
+
+    /// Where many map entries stand, with one walk of the chain per key
+    /// (Counterpunch, CT-95). `ranges` are ids whose writer is asked about,
+    /// such as an update's deletions; ids this document lacks are ignored.
+    pub fn map_entry_states(&self, ids: &[ID], ranges: &[BlockRange]) -> MapEntryStates {
+        struct Slot {
+            kept: MapEntryAncestry,
+            seen: MapEntryAncestry,
+        }
+        let mut result = MapEntryStates::default();
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut index: HashMap<(usize, Arc<str>), usize> = HashMap::new();
+        let address = |parent: &BranchPtr| parent.deref() as *const Branch as usize;
+        let mut held = Vec::new();
+        for id in ids {
+            let slot = self.map_entry_slot(id).map(|(parent, key)| {
+                *index
+                    .entry((address(&parent), key.clone()))
+                    .or_insert_with(|| {
+                        let map = parent.item;
+                        result.slots.push(MapEntrySlot {
+                            map_id: map.map(|item| item.id),
+                            map_key: map.and_then(|item| item.parent_sub.clone()),
+                            map_deleted: map.is_some_and(|item| item.is_deleted()),
+                        });
+                        let mut kept = MapEntryAncestry::default();
+                        if let Some(current) = Self::current_entry((parent, key)) {
+                            kept.add(&self.blocks, current);
+                        }
+                        slots.push(Slot {
+                            kept,
+                            seen: MapEntryAncestry::default(),
+                        });
+                        slots.len() - 1
+                    })
+            });
+            held.push(slot);
+        }
+        if !slots.is_empty() {
+            for range in ranges {
+                let end = range.id.clock.saturating_add(range.len);
+                let mut clock = range.id.clock;
+                while clock < end {
+                    let id = ID::new(range.id.client, clock);
+                    if !self.blocks.contains(&id) {
+                        break;
+                    }
+                    let Some(cell) = self.blocks.get_block(&id) else {
+                        break;
+                    };
+                    let last = cell.clock_range().1.min(end - 1);
+                    if let Some((parent, key)) = self.map_entry_slot(&id) {
+                        if let Some(slot) = index.get(&(address(&parent), key)) {
+                            slots[*slot]
+                                .seen
+                                .add(&self.blocks, ID::new(id.client, last));
+                        }
+                    }
+                    clock = last + 1;
+                }
+            }
+        }
+        result.states = ids
+            .iter()
+            .zip(held)
+            .map(|(id, slot)| match (slot, self.blocks.held_item(id)) {
+                (Some(slot), Some(item)) => MapEntryState::Held {
+                    slot,
+                    kept: slots[slot].kept.has(&item.id, id.clock),
+                    seen: slots[slot].seen.has(&item.id, id.clock),
+                },
+                _ if self.blocks.contains(id) => MapEntryState::Collected,
+                _ => MapEntryState::Absent,
+            })
+            .collect();
+        result.steps = slots
+            .iter()
+            .map(|slot| slot.kept.steps + slot.seen.steps)
+            .sum();
+        result
+    }
+
+    /// The map and key the entry `id` was written to.
+    fn map_entry_slot(&self, id: &ID) -> Option<(BranchPtr, Arc<str>)> {
+        let item = self.blocks.held_item(id)?;
+        let key = item.parent_sub.clone()?;
+        match item.parent {
+            crate::types::TypePtr::Branch(parent) => Some((parent, key)),
+            _ => None,
+        }
+    }
+
+    fn current_entry((parent, key): (BranchPtr, Arc<str>)) -> Option<ID> {
+        parent
+            .map
+            .get(&key)
+            .map(|item| ID::new(item.id.client, item.id.clock + item.len - 1))
     }
 
     /// True when `root_map_name` has a history entry for `key` that is marked deleted.

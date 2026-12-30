@@ -160,6 +160,7 @@ import {
     installHistoryReplayNotices,
     showNotice
 } from '../font-windows/dialogs';
+import { installStructuralEditNotices } from '../structural-edit-notices';
 import {
     canonicalDrawing,
     describeDrawingDifference,
@@ -3393,6 +3394,7 @@ export class OutlineEditor {
         installReadOnlyRefusalNotices();
         // Undo and redo the engine refused or could not finish are shown.
         installHistoryReplayNotices();
+        installStructuralEditNotices();
     }
     getDrawingLinkGlyphName(glyphName: string | null = null): string | null {
         const parsed = this.parseGlyphStack();

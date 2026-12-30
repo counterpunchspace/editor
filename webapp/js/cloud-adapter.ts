@@ -1787,6 +1787,13 @@ export class CloudAdapter {
                 inFlightIds
             );
         } else this._requeueUnackedOutboxPackets();
+        for (const record of records)
+            this._bridge?.noteUnsentStructuralEdit?.(
+                this._documentId,
+                walUpdateBytes(record),
+                record.collaborationMessage,
+                record.structuralBases
+            );
         // The document may not hold the room's state yet (it loads after
         // this): a row that builds on an acknowledged edit of this window
         // waits for it instead of meeting a gap. Rows apply in WAL order;
@@ -1804,6 +1811,7 @@ export class CloudAdapter {
                 apply: (row) => this._applyUnsentRowToBridge(row)
             }
         );
+        this._bridge?.reportReplacedStructuralEdits?.(this._documentId);
         this._emitPendingSyncCountChange();
     }
     /**

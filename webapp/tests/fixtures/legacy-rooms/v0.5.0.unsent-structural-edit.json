@@ -1,0 +1,247 @@
+{
+ "writer": "v0.5.0",
+ "databaseVersion": 4,
+ "room": [
+  {
+   "documentId": "font-core",
+   "bytes": "AR+9iee6CAAoAQRmb250A3VwbQF9qA8nAQRmb250B3ZlcnNpb24ACAC9iee6CAECfQF9ACcBBGZvbnQEYXhlcwAnAQRmb250CWluc3RhbmNlcwAnAQRmb250B21hc3RlcnMABwC9iee6CAYBKAC9iee6CAcCaWQBdwJNMScAvYnnuggHBG5hbWUBKAC9iee6CAkEZGZsdAF3B1JlZ3VsYXInAL2J57oIBwhsb2NhdGlvbgEnAL2J57oIBwZndWlkZXMAJwC9iee6CAcHbWV0cmljcwEnAL2J57oIBwdrZXJuaW5nAScAvYnnuggHC2tlcm5pbmdfcnRsAYe9iee6CAcBKAC9iee6CBACaWQBdwJNMicAvYnnuggQBG5hbWUBKAC9iee6CBIEZGZsdAF3BEJvbGQnAL2J57oIEAhsb2NhdGlvbgEnAL2J57oIEAZndWlkZXMAJwC9iee6CBAHbWV0cmljcwEnAL2J57oIEAdrZXJuaW5nAScAvYnnuggQC2tlcm5pbmdfcnRsAScBBGZvbnQIZmVhdHVyZXMBJwC9iee6CBkHY2xhc3NlcwEnAL2J57oIGQhwcmVmaXhlcwEnAL2J57oIGQxmZWF0dXJlc0J5SWQBJwC9iee6CBkMZmVhdHVyZU9yZGVyACcBBGZvbnQKZ2x5cGhPcmRlcgAIAL2J57oIHgJ3AWJ3AUEA"
+  },
+  {
+   "documentId": "font-deps",
+   "bytes": "AAA="
+  },
+  {
+   "documentId": "glyph:id-b",
+   "bytes": "ATmX1ILJBwAoAQVnbHlwaARuYW1lAXcBYigBBWdseXBoAmlkAXcEaWQtYigBBWdseXBoCGNhdGVnb3J5AXcEQmFzZScBBWdseXBoCmNvZGVwb2ludHMBKACX1ILJBwMCOTgBeCgBBWdseXBoCGV4cG9ydGVkAXgnAQVnbHlwaAZsYXllcnMBJwCX1ILJBwYCTTEBKACX1ILJBwcCaWQBdwJNMSgAl9SCyQcHBXdpZHRoAX20BycAl9SCyQcHBm1hc3RlcgEoAJfUgskHCgR0eXBlAXcQRGVmYXVsdEZvck1hc3RlcigAl9SCyQcKBm1hc3RlcgF3Ak0xJwCX1ILJBwcPZm9ybWF0X3NwZWNpZmljASgAl9SCyQcHEGdlb21ldHJ5VG9wb2xvZ3kBd3x7InYiOjEsImciOjEsInNoYXBlcyI6W3siaWQiOiJ6IiwiayI6IlAiLCJjIjp0cnVlLCJuIjpbInowIiwiejEiLCJ6MiJdLCJ0IjpbIkxpbmUiLCJMaW5lIiwiTGluZSJdLCJzIjpbZmFsc2UsZmFsc2UsZmFsc2VdfV19JwCX1ILJBwcRbm9kZVBvc2l0aW9uc0J5SWQBKACX1ILJBw8CejABdwMwIDAoAJfUgskHDwJ6MQF3BDEwIDAoAJfUgskHDwJ6MgF3BTEwIDEwJwCX1ILJBwcNc2hhcGVEYXRhQnlJZAEnAJfUgskHEwF6AScAl9SCyQcHC2FuY2hvcnNCeUlkAScAl9SCyQcVCWFuY2hvci1NMQEoAJfUgskHFgJpZAF3CWFuY2hvci1NMSgAl9SCyQcWBG5hbWUBdwN0b3AoAJfUgskHFgF4AX2kASgAl9SCyQcWAXkBfbwKJwCX1ILJBwcLYW5jaG9yT3JkZXIACACX1ILJBxsBdwlhbmNob3ItTTEnAJfUgskHBwpndWlkZXNCeUlkAScAl9SCyQcHCmd1aWRlT3JkZXIAJwCX1ILJBwYCTTIBKACX1ILJBx8CaWQBdwJNMigAl9SCyQcfBXdpZHRoAX20BycAl9SCyQcfBm1hc3RlcgEoAJfUgskHIgR0eXBlAXcQRGVmYXVsdEZvck1hc3RlcigAl9SCyQciBm1hc3RlcgF3Ak0yJwCX1ILJBx8PZm9ybWF0X3NwZWNpZmljASgAl9SCyQcfEGdlb21ldHJ5VG9wb2xvZ3kBd3x7InYiOjEsImciOjEsInNoYXBlcyI6W3siaWQiOiJ6IiwiayI6IlAiLCJjIjp0cnVlLCJuIjpbInowIiwiejEiLCJ6MiJdLCJ0IjpbIkxpbmUiLCJMaW5lIiwiTGluZSJdLCJzIjpbZmFsc2UsZmFsc2UsZmFsc2VdfV19JwCX1ILJBx8Rbm9kZVBvc2l0aW9uc0J5SWQBKACX1ILJBycCejABdwMwIDAoAJfUgskHJwJ6MQF3BDEwIDAoAJfUgskHJwJ6MgF3BTEwIDEwJwCX1ILJBx8Nc2hhcGVEYXRhQnlJZAEnAJfUgskHKwF6AScAl9SCyQcfC2FuY2hvcnNCeUlkAScAl9SCyQctCWFuY2hvci1NMgEoAJfUgskHLgJpZAF3CWFuY2hvci1NMigAl9SCyQcuBG5hbWUBdwN0b3AoAJfUgskHLgF4AX2kASgAl9SCyQcuAXkBfbwKJwCX1ILJBx8LYW5jaG9yT3JkZXIACACX1ILJBzMBdwlhbmNob3ItTTInAJfUgskHHwpndWlkZXNCeUlkAScAl9SCyQcfCmd1aWRlT3JkZXIAJwEFZ2x5cGgKbGF5ZXJPcmRlcgAIAJfUgskHNwJ3Ak0xdwJNMgA="
+  },
+  {
+   "documentId": "glyph:id-A",
+   "bytes": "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"
+  }
+ ],
+ "author": "A",
+ "outline": [
+  {
+   "id": "p",
+   "closed": true,
+   "nodes": [
+    {
+     "id": "p0",
+     "x": 0,
+     "y": 0,
+     "nodetype": "Line",
+     "smooth": false
+    },
+    {
+     "id": "p1",
+     "x": 300,
+     "y": 0,
+     "nodetype": "Line",
+     "smooth": false
+    },
+    {
+     "id": "p2",
+     "x": 300,
+     "y": 100,
+     "nodetype": "OffCurve",
+     "smooth": false
+    },
+    {
+     "id": "p3",
+     "x": 200,
+     "y": 300,
+     "nodetype": "OffCurve",
+     "smooth": false
+    },
+    {
+     "id": "p4",
+     "x": 0,
+     "y": 300,
+     "nodetype": "Curve",
+     "smooth": false
+    }
+   ]
+  },
+  {
+   "id": "q",
+   "closed": true,
+   "nodes": [
+    {
+     "id": "q0",
+     "x": 400,
+     "y": 0,
+     "nodetype": "Line",
+     "smooth": false
+    },
+    {
+     "id": "q1",
+     "x": 450,
+     "y": 0,
+     "nodetype": "Line",
+     "smooth": false
+    },
+    {
+     "id": "q2",
+     "x": 450,
+     "y": 50,
+     "nodetype": "Line",
+     "smooth": false
+    },
+    {
+     "id": "q3",
+     "x": 400,
+     "y": 50,
+     "nodetype": "Line",
+     "smooth": false
+    }
+   ]
+  },
+  {
+   "reference": "b",
+   "transform": {
+    "translation": [
+     5,
+     5
+    ],
+    "rotation": 0,
+    "scale": [
+     1,
+     1
+    ],
+    "skew": [
+     0,
+     0
+    ],
+    "order": "RestOfTheWorld"
+   },
+   "id": "c1"
+  },
+  {
+   "id": "d8ded969-69d3-43f6-9556-a616cdb1515f",
+   "closed": true,
+   "nodes": [
+    {
+     "id": "0eace602-7db7-455d-9cf1-b6acab2e868f",
+     "x": 700,
+     "y": 700,
+     "nodetype": "Line",
+     "smooth": false
+    },
+    {
+     "id": "da4afa21-c40d-4e16-a437-eec7bb9a7586",
+     "x": 800,
+     "y": 700,
+     "nodetype": "Line",
+     "smooth": false
+    },
+    {
+     "id": "d991e398-fddd-43d0-a376-68369e32a50d",
+     "x": 800,
+     "y": 800,
+     "nodetype": "Line",
+     "smooth": false
+    }
+   ]
+  }
+ ],
+ "rows": [
+  {
+   "assetId": "asset-1",
+   "documentId": "glyph:id-A",
+   "clientTransactionId": "1",
+   "dependsOn": [],
+   "collaborationMessage": {
+    "schemaVersion": 1,
+    "transactionId": "1",
+    "localSequence": 2,
+    "roomSequence": null,
+    "baseRevision": null,
+    "changes": [
+     {
+      "path": "glyphs.A:layers.M1:shapes.3",
+      "op": "add"
+     },
+     {
+      "path": "glyphs.A:layers.M1:shapes.3.nodes",
+      "op": "set"
+     }
+    ],
+    "metadata": {
+     "editType": "outline",
+     "editSource": null,
+     "compileChangeSource": "keyboard-outline",
+     "compileEditType": null,
+     "changedGlyphNames": [
+      "A"
+     ],
+     "changedLayerIds": [
+      "M1"
+     ],
+     "workerReplayTargets": [
+      {
+       "glyphName": "A",
+       "layerId": "M1"
+      }
+     ],
+     "transactionDurationMs": 5.166332999999895,
+     "historyItemId": "history-item-1",
+     "promptGroupId": null,
+     "historyAction": "change",
+     "targetHistoryItemId": null,
+     "sourceWindowRoleLabel": "Main",
+     "historyTargetType": null,
+     "historyTargetKey": null,
+     "historyTargetLabel": null,
+     "undoScope": "layer",
+     "undoSurfaceAffinity": null,
+     "originatingGlyphName": "A",
+     "originatingLayerId": "M1"
+    },
+    "source": "change-bridge",
+    "label": "edit",
+    "summary": "edit",
+    "windowId": "A",
+    "timestamp": 1798588725553,
+    "glyphRevision": "A:1"
+   },
+   "collaborationMetadata": {
+    "editType": "outline",
+    "editSource": null,
+    "compileChangeSource": "keyboard-outline",
+    "compileEditType": null,
+    "changedGlyphNames": [
+     "A"
+    ],
+    "changedLayerIds": [
+     "M1"
+    ],
+    "workerReplayTargets": [
+     {
+      "glyphName": "A",
+      "layerId": "M1"
+     }
+    ],
+    "transactionDurationMs": 5.166332999999895,
+    "historyItemId": "history-item-1",
+    "promptGroupId": null,
+    "historyAction": "change",
+    "targetHistoryItemId": null,
+    "sourceWindowRoleLabel": "Main",
+    "historyTargetType": null,
+    "historyTargetKey": null,
+    "historyTargetLabel": null,
+    "undoScope": "layer",
+    "undoSurfaceAffinity": null,
+    "originatingGlyphName": "A",
+    "originatingLayerId": "M1"
+   },
+   "revisionObligations": [],
+   "state": "applied",
+   "attempts": 0,
+   "updateBytes": "AQdkAKGO+sHcBA4BJwCO+sHcBBkkZDhkZWQ5NjktNjlkMy00M2Y2LTk1NTYtYTYxNmNkYjE1MTVmAahkAAF3oAR7InYiOjEsImciOjMsInNoYXBlcyI6W3siaWQiOiJwIiwiayI6IlAiLCJjIjp0cnVlLCJuIjpbInAwIiwicDEiLCJwMiIsInAzIiwicDQiXSwidCI6WyJMaW5lIiwiTGluZSIsIk9mZkN1cnZlIiwiT2ZmQ3VydmUiLCJDdXJ2ZSJdLCJzIjpbZmFsc2UsZmFsc2UsZmFsc2UsZmFsc2UsZmFsc2VdfSx7ImlkIjoicSIsImsiOiJQIiwiYyI6dHJ1ZSwibiI6WyJxMCIsInExIiwicTIiLCJxMyJdLCJ0IjpbIkxpbmUiLCJMaW5lIiwiTGluZSIsIkxpbmUiXSwicyI6W2ZhbHNlLGZhbHNlLGZhbHNlLGZhbHNlXX0seyJpZCI6ImMxIiwiayI6IkMifSx7ImlkIjoiZDhkZWQ5NjktNjlkMy00M2Y2LTk1NTYtYTYxNmNkYjE1MTVmIiwiayI6IlAiLCJjIjp0cnVlLCJuIjpbIjBlYWNlNjAyLTdkYjctNDU1ZC05Y2YxLWI2YWNhYjJlODY4ZiIsImRhNGFmYTIxLWM0MGQtNGUxNi1hNDM3LWVlYzdiYjlhNzU4NiIsImQ5OTFlMzk4LWZkZGQtNDNkMC1hMzc2LTY4MzY5ZTMyYTUwZCJdLCJ0IjpbIkxpbmUiLCJMaW5lIiwiTGluZSJdLCJzIjpbZmFsc2UsZmFsc2UsZmFsc2VdfV19KACO+sHcBA8kMGVhY2U2MDItN2RiNy00NTVkLTljZjEtYjZhY2FiMmU4NjhmAXcHNzAwIDcwMCgAjvrB3AQPJGRhNGFmYTIxLWM0MGQtNGUxNi1hNDM3LWVlYzdiYjlhNzU4NgF3BzgwMCA3MDAoAI76wdwEDyRkOTkxZTM5OC1mZGRkLTQzZDAtYTM3Ni02ODM2OWUzMmE1MGQBdwc4MDAgODAwKAEEc3luYwhyZXZpc2lvbgF3A0E6MQKO+sHcBAEOAWQBAAE=",
+   "createdAt": 1,
+   "seq": 1,
+   "key": "asset-1:glyph:id-A:1"
+  }
+ ]
+}

@@ -6395,6 +6395,64 @@ pub fn yrs_map_item_id_json(
     Ok(None)
 }
 
+/// How the map entry `(client, clock)` stands to its key's current entry, or
+/// `None` when this document does not hold it. See
+/// `counterpunch_core::structure_history`.
+#[wasm_bindgen]
+pub fn yrs_doc_map_entry_relation_json(
+    handle: u32,
+    client: f64,
+    clock: u32,
+) -> Result<Option<String>, JsValue> {
+    with_yrs_doc(handle, |doc| {
+        counterpunch_core::structure_history::entry_relation(doc, client as u64, clock)
+            .map_err(err_to_js)?
+            .map(|relation| serde_json::to_string(&relation).map_err(err_to_js))
+            .transpose()
+    })
+}
+
+/// Where many structure entries stand, in one walk per drawing. `ids` holds
+/// `client, clock` pairs, `ranges` holds `client, clock, length` triples.
+#[wasm_bindgen]
+pub fn yrs_doc_structure_entry_states_json(
+    handle: u32,
+    ids: &[f64],
+    ranges: &[f64],
+) -> Result<String, JsValue> {
+    let ids: Vec<(u64, u32)> = ids
+        .chunks_exact(2)
+        .map(|id| (id[0] as u64, id[1] as u32))
+        .collect();
+    let ranges: Vec<(u64, u32, u32)> = ranges
+        .chunks_exact(3)
+        .map(|range| (range[0] as u64, range[1] as u32, range[2] as u32))
+        .collect();
+    with_yrs_doc(handle, |doc| {
+        let states = counterpunch_core::structure_history::entry_states(doc, &ids, &ranges)
+            .map_err(err_to_js)?;
+        serde_json::to_string(&states).map_err(err_to_js)
+    })
+}
+
+/// The current structure entry of every drawing in a glyph document.
+#[wasm_bindgen]
+pub fn yrs_doc_structure_entries_json(handle: u32) -> Result<String, JsValue> {
+    with_yrs_doc(handle, |doc| {
+        let entries = counterpunch_core::structure_history::structure_entries(doc)
+            .map_err(err_to_js)?;
+        serde_json::to_string(&entries).map_err(err_to_js)
+    })
+}
+
+/// The drawing structures and deletions an update carries.
+#[wasm_bindgen]
+pub fn yjs_structures_in_update_json(update: &[u8]) -> Result<String, JsValue> {
+    let found = counterpunch_core::structure_history::structures_in_update(update)
+        .map_err(err_to_js)?;
+    serde_json::to_string(&found).map_err(err_to_js)
+}
+
 fn apply_yrs_update_in_entry<R>(
     handle: u32,
     f: impl FnOnce(&mut yrs::TransactionMut<'_>) -> R,

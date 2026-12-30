@@ -8,6 +8,25 @@ if (typeof globalThis.TextDecoder === 'undefined') {
 
 const hasWindow = typeof window !== 'undefined';
 
+// The watch for replaced structural edits only observes: in the app, an error
+// in it means “can’t tell”. In a test it is a failure. A test of the failure
+// itself reads and clears `structuralEditWatchFailures`.
+const collabTrace = require('../js/collab-trace');
+const recordTrace = collabTrace.recordCollabTrace;
+global.structuralEditWatchFailures = [];
+collabTrace.recordCollabTrace = (kind, glyphs, detail) => {
+    if (kind === 'structural-edit-watch-failed')
+        global.structuralEditWatchFailures.push(detail);
+    recordTrace(kind, glyphs, detail);
+};
+afterEach(() => {
+    const failures = global.structuralEditWatchFailures.splice(0);
+    if (failures.length)
+        throw new Error(
+            `The structural-edit watch failed: ${JSON.stringify(failures[0])}`
+        );
+});
+
 // GlyphCanvas (required below) loads window-ui-state, which caches layout on
 // `window.__windowUiRuntime`. Tests that seed `windowUi.main` before a module
 // import must not see a runtime loaded from empty storage during setup.

@@ -62,7 +62,7 @@ export function recordCollabTrace(
     }
 }
 
-function hashString(text: string): string {
+export function hashString(text: string): string {
     // FNV-1a: enough to tell two drawings apart in a trace.
     let hash = 0x811c9dc5;
     for (let index = 0; index < text.length; index += 1) {
