@@ -24741,11 +24741,12 @@ export class PatchSyncEngine {
         item: HistoryStackItem
     ): boolean {
         const eligible = new Set(this._eligibleHistoryEntriesForReplay(item));
-        // An undo or redo wrote the whole item again.
+        // An undo or redo wrote the whole item again; its parts for several
+        // glyphs can arrive apart.
         const seqOf = (index: number): number =>
             item.lastAction === 'change'
                 ? item.entrySeqs[index]
-                : item.transitionSeq;
+                : item.replaySeq;
         const entries = item.entries.flatMap((entry, index) =>
             eligible.has(entry) ? [{ entry, seq: seqOf(index) }] : []
         );

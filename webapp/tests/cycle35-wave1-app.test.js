@@ -157,11 +157,7 @@ describe('Cycle 35 Wave 1 — App, Speed & Memory fixes', () => {
     });
 
     describe('PM-298 JS side: createSyntheticOperationsFromRustDocHandles uses doc_diff_changed_glyph_names fast path', () => {
-        let backendSpy;
-        afterEach(() => {
-            backendSpy?.mockRestore();
-            backendSpy = undefined;
-        });
+        afterEach(() => jest.restoreAllMocks());
 
         test('only reads doc_get_path_json for glyphs returned by doc_diff_changed_glyph_names', () => {
             const beforeGlyphs = [
@@ -182,22 +178,21 @@ describe('Cycle 35 Wave 1 — App, Speed & Memory fixes', () => {
                 }
                 return null;
             });
-            const docDiffChangedGlyphNames = jest.fn(() =>
-                JSON.stringify([{ name: 'b', beforeIndex: 1, afterIndex: 1 }])
-            );
-            backendSpy = jest
-                .spyOn(rustDocStore, 'getRustDocBackend')
-                .mockReturnValue({
-                    doc_glyph_count: () => 3,
-                    doc_meta_revision: () => 1,
-                    doc_get_path_json: docGetPathJson,
-                    doc_diff_changed_glyph_names: docDiffChangedGlyphNames
-                });
+            const readChangedGlyphs = jest
+                .spyOn(rustDocStore, 'readChangedGlyphs')
+                .mockReturnValue([
+                    { name: 'b', beforeIndex: 1, afterIndex: 1 }
+                ]);
+            jest.spyOn(rustDocStore, 'getRustDocBackend').mockReturnValue({
+                doc_glyph_count: () => 3,
+                doc_meta_revision: () => 1,
+                doc_get_path_json: docGetPathJson
+            });
 
             const ops = createSyntheticOperationsFromRustDocHandles(1, 2, 1, {
                 glyphs: afterGlyphs
             });
-            expect(docDiffChangedGlyphNames).toHaveBeenCalledWith(1, 2);
+            expect(readChangedGlyphs).toHaveBeenCalledWith(1, 2);
             // Only glyph index 1 ('b') should be serialized from before & after — NOT index 0 ('a') or 2 ('c')!
             const glyphReads = docGetPathJson.mock.calls
                 .map(([, p]) => JSON.parse(p))

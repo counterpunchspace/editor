@@ -10937,7 +10937,8 @@ describe('syncGlyphFromJson', () => {
             local._noteCollaboratorTouches([touchPath]);
             return local._historyItemOverlapsLaterCollaboratorEdit({
                 entries: [entry],
-                transitionSeq: -1
+                transitionSeq: -1,
+                replaySeq: -1
             });
         };
         const node = (x, nodetype = 'line') => ({ x, y: 0, nodetype });
@@ -11044,7 +11045,8 @@ describe('syncGlyphFromJson', () => {
         expect(
             local._historyItemOverlapsLaterCollaboratorEdit({
                 entries: [closeContour],
-                transitionSeq: local._changeLog.length
+                transitionSeq: local._changeLog.length,
+                replaySeq: local._changeLog.length
             })
         ).toBe(false);
         local.destroy();
@@ -11167,7 +11169,8 @@ describe('syncGlyphFromJson', () => {
             local._noteCollaboratorTouches([touchPath]);
             return local._historyItemOverlapsLaterCollaboratorEdit({
                 entries: [{ path: ownPath }],
-                transitionSeq: -1
+                transitionSeq: -1,
+                replaySeq: -1
             });
         };
         const own = 'glyphs.A.ss01:layers.layer-1:width';

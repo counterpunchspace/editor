@@ -737,6 +737,8 @@ export interface HistoryStackItem {
     createdSeq: number;
     /** Change-log index of the item's latest change, undo, or redo. */
     transitionSeq: number;
+    /** Change-log index of the first entry of its latest undo or redo. */
+    replaySeq: number;
     /** False when no entry carries replayable data (metadata-only packets). */
     replayable: boolean;
 }
@@ -1373,6 +1375,7 @@ function processHistoryEntry(
                 originatingLayerId: null,
                 createdSeq: seq,
                 transitionSeq: seq,
+                replaySeq: seq,
                 replayable: false
             };
             itemsById.set(entry.historyItemId, item);
@@ -1547,6 +1550,7 @@ function processHistoryEntry(
             getStack(targetMap, scopeKey).push(targetItemId);
         }
         item.isActive = entry.historyAction === 'redo';
+        if (item.lastAction !== entry.historyAction) item.replaySeq = seq;
         item.lastAction = entry.historyAction;
         item.timestamp = entry.timestamp;
         item.transitionSeq = seq;
