@@ -74,6 +74,10 @@ Save in a linked window (Window → Open In New Window) saves through the font's
 
 In Python, `OtherFonts()` returns the fonts of the other linked font windows. Changes to them land in that window's own history, sync and compile, as if a script had run there: each window opens an edit session the first time a script asks for it, and the sessions close when the script ends.
 
+A script that waits (`await`), or any other edit that is still open, never loses to a change that comes in from a collaborator or another window. What it has changed so far is committed first, then the change applies, and the script goes on. So others can see a script’s work before it ends; undo still takes back all of it in one step, without reverting anyone else. Undo is refused when a collaborator has changed one of its values in between. If the edit is cancelled or its last commit fails, what is already committed is taken back, too, except for values that a collaborator has changed since; a notice says so then. A change to a glyph that has nothing to do with what the open edit changed doesn’t cause a commit. If another font is opened in the window meanwhile, what the script had committed to the old one stays there.
+
+What a script holds across an `await` stays the same item when a collaborator’s change moves it in its list or renames its glyph. If the item was deleted, reading or writing it raises a `LookupError` that names it; it never becomes another item. This doesn’t cover variables kept from one console command to the next: get those items again.
+
 ## Updates Across Windows
 
 Preferences includes an **Automatic updates** switch, enabled by default (including for existing users).

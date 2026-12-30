@@ -54,10 +54,6 @@ import {
 } from './rust-yrs';
 import { assertCompileStamp } from './edit-intent';
 import {
-    rebasePythonExecutionBaseline,
-    rebasePythonExecutionBaselineInPlace
-} from './python-execution-baseline';
-import {
     jsonToCoreFontMap,
     fillGlyphYMap,
     fillGlyphYMapFromRustDoc,
@@ -132,6 +128,10 @@ import {
     isSnapshotRootPath,
     unpackReplayValue,
     getPathSegments,
+    buildHistoryStackItems,
+    filterHistoryItem,
+    lastWrittenSeq,
+    withHistoryEntries,
     invalidateHistoryStateCache,
     isReplayableHistoryEntry,
     joinPathWithGlyphSeparator,
@@ -230,9 +230,11 @@ import {
     storedShapes,
     type StoredShapes,
     HistoryItems,
+    itemIdsIn,
     namesItemByPlace,
     valueInFont,
     type EntryPath,
+    type ItemIds,
     type ItemWrite
 } from './history-items';
 import {
@@ -467,6 +469,10 @@ type PreparedHistoryReplay = {
 };
 
 /** What a replay does at an entry’s path. */
+/** A node of the drawing that `path` leads into. */
+const nodeKey = (path: EntryPath, nodeId: string): string =>
+    [...path.slice(0, 4), nodeId].join('\u0000');
+
 function historyWrite(
     entry: ChangeLogEntry,
     direction: 'undo' | 'redo',
@@ -636,7 +642,6 @@ export type CatchUpReconciliationEvent = {
     firstTimeHydration: boolean;
     topology: CatchUpReconciliationTopology;
     affectedGlyphNames: string[];
-    pythonRebasePaths: string[];
     committedEntries: ChangeLogEntry[];
     fromCollaborator: boolean;
 };
@@ -704,11 +709,16 @@ export type BeforeGlyphModelRebuildListener = (
 /** Runs after the engine replaced model glyph or drawing data. */
 export type GlyphModelRebuiltListener = (event: GlyphModelRebuildEvent) => void;
 
-/** An undo or redo that did not happen, or failed part way. */
+/** An undo or redo that did not happen, or not all of it. */
 export type HistoryReplayProblem =
     | {
           kind: 'blocked';
-          reason: 'collaborator-edit' | 'document-not-loaded';
+          /**
+           * `edit-partly-kept`: an edit was cancelled or failed after a part
+           * of it was committed, and not all of that could be taken back.
+           */
+          reason:
+              'collaborator-edit' | 'document-not-loaded' | 'edit-partly-kept';
           historyAction: string;
           historyItemId: string;
           documentIds?: string[];
@@ -744,6 +754,13 @@ export type HistoryEntryTakeBack = {
 export type HistoryReplayProblemListener = (
     problem: HistoryReplayProblem
 ) => void;
+
+const isWholeFontEntry = ({ path, glyphRenames }: ChangeLogEntry): boolean => {
+    const [root, name, part] = historyPathSegments(path);
+    return root === 'glyphs'
+        ? !name || !part || part === 'name' || glyphRenames.length > 0
+        : ['font', 'glyphOrder', 'masters', 'axes'].includes(root);
+};
 
 /** A model-rebuild scope: what it replaced, and whether it is reported. */
 type GlyphModelRebuildScope = {
@@ -1143,6 +1160,8 @@ type DrawingSyncMetadata = {
     preserveOmittedFields?: boolean;
 };
 
+/** More changed values than this in one list are recorded as the list. */
+const MAX_SPLIT_LIST_VALUES = 32;
 const GRANULAR_DRAWING_ARRAY_KEYS = new Set(['anchors', 'guides']);
 
 function getDrawingManagerKey(glyphName: string, drawingId: string): string {
@@ -1279,8 +1298,45 @@ function collectedEncodedByteLength(doc: Y.Doc): number {
     }
 }
 
+/**
+ * Whoever keeps a transaction open while other code runs (a script that
+ * waits, a key burst that asks the worker something). When the documents are
+ * about to replace the model’s data, the engine commits what the transaction
+ * has first, and the transaction goes on afterwards.
+ */
+export type OpenTransactionParticipant = {
+    /** Record what is only in the model so far; it can be committed next. */
+    recordPending?: () => void;
+    /**
+     * Some of the transaction is in the documents now, or no part of it is
+     * any more: all of it was taken back.
+     */
+    partsCommitted?: (isAny: boolean) => void;
+    /** The documents are about to replace model data. */
+    beforeModelRewrite?: () => void;
+    /**
+     * They have; what listeners write now isn’t the transaction’s. Called
+     * before each listener that can read the model, so more than once.
+     */
+    afterModelRewrite?: () => void;
+    /** The listeners ran, too: from here on, changes are its own again. */
+    modelSettled?: () => void;
+};
+
+/** What an open transaction has committed already. */
+type TransactionProgress = {
+    /** The history items of its committed parts. */
+    committedItemIds: Set<string>;
+    /** Why a part was not committed; the rest is dropped, too. */
+    failure: { error: unknown } | null;
+    /** The room took no part of it; the user was told. */
+    isRefused: boolean;
+};
+
 type PatchSyncTransactionPayload = {
     aborted: boolean;
+    participants: Set<OpenTransactionParticipant>;
+    progress: TransactionProgress;
     restoreModelOnAbort: boolean;
     restoreModelGlyphNames: Set<string>;
     label: string;
@@ -1875,6 +1931,7 @@ export class PatchSyncEngine {
     /** Open model-rebuild scopes, innermost last. */
     private _glyphModelRebuildScopes: GlyphModelRebuildScope[] = [];
     private _runningBeforeGlyphModelRebuild = false;
+    private _isCommittingOpenTransaction = false;
     /** Depth of `_commitOperations` calls in progress. */
     private _commitDepth = 0;
     private _documentLoadedListeners = new Set<DocumentLoadedListener>();
@@ -1925,6 +1982,8 @@ export class PatchSyncEngine {
     /** Callback to trigger dirty marking on the font manager side */
     private _onDirty: ((entries: ChangeLogEntry[]) => void) | null = null;
     /** Callback after _syncJsonFromYDoc (undo/redo/remote) for external resync */
+    /** Set while the documents replace model data under an open edit. */
+    private _tellModelRewritten: (() => void) | null = null;
     private _onAfterSync:
         | ((options?: {
               drawingScoped?: boolean;
@@ -5834,7 +5893,8 @@ export class PatchSyncEngine {
         this._withGlyphModelRebuild(
             'checkpoint',
             this._glyphNamesForRebuildHint(documentId, undefined),
-            () => this._applyDocumentCheckpoint(documentId, state)
+            () => this._applyDocumentCheckpoint(documentId, state),
+            { onlyGlyphs: this._onlyGlyphsOf(documentId, undefined) }
         );
     }
     private _rollbackCreatedGlyphDoc(
@@ -6177,7 +6237,8 @@ export class PatchSyncEngine {
                     _remoteEntries,
                     expectedRevision,
                     resolvedOptions
-                )
+                ),
+            { onlyGlyphs: this._onlyGlyphsOf(documentId, _remoteEntries) }
         );
     }
     private _applyDocumentCatchUp(
@@ -6550,7 +6611,6 @@ export class PatchSyncEngine {
         const glyphRemovedSet = new Set<string>();
         const layoutKeysChangedSet = new Set<string>();
         const affectedGlyphNamesSet = new Set<string>();
-        const pythonRebasePathsSet = new Set<string>();
 
         let glyphOrderChanged = false;
         if (
@@ -6560,7 +6620,6 @@ export class PatchSyncEngine {
             !isDeepEqual(glyphOrderBefore, modeledAfter.glyphOrder)
         ) {
             glyphOrderChanged = true;
-            pythonRebasePathsSet.add('glyphOrder');
         }
 
         if (kind === 'glyph') {
@@ -6579,15 +6638,9 @@ export class PatchSyncEngine {
                 glyphRemovedSet.add(removedName);
                 if (beforeGlyphName) {
                     affectedGlyphNamesSet.add(beforeGlyphName);
-                    pythonRebasePathsSet.add(
-                        joinPathWithGlyphSeparator(['glyphs', beforeGlyphName])
-                    );
                 }
             } else {
                 affectedGlyphNamesSet.add(currentGlyphName);
-                pythonRebasePathsSet.add(
-                    joinPathWithGlyphSeparator(['glyphs', currentGlyphName])
-                );
                 if (firstTimeHydration) {
                     glyphAddedSet.add(currentGlyphName);
                 }
@@ -6595,42 +6648,28 @@ export class PatchSyncEngine {
                     glyphRemovedSet.add(beforeGlyphName);
                     glyphAddedSet.add(currentGlyphName);
                     affectedGlyphNamesSet.add(beforeGlyphName);
-                    pythonRebasePathsSet.add(
-                        joinPathWithGlyphSeparator(['glyphs', beforeGlyphName])
-                    );
                 }
             }
         } else if (kind === 'layout') {
             const topKey = layoutTopLevelKey(documentId);
             if (topKey) {
                 layoutKeysChangedSet.add(topKey);
-                pythonRebasePathsSet.add(topKey);
-                if (topKey === CORE_GLYPH_CATALOG_KEY) {
-                    pythonRebasePathsSet.add(CORE_CODEPOINT_INDEX_KEY);
-                }
             }
             if (glyphNamesBefore) {
                 for (const name of glyphNamesBefore) {
                     if (!modeledAfter.glyphNames.has(name)) {
                         glyphRemovedSet.add(name);
                         affectedGlyphNamesSet.add(name);
-                        pythonRebasePathsSet.add(
-                            joinPathWithGlyphSeparator(['glyphs', name])
-                        );
                     }
                 }
                 for (const name of modeledAfter.glyphNames) {
                     if (!glyphNamesBefore.has(name)) {
                         glyphAddedSet.add(name);
                         affectedGlyphNamesSet.add(name);
-                        pythonRebasePathsSet.add(
-                            joinPathWithGlyphSeparator(['glyphs', name])
-                        );
                     }
                 }
             }
         } else {
-            pythonRebasePathsSet.add('');
             if (glyphNamesBefore) {
                 for (const name of glyphNamesBefore) {
                     if (!modeledAfter.glyphNames.has(name)) {
@@ -6659,17 +6698,6 @@ export class PatchSyncEngine {
             }
         }
 
-        for (const entry of committedEntries) {
-            const path = String(entry.path || '');
-            if (path) pythonRebasePathsSet.add(path);
-        }
-
-        const pythonRebasePaths = [...pythonRebasePathsSet];
-        // (b) Unconditionally rebase any active Python execution baseline.
-        if (pythonRebasePaths.length > 0) {
-            this._rebaseActivePythonBaseline(pythonRebasePaths);
-        }
-
         const fromCollaborator =
             kind === 'glyph' &&
             !window.windowRole?.isLinkedWindow?.() &&
@@ -6686,7 +6714,6 @@ export class PatchSyncEngine {
                 layoutKeysChanged: [...layoutKeysChangedSet]
             },
             affectedGlyphNames: [...affectedGlyphNamesSet],
-            pythonRebasePaths,
             committedEntries,
             fromCollaborator
         };
@@ -7025,7 +7052,8 @@ export class PatchSyncEngine {
         this._withGlyphModelRebuild(
             'hydrate',
             this._glyphNamesForRebuildHint(documentId, undefined),
-            () => this._materializeResidentCatalogGlyph(documentId)
+            () => this._materializeResidentCatalogGlyph(documentId),
+            { onlyGlyphs: this._onlyGlyphsOf(documentId, undefined) }
         );
     }
     private _materializeResidentCatalogGlyph(documentId: string): void {
@@ -8960,6 +8988,8 @@ export class PatchSyncEngine {
      */
     applySnapshotBytes(shards: EncodedShard[]): void {
         if (!shards.length) return;
+        // The model follows later; an open edit belongs before these.
+        this._commitBeforeModelRewrite('snapshot', null)?.settled();
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();
@@ -10489,20 +10519,22 @@ export class PatchSyncEngine {
             documentId: string;
         }> = [];
         const historyRenames = this._collectGlyphRenamesFromEntries(allEntries);
+        const entriesOf = new Map<string, ChangeLogEntry[]>();
+        for (const entry of allEntries)
+            for (const documentId of !entry.path || entry.path === 'font'
+                ? [FONT_CORE_DOCUMENT_ID]
+                : this._documentIdsForHistoryEntry(entry, historyRenames)) {
+                const entries = entriesOf.get(documentId);
+                if (entries) entries.push(entry);
+                else entriesOf.set(documentId, [entry]);
+            }
         const documentIds = [
             ...new Set([...baselines, ...this._outbox.keys()])
         ];
         for (const documentId of documentIds) {
             const incrementalUpdate = this._takeOutbox(documentId);
             if (isEmptyYjsUpdate(incrementalUpdate)) continue;
-            const ownEntries = allEntries.filter((entry) => {
-                if (!entry.path || entry.path === 'font')
-                    return documentId === FONT_CORE_DOCUMENT_ID;
-                return this._documentIdsForHistoryEntry(
-                    entry,
-                    historyRenames
-                ).includes(documentId);
-            });
+            const ownEntries = entriesOf.get(documentId) ?? [];
             // An undo that removed or brought back a glyph names it in its
             // own entries even when the name index no longer points at this
             // document: those entries describe the packet.
@@ -11852,7 +11884,12 @@ export class PatchSyncEngine {
         cause: GlyphModelRebuildCause,
         glyphsHint: string[] | null,
         replace: () => T,
-        options?: { silent?: boolean; runBeforeListeners?: boolean }
+        options?: {
+            silent?: boolean;
+            runBeforeListeners?: boolean;
+            /** Nothing but these glyphs can change; unknown when null. */
+            onlyGlyphs?: readonly string[] | null;
+        }
     ): T {
         const silent = options?.silent === true;
         const outer = this._glyphModelRebuildScopes.length === 0;
@@ -11867,6 +11904,17 @@ export class PatchSyncEngine {
                 cause
             });
         }
+        const openEdit =
+            outer &&
+            !silent &&
+            (options?.runBeforeListeners !== false ||
+                cause === 'history-replay') &&
+            (glyphsHint === null || glyphsHint.length > 0)
+                ? this._commitBeforeModelRewrite(
+                      cause,
+                      options?.onlyGlyphs ?? null
+                  )
+                : null;
         const scope: GlyphModelRebuildScope = {
             cause,
             silent,
@@ -11874,14 +11922,17 @@ export class PatchSyncEngine {
             all: false
         };
         this._glyphModelRebuildScopes.push(scope);
+        if (openEdit) this._tellModelRewritten = openEdit.rewritten;
         let result: T;
         try {
             result = replace();
         } catch (error) {
+            if (openEdit) this._tellModelRewritten = null;
             this._glyphModelRebuildScopes.pop();
             // Still report what was replaced before it failed, but never
             // let a listener's error take the place of this one.
             try {
+                openEdit?.rewritten();
                 this._closeGlyphModelRebuildScope(scope);
             } catch (listenerError) {
                 console.error(
@@ -11889,10 +11940,17 @@ export class PatchSyncEngine {
                     listenerError
                 );
             }
+            openEdit?.settled();
             throw error;
         }
+        if (openEdit) this._tellModelRewritten = null;
         this._glyphModelRebuildScopes.pop();
-        this._closeGlyphModelRebuildScope(scope);
+        try {
+            openEdit?.rewritten();
+            this._closeGlyphModelRebuildScope(scope);
+        } finally {
+            openEdit?.settled();
+        }
         return result;
     }
     private _runBeforeGlyphModelRebuild(event: GlyphModelRebuildEvent): void {
@@ -12062,6 +12120,21 @@ export class PatchSyncEngine {
         return [...names];
     }
     /**
+     * The glyphs that a packet or catch-up for `documentId` can change, when
+     * it is certain that it changes nothing else; otherwise null.
+     */
+    private _onlyGlyphsOf(
+        documentId: string | undefined,
+        entries: ChangeLogEntry[] | undefined
+    ): string[] | null {
+        // The index of what depends on what isn’t in the model.
+        if (documentId === FONT_DEPS_DOCUMENT_ID) return [];
+        const glyphId = documentId ? glyphIdFromDocumentId(documentId) : null;
+        return glyphId && this._glyphNameById.has(glyphId)
+            ? this._glyphNamesForRebuildHint(documentId, entries)
+            : null;
+    }
+    /**
      * Register a callback for glyph and layout documents that become loaded
      * here (created from a complete state, a snapshot, a hydrate or a
      * residency change). It runs once the operation that created the
@@ -12139,7 +12212,10 @@ export class PatchSyncEngine {
             skipFontModelRebuild?: boolean;
         }) => void
     ): void {
-        this._onAfterSync = cb;
+        this._onAfterSync = (options) => {
+            this._tellModelRewritten?.();
+            cb(options);
+        };
     }
     /**
      * Coalesce Font.fromData / compile-context resets across a burst of
@@ -12182,28 +12258,36 @@ export class PatchSyncEngine {
     private _runAfterSyncRebuild(
         cause: GlyphModelRebuildCause,
         syncedEntries?: ChangeLogEntry[],
-        catalogMutatedGlyphs?: boolean
+        catalogMutatedGlyphs?: boolean,
+        onlyGlyphs: readonly string[] | null = null
     ): void {
         if (!this._onAfterSync) return;
-        this._withGlyphModelRebuild(cause, null, () => {
-            this._onAfterSync?.(
-                syncedEntries
-                    ? {
-                          syncedEntries,
-                          ...(catalogMutatedGlyphs
-                              ? { catalogMutatedGlyphs: true }
-                              : undefined)
-                      }
-                    : undefined
-            );
-            this._noteGlyphModelRebuilt(null);
-        });
+        this._withGlyphModelRebuild(
+            cause,
+            null,
+            () => {
+                this._onAfterSync?.(
+                    syncedEntries
+                        ? {
+                              syncedEntries,
+                              ...(catalogMutatedGlyphs
+                                  ? { catalogMutatedGlyphs: true }
+                                  : undefined)
+                          }
+                        : undefined
+                );
+                this._noteGlyphModelRebuilt(null);
+            },
+            { onlyGlyphs }
+        );
     }
     private _remoteWorkerBatchSeq = 0;
     private _remoteAfterSyncBatch: {
         pending: boolean;
         entries: ChangeLogEntry[];
         catalogMutatedGlyphs: boolean;
+        /** See `_onlyGlyphsOf`. */
+        onlyGlyphs: string[] | null;
         workerCallbacks: Array<{
             update: YjsUpdate;
             entries: ChangeLogEntry[];
@@ -12226,6 +12310,7 @@ export class PatchSyncEngine {
             pending: boolean;
             entries: ChangeLogEntry[];
             catalogMutatedGlyphs: boolean;
+            onlyGlyphs: string[] | null;
             workerCallbacks: Array<{
                 update: YjsUpdate;
                 entries: ChangeLogEntry[];
@@ -12235,6 +12320,7 @@ export class PatchSyncEngine {
             pending: false,
             entries: [],
             catalogMutatedGlyphs: false,
+            onlyGlyphs: [],
             workerCallbacks: []
         };
         this._remoteAfterSyncBatch = batch;
@@ -12293,7 +12379,12 @@ export class PatchSyncEngine {
                         true
                     );
                 } else {
-                    this._runAfterSyncRebuild('remote-update', batch.entries);
+                    this._runAfterSyncRebuild(
+                        'remote-update',
+                        batch.entries,
+                        false,
+                        batch.onlyGlyphs
+                    );
                 }
             } else {
                 this._afterSyncSkipped =
@@ -12611,6 +12702,10 @@ export class PatchSyncEngine {
         });
         this._queueOrCommitOperations(operations, label);
     }
+    /**
+     * Records what a script or a font diff changed. The model must hold the
+     * new values already; they aren’t read back from the documents.
+     */
     applySyntheticChangeSet(
         label: string,
         operations: SyntheticChangeOperation[],
@@ -12636,47 +12731,69 @@ export class PatchSyncEngine {
         this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
         if (!operations.some((operation) => operation.path.length > 0)) return;
-        const preparedOperations = operations.map((operation) => {
-            const path =
-                operation.op === 'set'
-                    ? this._stabilizeRecordedPath(operation.path)
-                    : operation.path;
-            this._assertSparseWriteClosureResident(
-                path,
-                operation.oldValue,
-                operation.newValue
-            );
-            const isObjectValue = isPlainRecord(operation.newValue);
-            const isGlyphRoot = this._isGlyphRootPath(path);
-            const isDrawingRoot =
-                path.length === 4 &&
-                path[0] === 'glyphs' &&
-                path[2] === 'layers';
-            return {
-                op: operation.op,
-                path,
-                oldValue: cloneHistoryValue(operation.oldValue),
-                newValue: cloneHistoryValue(operation.newValue),
-                editSource: operation.editSource ?? null,
-                compileChangeSource:
-                    operation.compileChangeSource ??
-                    stamped.compileChangeSource,
-                compileEditType:
-                    operation.compileEditType !== undefined
-                        ? operation.compileEditType
-                        : stamped.compileEditType,
-                visualAnchorSide: operation.visualAnchorSide ?? null,
-                workerReplayTargets: normalizeWorkerReplayTargets(
-                    operation.workerReplayTargets
-                ),
-                applyMode:
-                    isObjectValue && isGlyphRoot
-                        ? ('glyph-snapshot' as BatchApplyMode)
-                        : isObjectValue && isDrawingRoot
-                          ? ('drawing-snapshot' as BatchApplyMode)
-                          : ('default' as BatchApplyMode)
-            };
-        });
+        const preparedOperations = operations
+            .flatMap((change) => {
+                // A few values of a list are recorded as those, as other edits
+                // are: a collaborator’s undo beside them stays possible.
+                const values =
+                    change.op === 'set'
+                        ? this._splitListChange(
+                              change.path,
+                              change.oldValue,
+                              change.newValue
+                          )
+                        : null;
+                return values && values.length <= MAX_SPLIT_LIST_VALUES
+                    ? values.map(({ op, path, oldValue, newValue }) => ({
+                          ...change,
+                          op,
+                          path,
+                          oldValue,
+                          newValue
+                      }))
+                    : [change];
+            })
+            .map((operation) => {
+                const path =
+                    operation.op === 'set'
+                        ? this._stabilizeRecordedPath(operation.path)
+                        : operation.path;
+                this._assertSparseWriteClosureResident(
+                    path,
+                    operation.oldValue,
+                    operation.newValue
+                );
+                const isObjectValue = isPlainRecord(operation.newValue);
+                const isGlyphRoot = this._isGlyphRootPath(path);
+                const isDrawingRoot =
+                    path.length === 4 &&
+                    path[0] === 'glyphs' &&
+                    path[2] === 'layers';
+                return {
+                    op: operation.op,
+                    path,
+                    oldValue: cloneHistoryValue(operation.oldValue),
+                    newValue: cloneHistoryValue(operation.newValue),
+                    editSource: operation.editSource ?? null,
+                    compileChangeSource:
+                        operation.compileChangeSource ??
+                        stamped.compileChangeSource,
+                    compileEditType:
+                        operation.compileEditType !== undefined
+                            ? operation.compileEditType
+                            : stamped.compileEditType,
+                    visualAnchorSide: operation.visualAnchorSide ?? null,
+                    workerReplayTargets: normalizeWorkerReplayTargets(
+                        operation.workerReplayTargets
+                    ),
+                    applyMode:
+                        isObjectValue && isGlyphRoot
+                            ? ('glyph-snapshot' as BatchApplyMode)
+                            : isObjectValue && isDrawingRoot
+                              ? ('drawing-snapshot' as BatchApplyMode)
+                              : ('default' as BatchApplyMode)
+                };
+            });
         this._queueOrCommitOperations(
             preparedOperations,
             label,
@@ -12917,6 +13034,12 @@ export class PatchSyncEngine {
             kind: 'open',
             depth: 1,
             aborted: false,
+            participants: new Set(),
+            progress: {
+                committedItemIds: new Set(),
+                failure: null,
+                isRefused: false
+            },
             restoreModelOnAbort: false,
             restoreModelGlyphNames: new Set(),
             label,
@@ -12950,77 +13073,363 @@ export class PatchSyncEngine {
         const closing = this._tx;
         // An inner or outermost transaction aborted: discard buffered ops
         // and after-commit callbacks so partial mutations never commit.
+        if (!closing.aborted) this._fontModelDeferredKeys('flush');
         if (closing.aborted) {
-            this._resetOutermostTransactionState();
-            if (typeof window !== 'undefined') {
-                (
-                    window as Unsafe
-                ).fontManager?.currentFont?.fontModel?.clearDeferredMetricsKeyRecomputes?.();
-            }
-            if (closing.restoreModelOnAbort)
-                this._restoreFontJsonFromCommittedYDoc(closing);
+            this._closeAbortedTransaction(closing);
+            if (closing.progress.failure) throw closing.progress.failure.error;
             return null;
         }
-        // Flush deferred metrics-key recomputes while the outermost transaction
-        // is still open so any derived sidebearing/shape edits buffer into the
-        // same transaction before `_transactionFinalizer` runs (PM-326).
-        if (typeof window !== 'undefined') {
-            (
-                window as Unsafe
-            ).fontManager?.currentFont?.fontModel?.flushDeferredMetricsKeyRecomputes?.();
-        }
-        if (closing.aborted) {
-            this._resetOutermostTransactionState();
-            if (typeof window !== 'undefined') {
-                (
-                    window as Unsafe
-                ).fontManager?.currentFont?.fontModel?.consumeLastFlushedMetricsKeyTargets?.();
-            }
-            if (closing.restoreModelOnAbort)
-                this._restoreFontJsonFromCommittedYDoc(closing);
-            return null;
-        }
-        // Transition to 'committing' so `inTransaction` / `txDepth` report 0
-        // during commit while `_commitOperationsInner` still reads this
-        // transaction's metadata and intents.
-        this._tx = { ...closing, kind: 'committing' };
         let commitResult: TransactionCommitResult | null = null;
-        // A composition rebuild can carry a ccmp intent and no model
-        // edits, when the shells are already empty. That intent still
-        // has to reach the feature-generator finalizer.
         // A refused commit (a read-only font, a broken document) still
         // ends the transaction: its operations must not ride along with
         // the next one.
         try {
-            if (
-                closing.bufferedOperations.length ||
-                Object.keys(closing.intents).length
-            ) {
-                commitResult = this._commitOperations(
-                    closing.bufferedOperations,
-                    closing.label,
-                    closing.id,
-                    closing.historyItemId,
-                    closing.historyTarget,
-                    closing.promptGroupId,
-                    closing.historySummary
-                );
-            }
+            commitResult = this._commitOpenTransaction(closing);
         } catch (error) {
             this._resetOutermostTransactionState();
+            this._undoCommittedParts(closing);
             // Nothing committed, so nothing runs "after the commit": a
             // callback kept here would run after the next, unrelated one.
             throw error;
-        } finally {
-            if (typeof window !== 'undefined') {
-                (
-                    window as Unsafe
-                ).fontManager?.currentFont?.fontModel?.consumeLastFlushedMetricsKeyTargets?.();
-            }
         }
         this._resetOutermostTransactionState();
+        if (closing.progress.isRefused) this._undoCommittedParts(closing);
         for (const callback of closing.afterOutermostCommit) callback();
         return commitResult;
+    }
+    /** Sidebearings that follow others are settled at the end of an edit. */
+    private _fontModelDeferredKeys(action: 'flush' | 'clear' | 'consume') {
+        if (typeof window === 'undefined') return;
+        const model = (window as Unsafe).fontManager?.currentFont?.fontModel;
+        if (action === 'flush') model?.flushDeferredMetricsKeyRecomputes?.();
+        else if (action === 'clear')
+            model?.clearDeferredMetricsKeyRecomputes?.();
+        else model?.consumeLastFlushedMetricsKeyTargets?.();
+    }
+    /**
+     * Commit what an open transaction has. It is “committing” meanwhile, so
+     * `inTransaction` and `txDepth` report none, while the commit still reads
+     * its metadata and intents.
+     */
+    private _commitOpenTransaction(
+        open: Extract<PatchSyncTransactionState, { kind: 'open' }>
+    ): TransactionCommitResult | null {
+        this._tx = { ...open, kind: 'committing' };
+        try {
+            // A composition rebuild can carry a ccmp intent and no model
+            // edits, when the shells are already empty. That intent still
+            // has to reach the feature-generator finalizer.
+            if (
+                !open.bufferedOperations.length &&
+                !Object.keys(open.intents).length
+            )
+                return null;
+            const result = this._commitOperations(
+                open.bufferedOperations,
+                open.label,
+                open.id,
+                open.historyItemId,
+                open.historyTarget,
+                open.promptGroupId,
+                open.historySummary
+            );
+            if (result) open.progress.committedItemIds.add(open.historyItemId);
+            return result;
+        } finally {
+            this._fontModelDeferredKeys('consume');
+        }
+    }
+    private _closeAbortedTransaction(
+        closing: PatchSyncTransactionPayload
+    ): void {
+        this._resetOutermostTransactionState();
+        this._fontModelDeferredKeys('clear');
+        this._fontModelDeferredKeys('consume');
+        if (closing.restoreModelOnAbort)
+            this._restoreFontJsonFromCommittedYDoc(closing);
+        this._undoCommittedParts(closing);
+    }
+    /**
+     * A transaction that comes to nothing takes back the parts it committed:
+     * every value nobody else has changed since. The user hears of the rest.
+     */
+    private _undoCommittedParts({
+        id: transactionId,
+        participants,
+        progress: { committedItemIds }
+    }: PatchSyncTransactionPayload): void {
+        if (!committedItemIds.size) return;
+        let isAnyKept = false;
+        for (const itemId of [...committedItemIds].reverse()) {
+            committedItemIds.delete(itemId);
+            let isUndone = false;
+            let isKept = true;
+            try {
+                const item = this._takeBackable(itemId, transactionId);
+                isUndone =
+                    item.entries.length > 0 &&
+                    this._withGlyphModelRebuild(
+                        'history-replay',
+                        null,
+                        () => {
+                            this._assertLocalWriteAllowed('undo');
+                            void this._editBursts.finalizeAll();
+                            return this._replayHistoryItem(item, 'undo', {
+                                transactionId
+                            });
+                        },
+                        { runBeforeListeners: false }
+                    ) !== null;
+                isKept = !isUndone || item.isPartOnly;
+            } catch (error) {
+                console.error(
+                    'Could not take back the committed part of an edit that failed',
+                    error
+                );
+            }
+            recordCollabTrace('transaction-part-undone', [], {
+                historyItemId: itemId,
+                isUndone,
+                isKept
+            });
+            if (!isKept) continue;
+            isAnyKept = true;
+            this._announceHistoryReplayProblem({
+                kind: 'blocked',
+                reason: 'edit-partly-kept',
+                historyAction: 'undo',
+                historyItemId: itemId
+            });
+        }
+        for (const participant of participants)
+            participant.partsCommitted?.(isAnyKept);
+    }
+    /**
+     * What a transaction committed to a history item, without the entries
+     * that would revert somebody else’s later edit. Each value counts for
+     * itself. What changes the structure of a glyph goes or stays together:
+     * half of it would leave drawings that don’t interpolate.
+     */
+    private _takeBackable(
+        itemId: string,
+        transactionId: number
+    ): HistoryStackItem & { isPartOnly: boolean } {
+        const item = buildHistoryStackItems(this._changeLog).find(
+            ({ id }) => id === itemId
+        );
+        if (!item) throw new Error(`History item ${itemId} is gone`);
+        const mine = this._splitListsNearCollaborators(
+            filterHistoryItem(
+                item,
+                (entry) =>
+                    entry.transactionId === transactionId &&
+                    entry.windowId === this.windowId
+            )
+        );
+        const entries = this._eligibleHistoryEntriesForReplay(mine).filter(
+            (entry) =>
+                isReplayableHistoryEntry(entry) && entry.replayLimit !== 'lost'
+        );
+        const only = (
+            some: ChangeLogEntry[],
+            from: HistoryStackItem = mine
+        ) => {
+            const chosen = new Set(some);
+            return filterHistoryItem(from, (entry) => chosen.has(entry));
+        };
+        const canWrite = (part: HistoryStackItem): boolean => {
+            try {
+                return !!this._prepareHistoryReplay(part, 'undo', true);
+            } catch {
+                return false;
+            }
+        };
+        /** Halves only what the half before was made of: groups can be large. */
+        const freeOf = (part: HistoryStackItem): ChangeLogEntry[] => {
+            const { entries } = part;
+            if (!entries.length) return [];
+            if (this._getReplayEligibility(part, 'undo') === 'ok')
+                return entries;
+            if (entries.length === 1) return [];
+            const half = entries.length >> 1;
+            return [entries.slice(0, half), entries.slice(half)].flatMap(
+                (some) => freeOf(only(some, part))
+            );
+        };
+        // Glyphs that come, go or change their names, and stations and axes,
+        // concern the whole font.
+        const isWhole = entries.some(isWholeFontEntry);
+        const groups = new Map<string, ChangeLogEntry[]>();
+        for (const entry of entries) {
+            const [root, name] = historyPathSegments(entry.path);
+            const key = isWhole ? '' : root === 'glyphs' ? `:${name}` : root;
+            const group = groups.get(key);
+            if (group) group.push(entry);
+            else groups.set(key, [entry]);
+        }
+        const isStructure = (entry: ChangeLogEntry): boolean =>
+            isWholeFontEntry(entry) ||
+            historyEntryChangesInterpolationStructure(entry) ||
+            entryChangesDrawingSet(entry) !== null;
+        const whole = only(entries);
+        let taken = entries;
+        if (
+            this._getReplayEligibility(whole, 'undo') !== 'ok' ||
+            !canWrite(whole)
+        ) {
+            const free = [...groups.values()].map((group) => {
+                const some = freeOf(only(group, whole));
+                const isFree = new Set(some);
+                return group.some(
+                    (entry) => isStructure(entry) && !isFree.has(entry)
+                )
+                    ? some.filter((entry) => !isStructure(entry))
+                    : some;
+            });
+            // Mostly all of them can be written; each try costs as much.
+            const canAll = canWrite(only(free.flat(), whole));
+            taken = free
+                .filter((some) => canAll || canWrite(only(some, whole)))
+                .flat();
+        }
+        const kept = new Set(entries);
+        for (const entry of taken) kept.delete(entry);
+        return {
+            ...(taken.length
+                ? filterHistoryItem(mine, (entry) => !kept.has(entry))
+                : only([])),
+            isPartOnly: kept.size > 0
+        };
+    }
+    /**
+     * The user undid what an open transaction has committed: what it does
+     * from here on is another history item.
+     */
+    private _leaveUndoneHistoryItem(id: string): void {
+        if (this._tx.kind !== 'open' || this._tx.historyItemId !== id) return;
+        this._tx.historyItemId = this._createHistoryItemId();
+        this._tx.progress.committedItemIds.delete(id);
+    }
+    /**
+     * Take part in the open transaction until the returned function is
+     * called; without one, nothing happens.
+     */
+    joinOpenTransaction(participant: OpenTransactionParticipant): () => void {
+        if (this._tx.kind !== 'open') return () => {};
+        const { participants } = this._tx;
+        participants.add(participant);
+        return () => {
+            participants.delete(participant);
+        };
+    }
+    /**
+     * The documents are about to replace the model’s data, and with it what
+     * an open transaction has only there: commit that first. Whatever comes
+     * in is applied in any case. Returns what to call once it is.
+     */
+    private _commitBeforeModelRewrite(
+        cause: GlyphModelRebuildCause,
+        onlyGlyphs: readonly string[] | null
+    ): {
+        rewritten: () => void;
+        settled: () => void;
+    } | null {
+        const tx = this._tx;
+        if (
+            tx.kind !== 'open' ||
+            this._commitDepth > 0 ||
+            this._isApplyingRemote ||
+            this._isSyncing ||
+            this._isCommittingOpenTransaction
+        )
+            return null;
+        const participants = [...tx.participants];
+        const tell = (
+            step: 'beforeModelRewrite' | 'afterModelRewrite' | 'modelSettled'
+        ) => {
+            for (const participant of participants) {
+                if (!tx.participants.has(participant)) continue;
+                try {
+                    participant[step]?.();
+                } catch (error) {
+                    console.error(
+                        `An open edit failed at “${step}” while the documents changed`,
+                        error
+                    );
+                }
+            }
+        };
+        this._isCommittingOpenTransaction = true;
+        let isHeld = false;
+        try {
+            if (!tx.aborted) {
+                this._runWithApplyKind(ApplyKind.Local, () => {
+                    for (const participant of participants)
+                        participant.recordPending?.();
+                    this._fontModelDeferredKeys('flush');
+                    const operationCount = tx.bufferedOperations.length;
+                    isHeld =
+                        operationCount > 0 &&
+                        this._isApartFromOpenEdit(tx, onlyGlyphs);
+                    if (isHeld || !this._commitOpenTransaction(tx)) return;
+                    if (!tx.progress.isRefused)
+                        for (const participant of participants)
+                            participant.partsCommitted?.(true);
+                    recordCollabTrace('transaction-part-committed', [], {
+                        cause,
+                        historyItemId: tx.historyItemId,
+                        operationCount
+                    });
+                });
+            }
+        } catch (error) {
+            // What came in still applies; the edit fails when it ends.
+            tx.progress.failure ??= { error };
+        } finally {
+            if (!isHeld) {
+                tx.bufferedOperations = [];
+                tx.intents = {};
+            }
+            if (tx.progress.failure || tx.progress.isRefused) {
+                tx.aborted = true;
+                tx.restoreModelOnAbort = true;
+            }
+            this._tx = tx;
+            this._isCommittingOpenTransaction = false;
+        }
+        tell('beforeModelRewrite');
+        return {
+            rewritten: () => tell('afterModelRewrite'),
+            settled: () => tell('modelSettled')
+        };
+    }
+    /**
+     * True when a change to `onlyGlyphs` can’t touch what an open edit has
+     * recorded: that stays uncommitted then, as every commit is a write to
+     * the room. A change to a glyph can reach those that use it.
+     */
+    private _isApartFromOpenEdit(
+        {
+            bufferedOperations,
+            intents
+        }: Pick<PatchSyncTransactionPayload, 'bufferedOperations' | 'intents'>,
+        onlyGlyphs: readonly string[] | null
+    ): boolean {
+        const model = window.fontManager?.currentFont?.fontModel;
+        if (!onlyGlyphs || !model || Object.keys(intents).length) return false;
+        const isInDrawings = bufferedOperations.every(
+            ({ path }) =>
+                path[0] === 'glyphs' && path[2] === 'layers' && path.length > 3
+        );
+        if (!isInDrawings) return false;
+        const reached = new Set([
+            ...onlyGlyphs,
+            ...model.collectComponentDependentGlyphs(onlyGlyphs),
+            ...model.collectMetricsKeyDependentGlyphs(onlyGlyphs)
+        ]);
+        return !bufferedOperations.some(({ path }) =>
+            reached.has(String(path[1]))
+        );
     }
     /**
      * Abort the current batch transaction without committing buffered ops.
@@ -13047,15 +13456,7 @@ export class PatchSyncEngine {
             this._tx.depth -= 1;
             return;
         }
-        const closing = this._tx;
-        this._resetOutermostTransactionState();
-        if (typeof window !== 'undefined') {
-            (
-                window as Unsafe
-            ).fontManager?.currentFont?.fontModel?.clearDeferredMetricsKeyRecomputes?.();
-        }
-        if (closing.restoreModelOnAbort)
-            this._restoreFontJsonFromCommittedYDoc(closing);
+        this._closeAbortedTransaction(this._tx);
     }
     /** Re-project committed Y.Doc state for `glyphNames` (and their resident dependents) back into the live model (CT-85, CT-88, CT-97). */
     restoreGlyphsFromYDoc(glyphNames: Iterable<string>): void {
@@ -14817,7 +15218,8 @@ export class PatchSyncEngine {
         glyphName: string | undefined,
         drawingId: string | null | undefined,
         historyTargetKey: string | null | undefined,
-        surface: HistoryUndoSurface | null | undefined
+        surface: HistoryUndoSurface | null | undefined,
+        itemId?: string
     ): UndoRedoResult | null {
         // The editor commits what it holds before it asks for an undo; a
         // commit made here, after the replay wrote, would undo the undo.
@@ -14830,7 +15232,8 @@ export class PatchSyncEngine {
                     glyphName,
                     drawingId,
                     historyTargetKey,
-                    surface
+                    surface,
+                    itemId
                 ),
             { runBeforeListeners: false }
         );
@@ -14840,21 +15243,28 @@ export class PatchSyncEngine {
         glyphName: string | undefined,
         drawingId: string | null | undefined,
         historyTargetKey: string | null | undefined,
-        surface: HistoryUndoSurface | null | undefined
+        surface: HistoryUndoSurface | null | undefined,
+        itemId?: string
     ): UndoRedoResult | null {
         // Refused before the history moves: nothing is undone or redone.
         this._assertLocalWriteAllowed(historyAction);
         // A tick after undo must start a new history item, not extend the
         // one just undone; the held cloud send also goes out first.
         void this._editBursts.finalizeAll();
-        const historyItem = this._resolveUndoHistoryItem(
-            glyphName,
-            drawingId,
-            historyAction,
-            historyTargetKey,
-            surface
-        );
-        if (!historyItem) return null;
+        const wholeItem = itemId
+            ? buildHistoryStackItems(this._changeLog).find(
+                  ({ id, isActive }) =>
+                      id === itemId && isActive === (historyAction === 'undo')
+              )
+            : this._resolveUndoHistoryItem(
+                  glyphName,
+                  drawingId,
+                  historyAction,
+                  historyTargetKey,
+                  surface
+              );
+        if (!wholeItem) return null;
+        const historyItem = this._splitListsNearCollaborators(wholeItem);
         const eligibility = this._getReplayEligibility(
             historyItem,
             historyAction
@@ -14883,6 +15293,28 @@ export class PatchSyncEngine {
             );
             return null;
         }
+        return this._replayHistoryItem(historyItem, historyAction, {
+            glyphName,
+            drawingId
+        });
+    }
+    /**
+     * Undo or redo an item that may be. With a transaction’s id, `item` is
+     * what is taken back of that transaction (see `takeTransactionBack`).
+     */
+    private _replayHistoryItem(
+        historyItem: HistoryStackItem,
+        historyAction: 'undo' | 'redo',
+        {
+            glyphName,
+            drawingId,
+            transactionId = null
+        }: {
+            glyphName?: string;
+            drawingId?: string | null;
+            transactionId?: number | null;
+        }
+    ): UndoRedoResult | null {
         // Every document the replay writes is resolved and checked before
         // the history moves or anything is written; a refusal leaves both
         // as they are. Suspend eviction across preparation and replay so
@@ -14916,7 +15348,8 @@ export class PatchSyncEngine {
                     historyItem.id,
                     timestamp,
                     this.windowId,
-                    this._getWindowRoleLabel()
+                    this._getWindowRoleLabel(),
+                    transactionId
                 );
                 if (!metadataEntries?.length && !target.glyphName) return null;
                 const workerReplayTargets = normalizeWorkerReplayTargets([
@@ -14937,6 +15370,7 @@ export class PatchSyncEngine {
                     historyItemId: undefined,
                     historyAction,
                     targetHistoryItemId: historyItem.id,
+                    transactionId,
                     transactionLabel:
                         historyAction === 'undo' ? 'Undo' : 'Redo',
                     undoScope: scope,
@@ -15114,6 +15548,7 @@ export class PatchSyncEngine {
                     );
                 }
                 this._flushDestroyedGlyphDocs();
+                this._leaveUndoneHistoryItem(historyItem.id);
                 return {
                     scope,
                     glyphName: target.glyphName,
@@ -15386,6 +15821,93 @@ export class PatchSyncEngine {
             else groups.set(key, { path: target, part, entries: [entry] });
         }
         return [...groups.values()];
+    }
+    /**
+     * An edit that changed much of a drawing’s shapes, anchors or guides is
+     * recorded as the whole list. Where a collaborator edited the same
+     * drawing, undo and redo take such an entry as the values that differ in
+     * it, so they neither write nor stop at what the collaborator changed
+     * beside them. An entry that can’t be replayed stays: it is the refusal.
+     */
+    private _splitListsNearCollaborators(
+        item: HistoryStackItem
+    ): HistoryStackItem {
+        const whole = new Set(
+            this._historyGroupsNearCollaborators(item.entries)
+                .filter(({ part }) => part !== null)
+                .flatMap(({ entries }) => entries)
+                .filter(({ op, replayLimit }) => op === 'set' && !replayLimit)
+        );
+        if (!whole.size) return item;
+        return withHistoryEntries(item, (entry) =>
+            whole.has(entry) ? this._splitListEntry(entry) : [entry]
+        );
+    }
+    private _splitListEntry(entry: ChangeLogEntry): ChangeLogEntry[] {
+        const [was, is] = (['undo', 'redo'] as const).map((direction) =>
+            this._getHistoryReplayValue(entry, direction)
+        );
+        const path = this._parseEntryPath(entry.path);
+        return (
+            this._splitListChange(path, was, is)?.map(
+                ({ op, path: at, oldValue, newValue }) => ({
+                    ...entry,
+                    op,
+                    path: joinPathWithGlyphSeparator(at),
+                    itemIds: itemIdsIn(was, at.slice(5)),
+                    oldValue,
+                    newValue,
+                    replayOldValue: oldValue,
+                    replayNewValue: newValue
+                })
+            ) ?? [entry]
+        );
+    }
+    /**
+     * The values that differ between two states of a drawing’s shapes,
+     * anchors or guides, as other edits record them; null when `path` is
+     * something else.
+     */
+    private _splitListChange(
+        path: EntryPath,
+        was: unknown,
+        is: unknown
+    ): TransactionBufferedOperation[] | null {
+        if (
+            path.length !== 5 ||
+            path[0] !== 'glyphs' ||
+            path[2] !== 'layers' ||
+            !['shapes', 'anchors', 'guides'].includes(String(path[4])) ||
+            !Array.isArray(was) ||
+            !Array.isArray(is)
+        )
+            return null;
+        const moved = new Set<string>();
+        return this._buildGranularValueSyncOperations(
+            path,
+            was,
+            is,
+            {}
+        ).flatMap((operation) => {
+            const at = operation.path.slice(5);
+            const [, nodeId] = itemIdsIn(was, at);
+            if (!nodeId || (at[3] !== 'x' && at[3] !== 'y')) return [operation];
+            // A node’s position is one value.
+            if (moved.has(nodeId)) return [];
+            moved.add(nodeId);
+            const [oldValue, newValue] = [was, is].map((shapes) => {
+                const { x, y } = shapes[Number(at[0])].nodes[Number(at[2])];
+                return `${x} ${y}`;
+            });
+            return [
+                {
+                    ...operation,
+                    path: [...path.slice(0, 4), 'nodePositionsById', nodeId],
+                    oldValue,
+                    newValue
+                }
+            ];
+        });
     }
     private _comparedEntries(entries: ChangeLogEntry[]): ComparedEntry[] {
         return entries.map((entry) => ({
@@ -15773,6 +16295,12 @@ export class PatchSyncEngine {
         // update still applies.
         if (options?.fromLinkedWindow)
             this._assertLocalWriteAllowed('edit in another window');
+        const onlyGlyphs = this._onlyGlyphsOf(documentId, remoteEntries);
+        const batch = this._remoteAfterSyncBatch;
+        if (batch?.onlyGlyphs) {
+            if (onlyGlyphs) batch.onlyGlyphs.push(...onlyGlyphs);
+            else batch.onlyGlyphs = null;
+        }
         const changed = this._withGlyphModelRebuild(
             'remote-update',
             this._glyphNamesForRebuildHint(documentId, remoteEntries),
@@ -15783,7 +16311,8 @@ export class PatchSyncEngine {
                     remoteCollaborationMessages,
                     documentId,
                     options
-                )
+                ),
+            { onlyGlyphs }
         );
         this._flushStrandedOutboxes();
         return changed;
@@ -16226,9 +16755,6 @@ export class PatchSyncEngine {
                     options
                 );
             }
-            this._rebaseActivePythonBaseline(
-                effectiveRemoteEntries.map((entry) => String(entry.path || ''))
-            );
             // CW-100: Compute replay snapshots BEFORE firing `_yjsWorkerCallback`
             // so main-thread snapshot serialization never overlaps with compile-worker
             // allocations in shared `__wasmMemory`.
@@ -16244,6 +16770,7 @@ export class PatchSyncEngine {
                 (filledEntries && settleRelayedEdit?.(filledEntries)) ??
                 filledEntries;
             settleRelayedReplay?.();
+            this._tellModelRewritten?.();
             if (this._yjsWorkerCallback) {
                 if (this._remoteAfterSyncBatch) {
                     for (let i = 0; i < parts.length; i += 1) {
@@ -16953,54 +17480,6 @@ export class PatchSyncEngine {
                 delete fontRecord[key];
             }
         }
-        const rebasedKeys = [...projected.presentKeys].filter(
-            (key) => key !== 'glyphs' && key !== 'glyphOrder'
-        );
-        if (rebasedKeys.length > 0) {
-            this._rebaseActivePythonBaseline(rebasedKeys);
-        }
-    }
-    private _rebaseActivePythonBaseline(paths: string[]): void {
-        if (!paths.length) return;
-        const pythonBaseline = window.pythonExecutionHistoryContext;
-        const docView = this._docView();
-        if (
-            !pythonBaseline ||
-            !docView ||
-            (pythonBaseline.bridge && pythonBaseline.bridge !== this)
-        ) {
-            return;
-        }
-        if (pythonBaseline.beforeFontDataJson) {
-            pythonBaseline.beforeFontDataJson = rebasePythonExecutionBaseline(
-                pythonBaseline.beforeFontDataJson,
-                docView,
-                paths
-            );
-        }
-        if (pythonBaseline.beforeRustDocHandle != null) {
-            const beforeRoot = createRustDocRootView(
-                pythonBaseline.beforeRustDocHandle
-            );
-            if (!beforeRoot) return;
-            const mode = rebasePythonExecutionBaselineInPlace(
-                beforeRoot,
-                docView,
-                paths
-            );
-            if (mode === 'replace-all') {
-                const liveHandle = getRustDocHandle(docView);
-                if (liveHandle !== null) {
-                    closeRustDoc(pythonBaseline.beforeRustDocHandle);
-                    pythonBaseline.beforeRustDocHandle =
-                        copyRustDoc(liveHandle);
-                    pythonBaseline.beforeRustDocRevision =
-                        getRustDocRevision(liveHandle);
-                    pythonBaseline.beforeRustDocMetaRevision =
-                        getRustDocMetaRevision(liveHandle);
-                }
-            }
-        }
     }
     private _rehydrateEntireFontJsonFromYDoc(options?: {
         mergeExistingGlyphs?: boolean;
@@ -17022,7 +17501,6 @@ export class PatchSyncEngine {
                 preserveDormantExisting
             });
         }
-        this._rebaseActivePythonBaseline(['']);
     }
     private _collectRemoteFingerprintTargets(
         glyphNames: Set<string>,
@@ -20132,6 +20610,7 @@ export class PatchSyncEngine {
      * shows it. Read the model back from the documents and tell the plugin.
      */
     private _rejectLocalCollabSubmit(decision: CollabSubmitDecision): void {
+        if (this._tx.kind === 'committing') this._tx.progress.isRefused = true;
         this._withGlyphModelRebuild('submit-refused', null, () =>
             this._rehydrateEntireFontJsonFromYDoc({
                 preserveDormantExisting: true
@@ -21105,8 +21584,10 @@ export class PatchSyncEngine {
     }
     /**
      * Whether the live document already holds the value a width, anchor or
-     * kerning edit records. Node positions are recorded only by the model,
-     * after it wrote them, and revisions and font-deps are not in the document.
+     * kerning edit records. Node positions are taken to be there: whoever
+     * records one has written it to the model first, as
+     * `applySyntheticChangeSet` asks. Revisions and font-deps are not in the
+     * document.
      */
     private _docHoldsLeafEdit(op: TransactionBufferedOperation): boolean {
         const path = op.path;
@@ -21343,11 +21824,16 @@ export class PatchSyncEngine {
         }
         return collapsed;
     }
-    private _collectRemovedNodeIds(
+    /** As `nodeKey` gives them: drawings of a glyph can share node ids. */
+    private _collectRemovedNodes(
         operations: TransactionBufferedOperation[]
     ): Set<string> {
         const removed = new Set<string>();
-        const collectFromShapes = (oldShapes: unknown, newShapes: unknown) => {
+        const collectFromShapes = (
+            path: EntryPath,
+            oldShapes: unknown,
+            newShapes: unknown
+        ) => {
             if (!Array.isArray(oldShapes) || !Array.isArray(newShapes)) return;
             const nextIds = new Set<string>();
             for (const shape of newShapes) {
@@ -21361,7 +21847,8 @@ export class PatchSyncEngine {
                 const nodes = (shape as { nodes?: { id?: string }[] })?.nodes;
                 if (!Array.isArray(nodes)) continue;
                 for (const node of nodes) {
-                    if (node?.id && !nextIds.has(node.id)) removed.add(node.id);
+                    if (node?.id && !nextIds.has(node.id))
+                        removed.add(nodeKey(path, node.id));
                 }
             }
         };
@@ -21371,27 +21858,27 @@ export class PatchSyncEngine {
             );
             if (path[path.length - 1] === 'nodes') {
                 collectFromShapes(
+                    path,
                     [{ nodes: operation.oldValue }],
                     [{ nodes: operation.newValue }]
                 );
             } else if (path[path.length - 1] === 'shapes')
-                collectFromShapes(operation.oldValue, operation.newValue);
+                collectFromShapes(path, operation.oldValue, operation.newValue);
         }
         return removed;
     }
     private _dropObsoletePositionWrites(
         operations: TransactionBufferedOperation[]
     ): TransactionBufferedOperation[] {
-        const removedNodeIds = this._collectRemovedNodeIds(operations);
-        if (!removedNodeIds.size) return operations;
+        const removed = this._collectRemovedNodes(operations);
+        if (!removed.size) return operations;
         return operations.filter((operation) => {
             const path = this._toYDocPath(
                 operation.applyPath ?? operation.path
             );
             const positionIndex = path.indexOf('nodePositionsById');
             if (positionIndex < 0) return true;
-            const nodeId = path[positionIndex + 1];
-            return !removedNodeIds.has(String(nodeId));
+            return !removed.has(nodeKey(path, String(path[positionIndex + 1])));
         });
     }
     /**
@@ -22523,7 +23010,8 @@ export class PatchSyncEngine {
      */
     private _prepareHistoryReplay(
         item: HistoryStackItem,
-        direction: 'undo' | 'redo'
+        direction: 'undo' | 'redo',
+        isTrial = false
     ): PreparedHistoryReplay | null {
         const resettleDerivedDrawings =
             shouldResettleDerivedDrawingsOnHistoryReplay(
@@ -22621,6 +23109,7 @@ export class PatchSyncEngine {
         }
         const missing = [...missingSet];
         if (missing.length) {
+            if (isTrial) return null;
             console.warn(
                 `Skipping ${direction}: history item ${item.id} writes ${missing.join(', ')}, which this window does not hold`
             );
@@ -22644,6 +23133,7 @@ export class PatchSyncEngine {
             this._assertHistoryReplayValue(entry, direction);
         const paths = this._locateHistoryEntries(buckets, direction);
         if (!paths) {
+            if (isTrial) return null;
             console.warn(
                 `Skipping ${direction}: what history item ${item.id} changed is gone or was changed since`
             );
@@ -22677,10 +23167,6 @@ export class PatchSyncEngine {
         const paths = new Map<ChangeLogEntry, EntryPath>();
         for (const [documentId, entries] of buckets) {
             let passingNodes: Set<string> | null = null;
-            const isSpare = (nodeId: string): boolean => {
-                passingNodes ??= this._nodesAddedOrRemoved(entries);
-                return passingNodes.has(nodeId);
-            };
             for (const entry of entries) {
                 const path = this._toYDocPath(this._parseEntryPath(entry.path));
                 const value = this._getHistoryReplayValue(entry, direction);
@@ -22700,7 +23186,10 @@ export class PatchSyncEngine {
                     ids,
                     write,
                     value,
-                    isSpare
+                    (nodeId) => {
+                        passingNodes ??= this._nodesAddedOrRemoved(entries);
+                        return passingNodes.has(nodeKey(path, nodeId));
+                    }
                 );
                 if (
                     !found ||
@@ -22727,8 +23216,8 @@ export class PatchSyncEngine {
             newValue: operation.oldValue
         }));
         return new Set([
-            ...this._collectRemovedNodeIds(operations),
-            ...this._collectRemovedNodeIds(turned)
+            ...this._collectRemovedNodes(operations),
+            ...this._collectRemovedNodes(turned)
         ]);
     }
     /**
@@ -24297,12 +24786,61 @@ export class PatchSyncEngine {
         );
         return { structurallyChangedGlyphs, drawingSetChangedGlyphs };
     }
+    /**
+     * An open edit commits in parts, and somebody else can edit between two
+     * of them: each entry is judged by what came after it, not after the
+     * last one of its item.
+     */
     private _historyItemOverlapsLaterCollaboratorEdit(
         item: HistoryStackItem
     ): boolean {
+        const eligible = new Set(this._eligibleHistoryEntriesForReplay(item));
+        const entries = item.entries
+            .flatMap((entry, index) =>
+                eligible.has(entry)
+                    ? [{ entry, seq: lastWrittenSeq(item, index) }]
+                    : []
+            )
+            .sort((a, b) => a.seq - b.seq);
+        const first = entries[0]?.seq ?? item.transitionSeq;
+        // Mostly nothing came in at all, or nothing near it.
+        if (!this._overlapsCollaboratorEditAfter(first, item, [...eligible]))
+            return false;
+        const touchSeqs = new Set<number>();
+        for (const list of [
+            this._collaboratorTouches,
+            this._collaboratorDrawingSetTouches
+        ])
+            for (const { seq } of list) if (seq > first) touchSeqs.add(seq);
+        const later = [...touchSeqs].sort((a, b) => a - b);
+        const parts: { seq: number; entries: ChangeLogEntry[] }[] = [];
+        let passed = 0;
+        for (const { entry, seq } of entries) {
+            const before = passed;
+            while (passed < later.length && later[passed] <= seq) passed += 1;
+            if (!parts.length || passed > before)
+                parts.push({ seq, entries: [entry] });
+            else parts[parts.length - 1].entries.push(entry);
+        }
+        return (
+            parts.length < 2 ||
+            parts.some((part) =>
+                this._overlapsCollaboratorEditAfter(
+                    part.seq,
+                    item,
+                    part.entries
+                )
+            )
+        );
+    }
+    private _overlapsCollaboratorEditAfter(
+        seq: number,
+        item: HistoryStackItem,
+        eligibleEntries: ChangeLogEntry[]
+    ): boolean {
         if (
             this._droppedCollaboratorTouchMaxSeq !== null &&
-            this._droppedCollaboratorTouchMaxSeq > item.transitionSeq
+            this._droppedCollaboratorTouchMaxSeq > seq
         )
             return true;
         if (
@@ -24328,13 +24866,12 @@ export class PatchSyncEngine {
             );
             return true;
         }
-        const eligibleEntries = this._eligibleHistoryEntriesForReplay(item);
         const matchesPath = createHistoryPathOverlapMatcher(
             eligibleEntries.flatMap(conflictPathsByIdsForEntry)
         );
         for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
             const touch = this._collaboratorTouches[i];
-            if (touch.seq <= item.transitionSeq) break;
+            if (touch.seq <= seq) break;
             const touchSegs = (touch.segments ??= historyPathSegments(
                 touch.path
             ));
@@ -24355,7 +24892,7 @@ export class PatchSyncEngine {
                 i -= 1
             ) {
                 const touch = this._collaboratorDrawingSetTouches[i];
-                if (touch.seq <= item.transitionSeq) break;
+                if (touch.seq <= seq) break;
                 if (structurallyChangedGlyphs.has(touch.glyphName)) return true;
             }
         }
@@ -24369,7 +24906,7 @@ export class PatchSyncEngine {
         if (drawingSetChangedGlyphs.size > 0) {
             for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
                 const touch = this._collaboratorTouches[i];
-                if (touch.seq <= item.transitionSeq) break;
+                if (touch.seq <= seq) break;
                 const segs = (touch.segments ??= historyPathSegments(
                     touch.path
                 ));

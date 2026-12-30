@@ -23,6 +23,14 @@ class PyO3Backend:
     def identity(self) -> int:
         return self._handle
 
+    # Nothing but the script changes the font.
+    item_epoch = 0
+
+    def follow_item(
+        self, glyph_name: str | None, owner_id: str | None, path: list[str | int], epoch: int
+    ) -> tuple[str | None, list[str | int]]:
+        return glyph_name, path
+
     @property
     def handle(self) -> int:
         return self._handle

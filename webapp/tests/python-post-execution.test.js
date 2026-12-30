@@ -267,7 +267,9 @@ describe('Python post-execution synthetic commit alignment', () => {
         expect(emittedUpdates[0].entries).toEqual([
             expect.objectContaining({
                 op: 'set',
-                path: 'glyphs.a:layers.default:shapes',
+                path: 'glyphs.a:layers.default:shapes.0.nodes.0.y',
+                oldValue: 0,
+                newValue: 100,
                 workerReplayTargets: [{ glyphName: 'a', layerId: 'default' }]
             })
         ]);

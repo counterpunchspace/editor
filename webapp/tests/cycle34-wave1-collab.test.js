@@ -100,8 +100,9 @@ describe('Cycle 34 Wave 1 — Collab, Perf & Mem TS fixes', () => {
             });
         });
         expect(rebuildSpy).toHaveBeenCalledTimes(1);
-        expect(rebuildSpy).toHaveBeenCalledWith('remote-update', [
-            { path: 'glyphs.a:layers.L1' }
+        expect(rebuildSpy.mock.calls[0].slice(0, 2)).toEqual([
+            'remote-update',
+            [{ path: 'glyphs.a:layers.L1' }]
         ]);
         engine.destroy();
     });

@@ -99,6 +99,7 @@ function use(win) {
     window.patchSyncEngine = win.engine;
     window.changeBridge = win.engine;
     window.currentFontModel = win.model;
+    if (win.fontManager) window.fontManager = win.fontManager;
 }
 
 /** Opens a window on `state` (a document set), or on the font itself. */

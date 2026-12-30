@@ -135,6 +135,8 @@ describe('Mega-Round 27 sync / bridge / model audit fixes', () => {
         const makeItem = (path) => ({
             id: `local-${path}`,
             transitionSeq: 0,
+            entrySeqs: [0],
+            replays: new Map(),
             createdSeq: 0,
             isActive: true,
             replayable: true,
@@ -199,6 +201,8 @@ describe('Mega-Round 27 sync / bridge / model audit fixes', () => {
         const item = {
             id: 'local-1',
             transitionSeq: 0,
+            entrySeqs: [0],
+            replays: new Map(),
             createdSeq: 0,
             isActive: true,
             replayable: true,

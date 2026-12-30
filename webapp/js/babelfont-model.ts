@@ -31,6 +31,7 @@ import {
     createRustDocArrayProxyAtPath,
     createRustDocRootView,
     getRustDocBackend,
+    getRustDocBirth,
     getRustDocHandle,
     getRustDocPath,
     getRustDocRevision,
@@ -104,6 +105,7 @@ import {
     type RustSkillKerningGroupHint,
     type RustStationKerningPatch
 } from './rust-doc-store';
+import { followNamedItem, followPath, itemMoves } from './held-items';
 import type { Babelfont } from './babelfont';
 import type { RustBatchMetadata, RustBatchResult } from './font-manager';
 import {
@@ -3170,7 +3172,11 @@ abstract class ArrayElementBase<
     TParent = Unsafe
 > extends ModelBase<TData, TParent> {
     protected _parent: TData[];
-    protected _index: number;
+    private _place: number;
+    private _placeEpoch = itemMoves.epoch;
+    /** Where the list was at `_placeEpoch`, once it was looked up. */
+    private _listPath: (string | number)[] | null = null;
+    private readonly _bornEpoch = itemMoves.epoch;
     constructor(
         parent: TData[],
         index: number,
@@ -3178,7 +3184,36 @@ abstract class ArrayElementBase<
     ) {
         super(parentObject);
         this._parent = parent;
-        this._index = index;
+        this._place = index;
+    }
+    /** Its place in the list; it goes where its item went (held-items.ts). */
+    protected get _index(): number {
+        if (this._placeEpoch !== itemMoves.epoch) this._followItem();
+        return this._place;
+    }
+    protected _placeAt(index: number): void {
+        this._place = index;
+        if (this._placeEpoch === itemMoves.epoch) return;
+        this._placeEpoch = itemMoves.epoch;
+        this._listPath = null;
+    }
+    private _followItem(): void {
+        const handle = getRustDocHandle(this._parent);
+        const birth = getRustDocBirth(this._parent);
+        if (handle === null || !birth) {
+            this._placeEpoch = itemMoves.epoch;
+            return;
+        }
+        const list =
+            this._listPath ??
+            followPath(handle, birth.path, birth.epoch, this._placeEpoch);
+        const path = followPath(
+            handle,
+            [...list, this._place],
+            this._placeEpoch
+        );
+        this._placeAt(Number(path[path.length - 1]));
+        this._listPath = path.slice(0, -1);
     }
     /**
      * Get current data (handles index changes)
@@ -3193,8 +3228,18 @@ abstract class ArrayElementBase<
     isBoundToArray(array: TData[]): boolean {
         if (this._parent === array) return true;
         const h1 = getRustDocHandle(this._parent);
-        const h2 = getRustDocHandle(array);
-        return h1 !== null && h1 === h2;
+        return h1 !== null && h1 === getRustDocHandle(array);
+    }
+    /**
+     * True when this element, kept in a cache at the place it was made for,
+     * is still at that place in `array`.
+     */
+    isInPlaceIn(array: TData[]): boolean {
+        return (
+            (this._bornEpoch === itemMoves.epoch ||
+                getRustDocHandle(this._parent) === null) &&
+            this.isBoundToArray(array)
+        );
     }
     /**
      * Update underlying data reference and mark font as dirty
@@ -4120,9 +4165,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                         !pathSelf._nodeWrappers ||
                         pathSelf._nodeWrappers.length !== nodeArray.length ||
                         (pathSelf._nodeWrappers.length > 0 &&
-                            !pathSelf._nodeWrappers[0].isBoundToArray(
-                                nodeArray
-                            ))
+                            !pathSelf._nodeWrappers[0].isInPlaceIn(nodeArray))
                     ) {
                         pathSelf._nodeWrappers = nodeArray.map(
                             (_: Babelfont.Node, i: number) =>
@@ -4223,7 +4266,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             !this._nodeWrappers ||
             this._nodeWrappers.length !== nodeArray.length ||
             (this._nodeWrappers.length > 0 &&
-                !this._nodeWrappers[0].isBoundToArray(nodeArray))
+                !this._nodeWrappers[0].isInPlaceIn(nodeArray))
         ) {
             this._nodeWrappers = nodeArray.map(
                 (_: Babelfont.Node, i: number) => new Node(nodeArray, i, this)
@@ -6393,7 +6436,7 @@ function getGuidesForOwner(
     if (
         !wrappers ||
         wrappers.length !== rawGuides.length ||
-        (wrappers.length > 0 && !wrappers[0].isBoundToArray(rawGuides))
+        (wrappers.length > 0 && !wrappers[0].isInPlaceIn(rawGuides))
     ) {
         wrappers = rawGuides.map(
             (_: Unsafe, i: number) => new Guide(rawGuides, i, owner)
@@ -8462,7 +8505,7 @@ export class Drawing extends ArrayElementBase {
             !this._shapeWrappers ||
             this._shapeWrappers.length !== shapes.length ||
             (this._shapeWrappers.length > 0 &&
-                !this._shapeWrappers[0].isBoundToArray(shapes))
+                !this._shapeWrappers[0].isInPlaceIn(shapes))
         ) {
             this._shapeWrappers = shapes.map(
                 (_: Unsafe, i: number) => new Shape(shapes, i, this)
@@ -8547,7 +8590,7 @@ export class Drawing extends ArrayElementBase {
             !this._anchorWrappers ||
             this._anchorWrappers.length !== this.data.anchors.length ||
             (this._anchorWrappers.length > 0 &&
-                !this._anchorWrappers[0].isBoundToArray(this.data.anchors))
+                !this._anchorWrappers[0].isInPlaceIn(this.data.anchors))
         ) {
             this._anchorWrappers = this.data.anchors.map(
                 (_: Unsafe, i: number) => new Anchor(this.data.anchors, i, this)
@@ -8719,7 +8762,7 @@ export class Drawing extends ArrayElementBase {
         }
         const background = glyph.addBackgroundDrawing(owner);
         this._parent = background._parent;
-        this._index = background._index;
+        this._placeAt(background._index);
         this._parentObject = glyph;
         this._virtualBackgroundOwner = null;
     }
@@ -12498,6 +12541,7 @@ export class Font extends ModelBase {
     private _docHandle: number;
     private _docToken: object | null = null;
     private _glyphWrappersHandle: number | null = null;
+    private _glyphWrappersEpoch = itemMoves.epoch;
     constructor(data: Babelfont.Font | number) {
         super(null);
         if (typeof data === 'number') this._docHandle = data;
@@ -12521,6 +12565,23 @@ export class Font extends ModelBase {
      */
     get docHandle(): number {
         return this._docHandle;
+    }
+    /** For the Python model, whose objects follow their items as ours do. */
+    get _itemMoves(): typeof itemMoves {
+        return itemMoves;
+    }
+    _followItem(
+        glyphName: string | null,
+        ownerId: string | null,
+        path: string,
+        epoch: number
+    ): string {
+        const item = {
+            glyphName,
+            ownerId,
+            path: JSON.parse(path) as (string | number)[]
+        };
+        return JSON.stringify(followNamedItem(this._docHandle, item, epoch));
     }
     _noteGlyphDrawingWrappersHydrated(glyph: Glyph): void {
         this._hydratedDrawingWrapperGlyphs.delete(glyph);
@@ -12569,7 +12630,7 @@ export class Font extends ModelBase {
             !this._axisWrappers ||
             this._axisWrappers.length !== this._doc().axes.length ||
             !this._axisWrappers.every((wrapper) =>
-                wrapper.isBoundToArray(this._doc().axes!)
+                wrapper.isInPlaceIn(this._doc().axes!)
             )
         ) {
             this._axisWrappers = this._doc().axes.map(
@@ -12592,7 +12653,7 @@ export class Font extends ModelBase {
             !this._instanceWrappers ||
             this._instanceWrappers.length !== this._doc().instances.length ||
             !this._instanceWrappers.every((wrapper) =>
-                wrapper.isBoundToArray(this._doc().instances!)
+                wrapper.isInPlaceIn(this._doc().instances!)
             )
         ) {
             this._instanceWrappers = this._doc().instances.map(
@@ -12617,7 +12678,7 @@ export class Font extends ModelBase {
             !this._stationWrappers ||
             this._stationWrappers.length !== masters.length ||
             (this._stationWrappers.length > 0 &&
-                !this._stationWrappers[0].isBoundToArray(masters))
+                !this._stationWrappers[0].isInPlaceIn(masters))
         ) {
             this._stationWrappers = masters.map(
                 (_: Unsafe, i: number) => new Station(masters, i, this)
@@ -12654,7 +12715,8 @@ export class Font extends ModelBase {
         if (
             this._glyphWrappers &&
             this._glyphWrappers.length === glyphCount &&
-            this._glyphWrappersHandle === this._docHandle
+            this._glyphWrappersHandle === this._docHandle &&
+            this._glyphWrappersEpoch === itemMoves.epoch
         )
             return this._glyphWrappers[index];
         return new Glyph(glyphsData, index, this);
@@ -12665,13 +12727,15 @@ export class Font extends ModelBase {
         if (
             !this._glyphWrappers ||
             this._glyphWrappers.length !== glyphCount ||
-            this._glyphWrappersHandle !== this._docHandle
+            this._glyphWrappersHandle !== this._docHandle ||
+            this._glyphWrappersEpoch !== itemMoves.epoch
         ) {
             const wrappers = new Array<Glyph>(glyphCount);
             for (let i = 0; i < glyphCount; i++)
                 wrappers[i] = new Glyph(glyphsData, i, this);
             this._glyphWrappers = wrappers;
             this._glyphWrappersHandle = this._docHandle;
+            this._glyphWrappersEpoch = itemMoves.epoch;
         }
         if (
             this._glyphsReadOnlySource !== this._glyphWrappers ||

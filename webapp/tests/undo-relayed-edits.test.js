@@ -1062,3 +1062,80 @@ test('main reads the kerning once for a packet, not for every pair', () => {
     };
     expect(readsFor(1000)).toBe(readsFor(2));
 });
+
+describe('a glyph’s part of a step waits in main while a collaborator edits the other glyph', () => {
+    const widths = (win) =>
+        ['A', 'b'].map((name) => stored(win, 'M1', name).width);
+    const setBoth = (win, width) =>
+        commitDrawings(
+            win,
+            Object.fromEntries(
+                ['A', 'b'].map((name) => [
+                    name,
+                    { ...stored(win, 'M1', name), width }
+                ])
+            ),
+            'M1',
+            'edit'
+        );
+    /** Main has the part for A, then their edit of A, then the part for b. */
+    function meet({ main, linked, other }) {
+        const packets = linked.out.splice(0);
+        const isForA = ({ documentId }) => documentId === 'glyph:id-A';
+        expect(new Set(packets.map(isForA)).size).toBe(2);
+        receive(main, packets.filter(isForA), FROM_LINKED);
+        edit(other, (d) => {
+            d.width = 777;
+        });
+        deliver(other, main);
+        receive(
+            main,
+            packets.filter((packet) => !isForA(packet)),
+            FROM_LINKED
+        );
+    }
+
+    test('undo keeps their value', () => {
+        const all = openThree(100, 900);
+        setBoth(all.linked, 600);
+        meet(all);
+        expect(widths(all.main)).toEqual([777, 600]);
+        expectRefused(all.main);
+    });
+
+    test('redo keeps their value', () => {
+        const all = openThree(100, 900);
+        setBoth(all.linked, 600);
+        for (const win of [all.main, all.other]) {
+            const packets = [...all.linked.out];
+            receive(win, packets, win === all.main ? FROM_LINKED : undefined);
+        }
+        all.linked.out.length = 0;
+        expect(replay(all.linked)).not.toBeNull();
+        meet(all);
+        expect(widths(all.main)).toEqual([777, 500]);
+        expectRefused(all.main, 'redo');
+    });
+
+    test('redo keeps it, when the change and its undo both wait', () => {
+        const all = openThree(100, 900);
+        setBoth(all.linked, 600);
+        expect(replay(all.linked)).not.toBeNull();
+        meet(all);
+        expect(widths(all.main)).toEqual([777, 500]);
+        expectRefused(all.main, 'redo');
+    });
+
+    test('undo keeps it, when an undo and its redo both wait', () => {
+        const all = openThree(100, 900);
+        setBoth(all.linked, 600);
+        const packets = all.linked.out.splice(0);
+        receive(all.main, packets, FROM_LINKED);
+        receive(all.other, packets);
+        expect(replay(all.linked)).not.toBeNull();
+        expect(replay(all.linked, 'redo')).not.toBeNull();
+        meet(all);
+        expect(widths(all.main)).toEqual([777, 600]);
+        expectRefused(all.main);
+    });
+});

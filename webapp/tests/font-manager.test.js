@@ -7082,6 +7082,19 @@ describe('FontManager refused undo or redo notice', () => {
         );
     });
 
+    test('a cancelled edit of which a part stays says so', () => {
+        fontManager.showHistoryReplayBlockedNotice({
+            reason: 'edit-partly-kept',
+            historyAction: 'undo'
+        });
+        expect(window.cloudPlugin.setAssetNotice).toHaveBeenCalledWith(
+            'cloud/asset-1',
+            expect.objectContaining({
+                title: 'Not all of the edit was taken back: a collaborator changed some of it meanwhile, and that part was kept.'
+            })
+        );
+    });
+
     test.each([['document-not-loaded'], [undefined]])(
         'a refusal for reason %s shows no collaborator notice',
         (reason) => {

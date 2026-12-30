@@ -293,7 +293,8 @@ export function cloneChangeLogEntryForHistoryAction(
     targetHistoryItemId: string | null,
     timestamp: number,
     windowId: string,
-    windowRoleLabel: string
+    windowRoleLabel: string,
+    transactionId: number | null = null
 ): ChangeLogEntry {
     const {
         semanticChangeLogEntries: _semanticChangeLogEntries,
@@ -314,7 +315,7 @@ export function cloneChangeLogEntryForHistoryAction(
         windowRoleLabel,
         historyAction,
         targetHistoryItemId,
-        transactionId: null,
+        transactionId,
         glyphRenames: glyphRenamesForHistoryAction(
             fields.glyphRenames,
             historyAction
@@ -328,7 +329,9 @@ export function getSemanticEntriesForHistoryItem(
     targetHistoryItemId: string | null,
     timestamp: number,
     windowId: string,
-    windowRoleLabel: string
+    windowRoleLabel: string,
+    /** Only what this transaction did to the item is taken back. */
+    transactionId: number | null = null
 ): ChangeLogEntry[] | null {
     const sourceEntries = item?.entries?.length
         ? item.entries[0].semanticChangeLogEntries?.length
@@ -343,7 +346,8 @@ export function getSemanticEntriesForHistoryItem(
             targetHistoryItemId,
             timestamp,
             windowId,
-            windowRoleLabel
+            windowRoleLabel,
+            transactionId
         )
     );
 }

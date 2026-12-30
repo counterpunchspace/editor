@@ -20,6 +20,17 @@ class ModelBackend(Protocol):
         """Stable hashable identifier for this font session."""
         ...
 
+    @property
+    def item_epoch(self) -> int:
+        """Changes when items moved without the script’s doing."""
+        ...
+
+    def follow_item(
+        self, glyph_name: str | None, owner_id: str | None, path: list[str | int], epoch: int
+    ) -> tuple[str | None, list[str | int]]:
+        """The glyph name and path now of what they named at `epoch`; `LookupError` if it is gone."""
+        ...
+
     # ── Font-level queries & mutations ───────────────────────────────────────
 
     def font_summary(self) -> dict[str, Any]: ...

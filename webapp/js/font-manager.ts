@@ -2646,14 +2646,16 @@ class FontManager {
     }
     /**
      * Show the cloud asset notice for an undo or redo the engine refused
-     * because a collaborator changed the same thing since. Other reasons
+     * because a collaborator changed the same thing since, or for a cancelled
+     * edit of which a part had to stay for that reason. Other reasons
      * (document-not-loaded) have their own notice (font-windows/dialogs.ts),
      * so this shows nothing for them.
      */
     showHistoryReplayBlockedNotice(
         detail: { historyAction?: string; reason?: string } | null
     ): void {
-        if (detail?.reason !== 'collaborator-edit') return;
+        const isEditPart = detail?.reason === 'edit-partly-kept';
+        if (!isEditPart && detail?.reason !== 'collaborator-edit') return;
         const font = this.currentFontId
             ? (this.openedFonts.get(this.currentFontId) ?? null)
             : null;
@@ -2664,7 +2666,9 @@ class FontManager {
         plugin.setAssetNotice(assetId, {
             kind: 'history-blocked',
             tone: 'warning',
-            title: `${action} skipped: a collaborator changed this since, and their edit was kept.`
+            title: isEditPart
+                ? 'Not all of the edit was taken back: a collaborator changed some of it meanwhile, and that part was kept.'
+                : `${action} skipped: a collaborator changed this since, and their edit was kept.`
         });
         setTimeout(() => {
             plugin.clearAssetNotice?.(assetId, 'history-blocked');

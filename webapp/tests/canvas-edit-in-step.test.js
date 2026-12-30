@@ -383,6 +383,60 @@ describe('a remote edit during a drag', () => {
         expect(node(c.mine('n'), 1, 2)).toEqual([250, 755]);
         expectEqualRooms('n');
     });
+
+    // An edit that commits what it has when a remote one comes in (CT-107).
+    describe.each([
+        ['what the drag wrote so far is recorded', true],
+        ['nothing is recorded yet', false]
+    ])('is no part of the drag’s undo: %s', (_when, isRecorded) => {
+        const dragWith = (options) =>
+            dragFirstPoint(() => {
+                if (isRecorded)
+                    c.engine.applySyntheticChangeSet(
+                        'Move points',
+                        [
+                            {
+                                op: 'set',
+                                path: ['glyphs', 'n', 'layers', 'M1', 'width'],
+                                oldValue: 500,
+                                newValue: 510
+                            }
+                        ],
+                        {
+                            compileChangeSource: 'drag-outline',
+                            compileEditType: null
+                        }
+                    );
+                c.collaborator('n', (d) => {
+                    d.shapes[1].nodes[2].y = 755;
+                });
+                expect(c.theirs('n').width).toBe(isRecorded ? 510 : 500);
+            }, options);
+
+        test('one step takes back the drag alone', async () => {
+            await dragWith();
+            await settle();
+            expect(node(c.mine('n'), 0, 0)).toEqual([70, 0]);
+            expect(c.engine.undo('n', 'M1')).not.toBeNull();
+            expect(node(c.mine('n'), 0, 0)).toEqual([100, 0]);
+            expect(c.mine('n').width).toBe(500);
+            expect(node(c.mine('n'), 1, 2)).toEqual([250, 755]);
+            expect(c.engine.canUndo('n', 'M1')).toBe(false);
+            expectEqualRooms('n');
+        });
+
+        test('a cancelled drag leaves nothing to undo or redo', async () => {
+            await dragWith({ release: false });
+            c.editor.cancelActivePointerDrag();
+            await settle();
+            expect(node(c.mine('n'), 0, 0)).toEqual([100, 0]);
+            expect(c.mine('n').width).toBe(500);
+            expect(node(c.mine('n'), 1, 2)).toEqual([250, 755]);
+            expect(c.engine.canUndo('n', 'M1')).toBe(false);
+            expect(c.engine.canRedo('n', 'M1')).toBe(false);
+            expectEqualRooms('n');
+        });
+    });
 });
 
 describe('only what the drag moved is put on top of a remote edit', () => {

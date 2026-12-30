@@ -207,7 +207,9 @@ describe('Mega-Round 5 sync & model audit fixes', () => {
             const item = {
                 id: 'item-1',
                 entries: [engine._changeLog[0]],
-                transitionSeq: 0
+                transitionSeq: 0,
+                entrySeqs: [0],
+                replays: new Map()
             };
             const overlaps =
                 engine._historyItemOverlapsLaterCollaboratorEdit(item);

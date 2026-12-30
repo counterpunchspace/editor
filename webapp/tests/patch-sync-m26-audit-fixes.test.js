@@ -119,6 +119,8 @@ describe('Mega-Round 26 sync / bridge / geometry audit fixes', () => {
         const makeItem = (entry) => ({
             id: 'local-1',
             transitionSeq: 0,
+            entrySeqs: [0],
+            replays: new Map(),
             createdSeq: 0,
             isActive: true,
             replayable: true,

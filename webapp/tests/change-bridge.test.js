@@ -10937,6 +10937,8 @@ describe('syncGlyphFromJson', () => {
             local._noteCollaboratorTouches([touchPath]);
             return local._historyItemOverlapsLaterCollaboratorEdit({
                 entries: [entry],
+                entrySeqs: [-1],
+                replays: new Map(),
                 transitionSeq: -1
             });
         };
@@ -11044,6 +11046,8 @@ describe('syncGlyphFromJson', () => {
         expect(
             local._historyItemOverlapsLaterCollaboratorEdit({
                 entries: [closeContour],
+                entrySeqs: [local._changeLog.length],
+                replays: new Map(),
                 transitionSeq: local._changeLog.length
             })
         ).toBe(false);
@@ -11167,6 +11171,8 @@ describe('syncGlyphFromJson', () => {
             local._noteCollaboratorTouches([touchPath]);
             return local._historyItemOverlapsLaterCollaboratorEdit({
                 entries: [{ path: ownPath }],
+                entrySeqs: [-1],
+                replays: new Map(),
                 transitionSeq: -1
             });
         };
@@ -14217,7 +14223,9 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
                     drawingId: 'layer-1',
                     path: 'glyphs.A.layers.layer-1.width'
                 }
-            ]
+            ],
+            entrySeqs: [1],
+            replays: new Map()
         });
         expect(overlaps).toBe(true);
         expect(warn).toHaveBeenCalled();

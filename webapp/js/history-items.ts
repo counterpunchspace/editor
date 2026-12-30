@@ -109,6 +109,16 @@ export function valueInFont(
     return value;
 }
 
+/** The stored ids at the places of `path`, which starts in a drawing’s list. */
+export function itemIdsIn(list: unknown, path: EntryPath): ItemIds {
+    const [place, key, nodePlace] = path;
+    const item = typeof place === 'number' ? items(list)[place] : null;
+    const ids = typeof place === 'number' ? [idOf(item)] : [];
+    if (key === 'nodes' && typeof nodePlace === 'number')
+        ids.push(isRecord(item) ? idOf(items(item.nodes)[nodePlace]) : null);
+    return ids;
+}
+
 /** What tells two states of a list apart; null when a side doesn’t say. */
 function sameItems(now: ListItem[], then: ListItem[]): boolean {
     const agree = (left: unknown, right: unknown) =>

@@ -7375,16 +7375,8 @@ export class OutlineEditor {
                 committedChangeSource,
                 'debounced-commit',
                 async (markWrote) => {
-                    if (isKeyboardSidebearing) {
-                        await this.refreshFinalSidebearingWorkerStateBeforeCommit();
-                        if (
-                            this._keyboardPreviewCommitState.kind !==
-                                'committing' ||
-                            this._keyboardPreviewCommitState.inFlight !==
-                                commitPromise
-                        )
-                            return;
-                    }
+                    if (isKeyboardSidebearing)
+                        this.refreshFinalSidebearingWorkerStateBeforeCommit();
                     const guard = this._keyboardPreviewCommitState.guard;
                     if (guard && !this.isPreviewEditTargetCurrent(guard)) {
                         console.warn(
@@ -7415,8 +7407,9 @@ export class OutlineEditor {
                         );
                         return;
                     }
-                    // No await between saving and the document write: every
-                    // write of saveDrawingData happens before its first await,
+                    // No await before this, nor between saving and the document
+                    // write: every write of saveDrawingData happens before its
+                    // first await,
                     // so a model rebuild cannot land between the two and leave
                     // the edit on a detached model object.
                     const saved = this.saveDrawingData(committedChangeSource);
@@ -7442,7 +7435,7 @@ export class OutlineEditor {
      * and before the editor reloads the edited drawing. Returns true when
      * the edit was written.
      *
-     * The sidebearing worker refresh the debounced commit awaits is
+     * The sidebearing refresh the debounced commit does is
      * skipped; the commit uses the closure the preview prepared.
      */
     private commitPendingKeyboardPreviewNow(reason: string): boolean {
@@ -8047,7 +8040,7 @@ export class OutlineEditor {
             await this.commitPendingKeyboardPreviewCommit();
         });
     }
-    private async refreshFinalSidebearingWorkerStateBeforeCommit(): Promise<void> {
+    private refreshFinalSidebearingWorkerStateBeforeCommit(): void {
         const currentDrawingId = this.getCurrentDrawingId();
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const sourceGlyphName =
@@ -17529,9 +17522,7 @@ export class OutlineEditor {
                                 ? 'mouse-drag-anchor'
                                 : 'mouse-drag-outline';
                     if (this._hasMoved && dragType === 'sidebearing') {
-                        await this.refreshFinalSidebearingWorkerStateBeforeCommit();
-                        if ((this._dragTransactionGeneration ?? 0) !== dragGen)
-                            return;
+                        this.refreshFinalSidebearingWorkerStateBeforeCommit();
                     }
                     // Flush the final saveDrawingData that throttling may have skipped
                     if (this._hasMoved && dragType !== 'guide') {

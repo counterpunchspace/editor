@@ -245,7 +245,6 @@ describe('First-time glyph catch-up hydration triggers editing font recompile', 
                     layoutKeysChanged: []
                 },
                 affectedGlyphNames: [glyphName],
-                pythonRebasePaths: [],
                 committedEntries: [],
                 fromCollaborator: false
             });
