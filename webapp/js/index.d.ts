@@ -773,23 +773,4 @@ interface FontInterpolationManager {
     >;
 }
 
-declare module 'bidi-js' {
-    interface BidiEmbeddingLevels {
-        levels: number[];
-    }
-
-    interface BidiApi {
-        getEmbeddingLevels(text: string): BidiEmbeddingLevels;
-        getReorderedIndices(
-            text: string,
-            levels: BidiEmbeddingLevels
-        ): number[];
-    }
-
-    type BidiFactory = () => BidiApi;
-
-    const bidiFactory: BidiFactory;
-    export default bidiFactory;
-}
-
 export {};

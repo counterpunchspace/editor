@@ -17,7 +17,6 @@ import { isRecord } from './type-guards';
 export const RUST_DOC_HANDLE = Symbol.for('counterpunch.rustDocHandle');
 export const RUST_DOC_PATH = Symbol.for('counterpunch.rustDocPath');
 const RUST_DOC_BIRTH = Symbol.for('counterpunch.rustDocBirth');
-const proxyLifetimeRetainer = new WeakMap<object, object>();
 
 export type RustDocBackend = typeof webWasm & {
     doc_batch_outline_compatibility_summary?(handle: number): string;
@@ -3628,12 +3627,15 @@ abstract class RustDocView {
     private epoch = itemMoves.epoch;
     readonly birthEpoch = this.epoch;
     readonly birthPath: (string | number)[];
+    /** Keeps the document open while a view of it is in use. */
+    readonly lifetimeToken: object;
     constructor(
         readonly backend: RustDocBackend,
         readonly handle: number,
         public path: (string | number)[]
     ) {
         this.birthPath = path;
+        this.lifetimeToken = getOrCreateLifetimeToken(handle);
     }
     pathJson(): string {
         return (this.json ??= encodePath(this.path));
@@ -4106,7 +4108,6 @@ function internedView<T extends object>(
     const cached = getInternedProxy(handle, cacheKey, isArray);
     if (cached) return cached as T;
     const proxy = make();
-    proxyLifetimeRetainer.set(proxy, getOrCreateLifetimeToken(handle));
     internProxy(handle, cacheKey, isArray, proxy);
     return proxy;
 }

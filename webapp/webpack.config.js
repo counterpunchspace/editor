@@ -272,6 +272,10 @@ module.exports = {
         clean: true
     },
     plugins: [
+        new webpack.NormalModuleReplacementPlugin(
+            /^\.\/charTypes\.js$/,
+            path.join(__dirname, 'js/glyph-canvas/bidi-char-types.ts')
+        ),
         new UnusedWebpackPlugin({
             directories: [path.join(__dirname, 'js')],
             exclude: [

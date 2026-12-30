@@ -35,7 +35,7 @@ import {
     resolvePreferredKerningPairValue,
     type KerningContainer
 } from '../kerning-utils';
-import bidiFactory from 'bidi-js';
+import * as bidi from 'bidi-js/src/index.js';
 
 import {
     markUserTextBufferWritten,
@@ -153,7 +153,7 @@ export class TextRunEditor {
     displayTextBuffer: string;
     displayIndexToRawStart: number[];
     displayIndexToRawEnd: number[];
-    bidi: any;
+    bidi: typeof bidi;
     bidiRuns: any[];
     selectedGlyphIndex: number;
     compositionSelectionHold: {
@@ -275,7 +275,7 @@ export class TextRunEditor {
         this.layoutVersion = 0;
 
         // Bidirectional text support
-        this.bidi = bidiFactory();
+        this.bidi = bidi;
         this.bidiRuns = []; // Store bidirectional runs for rendering
 
         // Selected glyph (glyph after cursor in logical order)

@@ -5,6 +5,8 @@ module.exports = {
         '^.+\\.(ts|tsx|js|jsx)': 'babel-jest'
     },
     testMatch: ['**/*.test.js'], // Only run .test.js files, exclude Playwright .spec.ts files
+    // bidi-js comes from its sources, which are ES modules.
+    transformIgnorePatterns: ['/node_modules/(?!bidi-js/src/)'],
     moduleNameMapper: {
         // CSS imports (e.g. tippy.js/dist/tippy.css) are not executable in Jest
         '\\.css$': '<rootDir>/tests/__mocks__/styleMock.js',
@@ -17,6 +19,7 @@ module.exports = {
             '<rootDir>/tests/__mocks__/babelfontWasmMock.js',
         '^\\.\\.\/\\.\\.\\/wasm-dist\/babelfont_fontc_web$':
             '<rootDir>/tests/__mocks__/babelfontWasmMock.js',
+        '^\\./charTypes\\.js$': '<rootDir>/js/glyph-canvas/bidi-char-types.ts',
         '^yjs$': '<rootDir>/js/rust-yrs.ts'
     }
 };
