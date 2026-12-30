@@ -125,7 +125,8 @@ const ways = [
     ['over a socket', (base, b) => reopenOverSocket(base, glyphState(b))]
 ];
 
-describe.each(ways)('offline edit, reload, reconnect %s', (_way, reopen) => {
+describe.each(ways)('offline edit, reload, reconnect %s', (way, reopen) => {
+    const isOverSocket = way === 'over a socket';
     test('a lost edit is reported with its outline', async () => {
         const [a, b] = openPair(false);
         const base = a.engine.encodeDocumentSet();
@@ -146,11 +147,11 @@ describe.each(ways)('offline edit, reload, reconnect %s', (_way, reopen) => {
     });
 
     test('and can be combined when it is known in every station', async () => {
-        const open = async (stations) => {
+        const open = async (stations, name = 'addContour') => {
             reports = [];
             const [a, b] = openPair(false);
             const base = a.engine.encodeDocumentSet();
-            for (const id of stations) edit(a, EDITS.addContour.apply, id);
+            for (const id of stations) edit(a, EDITS[name].apply, id);
             await closeWithUnsentEdits(a);
             for (const id of ['M1', 'M2']) edit(b, EDITS.insertNode.apply, id);
             return reopen(base, b);
@@ -164,6 +165,14 @@ describe.each(ways)('offline edit, reload, reconnect %s', (_way, reopen) => {
         for (const id of ['M1', 'M2'])
             for (const name of ['addContour', 'insertNode'])
                 expect(EDITS[name].present(stored(win, id))).toBe(true);
+
+        // Where the points of a contour were when its author changed it, the
+        // log doesn’t say.
+        global.indexedDB = new IDBFactory();
+        use(await open(['M1', 'M2'], 'splitCurve'));
+        expect(reports).toHaveLength(2);
+        const { drawings } = combineEdits(reports);
+        expect(!!drawings).toBe(isOverSocket);
 
         global.indexedDB = new IDBFactory();
         // Whether the other edit reached Bold at the same time is unknown.

@@ -84,8 +84,16 @@ export type LostStructuralEdit = {
     commitIds: string[];
     /** What both edits were made from, and this one; null if not known. */
     structures: { base: string; ours: string } | null;
+    /** What the drawing held just before it was lost, if known. */
+    geometry: StoredGeometry | null;
     /** The glyph’s structure entries when the edit was made, if known. */
     seen: SeenEntries | null;
+};
+
+/** Point positions and shape data by id, as a drawing stores them. */
+export type StoredGeometry = {
+    positions: Record<string, unknown>;
+    data: Record<string, unknown>;
 };
 
 /** Entries by drawing. */
@@ -139,11 +147,15 @@ export type RemoteStructureApply = {
      * the edits the drawing was then built on.
      */
     outlines: Map<string, Record<string, unknown>[]>;
+    /** By entry too: what those drawings held. */
+    geometry: Map<string, StoredGeometry>;
     /** Entries of the write with a structure that twins had replaced. */
     restoring: RestoringEntry[];
     /** What this user moved lately, with the outline it gave. */
     moved: Array<MovedPoints & { outline: Record<string, unknown>[] | null }>;
 };
+
+type BeforeRemote = Pick<RemoteStructureApply, 'outlines' | 'geometry'>;
 
 type RestoringEntry = { item: YjsItemId; content: string };
 
@@ -283,6 +295,20 @@ function readStructure(doc: Y.Doc, drawingId: string): string | undefined {
     return typeof structure === 'string' ? structure : undefined;
 }
 
+export function readGeometry(
+    doc: Y.Doc,
+    drawingId: string
+): StoredGeometry | null {
+    const drawing = drawingMap(doc, drawingId);
+    if (!drawing) return null;
+    const plain = (key: string): Record<string, unknown> =>
+        (drawing.get(key) as Y.Map<unknown> | undefined)?.toJSON() ?? {};
+    return {
+        positions: plain('nodePositionsById'),
+        data: plain('shapeDataById')
+    };
+}
+
 /**
  * The outline `structure` describes, with the positions and shape data the
  * document holds: a structural edit adds to those and never removes any.
@@ -292,14 +318,12 @@ function readOutline(
     drawingId: string,
     structure = readStructure(doc, drawingId)
 ): Record<string, unknown>[] | null {
-    const drawing = drawingMap(doc, drawingId);
-    if (!drawing || structure === undefined) return null;
-    const plain = (key: string): Record<string, unknown> =>
-        (drawing.get(key) as Y.Map<unknown> | undefined)?.toJSON() ?? {};
+    const held = readGeometry(doc, drawingId);
+    if (!held || structure === undefined) return null;
     return reconstructShapesFromGeometry(
         JSON.parse(structure),
-        plain('nodePositionsById'),
-        plain('shapeDataById')
+        held.positions,
+        held.data
     );
 }
 
@@ -421,7 +445,13 @@ export class StructuralEditWatch {
                     ? this._movedLately(documentId, doc)
                     : [];
             if (!before && !moved.length) return null;
-            return { outlines: new Map(), restoring: [], ...before, moved };
+            return {
+                outlines: new Map(),
+                geometry: new Map(),
+                restoring: [],
+                ...before,
+                moved
+            };
         });
     }
 
@@ -434,6 +464,7 @@ export class StructuralEditWatch {
         doc: Y.Doc,
         before: RemoteStructureApply = {
             outlines: new Map(),
+            geometry: new Map(),
             restoring: [],
             moved: []
         }
@@ -467,7 +498,7 @@ export class StructuralEditWatch {
                         (!!drawing?.map && isDeleted(drawing.map)) === isGone
                 )
             );
-            this._settleLost(documentId, doc, [], gone, kept, before.outlines);
+            this._settleLost(documentId, doc, [], gone, kept, before);
         });
     }
 
@@ -705,6 +736,8 @@ export class StructuralEditWatch {
         if (!written.length && !(deleted.length && edits.some(concerns)))
             return null;
         const outlines: RemoteStructureApply['outlines'] = new Map();
+        const geometry: RemoteStructureApply['geometry'] = new Map();
+        const geometryOf = new Map<string, StoredGeometry | null>();
         // Who deletes a drawing deletes the entry they see in it, or one
         // they wrote over it just before.
         const seen = [
@@ -747,8 +780,19 @@ export class StructuralEditWatch {
                 ofDrawing.set(drawing.drawing, outline);
             }
             if (outline) outlines.set(itemKey(edit.item), outline);
+            if (!geometryOf.has(drawing.drawing))
+                geometryOf.set(
+                    drawing.drawing,
+                    readGeometry(doc!, drawing.drawing)
+                );
+            const held = geometryOf.get(drawing.drawing);
+            if (held) geometry.set(itemKey(edit.item), held);
         }
-        return { outlines, restoring: this._restoring(doc, edits, written) };
+        return {
+            outlines,
+            geometry,
+            restoring: this._restoring(doc, edits, written)
+        };
     }
 
     /** The new entries with a structure that twins of `edits` replaced. */
@@ -867,7 +911,7 @@ export class StructuralEditWatch {
     private _report(
         documentId: string,
         doc: Y.Doc,
-        { outlines, restoring }: RemoteStructureApply
+        { restoring, ...before }: RemoteStructureApply
     ): LostStructuralEdit[] {
         const known = this._edits.get(documentId);
         if (!known?.length) return [];
@@ -893,14 +937,7 @@ export class StructuralEditWatch {
             else if (state.kept && !restored.has(edit)) kept.push(edit);
             else replaced.push(edit);
         }
-        return this._settleLost(
-            documentId,
-            doc,
-            replaced,
-            gone,
-            kept,
-            outlines
-        );
+        return this._settleLost(documentId, doc, replaced, gone, kept, before);
     }
 
     private _movedLately(
@@ -972,6 +1009,7 @@ export class StructuralEditWatch {
                 cause: 'moved-points-removed',
                 shapes: outline,
                 structures: null,
+                geometry: null,
                 seen: null
             });
         }
@@ -984,7 +1022,7 @@ export class StructuralEditWatch {
         replaced: readonly WatchedEdit[],
         gone: readonly WatchedEdit[],
         kept: readonly WatchedEdit[],
-        outlines: RemoteStructureApply['outlines']
+        before: BeforeRemote
     ): LostStructuralEdit[] {
         if (!replaced.length && !gone.length) return [];
         const reports: LostStructuralEdit[] = [];
@@ -1018,7 +1056,7 @@ export class StructuralEditWatch {
         };
         for (const edit of [...replaced].reverse())
             settle(edit, () => {
-                const found = this._replaced(documentId, edit, doc!, outlines);
+                const found = this._replaced(documentId, edit, doc!, before);
                 edit.twin = found.twin;
                 if (edit.twin) twins.push(edit);
                 return found;
@@ -1045,7 +1083,7 @@ export class StructuralEditWatch {
                         byKey,
                         drawings,
                         doc !== null,
-                        outlines
+                        before.outlines
                     )
                 );
         }
@@ -1084,7 +1122,7 @@ export class StructuralEditWatch {
         documentId: string,
         edit: WatchedEdit,
         doc: Y.Doc,
-        outlines: RemoteStructureApply['outlines']
+        { outlines, geometry }: BeforeRemote
     ): {
         lost: YjsItemRange[];
         common: YjsItemId | null;
@@ -1133,7 +1171,8 @@ export class StructuralEditWatch {
                 structures:
                     own === undefined || base === undefined
                         ? null
-                        : { base, ours: own }
+                        : { base, ours: own },
+                geometry: geometry.get(itemKey(edit.item)) ?? null
             })
         };
     }
@@ -1169,7 +1208,8 @@ export class StructuralEditWatch {
                         ? 'drawing-recreated'
                         : 'drawing-deleted',
                 shapes: outlines.get(itemKey(edit.item)) ?? null,
-                structures: null
+                structures: null,
+                geometry: null
             })
         };
     }
@@ -1179,7 +1219,12 @@ export class StructuralEditWatch {
         edit: WatchedEdit,
         loss: Pick<
             LostStructuralEdit,
-            'drawingId' | 'lost' | 'cause' | 'shapes' | 'structures'
+            | 'drawingId'
+            | 'lost'
+            | 'cause'
+            | 'shapes'
+            | 'structures'
+            | 'geometry'
         >
     ): LostStructuralEdit {
         return {
