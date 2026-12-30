@@ -608,6 +608,8 @@ describe('M37 Sync / Overview / Undo / Model / FontInfo Hardening', () => {
             const bgItem = {
                 id: 'history-item-162',
                 transitionSeq: 0,
+                entrySeqs: [0],
+                replays: new Map(),
                 createdSeq: 0,
                 isActive: true,
                 replayable: true,
@@ -630,6 +632,8 @@ describe('M37 Sync / Overview / Undo / Model / FontInfo Hardening', () => {
             const interpolatingItem = {
                 id: 'history-item-interp',
                 transitionSeq: 0,
+                entrySeqs: [0],
+                replays: new Map(),
                 createdSeq: 0,
                 isActive: true,
                 replayable: true,

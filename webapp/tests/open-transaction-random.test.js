@@ -6,9 +6,13 @@
  * (CT-107). `OPEN_EDIT_SEEDS=from-to` runs other seeds.
  */
 const {
+    EDITS,
     closeWindows,
     clone,
+    deliver,
+    drawingOf,
     edit,
+    openPair,
     openWindow,
     path,
     receive,
@@ -346,3 +350,49 @@ test.each(seeds)('seed %i: people who change the same values', (seed) => {
         agree(people);
     }
 });
+
+// The stations’ drawings share the ids of their points.
+test.each(seeds)(
+    'seed %i: a script that edits two stations of a glyph',
+    (seed) => {
+        const { below, chance } = random(seed);
+        const [a, b] = openPair(chance(0.5));
+        const start = document(a);
+        const script = startScript(a);
+        // Two edits of one point, which meet more often than by chance.
+        const pair = ['moveOtherPoint', 'deleteOtherNode'];
+        for (let count = 2 + below(5); count > 0; count -= 1) {
+            const names = chance(0.4) ? pair : Object.keys(EDITS);
+            const { apply } = EDITS[names[below(names.length)]];
+            const station = chance(0.5) ? 'M1' : 'M2';
+            script.run(() => {
+                // What an edit needs can be gone by now.
+                try {
+                    apply(drawingOf(a, station));
+                } catch {}
+            });
+            if (!chance(0.25)) continue;
+            edit(b, (d) => {
+                d.width += 1;
+            });
+            deliver(b, a);
+        }
+        const written = clone(a.engine.getDocView());
+        const { width } = drawingOf(a);
+        script.end();
+        expect(document(a)).toEqual(written);
+        const expectAll = (json) => {
+            deliver(a, b);
+            for (const win of [a, b]) expect(document(win)).toEqual(json);
+            expect(clone(a.engine.getDocView())).toEqual(json);
+        };
+        expectAll(written);
+        use(a);
+        expect(a.engine.undo()).not.toBeNull();
+        start.glyphs.find(({ name }) => name === 'A').layers[0].width = width;
+        expectAll(start);
+        use(a);
+        expect(a.engine.redo()).not.toBeNull();
+        expectAll(written);
+    }
+);

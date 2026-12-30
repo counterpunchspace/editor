@@ -130,6 +130,7 @@ import {
     getPathSegments,
     buildHistoryStackItems,
     filterHistoryItem,
+    lastWrittenSeq,
     withHistoryEntries,
     invalidateHistoryStateCache,
     isReplayableHistoryEntry,
@@ -467,6 +468,10 @@ type PreparedHistoryReplay = {
 };
 
 /** What a replay does at an entry’s path. */
+/** A node of the drawing that `path` leads into. */
+const nodeKey = (path: EntryPath, nodeId: string): string =>
+    [...path.slice(0, 4), nodeId].join('\u0000');
+
 function historyWrite(
     entry: ChangeLogEntry,
     direction: 'undo' | 'redo',
@@ -10506,20 +10511,22 @@ export class PatchSyncEngine {
             documentId: string;
         }> = [];
         const historyRenames = this._collectGlyphRenamesFromEntries(allEntries);
+        const entriesOf = new Map<string, ChangeLogEntry[]>();
+        for (const entry of allEntries)
+            for (const documentId of !entry.path || entry.path === 'font'
+                ? [FONT_CORE_DOCUMENT_ID]
+                : this._documentIdsForHistoryEntry(entry, historyRenames)) {
+                const entries = entriesOf.get(documentId);
+                if (entries) entries.push(entry);
+                else entriesOf.set(documentId, [entry]);
+            }
         const documentIds = [
             ...new Set([...baselines, ...this._outbox.keys()])
         ];
         for (const documentId of documentIds) {
             const incrementalUpdate = this._takeOutbox(documentId);
             if (isEmptyYjsUpdate(incrementalUpdate)) continue;
-            const ownEntries = allEntries.filter((entry) => {
-                if (!entry.path || entry.path === 'font')
-                    return documentId === FONT_CORE_DOCUMENT_ID;
-                return this._documentIdsForHistoryEntry(
-                    entry,
-                    historyRenames
-                ).includes(documentId);
-            });
+            const ownEntries = entriesOf.get(documentId) ?? [];
             // An undo that removed or brought back a glyph names it in its
             // own entries even when the name index no longer points at this
             // document: those entries describe the packet.
@@ -12671,6 +12678,10 @@ export class PatchSyncEngine {
         });
         this._queueOrCommitOperations(operations, label);
     }
+    /**
+     * Records what a script or a font diff changed. The model must hold the
+     * new values already; they aren’t read back from the documents.
+     */
     applySyntheticChangeSet(
         label: string,
         operations: SyntheticChangeOperation[],
@@ -13195,24 +13206,31 @@ export class PatchSyncEngine {
             (entry) =>
                 isReplayableHistoryEntry(entry) && entry.replayLimit !== 'lost'
         );
-        const only = (some: ChangeLogEntry[]) => {
+        const only = (
+            some: ChangeLogEntry[],
+            from: HistoryStackItem = mine
+        ) => {
             const chosen = new Set(some);
-            return filterHistoryItem(mine, (entry) => chosen.has(entry));
+            return filterHistoryItem(from, (entry) => chosen.has(entry));
         };
-        const canWrite = (some: ChangeLogEntry[]): boolean => {
+        const canWrite = (part: HistoryStackItem): boolean => {
             try {
-                return !!this._prepareHistoryReplay(only(some), 'undo', true);
+                return !!this._prepareHistoryReplay(part, 'undo', true);
             } catch {
                 return false;
             }
         };
-        const freeOf = (some: ChangeLogEntry[]): ChangeLogEntry[] => {
-            if (!some.length) return [];
-            if (this._getReplayEligibility(only(some), 'undo') === 'ok')
-                return some;
-            if (some.length === 1) return [];
-            const half = some.length >> 1;
-            return [some.slice(0, half), some.slice(half)].flatMap(freeOf);
+        /** Halves only what the half before was made of: groups can be large. */
+        const freeOf = (part: HistoryStackItem): ChangeLogEntry[] => {
+            const { entries } = part;
+            if (!entries.length) return [];
+            if (this._getReplayEligibility(part, 'undo') === 'ok')
+                return entries;
+            if (entries.length === 1) return [];
+            const half = entries.length >> 1;
+            return [entries.slice(0, half), entries.slice(half)].flatMap(
+                (some) => freeOf(only(some, part))
+            );
         };
         // Glyphs that come, go or change their names, and stations and axes,
         // concern the whole font.
@@ -13229,21 +13247,26 @@ export class PatchSyncEngine {
             isWholeFontEntry(entry) ||
             historyEntryChangesInterpolationStructure(entry) ||
             entryChangesDrawingSet(entry) !== null;
-        const isAllFree = freeOf(entries).length === entries.length;
+        const whole = only(entries);
         let taken = entries;
-        if (!isAllFree || !canWrite(entries)) {
-            taken = [];
-            for (const group of groups.values()) {
-                let free = freeOf(group);
-                const isFree = new Set(free);
-                if (
-                    group.some(
-                        (entry) => isStructure(entry) && !isFree.has(entry)
-                    )
+        if (
+            this._getReplayEligibility(whole, 'undo') !== 'ok' ||
+            !canWrite(whole)
+        ) {
+            const free = [...groups.values()].map((group) => {
+                const some = freeOf(only(group, whole));
+                const isFree = new Set(some);
+                return group.some(
+                    (entry) => isStructure(entry) && !isFree.has(entry)
                 )
-                    free = free.filter((entry) => !isStructure(entry));
-                if (free.length && canWrite(free)) taken.push(...free);
-            }
+                    ? some.filter((entry) => !isStructure(entry))
+                    : some;
+            });
+            // Mostly all of them can be written; each try costs as much.
+            const canAll = canWrite(only(free.flat(), whole));
+            taken = free
+                .filter((some) => canAll || canWrite(only(some, whole)))
+                .flat();
         }
         const kept = new Set(entries);
         for (const entry of taken) kept.delete(entry);
@@ -21537,8 +21560,10 @@ export class PatchSyncEngine {
     }
     /**
      * Whether the live document already holds the value a width, anchor or
-     * kerning edit records. Node positions are recorded only by the model,
-     * after it wrote them, and revisions and font-deps are not in the document.
+     * kerning edit records. Node positions are taken to be there: whoever
+     * records one has written it to the model first, as
+     * `applySyntheticChangeSet` asks. Revisions and font-deps are not in the
+     * document.
      */
     private _docHoldsLeafEdit(op: TransactionBufferedOperation): boolean {
         const path = op.path;
@@ -21775,11 +21800,16 @@ export class PatchSyncEngine {
         }
         return collapsed;
     }
-    private _collectRemovedNodeIds(
+    /** As `nodeKey` gives them: drawings of a glyph can share node ids. */
+    private _collectRemovedNodes(
         operations: TransactionBufferedOperation[]
     ): Set<string> {
         const removed = new Set<string>();
-        const collectFromShapes = (oldShapes: unknown, newShapes: unknown) => {
+        const collectFromShapes = (
+            path: EntryPath,
+            oldShapes: unknown,
+            newShapes: unknown
+        ) => {
             if (!Array.isArray(oldShapes) || !Array.isArray(newShapes)) return;
             const nextIds = new Set<string>();
             for (const shape of newShapes) {
@@ -21793,7 +21823,8 @@ export class PatchSyncEngine {
                 const nodes = (shape as { nodes?: { id?: string }[] })?.nodes;
                 if (!Array.isArray(nodes)) continue;
                 for (const node of nodes) {
-                    if (node?.id && !nextIds.has(node.id)) removed.add(node.id);
+                    if (node?.id && !nextIds.has(node.id))
+                        removed.add(nodeKey(path, node.id));
                 }
             }
         };
@@ -21803,27 +21834,27 @@ export class PatchSyncEngine {
             );
             if (path[path.length - 1] === 'nodes') {
                 collectFromShapes(
+                    path,
                     [{ nodes: operation.oldValue }],
                     [{ nodes: operation.newValue }]
                 );
             } else if (path[path.length - 1] === 'shapes')
-                collectFromShapes(operation.oldValue, operation.newValue);
+                collectFromShapes(path, operation.oldValue, operation.newValue);
         }
         return removed;
     }
     private _dropObsoletePositionWrites(
         operations: TransactionBufferedOperation[]
     ): TransactionBufferedOperation[] {
-        const removedNodeIds = this._collectRemovedNodeIds(operations);
-        if (!removedNodeIds.size) return operations;
+        const removed = this._collectRemovedNodes(operations);
+        if (!removed.size) return operations;
         return operations.filter((operation) => {
             const path = this._toYDocPath(
                 operation.applyPath ?? operation.path
             );
             const positionIndex = path.indexOf('nodePositionsById');
             if (positionIndex < 0) return true;
-            const nodeId = path[positionIndex + 1];
-            return !removedNodeIds.has(String(nodeId));
+            return !removed.has(nodeKey(path, String(path[positionIndex + 1])));
         });
     }
     /**
@@ -23112,10 +23143,6 @@ export class PatchSyncEngine {
         const paths = new Map<ChangeLogEntry, EntryPath>();
         for (const [documentId, entries] of buckets) {
             let passingNodes: Set<string> | null = null;
-            const isSpare = (nodeId: string): boolean => {
-                passingNodes ??= this._nodesAddedOrRemoved(entries);
-                return passingNodes.has(nodeId);
-            };
             for (const entry of entries) {
                 const path = this._toYDocPath(this._parseEntryPath(entry.path));
                 const value = this._getHistoryReplayValue(entry, direction);
@@ -23135,7 +23162,10 @@ export class PatchSyncEngine {
                     ids,
                     write,
                     value,
-                    isSpare
+                    (nodeId) => {
+                        passingNodes ??= this._nodesAddedOrRemoved(entries);
+                        return passingNodes.has(nodeKey(path, nodeId));
+                    }
                 );
                 if (
                     !found ||
@@ -23162,8 +23192,8 @@ export class PatchSyncEngine {
             newValue: operation.oldValue
         }));
         return new Set([
-            ...this._collectRemovedNodeIds(operations),
-            ...this._collectRemovedNodeIds(turned)
+            ...this._collectRemovedNodes(operations),
+            ...this._collectRemovedNodes(turned)
         ]);
     }
     /**
@@ -24741,19 +24771,14 @@ export class PatchSyncEngine {
         item: HistoryStackItem
     ): boolean {
         const eligible = new Set(this._eligibleHistoryEntriesForReplay(item));
-        // An undo or redo wrote the whole item again; its parts for several
-        // glyphs can arrive apart.
-        const seqOf = (index: number): number =>
-            item.lastAction === 'change'
-                ? item.entrySeqs[index]
-                : item.replaySeq;
-        const entries = item.entries.flatMap((entry, index) =>
-            eligible.has(entry) ? [{ entry, seq: seqOf(index) }] : []
-        );
-        const first = Math.min(
-            item.transitionSeq,
-            ...entries.slice(0, 1).map(({ seq }) => seq)
-        );
+        const entries = item.entries
+            .flatMap((entry, index) =>
+                eligible.has(entry)
+                    ? [{ entry, seq: lastWrittenSeq(item, index) }]
+                    : []
+            )
+            .sort((a, b) => a.seq - b.seq);
+        const first = entries[0]?.seq ?? item.transitionSeq;
         // Mostly nothing came in at all, or nothing near it.
         if (!this._overlapsCollaboratorEditAfter(first, item, [...eligible]))
             return false;

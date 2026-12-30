@@ -737,8 +737,11 @@ export interface HistoryStackItem {
     createdSeq: number;
     /** Change-log index of the item's latest change, undo, or redo. */
     transitionSeq: number;
-    /** Change-log index of the first entry of its latest undo or redo. */
-    replaySeq: number;
+    /**
+     * The latest undo or redo of each glyph, station and so on, with the
+     * change-log index of its first entry: their parts can arrive apart.
+     */
+    replays: Map<string, { action: HistoryAction; seq: number }>;
     /** False when no entry carries replayable data (metadata-only packets). */
     replayable: boolean;
 }
@@ -1110,6 +1113,27 @@ type HistoryState = {
     takenBack: Set<string>;
 };
 
+const transactionKey = (
+    itemId: string | null | undefined,
+    { windowId, transactionId }: ChangeLogEntry
+): string => `${itemId} ${windowId} ${transactionId}`;
+
+/** What an entry writes to, as far as its undo arrives in one packet. */
+function replayPlace({ path }: ChangeLogEntry): string {
+    const glyphName = deriveGlyphNameFromPath(path);
+    return glyphName ? `:${glyphName}` : path.split(/[.:]/, 1)[0];
+}
+
+/** Change-log index of when an entry’s value was last written. */
+export const lastWrittenSeq = (
+    { entries, entrySeqs, replays }: HistoryStackItem,
+    index: number
+): number =>
+    Math.max(
+        entrySeqs[index],
+        replays.get(replayPlace(entries[index]))?.seq ?? -1
+    );
+
 function makeEmptyHistoryState(): HistoryState {
     return {
         orderedItemIds: [],
@@ -1299,17 +1323,14 @@ export const filterHistoryItem = (
  */
 function takeTransactionBack(
     item: MutableHistoryStackItem | undefined,
-    {
-        historyAction,
-        targetHistoryItemId,
-        transactionId,
-        windowId
-    }: ChangeLogEntry,
+    undoEntry: ChangeLogEntry,
     state: HistoryState
 ): boolean {
+    const { historyAction, targetHistoryItemId, transactionId, windowId } =
+        undoEntry;
     // An older entry may have none at all.
     if (historyAction !== 'undo' || !transactionId) return false;
-    const key = `${targetHistoryItemId} ${windowId} ${transactionId}`;
+    const key = transactionKey(targetHistoryItemId, undoEntry);
     // Each entry of the same undo comes here.
     if (state.takenBack.has(key)) return true;
     if (!item) return false;
@@ -1375,7 +1396,7 @@ function processHistoryEntry(
                 originatingLayerId: null,
                 createdSeq: seq,
                 transitionSeq: seq,
-                replaySeq: seq,
+                replays: new Map(),
                 replayable: false
             };
             itemsById.set(entry.historyItemId, item);
@@ -1396,6 +1417,9 @@ function processHistoryEntry(
         ) {
             return;
         }
+        // A glyph’s part that came after the undo of another glyph’s.
+        if (state.takenBack.has(transactionKey(entry.historyItemId, entry)))
+            return;
         const item = ensureItem(entry);
         item.entries.push(entry);
         item.entrySeqs.push(seq);
@@ -1550,7 +1574,9 @@ function processHistoryEntry(
             getStack(targetMap, scopeKey).push(targetItemId);
         }
         item.isActive = entry.historyAction === 'redo';
-        if (item.lastAction !== entry.historyAction) item.replaySeq = seq;
+        const place = replayPlace(entry);
+        if (item.replays.get(place)?.action !== entry.historyAction)
+            item.replays.set(place, { action: entry.historyAction, seq });
         item.lastAction = entry.historyAction;
         item.timestamp = entry.timestamp;
         item.transitionSeq = seq;

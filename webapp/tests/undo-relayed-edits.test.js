@@ -1082,7 +1082,7 @@ describe('a glyph’s part of a step waits in main while a collaborator edits th
     function meet({ main, linked, other }) {
         const packets = linked.out.splice(0);
         const isForA = ({ documentId }) => documentId === 'glyph:id-A';
-        expect(packets.map(isForA).sort()).toEqual([false, true]);
+        expect(new Set(packets.map(isForA)).size).toBe(2);
         receive(main, packets.filter(isForA), FROM_LINKED);
         edit(other, (d) => {
             d.width = 777;
@@ -1115,5 +1115,27 @@ describe('a glyph’s part of a step waits in main while a collaborator edits th
         meet(all);
         expect(widths(all.main)).toEqual([777, 500]);
         expectRefused(all.main, 'redo');
+    });
+
+    test('redo keeps it, when the change and its undo both wait', () => {
+        const all = openThree(100, 900);
+        setBoth(all.linked, 600);
+        expect(replay(all.linked)).not.toBeNull();
+        meet(all);
+        expect(widths(all.main)).toEqual([777, 500]);
+        expectRefused(all.main, 'redo');
+    });
+
+    test('undo keeps it, when an undo and its redo both wait', () => {
+        const all = openThree(100, 900);
+        setBoth(all.linked, 600);
+        const packets = all.linked.out.splice(0);
+        receive(all.main, packets, FROM_LINKED);
+        receive(all.other, packets);
+        expect(replay(all.linked)).not.toBeNull();
+        expect(replay(all.linked, 'redo')).not.toBeNull();
+        meet(all);
+        expect(widths(all.main)).toEqual([777, 600]);
+        expectRefused(all.main);
     });
 });

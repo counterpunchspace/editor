@@ -240,6 +240,8 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
 
         const item = {
             transitionSeq: 0,
+            entrySeqs: [0],
+            replays: new Map(),
             entries: [local._changeLog[local._changeLog.length - 1]]
         };
         local._collaboratorTouches = [];

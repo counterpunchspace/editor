@@ -161,6 +161,27 @@ describe('a script that waits', () => {
         }
     );
 
+    test('moves a point in one drawing and deletes it in another', () => {
+        const [a, b] = openPair(true);
+        const script = startScript(a);
+        script.run(() => {
+            path(drawingOf(a, 'M1'), 'q').removeNode(1);
+            path(drawingOf(a, 'M2'), 'q').nodes[1].x = 477;
+        });
+        script.end();
+        deliver(a, b);
+        for (const win of [a, b]) {
+            const nodes = ['M1', 'M2'].map(
+                (station) =>
+                    stored(win, station).shapes.find(({ id }) => id === 'q')
+                        .nodes
+            );
+            expect(nodes[0].map(({ id }) => id)).not.toContain('q1');
+            expect(nodes[1][1]).toMatchObject({ id: 'q1', x: 477 });
+        }
+        expect(model(a)).toEqual(document(a));
+    });
+
     test('a snapshot in batches is no change it saw', () => {
         // Both change the structure, and the collaborator’s wins.
         const results = ['a live update', 'a snapshot in batches'].map(
@@ -697,6 +718,43 @@ describe('an edit that is cancelled after a part was committed', () => {
             expect(win.engine.canUndo('A', 'M1')).toBe(false);
             expect(win.engine.canRedo('A', 'M1')).toBe(false);
         }
+    });
+
+    test('is no step in the other window, whichever glyph’s part comes first', () => {
+        const [main, collaborator] = openPair(true);
+        const linked = openWindow('L', main.engine.encodeDocumentSet(), 500);
+        use(linked);
+        linked.engine.beginTransaction('drag', null, {
+            compileChangeSource: 'keyboard-outline',
+            compileEditType: null
+        });
+        drawingOf(linked).width = 640;
+        drawingOf(linked, 'M1', 'b').width = 641;
+        theirs(collaborator, 471);
+        const packets = collaborator.out.slice();
+        deliver(collaborator, main);
+        receive(linked, packets);
+        use(linked);
+        linked.engine.abortTransaction({
+            restoreModel: true,
+            glyphNames: ['A', 'b']
+        });
+        const parts = linked.out.splice(0);
+        for (const isFirst of [true, false])
+            receive(
+                main,
+                parts.filter(
+                    ({ documentId }) =>
+                        (documentId === 'glyph:id-A') === isFirst
+                ),
+                FROM_LINKED
+            );
+        expect(document(main)).toEqual(document(linked));
+        for (const win of [main, linked])
+            for (const args of [[], ['A', 'M1'], ['b', 'M1']]) {
+                expect(win.engine.canUndo(...args)).toBe(false);
+                expect(win.engine.canRedo(...args)).toBe(false);
+            }
     });
 });
 
