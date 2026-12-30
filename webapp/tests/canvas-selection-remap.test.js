@@ -56,6 +56,54 @@ describe('canvas selection remap', () => {
         expect(all(items('old'), items('new'))).toEqual([0, 1]);
     });
 
+    test('a new item is not one that is gone, whatever its name', () => {
+        const items = (...ids) => ids.map((id, x) => ({ id, x, name: 'top' }));
+        const [a, b] = items('a', 'b');
+        expect(all([a, b], [a, { id: 'c', x: 9, name: 'top' }])).toEqual([
+            0,
+            null
+        ]);
+    });
+
+    describe('a structural edit gives everything new ids', () => {
+        const outline = (prefix, ...xs) => ({
+            nodes: xs.map((x) => ({
+                id: prefix + x,
+                x,
+                y: 0,
+                nodetype: 'Line'
+            }))
+        });
+
+        test('a contour is followed by most of its nodes', () => {
+            const before = [outline('a', 1, 2, 3, 4), outline('a', 6, 7, 8)];
+            expect(
+                all(before, [outline('b', 6, 8), outline('b', 1, 2, 9, 4)])
+            ).toEqual([1, 0]);
+            expect(all(before, [outline('b', 21, 22, 23, 24)])).toEqual([
+                null,
+                null
+            ]);
+        });
+
+        test('a moved node is followed by its neighbours', () => {
+            const nodes = (...xs) => outline('a', ...xs).nodes;
+            const others = (...xs) => outline('b', ...xs).nodes;
+            expect(all(nodes(1, 2, 3, 4), others(2, 9, 4))).toEqual([
+                null,
+                0,
+                1,
+                2
+            ]);
+            expect(all(nodes(1, 2, 3, 4), others(1, 2, 8, 9, 4))).toEqual([
+                0,
+                1,
+                null,
+                4
+            ]);
+        });
+    });
+
     test('an index beyond the old list stays', () => {
         expect(mapItemIndices([], [{ id: 'a' }])(0)).toBe(0);
     });

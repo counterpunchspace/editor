@@ -274,6 +274,7 @@ import {
     toLogicalDrawingPatch
 } from './working-drawing-codec';
 import {
+    isSameItem,
     keepMapped,
     mapDrawingIndices,
     mapItemIndices,
@@ -2789,6 +2790,7 @@ export class OutlineEditor {
     }
     private endDragMerging(): void {
         this._dragBase = null;
+        this._dragMerges = 0;
         this._dragFrozen = false;
         this._slidePointer = null;
         this._stationGuideDrag = null;
@@ -2816,18 +2818,34 @@ export class OutlineEditor {
         const target = this.resolveExactDrawingTarget();
         const drawingModel = this.getCurrentDrawingModel();
         if (!copy || !drawingId || !target || !drawingModel) return;
+        const hadMoved = this._dragBase !== null;
+        // Live saves put the drag into the model; the document has none of it.
+        // A slide writes the linked drawings as well.
+        if (hadMoved)
+            for (const { id } of this._slidePointer
+                ? [drawingModel, ...drawingModel._getLinkedDrawings()]
+                : [drawingModel])
+                if (id)
+                    window.patchSyncEngine?.restoreDrawingFromYDoc?.(
+                        target.selectionGlyphName,
+                        id
+                    );
         const theirs = this.readModelDrawing();
         if (!theirs) return;
         const ours = toLogicalDrawingPatch(copy);
-        const { drawing, base } = mergeDraggedDrawing(
+        const { drawing, map } = mergeDraggedDrawing(
             this._dragBase ?? ours,
             ours,
             theirs
         );
-        const hadMoved = this._dragBase !== null;
-        if (hadMoved) this._dragBase = base;
+        if (hadMoved) this._dragBase = theirs;
         applyDrawingOffsetToWorkingCopy(drawing);
         const before = { ...copy };
+        const dragged = this._getPrimaryDragNodePos();
+        const isDraggedGone = this.isDraggingAnchor
+            ? map.anchor(this.selectedAnchors[0]) === null
+            : this.selectedPoints.length > 0 &&
+              map.node(this.selectedPoints[0]) === null;
         const { shapes, anchors, guides, width, offset, format_specific } =
             drawing;
         Object.assign(copy, { shapes, anchors, guides, width });
@@ -2840,15 +2858,17 @@ export class OutlineEditor {
             // The transforms are the model’s compiled ones now.
             __preferExactComponentTransforms: true
         });
-        const map = mapDrawingIndices(before, copy);
-        this.followDragState(map, before);
-        this.remapCanvasReferences(before, copy);
+        this.followDragState(map, before, copy);
+        this.remapCanvasReferences(before, copy, map);
+        this.moveSnapStart(isDraggedGone ? null : dragged);
         this._dragMerges++;
         this.noteCanvasLoaded();
-        if (hadMoved)
+        if (hadMoved) {
+            this.realignDraggedSmoothHandles(copy);
             this.syncWorkingDrawingDataToModel(copy, drawingModel, {
                 invalidateShapeCache: true
             });
+        }
         // The other linked drawings are the model’s own again: slide the
         // point in them too, in case the pointer does not move any more.
         if (this._slidePointer)
@@ -2861,10 +2881,67 @@ export class OutlineEditor {
             frozen: this._dragFrozen
         });
     }
+    /**
+     * A point drag keeps smooth points smooth, so align the handles again as
+     * the next step would.
+     */
+    private realignDraggedSmoothHandles(drawing: Babelfont.Layer): void {
+        const dragType = this._committingDragType ?? this._dragType;
+        if (!this._hasMoved || dragType !== 'point') return;
+        for (const { contourIndex, nodeIndex } of this.selectedPoints) {
+            const contour = getEditableContour(drawing.shapes?.[contourIndex]);
+            if (!contour?.nodes[nodeIndex]) continue;
+            if (isOffCurveNode(contour.nodes[nodeIndex])) {
+                realignOppositeSmoothHandle(contour, nodeIndex);
+                continue;
+            }
+            const { prevIndex, nextIndex } = getAdjacentNodeIndices(
+                contour,
+                nodeIndex
+            );
+            for (const index of [prevIndex, nextIndex])
+                if (index !== null && contour.nodes[index].smooth)
+                    realignSmoothHandles(contour, index);
+        }
+    }
+    /**
+     * Snapping counts from where the first dragged point was when the drag
+     * began. A remote edit has moved it, or it is gone and the next one takes
+     * its place, which has come as far as the pointer.
+     */
+    private moveSnapStart(shown: { x: number; y: number } | null): void {
+        const after = this._getPrimaryDragNodePos();
+        const snap = this.pointDragSnapState;
+        if (snap.kind !== 'tracking') return;
+        const { startNodePos: start, startMouse } = snap;
+        const before =
+            shown ??
+            (start &&
+                startMouse && {
+                    x:
+                        start.x +
+                        Math.round(this.lastGlyphX ?? startMouse.x) -
+                        Math.round(startMouse.x),
+                    y:
+                        start.y +
+                        Math.round(this.lastGlyphY ?? startMouse.y) -
+                        Math.round(startMouse.y)
+                });
+        if (!before || !after) return;
+        const move = (pos: { x: number; y: number } | null) =>
+            pos && {
+                ...pos,
+                x: pos.x + after.x - before.x,
+                y: pos.y + after.y - before.y
+            };
+        snap.startNodePos = move(snap.startNodePos);
+        snap.dragStartPointPosition = move(snap.dragStartPointPosition);
+    }
     /** Point what a drag remembers by index at the same items again. */
     private followDragState(
         map: DrawingIndexMaps,
-        before: Babelfont.Layer
+        before: Babelfont.Layer,
+        after: Babelfont.Layer
     ): void {
         const moved = (before.shapes ?? []).some(
             (shape, contourIndex) =>
@@ -2876,7 +2953,30 @@ export class OutlineEditor {
                 )
         );
         this._snapCandidateCache = null;
-        if (!moved) return;
+        const pen = this.activePenDrag;
+        const held = [
+            ...this.selectedPoints.map(({ contourIndex }) => contourIndex),
+            ...this.selectedComponents,
+            ...(pen ? [pen] : (this.activePenThicknessDrag?.entries ?? [])).map(
+                ({ contourIndex }) => contourIndex
+            )
+        ];
+        const changed =
+            held.some(
+                (index) =>
+                    !isSameItem(
+                        before.shapes?.[index],
+                        after.shapes?.[map.shape(index) ?? -1]
+                    )
+            ) ||
+            this.selectedAnchors.some(
+                (index) =>
+                    !isSameItem(
+                        before.anchors?.[index],
+                        after.anchors?.[map.anchor(index) ?? -1]
+                    )
+            );
+        if (!moved && !changed) return;
         if (
             this._proportionalNudgeDrag ||
             this.selectionResizeSnapshot ||
@@ -2935,9 +3035,9 @@ export class OutlineEditor {
     /** Point everything that names an item by index at the same item again. */
     private remapCanvasReferences(
         before: Babelfont.Layer | null,
-        after: Babelfont.Layer | null
+        after: Babelfont.Layer | null,
+        map = mapDrawingIndices(before, after)
     ): void {
-        const map = mapDrawingIndices(before, after);
         this.selectedPoints = keepMapped(this.selectedPoints, map.node);
         this.selectedComponents = keepMapped(
             this.selectedComponents,
@@ -8063,26 +8163,28 @@ export class OutlineEditor {
                     }
                 }
                 if (sameStructure) {
-                    withSuppressedModelRecording(() => {
-                        withSuppressedMetricsKeyRecompute(() => {
-                            let anyChanged = false;
-                            for (let i = 0; i < modelAnchors.length; i++) {
-                                const src = currentDrawingData.anchors![i];
-                                const dst = modelAnchors[i];
-                                if (!src || !dst) continue;
-                                if (dst.x !== src.x) {
-                                    dst.x = src.x;
-                                    anyChanged = true;
+                    this.writeFromCanvas(() =>
+                        withSuppressedModelRecording(() => {
+                            withSuppressedMetricsKeyRecompute(() => {
+                                let anyChanged = false;
+                                for (let i = 0; i < modelAnchors.length; i++) {
+                                    const src = currentDrawingData.anchors![i];
+                                    const dst = modelAnchors[i];
+                                    if (!src || !dst) continue;
+                                    if (dst.x !== src.x) {
+                                        dst.x = src.x;
+                                        anyChanged = true;
+                                    }
+                                    if (dst.y !== src.y) {
+                                        dst.y = src.y;
+                                        anyChanged = true;
+                                    }
                                 }
-                                if (dst.y !== src.y) {
-                                    dst.y = src.y;
-                                    anyChanged = true;
-                                }
-                            }
-                            if (anyChanged)
-                                drawingModel.invalidateLayoutCache?.();
-                        });
-                    });
+                                if (anyChanged)
+                                    drawingModel.invalidateLayoutCache?.();
+                            });
+                        })
+                    );
                     return;
                 }
             }
@@ -9736,12 +9838,14 @@ export class OutlineEditor {
                 );
             }
             for (const target of targets) {
-                if (
-                    !fontManager.syncDrawingFromModelToStorage(
+                // Writes back what the model has.
+                const synced = this.writeFromCanvas(() =>
+                    fontManager.syncDrawingFromModelToStorage(
                         target.glyphName,
                         target.layerId
                     )
-                ) {
+                );
+                if (!synced) {
                     throw new Error(
                         `Unable to sync ${options.contextLabel} ${target.glyphName}/${target.layerId} into canonical storage.`
                     );
@@ -16679,9 +16783,12 @@ export class OutlineEditor {
     }
     private abortActiveDragTransaction(): void {
         // The abort does not know of a guide drag that is not recorded yet.
-        const guidePos = this.getSelectedStationGuidePos();
-        if (this._stationGuideDrag && guidePos)
-            this.putStationGuide(guidePos, this._stationGuideDrag.from);
+        if (this._stationGuideDrag) {
+            this.followStationGuides();
+            const pos = this.getSelectedStationGuidePos();
+            const drag = pos && this.followStationGuideDrag(pos);
+            if (drag) this.putStationGuide(pos, drag.from);
+        }
         // The abort rebuilds the model; the drag must not go back into it.
         this.endDragMerging();
         this._dragTransactionGeneration =
@@ -16835,10 +16942,12 @@ export class OutlineEditor {
             if (!modelGuide?.pos) return;
             try {
                 // The commit writes the drawing.
-                withSuppressedModelRecording(() => {
-                    modelGuide.pos.x += localDeltaX;
-                    modelGuide.pos.y += localDeltaY;
-                });
+                this.writeFromCanvas(() =>
+                    withSuppressedModelRecording(() => {
+                        modelGuide.pos.x += localDeltaX;
+                        modelGuide.pos.y += localDeltaY;
+                    })
+                );
             } catch (error) {
                 this.cancelGuideDrag();
                 reportRefusedEdit(error);
@@ -16876,12 +16985,11 @@ export class OutlineEditor {
         const pos = this.getSelectedStationGuidePos();
         if (!pos) return;
         const { x, y } = pos;
-        const drag = (this._stationGuideDrag ??= {
+        const drag = this.followStationGuideDrag(pos) ?? {
             from: { x, y },
             to: { x, y }
-        });
-        // A remote edit of the station takes the drag out of the model.
-        if (x !== drag.to.x || y !== drag.to.y) drag.from = { x, y };
+        };
+        this._stationGuideDrag = drag;
         drag.to = { x: drag.to.x + deltaX, y: drag.to.y + deltaY };
         try {
             this.putStationGuide(pos, drag.to);
@@ -16889,6 +16997,19 @@ export class OutlineEditor {
             this.cancelGuideDrag();
             reportRefusedEdit(error);
         }
+    }
+    /**
+     * A remote edit of the station takes the drag out of the model, and may
+     * have moved the guide: the drag goes on from there.
+     */
+    private followStationGuideDrag(pos: { x: number; y: number }) {
+        const drag = this._stationGuideDrag;
+        if (drag && (pos.x !== drag.to.x || pos.y !== drag.to.y)) {
+            const { from, to } = drag;
+            drag.from = { x: pos.x, y: pos.y };
+            drag.to = { x: pos.x + to.x - from.x, y: pos.y + to.y - from.y };
+        }
+        return drag;
     }
     private getSelectedStationGuidePos(): { x: number; y: number } | null {
         const handle = this.selectedGuideHandle;
@@ -16909,9 +17030,9 @@ export class OutlineEditor {
     /** Record the drag of a station guide in the open transaction. */
     private commitStationGuideDrag(): void {
         this.followStationGuides();
-        const drag = this._stationGuideDrag;
         const pos = this.getSelectedStationGuidePos();
-        if (!drag || !pos) return;
+        const drag = pos && this.followStationGuideDrag(pos);
+        if (!drag) return;
         this.putStationGuide(pos, drag.from);
         pos.x = drag.to.x;
         pos.y = drag.to.y;
@@ -17549,6 +17670,8 @@ export class OutlineEditor {
                             syncedToYDoc = true;
                         } else if (
                             isNoOpDragByDescription &&
+                            // A remote edit may have moved it back again.
+                            this._dragMerges === 0 &&
                             !hasMetricsKeySideChange
                         ) {
                             // A drag moved during interaction but returned to the same

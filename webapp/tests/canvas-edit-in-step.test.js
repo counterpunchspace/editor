@@ -194,6 +194,49 @@ describe('station guides', () => {
         ]);
     });
 
+    test.each([
+        ['released', [100, 262, 300]],
+        ['cancelled', [100, 222, 300]]
+    ])(
+        'a drag that is %s goes on from where the peer put the guide',
+        async (end, result) => {
+            await c.drag([0, 200], [0, 40], {
+                hover: () => {
+                    c.editor.hoveredGuideHandle = {
+                        scope: 'station',
+                        index: 1
+                    };
+                },
+                beforeRelease: () =>
+                    byThePeer((station) => {
+                        station.guides[1].pos.y = 222;
+                    }),
+                release: end === 'released'
+            });
+            c.editor.cancelActivePointerDrag();
+            expect(
+                window.currentFontModel.stations[0].guides.map(
+                    ({ pos }) => pos.y
+                )
+            ).toEqual(result);
+            expect(ys()).toEqual(result);
+        }
+    );
+
+    test('a cancelled drag finds its guide after another is gone', async () => {
+        await c.drag([0, 200], [0, 40], {
+            hover: () => {
+                c.editor.hoveredGuideHandle = { scope: 'station', index: 1 };
+            },
+            beforeRelease: () => byThePeer((station) => station.removeGuide(0)),
+            release: false
+        });
+        c.editor.cancelActivePointerDrag();
+        expect(
+            window.currentFontModel.stations[0].guides.map(({ pos }) => pos.y)
+        ).toEqual([200, 300]);
+    });
+
     test('a cancelled drag leaves them where they were', async () => {
         await c.drag([0, 200], [0, 40], {
             hover: () => {
@@ -336,6 +379,227 @@ describe('a remote edit during a drag', () => {
         expect(node(c.mine('n'), 0, 0)).toEqual([100, 0]);
         expect(node(c.mine('n'), 0, 1)).toEqual([401, 0]);
         expect(node(c.mine('n'), 1, 2)).toEqual([250, 755]);
+        expectEqualRooms('n');
+    });
+});
+
+describe('only what the drag moved is put on top of a remote edit', () => {
+    const openTwoDrawings = () => {
+        const [n] = glyphs();
+        n.layers.push({
+            ...clone(n.layers[0]),
+            id: 'L2',
+            master: { type: 'AssociatedWithMaster', master: 'M1' }
+        });
+        open([n], 'n');
+    };
+    /** Let a live save write the drag so far, then drag on to `to`. */
+    const dragOn = async (to) => {
+        await c.editor.flushPendingDragMetricsUpdate('mouse-drag-outline');
+        expect(c.model('n').shapes[0].asPath().nodes[0].x).toBe(70);
+        [c.canvas.mouseX, c.canvas.mouseY] = to;
+        c.editor.onMouseMove(c.mouse(...to));
+    };
+    test.each([
+        ['on', [70, 0]],
+        ['back to where it began', [100, 0]]
+    ])(
+        'an edit of another drawing, with the drag gone %s since the last live save',
+        async (_, to) => {
+            openTwoDrawings();
+            await c.drag([100, 0], [-30, 10], {
+                hover: hoverPoint(0, 0),
+                release: false
+            });
+            await dragOn(to);
+            c.collaborator(
+                'n',
+                (d) => {
+                    d.shapes[1].nodes[2].y = 755;
+                },
+                'L2'
+            );
+            await c.editor.onMouseUp(c.mouse(...to));
+            expect(node(c.mine('n'), 0, 0)).toEqual(to);
+            expect(node(c.mine('n', 'L2'), 1, 2)).toEqual([250, 755]);
+            expectEqualRooms('n');
+        }
+    );
+
+    test('both move the same point', async () => {
+        await c.drag([100, 0], [-30, 0], {
+            hover: hoverPoint(0, 0),
+            during: () =>
+                c.collaborator('n', (d) => {
+                    d.shapes[0].nodes[0].x += 7;
+                    d.shapes[0].nodes[0].y += 5;
+                })
+        });
+        expect(node(c.mine('n'), 0, 0)).toEqual([77, 5]);
+        await c.engine.undo();
+        expect(node(c.mine('n'), 0, 0)).toEqual([107, 5]);
+        expectEqualRooms('n');
+    });
+
+    test('a node of a contour that is dragged as a whole', async () => {
+        c.editor.selectedPoints = [0, 1, 2, 3].map((nodeIndex) => ({
+            contourIndex: 0,
+            nodeIndex
+        }));
+        await c.drag([100, 0], [-30, 0], {
+            hover: hoverPoint(0, 0),
+            during: () =>
+                c.collaborator('n', (d) => {
+                    d.shapes[0].nodes[2].x += 50;
+                })
+        });
+        expect([0, 1, 2, 3].map((i) => node(c.mine('n'), 0, i))).toEqual([
+            [70, 0],
+            [370, 0],
+            [420, 500],
+            [70, 500]
+        ]);
+    });
+
+    test('the scale of a dragged component', async () => {
+        c.edit('q');
+        await c.drag([250, 250], [0, 20], {
+            hover: () => {
+                c.editor.hoveredComponentIndex = 0;
+            },
+            during: () =>
+                c.collaborator('q', (d) => {
+                    d.shapes[0].transform.scale = [2, 2];
+                    d.shapes[0].transform.translation = [30, 5];
+                })
+        });
+        expect(c.mine('q').shapes[0].transform).toMatchObject({
+            scale: [2, 2],
+            translation: [30, 25]
+        });
+        expectEqualRooms('q');
+    });
+
+    test('the angle of a dragged guide', async () => {
+        await c.drag([0, 300], [0, 40], {
+            hover: () => {
+                c.editor.hoveredGuideHandle = { scope: 'drawing', index: 0 };
+            },
+            during: () =>
+                c.collaborator('n', (d) => {
+                    d.guides[0].pos.angle = 45;
+                })
+        });
+        expect(c.mine('n').guides[0].pos).toEqual({ x: 0, y: 340, angle: 45 });
+    });
+
+    test('the width while a sidebearing is dragged', async () => {
+        await c.drag([0, 0], [-20, 0], {
+            hover: () => {
+                c.editor.hoveredSidebearingHandle = {
+                    side: 'left',
+                    editable: true
+                };
+            },
+            during: () =>
+                c.collaborator('n', (d) => {
+                    d.width += 100;
+                    d.shapes.push(box(600, 0, 700, 100));
+                })
+        });
+        expect(c.mine('n').width).toBe(620);
+        // The new contour moves along.
+        expect(node(c.mine('n'), 0, 0)).toEqual([120, 0]);
+        expect(node(c.mine('n'), 2, 0)).toEqual([620, 0]);
+        expectEqualRooms('n');
+    });
+
+    test('a smooth point stays smooth', async () => {
+        const [n] = glyphs();
+        n.layers[0].shapes = [
+            {
+                closed: false,
+                nodes: [
+                    [0, 0, 'Curve'],
+                    [25, 80, 'OffCurve'],
+                    [70, 0, 'OffCurve'],
+                    [100, 0, 'Curve', true],
+                    [130, 0, 'OffCurve'],
+                    [175, -80, 'OffCurve'],
+                    [200, 0, 'Curve']
+                ].map(([x, y, nodetype, smooth]) => ({
+                    x,
+                    y,
+                    nodetype,
+                    ...(smooth && { smooth })
+                }))
+            }
+        ];
+        open([n], 'n');
+        const inLine = () => {
+            const [a, b, d] = [2, 3, 4].map((i) => node(c.mine('n'), 0, i));
+            return (
+                (b[0] - a[0]) * (d[1] - b[1]) - (b[1] - a[1]) * (d[0] - b[0])
+            );
+        };
+        await c.drag([130, 0], [0, 30], {
+            hover: hoverPoint(0, 4),
+            beforeRelease: () =>
+                c.collaborator('n', (d) => {
+                    for (const i of [2, 3, 4]) d.shapes[0].nodes[i].y += 200;
+                    // Turned, so moving it on top bends the curve.
+                    d.shapes[0].nodes[2].y -= 40;
+                    d.shapes[0].nodes[4].y += 40;
+                })
+        });
+        expect(node(c.mine('n'), 0, 3)).toEqual([100, 200]);
+        expect(node(c.mine('n'), 0, 4)).toEqual([130, 270]);
+        expect(inLine()).toBeCloseTo(0, 6);
+        expectEqualRooms('n');
+    });
+
+    test('a contour that takes the place of the dragged one', async () => {
+        const [n] = glyphs();
+        n.layers[0].shapes.length = 1;
+        open([n], 'n');
+        await c.drag([100, 0], [-30, 0], {
+            hover: hoverPoint(0, 0),
+            during: () => {
+                c.collaborator('n', (d) => {
+                    d.shapes = [box(600, 600, 700, 700)];
+                    d.shapes[0].closed = false;
+                });
+            }
+        });
+        expect(node(c.mine('n'), 0, 0)).toEqual([600, 600]);
+        expectEqualRooms('n');
+    });
+
+    test('a point a resize would put back', async () => {
+        c.editor.selectedPoints = [0, 1, 2, 3].map((nodeIndex) => ({
+            contourIndex: 0,
+            nodeIndex
+        }));
+        await c.drag([400, 250], [100, 0], {
+            hover: () => {
+                c.editor.hoveredResizeHandle = {
+                    key: 'right',
+                    x: 400,
+                    y: 250,
+                    actualX: 400,
+                    actualY: 250,
+                    xRole: 1,
+                    yRole: 0,
+                    cursor: 'ew-resize'
+                };
+            },
+            during: () =>
+                c.collaborator('n', (d) => {
+                    d.shapes[0].nodes[2].y = 555;
+                })
+        });
+        expect(node(c.mine('n'), 0, 2)[1]).toBe(555);
+        expect(node(c.mine('n'), 0, 1)[0]).toBeGreaterThan(400);
         expectEqualRooms('n');
     });
 });
@@ -643,6 +907,52 @@ describe('own edits need no reload', () => {
         for (const x of [100, 70])
             await c.drag([x, 0], [-30, 0], { hover: hoverPoint(0, 0) });
         expect(node(c.mine('n'), 0, 0)).toEqual([40, 0]);
+        expect(reload).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        [
+            'guide',
+            'n',
+            [0, 300],
+            (editor) => {
+                editor.hoveredGuideHandle = { scope: 'drawing', index: 0 };
+            }
+        ],
+        [
+            'sidebearing',
+            'n',
+            [0, 0],
+            (editor) => {
+                editor.hoveredSidebearingHandle = {
+                    side: 'left',
+                    editable: true
+                };
+            }
+        ],
+        [
+            'anchor',
+            'n',
+            [250, 500],
+            (editor) => {
+                editor.hoveredAnchorIndex = 0;
+            }
+        ],
+        [
+            'component',
+            'q',
+            [250, 250],
+            (editor) => {
+                editor.hoveredComponentIndex = 0;
+            }
+        ]
+    ])('after the drag of a %s', async (_, name, from, hover) => {
+        c.edit(name);
+        const reload = reloads();
+        const before = c.mine(name);
+        await c.drag(from, [20, 20], { hover: () => hover(c.editor) });
+        expect(c.mine(name)).not.toEqual(before);
+        c.editor.beginCanvasEdit();
         expect(reload).not.toHaveBeenCalled();
     });
 

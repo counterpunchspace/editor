@@ -22,23 +22,27 @@ function idsOf(item: Item): string[] {
     return ids.filter((id): id is string => typeof id === 'string' && !!id);
 }
 
-const nameOf = (item: Item): string => {
+/** What an anchor, a guide or a component is called; contours have no name. */
+const nameOf = (item: Item): string | undefined => {
     const inner = unwrapShape(item);
-    return JSON.stringify([inner?.reference, inner?.name, inner?.nodetype]);
+    return inner?.nodes || inner?.nodetype
+        ? undefined
+        : (inner?.reference ?? inner?.name ?? '');
 };
 
 /** A transform may be stored as a matrix or as its parts, in any order. */
-const affineOf = (transform: Item['transform']): number[] =>
+export const affineOf = (transform: Item['transform']): number[] =>
     (Array.isArray(transform)
         ? transform
         : DecomposedAffineTransform.toAffine(transform ?? {})
     ).map((value: number) => Math.round(value * 1e6) / 1e6 + 0);
 
-/** Where the item is; a structural edit may replace its ids. */
+/** What the item looks like; a structural edit may replace its ids. */
 const contentOf = (item: Item): string => {
     const inner = unwrapShape(item);
     return JSON.stringify([
         nameOf(item),
+        inner?.nodetype,
         inner?.x,
         inner?.y,
         inner?.pos && [inner.pos.x, inner.pos.y, inner.pos.angle],
@@ -48,9 +52,12 @@ const contentOf = (item: Item): string => {
 };
 
 /**
- * Map old indices to new ones: by id where the item has one, else by content,
- * else by name while the count of that name is the same. Anything else is
- * gone. An index that never belonged to the old list stays as it is.
+ * Map old indices to new ones. An item is the same if it has the same id, or
+ * else the same content: a structural edit writes all contours of a drawing
+ * anew, with new ids. When no id is left to go by, an item that has changed as
+ * well is told by its name, its nodes or its neighbours (`matchChanged`).
+ * Anything else is gone. An index that never belonged to the old list stays
+ * as it is.
  */
 export function mapItemIndices(
     before: Item[] | null | undefined,
@@ -66,49 +73,120 @@ export function mapItemIndices(
     };
 }
 
+/** Whether two items look the same, whatever their ids. */
+export const isSameItem = (a: unknown, b: unknown): boolean =>
+    !!a && !!b && contentOf(a) === contentOf(b);
+
+type Match = (oldIndex: number, newIndex: number | undefined) => void;
+
 function matchItems(oldItems: Item[], newItems: Item[]): Map<number, number> {
     const matches = new Map<number, number>();
     const openNew = new Set(newItems.keys());
-    const match = (oldIndex: number, newIndex: number | undefined): void => {
+    const match: Match = (oldIndex, newIndex) => {
         if (newIndex === undefined || !openNew.delete(newIndex)) return;
         matches.set(oldIndex, newIndex);
     };
+    const openOld = (): number[] =>
+        [...oldItems.keys()].filter((index) => !matches.has(index));
     const byId = new Map<string, number>();
     for (const [index, item] of newItems.entries())
         for (const id of idsOf(item)) byId.set(id, index);
-    const oldIds = oldItems.map(idsOf);
-    const sharesIds = oldIds.some((ids) => ids.some((id) => byId.has(id)));
-    for (const [index, ids] of oldIds.entries())
-        match(index, byId.get(ids.find((id) => byId.has(id)) ?? ''));
-    for (const keyOf of [contentOf, nameOf]) {
-        const byName = keyOf === nameOf;
-        const group = (items: Item[], indices: Iterable<number>) => {
-            const groups = new Map<string, number[]>();
-            for (const index of indices) {
-                // Another content under another id is another item.
-                if (byName && sharesIds && idsOf(items[index]).length > 0)
-                    continue;
-                const key = keyOf(items[index]);
-                const members = groups.get(key);
-                if (members) members.push(index);
-                else groups.set(key, [index]);
-            }
-            return groups;
-        };
-        const oldGroups = group(
-            oldItems,
-            [...oldItems.keys()].filter((index) => !matches.has(index))
+    for (const [index, item] of oldItems.entries())
+        match(index, byId.get(idsOf(item).find((id) => byId.has(id)) ?? ''));
+    const idsSurvive = matches.size > 0;
+
+    const newByContent = groupBy([...openNew], (i) => contentOf(newItems[i]));
+    for (const index of openOld())
+        match(index, newByContent.get(contentOf(oldItems[index]))?.shift());
+
+    // Where ids survive, one that is gone says the item is gone.
+    const unknown = (items: Item[], indices: number[]): number[] =>
+        indices.filter(
+            (index) => !idsSurvive || idsOf(items[index]).length === 0
         );
-        const newGroups = group(newItems, [...openNew]);
-        for (const [key, oldIndices] of oldGroups) {
-            const newIndices = newGroups.get(key) ?? [];
-            if (byName && oldIndices.length !== newIndices.length) continue;
-            oldIndices.forEach((oldIndex, position) =>
-                match(oldIndex, newIndices[position])
-            );
-        }
-    }
+    matchChanged(
+        oldItems,
+        newItems,
+        unknown(oldItems, openOld()),
+        unknown(newItems, [...openNew]),
+        matches,
+        match
+    );
     return matches;
+}
+
+function groupBy<K>(
+    indices: number[],
+    keyOf: (index: number) => K
+): Map<K, number[]> {
+    const groups = new Map<K, number[]>();
+    for (const index of indices) {
+        const key = keyOf(index);
+        const group = groups.get(key);
+        if (group) group.push(index);
+        else groups.set(key, [index]);
+    }
+    return groups;
+}
+
+function matchChanged(
+    oldItems: Item[],
+    newItems: Item[],
+    oldIndices: number[],
+    newIndices: number[],
+    matches: ReadonlyMap<number, number>,
+    match: Match
+): void {
+    // By name, while the count of that name is the same.
+    const newNames = groupBy(newIndices, (index) => nameOf(newItems[index]));
+    for (const [name, group] of groupBy(oldIndices, (index) =>
+        nameOf(oldItems[index])
+    )) {
+        const others = newNames.get(name) ?? [];
+        if (name !== undefined && others.length === group.length)
+            group.forEach((index, position) => match(index, others[position]));
+    }
+    // A contour, by at least half of its nodes.
+    const nodesOf = (item: Item): Item[] | undefined =>
+        unwrapShape(item)?.nodes;
+    for (const index of oldIndices) {
+        const nodes = nodesOf(oldItems[index]);
+        if (!nodes) continue;
+        const known = new Set(nodes.map(contentOf));
+        const shared = (candidate: number): number => {
+            const others = nodesOf(newItems[candidate]) ?? [];
+            const count = others.filter((n) => known.has(contentOf(n))).length;
+            return count * 2 >= Math.min(nodes.length, others.length)
+                ? count
+                : 0;
+        };
+        const taken = new Set(matches.values());
+        const [best] = newIndices
+            .filter((candidate) => !taken.has(candidate) && shared(candidate))
+            .sort((a, b) => shared(b) - shared(a));
+        match(index, best);
+    }
+    // A node, by its place between two nodes that are known.
+    if (matches.size === 0) return;
+    const [oldOpen, newOpen] = [new Set(oldIndices), new Set(newIndices)];
+    for (const used of matches.values()) newOpen.delete(used);
+    for (let start = 0; start < oldItems.length; start++) {
+        if (matches.has(start) || !oldItems[start]?.nodetype) continue;
+        let end = start;
+        while (end < oldItems.length && !matches.has(end)) end++;
+        const from = start === 0 ? 0 : matches.get(start - 1)! + 1;
+        const to =
+            end === oldItems.length ? newItems.length : matches.get(end)!;
+        const run = oldItems.slice(start, end);
+        const isSame = (item: Item, offset: number): boolean =>
+            oldOpen.has(start + offset) &&
+            newOpen.has(from + offset) &&
+            newItems[from + offset].nodetype === item.nodetype;
+        if (to - from === run.length && run.every(isSame))
+            for (const offset of run.keys())
+                match(start + offset, from + offset);
+        start = end;
+    }
 }
 
 export type DrawingIndexMaps = {

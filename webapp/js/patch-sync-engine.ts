@@ -18536,6 +18536,19 @@ export class PatchSyncEngine {
             )
         );
     }
+    /**
+     * Take what a drag under way wrote into the model’s drawing out of it
+     * again. It reports no rebuild: the drag asks for it during one.
+     */
+    restoreDrawingFromYDoc(glyphName: string, layerId: string): boolean {
+        const wasSyncing = this._isSyncing;
+        this._isSyncing = true;
+        try {
+            return this._patchDrawingFromYDocInner({ glyphName, layerId });
+        } finally {
+            this._isSyncing = wasSyncing;
+        }
+    }
     private _patchDrawingFromYDoc(scopeHint: {
         glyphName: string;
         layerId: string;
