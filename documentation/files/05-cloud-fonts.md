@@ -6,7 +6,7 @@ A **cloud font** is hosted on Counterpunch’s servers so you and invited teamma
 
 You need a Counterpunch account to save or open cloud fonts. Signing in from the launcher or **Save As** sends a 6-digit code to your email — paste it right inside the dialog without leaving the editor or closing your open fonts.
 
-How many cloud fonts and glyphs a font can have depends on the **owner’s** plan (for example, Basic includes 1 cloud font up to 1,000 glyphs).
+How many cloud fonts someone can have, and how many glyphs each, depends on the **owner’s** plan. The [pricing page](https://counterpunch.space/pricing/) shows the current limits.
 
 ## Saving, opening, and inviting collaborators
 
