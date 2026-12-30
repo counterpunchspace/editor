@@ -98,6 +98,12 @@ export async function saveCurrentFontToCloud(
 
 export function editorHrefWithTestMode(href: string): string {
     const url = new URL(href, LOCAL_EDITOR_ORIGIN);
+    // A local website stack links to the one editor port it was started with.
+    // Open the editor under test, which may be served from another port.
+    const editor = new URL(LOCAL_EDITOR_ORIGIN);
+    if (url.hostname === 'localhost' && editor.hostname === 'localhost') {
+        url.host = editor.host;
+    }
     url.searchParams.set('test', 'true');
     url.searchParams.set('examples', 'core');
     return url.toString();

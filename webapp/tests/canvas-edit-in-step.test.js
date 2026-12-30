@@ -3,6 +3,8 @@
  * selection and a drag under way do when a collaborator’s edit arrives.
  */
 const { fontInterpolation } = require('../js/font-interpolation');
+const { createLinkedPreviewHost } = require('../js/change-bridge-init');
+const { LinkedLivePreviewReceiver } = require('../js/linked-live-preview');
 const {
     box,
     clone,
@@ -814,6 +816,78 @@ describe('other drawings', () => {
         await settle();
         expect(node(c.mine('n'), 0, 0)).toEqual([101, 0]);
         expect(node(c.mine('n'), 0, 2)).toEqual([400, 555]);
+        expectEqualRooms('n');
+    });
+});
+
+describe('an own edit while a linked window’s live preview is shown', () => {
+    let receiver;
+    let before;
+    beforeEach(() => {
+        before = window.windowSync;
+        receiver = new LinkedLivePreviewReceiver({
+            ...createLinkedPreviewHost(c.engine),
+            stageOverlay: async () => true,
+            requestCompile() {},
+            repaint: () => {
+                c.editor.refreshSelectedDrawingFromModel();
+            },
+            clearOverlay() {},
+            recompile() {}
+        });
+        window.windowSync = {
+            takeBackLivePreview: () => receiver.takeBack()
+        };
+    });
+    afterEach(() => {
+        receiver.destroy();
+        window.windowSync = before;
+    });
+    /** The other window nudges the first contour in the drawing it has. */
+    const preview = async (drawing) => {
+        const layerData = clone(drawing);
+        for (const point of layerData.shapes[0].nodes) point.x += 30;
+        receiver.receive('other:1', {
+            model: [{ glyphName: 'n', layerId: 'M1', layerData }],
+            overlay: [],
+            compile: null
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const shown = c.editor.getCurrentDrawingDataFromStack();
+        expect(shown.shapes).toHaveLength(drawing.shapes.length);
+        expect(node(shown, 0, 0)).toEqual([130, 0]);
+    };
+
+    test('writes nothing of the preview', async () => {
+        await preview(c.mine('n'));
+        c.editor.selectedAnchors = [0];
+        await c.press('ArrowUp');
+        await settle();
+        expect(node(c.mine('n'), 0, 0)).toEqual([100, 0]);
+        expect(c.mine('n').anchors[0].y).toBe(501);
+        expectEqualRooms('n');
+    });
+
+    test('keeps a contour the other window did not have yet', async () => {
+        const older = c.mine('n');
+        c.collaborator('n', (d) => {
+            d.shapes.push(box(300, 600, 400, 700));
+        });
+        await preview(older);
+        c.editor.selectedAnchors = [0];
+        await c.press('ArrowUp');
+        await settle();
+        expect(c.mine('n').shapes).toHaveLength(3);
+        expect(node(c.mine('n'), 0, 0)).toEqual([100, 0]);
+        expectEqualRooms('n');
+    });
+
+    test('Delete takes out only what is selected', async () => {
+        await preview(c.mine('n'));
+        c.editor.selectedPoints = [{ contourIndex: 1, nodeIndex: 0 }];
+        await c.press('Delete');
+        expect(c.mine('n').shapes[1].nodes).toHaveLength(3);
+        expect(node(c.mine('n'), 0, 0)).toEqual([100, 0]);
         expectEqualRooms('n');
     });
 });
