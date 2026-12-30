@@ -1305,7 +1305,8 @@ function takeTransactionBack(
     }: ChangeLogEntry,
     state: HistoryState
 ): boolean {
-    if (historyAction !== 'undo' || transactionId === null) return false;
+    // An older entry may have none at all.
+    if (historyAction !== 'undo' || !transactionId) return false;
     const key = `${targetHistoryItemId} ${windowId} ${transactionId}`;
     // Each entry of the same undo comes here.
     if (state.takenBack.has(key)) return true;
