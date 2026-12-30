@@ -75,10 +75,15 @@ export type LostEdit = LostStructuralEdit & {
     } | null;
 };
 
+type AssessedEdits = Pick<CombinedEdits, 'drawings'> & {
+    /** Names the drawings of the glyph that got different edits. */
+    apart: string;
+};
+
 type OpenNotice = {
     edits: LostEdit[];
     /** By document; as it was when an edit of the glyph was last lost. */
-    combined: Map<string, CombinedEdits>;
+    combined: Map<string, AssessedEdits>;
     notice: Notice;
     addedAt: number;
 };
@@ -184,27 +189,30 @@ const editsOf = (edits: readonly LostEdit[], documentId: string): LostEdit[] =>
 /** Looks again at what the lost edits of one glyph and those that stand give. */
 function assess({ edits, combined }: OpenNotice, documentId: string): void {
     const lost = editsOf(edits, documentId);
-    if (lost.length) combined.set(documentId, combineEdits(lost));
-    else combined.delete(documentId);
+    if (!lost.length) {
+        combined.delete(documentId);
+        return;
+    }
+    const { drawings, apart } = combineEdits(lost);
+    combined.set(documentId, { drawings, apart: apartMessage(lost[0], apart) });
 }
 
-/** Names the drawings of a glyph that got different edits. */
-function apartMessage({ edits, combined }: OpenNotice): string {
-    return [...combined]
-        .map(([documentId, { apart }]) => {
-            const glyph = findGlyph(editsOf(edits, documentId)[0]);
-            const drawings = (glyph?.drawings ?? []).filter(
-                ({ id }) => id && apart.includes(id)
-            );
-            if (!drawings.length) return '';
-            const names = drawings.map((drawing) => drawing.getComputedName());
-            return ` In ‘${glyph!.name}’, ${listed(names, ' and ')} no longer fit each other.`;
-        })
-        .join('');
+function apartMessage(edit: LostEdit, apart: readonly string[]): string {
+    if (!apart.length) return '';
+    const glyph = findGlyph(edit);
+    const names = (glyph?.drawings ?? [])
+        .filter(({ id }) => id && apart.includes(id))
+        .map((drawing) => drawing.getComputedName());
+    return names.length
+        ? ` In ‘${glyph!.name}’, ${listed(names, ' and ')} no longer fit each other.`
+        : '';
 }
 
-const noticeMessage = (open: OpenNotice): string =>
-    lostEditMessage(open.edits) + apartMessage(open);
+const noticeMessage = ({ edits, combined }: OpenNotice): string =>
+    [
+        lostEditMessage(edits),
+        ...[...combined.values()].map(({ apart }) => apart)
+    ].join('');
 
 function lostShapes(edit: LostEdit): {
     paths: PastePath[];
@@ -457,7 +465,7 @@ function showLostEditNotice(edit: LostEdit): void {
     }
     const added = {
         edits: [edit],
-        combined: new Map<string, CombinedEdits>(),
+        combined: new Map<string, AssessedEdits>(),
         addedAt: Date.now()
     } as OpenNotice;
     assess(added, edit.documentId);

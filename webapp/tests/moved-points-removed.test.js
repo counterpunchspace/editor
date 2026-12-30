@@ -362,7 +362,7 @@ test('finding them takes a few steps for each point, however much was edited', (
     const client = b.engine._docForId(GLYPH).clientID;
     const positions = {
         // An item of this window that none of the commits wrote.
-        _map: { get: () => ({ id: { client, clock: 1e9 } }) }
+        itemIds: (ids) => ids.map(() => [client, 1e9])
     };
     const drawing = {
         get: (key) => (key === 'geometryTopology' ? structure : positions)

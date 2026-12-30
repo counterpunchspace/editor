@@ -72,22 +72,24 @@ const hasFixedPlace = ({ format_specific: extra }: Record<string, unknown>) =>
  */
 function isAsSeen(
     { structures, geometry }: LostStructuralEdit,
-    now: StoredGeometry
+    doc: Parameters<typeof readGeometry>[0],
+    drawingId: string
 ): boolean {
     if (!structures) return false;
-    return touchedShapes(structures.base, structures.ours).every(
-        ({ id: shape, points }) => {
-            // Not known, as after a reload.
-            if (!geometry) return false;
-            const isSame = (key: keyof StoredGeometry, id: string): boolean =>
+    const touched = touchedShapes(structures.base, structures.ours);
+    if (!touched.length) return true;
+    // Not known, as after a reload.
+    if (!geometry) return false;
+    const points = touched.flatMap((shape) => shape.points);
+    const shapes = touched.map(({ id }) => id);
+    const now = readGeometry(doc, drawingId, { points, shapes });
+    const isSame = (key: keyof StoredGeometry, ids: string[]): boolean =>
+        ids.every(
+            (id) =>
                 id in geometry[key] &&
-                textOf(geometry[key][id]) === textOf(now[key][id]);
-            return (
-                isSame('data', shape) &&
-                points.every((id) => isSame('positions', id))
-            );
-        }
-    );
+                textOf(geometry[key][id]) === textOf(now?.[key][id])
+        );
+    return isSame('data', shapes) && isSame('positions', points);
 }
 
 /** Whether the glyph can have the component: it exists, and makes no loop. */
@@ -136,8 +138,7 @@ function canPutBack(
     glyphName: string
 ): boolean {
     const edit = lost.find((candidate) => candidate.drawingId === drawingId);
-    const now = readGeometry(doc, drawingId);
-    if (!edit?.structures || !now || !isAsSeen(edit, now)) return false;
+    if (!edit?.structures || !isAsSeen(edit, doc, drawingId)) return false;
     const inBase = new Set(
         readShapes(edit.structures.base).map(({ id }) => id)
     );

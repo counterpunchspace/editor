@@ -310,6 +310,16 @@ export class YrsMap<T = unknown> extends YrsAbstractType {
             }
         } as unknown as Map<string, { id: { client: number; clock: number } }>;
     }
+    /** The item of each key; null for one the map lacks. */
+    itemIds = (keys: readonly string[]): Array<YjsItemId | null> => {
+        if (!this._doc || !keys.length) return keys.map(() => null);
+        const ids = b().yrs_map_item_ids(this._doc.handle, this._refId, [
+            ...keys
+        ]);
+        return keys.map((_key, index) =>
+            ids[2 * index] < 0 ? null : [ids[2 * index], ids[2 * index + 1]]
+        );
+    };
     observe = (cb: (...a: unknown[]) => void): void => {
         if (!this._doc || this._obs.has(cb)) return;
         let last = this.toJSON(),

@@ -309,3 +309,32 @@ test('two edits made offline meet when both are online', () => {
         expect(drawing.shapes[1].nodes[0].x).toBe(410);
     }
 });
+
+test('somebody has built on it in a station where it stands', () => {
+    const [a, b] = openPair(false);
+    const other = openWindow('X', a.engine.encodeDocumentSet(), 5000);
+    inStations(a, addContour.apply);
+    inStations(other, insertNode.apply, ['M1']);
+    receive(b, a.out);
+    inStations(b, smooth.apply, ['M2']);
+    a.out.length = 0;
+    deliver(other, a);
+    expect(reports).toHaveLength(1);
+    expect(offer(a)).not.toBeNull();
+    deliver(b, a);
+    expect(reports).toHaveLength(1);
+    expect(offer(a)).toBeNull();
+});
+
+test('an earlier edit of the glyph was lost in another station', () => {
+    const [a, b] = openPair(false);
+    inStations(a, addContour.apply, ['M1']);
+    inStations(a, addContour.apply, ['M2']);
+    inStations(b, insertNode.apply);
+    exchange(a, b);
+    expect(reports.map(({ drawingId }) => drawingId)).toEqual(STATIONS);
+    expect(offer(a)).not.toBeNull();
+    // Of the second alone, the stations would differ.
+    reports.shift();
+    expect(offer(a)).toBeNull();
+});

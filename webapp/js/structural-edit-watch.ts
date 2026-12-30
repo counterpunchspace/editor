@@ -22,7 +22,6 @@ import {
     MovedPointsWatch,
     pointIds,
     pointIdsIn,
-    type MapWithItems,
     type MovedPoints
 } from './moved-points-watch';
 import type * as Y from './rust-yrs';
@@ -34,6 +33,7 @@ import {
     type YjsItemRange
 } from './rust-yrs';
 import { isRecord } from './type-guards';
+import { isYMap } from './yjs-prelim';
 
 const console = new Logger('StructuralEditWatch');
 
@@ -321,17 +321,33 @@ function readStructure(doc: Y.Doc, drawingId: string): string | undefined {
     return typeof structure === 'string' ? structure : undefined;
 }
 
+/**
+ * Positions and shape data of a drawing, or of its `points` and `shapes` only:
+ * the document keeps those of points that are gone, so all of them grow.
+ */
 export function readGeometry(
     doc: Y.Doc,
-    drawingId: string
+    drawingId: string,
+    only?: { points: readonly string[]; shapes: readonly string[] }
 ): StoredGeometry | null {
     const drawing = drawingMap(doc, drawingId);
     if (!drawing) return null;
-    const plain = (key: string): Record<string, unknown> =>
-        (drawing.get(key) as Y.Map<unknown> | undefined)?.toJSON() ?? {};
+    const plain = (
+        key: string,
+        ids?: readonly string[]
+    ): Record<string, unknown> => {
+        const map = drawing.get(key) as Y.Map<unknown> | undefined;
+        if (!ids) return map?.toJSON() ?? {};
+        return Object.fromEntries(
+            ids.map((id) => {
+                const value = map?.get(id);
+                return [id, isYMap(value) ? value.toJSON() : value];
+            })
+        );
+    };
     return {
-        positions: plain('nodePositionsById'),
-        data: plain('shapeDataById')
+        positions: plain('nodePositionsById', only?.points),
+        data: plain('shapeDataById', only?.shapes)
     };
 }
 
@@ -866,25 +882,13 @@ export class StructuralEditWatch {
         const base = this._history.get(documentId, edit.base);
         if (base === undefined) return;
         const touched = touchedShapes(base, structure);
-        const held =
-            touched.length && readGeometry(doc, edit.drawing!.drawing!);
-        if (!held) return;
-        const { positions, data } = held;
-        const pick = (
-            from: Record<string, unknown>,
-            ids: readonly string[]
-        ): Record<string, unknown> =>
-            Object.fromEntries(ids.map((id) => [id, from[id]]));
-        edit.geometry = {
-            positions: pick(
-                positions,
-                touched.flatMap(({ points }) => points)
-            ),
-            data: pick(
-                data,
-                touched.map(({ id }) => id)
-            )
-        };
+        if (!touched.length) return;
+        const geometry = readGeometry(doc, edit.drawing!.drawing!, {
+            points: touched.flatMap(({ points }) => points),
+            shapes: touched.map(({ id }) => id)
+        });
+        if (!geometry) return;
+        edit.geometry = geometry;
         this._withGeometry.push(edit);
         this._authorPoints += fieldsIn(edit.geometry);
         while (this._authorPoints > MAX_AUTHOR_POINTS) {
@@ -913,22 +917,28 @@ export class StructuralEditWatch {
             Object.assign(known.data, geometry.data);
         }
         if (!fieldsIn(known)) return null;
-        const held = readGeometry(doc, drawingId);
+        const points = Object.keys(known.positions);
+        const held = readGeometry(doc, drawingId, {
+            points,
+            shapes: Object.keys(known.data)
+        });
         if (!held) return null;
-        const items = drawingMap(doc, drawingId)!.get('nodePositionsById') as
-            MapWithItems | undefined;
-        const isOwn = (id: string): boolean => {
-            const item = items?._map.get(id)?.id;
-            return (
-                !!item &&
-                this._movedPoints.wrote(documentId, [item.client, item.clock])
-            );
-        };
+        const positions = drawingMap(doc, drawingId)!.get(
+            'nodePositionsById'
+        ) as Y.Map<unknown> | undefined;
+        const items = positions?.itemIds(points) ?? [];
+        const own = new Set(
+            points.filter(
+                (_id, index) =>
+                    items[index] &&
+                    this._movedPoints.wrote(documentId, items[index])
+            )
+        );
         const isSame = (key: keyof StoredGeometry, id: string): boolean =>
             textOf(held[key][id]) === textOf(known[key][id]);
         const seen: StoredGeometry = { positions: {}, data: {} };
-        for (const id of Object.keys(known.positions))
-            if (isSame('positions', id) || isOwn(id))
+        for (const id of points)
+            if (isSame('positions', id) || own.has(id))
                 seen.positions[id] = held.positions[id];
         for (const id of Object.keys(known.data))
             if (isSame('data', id)) seen.data[id] = held.data[id];

@@ -37,13 +37,6 @@ type MovedPoint = { id: string; item: YjsItemId; commit: OwnCommit };
 
 export type MovedPoints = { drawingId: string; points: MovedPoint[] };
 
-/** A map of the document, with the item of each entry. */
-export type MapWithItems = {
-    _map: {
-        get(key: string): { id: { client: number; clock: number } } | undefined;
-    };
-};
-
 /** Ids of the points in a drawing’s structure. */
 export function pointIds(drawing: Y.Map<unknown>): string[] {
     const structure = drawing.get(DRAWING_GEOMETRY_TOPOLOGY_KEY);
@@ -98,13 +91,7 @@ export class MovedPointsWatch {
         // Rows of the unsent-edit log may come after later edits.
         for (const own of byClient.values())
             own.sort((one, other) => one.start - other.start);
-        const commitOf = ({
-            client,
-            clock
-        }: {
-            client: number;
-            clock: number;
-        }) => {
+        const commitOf = ([client, clock]: YjsItemId) => {
             const own = byClient.get(client);
             if (!own) return undefined;
             let [low, high] = [0, own.length];
@@ -118,18 +105,14 @@ export class MovedPointsWatch {
         const found: MovedPoints[] = [];
         for (const [drawingId, drawing] of drawingsOf()) {
             const positions = drawing.get('nodePositionsById') as
-                MapWithItems | undefined;
+                Y.Map<unknown> | undefined;
             if (!positions) continue;
+            const ids = pointIds(drawing);
             const points: MovedPoint[] = [];
-            for (const id of pointIds(drawing)) {
-                const item = positions._map.get(id)?.id;
+            for (const [index, item] of positions.itemIds(ids).entries()) {
                 const commit = item && commitOf(item);
-                if (commit?.isMove)
-                    points.push({
-                        id,
-                        item: [item!.client, item!.clock],
-                        commit
-                    });
+                if (item && commit?.isMove)
+                    points.push({ id: ids[index], item, commit });
             }
             if (points.length) found.push({ drawingId, points });
         }

@@ -6395,6 +6395,22 @@ pub fn yrs_map_item_id_json(
     Ok(None)
 }
 
+/// Client and clock of the item of each key, two numbers a key; -1 and -1 for
+/// a key the map lacks. One call for a drawing's points instead of one each.
+#[wasm_bindgen]
+pub fn yrs_map_item_ids(handle: u32, map_id: u32, keys: Vec<String>) -> Result<Vec<f64>, JsValue> {
+    use yrs::Transact;
+    let (doc, map) = clone_yrs_map(handle, map_id)?;
+    let _txn = doc.transact();
+    Ok(keys
+        .iter()
+        .flat_map(|key| match map.as_ref().map_entry_id(key) {
+            Some((client, clock)) => [client as f64, f64::from(clock)],
+            None => [-1.0, -1.0],
+        })
+        .collect())
+}
+
 /// How the map entry `(client, clock)` stands to its key's current entry, or
 /// `None` when this document does not hold it. See
 /// `counterpunch_core::structure_history`.

@@ -298,3 +298,36 @@ describe('a linked window’s edit', () => {
         expect(has(main, addContour, insertNode)).toEqual(ALL);
     });
 });
+
+test('many glyphs that lose edits at once are looked up once each', () => {
+    const [a] = collide(addContour, insertNode);
+    const detail = {
+        drawingId: 'M1',
+        windowId: a.engine.windowId,
+        commitId: 'offline',
+        commitIds: ['offline'],
+        cause: 'collaborator',
+        shapes: null,
+        structures: null,
+        geometry: null,
+        seen: null
+    };
+    use(a);
+    const find = jest.spyOn(a.model, 'findGlyph');
+    const COUNT = 200;
+    for (let i = 0; i < COUNT; i += 1)
+        window.dispatchEvent(
+            new CustomEvent('structural-edit-lost', {
+                detail: {
+                    ...detail,
+                    documentId: `glyph:id-${i}`,
+                    glyphName: `g${i}`,
+                    item: [1, i],
+                    lost: [[1, i, 1]]
+                }
+            })
+        );
+    expect(texts().join()).toContain('more');
+    expect(find.mock.calls.length).toBeLessThanOrEqual(COUNT * 6);
+    find.mockRestore();
+});
