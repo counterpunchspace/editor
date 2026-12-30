@@ -4310,9 +4310,11 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             editor.drainLiveDragRefreshBeforeCommit = jest
                 .fn()
                 .mockResolvedValue(undefined);
-            editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest
-                .fn()
-                .mockRejectedValue(refusalError);
+            editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
+                () => {
+                    throw refusalError;
+                }
+            );
             editor.syncCurrentExactDrawingDataFromModel = jest.fn();
             editor.resetLiveAnchorRefreshState = jest.fn();
 
@@ -4699,7 +4701,7 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
                 () => 'keyboard-sidebearing'
             );
             errEditor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
-                async () => {}
+                () => {}
             );
             errEditor.saveDrawingData = jest.fn(async () => {});
             errEditor.writeKeyboardPreviewCommit = jest.fn();
@@ -5009,7 +5011,7 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         }
     });
 
-    test('PM-394: commitPendingKeyboardPreviewCommit() aborts open transaction and skips write if clearState() runs during await refreshFinalSidebearingWorkerStateBeforeCommit()', async () => {
+    test('PM-394: commitPendingKeyboardPreviewCommit() writes a sidebearing edit before anything else can run, and clearState() meanwhile leaves it written', async () => {
         const prevBridge = window.patchSyncEngine;
         const bridge = {
             inTransaction: false,
@@ -5026,9 +5028,9 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         window.patchSyncEngine = bridge;
 
         try {
-            let resolveRefresh;
-            const refreshPromise = new Promise((resolve) => {
-                resolveRefresh = resolve;
+            let finishSaving;
+            const saving = new Promise((resolve) => {
+                finishSaving = resolve;
             });
 
             const editor = Object.create(OutlineEditor.prototype);
@@ -5062,11 +5064,10 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             editor.getCommittedKeyboardSelectionChangeSource = jest.fn(
                 () => 'keyboard-sidebearing'
             );
-            editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
-                () => refreshPromise
-            );
+            editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn();
+            editor.isPreviewEditTargetCurrent = jest.fn(() => true);
             editor.previewEditConflicts = jest.fn(() => false);
-            editor.saveDrawingData = jest.fn(async () => {});
+            editor.saveDrawingData = jest.fn(() => saving);
             editor.writeKeyboardPreviewCommit = jest.fn();
             editor.verifyPreviewEditCommitted = jest.fn();
             editor.revertLiveSidebearingSessionAdvances = jest.fn(() => true);
@@ -5082,25 +5083,23 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
             expect(editor._keyboardPreviewCommitState.kind).toBe('committing');
 
-            // Simulate clearState() racing while the sidebearing worker refresh is in flight.
+            expect(
+                editor.refreshFinalSidebearingWorkerStateBeforeCommit
+            ).toHaveBeenCalledTimes(1);
+            expect(editor.writeKeyboardPreviewCommit).toHaveBeenCalledTimes(1);
+
+            // clearState() while the dirty indicator is still to be updated.
             editor.clearState();
             expect(editor._keyboardPreviewCommitState.kind).toBe('idle');
 
-            resolveRefresh();
+            finishSaving();
             await commitTask;
 
-            expect(editor.saveDrawingData).not.toHaveBeenCalled();
-            expect(editor.writeKeyboardPreviewCommit).not.toHaveBeenCalled();
-            expect(editor.previewEditConflicts).not.toHaveBeenCalled();
-            expect(bridge.endTransaction).not.toHaveBeenCalled();
-            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
-            expect(bridge.abortTransaction).toHaveBeenCalledWith({
-                restoreModel: true,
-                glyphNames: new Set(['A'])
-            });
+            expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).not.toHaveBeenCalled();
             expect(
                 editor.revertLiveSidebearingSessionAdvances
-            ).toHaveBeenCalledTimes(1);
+            ).not.toHaveBeenCalled();
             expect(editor._keyboardPreviewCommitState.kind).toBe('idle');
         } finally {
             window.patchSyncEngine = prevBridge;
@@ -5738,7 +5737,7 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
         ]);
     });
 
-    test('PM-399: commitPendingKeyboardPreviewCommit() aborts without writing if target drawing changed mid-await', async () => {
+    test('PM-399: commitPendingKeyboardPreviewCommit() aborts without writing if the target drawing changed', async () => {
         const editor = Object.create(OutlineEditor.prototype);
         const guard = {
             glyphName: 'a',
@@ -5763,12 +5762,10 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
             editType: 'sidebearing'
         }));
         let currentTarget = { glyphName: 'a', drawingId: 'M1' };
-        editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
-            async () => {
-                // Target changes while awaiting sidebearing worker refresh
-                currentTarget = { glyphName: 'b', drawingId: 'M2' };
-            }
-        );
+        editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(() => {
+            // Target changes with the sidebearing refresh
+            currentTarget = { glyphName: 'b', drawingId: 'M2' };
+        });
         editor.isPreviewEditTargetCurrent = jest.fn(
             (g) =>
                 g.glyphName === currentTarget.glyphName &&
@@ -5996,7 +5993,7 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
                 () => 'LSB 70'
             );
             editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
-                async () => {}
+                () => {}
             );
             editor.saveDrawingData = jest.fn(async () => {
                 callOrder.push('saveDrawingData');
@@ -6099,7 +6096,7 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
                 editType: 'sidebearing'
             }));
             editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
-                async () => {}
+                () => {}
             );
             editor.isPreviewEditTargetCurrent = jest.fn(() => true);
             editor.previewEditConflicts = jest.fn(() => true);

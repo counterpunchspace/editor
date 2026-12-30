@@ -1942,7 +1942,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 canvas.outlineEditor,
                 'refreshFinalSidebearingWorkerStateBeforeCommit'
             )
-            .mockResolvedValue(undefined);
+            .mockReturnValue(undefined);
         const computeClosureSpy = jest
             .spyOn(canvas.outlineEditor, 'computeRecompositionClosure')
             .mockReturnValue({
@@ -2223,7 +2223,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 canvas.outlineEditor,
                 'refreshFinalSidebearingWorkerStateBeforeCommit'
             )
-            .mockResolvedValue(undefined);
+            .mockReturnValue(undefined);
         const saveDrawingDataSpy = jest
             .spyOn(canvas.outlineEditor, 'saveDrawingData')
             .mockImplementation(() => {});
