@@ -13869,6 +13869,10 @@ export class PatchSyncEngine {
             const operations: TransactionBufferedOperation[] = [];
             for (const key of keys) {
                 if (key === 'id') continue;
+                // The live document spells out `smooth: false`; an edited
+                // drawing may leave it out. It’s the same corner point.
+                if (key === 'smooth' && !previousValue[key] && !nextValue[key])
+                    continue;
                 if (
                     metadata.preserveOmittedFields &&
                     !Object.prototype.hasOwnProperty.call(nextValue, key)
