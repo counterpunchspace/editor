@@ -3189,7 +3189,7 @@ abstract class ArrayElementBase<
         if (this._placeEpoch !== itemMoves.epoch) this._followItem();
         return this._place;
     }
-    protected set _index(index: number) {
+    protected _placeAt(index: number): void {
         this._place = index;
         this._placeEpoch = itemMoves.epoch;
     }
@@ -3211,7 +3211,7 @@ abstract class ArrayElementBase<
             [...list, this._place],
             this._placeEpoch
         );
-        this._index = Number(path[path.length - 1]);
+        this._placeAt(Number(path[path.length - 1]));
     }
     /**
      * Get current data (handles index changes)
@@ -8750,7 +8750,7 @@ export class Drawing extends ArrayElementBase {
         }
         const background = glyph.addBackgroundDrawing(owner);
         this._parent = background._parent;
-        this._index = background._index;
+        this._placeAt(background._index);
         this._parentObject = glyph;
         this._virtualBackgroundOwner = null;
     }

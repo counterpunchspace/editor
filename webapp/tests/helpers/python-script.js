@@ -28,11 +28,11 @@ function fontOf(win) {
 }
 
 function useFont(win) {
-    use(win);
-    window.fontManager = {
+    win.fontManager ??= {
         currentFont: fontOf(win),
         updateDirtyIndicator: () => {}
     };
+    use(win);
 }
 
 function startScript(win, code = 'await something()') {

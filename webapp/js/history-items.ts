@@ -110,9 +110,9 @@ export function valueInFont(
 }
 
 /** The stored ids at the places of `path`, which starts in a drawing’s list. */
-export function itemIdsIn(list: unknown[], path: EntryPath): ItemIds {
+export function itemIdsIn(list: unknown, path: EntryPath): ItemIds {
     const [place, key, nodePlace] = path;
-    const item = typeof place === 'number' ? list[place] : null;
+    const item = typeof place === 'number' ? items(list)[place] : null;
     const ids = typeof place === 'number' ? [idOf(item)] : [];
     if (key === 'nodes' && typeof nodePlace === 'number')
         ids.push(isRecord(item) ? idOf(items(item.nodes)[nodePlace]) : null);

@@ -1133,6 +1133,8 @@ type DrawingSyncMetadata = {
     preserveOmittedFields?: boolean;
 };
 
+/** More changed values than this in one list are recorded as the list. */
+const MAX_SPLIT_LIST_VALUES = 32;
 const GRANULAR_DRAWING_ARRAY_KEYS = new Set(['anchors', 'guides']);
 
 function getDrawingManagerKey(glyphName: string, drawingId: string): string {
@@ -12609,47 +12611,69 @@ export class PatchSyncEngine {
         this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
         if (!operations.some((operation) => operation.path.length > 0)) return;
-        const preparedOperations = operations.map((operation) => {
-            const path =
-                operation.op === 'set'
-                    ? this._stabilizeRecordedPath(operation.path)
-                    : operation.path;
-            this._assertSparseWriteClosureResident(
-                path,
-                operation.oldValue,
-                operation.newValue
-            );
-            const isObjectValue = isPlainRecord(operation.newValue);
-            const isGlyphRoot = this._isGlyphRootPath(path);
-            const isDrawingRoot =
-                path.length === 4 &&
-                path[0] === 'glyphs' &&
-                path[2] === 'layers';
-            return {
-                op: operation.op,
-                path,
-                oldValue: cloneHistoryValue(operation.oldValue),
-                newValue: cloneHistoryValue(operation.newValue),
-                editSource: operation.editSource ?? null,
-                compileChangeSource:
-                    operation.compileChangeSource ??
-                    stamped.compileChangeSource,
-                compileEditType:
-                    operation.compileEditType !== undefined
-                        ? operation.compileEditType
-                        : stamped.compileEditType,
-                visualAnchorSide: operation.visualAnchorSide ?? null,
-                workerReplayTargets: normalizeWorkerReplayTargets(
-                    operation.workerReplayTargets
-                ),
-                applyMode:
-                    isObjectValue && isGlyphRoot
-                        ? ('glyph-snapshot' as BatchApplyMode)
-                        : isObjectValue && isDrawingRoot
-                          ? ('drawing-snapshot' as BatchApplyMode)
-                          : ('default' as BatchApplyMode)
-            };
-        });
+        const preparedOperations = operations
+            .flatMap((change) => {
+                // A few values of a list are recorded as those, as other edits
+                // are: a collaborator’s undo beside them stays possible.
+                const values =
+                    change.op === 'set'
+                        ? this._splitListChange(
+                              change.path,
+                              change.oldValue,
+                              change.newValue
+                          )
+                        : null;
+                return values && values.length <= MAX_SPLIT_LIST_VALUES
+                    ? values.map(({ op, path, oldValue, newValue }) => ({
+                          ...change,
+                          op,
+                          path,
+                          oldValue,
+                          newValue
+                      }))
+                    : [change];
+            })
+            .map((operation) => {
+                const path =
+                    operation.op === 'set'
+                        ? this._stabilizeRecordedPath(operation.path)
+                        : operation.path;
+                this._assertSparseWriteClosureResident(
+                    path,
+                    operation.oldValue,
+                    operation.newValue
+                );
+                const isObjectValue = isPlainRecord(operation.newValue);
+                const isGlyphRoot = this._isGlyphRootPath(path);
+                const isDrawingRoot =
+                    path.length === 4 &&
+                    path[0] === 'glyphs' &&
+                    path[2] === 'layers';
+                return {
+                    op: operation.op,
+                    path,
+                    oldValue: cloneHistoryValue(operation.oldValue),
+                    newValue: cloneHistoryValue(operation.newValue),
+                    editSource: operation.editSource ?? null,
+                    compileChangeSource:
+                        operation.compileChangeSource ??
+                        stamped.compileChangeSource,
+                    compileEditType:
+                        operation.compileEditType !== undefined
+                            ? operation.compileEditType
+                            : stamped.compileEditType,
+                    visualAnchorSide: operation.visualAnchorSide ?? null,
+                    workerReplayTargets: normalizeWorkerReplayTargets(
+                        operation.workerReplayTargets
+                    ),
+                    applyMode:
+                        isObjectValue && isGlyphRoot
+                            ? ('glyph-snapshot' as BatchApplyMode)
+                            : isObjectValue && isDrawingRoot
+                              ? ('drawing-snapshot' as BatchApplyMode)
+                              : ('default' as BatchApplyMode)
+                };
+            });
         this._queueOrCommitOperations(
             preparedOperations,
             label,
@@ -15401,10 +15425,11 @@ export class PatchSyncEngine {
         return [...groups.values()];
     }
     /**
-     * A script’s edit is recorded as whole lists: a drawing’s shapes, anchors
-     * or guides. Where a collaborator edited the same drawing, undo and redo
-     * take such an entry as the values that differ in it, so they neither
-     * write nor stop at what the collaborator changed beside them.
+     * An edit that changed much of a drawing’s shapes, anchors or guides is
+     * recorded as the whole list. Where a collaborator edited the same
+     * drawing, undo and redo take such an entry as the values that differ in
+     * it, so they neither write nor stop at what the collaborator changed
+     * beside them. An entry that can’t be replayed stays: it is the refusal.
      */
     private _splitListsNearCollaborators(
         item: HistoryStackItem
@@ -15413,7 +15438,7 @@ export class PatchSyncEngine {
             this._historyGroupsNearCollaborators(item.entries)
                 .filter(({ part }) => part !== null)
                 .flatMap(({ entries }) => entries)
-                .filter(({ op }) => op === 'set')
+                .filter(({ op, replayLimit }) => op === 'set' && !replayLimit)
         );
         if (!whole.size) return item;
         const entries = item.entries.flatMap((entry) =>
@@ -15426,26 +15451,44 @@ export class PatchSyncEngine {
         };
     }
     private _splitListEntry(entry: ChangeLogEntry): ChangeLogEntry[] {
-        const path = this._parseEntryPath(entry.path);
         const [was, is] = (['undo', 'redo'] as const).map((direction) =>
             this._getHistoryReplayValue(entry, direction)
         );
-        if (path.length !== 5 || !Array.isArray(was) || !Array.isArray(is))
-            return [entry];
-        const said = (
-            { op, oldValue, newValue }: TransactionBufferedOperation,
-            at: EntryPath,
-            itemIds?: ItemIds
-        ): ChangeLogEntry => ({
-            ...entry,
-            op,
-            path: joinPathWithGlyphSeparator(at),
-            itemIds,
-            oldValue,
-            newValue,
-            replayOldValue: oldValue,
-            replayNewValue: newValue
-        });
+        const path = this._parseEntryPath(entry.path);
+        return (
+            this._splitListChange(path, was, is)?.map(
+                ({ op, path: at, oldValue, newValue }) => ({
+                    ...entry,
+                    op,
+                    path: joinPathWithGlyphSeparator(at),
+                    itemIds: itemIdsIn(was, at.slice(5)),
+                    oldValue,
+                    newValue,
+                    replayOldValue: oldValue,
+                    replayNewValue: newValue
+                })
+            ) ?? [entry]
+        );
+    }
+    /**
+     * The values that differ between two states of a drawing’s shapes,
+     * anchors or guides, as other edits record them; null when `path` is
+     * something else.
+     */
+    private _splitListChange(
+        path: EntryPath,
+        was: unknown,
+        is: unknown
+    ): TransactionBufferedOperation[] | null {
+        if (
+            path.length !== 5 ||
+            path[0] !== 'glyphs' ||
+            path[2] !== 'layers' ||
+            !['shapes', 'anchors', 'guides'].includes(String(path[4])) ||
+            !Array.isArray(was) ||
+            !Array.isArray(is)
+        )
+            return null;
         const moved = new Set<string>();
         return this._buildGranularValueSyncOperations(
             path,
@@ -15454,11 +15497,9 @@ export class PatchSyncEngine {
             {}
         ).flatMap((operation) => {
             const at = operation.path.slice(5);
-            const ids = itemIdsIn(was, at);
-            const [, nodeId] = ids;
-            if (!nodeId || (at[3] !== 'x' && at[3] !== 'y'))
-                return [said(operation, operation.path, ids)];
-            // A node’s position is one value, as other edits record it.
+            const [, nodeId] = itemIdsIn(was, at);
+            if (!nodeId || (at[3] !== 'x' && at[3] !== 'y')) return [operation];
+            // A node’s position is one value.
             if (moved.has(nodeId)) return [];
             moved.add(nodeId);
             const [oldValue, newValue] = [was, is].map((shapes) => {
@@ -15466,11 +15507,12 @@ export class PatchSyncEngine {
                 return `${x} ${y}`;
             });
             return [
-                said({ ...operation, oldValue, newValue }, [
-                    ...path.slice(0, 4),
-                    'nodePositionsById',
-                    nodeId
-                ])
+                {
+                    ...operation,
+                    path: [...path.slice(0, 4), 'nodePositionsById', nodeId],
+                    oldValue,
+                    newValue
+                }
             ];
         });
     }

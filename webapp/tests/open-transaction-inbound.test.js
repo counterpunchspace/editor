@@ -89,6 +89,7 @@ describe('a script that waits', () => {
 
     test('never records a collaborator’s change as its own', () => {
         const [a, b] = openPair(true);
+        const { x, y } = node(a, 'p', 'p1');
         const script = startScript(a);
         script.run((font) => mine(font, 311));
         theirs(b, 471);
@@ -101,10 +102,12 @@ describe('a script that waits', () => {
             .getChangeLog()
             .filter(({ historyAction }) => historyAction === 'change');
         expect(more).toEqual([]);
-        expect(entry.path).toBe('glyphs.A:layers.M1:shapes');
-        const said = clone(entry.oldValue);
-        said.find(({ id }) => id === 'p').nodes[1].x = 311;
-        expect(entry.newValue).toEqual(said);
+        // The one value the script changed, and nothing of the drawing else.
+        expect(entry).toMatchObject({
+            path: 'glyphs.A:layers.M1:nodePositionsById.p1',
+            oldValue: `${x} ${y}`,
+            newValue: `311 ${y}`
+        });
     });
 
     test.each([
@@ -162,7 +165,7 @@ describe('a script that waits', () => {
                     .filter(({ historyAction }) => historyAction === 'change')
                     .map(({ path: at }) => at)
             )
-        ]).toEqual(['glyphs.A:layers.M1:shapes']);
+        ]).toEqual(['glyphs.A:layers.M1:nodePositionsById.p1']);
         deliver(a, b);
         expect(document(a)).toEqual(document(b));
         expect(model(a)).toEqual(document(a));
