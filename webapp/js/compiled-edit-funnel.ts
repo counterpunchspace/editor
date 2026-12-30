@@ -20,6 +20,7 @@
 import { Logger } from './logger';
 import type { EditingCompileContext } from './font-manager';
 import { compilationPlan, normalizeCompileEditStamp } from './edit-intent';
+import { recordCollabTrace } from './collab-trace';
 import { isOutlineEditorInteractiveEditActive } from './glyph-canvas/interactive-edit-state';
 
 const console = new Logger('CompiledEditFunnel');
@@ -221,6 +222,16 @@ export async function processCommittedEdit(
     }
 
     if (completionWait) {
+        /** Why the revision didn’t come, for the trace. */
+        const noteMissing = (revision: number, isRetry: boolean) =>
+            recordCollabTrace('editing-compile-missing', [], {
+                revision,
+                isRetry,
+                source: changeSource,
+                requested: fm.currentFont?.compileRequestVersion ?? null,
+                isPending: fm.currentFont?.needsRecompile ?? null,
+                runner: window.autoCompileManager?.getStatus?.() ?? null
+            });
         const completed = await completionWait.promise;
         if (fm.currentFont !== startedFont) {
             return;
@@ -234,8 +245,14 @@ export async function processCommittedEdit(
                 `Timed out waiting for editing font revision ${targetRevision}; retrying committed compile with a fresh revision.`
             );
 
+            noteMissing(targetRevision, false);
+
             let retryRevision = fm.currentFont.compileRequestVersion;
-            if (retryRevision <= targetRevision) {
+            if (
+                retryRevision <= targetRevision ||
+                // Asked for since, and given up: nobody will compile it.
+                !fm.currentFont.needsRecompile
+            ) {
                 fm.forceFullEditingCacheRefresh = true;
                 fm.currentFont.requestRecompileWithoutDataChange({
                     compileContext
@@ -272,6 +289,7 @@ export async function processCommittedEdit(
                 return;
             }
             if (!retryCompleted) {
+                noteMissing(retryRevision, true);
                 throw new Error(
                     `Timed out waiting for editing font revision ${retryRevision} after committed retry`
                 );

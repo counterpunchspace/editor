@@ -2389,6 +2389,10 @@ export class WindowSync {
         this._livePreviewReceiver?.destroy();
         this._livePreviewReceiver = receiver;
     }
+    /** Before an own edit: see `LinkedLivePreviewReceiver.takeBack()`. */
+    takeBackLivePreview(): boolean {
+        return this._livePreviewReceiver?.takeBack() ?? false;
+    }
     /** Current outbound live-preview sender lifecycle state. */
     get livePreviewSenderState(): LivePreviewSenderState {
         return this._livePreviewSender;

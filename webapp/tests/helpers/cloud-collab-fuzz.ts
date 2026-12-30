@@ -1763,7 +1763,7 @@ export type FuzzWindowPrepOpenRequest = {
     text: string;
     name: string;
     location: number;
-    targetStationId: FuzzStationId;
+    targetStationId: string;
     awaitOpenMs?: number;
 };
 

@@ -5,7 +5,7 @@
  * rebuild), with the local website and room stack.
  *
  *   npm run fuzz:replay -- --seed 538333895 [--stop-at 29] [--steps 40]
- *                          [--no-build] [--port 9100]
+ *                          [--burst-only] [--no-build] [--port 9100]
  *
  * Builds into the system temp folder, serves it over https with the
  * isolation headers the editor needs (an http page would not send the
@@ -56,6 +56,7 @@ function parseArgs(argv) {
         } else if (arg === '--no-build') options.build = false;
         else if (arg === '--build-only') options.buildOnly = true;
         else if (arg === '--scale') options.scale = true;
+        else if (arg === '--burst-only') options.burstOnly = true;
         else throw new Error(`Unknown option ${arg}`);
     }
     if (!options.buildOnly && !options.seed) {
@@ -258,7 +259,8 @@ async function main() {
                 ...(options.stopAt
                     ? { FUZZ_STOP_AT: String(options.stopAt) }
                     : {}),
-                ...(options.steps ? { FUZZ_STEPS: String(options.steps) } : {})
+                ...(options.steps ? { FUZZ_STEPS: String(options.steps) } : {}),
+                ...(options.burstOnly ? { FUZZ_BURST_ONLY: '1' } : {})
             }
         }
     );

@@ -7,10 +7,12 @@ import {
 import {
     waitForBridgeReady,
     alignEditorCanvas,
+    findThinDrawingId,
     waitUntilGlyphDrawingDataMatches
 } from './helpers/change-bridge-cross-window';
 import { cleanupCloudCollabUsers } from './helpers/cloud-collab-session';
 import {
+    collectPageErrors,
     glyphNodeX,
     nudgeGlyphNode,
     requestDebugRoomControl,
@@ -20,6 +22,7 @@ import {
     openInviteeOnAsset,
     prepareOwnerCloudFont
 } from './helpers/cloud-collab-bootstrap';
+import { runStructuralBurst } from './helpers/cloud-structural-burst';
 
 async function nudgeGlyphNodeAt(
     page: Page,
@@ -261,7 +264,7 @@ test('glyph catch-up applies edits made while the peer was offline, including a 
     }
 });
 
-test('two-sided offline edits on the same glyph survive compaction, converge, and a reload does not apply them twice', async ({
+test('two-sided offline edits on the same glyph survive compaction, converge, and a reload does not apply them twice; of two simultaneous structural edits the lost one is told of', async ({
     browser,
     request
 }) => {
@@ -372,6 +375,75 @@ test('two-sided offline edits on the same glyph survive compaction, converge, an
                 timeout: 60000
             })
             .toEqual({ kern: -37, version: coreEdit.version });
+
+        // Both add a point to one drawing and move something else in it,
+        // the invitee offline: one point stays, both moves stay, and the
+        // person whose point was replaced is told, and nobody else.
+        const people = [
+            { name: 'M', page: ownerPage },
+            { name: 'I', page: inviteePage }
+        ];
+        const errors = await Promise.all(
+            people.map(({ page }) => collectPageErrors(page))
+        );
+        await runStructuralBurst({
+            windows: () =>
+                people.map((person, index) => ({
+                    ...person,
+                    errors: errors[index]
+                })),
+            rounds: [
+                {
+                    name: 'both add a point',
+                    offline: 'I',
+                    actions: {
+                        M: [
+                            { kind: 'insert-point', target: 0, how: 0 },
+                            { kind: 'move-anchor', target: 0, how: 0.1 }
+                        ],
+                        I: [
+                            { kind: 'insert-point', target: 0.5, how: 0 },
+                            { kind: 'move-component', target: 0, how: 0.6 }
+                        ]
+                    }
+                },
+                {
+                    name: 'both undo',
+                    actions: {
+                        M: [{ kind: 'undo', target: 0, how: 0 }],
+                        I: [{ kind: 'undo', target: 0, how: 0 }]
+                    }
+                }
+            ],
+            reference: 'b',
+            station: { id: await findThinDrawingId(ownerPage), wght: 200 },
+            setOffline: (name, isOffline) =>
+                (name === 'I' ? inviteeContext! : ownerContext).setOffline(
+                    isOffline
+                ),
+            record: (line) => console.log(line),
+            dumpPath: test.info().outputPath('structural-burst.json'),
+            onSettled: async (round) => {
+                const told = [];
+                for (const { name, page } of people) {
+                    const notice = page.locator('.font-window-notice', {
+                        hasText: 'Your change to ‘burst’'
+                    });
+                    if (!(await notice.count())) continue;
+                    told.push(name);
+                    await expect(notice).toHaveCount(1);
+                    await expect(notice).toContainText(
+                        'was replaced by a collaborator’s simultaneous edit.'
+                    );
+                    await expect(
+                        notice.getByRole('button', { name: 'Copy my outline' })
+                    ).toBeVisible();
+                }
+                expect(told, round.name).toHaveLength(
+                    round.name === 'both undo' ? 0 : 1
+                );
+            }
+        });
     } finally {
         await ownerContext.close();
         await inviteeContext?.close();

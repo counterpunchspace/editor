@@ -183,6 +183,7 @@ import {
     markManagedFileInternalWrite,
     normalizeManagedPath
 } from './managed-file-events';
+import { recordCollabTrace } from './collab-trace';
 import tippy, { Instance as TippyInstance } from 'tippy.js';
 import 'tippy.js/dist/tippy.css';
 import { getTheme } from './tippy-utils';
@@ -977,9 +978,15 @@ export class OpenedFont {
         }
     ): void {
         const requestEditingCompile = options?.requestEditingCompile !== false;
+        const hadPendingCompile = this.needsRecompile;
         this.needsRecompile =
             requestEditingCompile ||
             (options?.keepPendingCompile === true && this.needsRecompile);
+        if (hadPendingCompile && !this.needsRecompile)
+            recordCollabTrace('editing-compile-dropped', [], {
+                revision: this.compileRequestVersion,
+                by: changeSource ?? null
+            });
         this.documentState.noteChange(options?.change);
         if (requestEditingCompile) {
             this.compileRequestVersion++;
@@ -6312,6 +6319,12 @@ class FontManager {
         } else {
             // No changes occurred during compilation, safe to clear compile flag
             this.currentFont.needsRecompile = false;
+            if (this.lastAppliedEditingRevision < startCompileRequestVersion)
+                recordCollabTrace('editing-compile-without-result', [], {
+                    revision: startCompileRequestVersion,
+                    applied: this.lastAppliedEditingRevision,
+                    source: changeSource
+                });
             window.autoCompileManager?.notifyCompileSucceeded?.();
             return false; // No recompilation needed
         }
@@ -8161,6 +8174,8 @@ class FontManager {
             this.clearEditingCompileContext();
             this.currentFont!.markDirty(changeSource, {
                 requestEditingCompile: false,
+                // A collaborator’s refresh may be waiting for one.
+                keepPendingCompile: true,
                 change: [glyphName]
             });
         } else {
