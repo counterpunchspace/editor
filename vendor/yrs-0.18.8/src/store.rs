@@ -1,4 +1,4 @@
-use crate::block::{BlockCell, ClientID, ItemContent, ItemPtr};
+use crate::block::{BlockCell, BlockRange, ClientID, ItemContent, ItemPtr};
 use crate::block_store::BlockStore;
 use crate::branch::{Branch, BranchPtr};
 use crate::doc::{DocAddr, Options};
@@ -20,6 +20,24 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
+
+/// See [Store::map_entry_relation].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapEntryRelation {
+    /// The entry's key in its map.
+    pub key: Arc<str>,
+    /// The map's own entry in its parent, if it is nested.
+    pub map_id: Option<ID>,
+    pub map_key: Option<Arc<str>>,
+    pub map_deleted: bool,
+    /// The key's current entry.
+    pub current: Option<ID>,
+    /// The newest entry both the asked one and the current one build on.
+    pub common: Option<ID>,
+    /// The asked entry and those it builds on that the current entry does
+    /// not, newest first; empty when the current entry builds on all.
+    pub lost: Vec<BlockRange>,
+}
 
 /// Store is a core element of a document. It contains all of the information, like block store
 /// map of root types, pending updates waiting to be applied once a missing update information
@@ -495,6 +513,64 @@ impl Store {
             true
         }
         walk(entry_ptr, seed_client, seed_clock)
+    }
+
+    /// How the map entry written as `id` stands to its key's current entry
+    /// (Counterpunch, CT-95). A map entry's `origin` is the entry its writer
+    /// overwrote, so the origin chain holds everything a writer had seen.
+    /// `None` when `id` is not here, is no map entry, or was collected with a
+    /// deleted parent. Overwritten neighbours of one client merge into one
+    /// block, so entries are compared by id range.
+    pub fn map_entry_relation(&self, id: &ID) -> Option<MapEntryRelation> {
+        let item = self.blocks.get_item(id)?;
+        let key = item.parent_sub.clone()?;
+        let crate::types::TypePtr::Branch(parent) = item.parent else {
+            return None;
+        };
+        // The entry `at` and those of its block that came before it, then the
+        // block it was written over.
+        let step = |at: ID| -> Option<(ID, u32, Option<ID>)> {
+            let item = self.blocks.get_item(&at)?;
+            Some((item.id, at.clock, item.origin))
+        };
+        let current = parent
+            .map
+            .get(&key)
+            .map(|item| ID::new(item.id.client, item.id.clock + item.len - 1));
+        let mut seen: HashMap<ID, u32> = HashMap::new();
+        let mut next = current;
+        while let Some((block, upto, origin)) = next.and_then(step) {
+            seen.insert(block, upto);
+            next = origin;
+        }
+        let mut common = None;
+        let mut lost = Vec::new();
+        let mut next = Some(*id);
+        while let Some((block, upto, origin)) = next.and_then(step) {
+            let shared = seen.get(&block).map(|seen| *seen.min(&upto));
+            let first = shared.map_or(block.clock, |clock| clock + 1);
+            if first <= upto {
+                lost.push(BlockRange::new(
+                    ID::new(block.client, first),
+                    upto - first + 1,
+                ));
+            }
+            if let Some(clock) = shared {
+                common = Some(ID::new(block.client, clock));
+                break;
+            }
+            next = origin;
+        }
+        let map = parent.item;
+        Some(MapEntryRelation {
+            key,
+            map_id: map.map(|item| item.id),
+            map_key: map.and_then(|item| item.parent_sub.clone()),
+            map_deleted: map.is_some_and(|item| item.is_deleted()),
+            current,
+            common,
+            lost,
+        })
     }
 
     /// True when `root_map_name` has a history entry for `key` that is marked deleted.

@@ -2001,7 +2001,7 @@ pub fn assert_update_integrates_on_doc(
 
 /// CW-230: Shared Yjs V1 wire-format structure observer used by both
 /// `parse_update_structure` and `assert_complete_glyph_state_v1`.
-trait UpdateStructureObserver {
+pub(crate) trait UpdateStructureObserver {
     fn on_item_start(&mut self) {}
     fn on_origin(&mut self, _id: ID) {}
     fn on_parent_name(&mut self, _name: &str) {}
@@ -2023,7 +2023,7 @@ trait UpdateStructureObserver {
 struct NoopStructureObserver;
 impl UpdateStructureObserver for NoopStructureObserver {}
 
-fn parse_update_structure_with_observer<O: UpdateStructureObserver>(
+pub(crate) fn parse_update_structure_with_observer<O: UpdateStructureObserver>(
     update: &[u8],
     document_id: &str,
     observer: &mut O,
