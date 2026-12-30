@@ -1939,9 +1939,14 @@ function buildMergedSegmentNodeArray(
             ...clonedNodes.slice(deletedNodeIndex + 1)
         ];
     }
+    // With one other on-curve node, both segments run from it to it.
+    const isWholePath =
+        leftDescriptor.runStartNodeIndex === rightDescriptor.runEndNodeIndex;
+    const nodesBefore = isWholePath
+        ? []
+        : clonedNodes.slice(0, leftDescriptor.runStartNodeIndex + 1);
     // Case 4: Line-Curve -> Convert to curve (keep right side's control points)
     if (!leftIsCurve && rightIsCurve) {
-        const leftStartIdx = leftDescriptor.runStartNodeIndex;
         const rightEndIdx = rightDescriptor.runEndNodeIndex;
         const rightStartIdx = rightDescriptor.runStartNodeIndex;
         const isCubic = rightDescriptor.type === 'cubic';
@@ -1971,23 +1976,23 @@ function buildMergedSegmentNodeArray(
             }
         }
         return [
-            ...clonedNodes.slice(0, leftStartIdx + 1),
+            ...nodesBefore,
             ...newNodes,
             ...clonedNodes.slice(rightEndIdx + 1)
         ];
     }
     // Case 5: Curve-Line -> Convert to curve (keep left side's control points)
     if (leftIsCurve && !rightIsCurve) {
-        const leftStartIdx = leftDescriptor.runStartNodeIndex;
+        const firstControlIdx = nodesBefore.length;
         const rightEndIdx = rightDescriptor.runEndNodeIndex;
         const leftEndIdx = leftDescriptor.endNodeIndex;
         const rightEndNode = clonedNodes[rightEndIdx];
         const isCubic = leftDescriptor.type === 'cubic';
         // Keep the left side's control points
-        // The left side's control points are from leftStartIdx+1 to leftEndIdx-1
+        // The left side's control points are from firstControlIdx to leftEndIdx-1
         const newNodes: Babelfont.Node[] = [];
         // Add control points from the left side
-        for (let i = leftStartIdx + 1; i < leftEndIdx; i++) {
+        for (let i = firstControlIdx; i < leftEndIdx; i++) {
             const node = clonedNodes[i];
             newNodes.push(
                 cloneNodeData(node, {
@@ -2003,7 +2008,7 @@ function buildMergedSegmentNodeArray(
             })
         );
         return [
-            ...clonedNodes.slice(0, leftStartIdx + 1),
+            ...nodesBefore,
             ...newNodes,
             ...clonedNodes.slice(rightEndIdx + 1)
         ];
@@ -2045,13 +2050,8 @@ function buildMergedSegmentNodeArray(
             });
         }
     }
-    const leftStartIdx = leftDescriptor.runStartNodeIndex;
     const rightEndIdx = rightDescriptor.runEndNodeIndex;
-    return [
-        ...clonedNodes.slice(0, leftStartIdx + 1),
-        ...newNodes,
-        ...clonedNodes.slice(rightEndIdx + 1)
-    ];
+    return [...nodesBefore, ...newNodes, ...clonedNodes.slice(rightEndIdx + 1)];
 }
 
 function findNextOnCurveNodeIndex(
@@ -2389,6 +2389,8 @@ export function connectOpenPathNodeArrays<T extends Babelfont.Node>(
     const mergedNodes = [
         ...orientedSourceNodes.slice(0, -1),
         cloneNodeData(sourceEndpoint, {
+            // It stands where the target’s endpoint stands, so it is that one.
+            ...(targetEndpoint.id ? { id: targetEndpoint.id } : {}),
             x: targetEndpoint.x,
             y: targetEndpoint.y,
             smooth: false
@@ -2413,6 +2415,38 @@ export function connectOpenPathNodeArrays<T extends Babelfont.Node>(
         nodes: smoothedNodes,
         boundaryNodeIndex
     };
+}
+
+/**
+ * Deletes an on-curve node of a closed path beside which a segment runs over
+ * the array’s end: turned so that the merged segment is its last one, and
+ * back.
+ */
+function deleteNodeAcrossPathStart<T extends Babelfont.Node>(
+    nodes: T[],
+    nodeIndex: number,
+    segmentStart: number,
+    segmentEnd: number
+): T[] | null {
+    const count = nodes.length;
+    const turn = <N>(list: N[], first: number): N[] => [
+        ...list.slice(first),
+        ...list.slice(0, first)
+    ];
+    const first = segmentEnd + 1;
+    const indexAfterTurn = (index: number): number =>
+        (index - first + count) % count;
+    const merged = deleteNodeFromNodeArray(
+        turn(nodes, first),
+        indexAfterTurn(nodeIndex),
+        true
+    );
+    if (!merged?.length) return merged;
+    // A path start inside the merged segment passes to that segment’s end.
+    const start = indexAfterTurn(0);
+    const keepsStart =
+        segmentStart !== segmentEnd && start <= indexAfterTurn(segmentStart);
+    return turn(merged, keepsStart ? start : merged.length - 1);
 }
 
 export function deleteNodeFromNodeArray<T extends Babelfont.Node>(
@@ -2455,6 +2489,20 @@ export function deleteNodeFromNodeArray<T extends Babelfont.Node>(
     const rightDescriptor = descriptors.find(
         (d) => d.startNodeIndex === nodeIndex
     );
+    if (closed && leftDescriptor && rightDescriptor) {
+        const { runStartNodeIndex } = leftDescriptor;
+        const { runEndNodeIndex } = rightDescriptor;
+        if (
+            runEndNodeIndex !== nodes.length - 1 &&
+            (runStartNodeIndex > nodeIndex || runEndNodeIndex < nodeIndex)
+        )
+            return deleteNodeAcrossPathStart(
+                nodes,
+                nodeIndex,
+                runStartNodeIndex,
+                runEndNodeIndex
+            );
+    }
     const mergedNodes = buildMergedSegmentNodeArray(
         nodes as Babelfont.Node[],
         leftDescriptor || null,
@@ -2635,6 +2683,18 @@ export function buildSmoothPointSlideMutationAtT(
         normalizedT,
         closed
     );
+    // The point and its handles moved; they are the same ones as before.
+    const count = mutation.nodes.length;
+    if (count === nodes.length) {
+        mutation.nodes = mutation.nodes.map((node, index) => {
+            const { id } =
+                nodes[
+                    (nodeIndex + index - mutation.insertedNodeIndex + count) %
+                        count
+                ];
+            return id ? { ...node, id } : node;
+        });
+    }
     return {
         ...mutation,
         t: normalizedT
