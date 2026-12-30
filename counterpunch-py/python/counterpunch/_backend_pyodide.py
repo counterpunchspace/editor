@@ -23,6 +23,34 @@ def _is_nullish(value: Any) -> bool:
     return t is pyodide.ffi.JsNull or (js_undef is not None and t is js_undef)
 
 
+class _ItemEpoch:
+    """Which state the places of a window’s items are of.
+
+    JavaScript says when it changes, so that reading it is no call into
+    JavaScript: every access of a node, drawing or glyph does.
+    """
+
+    _of_window: dict[int, _ItemEpoch] = {}
+
+    def __init__(self, moves: Any) -> None:
+        self._moves = moves  # Its `js_id` isn’t used again while we have it.
+        self.value = int(moves.epoch)
+        moves.listeners.add(pyodide.ffi.create_proxy(self._set))
+
+    def _set(self, epoch: int, *_: Any) -> None:
+        self.value = int(epoch)
+
+    @classmethod
+    def of(cls, js_font: Any) -> _ItemEpoch | None:
+        moves = getattr(js_font, "_itemMoves", None)
+        if _is_nullish(moves):
+            return None
+        epoch = cls._of_window.get(moves.js_id)
+        if epoch is None:
+            epoch = cls._of_window[moves.js_id] = cls(moves)
+        return epoch
+
+
 def _to_py_json(js_val: Any) -> Any:
     if _is_nullish(js_val):
         return None
@@ -61,6 +89,7 @@ class PyodideJSBackend:
         self._make_selection_proxy = make_selection_proxy
         self._owns_js_font = bool(owns_js_font)
         self._closed = False
+        self._item_epoch = _ItemEpoch.of(js_font)
         self._mutation_counter: int = 0
         self._cache_key: tuple[int | None, int] | None = None
         self._summary_cache: dict[str, Any] | None = None
@@ -125,6 +154,24 @@ class PyodideJSBackend:
                 pass
         return ("js_obj", id(self._js_font))
 
+    @property
+    def item_epoch(self) -> int:
+        """Changes when a collaborator’s change moved items while a script waited."""
+        return self._item_epoch.value if self._item_epoch else 0
+
+    def follow_item(
+        self, glyph_name: str | None, owner_id: str | None, path: list[str | int], epoch: int
+    ) -> tuple[str | None, list[str | int]]:
+        try:
+            item = json.loads(
+                self._js_font._followItem(glyph_name, owner_id, json.dumps(path), epoch)
+            )
+        except pyodide.ffi.JsException as error:
+            if str(getattr(error, "name", "")) != "ItemGoneError":
+                raise
+            raise LookupError(str(error.message)) from None
+        return item["glyphName"], item["path"]
+
     # ── JS object resolution helpers ─────────────────────────────────────────
 
     def _js_glyph(self, glyph_name: str) -> Any:
@@ -179,7 +226,7 @@ class PyodideJSBackend:
         if cls_name == "Font":
             return self._js_font
         if cls_name == "Glyph":
-            return self._js_glyph(obj._name)
+            return self._js_glyph(obj._glyph_name)
         if cls_name == "Drawing":
             return self._js_drawing(obj._glyph_name, obj._id)
         if cls_name == "Shape":
