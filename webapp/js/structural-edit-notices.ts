@@ -8,6 +8,7 @@
  * made the edit shows it; main keeps it until that window closes, and shows
  * it then if the user hasn’t read it there.
  */
+import { queueCanvasRefreshFromCommittedModel } from './change-bridge-init';
 import {
     GLYPHS_COMPONENT_ALIGNMENT_KEY,
     type Drawing,
@@ -31,7 +32,14 @@ import type {
     PasteGlyphDrawing
 } from './clipboard/json';
 import type { PasteComponent, PastePath } from './clipboard/types';
-import { showNotice, type Notice } from './font-windows/dialogs';
+import { reportError, showNotice, type Notice } from './font-windows/dialogs';
+import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
+import { flushPendingEdits } from './pending-edits';
+import {
+    combineEdits,
+    writeCombinedEdits,
+    type CombinedEdits
+} from './structural-edit-combine';
 import {
     itemInRanges,
     itemKey,
@@ -48,6 +56,7 @@ const GLYPH_READY_TIMEOUT_MS = 8000;
 const TOGETHER_MS = 3000;
 /** Glyphs that “Show” sets in its tab. */
 const MAX_SHOWN_GLYPHS = 50;
+const COMBINE_LABEL = 'Combine';
 const COPY_LABEL = 'Copy my outline';
 const COPIED_MS = 2000;
 
@@ -66,7 +75,13 @@ export type LostEdit = LostStructuralEdit & {
     } | null;
 };
 
-type OpenNotice = { edits: LostEdit[]; notice: Notice; addedAt: number };
+type OpenNotice = {
+    edits: LostEdit[];
+    /** By document; as it was when an edit of the glyph was last lost. */
+    combined: Map<string, CombinedEdits>;
+    notice: Notice;
+    addedAt: number;
+};
 
 let openNotices: OpenNotice[] = [];
 let keptForLinkedWindows: LostEdit[] = [];
@@ -116,8 +131,11 @@ function frameOf(drawing: Drawing | undefined): LostEdit['frame'] {
     };
 }
 
-function listed(names: string[]): string {
-    if (names.length <= MAX_NAMES) return names.join(', ');
+function listed(names: string[], last = ', '): string {
+    if (names.length <= MAX_NAMES)
+        return [names.slice(0, -1).join(', '), ...names.slice(-1)]
+            .filter(Boolean)
+            .join(last);
     const shown = names.slice(0, MAX_NAMES - 1);
     return `${shown.join(', ')} and ${names.length - shown.length} more`;
 }
@@ -152,6 +170,34 @@ export function lostEditMessage(edits: readonly LostEdit[]): string {
         return `${subject} was replaced by a collaborator’s simultaneous edit.`;
     return `${subject} was replaced by simultaneous edits.`;
 }
+
+const editsOf = (edits: readonly LostEdit[], documentId: string): LostEdit[] =>
+    edits.filter((edit) => edit.documentId === documentId);
+
+/** Looks again at what the lost edits of one glyph and those that stand give. */
+function assess({ edits, combined }: OpenNotice, documentId: string): void {
+    const lost = editsOf(edits, documentId);
+    if (lost.length) combined.set(documentId, combineEdits(lost));
+    else combined.delete(documentId);
+}
+
+/** Names the drawings of a glyph that got different edits. */
+function apartMessage({ edits, combined }: OpenNotice): string {
+    return [...combined]
+        .map(([documentId, { apart }]) => {
+            const glyph = findGlyph(editsOf(edits, documentId)[0]);
+            const drawings = (glyph?.drawings ?? []).filter(
+                ({ id }) => id && apart.includes(id)
+            );
+            if (!drawings.length) return '';
+            const names = drawings.map((drawing) => drawing.getComputedName());
+            return ` In ‘${glyph!.name}’, ${listed(names, ' and ')} no longer fit each other.`;
+        })
+        .join('');
+}
+
+const noticeMessage = (open: OpenNotice): string =>
+    lostEditMessage(open.edits) + apartMessage(open);
 
 function lostShapes(edit: LostEdit): {
     paths: PastePath[];
@@ -314,6 +360,42 @@ async function showLostEdit(edits: readonly LostEdit[]): Promise<void> {
         await canvas.outlineEditor.selectDrawing(drawing);
 }
 
+/** Puts the lost edits back beside those that replaced them, glyph by glyph. */
+async function combineLostEdits(open: OpenNotice): Promise<void> {
+    try {
+        await flushPendingEdits();
+    } catch (error) {
+        reportError(error);
+        return;
+    }
+    let isWritten = false;
+    try {
+        for (const documentId of [...open.combined.keys()]) {
+            assess(open, documentId);
+            const lost = editsOf(open.edits, documentId);
+            const drawings = open.combined.get(documentId)?.drawings;
+            const glyph = lost.length ? findGlyph(lost[0]) : undefined;
+            if (!glyph || !drawings?.length) continue;
+            writeCombinedEdits(glyph, drawings);
+            isWritten = true;
+            markRead(lost);
+            open.edits = open.edits.filter((edit) => !lost.includes(edit));
+            assess(open, documentId);
+        }
+    } catch (error) {
+        reportRefusedEdit(error);
+        return;
+    } finally {
+        if (isWritten) void queueCanvasRefreshFromCommittedModel();
+        if (open.edits.length) open.notice.setMessage(noticeMessage(open));
+        else closeNotice(open);
+    }
+    if (!isWritten)
+        showNotice(
+            'The two edits can’t be combined any more, because the drawings have changed since.'
+        );
+}
+
 function markRead(edits: readonly LostEdit[]): void {
     readEdits = [...readEdits, ...edits.map(editKey)].slice(-MAX_KEPT_EDITS);
 }
@@ -333,7 +415,8 @@ function dropSuperseded(newer: LostEdit): void {
         );
         if (left.length === open.edits.length) continue;
         open.edits = left;
-        if (left.length) open.notice.setMessage(lostEditMessage(left));
+        assess(open, newer.documentId);
+        if (left.length) open.notice.setMessage(noticeMessage(open));
         else closeNotice(open);
     }
 }
@@ -361,31 +444,45 @@ function showLostEditNotice(edit: LostEdit): void {
     if (open) {
         open.edits.push(edit);
         open.addedAt = Date.now();
-        open.notice.setMessage(lostEditMessage(open.edits));
+        assess(open, edit.documentId);
+        open.notice.setMessage(noticeMessage(open));
         return;
     }
-    const lost = { edits: [edit], addedAt: Date.now() };
-    const notice = showNotice(
-        lostEditMessage(lost.edits),
+    const added = {
+        edits: [edit],
+        combined: new Map<string, CombinedEdits>(),
+        addedAt: Date.now()
+    } as OpenNotice;
+    assess(added, edit.documentId);
+    added.notice = showNotice(
+        noticeMessage(added),
         [
+            {
+                label: COMBINE_LABEL,
+                keepsNotice: true,
+                isAvailable: () =>
+                    [...added.combined.values()].some(
+                        ({ drawings }) => drawings?.length
+                    ),
+                run: () => void combineLostEdits(added)
+            },
             {
                 label: COPY_LABEL,
                 keepsNotice: true,
-                isAvailable: () => lost.edits.some(hasOutline),
-                run: (button) => void copyLostEdits(lost.edits, button)
+                isAvailable: () => added.edits.some(hasOutline),
+                run: (button) => void copyLostEdits(added.edits, button)
             },
             {
                 label: 'Show',
                 keepsNotice: true,
-                run: () => void showLostEdit(lost.edits)
+                run: () => void showLostEdit(added.edits)
             }
         ],
         () => {
-            markRead(lost.edits);
+            markRead(added.edits);
             openNotices = openNotices.filter((other) => other !== added);
         }
     );
-    const added: OpenNotice = Object.assign(lost, { notice });
     openNotices.push(added);
 }
 

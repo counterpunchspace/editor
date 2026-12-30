@@ -26,7 +26,7 @@ If your internet drops while editing a cloud font, you can keep working safely:
 
 - Changes to **different things** (you move a point in `a`, a teammate kerns `AV`) are **both kept**.
 - Changes to the **exact same thing** (same point, width, kerning pair, feature, or adding/deleting points in the same drawing) keep **one version** chosen consistently so everyone sees the exact same font. Agreeing on who edits which glyphs avoids surprises.
-- When your change to a drawing’s points, contours or components was **replaced by a collaborator’s**, a notice says so and names the glyph and its stations. Click **Copy my outline** to put your version on the clipboard, and **Show** to go to the drawing and paste it. The notice stays until you close it.
+- When your change to a drawing’s points, contours or components was **replaced by a collaborator’s**, a notice says so and names the glyph and its stations. If you both worked on different contours, click **Combine** to keep both changes; you can undo it. Otherwise click **Copy my outline** to put your version on the clipboard, and **Show** to go to the drawing and paste it. If your change stayed in some stations and theirs in others, the notice names the stations that no longer fit each other. The notice stays until you close it.
 
 ## When a cloud font is read-only
 

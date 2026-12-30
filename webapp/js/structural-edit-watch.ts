@@ -71,6 +71,25 @@ export type LostStructuralEdit = {
         | 'drawing-recreated';
     /** The author’s outline, or null when it can’t be rebuilt any more. */
     shapes: Record<string, unknown>[] | null;
+    /** The edit’s commit and those lost with it. */
+    commitIds: string[];
+    /** What both edits were made from, and this one; null if not known. */
+    structures: { base: string; ours: string } | null;
+    /** The glyph’s structure entries when the edit was made, if known. */
+    seen: SeenEntries | null;
+};
+
+/** Entries by drawing. */
+type SeenEntries = Readonly<Record<string, YjsItemId>>;
+
+/** Both edits of one drawing; a side that didn’t edit it has the base. */
+export type DrawingVersions = {
+    drawingId: string;
+    base: string;
+    /** The lost edit. */
+    ours: string;
+    /** What stands now. */
+    theirs: string;
 };
 
 type DrawingRef = StructureEntryStates['drawings'][number];
@@ -83,6 +102,7 @@ type WatchedEdit = {
     base: YjsItemId | null;
     /** Set once the entry was seen in the document. */
     drawing?: DrawingRef;
+    seen?: SeenEntries;
     /** Read from the unsent-edit log. */
     restored?: boolean;
     /** Restored, and not in the document yet. */
@@ -238,7 +258,10 @@ function sameOutline(
     );
 }
 
-function drawingMap(doc: Y.Doc, drawingId: string): Y.Map<unknown> | null {
+export function drawingMap(
+    doc: Y.Doc,
+    drawingId: string
+): Y.Map<unknown> | null {
     const drawings = doc.getMap('glyph').get('layers') as
         Y.Map<unknown> | undefined;
     return (drawings?.get(drawingId) as Y.Map<unknown> | undefined) ?? null;
@@ -267,6 +290,17 @@ function readOutline(
         plain('nodePositionsById'),
         plain('shapeDataById')
     );
+}
+
+/** Whether shapes and points of two structures correspond by their place. */
+function isAlike(left: string, right: string): boolean {
+    const kinds = (structure: string): string =>
+        JSON.stringify(
+            (
+                JSON.parse(structure) as { shapes: Record<string, unknown>[] }
+            ).shapes.map(({ k, c, t }) => [k, c, t])
+        );
+    return kinds(left) === kinds(right);
 }
 
 /** Structures by entry id, bounded by their total length. */
@@ -411,6 +445,94 @@ export class StructuralEditWatch {
         });
     }
 
+    /**
+     * Every drawing of a glyph with both edits, for the edits of it that were
+     * lost together, or null when a version isn’t known (any more).
+     */
+    versionsOf(
+        documentId: string,
+        doc: Y.Doc,
+        lost: readonly LostStructuralEdit[]
+    ): DrawingVersions[] | null {
+        return this._guard('versions', documentId, null, () =>
+            this._versionsOf(documentId, doc, lost)
+        );
+    }
+
+    private _versionsOf(
+        documentId: string,
+        doc: Y.Doc,
+        lost: readonly LostStructuralEdit[]
+    ): DrawingVersions[] | null {
+        const commits = new Set(lost.flatMap(({ commitIds }) => commitIds));
+        const seen: SeenEntries = Object.assign(
+            {},
+            ...lost.map((edit) => edit.seen)
+        );
+        const entries = doc.structureEntries();
+        const versions: DrawingVersions[] = [];
+        /** Drawings nothing is known of but what they are now. */
+        const unknown: string[] = [];
+        for (const { drawing, item } of entries) {
+            const current = readStructure(doc, drawing);
+            if (current === undefined) return null;
+            const add = (base: string, ours: string, theirs: string): void =>
+                void versions.push({ drawingId: drawing, base, ours, theirs });
+            const edit = lost.find(({ drawingId }) => drawingId === drawing);
+            if (edit) {
+                if (!edit.structures) return null;
+                add(edit.structures.base, edit.structures.ours, current);
+                continue;
+            }
+            // Our edit stands here. What was built on it can’t be told apart.
+            const own = (this._edits.get(documentId) ?? []).filter(
+                (other) =>
+                    other.drawing?.drawing === drawing &&
+                    commits.has(other.author.commitId)
+            );
+            if (own.length) {
+                const base = this._history.get(documentId, own[0].base);
+                const last = own[own.length - 1];
+                if (base === undefined || itemKey(last.item) !== itemKey(item))
+                    return null;
+                add(base, current, base);
+                continue;
+            }
+            const before = this._history.get(documentId, seen[drawing] ?? null);
+            if (before === undefined) {
+                unknown.push(current);
+                add(current, current, current);
+                continue;
+            }
+            const [state] = doc.structureEntryStates(
+                [seen[drawing]],
+                []
+            ).states;
+            // Something of ours was lost here too, and told elsewhere.
+            if (typeof state === 'number' || !state[1]) return null;
+            add(before, before, current);
+        }
+        if (
+            !lost.every((edit) =>
+                versions.some((v) => v.drawingId === edit.drawingId)
+            )
+        )
+            return null;
+        // Someone may have edited them at the same time, which matters where
+        // their points correspond to those of a drawing with a lost edit.
+        const contested = versions.filter(({ drawingId }) =>
+            lost.some((edit) => edit.drawingId === drawingId)
+        );
+        return unknown.some((structure) =>
+            contested.some(
+                ({ base, theirs }) =>
+                    isAlike(base, structure) || isAlike(theirs, structure)
+            )
+        )
+            ? null
+            : versions;
+    }
+
     private _guard<T>(
         stage: string,
         documentId: string,
@@ -480,6 +602,11 @@ export class StructuralEditWatch {
         const byKey = new Map(edits.map((edit) => [itemKey(edit.item), edit]));
         const doc = isLocal ? this._host.liveDoc(documentId) : undefined;
         const current = doc?.structureEntries();
+        const seen =
+            current &&
+            Object.fromEntries(
+                current.map((entry) => [entry.drawing, entry.item])
+            );
         for (const { item, base, structure } of written) {
             const key = itemKey(item);
             this._history.remember(documentId, item, structure);
@@ -504,6 +631,7 @@ export class StructuralEditWatch {
                 author,
                 item,
                 base,
+                seen,
                 ...(entry && {
                     drawing: {
                         map: entry.map,
@@ -887,7 +1015,11 @@ export class StructuralEditWatch {
                     relation.rival && this._isOwn(documentId, relation.rival)
                         ? 'own-window'
                         : 'collaborator',
-                shapes
+                shapes,
+                structures:
+                    own === undefined || base === undefined
+                        ? null
+                        : { base, ours: own }
             })
         };
     }
@@ -922,7 +1054,8 @@ export class StructuralEditWatch {
                     drawingId !== null && drawings.has(drawingId)
                         ? 'drawing-recreated'
                         : 'drawing-deleted',
-                shapes: outlines.get(itemKey(edit.item)) ?? null
+                shapes: outlines.get(itemKey(edit.item)) ?? null,
+                structures: null
             })
         };
     }
@@ -932,7 +1065,7 @@ export class StructuralEditWatch {
         edit: WatchedEdit,
         loss: Pick<
             LostStructuralEdit,
-            'drawingId' | 'lost' | 'cause' | 'shapes'
+            'drawingId' | 'lost' | 'cause' | 'shapes' | 'structures'
         >
     ): LostStructuralEdit {
         return {
@@ -940,7 +1073,16 @@ export class StructuralEditWatch {
             glyphName: this._host.glyphName(documentId),
             windowId: edit.author.windowId,
             commitId: edit.author.commitId,
+            commitIds: [
+                ...new Set([
+                    edit.author.commitId,
+                    ...(this._edits.get(documentId) ?? [])
+                        .filter(({ item }) => itemInRanges(item, loss.lost))
+                        .map(({ author }) => author.commitId)
+                ])
+            ],
             item: edit.item,
+            seen: edit.seen ?? null,
             ...loss
         };
     }

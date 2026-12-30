@@ -31,6 +31,18 @@ export interface UpdateStructures {
  * entry and those it builds on that the current entry does not build on;
  * `rival` is the entry that was written over `common` instead.
  */
+/** Two simultaneous structure edits of a glyph; lists follow its drawings. */
+export interface CombinedStructures {
+    /** Null when they can’t be combined; `refusal` says why. */
+    combined: Array<{
+        structure: { shapes: Array<{ id: string; n?: string[] }> };
+        /** Ids of the shapes the lost edit changed or added there. */
+        ours: string[];
+    }> | null;
+    refusal: string | null;
+    /** The drawings that corresponded to others and now don’t. */
+    apart: number[];
+}
 export interface MapEntryRelation {
     current: YjsItemId | null;
     common: YjsItemId | null;
@@ -99,6 +111,11 @@ export const inspectYjsUpdateV1 = (u: Uint8Array): YjsUpdateInspection =>
     P(b().yjs_inspect_update_json(u));
 export const structuresInUpdateV1 = (u: Uint8Array): UpdateStructures =>
     P(b().yjs_structures_in_update_json(u));
+/** `drawings` is a list of `{base, ours, theirs}` as JSON. */
+export const combineStructures = (
+    drawings: string,
+    orderMatters: boolean
+): CombinedStructures => P(b().combine_structures_json(drawings, orderMatters));
 export const splitYjsUpdateV1 = (
     u: Uint8Array,
     t: number,

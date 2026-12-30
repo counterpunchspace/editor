@@ -6453,6 +6453,24 @@ pub fn yjs_structures_in_update_json(update: &[u8]) -> Result<String, JsValue> {
     serde_json::to_string(&found).map_err(err_to_js)
 }
 
+/// Two simultaneous structure edits of a glyph: `drawings` is a list of
+/// `{base, ours, theirs}`. `combined` has every drawing with both edits, or
+/// `refusal` says why not; `apart` the drawings that don't correspond now.
+#[wasm_bindgen]
+pub fn combine_structures_json(drawings: &str, order_matters: bool) -> Result<String, JsValue> {
+    use counterpunch_core::structure_combine::{
+        combine_structures, drawings_apart, DrawingVersions,
+    };
+    let drawings: Vec<DrawingVersions> = serde_json::from_str(drawings).map_err(err_to_js)?;
+    let result = combine_structures(&drawings, order_matters);
+    let found = serde_json::json!({
+        "apart": drawings_apart(&drawings),
+        "refusal": result.as_ref().err(),
+        "combined": result.ok(),
+    });
+    serde_json::to_string(&found).map_err(err_to_js)
+}
+
 fn apply_yrs_update_in_entry<R>(
     handle: u32,
     f: impl FnOnce(&mut yrs::TransactionMut<'_>) -> R,

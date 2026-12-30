@@ -102,16 +102,16 @@ function use(win) {
 }
 
 /** Opens a window on `state` (a document set), or on the font itself. */
-function openWindow(name, state = null, clientId = null) {
+function openWindow(name, state = null, clientId = null, font = fontJson()) {
     const engine = new PatchSyncEngine(name);
     const win = { name, engine, out: [], problems: [] };
     engine.onHistoryReplayProblem((problem) =>
         win.problems.push(`${problem.kind}:${problem.reason}`)
     );
     if (state) {
-        engine.setFontJson(fontJson());
+        engine.setFontJson(clone(font));
         engine.applyDocumentSetState(state);
-    } else engine.initFromJson(fontJson());
+    } else engine.initFromJson(clone(font));
     if (clientId !== null) engine._docForId(GLYPH).clientID = clientId;
     use(win);
     win.model = Font.fromData(engine.getDocView());
@@ -130,12 +130,13 @@ function openWindow(name, state = null, clientId = null) {
 }
 
 /** Two collaborators on the same font. The higher client id wins. */
-function openPair(firstWins) {
-    const a = openWindow('A', null, firstWins ? 900 : 100);
+function openPair(firstWins, font) {
+    const a = openWindow('A', null, firstWins ? 900 : 100, font);
     const b = openWindow(
         'B',
         a.engine.encodeDocumentSet(),
-        firstWins ? 100 : 900
+        firstWins ? 100 : 900,
+        font
     );
     return [a, b];
 }

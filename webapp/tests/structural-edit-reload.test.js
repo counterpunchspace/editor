@@ -21,6 +21,10 @@ const {
     use
 } = require('./helpers/structural-edits');
 const { canonicalDrawing } = require('../js/collab-trace');
+const {
+    combineEdits,
+    writeCombinedEdits
+} = require('../js/structural-edit-combine');
 const { CloudAdapter } = require('../js/cloud-adapter');
 const { CloudDurableWal } = require('../js/cloud-durable-wal');
 const { CloudLiveSession } = require('../js/cloud-live-session');
@@ -139,6 +143,33 @@ describe.each(ways)('offline edit, reload, reconnect %s', (_way, reopen) => {
             cause: 'collaborator'
         });
         expect(outline(reports[0].shapes)).toEqual(outline(mine));
+    });
+
+    test('and can be combined when it is known in every station', async () => {
+        const open = async (stations) => {
+            reports = [];
+            const [a, b] = openPair(false);
+            const base = a.engine.encodeDocumentSet();
+            for (const id of stations) edit(a, EDITS.addContour.apply, id);
+            await closeWithUnsentEdits(a);
+            for (const id of ['M1', 'M2']) edit(b, EDITS.insertNode.apply, id);
+            return reopen(base, b);
+        };
+        const win = await open(['M1', 'M2']);
+        use(win);
+        writeCombinedEdits(
+            win.model.findGlyph('A'),
+            combineEdits(reports).drawings
+        );
+        for (const id of ['M1', 'M2'])
+            for (const name of ['addContour', 'insertNode'])
+                expect(EDITS[name].present(stored(win, id))).toBe(true);
+
+        global.indexedDB = new IDBFactory();
+        // Whether the other edit reached Bold at the same time is unknown.
+        use(await open(['M1']));
+        expect(reports).toHaveLength(1);
+        expect(combineEdits(reports).drawings).toBeNull();
     });
 
     test('an edit that wins is not', async () => {
