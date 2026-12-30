@@ -3,6 +3,7 @@
  * may have added, removed or reordered contours, nodes, anchors and guides
  * while the user had some of them selected.
  */
+import { DecomposedAffineTransform } from '../babelfont-model';
 
 /** The new index of an old item, or null when the item is gone. */
 export type IndexMap = (index: number) => number | null;
@@ -26,6 +27,13 @@ const nameOf = (item: Item): string => {
     return JSON.stringify([inner?.reference, inner?.name, inner?.nodetype]);
 };
 
+/** A transform may be stored as a matrix or as its parts, in any order. */
+const affineOf = (transform: Item['transform']): number[] =>
+    (Array.isArray(transform)
+        ? transform
+        : DecomposedAffineTransform.toAffine(transform ?? {})
+    ).map((value: number) => Math.round(value * 1e6) / 1e6 + 0);
+
 /** Where the item is; a structural edit may replace its ids. */
 const contentOf = (item: Item): string => {
     const inner = unwrapShape(item);
@@ -34,7 +42,7 @@ const contentOf = (item: Item): string => {
         inner?.x,
         inner?.y,
         inner?.pos && [inner.pos.x, inner.pos.y, inner.pos.angle],
-        inner?.transform,
+        inner?.reference && affineOf(inner.transform),
         inner?.nodes?.map((node: Item) => [node.x, node.y, node.nodetype])
     ]);
 };

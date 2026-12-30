@@ -1,0 +1,671 @@
+/**
+ * CT-89: when the canvas copy counts as in step with the model, and what the
+ * selection and a drag under way do when a collaborator’s edit arrives.
+ */
+const { fontInterpolation } = require('../js/font-interpolation');
+const {
+    box,
+    clone,
+    glyph,
+    openCanvasWithPeer,
+    transform
+} = require('./helpers/canvas-with-peer');
+
+const glyphs = () => [
+    glyph('n', 110, {
+        shapes: [box(100, 0, 400, 500), box(150, 600, 250, 700)],
+        anchors: [
+            { name: 'top', x: 250, y: 500 },
+            { name: 'bottom', x: 250, y: 0 }
+        ],
+        guides: [{ pos: { x: 0, y: 300, angle: 0 }, name: 'mine' }]
+    }),
+    glyph('q', 113, {
+        width: 660,
+        shapes: [
+            { reference: 'n', transform: transform() },
+            { reference: 'dot', transform: transform(500, 0) },
+            { reference: 'n', transform: transform(0, 90) }
+        ]
+    }),
+    glyph('dot', 46, { width: 100, shapes: [box(20, 0, 80, 60)] })
+];
+
+const withBackground = () => {
+    const [n] = glyphs();
+    n.layers[0].background_layer_id = 'B1';
+    n.layers.push({
+        id: 'B1',
+        width: 500,
+        master: { type: 'AssociatedWithMaster', master: 'M1' },
+        is_background: true,
+        shapes: [box(0, 0, 50, 50), box(60, 0, 110, 50)],
+        anchors: [],
+        guides: []
+    });
+    return [n];
+};
+
+let c;
+const open = (font, name, drawingId) => {
+    c?.close();
+    c = openCanvasWithPeer(font);
+    if (name) c.edit(name, drawingId);
+};
+const node = (drawing, shape, index) => {
+    const { x, y } = drawing.shapes[shape].nodes[index];
+    return [x + (drawing.offset || 0), y];
+};
+const at = (drawing, shape) => drawing.shapes[shape].transform.translation;
+const settle = () => c.editor.flushPendingKeyboardPreviewCommit();
+const expectEqualRooms = (name, drawingId) =>
+    expect(c.theirs(name, drawingId)).toEqual(c.mine(name, drawingId));
+const hoverPoint = (contourIndex, nodeIndex) => () => {
+    c.editor.hoveredPointIndex = { contourIndex, nodeIndex };
+};
+
+beforeEach(() => open(glyphs(), 'n'));
+afterEach(() => {
+    c.close();
+    c = null;
+});
+
+describe('after the queued refresh', () => {
+    beforeEach(() => c.letRefreshRun());
+
+    test('the selected point is still the same point', async () => {
+        c.editor.selectedPoints = [{ contourIndex: 1, nodeIndex: 0 }];
+        c.collaborator('n', (d) => {
+            d.shapes.splice(0, 1);
+        });
+        await c.refreshed();
+        expect(c.editor.getCurrentDrawingDataFromStack().shapes).toHaveLength(
+            1
+        );
+        expect(c.editor.selectedPoints).toEqual([
+            { contourIndex: 0, nodeIndex: 0 }
+        ]);
+        await c.press('ArrowRight');
+        await settle();
+        expect(node(c.mine('n'), 0, 0)).toEqual([151, 600]);
+        expectEqualRooms('n');
+    });
+
+    test('Delete removes nothing when the selected contour is gone', async () => {
+        c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        c.collaborator('n', (d) => {
+            d.shapes.splice(0, 1);
+        });
+        await c.refreshed();
+        await c.press('Delete');
+        await settle();
+        expect(c.editor.selectedPoints).toEqual([]);
+        expect(c.mine('n').shapes[0].nodes).toHaveLength(4);
+        expectEqualRooms('n');
+    });
+});
+
+describe('a fetch under way', () => {
+    test('does not bring an old copy back', async () => {
+        c.edit('q');
+        let answer;
+        jest.spyOn(fontInterpolation, 'interpolateGlyph').mockReturnValue(
+            new Promise((resolve) => {
+                answer = resolve;
+            })
+        );
+        const fetching = c.editor.fetchDrawingData(true);
+        c.collaborator('q', (d) => {
+            d.shapes[1].transform.translation = [500, 50];
+        });
+        answer({
+            ...c.editor.getCurrentDrawingDataFromStack(),
+            isInterpolated: true
+        });
+        await fetching;
+        c.editor.selectedComponents = [0];
+        await c.press('ArrowRight');
+        await settle();
+        expect(at(c.mine('q'), 1)).toEqual([500, 50]);
+        expect(at(c.mine('q'), 0)).toEqual([1, 0]);
+        expectEqualRooms('q');
+    });
+});
+
+describe('station guides', () => {
+    const guide = (y) => ({ x: 0, y, angle: 0 });
+    const ys = () => c.stationGuides().map(({ pos }) => pos.y);
+    const peerFont = () =>
+        require('../js/babelfont-model').Font.fromData(c.peer.getDocView());
+    const byThePeer = (change) => {
+        const own = window.patchSyncEngine;
+        window.patchSyncEngine = c.peer;
+        window.changeBridge = c.peer;
+        try {
+            c.peer.beginTransaction('Collaborator', null, {
+                compileChangeSource: 'keyboard-guide',
+                compileEditType: 'guide'
+            });
+            change(peerFont().stations[0]);
+            c.peer.endTransaction();
+        } finally {
+            window.patchSyncEngine = own;
+            window.changeBridge = own;
+        }
+    };
+    beforeEach(() => {
+        byThePeer((station) => {
+            for (const y of [100, 200, 300]) station.addGuide(guide(y));
+        });
+        expect(ys()).toEqual([100, 200, 300]);
+    });
+
+    test('Delete removes the selected one after another is gone', async () => {
+        c.editor.selectedGuideHandle = { scope: 'station', index: 1 };
+        byThePeer((station) => station.removeGuide(0));
+        await c.press('Delete');
+        expect(ys()).toEqual([300]);
+    });
+
+    test('Delete removes nothing when the selected one is gone', async () => {
+        c.editor.selectedGuideHandle = { scope: 'station', index: 1 };
+        byThePeer((station) => station.removeGuide(1));
+        await c.press('Delete');
+        expect(ys()).toEqual([100, 300]);
+    });
+
+    test('a drag moves the one that was under the pointer', async () => {
+        c.editor.hoveredGuideHandle = { scope: 'station', index: 1 };
+        byThePeer((station) => station.removeGuide(0));
+        await c.drag([0, 200], [0, 40], { hover: () => {} });
+        expect(ys()).toEqual([240, 300]);
+    });
+
+    test('a drag stays on its guide when another goes away', async () => {
+        await c.drag([0, 200], [0, 40], {
+            hover: () => {
+                c.editor.hoveredGuideHandle = { scope: 'station', index: 1 };
+            },
+            during: () => byThePeer((station) => station.removeGuide(0))
+        });
+        expect(ys()).toEqual([240, 300]);
+        expect(c.stationGuides(c.peer).map(({ pos }) => pos.y)).toEqual([
+            240, 300
+        ]);
+    });
+
+    test('a cancelled drag leaves them where they were', async () => {
+        await c.drag([0, 200], [0, 40], {
+            hover: () => {
+                c.editor.hoveredGuideHandle = { scope: 'station', index: 1 };
+            },
+            release: false
+        });
+        c.editor.cancelActivePointerDrag();
+        expect(
+            window.currentFontModel.stations[0].guides.map(({ pos }) => pos.y)
+        ).toEqual([100, 200, 300]);
+        expect(ys()).toEqual([100, 200, 300]);
+    });
+});
+
+describe('a remote edit during a drag', () => {
+    const dragFirstPoint = (during, options = {}) =>
+        c.drag([100, 0], [-30, 0], {
+            hover: hoverPoint(0, 0),
+            during,
+            ...options
+        });
+
+    test('of another point stays', async () => {
+        await dragFirstPoint(() =>
+            c.collaborator('n', (d) => {
+                d.shapes[0].nodes[2].y = 555;
+                d.shapes[1].nodes[2].y = 755;
+            })
+        );
+        expect(node(c.mine('n'), 0, 0)).toEqual([70, 0]);
+        expect(node(c.mine('n'), 0, 2)).toEqual([400, 555]);
+        expect(node(c.mine('n'), 1, 2)).toEqual([250, 755]);
+        expectEqualRooms('n');
+    });
+
+    test('that adds a contour stays', async () => {
+        await dragFirstPoint(() =>
+            c.collaborator('n', (d) => {
+                d.shapes.push(box(600, 0, 700, 100));
+            })
+        );
+        expect(node(c.mine('n'), 0, 0)).toEqual([70, 0]);
+        expect(c.mine('n').shapes).toHaveLength(3);
+        expectEqualRooms('n');
+    });
+
+    test('that removes the contour before it leaves the drag on its point', async () => {
+        await c.drag([150, 600], [-30, 0], {
+            hover: hoverPoint(1, 0),
+            during: () =>
+                c.collaborator('n', (d) => {
+                    d.shapes.splice(0, 1);
+                })
+        });
+        expect(c.mine('n').shapes).toHaveLength(1);
+        expect(node(c.mine('n'), 0, 0)).toEqual([120, 600]);
+        expectEqualRooms('n');
+    });
+
+    test('that removes the dragged contour wins', async () => {
+        await dragFirstPoint(() =>
+            c.collaborator('n', (d) => {
+                d.shapes.splice(0, 1);
+            })
+        );
+        expect(c.mine('n').shapes).toHaveLength(1);
+        expect(node(c.mine('n'), 0, 0)).toEqual([150, 600]);
+        expectEqualRooms('n');
+    });
+
+    test('of a component stays when another one is dragged', async () => {
+        c.edit('q');
+        await c.drag([250, 250], [0, 20], {
+            hover: () => {
+                c.editor.hoveredComponentIndex = 0;
+            },
+            during: () =>
+                c.collaborator('q', (d) => {
+                    d.shapes[1].transform.translation = [500, 50];
+                })
+        });
+        expect(at(c.mine('q'), 0)).toEqual([0, 20]);
+        expect(at(c.mine('q'), 1)).toEqual([500, 50]);
+        expectEqualRooms('q');
+    });
+
+    test('stays when a guide is dragged, and so does the guide', async () => {
+        await c.drag([0, 300], [0, 40], {
+            hover: () => {
+                c.editor.hoveredGuideHandle = { scope: 'drawing', index: 0 };
+            },
+            during: () =>
+                c.collaborator('n', (d) => {
+                    d.shapes[1].nodes[2].y = 755;
+                })
+        });
+        expect(c.mine('n').guides[0].pos.y).toBe(340);
+        expect(node(c.mine('n'), 1, 2)).toEqual([250, 755]);
+        expectEqualRooms('n');
+    });
+
+    test('that removes a guide before the dragged one', async () => {
+        const [n] = glyphs();
+        n.layers[0].guides.push(
+            { pos: { x: 0, y: 400, angle: 0 }, name: 'second' },
+            { pos: { x: 0, y: 500, angle: 0 }, name: 'third' }
+        );
+        open([n], 'n');
+        await c.drag([0, 400], [0, 40], {
+            hover: () => {
+                c.editor.hoveredGuideHandle = { scope: 'drawing', index: 1 };
+            },
+            during: () =>
+                c.collaborator('n', (d) => {
+                    d.guides.splice(0, 1);
+                })
+        });
+        expect(
+            c.mine('n').guides.map(({ name, pos }) => [name, pos.y])
+        ).toEqual([
+            ['second', 440],
+            ['third', 500]
+        ]);
+        expectEqualRooms('n');
+    });
+
+    test('stays when the drag is cancelled', async () => {
+        await dragFirstPoint(
+            () =>
+                c.collaborator('n', (d) => {
+                    d.shapes[1].nodes[2].y = 755;
+                }),
+            { release: false }
+        );
+        c.editor.cancelActivePointerDrag();
+        c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 1 }];
+        await c.press('ArrowRight');
+        await settle();
+        expect(node(c.mine('n'), 0, 0)).toEqual([100, 0]);
+        expect(node(c.mine('n'), 0, 1)).toEqual([401, 0]);
+        expect(node(c.mine('n'), 1, 2)).toEqual([250, 755]);
+        expectEqualRooms('n');
+    });
+});
+
+describe('a remote edit while a point slides along its curve', () => {
+    const wave = () => ({
+        nodes: [
+            [0, 0, 'Curve'],
+            [25, 80, 'OffCurve'],
+            [75, 80, 'OffCurve'],
+            [100, 0, 'Curve'],
+            [125, -80, 'OffCurve'],
+            [175, -80, 'OffCurve'],
+            [200, 0, 'Curve']
+        ].map(([x, y, nodetype]) => ({
+            x,
+            y,
+            nodetype,
+            ...(nodetype === 'Curve' && { smooth: true })
+        })),
+        closed: false
+    });
+    const wavePoints = (drawingId) =>
+        c
+            .mine('n', drawingId)
+            .shapes[0].nodes.map(({ x, y }) => [
+                x + (c.mine('n', drawingId).offset || 0),
+                y
+            ])
+            .flat();
+    beforeEach(() => {
+        const [n] = glyphs();
+        n.layers[0].shapes = [wave(), box(300, 0, 400, 100)];
+        n.layers.push({
+            ...clone(n.layers[0]),
+            id: 'L2',
+            master: { type: 'AssociatedWithMaster', master: 'M1' }
+        });
+        open([n], 'n');
+    });
+
+    test.each([['M1'], ['L2']])(
+        'after the last move, in %s: it stays, and both drawings slide',
+        async (drawingId) => {
+            const before = wavePoints('L2');
+            await c.drag([100, 0], [18, 14], {
+                hover: hoverPoint(0, 3),
+                altKey: true,
+                shiftKey: true,
+                beforeRelease: () =>
+                    c.collaborator(
+                        'n',
+                        (d) => {
+                            d.shapes[1].nodes[2].y = 155;
+                        },
+                        drawingId
+                    )
+            });
+            expect(node(c.mine('n', drawingId), 1, 2)[1]).toBe(155);
+            expect(wavePoints('L2')).not.toEqual(before);
+            const slid = wavePoints('M1');
+            for (const [index, value] of wavePoints('L2').entries())
+                expect(value).toBeCloseTo(slid[index], 6);
+            expectEqualRooms('n');
+            expectEqualRooms('n', 'L2');
+        }
+    );
+});
+
+describe('a remote edit while a pen command is written', () => {
+    const penOf = (drawing, shape) =>
+        JSON.stringify(drawing.shapes[shape].format_specific ?? {});
+
+    test('stays, and so does the command', async () => {
+        const plain = penOf(c.mine('n'), 0);
+        c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        const command = c.editor.setSelectedPathsPen(true);
+        c.collaborator('n', (d) => {
+            d.shapes[0].nodes[2].y = 555;
+            d.shapes[1].nodes[2].y = 755;
+        });
+        await command;
+        expect(penOf(c.mine('n'), 0)).not.toBe(plain);
+        expect(node(c.mine('n'), 0, 2)).toEqual([400, 555]);
+        expect(node(c.mine('n'), 1, 2)).toEqual([250, 755]);
+        expectEqualRooms('n');
+    });
+
+    test('that removes the contour before it leaves it on its contour', async () => {
+        c.editor.selectedPoints = [{ contourIndex: 1, nodeIndex: 0 }];
+        const command = c.editor.setSelectedPathsPen(true);
+        c.collaborator('n', (d) => {
+            d.shapes.splice(0, 1);
+        });
+        await command;
+        expect(c.mine('n').shapes).toHaveLength(1);
+        expect(node(c.mine('n'), 0, 0)).toEqual([150, 600]);
+        expect(c.editor.hasAnySelectedPenPath()).toBe(true);
+        expectEqualRooms('n');
+    });
+});
+
+describe('a property typed while a nudge is being committed', () => {
+    const nudge = async (selection) => {
+        Object.assign(c.editor, selection);
+        await c.press('ArrowRight');
+        for (const key of Object.keys(selection)) c.editor[key] = [];
+    };
+
+    test('changes no other anchor when a remote edit removed its own', async () => {
+        await nudge({ selectedPoints: [{ contourIndex: 0, nodeIndex: 0 }] });
+        c.editor.selectedAnchors = [0];
+        const commit = c.canvas.commitAnchorPositionPropertyPanelValue(
+            'x',
+            '333'
+        );
+        c.collaborator('n', (d) => {
+            d.anchors.splice(0, 1);
+        });
+        await commit;
+        expect(c.mine('n').anchors).toEqual([
+            expect.objectContaining({ name: 'bottom', x: 250 })
+        ]);
+        expectEqualRooms('n');
+    });
+
+    test('changes no other anchor’s name either', async () => {
+        await nudge({ selectedPoints: [{ contourIndex: 0, nodeIndex: 0 }] });
+        c.editor.selectedAnchors = [0];
+        const commit = c.canvas.commitAnchorNamePropertyPanelValue('new');
+        c.collaborator('n', (d) => {
+            d.anchors.splice(0, 1);
+        });
+        await commit;
+        expect(c.mine('n').anchors.map(({ name }) => name)).toEqual(['bottom']);
+        expectEqualRooms('n');
+    });
+
+    test('goes to its component after a remote edit moved it', async () => {
+        c.edit('q');
+        await nudge({ selectedComponents: [2] });
+        c.editor.selectedComponents = [1];
+        const commit = c.canvas.commitComponentTransformPropertyPanelValue(
+            'translateX',
+            '444'
+        );
+        c.collaborator('q', (d) => {
+            d.shapes.splice(0, 1);
+        });
+        await commit;
+        const { shapes } = c.mine('q');
+        expect(shapes.map(({ reference }) => reference)).toEqual(['dot', 'n']);
+        expect(at(c.mine('q'), 0)[0]).toBe(444);
+        expect(at(c.mine('q'), 1)[0]).toBeLessThan(2);
+        expectEqualRooms('q');
+    });
+
+    test('goes to its guide after a remote edit moved it', async () => {
+        const [n] = glyphs();
+        n.layers[0].guides.push({
+            pos: { x: 0, y: 400, angle: 0 },
+            name: 'other'
+        });
+        open([n], 'n');
+        await nudge({ selectedPoints: [{ contourIndex: 0, nodeIndex: 0 }] });
+        c.editor.selectedGuideHandle = { scope: 'drawing', index: 1 };
+        const commit = c.canvas.commitGuidePositionPropertyPanelValue(
+            'y',
+            '444'
+        );
+        c.collaborator('n', (d) => {
+            d.guides.splice(0, 1);
+        });
+        await commit;
+        expect(
+            c.mine('n').guides.map(({ name, pos }) => [name, pos.y])
+        ).toEqual([['other', 444]]);
+        expectEqualRooms('n');
+    });
+});
+
+describe('other drawings', () => {
+    test('a background drawing', async () => {
+        open(withBackground(), 'n', 'B1');
+        c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        c.collaborator(
+            'n',
+            (d) => {
+                d.shapes[1].nodes[2].y = 77;
+            },
+            'B1'
+        );
+        await c.press('ArrowRight');
+        await settle();
+        expect(node(c.mine('n', 'B1'), 0, 0)).toEqual([1, 0]);
+        expect(node(c.mine('n', 'B1'), 1, 2)).toEqual([110, 77]);
+        expectEqualRooms('n', 'B1');
+    });
+
+    test('a component’s glyph, edited inside the composite', async () => {
+        jest.spyOn(fontInterpolation, 'interpolateGlyph').mockRejectedValue(
+            new Error('Interpolation cancelled')
+        );
+        c.edit('q');
+        await c.editor.enterComponentEditing(0);
+        expect(c.editor.isEditingComponent()).toBe(true);
+        c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        c.collaborator('n', (d) => {
+            d.shapes[0].nodes[2].y = 555;
+        });
+        await c.press('ArrowRight');
+        await settle();
+        expect(node(c.mine('n'), 0, 0)).toEqual([101, 0]);
+        expect(node(c.mine('n'), 0, 2)).toEqual([400, 555]);
+        expectEqualRooms('n');
+    });
+});
+
+test('a read-only window changes nothing and still shows the remote edit', async () => {
+    c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+    c.engine.setReadOnly('another window has taken over');
+    c.collaborator('n', (d) => {
+        d.shapes[0].nodes[2].y = 555;
+    });
+    const before = c.mine('n');
+    await c.press('ArrowRight');
+    await settle();
+    expect(c.mine('n')).toEqual(before);
+    expect(c.editor.getCurrentDrawingDataFromStack().shapes[0].nodes[2].y).toBe(
+        555
+    );
+});
+
+describe('replacing a component from the picker', () => {
+    let pick;
+    const saved = window.findGlyphDialog;
+    const openPicker = (drawing, index) => {
+        window.findGlyphDialog = {
+            open: ({ onConfirm }) => {
+                pick = async (name) => {
+                    onConfirm([name]);
+                    await c.canvas.flushPendingPropertyEdits();
+                };
+            }
+        };
+        c.canvas.openComponentReferencePicker(
+            drawing,
+            drawing.shapes[index].asComponent()
+        );
+    };
+    afterEach(() => {
+        window.findGlyphDialog = saved;
+    });
+
+    test('finds it again after a remote edit removed one before it', async () => {
+        c.edit('q');
+        c.editor.selectedComponents = [2];
+        const drawing = c.model('q');
+        openPicker(drawing, 2);
+        c.collaborator('q', (d) => {
+            d.shapes.splice(0, 1);
+        });
+        await pick('dot');
+        const { shapes } = c.mine('q');
+        expect(shapes.map(({ reference }) => reference)).toEqual([
+            'dot',
+            'dot'
+        ]);
+        expect(at(c.mine('q'), 1)).toEqual([0, 90]);
+        expectEqualRooms('q');
+    });
+
+    test('changes nothing when it is gone', async () => {
+        c.edit('q');
+        c.editor.selectedComponents = [0];
+        const drawing = c.model('q');
+        openPicker(drawing, 0);
+        c.collaborator('q', (d) => {
+            d.shapes.splice(0, 1);
+        });
+        await pick('dot');
+        expect(c.mine('q').shapes.map(({ reference }) => reference)).toEqual([
+            'dot',
+            'n'
+        ]);
+    });
+});
+
+describe('own edits need no reload', () => {
+    const reloads = () => jest.spyOn(c.editor, 'reloadCanvasForEdit');
+
+    test('after a committed arrow key', async () => {
+        const reload = reloads();
+        c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        for (let i = 0; i < 3; i++) {
+            await c.press('ArrowRight');
+            await settle();
+        }
+        expect(node(c.mine('n'), 0, 0)).toEqual([103, 0]);
+        expect(reload).not.toHaveBeenCalled();
+    });
+
+    test('after a drag', async () => {
+        const reload = reloads();
+        for (const x of [100, 70])
+            await c.drag([x, 0], [-30, 0], { hover: hoverPoint(0, 0) });
+        expect(node(c.mine('n'), 0, 0)).toEqual([40, 0]);
+        expect(reload).not.toHaveBeenCalled();
+    });
+
+    test('after a remote edit of another glyph', async () => {
+        const reload = reloads();
+        c.collaborator('dot', (d) => {
+            d.width = 120;
+        });
+        c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        await c.press('ArrowRight');
+        await settle();
+        expect(reload).not.toHaveBeenCalled();
+    });
+
+    test('but a remote edit of a component’s glyph does', async () => {
+        c.edit('q');
+        const reload = reloads();
+        c.collaborator('dot', (d) => {
+            d.width = 120;
+        });
+        c.editor.selectedComponents = [0];
+        await c.press('ArrowRight');
+        await settle();
+        expect(reload).toHaveBeenCalledTimes(1);
+    });
+});

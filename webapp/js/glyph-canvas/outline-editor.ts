@@ -81,7 +81,7 @@ import {
     computeRustDocDrawingFingerprint,
     getRustDocHandle,
     getRustDocRevision,
-    readRustDocJson,
+    getRustDocGlyphRevision,
     getRustDocTopologyRevision
 } from '../rust-doc-store';
 import { recordLiveTextDiagnostic } from '../live-text-diagnostics';
@@ -276,8 +276,10 @@ import {
 import {
     keepMapped,
     mapDrawingIndices,
+    mapItemIndices,
     type DrawingIndexMaps
 } from './canvas-selection-remap';
+import { mergeDraggedDrawing } from './canvas-drag-merge';
 import { queueCanvasRefreshFromCommittedModel } from '../change-bridge-init';
 import { Bezier } from 'bezier-js';
 import type { Instance as TippyInstance } from 'tippy.js';
@@ -796,13 +798,46 @@ export type PathDrawingUndoEntry = {
     tipSmooth: boolean | null;
 };
 
-/** What the canvas copy of a drawing was loaded for. */
+/** Which state of the model the canvas copy of a drawing shows. */
 type CanvasStamp = {
     docHandle: number;
-    revision: number;
     glyphStack: string;
     selectedDrawingId: string | null;
+    /** The revision of every glyph the copy is made of. */
+    revisions: Map<string, number>;
 };
+
+declare const CANVAS_EDIT: unique symbol;
+/**
+ * Proof that the canvas copy was brought in step with the model. Only
+ * `beginCanvasEdit()` and `beginCanvasNudge()` give one out, and everything
+ * that writes the copy asks for it, so an edit that skips them does not
+ * compile.
+ */
+export type CanvasEdit = { readonly [CANVAS_EDIT]: true };
+const CANVAS_EDIT_BEGUN = Object.freeze({}) as CanvasEdit;
+
+/**
+ * Writes that need no new proof: moves and the end of a drag, which had to
+ * show one to open, and commands that work on the model by id and never write
+ * the canvas copy.
+ */
+type CanvasWriteGrant = CanvasEdit | 'open-drag' | 'model-only';
+
+type StationGuideItem = {
+    id?: string;
+    name?: string;
+    pos: { x: number; y: number; angle?: number };
+};
+/** A guide handle, with the station guides its index was counted in. */
+type HeldGuide = {
+    handle: GuideHandle | null;
+    stationGuides: StationGuideItem[] | null;
+};
+
+/** The model was read back, not changed by somebody else. */
+const OWN_MODEL_REBUILDS: ReadonlySet<GlyphModelRebuildEvent['cause']> =
+    new Set(['read-back', 'null-commit-read-back']);
 
 export type PathDrawingState =
     | {
@@ -2184,13 +2219,25 @@ export class OutlineEditor {
     private pathBooleanInFlight = false;
     selectedComponents: number[] = [];
     selectedSidebearingHandle: SidebearingHandle | null = null;
-    selectedGuideHandle: GuideHandle | null = null;
+    private _selectedGuide: HeldGuide = { handle: null, stationGuides: null };
+    get selectedGuideHandle(): GuideHandle | null {
+        return this._selectedGuide?.handle ?? null;
+    }
+    set selectedGuideHandle(handle: GuideHandle | null) {
+        this._selectedGuide = this.holdGuide(handle);
+    }
     hoveredPointIndex: Point | null = null;
     hoveredPathSegment: HoveredPathSegment | null = null;
     hoveredAnchorIndex: number | null = null;
     hoveredComponentIndex: number | null = null;
     hoveredSidebearingHandle: SidebearingHandle | null = null;
-    hoveredGuideHandle: GuideHandle | null = null;
+    private _hoveredGuide: HeldGuide = { handle: null, stationGuides: null };
+    get hoveredGuideHandle(): GuideHandle | null {
+        return this._hoveredGuide?.handle ?? null;
+    }
+    set hoveredGuideHandle(handle: GuideHandle | null) {
+        this._hoveredGuide = this.holdGuide(handle);
+    }
     hoveredResizeHandle: SelectionResizeHandle | null = null;
     hoveredGlyphIndex: number = -1;
     hoveredAddPointPreview: HoveredAddPointPreview | null = null;
@@ -2206,12 +2253,39 @@ export class OutlineEditor {
     selectedDrawingId: string | null = null;
     private _drawingDataFetchGeneration = 0;
     private _canvasLoadedFor:
-        | (CanvasStamp & {
-              drawingData: Babelfont.Layer | null;
-              contents: string | null;
-          })
+        | (CanvasStamp & { drawingData: Babelfont.Layer | null })
         | 'unknown'
         | null = null;
+    /** The drawing the canvas copy shows, to tell a reload from a switch. */
+    private _canvasDrawingKey: string | null = null;
+    /** The model was rebuilt and the canvas still counts in the old layout. */
+    private _canvasLayoutBehind = false;
+    /**
+     * The drawing under the pointer as it was before the drag moved anything,
+     * in stored coordinates; null outside a drag.
+     */
+    private _dragBase: Babelfont.Layer | null = null;
+    /** Counts remote edits merged into a drag. */
+    private _dragMerges = 0;
+    /** How often the engine replaced the drawings shown here. */
+    private _modelRebuilds = 0;
+    /**
+     * A station guide under the pointer: where it was, and where the drag has
+     * put it in the model. The drag is recorded when it ends: a change recorded
+     * on the way names the guide by an index that a remote edit may give to
+     * another guide before the commit.
+     */
+    private _stationGuideDrag: {
+        from: { x: number; y: number };
+        to: { x: number; y: number };
+    } | null = null;
+    /** Where the pointer last slid a point along its curve in this drag. */
+    private _slidePointer: { x: number; y: number } | null = null;
+    /**
+     * A remote edit changed the layout under a gesture that keeps its start
+     * positions by index. What it moved so far is kept and committed.
+     */
+    private _dragFrozen = false;
     isInterpolating: boolean = false;
     isDrawingSwitchAnimating: boolean = false;
     isPaintingInterpolatedPreview(): boolean {
@@ -2369,7 +2443,10 @@ export class OutlineEditor {
     private getSyncTransactionBridge(): any {
         return (window as any).patchSyncEngine ?? (window as any).changeBridge;
     }
-    private checkOutlineWriteAllowed(label: string): boolean {
+    private checkOutlineWriteAllowed(
+        label: string,
+        _grant: CanvasWriteGrant
+    ): boolean {
         const bridge = window.patchSyncEngine;
         if (typeof bridge?.assertLocalWriteAllowed === 'function') {
             try {
@@ -2439,56 +2516,73 @@ export class OutlineEditor {
         }
         return glyphNames;
     }
-    /** Read before a load: what the canvas copy is about to be loaded for. */
-    private readCanvasStamp(): CanvasStamp | null {
+    /**
+     * The model state behind a copy that was built in this same turn. Null
+     * when one of the glyphs being edited is not in the document.
+     */
+    private readCanvasStamp(
+        copy: { shapes?: Babelfont.Shape[] } | null
+    ): CanvasStamp | null {
         const docHandle = fontManager.currentFont?.fontModel?.docHandle;
         if (typeof docHandle !== 'number') return null;
-        return {
-            docHandle,
-            revision: getRustDocRevision(docHandle),
-            glyphStack: this.glyphStack,
-            selectedDrawingId: this.selectedDrawingId
-        };
-    }
-    /**
-     * The stored JSON of the drawings the canvas copy is made of, or null
-     * when one of them cannot be read.
-     */
-    private readCanvasContents(): string | null {
-        const fontModel = fontManager.currentFont?.fontModel;
-        const sources = new Set<unknown>([
-            this.getRootDrawingModel(),
-            this.getCurrentDrawingModel()
-        ]);
-        const glyphNames = new Set<string>();
-        const collect = (shapes: Babelfont.Shape[] | undefined): void => {
+        const revisions = new Map<string, number>();
+        const edited = [
+            this.getAuthoringRootGlyphName(),
+            ...this.parseGlyphStack().map(({ glyphName }) =>
+                this.getAuthoringGlyphName(glyphName)
+            )
+        ];
+        for (const name of edited) {
+            if (!name) continue;
+            const revision = getRustDocGlyphRevision(docHandle, name);
+            if (revision === 0) return null;
+            revisions.set(name, revision);
+        }
+        if (revisions.size === 0) return null;
+        const addComponents = (shapes: Babelfont.Shape[] | undefined): void => {
             for (const shape of shapes ?? []) {
                 if (!('reference' in shape)) continue;
-                glyphNames.add(shape.reference);
-                collect(shape.layerData?.shapes);
+                if (!revisions.has(shape.reference))
+                    revisions.set(
+                        shape.reference,
+                        getRustDocGlyphRevision(docHandle, shape.reference)
+                    );
+                addComponents(shape.layerData?.shapes);
             }
         };
-        collect(this.drawingData?.shapes);
-        for (const name of glyphNames) sources.add(fontModel?.findGlyph(name));
-        const contents = [...sources].map((model) =>
-            readRustDocJson((model as { data?: unknown } | null)?.data)
-        );
-        return contents.includes(null) ? null : contents.join('\n');
+        addComponents(copy?.shapes);
+        return {
+            docHandle,
+            glyphStack: this.glyphStack,
+            selectedDrawingId: this.selectedDrawingId,
+            revisions
+        };
     }
-    private noteCanvasLoaded(stamp: CanvasStamp | null): void {
+    /** Did nobody write to these glyphs since the stamp was taken? */
+    private isStampCurrent(
+        { docHandle, revisions }: CanvasStamp,
+        except?: string
+    ): boolean {
+        for (const [name, revision] of revisions)
+            if (
+                name !== except &&
+                getRustDocGlyphRevision(docHandle, name) !== revision
+            )
+                return false;
+        return true;
+    }
+    /** The canvas copy was built from the model in this same turn. */
+    private noteCanvasLoaded(): void {
+        const stamp = this.readCanvasStamp(this.drawingData);
         this._canvasLoadedFor = stamp
-            ? {
-                  ...stamp,
-                  drawingData: this.drawingData,
-                  contents: this.readCanvasContents()
-              }
+            ? { ...stamp, drawingData: this.drawingData }
             : 'unknown';
     }
     /**
      * After a load that may have kept or interpolated component transforms:
      * only a copy with the model’s own counts as in step.
      */
-    private noteCanvasFetched(stamp: CanvasStamp | null, exact: any): void {
+    private noteCanvasFetched(exact: any): void {
         const transforms = (drawing: any): string =>
             JSON.stringify(
                 (drawing?.shapes ?? []).map((shape: any) =>
@@ -2501,31 +2595,85 @@ export class OutlineEditor {
             transforms(this.getCurrentDrawingDataFromStack()) ===
             transforms(exact)
         )
-            this.noteCanvasLoaded(stamp);
+            this.noteCanvasLoaded();
     }
-    private isCanvasInStep(): boolean {
-        const now = this.readCanvasStamp();
-        if (!now) return true;
-        const loaded = this._canvasLoadedFor;
+    /** Is the copy of this drawing in step, but for writes to `except`? */
+    private isCanvasInStep(except?: string): boolean {
+        const docHandle = fontManager.currentFont?.fontModel?.docHandle;
+        if (typeof docHandle !== 'number') return true;
+        const loaded = this._canvasLoadedFor ?? null;
         // Nothing was ever loaded here, so there is nothing to be behind.
         if (loaded === null) return true;
+        return (
+            loaded !== 'unknown' &&
+            loaded.drawingData === this.drawingData &&
+            loaded.docHandle === docHandle &&
+            loaded.glyphStack === this.glyphStack &&
+            loaded.selectedDrawingId === this.selectedDrawingId &&
+            this.isStampCurrent(loaded, except)
+        );
+    }
+    /**
+     * Every write of the canvas copy into the model goes through here. A copy
+     * that was in step stays in step, so the next edit needs no reload. One
+     * that was behind stays behind.
+     */
+    private writeFromCanvas<T>(write: () => T): T {
+        const inStep = this.isCanvasInStep();
+        const rebuilds = this._modelRebuilds;
+        const result = write();
         if (
-            loaded === 'unknown' ||
-            loaded.drawingData !== this.drawingData ||
-            loaded.docHandle !== now.docHandle ||
-            loaded.glyphStack !== now.glyphStack ||
-            loaded.selectedDrawingId !== now.selectedDrawingId
+            inStep &&
+            this._canvasLoadedFor &&
+            // A commit that ends in other data than it wrote says so.
+            this._modelRebuilds === rebuilds
         )
-            return false;
-        if (loaded.revision === now.revision) return true;
-        // The revision counts every write to the font.
-        if (
-            loaded.contents === null ||
-            loaded.contents !== this.readCanvasContents()
-        )
-            return false;
-        loaded.revision = now.revision;
-        return true;
+            this.noteCanvasLoaded();
+        return result;
+    }
+    /** The engine reads back what it commits, which is what the canvas has. */
+    private endOwnTransaction(
+        bridge: Pick<PatchSyncEngine, 'endTransaction'> | null | undefined
+    ): ReturnType<PatchSyncEngine['endTransaction']> | undefined {
+        return this.writeFromCanvas(() => bridge?.endTransaction?.());
+    }
+    private readStationGuides(): StationGuideItem[] {
+        const guides: StationGuideItem[] =
+            this.getRootStationModel()?.guides ?? [];
+        return guides.map(({ id, name, pos }) => ({
+            id,
+            name,
+            pos: { x: pos?.x, y: pos?.y, angle: pos?.angle }
+        }));
+    }
+    private holdGuide(handle: GuideHandle | null): HeldGuide {
+        return {
+            handle,
+            stationGuides:
+                handle?.scope === 'station' ? this.readStationGuides() : null
+        };
+    }
+    /**
+     * Station guides are drawn from the model, so a remote edit counts them
+     * anew at once. Point the handles at the same guides again.
+     */
+    private followStationGuides(): void {
+        const follow = (held: HeldGuide | undefined): HeldGuide | null => {
+            if (held?.handle?.scope !== 'station') return null;
+            const { handle, stationGuides } = held;
+            const index = mapItemIndices(
+                stationGuides,
+                this.readStationGuides()
+            )(handle.index);
+            return this.holdGuide(index === null ? null : { ...handle, index });
+        };
+        this._selectedGuide =
+            follow(this._selectedGuide) ?? this._selectedGuide;
+        this._hoveredGuide = follow(this._hoveredGuide) ?? this._hoveredGuide;
+    }
+    /** After an own change to the selected guide: it is still that guide. */
+    noteSelectedGuideChanged(): void {
+        this._selectedGuide = this.holdGuide(this.selectedGuideHandle);
     }
     /**
      * Call this first in everything that starts an edit on the canvas, before
@@ -2535,12 +2683,11 @@ export class OutlineEditor {
      * An edit writes the whole canvas copy back, so one that starts from the
      * old copy would silently revert the remote edit (CT-89). This reloads a
      * copy that is behind and points the selection at the same items again;
-     * a copy in step costs one revision lookup, or one read of the drawing
-     * after something else in the font changed.
+     * a copy in step costs one revision lookup per glyph it shows.
      *
-     * Returns false when the edit must not start: its drawing is gone.
+     * Returns null when the edit must not start: its drawing is gone.
      */
-    beginCanvasEdit(): boolean {
+    beginCanvasEdit(): CanvasEdit | null {
         if (
             !this.active ||
             !this.selectedDrawingId ||
@@ -2550,57 +2697,240 @@ export class OutlineEditor {
             this.isDragLifecycleBusy() ||
             window.patchSyncEngine?.inTransaction
         )
-            return true;
+            return CANVAS_EDIT_BEGUN;
+        this.followStationGuides();
         if (this._keyboardPreviewCommitState?.kind === 'pending')
             this.commitPendingKeyboardPreviewNow('canvas-edit');
         const state = this._keyboardPreviewCommitState;
-        if (state && state.kind !== 'idle')
-            // The commit in flight reports the conflict.
-            return !(
-                state.guard &&
-                this.isPreviewEditTargetCurrent(state.guard) &&
-                this.previewEditConflicts(state.guard)
-            );
-        return this.isCanvasInStep() || this.reloadCanvasForEdit();
+        const canStart =
+            state && state.kind !== 'idle'
+                ? // The commit in flight reports the conflict.
+                  !(
+                      state.guard &&
+                      this.isPreviewEditTargetCurrent(state.guard) &&
+                      this.previewEditConflicts(state.guard)
+                  )
+                : this.isCanvasInStep() || this.reloadCanvasForEdit();
+        return canStart ? CANVAS_EDIT_BEGUN : null;
     }
     /**
      * The same for an arrow key, which may continue a burst that is not
      * committed yet. A burst the model has moved on from is given up with
      * the usual notice, and this press starts a new one.
      */
-    private beginCanvasNudge(): boolean {
+    private beginCanvasNudge(): CanvasEdit | null {
         const state = this._keyboardPreviewCommitState;
         if (state?.kind === 'pending') {
             const { guard } = state;
             if (
                 !guard ||
-                guard.revisionExpected === this.readCanvasStamp()?.revision ||
+                guard.revisionExpected === this.readEditedGlyphRevision() ||
                 !this.isPreviewEditTargetCurrent(guard) ||
                 !this.previewEditConflicts(guard)
             )
-                return true;
+                return CANVAS_EDIT_BEGUN;
             this.reportPreviewEditLost(guard, 'conflict', 'next-arrow-key');
             this.abandonPendingKeyboardPreviewCommit();
         }
         return this.beginCanvasEdit();
     }
+    private readEditedGlyphRevision(): number | undefined {
+        const docHandle = fontManager.currentFont?.fontModel?.docHandle;
+        const name = this.getCurrentGlyphModel()?.name;
+        return typeof docHandle === 'number' && name
+            ? getRustDocGlyphRevision(docHandle, name)
+            : undefined;
+    }
     private reloadCanvasForEdit(): boolean {
-        const before = this.getCurrentDrawingDataFromStack();
         this.ensureGlyphModelRebuildSubscription();
         // A fetch under way holds an older drawing.
         this._drawingDataFetchGeneration++;
         if (this.reconcileSelectionAfterModelSync({ skipRender: true }))
             return false;
-        const selectedAnchors = [...this.selectedAnchors];
         if (!this.refreshSelectedDrawingFromModel()) return false;
+        this.glyphCanvas.render();
+        return true;
+    }
+    /**
+     * Every load of the canvas copy from the model goes through here. When it
+     * shows the same drawing as before, somebody may have added, removed or
+     * reordered its items, so the selection follows them.
+     */
+    private loadCanvasCopy(load: () => void): void {
+        const before = this.getCurrentDrawingDataFromStack();
+        const selectedAnchors = [...this.selectedAnchors];
+        const key = [
+            this.getAuthoringRootGlyphName(),
+            this.glyphStack,
+            this.selectedDrawingId
+        ].join('\0');
+        const isReload =
+            this._canvasDrawingKey === key &&
+            before !== null &&
+            before.isInterpolated !== true;
+        load();
+        this._canvasDrawingKey = key;
+        this._canvasLayoutBehind = false;
+        // An own command under way sets its selection itself.
+        if (!isReload || window.patchSyncEngine?.inTransaction) return;
         const after = this.getCurrentDrawingDataFromStack();
         this.selectedAnchors = selectedAnchors;
         this.remapCanvasReferences(before, after);
         // What was under the pointer still is, unless something moved.
         if (drawingFingerprint(before) !== drawingFingerprint(after))
             this.performHitDetection(null);
-        this.glyphCanvas.render();
-        return true;
+    }
+    /** Remember the drawing before the drag under way moves anything in it. */
+    private captureDragBase(): void {
+        if (this._dragBase) return;
+        const copy = this.getCurrentDrawingDataFromStack();
+        if (copy)
+            this._dragBase = this.cloneDrawingData(toLogicalDrawingPatch(copy));
+    }
+    private endDragMerging(): void {
+        this._dragBase = null;
+        this._dragFrozen = false;
+        this._slidePointer = null;
+        this._stationGuideDrag = null;
+    }
+    /** The model’s stored drawing behind the canvas copy. */
+    private readModelDrawing(): Babelfont.Layer | null {
+        const target = this.resolveExactDrawingTarget();
+        if (!target || !this.selectedDrawingId) return null;
+        return DrawingDataNormalizer.normalize(
+            this.getExactDrawingDataForSelection(
+                target.selectionGlyphName,
+                this.selectedDrawingId
+            ),
+            false
+        ) as Babelfont.Layer | null;
+    }
+    /**
+     * A remote edit replaced the model’s drawing during a drag. The end of the
+     * drag writes the whole canvas copy, so put the drag on top of the new
+     * drawing here instead of the other way round.
+     */
+    private mergeRebuiltDrawingIntoDrag(): void {
+        const copy = this.getCurrentDrawingDataFromStack();
+        const drawingId = this.selectedDrawingId;
+        const target = this.resolveExactDrawingTarget();
+        const drawingModel = this.getCurrentDrawingModel();
+        if (!copy || !drawingId || !target || !drawingModel) return;
+        const theirs = this.readModelDrawing();
+        if (!theirs) return;
+        const ours = toLogicalDrawingPatch(copy);
+        const { drawing, base } = mergeDraggedDrawing(
+            this._dragBase ?? ours,
+            ours,
+            theirs
+        );
+        const hadMoved = this._dragBase !== null;
+        if (hadMoved) this._dragBase = base;
+        applyDrawingOffsetToWorkingCopy(drawing);
+        const before = { ...copy };
+        const { shapes, anchors, guides, width, offset, format_specific } =
+            drawing;
+        Object.assign(copy, { shapes, anchors, guides, width });
+        if (offset === undefined) delete copy.offset;
+        else copy.offset = offset;
+        if (format_specific === undefined) delete copy.format_specific;
+        else copy.format_specific = format_specific;
+        Object.assign(copy, {
+            _offsetApplied: true,
+            // The transforms are the model’s compiled ones now.
+            __preferExactComponentTransforms: true
+        });
+        const map = mapDrawingIndices(before, copy);
+        this.followDragState(map, before);
+        this.remapCanvasReferences(before, copy);
+        this._dragMerges++;
+        this.noteCanvasLoaded();
+        if (hadMoved)
+            this.syncWorkingDrawingDataToModel(copy, drawingModel, {
+                invalidateShapeCache: true
+            });
+        // The other linked drawings are the model’s own again: slide the
+        // point in them too, in case the pointer does not move any more.
+        if (this._slidePointer)
+            this.slideSelectedSmoothPointAlongCurve(
+                this._slidePointer.x,
+                this._slidePointer.y
+            );
+        recordCollabTrace('drag-merged', [target.selectionGlyphName], {
+            drawingId,
+            frozen: this._dragFrozen
+        });
+    }
+    /** Point what a drag remembers by index at the same items again. */
+    private followDragState(
+        map: DrawingIndexMaps,
+        before: Babelfont.Layer
+    ): void {
+        const moved = (before.shapes ?? []).some(
+            (shape, contourIndex) =>
+                map.shape(contourIndex) !== contourIndex ||
+                (getEditableContour(shape)?.nodes ?? []).some(
+                    (_node, nodeIndex) =>
+                        map.node({ contourIndex, nodeIndex })?.nodeIndex !==
+                        nodeIndex
+                )
+        );
+        this._snapCandidateCache = null;
+        if (!moved) return;
+        if (
+            this._proportionalNudgeDrag ||
+            this.selectionResizeSnapshot ||
+            this.activePenDrag ||
+            this.activePenThicknessDrag
+        )
+            this._dragFrozen = true;
+        const snap = this.pointDragSnapState;
+        if (snap.kind === 'tracking') {
+            snap.snap = { kind: 'none' };
+            if (snap.connectionSourcePoint)
+                snap.connectionSourcePoint = map.node(
+                    snap.connectionSourcePoint
+                );
+        }
+        const duplicate = this._pendingAltDuplicateDrag;
+        if (duplicate)
+            duplicate.sourceShapeIndices = keepMapped(
+                duplicate.sourceShapeIndices,
+                map.shape
+            );
+        else if (!this._proportionalNudgeDrag) this.resetPointDragModifiers();
+    }
+    /**
+     * Remember the items the canvas shows. The result says where they are in
+     * the model by then: an edit that waits for a nudge to be committed may
+     * find another drawing there.
+     */
+    holdCanvasItems(): () => DrawingIndexMaps {
+        const copy = this.getCurrentDrawingDataFromStack();
+        const drawingId = this.selectedDrawingId;
+        const target = this.resolveExactDrawingTarget();
+        const before = copy && cloneJsonValue(toLogicalDrawingPatch(copy));
+        return () =>
+            mapDrawingIndices(
+                before,
+                target && drawingId
+                    ? this.getExactDrawingDataForSelection(
+                          target.selectionGlyphName,
+                          drawingId
+                      )
+                    : null
+            );
+    }
+    /** The guides the selected guide’s index counts, as last shown. */
+    readShownGuides(): StationGuideItem[] | null {
+        const { handle, stationGuides } = this._selectedGuide;
+        if (handle?.scope === 'station') return stationGuides;
+        const copy = this.getCurrentDrawingDataFromStack();
+        return copy && !this.isEditingBackgroundDrawing()
+            ? (cloneJsonValue(
+                  toLogicalDrawingPatch(copy).guides ?? []
+              ) as StationGuideItem[])
+            : null;
     }
     /** Point everything that names an item by index at the same item again. */
     private remapCanvasReferences(
@@ -2759,7 +3089,7 @@ export class OutlineEditor {
                 glyphNames:
                     this.getActiveTransactionAbortGlyphNames(extraGlyphNames)
             });
-        } else bridge?.endTransaction?.();
+        } else this.endOwnTransaction(bridge);
     }
     private withSyncTransaction<T>(
         label: string,
@@ -3550,7 +3880,8 @@ export class OutlineEditor {
     }
     private async copySelectedShapesToPairedDrawing(): Promise<boolean> {
         if (!(await this.settleActiveDragBeforeAction())) return false;
-        if (!this.beginCanvasEdit()) return false;
+        const edit = this.beginCanvasEdit();
+        if (!edit) return false;
         const sourceDrawing = this.getCurrentDrawingModel();
         if (!sourceDrawing) return false;
         const targetDrawing = sourceDrawing.backgroundDrawing;
@@ -3613,7 +3944,7 @@ export class OutlineEditor {
         const label = targetDrawing.is_background
             ? 'Copy to background'
             : 'Copy to foreground';
-        if (!this.checkOutlineWriteAllowed(label)) return false;
+        if (!this.checkOutlineWriteAllowed(label, edit)) return false;
         if (
             !this.runProtectedBridgeTransaction(label, () => {
                 pathData.forEach((copiedPath) => {
@@ -3721,8 +4052,8 @@ export class OutlineEditor {
         return this.getSelectedShapeIndexes().length > 0;
     }
     moveSelectedShapes(command: ShapeZOrderCommand): boolean {
-        if (!this.beginCanvasEdit() || !this.canReorderSelectedShapes())
-            return false;
+        const edit = this.beginCanvasEdit();
+        if (!edit || !this.canReorderSelectedShapes()) return false;
         const ctx = this.getActiveDrawingContext();
         if (!ctx) return false;
         const { drawing: currentDrawing, linkedDrawings } = ctx;
@@ -3734,7 +4065,7 @@ export class OutlineEditor {
             back: 'Send to Back'
         };
         const label = labels[command];
-        if (!this.checkOutlineWriteAllowed(label)) return false;
+        if (!this.checkOutlineWriteAllowed(label, edit)) return false;
         const drawingTargets = normalizeWorkerReplayTargets(
             [currentDrawing, ...linkedDrawings].map((drawing) => ({
                 glyphName: ctx.glyph.name,
@@ -3831,6 +4162,7 @@ export class OutlineEditor {
         };
     }
     private runDrawingStructuralMutation(
+        edit: CanvasEdit,
         label: string,
         glyph: { name: string },
         drawings: any[],
@@ -3840,7 +4172,7 @@ export class OutlineEditor {
             renderAfter?: boolean;
         }
     ): boolean {
-        if (!this.checkOutlineWriteAllowed(label)) {
+        if (!this.checkOutlineWriteAllowed(label, edit)) {
             if (options?.onWriteDisallowed === 'revert') {
                 this.syncCurrentExactDrawingDataFromModel();
                 this.glyphCanvas.render();
@@ -3889,7 +4221,8 @@ export class OutlineEditor {
     ): boolean {
         if (this._keyboardPreviewCommitState?.kind === 'pending')
             this.commitPendingKeyboardPreviewNow(previewReason);
-        if (!this.beginCanvasEdit()) return false;
+        const edit = this.beginCanvasEdit();
+        if (!edit) return false;
         const ctx = this.getActiveDrawingContext();
         const drawingData = this.getCurrentDrawingDataFromStack();
         if (!ctx || drawingData?.isInterpolated) return false;
@@ -3897,6 +4230,7 @@ export class OutlineEditor {
         if (pathShapeIndexes.length === 0) return false;
         const drawings = [ctx.drawing, ...ctx.linkedDrawings];
         return this.runDrawingStructuralMutation(
+            edit,
             label,
             ctx.glyph,
             drawings,
@@ -4076,7 +4410,8 @@ export class OutlineEditor {
     ): boolean {
         if (this._keyboardPreviewCommitState?.kind === 'pending')
             this.commitPendingKeyboardPreviewNow('node-pen-point');
-        if (!this.beginCanvasEdit()) return false;
+        const edit = this.beginCanvasEdit();
+        if (!edit) return false;
         const ctx = this.getActiveDrawingContext();
         const drawingData = this.getCurrentDrawingDataFromStack();
         if (!ctx || drawingData?.isInterpolated) return false;
@@ -4119,6 +4454,7 @@ export class OutlineEditor {
         if (!targets.length) return false;
         const drawings = [ctx.drawing, ...ctx.linkedDrawings];
         return this.runDrawingStructuralMutation(
+            edit,
             patch === null ? 'Clear pen point' : 'Edit pen point',
             ctx.glyph,
             drawings,
@@ -4159,7 +4495,8 @@ export class OutlineEditor {
     addPenPointAtSegmentParam(
         contourIndex: number,
         ownerNodeIndex: number,
-        t: number
+        t: number,
+        edit: CanvasEdit
     ): boolean {
         const ctx = this.getActiveDrawingContext();
         const drawingData = this.getCurrentDrawingDataFromStack();
@@ -4172,6 +4509,7 @@ export class OutlineEditor {
         const tc = Math.round(Math.max(0, Math.min(1, t)) * 1000) / 1000;
         const drawings = [ctx.drawing, ...ctx.linkedDrawings];
         return this.runDrawingStructuralMutation(
+            edit,
             'Add pen point',
             ctx.glyph,
             drawings,
@@ -4559,10 +4897,10 @@ export class OutlineEditor {
                 nodeIndex: drag.nodeIndex,
                 t: drag.origT
             };
-            const canEdit = this.beginCanvasEdit();
+            const edit = this.beginCanvasEdit();
             const target = this.selectedPenPoint;
-            const ctx = canEdit ? this.getActiveDrawingContext() : null;
-            if (!ctx || !target) {
+            const ctx = edit ? this.getActiveDrawingContext() : null;
+            if (!edit || !ctx || !target) {
                 this.syncCurrentExactDrawingDataFromModel();
                 this.glyphCanvas.render();
                 return;
@@ -4570,6 +4908,7 @@ export class OutlineEditor {
             const { contourIndex, nodeIndex } = target;
             const drawings = [ctx.drawing, ...ctx.linkedDrawings];
             this.runDrawingStructuralMutation(
+                edit,
                 'Edit pen point',
                 ctx.glyph,
                 drawings,
@@ -4620,7 +4959,8 @@ export class OutlineEditor {
         await this.flushKeyboardPreviewIfBusy({
             includeDragCommitInFlight: true
         });
-        if (!this.active || !this.beginCanvasEdit()) return false;
+        const edit = this.active ? this.beginCanvasEdit() : null;
+        if (!edit) return false;
         const ctx = this.getActiveDrawingContext();
         const drawingData = this.getCurrentDrawingDataFromStack();
         if (!ctx || !ctx.glyph.name || drawingData?.isInterpolated)
@@ -4681,7 +5021,7 @@ export class OutlineEditor {
                 if (!liveDrawings) return false;
             }
             const label = pathBooleanLabel(op);
-            if (!this.checkOutlineWriteAllowed(label)) return false;
+            if (!this.checkOutlineWriteAllowed(label, edit)) return false;
             const insertAt = pathShapeIndexes[0];
             try {
                 this.withSyncTransaction(
@@ -5142,13 +5482,14 @@ export class OutlineEditor {
         if (parsed.kind === 'glyphs') return false;
         if (this._keyboardPreviewCommitState?.kind === 'pending')
             this.commitPendingKeyboardPreviewNow('clipboard');
-        if (!this.beginCanvasEdit()) return false;
+        const edit = this.beginCanvasEdit();
+        if (!edit) return false;
         const ctx = this.getActiveDrawingContext();
         if (!ctx || !ctx.glyph.name) return false;
         const { drawing: activeDrawing, linkedDrawings } = ctx;
         event?.preventDefault();
         event?.stopPropagation();
-        if (!this.checkOutlineWriteAllowed('Paste')) return false;
+        if (!this.checkOutlineWriteAllowed('Paste', edit)) return false;
         this.clearAllSelections();
         const fontModel = fontManager.currentFont?.fontModel;
         const station = this.getCurrentStationModel();
@@ -5254,7 +5595,8 @@ export class OutlineEditor {
         await this.flushKeyboardPreviewIfBusy({
             includeDragCommitInFlight: true
         });
-        if (!this.active || !this.beginCanvasEdit()) return false;
+        const edit = this.active ? this.beginCanvasEdit() : null;
+        if (!edit) return false;
         const ctx = this.getActiveDrawingContext();
         if (!ctx || !ctx.glyph.name) return false;
         const { drawing: activeDrawing, glyph } = ctx;
@@ -5329,7 +5671,7 @@ export class OutlineEditor {
             );
             return false;
         }
-        if (!this.checkOutlineWriteAllowed('Replace paths in place'))
+        if (!this.checkOutlineWriteAllowed('Replace paths in place', edit))
             return false;
         const liveDrawing = liveCtx.drawing;
         const liveGlyph = liveCtx.glyph;
@@ -6831,7 +7173,7 @@ export class OutlineEditor {
                         });
                     } else {
                         try {
-                            bridge.endTransaction();
+                            this.endOwnTransaction(bridge);
                         } catch (endError) {
                             endThrew = true;
                             if (
@@ -7243,7 +7585,7 @@ export class OutlineEditor {
         guard.editorExpected = drawingFingerprint(
             this.getCurrentDrawingDataFromStack()
         );
-        guard.revisionExpected = this.readCanvasStamp()?.revision;
+        guard.revisionExpected = this.readEditedGlyphRevision();
     }
     private isPreviewEditTargetCurrent(guard: {
         glyphName: string;
@@ -7507,10 +7849,15 @@ export class OutlineEditor {
     /** The engine replaced the model objects of these glyphs. */
     onGlyphModelRebuilt(event: GlyphModelRebuildEvent): void {
         if (!this.active || !this.glyphModelRebuildTouchesEdit(event)) return;
+        this._modelRebuilds++;
+        if (!OWN_MODEL_REBUILDS.has(event.cause))
+            this._canvasLayoutBehind = true;
         this.restorePenStepsAfterRebuild();
         if (this.draggingSomething || this.isDragCommitInFlight) {
             // The drag's commit looks the model drawing up when it writes.
             this.pendingRemoteRefreshAfterDrag = true;
+            if (!OWN_MODEL_REBUILDS.has(event.cause))
+                this.mergeRebuiltDrawingIntoDrag();
             return;
         }
         if (this._isKeyboardPreviewCommitBusy()) {
@@ -7888,7 +8235,7 @@ export class OutlineEditor {
             drawingModel,
             policy
         );
-        withSuppressedModelRecording(() => {
+        const write = (): void => {
             if (options?.invalidateShapeCache) {
                 drawingModel.invalidateShapeCache?.();
             }
@@ -7923,7 +8270,8 @@ export class OutlineEditor {
                 })
             });
             options?.onAfterSync?.();
-        });
+        };
+        this.writeFromCanvas(() => withSuppressedModelRecording(write));
     }
     private computeAdvanceDeltasFromLastLive(
         finalAdvances: Record<string, number>
@@ -10617,6 +10965,19 @@ export class OutlineEditor {
         interpolatedResult?: any | null,
         options?: { authoritativeModelSnapshot?: boolean }
     ): void {
+        this.loadCanvasCopy(() =>
+            this.replaceCanvasCopy(
+                exactDrawingData,
+                interpolatedResult,
+                options
+            )
+        );
+    }
+    private replaceCanvasCopy(
+        exactDrawingData: any,
+        interpolatedResult?: any | null,
+        options?: { authoritativeModelSnapshot?: boolean }
+    ): void {
         const isAuthoritativeModelSnapshot =
             options?.authoritativeModelSnapshot === true;
         const preferExactComponentTransforms =
@@ -11223,7 +11584,6 @@ export class OutlineEditor {
         if (!selectedDrawingId) return false;
         const target = this.resolveExactDrawingTarget();
         if (!target) return false;
-        const stamp = this.readCanvasStamp();
         try {
             const exactDrawingData = this.getExactDrawingDataForSelection(
                 target.selectionGlyphName,
@@ -11241,8 +11601,7 @@ export class OutlineEditor {
                 { authoritativeModelSnapshot: true }
             );
             // Without the model's transforms the copy keeps its old ones.
-            if (options.preferExactComponentTransforms)
-                this.noteCanvasLoaded(stamp);
+            if (options.preferExactComponentTransforms) this.noteCanvasLoaded();
             if (options.finalizeSkipRender !== undefined) {
                 this.finalizeFetchedDrawingData(
                     target.glyphName,
@@ -11579,7 +11938,8 @@ export class OutlineEditor {
         const currentFont = fontManager.currentFont;
         const glyph = this.getGlyphViewByName(glyphName);
         if (!glyphName || !currentFont || !glyph) return null;
-        if (!this.checkOutlineWriteAllowed('Create drawing')) return null;
+        if (!this.checkOutlineWriteAllowed('Create drawing', 'model-only'))
+            return null;
         const glyphBackingOf = (targetGlyph: any) =>
             targetGlyph?.data ?? targetGlyph?.sourceGlyph?.data ?? targetGlyph;
         const bridgeAtStart = window.patchSyncEngine;
@@ -11608,7 +11968,7 @@ export class OutlineEditor {
             glyphBackingOf(liveGlyph) !== expectedGlyphBacking ||
             liveGlyph.name !== expectedGlyphName ||
             (liveGlyph as any).id !== expectedGlyphId ||
-            !this.checkOutlineWriteAllowed('Create drawing')
+            !this.checkOutlineWriteAllowed('Create drawing', 'model-only')
         )
             return null;
         const normalizedDrawing = DrawingDataNormalizer.normalize(
@@ -11708,7 +12068,8 @@ export class OutlineEditor {
         );
         const wasSelected = this.selectedDrawingId === drawingId;
         const previousSelectedDrawingId = this.selectedDrawingId;
-        if (!this.checkOutlineWriteAllowed('Delete drawing')) return false;
+        if (!this.checkOutlineWriteAllowed('Delete drawing', 'model-only'))
+            return false;
         const drawingIndex = glyph.drawings.findIndex(
             (d: any) => d?.id === drawingId
         );
@@ -12035,7 +12396,7 @@ export class OutlineEditor {
         } finally {
             if (!txClosed) {
                 txClosed = true;
-                bridge?.endTransaction();
+                this.endOwnTransaction(bridge);
             }
         }
     }
@@ -13286,13 +13647,15 @@ export class OutlineEditor {
         }
         // If in edit mode with a component/point/anchor hovered, prioritize that over glyph switching
         if (this.active && this.drawingData && !this.isPreviewMode) {
-            if (!this.beginCanvasEdit()) return true;
+            const edit = this.beginCanvasEdit();
+            if (!edit) return true;
             // Double-click on point - toggle smooth for all selected points
             if (this.hoveredPointIndex) {
                 this.togglePointSmoothSelection(
                     this.selectedPoints.length > 0
                         ? this.selectedPoints
-                        : [this.hoveredPointIndex]
+                        : [this.hoveredPointIndex],
+                    edit
                 );
                 return true; // Event handled - skip single-click
             }
@@ -13348,19 +13711,21 @@ export class OutlineEditor {
             this.isPreviewMode
         )
             return;
-        if (!this.beginCanvasEdit()) return;
-        if (this.handlePenEditMouseDown(e)) {
+        const edit = this.beginCanvasEdit();
+        if (!edit) return;
+        if (!this.isDragCommitInFlight) this.endDragMerging();
+        if (this.handlePenEditMouseDown(e, edit)) {
             return;
         }
         if ((this.selectedPenPointIds?.size ?? 0) > 0) {
             this.selectedPenPointIds.clear();
         }
-        if (this.handleAltCurveConversionGesture(e)) {
+        if (this.handleAltCurveConversionGesture(e, edit)) {
             this.syncEditToolAvailability();
             return;
         }
-        if (this.handleCutToolGesture(e)) return;
-        if (this.handleCommandPathGesture(e)) {
+        if (this.handleCutToolGesture(e, edit)) return;
+        if (this.handleCommandPathGesture(e, edit)) {
             this.syncEditToolAvailability();
             return;
         }
@@ -13381,7 +13746,7 @@ export class OutlineEditor {
             (isCmdInsertClick || isInsertToolClick) &&
             this.hoveredAddPointPreview
         ) {
-            void this.commitHoveredAddPointPreview().then(() => {
+            void this.commitHoveredAddPointPreview(edit).then(() => {
                 if (isInsertToolClick && !this.cmdKeyPressed)
                     this.finalizePendingCommandPathEdit();
                 this.syncEditToolAvailability();
@@ -13396,7 +13761,7 @@ export class OutlineEditor {
         )
             return;
         if (this.hoveredResizeHandle) {
-            this.beginSelectionResize(e);
+            this.beginSelectionResize(e, edit);
             return;
         }
         if (this.hoveredPenPointHandle) {
@@ -13430,7 +13795,8 @@ export class OutlineEditor {
                     this.addPenPointAtSegmentParam(
                         seg.shapeIndex,
                         seg.endNodeIndex,
-                        t
+                        t,
+                        edit
                     )
                 ) {
                     return;
@@ -13461,13 +13827,17 @@ export class OutlineEditor {
             this.selectedComponents = [];
             this.selectedSidebearingHandle = null;
             this.isDraggingGuide = true;
-            this.beginPointerDragTransaction(e, {
-                dragType: 'guide',
-                label: 'Drag guide',
-                compileChangeSource: 'mouse-drag-guide',
-                compileEditType: 'guide',
-                preDragDesc: this._buildGuideDesc()
-            });
+            this.beginPointerDragTransaction(
+                e,
+                {
+                    dragType: 'guide',
+                    label: 'Drag guide',
+                    compileChangeSource: 'mouse-drag-guide',
+                    compileEditType: 'guide',
+                    preDragDesc: this._buildGuideDesc()
+                },
+                edit
+            );
             return;
         }
         if (this.hoveredSidebearingHandle) {
@@ -13491,20 +13861,24 @@ export class OutlineEditor {
             const startingSidebearing = this.getCurrentDirectSidebearing(
                 this.hoveredSidebearingHandle.side
             );
-            this.beginPointerDragTransaction(e, {
-                dragType: 'sidebearing',
-                label: getSidebearingTransactionLabel(
-                    this.hoveredSidebearingHandle.side
-                ),
-                compileChangeSource: 'mouse-drag-sidebearing',
-                preDragDesc:
-                    startingSidebearing === null
-                        ? null
-                        : formatSidebearingHistoryValue(
-                              this.hoveredSidebearingHandle.side,
-                              startingSidebearing
-                          )
-            });
+            this.beginPointerDragTransaction(
+                e,
+                {
+                    dragType: 'sidebearing',
+                    label: getSidebearingTransactionLabel(
+                        this.hoveredSidebearingHandle.side
+                    ),
+                    compileChangeSource: 'mouse-drag-sidebearing',
+                    preDragDesc:
+                        startingSidebearing === null
+                            ? null
+                            : formatSidebearingHistoryValue(
+                                  this.hoveredSidebearingHandle.side,
+                                  startingSidebearing
+                              )
+                },
+                edit
+            );
             return;
         }
         // Check if clicking on an anchor (anchors take priority over points)
@@ -13521,12 +13895,16 @@ export class OutlineEditor {
                 () => {
                     this.isDraggingAnchor = true;
                     this.resetLiveAnchorRefreshState();
-                    this.beginPointerDragTransaction(e, {
-                        dragType: 'anchor',
-                        label: 'Drag anchor',
-                        compileChangeSource: 'mouse-drag-anchor',
-                        preDragDesc: this._buildAnchorDesc()
-                    });
+                    this.beginPointerDragTransaction(
+                        e,
+                        {
+                            dragType: 'anchor',
+                            label: 'Drag anchor',
+                            compileChangeSource: 'mouse-drag-anchor',
+                            preDragDesc: this._buildAnchorDesc()
+                        },
+                        edit
+                    );
                 }
             )
         ) {
@@ -13558,12 +13936,16 @@ export class OutlineEditor {
                 this._metricsKeyInteractionSide = null;
                 this.lastPointDragShiftKey = e.shiftKey;
                 this.resetPointDragModifiers();
-                this.beginPointerDragTransaction(e, {
-                    dragType: 'slide-point',
-                    label: 'Move point along curve',
-                    compileChangeSource: 'mouse-drag-outline',
-                    preDragDesc: this._buildNodeDesc()
-                });
+                this.beginPointerDragTransaction(
+                    e,
+                    {
+                        dragType: 'slide-point',
+                        label: 'Move point along curve',
+                        compileChangeSource: 'mouse-drag-outline',
+                        preDragDesc: this._buildNodeDesc()
+                    },
+                    edit
+                );
                 return;
             }
             // Cmd+Alt: proportional curve nudge (matching Glyphs) for single
@@ -13578,12 +13960,16 @@ export class OutlineEditor {
                     this._metricsKeyInteractionSide = null;
                     this._pointDragDeltaX = 0;
                     this.lastPointDragShiftKey = e.shiftKey;
-                    this.beginPointerDragTransaction(e, {
-                        dragType: 'point',
-                        label: 'Nudge curve',
-                        compileChangeSource: 'mouse-drag-outline',
-                        preDragDesc: this._buildNodeDesc()
-                    });
+                    this.beginPointerDragTransaction(
+                        e,
+                        {
+                            dragType: 'point',
+                            label: 'Nudge curve',
+                            compileChangeSource: 'mouse-drag-outline',
+                            preDragDesc: this._buildNodeDesc()
+                        },
+                        edit
+                    );
                     return;
                 }
                 if (this._captureProportionalNudgeDrag([hoveredPoint])) {
@@ -13594,18 +13980,22 @@ export class OutlineEditor {
                     this._metricsKeyInteractionSide = null;
                     this._pointDragDeltaX = 0;
                     this.lastPointDragShiftKey = e.shiftKey;
-                    this.beginPointerDragTransaction(e, {
-                        dragType: 'point',
-                        label: 'Nudge curve',
-                        compileChangeSource: 'mouse-drag-outline',
-                        preDragDesc: this._buildNodeDesc()
-                    });
+                    this.beginPointerDragTransaction(
+                        e,
+                        {
+                            dragType: 'point',
+                            label: 'Nudge curve',
+                            compileChangeSource: 'mouse-drag-outline',
+                            preDragDesc: this._buildNodeDesc()
+                        },
+                        edit
+                    );
                     return;
                 }
             }
             if (
                 this.isPlainCommandPointer(e) &&
-                this.cutPathAtNode(hoveredPoint)
+                this.cutPathAtNode(hoveredPoint, edit)
             )
                 return;
             const currentDrawingData = this.getCurrentDrawingDataFromStack();
@@ -13675,12 +14065,16 @@ export class OutlineEditor {
                 this._captureSmoothOnCurveAltDragConstraint();
                 this._captureOffCurveAltDragConstraint();
                 this._capturePendingAltDuplicateDrag(e);
-                this.beginPointerDragTransaction(e, {
-                    dragType: 'point',
-                    label: 'Drag point',
-                    compileChangeSource: 'mouse-drag-outline',
-                    preDragDesc: this._buildNodeDesc()
-                });
+                this.beginPointerDragTransaction(
+                    e,
+                    {
+                        dragType: 'point',
+                        label: 'Drag point',
+                        compileChangeSource: 'mouse-drag-outline',
+                        preDragDesc: this._buildNodeDesc()
+                    },
+                    edit
+                );
             }
             return; // Don't start canvas panning
         }
@@ -13706,12 +14100,16 @@ export class OutlineEditor {
                     this._metricsKeyInteractionSide = null;
                     this._componentDragDeltaX = 0;
                     this._capturePendingAltDuplicateDrag(e);
-                    this.beginPointerDragTransaction(e, {
-                        dragType: 'component',
-                        label: 'Drag component',
-                        compileChangeSource: 'mouse-drag-outline',
-                        preDragDesc: this._buildComponentDesc()
-                    });
+                    this.beginPointerDragTransaction(
+                        e,
+                        {
+                            dragType: 'component',
+                            label: 'Drag component',
+                            compileChangeSource: 'mouse-drag-outline',
+                            preDragDesc: this._buildComponentDesc()
+                        },
+                        edit
+                    );
                 }
             )
         ) {
@@ -13769,7 +14167,8 @@ export class OutlineEditor {
             compileChangeSource: string;
             compileEditType?: 'guide' | null;
             preDragDesc: string | null;
-        }
+        },
+        _edit: CanvasEdit
     ): void {
         if (this._hasOpenDragTransaction) this.abortActiveDragTransaction();
         this._dragTransactionGeneration =
@@ -15408,7 +15807,9 @@ export class OutlineEditor {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!currentDrawingData?.shapes || !currentDrawingModel) return false;
-        if (!this.checkOutlineWriteAllowed('Duplicate selection')) {
+        if (
+            !this.checkOutlineWriteAllowed('Duplicate selection', 'open-drag')
+        ) {
             this._pendingAltDuplicateDrag = null;
             return false;
         }
@@ -15617,6 +16018,10 @@ export class OutlineEditor {
             this.glyphCanvas.render();
             return;
         }
+        if (this.draggingSomething) {
+            if (this._dragFrozen) return;
+            this.captureDragBase();
+        }
         if (this.isResizingSelection) {
             this.handleSelectionResizeDrag(e);
             return;
@@ -15648,7 +16053,7 @@ export class OutlineEditor {
         if (!bounds) return null;
         return `Bounds: (${Math.round(bounds.minX)}, ${Math.round(bounds.minY)})-(${Math.round(bounds.maxX)}, ${Math.round(bounds.maxY)})`;
     }
-    private beginSelectionResize(e: MouseEvent): void {
+    private beginSelectionResize(e: MouseEvent, edit: CanvasEdit): void {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const bounds = this.getSelectionTransformBounds();
         const handle = this.hoveredResizeHandle;
@@ -15696,7 +16101,7 @@ export class OutlineEditor {
                 usesArrayTransform
             });
         }
-        if (!this.checkOutlineWriteAllowed('Scale selection')) return;
+        if (!this.checkOutlineWriteAllowed('Scale selection', edit)) return;
         this.selectionResizeSnapshot = {
             bounds,
             handle,
@@ -15709,12 +16114,16 @@ export class OutlineEditor {
         this.isResizingSelection = true;
         this.selectedSidebearingHandle = null;
         this.selectedGuideHandle = null;
-        this.beginPointerDragTransaction(e, {
-            dragType: 'transform',
-            label: 'Scale selection',
-            compileChangeSource: 'keyboard-outline',
-            preDragDesc: this.buildSelectionResizeDescription(bounds)
-        });
+        this.beginPointerDragTransaction(
+            e,
+            {
+                dragType: 'transform',
+                label: 'Scale selection',
+                compileChangeSource: 'keyboard-outline',
+                preDragDesc: this.buildSelectionResizeDescription(bounds)
+            },
+            edit
+        );
     }
     private handleSelectionResizeDrag(e: {
         clientX: number;
@@ -16269,6 +16678,12 @@ export class OutlineEditor {
             this.glyphCanvas.render();
     }
     private abortActiveDragTransaction(): void {
+        // The abort does not know of a guide drag that is not recorded yet.
+        const guidePos = this.getSelectedStationGuidePos();
+        if (this._stationGuideDrag && guidePos)
+            this.putStationGuide(guidePos, this._stationGuideDrag.from);
+        // The abort rebuilds the model; the drag must not go back into it.
+        this.endDragMerging();
         this._dragTransactionGeneration =
             (this._dragTransactionGeneration ?? 0) + 1;
         if (this._hasOpenDragTransaction === false) return;
@@ -16287,7 +16702,7 @@ export class OutlineEditor {
                 restoreModel: true,
                 glyphNames
             });
-        } else window.patchSyncEngine?.endTransaction();
+        } else this.endOwnTransaction(window.patchSyncEngine);
     }
     public async prepareForHistoryUndoRedo(): Promise<void> {
         if (this._activeDragCommitPromise) await this._activeDragCommitPromise;
@@ -16401,7 +16816,7 @@ export class OutlineEditor {
     }
     _updateDraggedGuide(deltaX: number, deltaY: number): void {
         if (!this.isDraggingGuide || !this.selectedGuideHandle) return;
-        if (!this.checkOutlineWriteAllowed('Drag guide')) {
+        if (!this.checkOutlineWriteAllowed('Drag guide', 'open-drag')) {
             this.cancelGuideDrag();
             return;
         }
@@ -16419,8 +16834,11 @@ export class OutlineEditor {
                 currentDrawingModel?.guides?.[this.selectedGuideHandle.index];
             if (!modelGuide?.pos) return;
             try {
-                modelGuide.pos.x += localDeltaX;
-                modelGuide.pos.y += localDeltaY;
+                // The commit writes the drawing.
+                withSuppressedModelRecording(() => {
+                    modelGuide.pos.x += localDeltaX;
+                    modelGuide.pos.y += localDeltaY;
+                });
             } catch (error) {
                 this.cancelGuideDrag();
                 reportRefusedEdit(error);
@@ -16449,16 +16867,55 @@ export class OutlineEditor {
             }
             return;
         }
-        const station = this.getRootStationModel();
-        const guide = station?.guides?.[this.selectedGuideHandle.index];
-        if (!guide?.pos) return;
+        this.followStationGuides();
+        if (!this.selectedGuideHandle) {
+            // A collaborator removed the guide under the pointer.
+            this.cancelGuideDrag();
+            return;
+        }
+        const pos = this.getSelectedStationGuidePos();
+        if (!pos) return;
+        const { x, y } = pos;
+        const drag = (this._stationGuideDrag ??= {
+            from: { x, y },
+            to: { x, y }
+        });
+        // A remote edit of the station takes the drag out of the model.
+        if (x !== drag.to.x || y !== drag.to.y) drag.from = { x, y };
+        drag.to = { x: drag.to.x + deltaX, y: drag.to.y + deltaY };
         try {
-            guide.pos.x += deltaX;
-            guide.pos.y += deltaY;
+            this.putStationGuide(pos, drag.to);
         } catch (error) {
             this.cancelGuideDrag();
             reportRefusedEdit(error);
         }
+    }
+    private getSelectedStationGuidePos(): { x: number; y: number } | null {
+        const handle = this.selectedGuideHandle;
+        return handle?.scope === 'station'
+            ? (this.getRootStationModel()?.guides?.[handle.index]?.pos ?? null)
+            : null;
+    }
+    private putStationGuide(
+        pos: { x: number; y: number },
+        at: { x: number; y: number }
+    ): void {
+        withSuppressedModelRecording(() => {
+            pos.x = at.x;
+            pos.y = at.y;
+        });
+        this.noteSelectedGuideChanged();
+    }
+    /** Record the drag of a station guide in the open transaction. */
+    private commitStationGuideDrag(): void {
+        this.followStationGuides();
+        const drag = this._stationGuideDrag;
+        const pos = this.getSelectedStationGuidePos();
+        if (!drag || !pos) return;
+        this.putStationGuide(pos, drag.from);
+        pos.x = drag.to.x;
+        pos.y = drag.to.y;
+        this.noteSelectedGuideChanged();
     }
     _updateDraggedPoints(
         deltaX: number,
@@ -16772,7 +17229,7 @@ export class OutlineEditor {
                 return;
             this._hasOpenDragTransaction = false;
             dragTransactionReturnedNull =
-                window.patchSyncEngine?.endTransaction() === null;
+                this.endOwnTransaction(window.patchSyncEngine) === null;
             dragTransactionEnded = true;
         };
         const abortDragTransaction = () => {
@@ -16859,6 +17316,7 @@ export class OutlineEditor {
                     sourceEndpoint,
                     snappedEndpointTarget,
                     {
+                        edit: 'open-drag',
                         reuseTransaction: true,
                         cascadeCoincidentConnections: true,
                         compileReason:
@@ -16902,6 +17360,7 @@ export class OutlineEditor {
                 let syncedToYDoc = false;
                 let preSerializedDirectDrawing: Babelfont.Layer | null = null;
                 const hadMovedAtMouseUp = this._hasMoved;
+                const mergesAtMouseUp = this._dragMerges;
                 this._committingDragType = dragType;
                 try {
                     await this.drainLiveDragRefreshBeforeCommit();
@@ -17101,10 +17560,12 @@ export class OutlineEditor {
                                 compileChangeSource: 'mouse-drag-outline'
                             });
                             syncedToYDoc = true;
-                        } else if (!(
+                        } else if (
                             dragType === 'guide' &&
                             draggedGuideScope === 'station'
-                        )) {
+                        ) {
+                            this.commitStationGuideDrag();
+                        } else {
                             // Encode the metrics-key edited side into newValue so
                             // inferSidebearingSideFromHistoryItem can detect it on undo.
                             const metricsKeySide =
@@ -17261,7 +17722,10 @@ export class OutlineEditor {
                                     sourceDrawingIsRecomposed:
                                         sourceDrawingWasRecomposed,
                                     preSerializedDirectDrawing:
-                                        sourceDrawingWasRecomposed
+                                        sourceDrawingWasRecomposed ||
+                                        // Serialized before a remote edit
+                                        // was merged in.
+                                        this._dragMerges !== mergesAtMouseUp
                                             ? null
                                             : preSerializedDirectDrawing,
                                     fallbackDrawingId: dragDrawingId
@@ -18790,7 +19254,8 @@ export class OutlineEditor {
     }
     async setSelectedPathsPen(enabled: boolean): Promise<void> {
         this.settlePendingKeyboardPreviewBeforeAction('pen-edit');
-        if (!this.beginCanvasEdit()) return;
+        const edit = this.beginCanvasEdit();
+        if (!edit) return;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         if (
             !currentDrawingData ||
@@ -18804,7 +19269,7 @@ export class OutlineEditor {
         ).sort((a, b) => a - b);
         if (selectedContourIndexes.length === 0) return;
         const penActionLabel = enabled ? 'Enable pen path' : 'Disable pen path';
-        if (!this.checkOutlineWriteAllowed(penActionLabel)) return;
+        if (!this.checkOutlineWriteAllowed(penActionLabel, edit)) return;
 
         const defaultWidth = inferDefaultPenWidth(
             fontManager.currentFont?.fontModel as any,
@@ -18873,6 +19338,7 @@ export class OutlineEditor {
         await this.commitPenMutation(penActionLabel, 'pen-toggle');
     }
     private resetDragInteractionTail(): void {
+        this.endDragMerging();
         this._hasMoved = false;
         this._preDragDesc = null;
         this._committingDragType = null;
@@ -18902,9 +19368,13 @@ export class OutlineEditor {
             (this.getCurrentDrawingId() ?? this.selectedDrawingId) !==
                 startedDrawingId;
         const prev = this._activeDragCommitPromise;
+        // The canvas copy has the edit and the model does not yet.
+        this._dragBase ??= this.readModelDrawing();
         const commitPromise = (async (): Promise<boolean> => {
             if (prev) {
                 await prev.catch(() => undefined);
+                // The end of a drag drops it.
+                this._dragBase ??= this.readModelDrawing();
             }
             if (this._penLiveCompilePromise) {
                 await this._penLiveCompilePromise.catch(() => undefined);
@@ -18912,6 +19382,7 @@ export class OutlineEditor {
             if (isCommitContextStale()) return false;
             this._penCommitReconcileActive = true;
             let preSerializedDirectDrawing: Babelfont.Layer | null = null;
+            const mergesAtStart = this._dragMerges;
             try {
                 preSerializedDirectDrawing = await this.saveDrawingData(
                     changeSource,
@@ -18975,12 +19446,15 @@ export class OutlineEditor {
                     {
                         changedDrawingTargets,
                         workerReplayTargets,
-                        preSerializedDirectDrawing
+                        preSerializedDirectDrawing:
+                            this._dragMerges === mergesAtStart
+                                ? preSerializedDirectDrawing
+                                : null
                     },
                     this.getCommittedCompileMetadata(changeSource)
                 );
                 if (shouldStart && bridge) {
-                    const txResult = bridge.endTransaction?.();
+                    const txResult = this.endOwnTransaction(bridge);
                     committed = txResult !== null && txResult !== undefined;
                 } else {
                     committed = true;
@@ -19007,6 +19481,8 @@ export class OutlineEditor {
         } finally {
             if (this._activeDragCommitPromise === trackedPromise) {
                 this._activeDragCommitPromise = null;
+                this.endDragMerging();
+                this.flushPendingRemoteRefreshAfterDrag();
             }
         }
     }
@@ -19181,7 +19657,7 @@ export class OutlineEditor {
             }
         }
     }
-    private handlePenEditMouseDown(e: MouseEvent): boolean {
+    private handlePenEditMouseDown(e: MouseEvent, edit: CanvasEdit): boolean {
         if (!this.isPenEditModifier(e)) return false;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         if (!currentDrawingData || currentDrawingData.isInterpolated) {
@@ -19190,7 +19666,8 @@ export class OutlineEditor {
         this.updateHoveredPenEditTarget();
 
         if (this.hoveredPenTarget) {
-            if (!this.checkOutlineWriteAllowed('Edit pen handle')) return false;
+            if (!this.checkOutlineWriteAllowed('Edit pen handle', edit))
+                return false;
             const t = this.hoveredPenTarget;
             const key = `${t.contourIndex}:${t.pointId}`;
             this.selectedPoints = [];
@@ -19282,7 +19759,8 @@ export class OutlineEditor {
         }
 
         if (this.hoveredPenAddPreview) {
-            if (!this.checkOutlineWriteAllowed('Add pen point')) return false;
+            if (!this.checkOutlineWriteAllowed('Add pen point', edit))
+                return false;
             this.settlePendingKeyboardPreviewBeforeAction('pen-edit');
             const add = this.hoveredPenAddPreview;
             const contour = this.readResolvedPenContour(
@@ -19367,7 +19845,9 @@ export class OutlineEditor {
                 entries = allEntries;
             }
             if (entries.length > 0) {
-                if (!this.checkOutlineWriteAllowed('Adjust pen thickness'))
+                if (
+                    !this.checkOutlineWriteAllowed('Adjust pen thickness', edit)
+                )
                     return false;
                 const rect = this.canvas!.getBoundingClientRect();
                 this.glyphCanvas.mouseX = e.clientX - rect.left;
@@ -20004,8 +20484,9 @@ export class OutlineEditor {
         return byContour;
     }
     async setSelectedPenPointCornerCut(enabled: boolean): Promise<void> {
-        if (!this.checkOutlineWriteAllowed('Toggle corner cut')) return;
-        if (!this.beginCanvasEdit()) return;
+        const edit = this.beginCanvasEdit();
+        if (!edit) return;
+        if (!this.checkOutlineWriteAllowed('Toggle corner cut', edit)) return;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const targets = this.resolveSelectedPenPointTargets();
         if (!currentDrawingData?.shapes || targets.length === 0) return;
@@ -20042,9 +20523,11 @@ export class OutlineEditor {
         side: 'in' | 'out',
         value: number
     ): Promise<void> {
-        if (!this.checkOutlineWriteAllowed('Edit pen point tension')) return;
         this.settlePendingKeyboardPreviewBeforeAction('pen-edit');
-        if (!this.beginCanvasEdit()) return;
+        const edit = this.beginCanvasEdit();
+        if (!edit) return;
+        if (!this.checkOutlineWriteAllowed('Edit pen point tension', edit))
+            return;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const targets = this.resolveSelectedPenPointTargets();
         if (!currentDrawingData?.shapes || targets.length === 0) return;
@@ -20246,7 +20729,8 @@ export class OutlineEditor {
     async deleteSelectedPenPoints(): Promise<void> {
         if (this.selectedPenPointIds.size === 0) return;
         this.settlePendingKeyboardPreviewBeforeAction('pen-edit');
-        if (!this.beginCanvasEdit()) return;
+        const edit = this.beginCanvasEdit();
+        if (!edit) return;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         if (
             !currentDrawingData ||
@@ -20255,7 +20739,7 @@ export class OutlineEditor {
         ) {
             return;
         }
-        if (!this.checkOutlineWriteAllowed('Delete pen point')) return;
+        if (!this.checkOutlineWriteAllowed('Delete pen point', edit)) return;
         let removed = false;
         for (let ci = 0; ci < currentDrawingData.shapes.length; ci++) {
             const contour = this.readResolvedPenContour(
@@ -20281,7 +20765,9 @@ export class OutlineEditor {
         if (!removed) return;
         await this.commitPenMutation('Delete pen point', 'pen-delete-point');
     }
-    private async commitHoveredAddPointPreview(): Promise<Point | null> {
+    private async commitHoveredAddPointPreview(
+        edit: CanvasEdit
+    ): Promise<Point | null> {
         const preview = this.hoveredAddPointPreview;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const ctx = this.getActiveDrawingContext();
@@ -20319,7 +20805,7 @@ export class OutlineEditor {
                 layerId: drawingModel.id!
             }));
         let insertedNodeIndex: number | null = null;
-        if (!this.checkOutlineWriteAllowed('Add point')) return null;
+        if (!this.checkOutlineWriteAllowed('Add point', edit)) return null;
         try {
             this.withSyncTransaction(
                 'Add point',
@@ -20391,7 +20877,7 @@ export class OutlineEditor {
         this.dispatchStandaloneGlyphChanged(currentGlyphModel.name, drawingId);
         return insertedPoint;
     }
-    private handleCutToolGesture(e: MouseEvent): boolean {
+    private handleCutToolGesture(e: MouseEvent, edit: CanvasEdit): boolean {
         const isCutToolClick =
             this.activeEditTool === 'cut' &&
             !e.metaKey &&
@@ -20401,28 +20887,30 @@ export class OutlineEditor {
             !e.shiftKey;
         if (!isCutToolClick) return false;
         if (this.isCuttablePoint(this.hoveredPointIndex)) {
-            const cut = this.cutPathAtNode(this.hoveredPointIndex!);
+            const cut = this.cutPathAtNode(this.hoveredPointIndex!, edit);
             if (cut) this.syncEditToolAvailability();
             return cut;
         }
         if (this.hoveredAddPointPreview) {
-            void this.commitCutAtHoveredAddPointPreview().then(() => {
+            void this.commitCutAtHoveredAddPointPreview(edit).then(() => {
                 this.syncEditToolAvailability();
             });
             return true;
         }
         return false;
     }
-    private async commitCutAtHoveredAddPointPreview(): Promise<boolean> {
+    private async commitCutAtHoveredAddPointPreview(
+        edit: CanvasEdit
+    ): Promise<boolean> {
         if (!this.hoveredAddPointPreview) return false;
         try {
             return await this.withSyncTransactionAsync(
                 'Cut path',
                 async () => {
                     const insertedPoint =
-                        await this.commitHoveredAddPointPreview();
+                        await this.commitHoveredAddPointPreview(edit);
                     if (!insertedPoint) return false;
-                    return this.cutPathAtNode(insertedPoint);
+                    return this.cutPathAtNode(insertedPoint, edit);
                 },
                 { onlyIfNotInTransaction: true }
             );
@@ -20463,7 +20951,7 @@ export class OutlineEditor {
             !this.cmdKeyPressed
         );
     }
-    private handleCommandPathGesture(e: MouseEvent): boolean {
+    private handleCommandPathGesture(e: MouseEvent, edit: CanvasEdit): boolean {
         const isCmdClick = this.isPlainCommandPointer(e);
         const isCmdShiftDrawClick =
             isPointerCommandModifier(e) &&
@@ -20483,13 +20971,16 @@ export class OutlineEditor {
             return false;
         if (isCmdClick || isCmdShiftDrawClick)
             this.setCommandKeyPressed(true, false);
-        if (this.tryHandleActivePathDrawingSessionClick(e)) return true;
+        if (this.tryHandleActivePathDrawingSessionClick(edit, e)) return true;
         const selectedEndpointSeed = this.getSelectedOpenPathEndpointSeed();
         if (
             selectedEndpointSeed &&
             this.isCommandPathCloseTarget(selectedEndpointSeed)
         )
-            return this.closeActivePathDrawingSession(selectedEndpointSeed);
+            return this.closeActivePathDrawingSession(
+                selectedEndpointSeed,
+                edit
+            );
         if (selectedEndpointSeed && this.isHoveredCommandContinueEndpoint()) {
             return this.handleActivePathDrawingTipClick(
                 selectedEndpointSeed,
@@ -20499,9 +20990,12 @@ export class OutlineEditor {
         // Cmd keeps combined draw+insert; sticky pen only draws.
         if (isCmdClick && this.hoveredAddPointPreview) return false;
         if (!this.isNeutralCommandCanvasTarget()) return false;
-        return this.beginCommandPathDrawing(e);
+        return this.beginCommandPathDrawing(edit, e);
     }
-    private handleAltCurveConversionGesture(e: MouseEvent): boolean {
+    private handleAltCurveConversionGesture(
+        e: MouseEvent,
+        edit: CanvasEdit
+    ): boolean {
         const isAltClick = e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey;
         const isConvertToolClick =
             this.activeEditTool === 'convert' &&
@@ -20517,7 +21011,7 @@ export class OutlineEditor {
         if (isAltClick) this.altKeyPressed = true;
         const segmentHit = this.findClosestPathSegmentHit();
         if (segmentHit?.descriptor.type !== 'line') return false;
-        const converted = this.convertLineSegmentToCurve(segmentHit);
+        const converted = this.convertLineSegmentToCurve(segmentHit, edit);
         if (converted && isConvertToolClick && !this.altKeyPressed)
             this.finalizePendingCommandPathEdit();
         return converted;
@@ -20533,11 +21027,14 @@ export class OutlineEditor {
             this.hoveredPointIndex === null
         );
     }
-    private tryHandleActivePathDrawingSessionClick(e?: MouseEvent): boolean {
+    private tryHandleActivePathDrawingSessionClick(
+        edit: CanvasEdit,
+        e?: MouseEvent
+    ): boolean {
         const session = this.getActivePathDrawingSession();
         if (!session) return false;
         if (this.isCommandPathCloseTarget(session))
-            return this.closeActivePathDrawingSession(session);
+            return this.closeActivePathDrawingSession(session, edit);
         // Clicking the current drawing tip turns off smoothness on a curve tip
         // (so a plain click lets the user continue with a straight line) and
         // arms a handle drag so click+drag pulls a new curve handle out of the
@@ -20551,12 +21048,14 @@ export class OutlineEditor {
             return this.appendCurveToPathSession(
                 session,
                 { x: glyphX, y: glyphY },
+                edit,
                 e
             );
         }
         return this.appendLineToPathSession(
             session,
             { x: glyphX, y: glyphY },
+            edit,
             e
         );
     }
@@ -20628,7 +21127,7 @@ export class OutlineEditor {
         }
         return false;
     }
-    private beginCommandPathDrawing(e?: MouseEvent): boolean {
+    private beginCommandPathDrawing(edit: CanvasEdit, e?: MouseEvent): boolean {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!currentDrawingData || !currentDrawingModel) return false;
@@ -20649,10 +21148,11 @@ export class OutlineEditor {
             return this.appendLineToPathSession(
                 seed,
                 { x: glyphX, y: glyphY },
+                edit,
                 e
             );
         }
-        return this.startNewPathDrawingSession(e);
+        return this.startNewPathDrawingSession(edit, e);
     }
     private ensureCanvasContextMenu(): TippyInstance | null {
         if (this.canvasContextMenuTippy) return this.canvasContextMenuTippy;
@@ -21096,7 +21596,8 @@ export class OutlineEditor {
             }
         }
         try {
-            if (!this.beginCanvasEdit()) return;
+            const edit = this.beginCanvasEdit();
+            if (!edit) return;
             if (action === 'add-component') {
                 this.glyphCanvas.openAddComponentDialog();
                 return;
@@ -21112,15 +21613,15 @@ export class OutlineEditor {
                 return;
             }
             if (action === 'decompose-component') {
-                this.decomposeContextMenuComponents();
+                this.decomposeContextMenuComponents(edit);
                 return;
             }
             if (action === 'set-start-node') {
-                this.setContextMenuPathStartNode();
+                this.setContextMenuPathStartNode(edit);
                 return;
             }
             if (action === 'reverse-path-direction') {
-                this.reverseContextMenuPathDirection();
+                this.reverseContextMenuPathDirection(edit);
                 return;
             }
             if (action === 'bring-forward') {
@@ -21141,7 +21642,7 @@ export class OutlineEditor {
                 this.canvasContextMenuTarget = null;
         }
     }
-    private decomposeContextMenuComponents(): boolean {
+    private decomposeContextMenuComponents(edit: CanvasEdit): boolean {
         const target = this.canvasContextMenuTarget;
         const ctx = this.getActiveDrawingContext();
         if (!target?.isComponent || !ctx || !ctx.glyph.name) return false;
@@ -21170,7 +21671,7 @@ export class OutlineEditor {
             this.getCurrentGlyphStructuralDrawingTargets();
         let insertedShapeIndices: number[] = [];
         const label = 'Decompose component';
-        if (!this.checkOutlineWriteAllowed(label)) return false;
+        if (!this.checkOutlineWriteAllowed(label, edit)) return false;
         let changed: boolean;
         try {
             changed = this.withSyncTransaction(label, () => {
@@ -21269,7 +21770,8 @@ export class OutlineEditor {
     private applyPathMutationAcrossLinkedDrawings(
         pathIndex: number,
         label: string,
-        mutate: (path: any, drawingIndex?: number) => boolean
+        mutate: (path: any, drawingIndex?: number) => boolean,
+        edit: CanvasEdit
     ): boolean {
         const ctx = this.getActiveDrawingContext();
         if (!ctx) return false;
@@ -21284,7 +21786,7 @@ export class OutlineEditor {
                 layerId: String(drawing?.id || '')
             }))
         );
-        if (!this.checkOutlineWriteAllowed(label)) return false;
+        if (!this.checkOutlineWriteAllowed(label, edit)) return false;
         let changed: boolean;
         try {
             changed = this.withSyncTransaction(label, (bridge) => {
@@ -21325,7 +21827,7 @@ export class OutlineEditor {
         this.dispatchStandaloneGlyphChanged(currentGlyphModel.name);
         return true;
     }
-    private setContextMenuPathStartNode(): boolean {
+    private setContextMenuPathStartNode(edit: CanvasEdit): boolean {
         const target = this.canvasContextMenuTarget;
         if (
             !target ||
@@ -21398,7 +21900,8 @@ export class OutlineEditor {
                 if (mappedNodeIndex === undefined || mappedNodeIndex <= 0)
                     return mappedNodeIndex === 0;
                 return path?._setStartNode?.(mappedNodeIndex) ?? false;
-            }
+            },
+            edit
         );
         if (!changed) return false;
         this.selectedPoints = [
@@ -21413,7 +21916,7 @@ export class OutlineEditor {
         this.glyphCanvas.render();
         return true;
     }
-    private reverseContextMenuPathDirection(): boolean {
+    private reverseContextMenuPathDirection(edit: CanvasEdit): boolean {
         const target = this.canvasContextMenuTarget;
         if (!target || target.isComponent) return false;
         const resolvedPathIndex = target.pathIndex;
@@ -21426,7 +21929,8 @@ export class OutlineEditor {
         const changed = this.applyPathMutationAcrossLinkedDrawings(
             resolvedPathIndex,
             'Reverse path direction',
-            (path: any) => path?._reverseDirection?.() ?? false
+            (path: any) => path?._reverseDirection?.() ?? false,
+            edit
         );
         if (!changed) return false;
         this.clearNonPointSelection();
@@ -21865,7 +22369,8 @@ export class OutlineEditor {
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!currentDrawingModel) return false;
         this.clearPenDrawHandleDrag();
-        if (!this.checkOutlineWriteAllowed('Draw path')) return false;
+        if (!this.checkOutlineWriteAllowed('Draw path', 'model-only'))
+            return false;
         withSuppressedModelRecording(() => {
             if (!snapshot.pathExistedBefore) {
                 const linkedDrawings =
@@ -22147,7 +22652,10 @@ export class OutlineEditor {
         if (!this.cmdKeyPressed && !this.isCutArmed()) return false;
         return this.isCuttablePoint(this.hoveredPointIndex);
     }
-    private startNewPathDrawingSession(e?: MouseEvent): boolean {
+    private startNewPathDrawingSession(
+        edit: CanvasEdit,
+        e?: MouseEvent
+    ): boolean {
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!currentDrawingData || !currentDrawingModel) return false;
@@ -22160,7 +22668,7 @@ export class OutlineEditor {
         snappedStart.y = Math.round(snappedStart.y);
         const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
         let activePath = null;
-        if (!this.checkOutlineWriteAllowed('Draw path')) return false;
+        if (!this.checkOutlineWriteAllowed('Draw path', edit)) return false;
         const preAddPathIndex = currentDrawingModel.paths.length;
         const preAddShapeIndex = currentDrawingModel.shapes?.length || 0;
         const previousSelectedDrawingId = this.selectedDrawingId;
@@ -22295,6 +22803,7 @@ export class OutlineEditor {
     private appendLineToPathSession(
         session: ActivePathDrawingSession,
         point: { x: number; y: number },
+        edit: CanvasEdit,
         e?: MouseEvent
     ): boolean {
         const currentDrawingModel = this.getCurrentDrawingModel();
@@ -22314,7 +22823,7 @@ export class OutlineEditor {
         snappedPoint.y = Math.round(snappedPoint.y);
         let insertedNodeIndex: number | null = null;
         const shouldSmoothPreviousCurveTip = !session.breakSmoothAtTip;
-        if (!this.checkOutlineWriteAllowed('Draw path')) return false;
+        if (!this.checkOutlineWriteAllowed('Draw path', edit)) return false;
         const undoEntry = this._buildActivePathDrawingUndoSnapshot(
             session,
             this.getActivePathDrawingSession() === session ? session : null
@@ -22367,11 +22876,12 @@ export class OutlineEditor {
     private appendCurveToPathSession(
         session: ActivePathDrawingSession,
         point: { x: number; y: number },
+        edit: CanvasEdit,
         e?: MouseEvent
     ): boolean {
         const outgoingHandle = session.outgoingHandle;
         if (!outgoingHandle) {
-            return this.appendLineToPathSession(session, point, e);
+            return this.appendLineToPathSession(session, point, edit, e);
         }
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!currentDrawingModel) return false;
@@ -22406,7 +22916,7 @@ export class OutlineEditor {
         const smoothPreviousTip = Boolean(
             tipIndex >= 0 && contour?.nodes?.[tipIndex]?.smooth
         );
-        if (!this.checkOutlineWriteAllowed('Draw path')) return false;
+        if (!this.checkOutlineWriteAllowed('Draw path', edit)) return false;
         const undoEntry = this._buildActivePathDrawingUndoSnapshot(
             session,
             this.getActivePathDrawingSession() === session ? session : null
@@ -22496,7 +23006,8 @@ export class OutlineEditor {
         );
     }
     private closeActivePathDrawingSession(
-        session: ActivePathDrawingSession
+        session: ActivePathDrawingSession,
+        edit: CanvasEdit
     ): boolean {
         const targetEndpoint = this.getHoveredOpenPathEndpointRef();
         if (!targetEndpoint) return false;
@@ -22515,7 +23026,7 @@ export class OutlineEditor {
             if (
                 currentDrawingModel &&
                 activePath &&
-                this.checkOutlineWriteAllowed('Draw path')
+                this.checkOutlineWriteAllowed('Draw path', edit)
             ) {
                 this.mutateDrawingAndLinkedPaths(
                     currentDrawingModel,
@@ -22551,6 +23062,7 @@ export class OutlineEditor {
             sourceEndpoint,
             targetEndpoint,
             {
+                edit,
                 pendingCommandEdit: true,
                 compileReason:
                     sourceEndpoint.pathIndex === targetEndpoint.pathIndex
@@ -22559,7 +23071,10 @@ export class OutlineEditor {
             }
         );
     }
-    private convertLineSegmentToCurve(hit: PathSegmentHit): boolean {
+    private convertLineSegmentToCurve(
+        hit: PathSegmentHit,
+        edit: CanvasEdit
+    ): boolean {
         const currentDrawingModel = this.getCurrentDrawingModel();
         if (!currentDrawingModel) return false;
         const activePath = currentDrawingModel.paths?.[hit.pathIndex];
@@ -22575,7 +23090,8 @@ export class OutlineEditor {
             }
         };
         let changed = false;
-        if (!this.checkOutlineWriteAllowed('Convert segment')) return false;
+        if (!this.checkOutlineWriteAllowed('Convert segment', edit))
+            return false;
         withSuppressedModelRecording(() => {
             changed = activePath._convertLineSegmentToCurve(
                 hit.descriptor.segmentId
@@ -22601,7 +23117,7 @@ export class OutlineEditor {
         this.refreshAfterCommandPathEdit('converting line segment to curve');
         return true;
     }
-    private cutPathAtNode(point: Point): boolean {
+    private cutPathAtNode(point: Point, edit: CanvasEdit): boolean {
         if (!this.isCuttablePoint(point)) return false;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const contour = getEditableContour(
@@ -22609,8 +23125,8 @@ export class OutlineEditor {
         );
         if (!contour) return false;
         return contour.closed
-            ? this.openClosedPathAtNode(point)
-            : this.splitOpenPathAtNode(point);
+            ? this.openClosedPathAtNode(point, edit)
+            : this.splitOpenPathAtNode(point, edit);
     }
     private isCuttablePoint(point: Point | null): boolean {
         if (!point) return false;
@@ -22655,6 +23171,7 @@ export class OutlineEditor {
             this.dispatchStandaloneGlyphChanged(currentGlyphModel?.name);
     }
     private runStructuralPathMutation<T>(options: {
+        edit: CanvasWriteGrant;
         contourIndex: number;
         expectClosed: boolean;
         label: string;
@@ -22695,7 +23212,8 @@ export class OutlineEditor {
             return false;
         if (options.canMutate && !options.canMutate(ctx, pathIndex))
             return false;
-        if (!this.checkOutlineWriteAllowed(options.label)) return false;
+        if (!this.checkOutlineWriteAllowed(options.label, options.edit))
+            return false;
         const structuralDrawingTargets =
             this.getCurrentGlyphStructuralDrawingTargets();
         let result: T | null | false = null;
@@ -22749,8 +23267,9 @@ export class OutlineEditor {
         );
         return true;
     }
-    private openClosedPathAtNode(point: Point): boolean {
+    private openClosedPathAtNode(point: Point, edit: CanvasEdit): boolean {
         return this.runStructuralPathMutation<true>({
+            edit,
             contourIndex: point.contourIndex,
             expectClosed: true,
             label: 'Open path',
@@ -22797,11 +23316,12 @@ export class OutlineEditor {
             }
         });
     }
-    private splitOpenPathAtNode(point: Point): boolean {
+    private splitOpenPathAtNode(point: Point, edit: CanvasEdit): boolean {
         return this.runStructuralPathMutation<{
             shapeIndex: number;
             insertedShapeIndex: number;
         }>({
+            edit,
             contourIndex: point.contourIndex,
             expectClosed: false,
             label: 'Split path',
@@ -22831,6 +23351,7 @@ export class OutlineEditor {
         sourceEndpoint: OpenPathEndpointRef,
         targetEndpoint: OpenPathEndpointRef,
         options: {
+            edit: CanvasWriteGrant;
             reuseTransaction?: boolean;
             pendingCommandEdit?: boolean;
             compileReason: string;
@@ -22883,7 +23404,8 @@ export class OutlineEditor {
         };
         if (
             !this.checkOutlineWriteAllowed(
-                options.changeLabel || 'Connect path'
+                options.changeLabel || 'Connect path',
+                options.edit
             )
         )
             return false;
@@ -22980,6 +23502,8 @@ export class OutlineEditor {
         reuseTransaction: boolean = false
     ): boolean {
         return this.runStructuralPathMutation<true>({
+            // Called at the end of a drag.
+            edit: 'open-drag',
             contourIndex,
             expectClosed: false,
             label: 'Close path',
@@ -23176,14 +23700,29 @@ export class OutlineEditor {
             : this.preserveMissingDrawingFields(normalizedRaw, rawDrawingData);
         if (!exactNormalized) return;
         applyDrawingOffsetToWorkingCopy(exactNormalized);
+        const editedGlyph = this.getCurrentGlyphModel()?.name;
+        const othersInStep =
+            editedGlyph !== undefined && this.isCanvasInStep(editedGlyph);
+        // The layout as the selection still counts it.
+        const before = this._canvasLayoutBehind
+            ? { ...currentDrawingData }
+            : null;
+        const noteSynced = (): void => {
+            this._canvasLayoutBehind = false;
+            const after = this.getCurrentDrawingDataFromStack();
+            if (before) this.remapCanvasReferences(before, after);
+            if (othersInStep && this._canvasLoadedFor && isFullDrawingSnapshot)
+                this.noteCanvasFetched(exactNormalized);
+        };
         if (currentDrawingData.id !== currentDrawingModel.id) {
             // A virtual background receives a persisted sibling ID when its
             // first path is added. Its old canvas snapshot belongs to the
             // virtual ID, so replace it rather than merging across identities.
-            this.applyExactSelectedDrawingData(rawDrawingData, null, {
+            this.replaceCanvasCopy(rawDrawingData, null, {
                 authoritativeModelSnapshot: isFullDrawingSnapshot
             });
             restoreRetainedVerticalMetrics();
+            noteSynced();
             return;
         }
         // Only automatic alignment gives the canvas transforms the model
@@ -23205,6 +23744,7 @@ export class OutlineEditor {
             delete currentDrawingData.offset;
         }
         restoreRetainedVerticalMetrics();
+        noteSynced();
     }
     private getPathModelForContour(contourIndex: number): Path | null {
         const currentDrawingModel = this.getCurrentDrawingModel();
@@ -23302,7 +23842,9 @@ export class OutlineEditor {
             changed: boolean;
             t: number;
         } | null = null;
-        if (!this.checkOutlineWriteAllowed('Slide point')) return false;
+        if (!this.checkOutlineWriteAllowed('Slide point', 'open-drag'))
+            return false;
+        this._slidePointer = { x: pointerX, y: pointerY };
         withSuppressedModelRecording(() => {
             result = activePath._slideSmoothOnCurve(currentPoint.nodeIndex, {
                 x: pointerX,
@@ -23810,7 +24352,8 @@ export class OutlineEditor {
         return true;
     }
     setSidebearingValue(side: 'left' | 'right', targetValue: number): boolean {
-        if (!this.beginCanvasEdit()) return false;
+        const edit = this.beginCanvasEdit();
+        if (!edit) return false;
         if (
             this.isEditingBackgroundDrawing() ||
             this.isAutomaticComposedDrawing()
@@ -23825,7 +24368,8 @@ export class OutlineEditor {
         // recomputeMetricsKeys pass doesn't re-derive the width back to the
         // keyed value (BUG: typing `60` over an existing `=50` left the key
         // intact and snapped back).
-        if (!this.checkOutlineWriteAllowed('Set sidebearing')) return false;
+        if (!this.checkOutlineWriteAllowed('Set sidebearing', edit))
+            return false;
         const previousPanX = this.glyphCanvas?.viewportManager?.panX;
         const previousPanY = this.glyphCanvas?.viewportManager?.panY;
         const bridge = window.patchSyncEngine;
@@ -24189,10 +24733,13 @@ export class OutlineEditor {
             }
         }
     }
-    private togglePointSmoothSelection(points: Point[]): void {
+    private togglePointSmoothSelection(
+        points: Point[],
+        edit: CanvasEdit
+    ): void {
         if (
             this._activeDragCommitPromise ||
-            !this.checkOutlineWriteAllowed('Toggle smooth')
+            !this.checkOutlineWriteAllowed('Toggle smooth', edit)
         )
             return;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
@@ -24234,7 +24781,7 @@ export class OutlineEditor {
             });
             this.saveDrawingData('keyboard-outline');
             this.syncKeyboardOutlineDrawingEdit('Toggle smooth', metricsUpdate);
-            if (startedTransaction) bridge?.endTransaction?.();
+            if (startedTransaction) this.endOwnTransaction(bridge);
         } catch (error) {
             if (startedTransaction) {
                 if (typeof bridge?.abortTransaction === 'function') {
@@ -24244,7 +24791,7 @@ export class OutlineEditor {
                             metricsUpdate?.affectedGlyphNames
                         )
                     });
-                } else bridge?.endTransaction?.();
+                } else this.endOwnTransaction(bridge);
             }
             recoverRefusedEdit(this, error);
             return;
@@ -24253,7 +24800,8 @@ export class OutlineEditor {
         this.glyphCanvas.render();
     }
     togglePointSmooth(pointIndex: Point): void {
-        this.togglePointSmoothSelection([pointIndex]);
+        const edit = this.beginCanvasEdit();
+        if (edit) this.togglePointSmoothSelection([pointIndex], edit);
     }
     /**
      * Delete selected nodes with proper segment merging across all linked drawings.
@@ -24263,7 +24811,8 @@ export class OutlineEditor {
     async deleteSelectedNodes(): Promise<void> {
         if (!(await this.settleActiveDragBeforeAction())) return;
         await this.flushKeyboardPreviewIfBusy();
-        if (!this.beginCanvasEdit()) return;
+        const edit = this.beginCanvasEdit();
+        if (!edit) return;
         const ctx = this.getActiveDrawingContext();
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const hasPointSelection = this.selectedPoints.length > 0;
@@ -24386,7 +24935,7 @@ export class OutlineEditor {
                 !hasGuideSelection
               ? 'Delete component(s)'
               : 'Delete point(s)';
-        if (!this.checkOutlineWriteAllowed(deletionLabel)) return;
+        if (!this.checkOutlineWriteAllowed(deletionLabel, edit)) return;
         const hasTransaction = typeof bridge?.beginTransaction === 'function';
         if (hasTransaction) {
             bridge.beginTransaction(deletionLabel, null, {
@@ -25034,8 +25583,9 @@ export class OutlineEditor {
             const nudge = this.getArrowKeyNudgeDelta(e);
             if (nudge) {
                 e.preventDefault();
-                if (!this.checkOutlineWriteAllowed('Arrow key')) return;
-                if (!this.beginCanvasNudge()) return;
+                const edit = this.beginCanvasNudge();
+                if (!edit) return;
+                if (!this.checkOutlineWriteAllowed('Arrow key', edit)) return;
                 const preMoveDesc =
                     this.getCurrentKeyboardSelectionHistoryDesc();
                 this.ensureGlyphModelRebuildSubscription();
@@ -25152,8 +25702,9 @@ export class OutlineEditor {
             this.selectedPoints.length > 0
         ) {
             e.preventDefault();
-            if (!this.beginCanvasEdit()) return;
-            this.togglePointSmoothSelection(this.selectedPoints);
+            const edit = this.beginCanvasEdit();
+            if (edit)
+                this.togglePointSmoothSelection(this.selectedPoints, edit);
             return;
         }
         // Handle Delete/Backspace for structural selection deletion.
@@ -25818,16 +26369,21 @@ export class OutlineEditor {
             return;
         }
         const { glyphName, selectionGlyphName } = target;
-        const stamp = this.readCanvasStamp();
         console.log(
             `🔍 Fetching ROOT drawing data for glyph: "${glyphName}", drawing: ${this.selectedDrawingId}`
         );
+        const drawingId = this.selectedDrawingId;
         let exactDrawingData: any | null = null;
-        try {
+        let stamp = null as CanvasStamp | null;
+        const readExactDrawingData = (): void => {
             exactDrawingData = this.getExactDrawingDataForSelection(
                 selectionGlyphName,
-                this.selectedDrawingId
+                drawingId
             );
+            stamp = this.readCanvasStamp(exactDrawingData);
+        };
+        try {
+            readExactDrawingData();
         } catch (error) {
             console.warn(
                 '[OutlineEditor] Could not build exact selected drawing data; falling back to interpolation result',
@@ -25843,7 +26399,7 @@ export class OutlineEditor {
             this.applyExactSelectedDrawingData(exactDrawingData, null, {
                 authoritativeModelSnapshot: true
             });
-            this.noteCanvasFetched(stamp, exactDrawingData);
+            this.noteCanvasFetched(exactDrawingData);
             this.finalizeFetchedDrawingData(glyphName, skipRender);
             // PM-352: When exact model data already covers a non-composite
             // selected drawing, return immediately instead of awaiting a
@@ -25905,12 +26461,16 @@ export class OutlineEditor {
             }
             if (!isCurrentFetch() || postFetchEditState.kind !== 'idle') return;
             if (exactDrawingData) {
+                // A remote edit may have landed while the worker answered.
+                if (!stamp || !this.isStampCurrent(stamp))
+                    readExactDrawingData();
+                if (!exactDrawingData) return;
                 this.applyExactSelectedDrawingData(
                     exactDrawingData,
                     rustResult,
                     { authoritativeModelSnapshot: true }
                 );
-                this.noteCanvasFetched(stamp, exactDrawingData);
+                this.noteCanvasFetched(exactDrawingData);
             } else {
                 // Fallback for unexpected selection/model desync.
                 this.applyRustDrawingData(rustResult, false);
@@ -26205,7 +26765,9 @@ export class OutlineEditor {
                             `[OutlineEditor] Missing stored drawing ${target.glyphName}/${target.layerId} for committed drawing snapshot sync.`
                         );
                     }
-                    storedDrawings[storedDrawingIndex] = serializedDrawing;
+                    this.writeFromCanvas(() => {
+                        storedDrawings[storedDrawingIndex] = serializedDrawing;
+                    });
                     modelDrawing?.invalidateContentCaches?.();
                     drawingSnapshots.push({
                         glyphName: target.glyphName,
@@ -26221,18 +26783,21 @@ export class OutlineEditor {
                 // Replay targets stay metadata-only so downstream caches can still
                 // refresh broader dependent glyph closures without widening the
                 // authoritative Yjs mutation set.
-                window.patchSyncEngine.syncDrawingSnapshotsFromJson(
-                    drawingSnapshots,
-                    label,
-                    oldValue,
-                    newValue,
-                    visualAnchorSide,
-                    replayTargets,
-                    compileMetadata?.editSource ??
-                        compileMetadata?.changeSource ??
-                        null,
-                    compileMetadata?.changeSource ?? null,
-                    compileMetadata?.editType ?? null
+                const engine = window.patchSyncEngine;
+                this.writeFromCanvas(() =>
+                    engine.syncDrawingSnapshotsFromJson(
+                        drawingSnapshots,
+                        label,
+                        oldValue,
+                        newValue,
+                        visualAnchorSide,
+                        replayTargets,
+                        compileMetadata?.editSource ??
+                            compileMetadata?.changeSource ??
+                            null,
+                        compileMetadata?.changeSource ?? null,
+                        compileMetadata?.editType ?? null
+                    )
                 );
                 return;
             }
@@ -26634,21 +27199,22 @@ export class OutlineEditor {
                         ? { preserveRestingShapes }
                         : undefined
                 );
-                savedDrawing =
+                savedDrawing = await this.writeFromCanvas(() =>
                     options !== undefined
-                        ? await fontManager!.saveDrawingData(
+                        ? fontManager!.saveDrawingData(
                               targetGlyphName,
                               targetDrawingId,
                               drawingToSave,
                               changeSource,
                               options
                           )
-                        : await fontManager!.saveDrawingData(
+                        : fontManager!.saveDrawingData(
                               targetGlyphName,
                               targetDrawingId,
                               drawingToSave,
                               changeSource
-                          );
+                          )
+                );
             }
             console.log('Drawing data saved successfully');
             return savedDrawing;

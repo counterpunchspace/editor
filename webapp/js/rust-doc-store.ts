@@ -20,6 +20,7 @@ export type RustDocBackend = typeof webWasm & {
     doc_batch_outline_compatibility_summary?(handle: number): string;
     doc_wrong_contour_direction_glyph_names?(handle: number): string;
     doc_meta_revision?(handle: number): number;
+    doc_glyph_revision?(handle: number, glyphName: string): number;
     doc_array_splice_discard?(
         handle: number,
         pathJson: string,
@@ -983,15 +984,21 @@ export function getRustDocRevision(handle: number): number {
     }
 }
 
-/** The stored JSON behind a model object, or null for one not in a document. */
-export function readRustDocJson(value: unknown): string | null {
-    const handle = getRustDocHandle(value);
-    const path = getRustDocPath(value);
-    if (handle === null || !path) return null;
+/**
+ * A number that changes with every write to the glyph, whoever makes it, and
+ * never comes back; 0 when the document has no such glyph.
+ */
+export function getRustDocGlyphRevision(
+    handle: number,
+    glyphName: string
+): number {
     try {
-        return getRustDocBackend().doc_get_path_json(handle, encodePath(path));
+        const backend = getRustDocBackend();
+        return typeof backend.doc_glyph_revision === 'function'
+            ? backend.doc_glyph_revision(handle, glyphName)
+            : backend.doc_revision(handle);
     } catch {
-        return null;
+        return 0;
     }
 }
 

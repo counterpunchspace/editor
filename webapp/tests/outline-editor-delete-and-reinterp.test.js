@@ -1847,6 +1847,9 @@ describe('OutlineEditor sync transaction abort on throw (CT-338) and togglePoint
         return { editor, drawingData };
     }
 
+    /** What `beginCanvasEdit()` returned. */
+    const canvasEdit = Symbol('canvas edit');
+
     test('togglePointSmoothSelection() bails out without mutating node.smooth when _activeDragCommitPromise is in flight or write is disallowed (CT-339)', () => {
         // Case 1: _activeDragCommitPromise is in flight
         const { editor: busyEditor, drawingData: busyData } =
@@ -1869,12 +1872,14 @@ describe('OutlineEditor sync transaction abort on throw (CT-338) and togglePoint
             createToggleSmoothHarness();
         blockedEditor.checkOutlineWriteAllowed = jest.fn(() => false);
 
-        blockedEditor.togglePointSmoothSelection([
-            { contourIndex: 0, nodeIndex: 0 }
-        ]);
+        blockedEditor.togglePointSmoothSelection(
+            [{ contourIndex: 0, nodeIndex: 0 }],
+            canvasEdit
+        );
 
         expect(blockedEditor.checkOutlineWriteAllowed).toHaveBeenCalledWith(
-            'Toggle smooth'
+            'Toggle smooth',
+            canvasEdit
         );
         expect(blockedData.shapes[0].Path.nodes[0].smooth).toBe(false);
         expect(blockedEditor.saveDrawingData).not.toHaveBeenCalled();
@@ -1895,12 +1900,14 @@ describe('OutlineEditor sync transaction abort on throw (CT-338) and togglePoint
             .mockImplementation(() => {});
 
         try {
-            editor.togglePointSmoothSelection([
-                { contourIndex: 0, nodeIndex: 0 }
-            ]);
+            editor.togglePointSmoothSelection(
+                [{ contourIndex: 0, nodeIndex: 0 }],
+                canvasEdit
+            );
 
             expect(editor.checkOutlineWriteAllowed).toHaveBeenCalledWith(
-                'Toggle smooth'
+                'Toggle smooth',
+                canvasEdit
             );
             expect(drawingData.shapes[0].Path.nodes[0].smooth).toBe(true);
             expect(editor.saveDrawingData).toHaveBeenCalledWith(
@@ -1976,9 +1983,10 @@ describe('OutlineEditor sync transaction abort on throw (CT-338) and togglePoint
             });
 
         try {
-            editor.togglePointSmoothSelection([
-                { contourIndex: 0, nodeIndex: 0 }
-            ]);
+            editor.togglePointSmoothSelection(
+                [{ contourIndex: 0, nodeIndex: 0 }],
+                canvasEdit
+            );
 
             expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
             expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);

@@ -3016,6 +3016,7 @@ describe('GlyphCanvas onMouseUp', () => {
             contourIndex: 0,
             nodeIndex: 1
         };
+        const beginSpy = jest.spyOn(canvas.outlineEditor, 'beginCanvasEdit');
         const cutSpy = jest
             .spyOn(canvas.outlineEditor, 'cutPathAtNode')
             .mockReturnValue(true);
@@ -3031,10 +3032,13 @@ describe('GlyphCanvas onMouseUp', () => {
                 ctrlKey: false
             });
 
-            expect(cutSpy).toHaveBeenCalledWith({
-                contourIndex: 0,
-                nodeIndex: 1
-            });
+            expect(cutSpy).toHaveBeenCalledWith(
+                {
+                    contourIndex: 0,
+                    nodeIndex: 1
+                },
+                beginSpy.mock.results[0].value
+            );
             expect(canvas.outlineEditor.selectedPoints).toEqual([
                 { contourIndex: 0, nodeIndex: 0 }
             ]);
