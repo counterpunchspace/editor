@@ -13145,9 +13145,19 @@ export class PatchSyncEngine {
         this._resetOutermostTransactionState();
         this._fontModelDeferredKeys('clear');
         this._fontModelDeferredKeys('consume');
-        if (closing.restoreModelOnAbort)
-            this._restoreFontJsonFromCommittedYDoc(closing);
+        const restored = closing.restoreModelOnAbort
+            ? this._restoreFontJsonFromCommittedYDoc(closing)
+            : null;
         this._undoCommittedParts(closing);
+        if (!restored) return;
+        const model = (window as Unsafe).fontManager?.currentFont?.fontModel;
+        this._republishRestoredGlyphs([
+            ...new Set<string>([
+                ...restored,
+                ...(model?.collectComponentDependentGlyphs?.(restored) ?? []),
+                ...(model?.collectMetricsKeyDependentGlyphs?.(restored) ?? [])
+            ])
+        ]);
     }
     /**
      * A transaction that comes to nothing takes back the parts it committed:
@@ -13525,59 +13535,63 @@ export class PatchSyncEngine {
         this._evictIdleLiveGlyphDocs();
         if (patched.length === 0) return;
         this._onAfterSync?.();
-        const fm =
-            typeof window !== 'undefined'
-                ? (window as Unsafe).fontManager
-                : undefined;
-        const fc =
-            typeof window !== 'undefined'
-                ? (window as Unsafe).fontCompilation
-                : undefined;
+        this._republishRestoredGlyphs(patched);
+    }
+    /**
+     * CW-13: the compile worker reads the shared copy of the font, and a
+     * collaborator’s change that comes in during a live edit publishes the
+     * half-done edit there along with it. When the edit is dropped the
+     * documents don’t change, so nothing else would publish these glyphs
+     * again, and the worker would go on compiling the dropped edit.
+     */
+    private _republishRestoredGlyphs(glyphNames: string[]): void {
+        if (glyphNames.length === 0 || typeof window === 'undefined') return;
+        const { fontManager: fm, fontCompilation: fc } = window as Unsafe;
+        const warn = (err: unknown) =>
+            console.warn(
+                '[PatchSyncEngine] could not publish restored glyphs to the compile worker:',
+                err
+            );
         if (typeof fm?.syncSharedFontCacheForGlyphs === 'function') {
             void fm
-                .syncSharedFontCacheForGlyphs(patched, {
+                .syncSharedFontCacheForGlyphs(glyphNames, {
                     metaChanged: false,
                     dispatchGlyphChanged: true,
                     requestRecompile: true
                 })
-                .catch((err: unknown) => {
-                    console.warn(
-                        '[PatchSyncEngine] syncSharedFontCacheForGlyphs after restoreGlyphsFromYDoc failed:',
-                        err
-                    );
-                });
+                .catch(warn);
         } else if (fc?.isSharedMemoryUnifiedMode?.() === true) {
             void fc
                 .syncSharedFont({
-                    changedGlyphs: patched,
+                    changedGlyphs: glyphNames,
                     metaChanged: false,
                     mergeIntoExisting: fm?.isLocalSparseFont?.() === true
                 })
-                .catch((err: unknown) => {
-                    console.warn(
-                        '[PatchSyncEngine] syncSharedFont after restoreGlyphsFromYDoc failed:',
-                        err
-                    );
-                });
+                .then(() =>
+                    window.dispatchEvent(
+                        new CustomEvent('glyphChanged', {
+                            detail: { glyphName: glyphNames[0], glyphNames }
+                        })
+                    )
+                )
+                .catch(warn);
         }
     }
     private _restoreFontJsonFromCommittedYDoc(
         closing: PatchSyncTransactionPayload
-    ): void {
-        if (!this._docView() || this.yDoc.getMap('font').size === 0) return;
+    ): string[] | null {
+        if (!this._docView() || this.yDoc.getMap('font').size === 0)
+            return null;
+        const glyphNamesToWake = new Set<string>(
+            closing.restoreModelGlyphNames
+        );
+        for (const { path } of closing.bufferedOperations) {
+            const [root, name] = path;
+            if (root === 'glyphs' && typeof name === 'string' && name)
+                glyphNamesToWake.add(name);
+        }
         this._isSyncing = true;
         try {
-            const glyphNamesToWake = new Set<string>(
-                closing.restoreModelGlyphNames
-            );
-            for (const operation of closing.bufferedOperations) {
-                if (
-                    operation.path[0] === 'glyphs' &&
-                    typeof operation.path[1] === 'string' &&
-                    operation.path[1].length > 0
-                )
-                    glyphNamesToWake.add(operation.path[1]);
-            }
             this._withGlyphEvictionSuspended(() => {
                 for (const glyphName of glyphNamesToWake)
                     this._glyphMapForName(glyphName);
@@ -13596,6 +13610,7 @@ export class PatchSyncEngine {
         } finally {
             this._isSyncing = false;
         }
+        return [...glyphNamesToWake];
     }
     private _resetOutermostTransactionState(): void {
         this._tx = { kind: 'idle' };
@@ -20307,11 +20322,7 @@ export class PatchSyncEngine {
         // objects with the model drawings the preview just replaced.
         for (const target of targets) this._patchDrawingFromYDoc(target);
         this._syncPatchedDrawingsIntoObjectModel(targets);
-        // CW-13: In shared-memory unified mode, an interleaved remote commit
-        // during a live preview can publish the previewed DOC_STORE into
-        // SHARED_ACTIVE_FONT. Re-sync the reverted glyphs so SHARED_ACTIVE_FONT
-        // and the worker's derived caches drop the cancelled preview.
-        const changedGlyphs = [
+        this._republishRestoredGlyphs([
             ...new Set(
                 targets
                     .map((target) => target.glyphName)
@@ -20320,58 +20331,7 @@ export class PatchSyncEngine {
                             typeof name === 'string' && name.length > 0
                     )
             )
-        ];
-        const fm =
-            typeof window !== 'undefined'
-                ? (window as Unsafe).fontManager
-                : undefined;
-        const fc =
-            typeof window !== 'undefined'
-                ? (window as Unsafe).fontCompilation
-                : undefined;
-        if (changedGlyphs.length > 0) {
-            if (typeof fm?.syncSharedFontCacheForGlyphs === 'function') {
-                void fm
-                    .syncSharedFontCacheForGlyphs(changedGlyphs, {
-                        metaChanged: false,
-                        dispatchGlyphChanged: true,
-                        requestRecompile: true
-                    })
-                    .catch((err: unknown) => {
-                        console.warn(
-                            '[PatchSyncEngine] syncSharedFontCacheForGlyphs after revertLivePreviewDrawings failed:',
-                            err
-                        );
-                    });
-            } else if (fc?.isSharedMemoryUnifiedMode?.() === true) {
-                void fc
-                    .syncSharedFont({
-                        changedGlyphs,
-                        metaChanged: false
-                    })
-                    .then(() => {
-                        if (typeof window !== 'undefined') {
-                            window.dispatchEvent(
-                                new CustomEvent('glyphChanged', {
-                                    detail:
-                                        changedGlyphs.length === 1
-                                            ? { glyphName: changedGlyphs[0] }
-                                            : {
-                                                  glyphName: changedGlyphs[0],
-                                                  glyphNames: changedGlyphs
-                                              }
-                                })
-                            );
-                        }
-                    })
-                    .catch((err: unknown) => {
-                        console.warn(
-                            '[PatchSyncEngine] syncSharedFont after revertLivePreviewDrawings failed:',
-                            err
-                        );
-                    });
-            }
-        }
+        ]);
     }
     private _syncPatchedDrawingsIntoObjectModel(
         scopeHints: Array<{ glyphName: string; layerId: string }>

@@ -789,6 +789,43 @@ test('what a listener takes from the model while a change comes in stays itself'
     script.end();
 });
 
+test('a cancelled edit doesn’t stay in the copy the compile worker reads', () => {
+    const [a, b] = openPair(true);
+    useFont(a);
+    /** The worker’s copy: what the font held when a glyph was published. */
+    const published = clone(a.engine.getDocView());
+    const publish = (names) => {
+        const now = clone(a.engine.getDocView());
+        for (const name of names) {
+            const index = now.glyphs.findIndex((glyph) => glyph.name === name);
+            published.glyphs[index] = now.glyphs[index];
+        }
+        published.masters = now.masters;
+    };
+    window.fontManager.syncSharedFontCacheForGlyphs = jest.fn(async (names) =>
+        publish(names)
+    );
+    a.engine.beginTransaction('drag', null, {
+        compileChangeSource: 'mouse-drag-outline',
+        compileEditType: 'outline'
+    });
+    path(drawingOf(a, 'M1', 'b'), 'z').nodes[1].x = 311;
+    theirs(b, 471);
+    deliver(b, a);
+    // Their change is published, and the open edit with it.
+    publish(a.engine.getDocView().glyphs.map(({ name }) => name));
+    a.engine.abortTransaction({ restoreModel: true, glyphNames: ['b'] });
+    expect(JSON.stringify(model(a))).not.toContain('311');
+    expect(published).toEqual(model(a));
+    expect(
+        window.fontManager.syncSharedFontCacheForGlyphs
+    ).toHaveBeenCalledWith(['b', 'A'], {
+        metaChanged: false,
+        dispatchGlyphChanged: true,
+        requestRecompile: true
+    });
+});
+
 test('another font opened meanwhile isn’t touched by the script’s end', () => {
     const [a, b] = openPair(true);
     const script = startScript(a);
