@@ -73,6 +73,10 @@ type StructureWrite = {
 export type BurstWrite = {
     at: number;
     window: string;
+    /** Its client, the clock after it, and what of the others it had seen. */
+    client: number;
+    clock: number;
+    seen: Record<string, number>;
     action: string;
     kind: BurstAction['kind'] | null;
     /** Ids the action was to move or to remove, at the drawing it shows. */
@@ -315,6 +319,19 @@ export function installStructuralBurst({
         });
     };
 
+    // An undo may be refused because of what a collaborator did since.
+    let refusal: string | null = null;
+    let hasHeardOthers = isReopened;
+    engine.onHistoryReplayProblem(({ kind, reason }: any) => {
+        refusal = reason;
+        if (kind !== 'blocked')
+            notes.problems.push(`${windowName}: undo failed: ${reason}`);
+        else if (!hasHeardOthers)
+            notes.problems.push(
+                `${windowName}: undo refused (${reason}), but nobody else wrote anything`
+            );
+    });
+
     // ── What this window writes ──
     const doc = liveDoc();
     let known = readDrawings(doc);
@@ -327,11 +344,16 @@ export function installStructuralBurst({
             if (
                 (change.afterState.get(own) ?? 0) <=
                 (change.beforeState.get(own) ?? 0)
-            )
+            ) {
+                hasHeardOthers = true;
                 return;
+            }
             const write: BurstWrite = {
                 at: Date.now(),
                 window: windowName,
+                client: own,
+                clock: change.afterState.get(own),
+                seen: Object.fromEntries(change.beforeState),
                 ...doing,
                 structures: [],
                 items: []
@@ -683,8 +705,9 @@ export function installStructuralBurst({
         },
         'undo': async () => {
             const drawing = editorOf().selectedDrawingId;
+            refusal = null;
             await w.runBridgeUndoRedo('undo', glyphName, glyphName, drawing);
-            return drawing;
+            return refusal ? `refused, ${refusal}` : drawing;
         }
     };
     const nudge = async (how: number): Promise<string> => {
@@ -934,22 +957,14 @@ export function checkStructuralBurst(
     }
 
     // ── Every move of an item that is still there is there ──
-    const places = new Map<
-        string,
-        { by: string[]; last: Map<string, string> }
-    >();
+    // Of the writes to one place, any may win that no other write followed.
+    const places = new Map<string, Array<{ write: BurstWrite; to: string }>>();
     for (const write of inOrder)
         for (const { drawing, part, id, to } of write.items) {
             const key = `${drawing} ${part} ${id}`;
-            const found = places.get(key) ?? {
-                by: [] as string[],
-                last: new Map<string, string>()
-            };
-            found.last.set(personOf(write.window), to);
-            found.by.push(`${write.window} ${write.action}: ${to}`);
-            places.set(key, found);
+            places.set(key, [...(places.get(key) ?? []), { write, to }]);
         }
-    for (const [key, { by, last }] of places) {
+    for (const [key, all] of places) {
         const [drawing, part, id] = key.split(' ');
         const stored = first.drawings[drawing];
         if (!stored) continue;
@@ -959,8 +974,14 @@ export function checkStructuralBurst(
         )
             continue;
         const place = stored[`${part}s` as 'nodes' | 'shapes' | 'anchors'][id];
-        if (![...last.values()].includes(place))
-            wrong.push(`${key} is at ${place}, after ${by.join('; ')}`);
+        const last = all.filter(
+            ({ write: { client, clock } }) =>
+                !all.some(({ write }) => (write.seen[client] ?? 0) >= clock)
+        );
+        if (!last.some(({ to }) => to === place))
+            wrong.push(
+                `${key} is at ${place}, not where one of the last writes put it: ${last.map(({ write, to }) => `${write.window} ${write.action}: ${to}`).join('; ')}`
+            );
     }
 
     // ── Every structural edit is kept, or its author knows ──

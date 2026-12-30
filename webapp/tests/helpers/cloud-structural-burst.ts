@@ -63,6 +63,15 @@ const inWindow = {
         page.evaluate(() => (window as any).__structuralBurst.dismissNotices())
 };
 
+/**
+ * The compile worker notes this when an outline edit follows a structural
+ * one, which cleared its glyph subset: it computes the subset again.
+ */
+const SUBSET_NOTE =
+    '[FontWorker] Subset key changed during outline incremental compile';
+/** Said with each undo that a collaborator’s edit rules out. */
+const REFUSED_UNDO = 'Skipping undo: a collaborator changed the same data';
+
 /** Contours to reverse and cut, a curve, an open path and a component. */
 async function addGlyph(page: Page, reference: string): Promise<void> {
     await page.evaluate(
@@ -121,13 +130,14 @@ async function addGlyph(page: Page, reference: string): Promise<void> {
                 },
                 { closed: true, nodes: box(760, 560, 140, 90) }
             ];
-            font.addGlyph(name, 'Base');
-            const glyph = font.findGlyph(name);
-            engine.beginTransaction('Draw the burst glyph', null, {
-                compileChangeSource: 'keyboard-outline',
+            // As a script in the editor does it.
+            engine.beginTransaction('Add the burst glyph', null, {
+                compileChangeSource: 'python',
                 compileEditType: null
             });
             try {
+                font.addGlyph(name, 'Base');
+                const glyph = font.findGlyph(name);
                 glyph.codepoints = [codepoint];
                 glyph.drawings.forEach((drawing: any, station: number) => {
                     drawing.width = 1000;
@@ -199,15 +209,28 @@ async function openGlyph(
         .poll(
             () =>
                 page.evaluate(
-                    () =>
-                        (
-                            window as any
-                        ).glyphCanvas.outlineEditor.getCurrentDrawingDataFromStack()
-                            ?.shapes?.length ?? 0
+                    ([glyphName, stationId]) => {
+                        const w = window as any;
+                        const shapes = (drawing: any) =>
+                            drawing?.shapes?.length ?? null;
+                        const stored = shapes(
+                            w.patchSyncEngine.readStoredDrawing(
+                                glyphName,
+                                stationId
+                            )
+                        );
+                        const shown = shapes(
+                            w.glyphCanvas.outlineEditor.getCurrentDrawingDataFromStack()
+                        );
+                        return shown === stored && stored !== null
+                            ? 'as stored'
+                            : `${shown} shapes, not ${stored}`;
+                    },
+                    [GLYPH, station.id] as const
                 ),
             { timeout: 15000, message: `${name} shows the burst glyph` }
         )
-        .toBeGreaterThan(5);
+        .toBe('as stored');
     await page.evaluate(installStructuralBurst, {
         windowName: name,
         glyphName: GLYPH,
@@ -342,6 +365,8 @@ export async function runStructuralBurst(
             windows().map(({ name, page }) => openGlyph(page, name, station))
         );
         await settle(windows(), 'before the burst');
+        // People edit the glyph once the canvas shows it.
+        await checkCompiled(windows(), station.wght, 'before the burst');
         for (const { name } of windows()) await collect(name);
         for (const round of rounds) {
             const label = `burst: ${round.name}`;
@@ -421,11 +446,25 @@ export async function runStructuralBurst(
             ).toEqual(all.M.drawings);
             await page.close();
         }
-        for (const { name, errors } of windows())
+        for (const { name, errors } of windows()) {
+            const said = errors.slice(errorsBefore.get(errors) ?? 0);
             expect(
-                errors.slice(errorsBefore.get(errors) ?? 0),
+                said.filter(
+                    (error) =>
+                        !error.includes(SUBSET_NOTE) &&
+                        !error.includes(REFUSED_UNDO)
+                ),
                 `burst: ${name} threw nothing`
             ).toEqual([]);
+            expect(
+                said.filter((error) => error.includes(REFUSED_UNDO)).length,
+                `burst: ${name} refused no undo without announcing it`
+            ).toBeLessThanOrEqual(
+                did.filter((line) =>
+                    line.includes(`: ${name} undo: refused, collaborator-edit`)
+                ).length
+            );
+        }
         const written = notes.writes.flatMap(({ structures }) => structures);
         record(
             `burst: ${written.length} structures and ${notes.writes.length} edits written in ${Date.now() - started} ms`
