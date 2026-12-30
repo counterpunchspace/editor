@@ -70,23 +70,26 @@ describe.each([
 ])('while %s', (_who, linkedWindow) => {
     test.each(
         COMMANDS.flatMap((command) =>
-            [true, false].map((canvasWins) => [
-                command.name,
-                canvasWins ? 'the command' : 'the move',
-                command,
-                canvasWins
-            ])
+            [true, false].flatMap((canvasWins) =>
+                MOVES.map((move) => [
+                    move.name,
+                    command.name,
+                    canvasWins ? 'the command' : 'the move',
+                    command,
+                    move,
+                    canvasWins
+                ])
+            )
         )
     )(
-        'moves something: %s; %s wins',
-        async (_name, _wins, command, canvasWins) => {
-            for (const move of MOVES)
-                for (const first of linkedWindow ? [null] : ['canvas', 'peer'])
-                    await editAtOnce(command, move, {
-                        canvasWins,
-                        first,
-                        linkedWindow
-                    });
+        'moves %s: %s; %s wins',
+        async (_moved, _name, _wins, command, move, canvasWins) => {
+            for (const first of linkedWindow ? [null] : ['canvas', 'peer'])
+                await editAtOnce(command, move, {
+                    canvasWins,
+                    first,
+                    linkedWindow
+                });
         }
     );
 });
