@@ -1530,8 +1530,26 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 );
             };
+            /** For Chrome’s Memory panel; FUZZ_HEAP_SNAPSHOT names the file. */
+            const writeHeapSnapshot = async (page: Page, file: string) => {
+                const cdp = await page.context().newCDPSession(page);
+                const out = fs.createWriteStream(file);
+                cdp.on('HeapProfiler.addHeapSnapshotChunk', ({ chunk }) =>
+                    out.write(chunk)
+                );
+                await cdp.send('HeapProfiler.takeHeapSnapshot', {
+                    reportProgress: false
+                });
+                await cdp.detach();
+                await new Promise<void>((resolve) => out.end(resolve));
+            };
             const logAppMemory = async () => {
                 const end = await sampleAppMemory(false);
+                if (process.env.FUZZ_HEAP_SNAPSHOT)
+                    await writeHeapSnapshot(
+                        windows[0].page,
+                        process.env.FUZZ_HEAP_SNAPSHOT
+                    );
                 const base = appMemory.baselineHeapMb ?? end.heapMb;
                 const baseWasm = appMemory.baselineWasmMb ?? end.wasmMb;
                 const growth = end.heapMb - base;

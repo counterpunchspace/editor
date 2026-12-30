@@ -166,6 +166,47 @@ function createEmptyInternedColumns(): Record<
 }
 
 /**
+ * Finds a record by one of its fields, like a Map from the field to the
+ * record’s place, but in an eighth of the memory: every window has its own
+ * tables for the whole catalog. Of records with the same field the last counts.
+ */
+class RecordTable {
+    /** The record’s place plus one; 0 is free. At most half are taken. */
+    private slots: Uint16Array | Uint32Array;
+
+    constructor(count: number) {
+        const size = 2 ** Math.ceil(Math.log2(count * 2 + 2));
+        this.slots =
+            count < 0xffff ? new Uint16Array(size) : new Uint32Array(size);
+    }
+
+    find(hash: number, isIt: (index: number) => boolean): number | undefined {
+        const index = this.slots[this.slotOf(hash, isIt)]! - 1;
+        return index < 0 ? undefined : index;
+    }
+
+    add(hash: number, index: number, isSame: (other: number) => boolean): void {
+        this.slots[this.slotOf(hash, isSame)] = index + 1;
+    }
+
+    /** The slot of the record that `isIt` accepts, or the free one for it. */
+    private slotOf(hash: number, isIt: (index: number) => boolean): number {
+        const last = this.slots.length - 1;
+        let slot = hash & last;
+        while (this.slots[slot] && !isIt(this.slots[slot]! - 1))
+            slot = (slot + 1) & last;
+        return slot;
+    }
+}
+
+function hashOfName(name: string): number {
+    let hash = 0x811c9dc5;
+    for (let at = 0; at < name.length; at += 1)
+        hash = Math.imul(hash ^ name.charCodeAt(at), 0x01000193);
+    return hash ^ (hash >>> 15);
+}
+
+/**
  * Loads the build-time Glyph Data JSON once and keeps a compact columnar
  * JavaScript search index for Add Glyphs and Glyph.glyphData lookups.
  */
@@ -179,8 +220,8 @@ export class GlyphDataIndex {
     private sparseExtrasBlob = '';
     private sparseExtraStarts = new Int32Array(0);
     private sparseExtraLengths = new Uint16Array(0);
-    private byCodepoint = new Map<number, number>();
-    private byName = new Map<string, number>();
+    private byCodepoint = new RecordTable(0);
+    private byName = new RecordTable(0);
     private scriptBySuffix: Map<string, string> | null = null;
     private readyPromise: Promise<void> | null = null;
 
@@ -207,12 +248,18 @@ export class GlyphDataIndex {
         if (!codepoints || codepoints.length !== 1) {
             return undefined;
         }
-        const index = this.byCodepoint.get(codepoints[0]!);
+        const index = this.byCodepoint.find(
+            codepoints[0]!,
+            (i) => this.codepoints[i] === codepoints[0]
+        );
         return index === undefined ? undefined : this.materialize(index);
     }
 
     getGlyphDataForName(name: string): GlyphDataSearchResult | undefined {
-        const index = this.byName.get(name);
+        const index = this.byName.find(
+            hashOfName(name),
+            (i) => this.glyphNames[i] === name
+        );
         return index === undefined ? undefined : this.materialize(index);
     }
 
@@ -424,8 +471,8 @@ export class GlyphDataIndex {
         const sparseExtraStarts = new Int32Array(n);
         const sparseExtraLengths = new Uint16Array(n);
         let sparseExtraCursor = 0;
-        const byCodepoint = new Map<number, number>();
-        const byName = new Map<string, number>();
+        const byCodepoint = new RecordTable(n);
+        const byName = new RecordTable(n);
 
         for (let i = 0; i < n; i++) {
             const record = records[i]!;
@@ -475,8 +522,16 @@ export class GlyphDataIndex {
                 sparseExtraCursor += json.length;
             }
 
-            byCodepoint.set(record.codepoint, i);
-            byName.set(record.glyph_name, i);
+            byCodepoint.add(
+                record.codepoint,
+                i,
+                (other) => codepoints[other] === record.codepoint
+            );
+            byName.add(
+                hashOfName(record.glyph_name),
+                i,
+                (other) => glyphNames[other] === record.glyph_name
+            );
         }
         unicodeNameOffsets[n] = unicodeNameCursor;
 

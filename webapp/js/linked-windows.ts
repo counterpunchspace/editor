@@ -31,6 +31,22 @@ export function reachableMainWindow(): Window | null {
     return null;
 }
 
+/** What else holds this window’s closed linked windows (window-buttons.ts). */
+const closedWindowReleases = new Set<() => void>();
+
+export function onLinkedWindowClosed(release: () => void): void {
+    closedWindowReleases.add(release);
+}
+
+/**
+ * A linked window has closed. A reference to a closed window keeps its whole
+ * JavaScript memory, some 20 MB, so let go of it now and not at the next save.
+ */
+export function letGoOfClosedWindows(): void {
+    closedLinkedWindowsStillSending();
+    for (const release of closedWindowReleases) release();
+}
+
 /** Make a linked window known to the font’s main window. */
 export function rememberLinkedWindow(win: Window): void {
     (reachableMainWindow()?.linkedEditorWindows ?? linkedWindows).add(win);
