@@ -122,6 +122,49 @@ pub fn entry_states(
     })
 }
 
+/// The entries `id` builds on that `before` does not, newest first and with
+/// `id` itself: who wrote a drawing's structure since then, and in what order.
+pub fn entries_since(
+    doc: &Doc,
+    id: EntryId,
+    before: Option<EntryId>,
+) -> Result<Vec<EntryId>, String> {
+    let txn = read(doc)?;
+    let before = before.map(|id| ID::new(id.0, id.1));
+    Ok(txn
+        .store()
+        .map_entries_since(&ID::new(id.0, id.1), before.as_ref())
+        .into_iter()
+        .map(entry_id)
+        .collect())
+}
+
+/// What the writer of `id` had seen of a glyph when they committed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenCommits {
+    /// Per client, the clock of the newest revision they had seen. A commit
+    /// ends with its revision, so whatever is below that clock was seen.
+    pub clocks: Vec<EntryId>,
+    /// Blocks visited, so tests can hold the cost to two visits per block.
+    pub steps: usize,
+}
+
+/// Every commit writes the glyph's revision, after its other changes and over
+/// the revision its author had. `None` when no revision follows `id`.
+///
+/// Of two commits that crossed only one revision is written over, so the
+/// other is missing here until its author commits again.
+pub fn commits_seen_by_writer(doc: &Doc, id: EntryId) -> Result<Option<SeenCommits>, String> {
+    let txn = read(doc)?;
+    let found = txn
+        .store()
+        .map_entry_clocks_seen("sync", "revision", &ID::new(id.0, id.1));
+    Ok(found.map(|(clocks, steps)| SeenCommits {
+        clocks: clocks.into_iter().collect(),
+        steps,
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StructureEntry {
     pub drawing: String,
@@ -691,5 +734,120 @@ mod tests {
             .iter()
             .all(|state| matches!(state, EntryState::Held(0, true, false))));
         assert!(found.steps <= 201, "{} steps", found.steps);
+    }
+
+    /// A commit: a structure if `shape` is given, something else otherwise,
+    /// and the revision. Returns its first clock and the update.
+    fn commit(doc: &Doc, shape: Option<&str>) -> (EntryId, Vec<u8>) {
+        let before = doc.transact().state_vector();
+        let start = (doc.client_id(), before.get(&doc.client_id()));
+        match shape {
+            Some(shape) => drop(write(doc, shape)),
+            None => {
+                let other = doc.get_or_insert_map("other");
+                other.insert(&mut doc.transact_mut(), "x", f64::from(start.1));
+            }
+        }
+        let sync = doc.get_or_insert_map("sync");
+        sync.insert(
+            &mut doc.transact_mut(),
+            "revision",
+            format!("{}:{}", start.0, start.1),
+        );
+        (start, doc.transact().encode_state_as_update_v1(&before))
+    }
+
+    fn had_seen(doc: &Doc, writer: EntryId, commit: EntryId) -> bool {
+        commits_seen_by_writer(doc, writer)
+            .unwrap()
+            .expect("a revision follows")
+            .clocks
+            .iter()
+            .any(|(client, clock)| *client == commit.0 && *clock >= commit.1)
+    }
+
+    #[test]
+    fn a_later_commit_says_nothing_of_what_an_earlier_one_had_seen() {
+        for (ca, cb) in [(1, 2), (2, 1)] {
+            let (a, b, base) = pair(ca, cb);
+            let (_, first) = commit(&b, None);
+            apply(&a, &first);
+            let (split, _) = commit(&a, Some("split"));
+            let split_entry = current(&a);
+            let (moved, update) = commit(&b, None);
+            apply(&a, &update);
+            // The two crossed: b's next revision is the one to build upon.
+            apply(&b, &state(&a));
+            let (_, update) = commit(&b, None);
+            apply(&a, &update);
+            commit(&a, Some("later"));
+            apply(&b, &state(&a));
+            let later = current(&b);
+            assert_eq!(
+                entries_since(&b, later, Some(base)).unwrap(),
+                [later, split_entry]
+            );
+            assert!(entries_since(&b, later, Some(later)).unwrap().is_empty());
+            assert!(!had_seen(&b, split, moved));
+            assert!(had_seen(&b, later, moved));
+        }
+    }
+
+    #[test]
+    fn what_a_third_person_had_seen_is_seen_with_their_commit() {
+        for ids in [[1, 2, 3], [3, 2, 1], [2, 3, 1]] {
+            let (a, b, _) = pair(ids[0], ids[1]);
+            let c = doc(ids[2]);
+            apply(&c, &state(&a));
+            let (moved, update) = commit(&b, None);
+            apply(&c, &update);
+            let (_, update) = commit(&c, None);
+            // Not seen by c, and not by a.
+            let (unseen, _) = commit(&b, None);
+            apply(&a, &state(&c));
+            apply(&a, &update);
+            let (split, _) = commit(&a, Some("split"));
+            apply(&b, &state(&a));
+            assert!(had_seen(&b, split, moved));
+            assert!(!had_seen(&b, split, unseen));
+        }
+    }
+
+    #[test]
+    fn what_was_seen_once_stays_seen_when_a_revision_loses() {
+        // a builds on b's commit, but c's simultaneous revision replaces a's.
+        let (a, b, _) = pair(1, 2);
+        let c = doc(3);
+        apply(&c, &state(&a));
+        let (moved, update) = commit(&b, None);
+        apply(&a, &update);
+        commit(&a, None);
+        commit(&c, None);
+        apply(&a, &state(&c));
+        let (split, _) = commit(&a, Some("split"));
+        apply(&b, &state(&a));
+        assert!(had_seen(&b, split, moved));
+    }
+
+    #[test]
+    fn a_writer_without_a_later_revision_says_nothing() {
+        let (a, _, _) = pair(1, 2);
+        commit(&a, None);
+        write(&a, "a");
+        let mine = current(&a);
+        assert_eq!(commits_seen_by_writer(&a, mine).unwrap(), None);
+    }
+
+    #[test]
+    fn many_commits_take_two_visits_each() {
+        let (a, b, _) = pair(1, 2);
+        for turn in 0..5000 {
+            let (from, to) = if turn % 2 == 0 { (&a, &b) } else { (&b, &a) };
+            let (_, update) = commit(from, None);
+            apply(to, &update);
+        }
+        let (split, _) = commit(&a, Some("split"));
+        let found = commits_seen_by_writer(&a, split).unwrap().unwrap();
+        assert!(found.steps <= 2 * 5001, "{} steps", found.steps);
     }
 }

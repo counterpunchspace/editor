@@ -1013,6 +1013,33 @@ export class RustYrsDoc {
         map: YjsItemId;
         item: YjsItemId;
     }> => P(b().yrs_doc_structure_entries_json(this.handle));
+    /**
+     * The structure entries `item` builds on that `before` does not, newest
+     * first and with `item` itself.
+     */
+    structureEntriesSince = (
+        [c, clk]: YjsItemId,
+        before: YjsItemId
+    ): YjsItemId[] =>
+        P(
+            b().yrs_doc_structure_entries_since_json(
+                this.handle,
+                c,
+                clk,
+                new Float64Array(before)
+            )
+        );
+    /**
+     * What the author of an item had seen of this glyph in that commit: by
+     * client, the clock of the newest revision. Empty when that can’t be told.
+     */
+    commitsSeenByWriter = ([c, clk]: YjsItemId): Map<number, number> =>
+        new Map<number, number>(
+            P(
+                b().yrs_doc_commits_seen_by_writer_json(this.handle, c, clk) ??
+                    '[]'
+            )
+        );
     getStateClock = (c: number): number =>
         b().yrs_doc_get_state_clock(this.handle, c);
     isUpdateNoop = (u: Uint8Array): boolean =>

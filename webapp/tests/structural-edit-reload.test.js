@@ -125,8 +125,7 @@ const ways = [
     ['over a socket', (base, b) => reopenOverSocket(base, glyphState(b))]
 ];
 
-describe.each(ways)('offline edit, reload, reconnect %s', (way, reopen) => {
-    const isOverSocket = way === 'over a socket';
+describe.each(ways)('offline edit, reload, reconnect %s', (_way, reopen) => {
     test('a lost edit is reported with its outline', async () => {
         const [a, b] = openPair(false);
         const base = a.engine.encodeDocumentSet();
@@ -171,8 +170,7 @@ describe.each(ways)('offline edit, reload, reconnect %s', (way, reopen) => {
         global.indexedDB = new IDBFactory();
         use(await open(['M1', 'M2'], 'splitCurve'));
         expect(reports).toHaveLength(2);
-        const { drawings } = combineEdits(reports);
-        expect(!!drawings).toBe(isOverSocket);
+        expect(combineEdits(reports).drawings).toBeNull();
 
         global.indexedDB = new IDBFactory();
         // Whether the other edit reached Bold at the same time is unknown.

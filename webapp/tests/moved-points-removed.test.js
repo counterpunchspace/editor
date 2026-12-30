@@ -5,22 +5,29 @@
  */
 const {
     EDITS,
+    FROM_COLLABORATOR,
     FROM_LINKED,
     GLYPH,
     clone,
     closeWindows,
     commitDrawing,
+    compacted,
     deliver,
     drawingOf,
     edit,
+    glyphState,
+    messageFor,
     openPair,
     openWindow,
     path,
+    receive,
     stored,
     use
 } = require('./helpers/structural-edits');
 const { canonicalDrawing } = require('../js/collab-trace');
 const { MovedPointsWatch } = require('../js/moved-points-watch');
+const { mergeYjsUpdates } = require('../js/rust-yrs');
+const { drawingMap } = require('../js/structural-edit-watch');
 const { lostEditMessage } = require('../js/structural-edit-notices');
 
 let reports;
@@ -176,13 +183,112 @@ describe('what the other person had seen', () => {
         return [a, b];
     };
 
-    test('no notice for a seen move whose commit had crossed another', () => {
+    test('a move whose commit crossed another counts as unseen', () => {
+        // Only one of the two revisions is built upon, so the document can’t
+        // tell. A notice too many does less harm than one too few.
         const [a, b] = cross();
-        const later = Date.now() + 20_000;
-        jest.spyOn(Date, 'now').mockReturnValue(later);
+        edit(a, splitCurve.apply);
+        deliver(a, b);
+        expect(reports).toHaveLength(1);
+    });
+
+    test('until its author’s next commit', () => {
+        const [a, b] = cross();
+        edit(b, EDITS.moveComponent.apply);
+        deliver(b, a);
         edit(a, splitCurve.apply);
         deliver(a, b);
         expect(reports).toEqual([]);
+    });
+
+    /** One apply with everything `a` has sent, as after a held send. */
+    const deliverAtOnce = {
+        'as two updates': (a, b) => {
+            const packets = a.out.splice(0);
+            applyTo(
+                b,
+                packets.map(({ update }) => update),
+                packets
+            );
+        },
+        'as one update': (a, b) => {
+            const packets = a.out.splice(0);
+            const updates = packets.map(({ update }) => update);
+            applyTo(b, mergeYjsUpdates(updates), packets.slice(-1));
+        },
+        'as the room’s compacted state': (a, b) =>
+            applyTo(b, compacted(glyphState(a)), a.out.splice(0).slice(-1))
+    };
+    const applyTo = (win, update, packets) => {
+        use(win);
+        win.engine.applyRemoteUpdate(
+            update,
+            undefined,
+            packets.map((packet) => messageFor(packet, FROM_COLLABORATOR)),
+            GLYPH,
+            FROM_COLLABORATOR
+        );
+    };
+    test.each(
+        Object.keys(deliverAtOnce).flatMap((way) =>
+            ['moveOtherPoint', 'insertNode'].flatMap((next) =>
+                [true, false].map((splitWins) => [way, next, splitWins])
+            )
+        )
+    )(
+        'a later commit proves nothing about an earlier split: %s, %s (the split wins: %s)',
+        (way, next, splitWins) => {
+            const [a, b] = openPair(splitWins);
+            edit(a, splitCurve.apply);
+            edit(b, dragHandle);
+            deliver(b, a);
+            edit(a, EDITS[next].apply);
+            deliverAtOnce[way](a, b);
+            expect(reports).toHaveLength(1);
+        }
+    );
+
+    test('nor the other way round: only the split counts', () => {
+        const [a, b] = openPair(false);
+        edit(a, insertNode.apply);
+        edit(b, dragHandle);
+        deliver(b, a);
+        edit(a, splitCurve.apply);
+        deliverAtOnce['as two updates'](a, b);
+        expect(reports).toEqual([]);
+    });
+
+    describe('with a third person', () => {
+        const openThree = () => {
+            const [a, b] = openPair(false);
+            const state = a.engine.encodeDocumentSet();
+            return [a, b, openWindow('C', state, 950)];
+        };
+
+        test('a notice for a split made offline, whoever else crossed', () => {
+            const [a, b, c] = openThree();
+            edit(a, splitCurve.apply);
+            edit(c, EDITS.moveAnchor.apply);
+            edit(b, dragHandle);
+            deliver(c, b);
+            const later = Date.now() + 3600_000;
+            jest.spyOn(Date, 'now').mockReturnValue(later);
+            deliver(a, b);
+            expect(reports).toHaveLength(1);
+        });
+
+        test('none when the move came with that person’s edit', () => {
+            const [a, b, c] = openThree();
+            edit(b, dragHandle);
+            const fromB = b.out.splice(0);
+            receive(c, fromB);
+            edit(c, EDITS.moveAnchor.apply);
+            const fromC = c.out.splice(0);
+            receive(a, [...fromB, ...fromC]);
+            edit(a, splitCurve.apply);
+            receive(b, [...fromC, ...a.out.splice(0)]);
+            expect(reports).toEqual([]);
+        });
     });
 
     test('a notice when the split follows the crossing at once', () => {
@@ -237,31 +343,68 @@ describe('what the other person had seen', () => {
     });
 });
 
-test('finding them doesn’t depend on how much was edited', () => {
+test('finding them takes a few steps for each point, however much was edited', () => {
     const [, b] = openPair(true);
     const watch = new MovedPointsWatch();
     for (let turn = 0; turn < 256; turn += 1) {
         edit(b, (d) => (path(d, 'q').nodes[0].x = 1000 + turn));
         watch.note(GLYPH, b.out.at(-1).update, {}, true);
     }
+    let compared = 0;
+    for (const commit of watch._commits.get(GLYPH)) {
+        const { end } = commit;
+        Object.defineProperty(commit, 'end', {
+            get: () => ((compared += 1), end)
+        });
+    }
     const nodes = Array.from({ length: 1000 }, (_, index) => `n${index}`);
     const structure = JSON.stringify({ shapes: [{ n: nodes }] });
-    let reads = 0;
+    const client = b.engine._docForId(GLYPH).clientID;
     const positions = {
-        _map: { get: () => ((reads += 1), { id: { client: 7, clock: 1 } }) }
+        // An item of this window that none of the commits wrote.
+        _map: { get: () => ({ id: { client, clock: 1e9 } }) }
     };
-    const drawings = Array.from({ length: 20 }, (_, index) => [
-        `d${index}`,
-        {
-            get: (key) => (key === 'geometryTopology' ? structure : positions)
-        }
-    ]);
-    const start = performance.now();
-    for (let turn = 0; turn < 10; turn += 1)
-        expect(watch.find(GLYPH, () => drawings)).toEqual([]);
-    expect(reads).toBe(200_000);
-    // 256 comparisons for each point took some 170 ms a turn.
-    expect((performance.now() - start) / 10).toBeLessThan(60);
+    const drawing = {
+        get: (key) => (key === 'geometryTopology' ? structure : positions)
+    };
+    expect(watch.find(GLYPH, () => [['d', drawing]])).toEqual([]);
+    expect(compared).toBeGreaterThan(0);
+    expect(compared).toBeLessThanOrEqual(1000 * 9);
+});
+
+test('the newest moves are kept, in whichever window they were made', () => {
+    const main = openWindow('main', null, 900);
+    const state = main.engine.encodeDocumentSet();
+    const linked = openWindow('linked', state, 150);
+    const watch = new MovedPointsWatch();
+    const note = (win) =>
+        watch.note(GLYPH, win.out.at(-1).update, { windowId: win.name }, true);
+    for (let turn = 0; turn < 300; turn += 1) {
+        edit(main, (d) => (path(d, 'q').nodes[0].x = 1000 + turn));
+        note(main);
+    }
+    // Its clock is far behind the other window’s.
+    edit(linked, dragHandle);
+    note(linked);
+    const doc = linked.engine._docForId(GLYPH);
+    const found = watch.find(GLYPH, () => [['M1', drawingMap(doc, 'M1')]]);
+    expect(found).toHaveLength(1);
+    expect(found[0].points.map(({ id }) => id)).toEqual(['p2']);
+});
+
+test('a linked window’s edits say nothing about what others had seen', () => {
+    const main = openWindow('main', null, 100);
+    const state = main.engine.encodeDocumentSet();
+    const linked = openWindow('linked', state, 950);
+    const other = openWindow('other', state, 900);
+    edit(linked, EDITS.moveAnchor.apply);
+    edit(main, dragHandle);
+    deliver(linked, main, FROM_LINKED);
+    const later = Date.now() + 3600_000;
+    jest.spyOn(Date, 'now').mockReturnValue(later);
+    edit(other, splitCurve.apply);
+    deliver(other, main);
+    expect(reports).toHaveLength(1);
 });
 
 test('one notice when a structural edit of the drawing is lost too', () => {

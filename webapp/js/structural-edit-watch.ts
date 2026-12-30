@@ -21,6 +21,8 @@ import { Logger } from './logger';
 import {
     MovedPointsWatch,
     pointIds,
+    pointIdsIn,
+    type MapWithItems,
     type MovedPoints
 } from './moved-points-watch';
 import type * as Y from './rust-yrs';
@@ -31,6 +33,7 @@ import {
     type YjsItemId,
     type YjsItemRange
 } from './rust-yrs';
+import { isRecord } from './type-guards';
 
 const console = new Logger('StructuralEditWatch');
 
@@ -43,6 +46,12 @@ const MAX_STRUCTURE_CHARACTERS = 4 * 1024 * 1024;
 export const MAX_WATCHED_EDITS = 32768;
 /** Lost edits remembered, so a replayed log row is not reported again. */
 const MAX_SETTLED_EDITS = 4096;
+
+/**
+ * Points remembered with own edits, for “Combine”; of the oldest edits they
+ * are dropped first, which then can’t be combined if they changed a shape.
+ */
+const MAX_AUTHOR_POINTS = 50_000;
 
 /** The structure an unsent edit was written over, kept with its log row. */
 export type StructuralBase = { item: YjsItemId; structure: string };
@@ -84,7 +93,11 @@ export type LostStructuralEdit = {
     commitIds: string[];
     /** What both edits were made from, and this one; null if not known. */
     structures: { base: string; ours: string } | null;
-    /** What the drawing held just before it was lost, if known. */
+    /**
+     * What the drawing held just before it was lost, of the shapes that the
+     * edit changed or removed. A point that somebody else had moved after the
+     * edit is left out: its author hadn’t seen that. Null if not known.
+     */
     geometry: StoredGeometry | null;
     /** The glyph’s structure entries when the edit was made, if known. */
     seen: SeenEntries | null;
@@ -95,6 +108,8 @@ export type StoredGeometry = {
     positions: Record<string, unknown>;
     data: Record<string, unknown>;
 };
+
+type StructureShape = Record<string, unknown> & { id: string; n?: string[] };
 
 /** Entries by drawing. */
 type SeenEntries = Readonly<Record<string, YjsItemId>>;
@@ -120,6 +135,11 @@ type WatchedEdit = {
     /** Set once the entry was seen in the document. */
     drawing?: DrawingRef;
     seen?: SeenEntries;
+    /**
+     * The shapes it changed or removed, as its author saw them. Only of an
+     * edit made in this window.
+     */
+    geometry?: StoredGeometry;
     /** Read from the unsent-edit log. */
     restored?: boolean;
     /** Restored, and not in the document yet. */
@@ -147,12 +167,18 @@ export type RemoteStructureApply = {
      * the edits the drawing was then built on.
      */
     outlines: Map<string, Record<string, unknown>[]>;
-    /** By entry too: what those drawings held. */
+    /** By entry too; see `LostStructuralEdit.geometry`. */
     geometry: Map<string, StoredGeometry>;
     /** Entries of the write with a structure that twins had replaced. */
     restoring: RestoringEntry[];
     /** What this user moved lately, with the outline it gave. */
-    moved: Array<MovedPoints & { outline: Record<string, unknown>[] | null }>;
+    moved: Array<
+        MovedPoints & {
+            outline: Record<string, unknown>[] | null;
+            /** The drawing’s structure entry before the remote write. */
+            before: YjsItemId;
+        }
+    >;
 };
 
 type BeforeRemote = Pick<RemoteStructureApply, 'outlines' | 'geometry'>;
@@ -309,6 +335,39 @@ export function readGeometry(
     };
 }
 
+export const readShapes = (structure: string): StructureShape[] =>
+    (JSON.parse(structure) as { shapes: StructureShape[] }).shapes;
+
+/** As text, with the keys in one order. */
+export function textOf(value: unknown): string {
+    return JSON.stringify(value, (_key, entry: unknown) =>
+        isRecord(entry)
+            ? Object.fromEntries(
+                  Object.entries(entry).sort(([one], [other]) =>
+                      one < other ? -1 : 1
+                  )
+              )
+            : entry
+    );
+}
+
+const sizeOf = ({ positions, data }: StoredGeometry): number =>
+    Object.keys(positions).length + Object.keys(data).length;
+
+/** The shapes of `base` that `ours` changed or removed, with their points. */
+export function touchedShapes(
+    base: string,
+    ours: string
+): Array<{ id: string; points: string[] }> {
+    const left = new Map(readShapes(ours).map((shape) => [shape.id, shape]));
+    return readShapes(base).flatMap((shape) => {
+        const mine = left.get(shape.id);
+        if (textOf(mine) === textOf(shape)) return [];
+        const points = new Set([...(shape.n ?? []), ...(mine?.n ?? [])]);
+        return [{ id: shape.id, points: [...points] }];
+    });
+}
+
 /**
  * The outline `structure` describes, with the positions and shape data the
  * document holds: a structural edit adds to those and never removes any.
@@ -377,6 +436,9 @@ export class StructuralEditWatch {
     private _editCount = 0;
     private _settled = new Set<string>();
     private _movedPoints = new MovedPointsWatch();
+    /** Edits with `geometry`, oldest first. */
+    private _withGeometry: WatchedEdit[] = [];
+    private _authorPoints = 0;
 
     constructor(
         private _host: {
@@ -438,7 +500,6 @@ export class StructuralEditWatch {
         if (!doc && !this._edits.has(documentId)) return null;
         return this._guard('before', documentId, null, () => {
             const found = parts.map(structuresIn);
-            this._movedPoints.noteRemote(documentId);
             const before = this._beforeRemote(documentId, doc, found);
             const moved =
                 doc && found.some(({ written }) => written.length)
@@ -690,7 +751,7 @@ export class StructuralEditWatch {
                     edits,
                     ({ drawing }) => drawing?.drawing === entry.drawing
                 );
-            edits.push({
+            const edit: WatchedEdit = {
                 author,
                 item,
                 base,
@@ -706,10 +767,94 @@ export class StructuralEditWatch {
                     restored: true,
                     waiting: true
                 })
-            });
+            };
+            edits.push(edit);
+            if (entry) this._noteGeometry(documentId, doc!, edit, structure);
         }
         this._setEdits(documentId, edits);
         this._dropOldestEdits();
+    }
+
+    /**
+     * Keep how the author saw what they changed. Later is too late: somebody
+     * else’s move may come in before the edit that replaces this one.
+     */
+    private _noteGeometry(
+        documentId: string,
+        doc: Y.Doc,
+        edit: WatchedEdit,
+        structure: string
+    ): void {
+        const base = this._history.get(documentId, edit.base);
+        if (base === undefined) return;
+        const touched = touchedShapes(base, structure);
+        const held =
+            touched.length && readGeometry(doc, edit.drawing!.drawing!);
+        if (!held) return;
+        const { positions, data } = held;
+        const pick = (
+            from: Record<string, unknown>,
+            ids: readonly string[]
+        ): Record<string, unknown> =>
+            Object.fromEntries(ids.map((id) => [id, from[id]]));
+        edit.geometry = {
+            positions: pick(
+                positions,
+                touched.flatMap(({ points }) => points)
+            ),
+            data: pick(
+                data,
+                touched.map(({ id }) => id)
+            )
+        };
+        this._withGeometry.push(edit);
+        this._authorPoints += sizeOf(edit.geometry);
+        while (this._authorPoints > MAX_AUTHOR_POINTS) {
+            const oldest = this._withGeometry.shift()!;
+            this._authorPoints -= sizeOf(oldest.geometry!);
+            delete oldest.geometry;
+        }
+    }
+
+    /**
+     * What a drawing holds now of the shapes that `edits` changed or removed,
+     * without what somebody else has moved since. The user’s own later moves
+     * count as seen.
+     */
+    private _asAuthorSaw(
+        documentId: string,
+        doc: Y.Doc,
+        drawingId: string,
+        edits: readonly WatchedEdit[]
+    ): StoredGeometry | null {
+        // Of several edits of a shape, the last one’s author saw it last.
+        const known: StoredGeometry = { positions: {}, data: {} };
+        for (const { drawing, geometry } of edits) {
+            if (drawing?.drawing !== drawingId || !geometry) continue;
+            Object.assign(known.positions, geometry.positions);
+            Object.assign(known.data, geometry.data);
+        }
+        if (!sizeOf(known)) return null;
+        const held = readGeometry(doc, drawingId);
+        if (!held) return null;
+        const items = drawingMap(doc, drawingId)!.get('nodePositionsById') as
+            MapWithItems | undefined;
+        const isOwn = (id: string): boolean => {
+            const item = items?._map.get(id)?.id;
+            return (
+                !!item &&
+                this._movedPoints.wrote(documentId, [item.client, item.clock])
+            );
+        };
+        const isSame = (key: keyof StoredGeometry, id: string): boolean =>
+            textOf(held[key][id]) === textOf(known[key][id]);
+        const seen: StoredGeometry = { positions: {}, data: {} };
+        for (const id of Object.keys(known.positions))
+            if (isSame('positions', id) || isOwn(id))
+                seen.positions[id] = held.positions[id];
+        for (const id of Object.keys(known.data))
+            if (isSame('data', id)) seen.data[id] = held.data[id];
+        return seen;
     }
 
     private _beforeRemote(
@@ -783,7 +928,7 @@ export class StructuralEditWatch {
             if (!geometryOf.has(drawing.drawing))
                 geometryOf.set(
                     drawing.drawing,
-                    readGeometry(doc!, drawing.drawing)
+                    this._asAuthorSaw(documentId, doc!, drawing.drawing, edits)
                 );
             const held = geometryOf.get(drawing.drawing);
             if (held) geometry.set(itemKey(edit.item), held);
@@ -944,19 +1089,50 @@ export class StructuralEditWatch {
         documentId: string,
         doc: Y.Doc
     ): RemoteStructureApply['moved'] {
+        const items = new Map<string, YjsItemId>();
         const drawings = () =>
-            doc
-                .structureEntries()
-                .map(
-                    ({ drawing }) =>
-                        [drawing, drawingMap(doc, drawing)!] as const
-                );
-        const found = this._movedPoints.find(documentId, drawings);
-        this._movedPoints.noteCrossed(doc, found);
-        return found.map((moved) => ({
+            doc.structureEntries().map(({ drawing, item }) => {
+                items.set(drawing, item);
+                return [drawing, drawingMap(doc, drawing)!] as const;
+            });
+        return this._movedPoints.find(documentId, drawings).map((moved) => ({
             ...moved,
-            outline: this._outline(documentId, doc, moved.drawingId)
+            outline: this._outline(documentId, doc, moved.drawingId),
+            before: items.get(moved.drawingId)!
         }));
+    }
+
+    /**
+     * Whether a move was seen by whoever removed its point. `written` are the
+     * drawing’s structures since it last had the point, newest first.
+     */
+    private _seenByRemover(
+        documentId: string,
+        doc: Y.Doc,
+        written: readonly YjsItemId[]
+    ): (moved: MovedPoints['points'][0]) => boolean {
+        const pointsOf = written.map((item) => {
+            const structure = this._history.get(documentId, item);
+            return structure === undefined
+                ? null
+                : new Set(pointIdsIn(structure));
+        });
+        const seenBy = new Map<YjsItemId, Map<number, number>>();
+        return ({ id, item: [client, clock] }) => {
+            // Gone since the oldest structure without it; one that isn’t
+            // known may have removed it.
+            const had = pointsOf.findIndex((points) => points?.has(id));
+            const remover = written[(had < 0 ? written.length : had) - 1];
+            // In another window of this user, it is no news to them.
+            if (!remover || this._isOwn(documentId, remover)) return true;
+            let seen = seenBy.get(remover);
+            if (!seen) {
+                seen = doc.commitsSeenByWriter(remover);
+                seenBy.set(remover, seen);
+            }
+            // A commit’s revision comes after its moves.
+            return (seen.get(client) ?? -1) > clock;
+        };
     }
 
     /** Tell of points this user moved that a remote write removed. */
@@ -967,28 +1143,20 @@ export class StructuralEditWatch {
         told: readonly LostStructuralEdit[]
     ): void {
         const entries = moved.length ? doc.structureEntries() : [];
-        for (const { drawingId, points, outline } of moved) {
+        for (const { drawingId, points, outline, before } of moved) {
             const entry = entries.find(({ drawing }) => drawing === drawingId);
             // The notice of a lost structural edit has the moved points too.
             const isTold = told.some((edit) => edit.drawingId === drawingId);
-            if (!entry || isTold || this._isOwn(documentId, entry.item))
-                continue;
+            if (!entry || isTold) continue;
             const left = new Set(pointIds(drawingMap(doc, drawingId)!));
-            const seen = new Map<MovedPoints['points'][0]['commit'], boolean>();
-            const removed = points.filter(({ id, commit }) => {
-                if (left.has(id)) return false;
-                if (!seen.has(commit))
-                    seen.set(
-                        commit,
-                        this._movedPoints.wasSeen(
-                            documentId,
-                            doc,
-                            commit,
-                            entry.item
-                        )
-                    );
-                return !seen.get(commit);
-            });
+            const gone = points.filter(({ id }) => !left.has(id));
+            if (!gone.length) continue;
+            const wasSeen = this._seenByRemover(
+                documentId,
+                doc,
+                doc.structureEntriesSince(entry.item, before)
+            );
+            const removed = gone.filter((point) => !wasSeen(point));
             if (!removed.length) continue;
             const { item } = removed[0];
             const { author } = removed[removed.length - 1].commit;

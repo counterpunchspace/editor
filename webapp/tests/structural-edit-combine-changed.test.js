@@ -109,6 +109,22 @@ describe('a contour the lost edit changed is moved', () => {
         expect(offer(a)).toBeNull();
     });
 
+    test.each([
+        ['insertNode', insertNode.apply],
+        ['deleteContour', deleteContour.apply]
+    ])('after the edit and before the winning one, %s', (_name, mine) => {
+        const [a, b] = openPair(false);
+        inStations(a, mine);
+        inStations(b, shift('q', 100));
+        // The author of the lost edit hadn’t seen this when making it.
+        receive(a, b.out.splice(0));
+        expect(reports).toEqual([]);
+        inStations(b, smooth.apply);
+        exchange(a, b);
+        expect(reports).toHaveLength(2);
+        expect(offer(a)).toBeNull();
+    });
+
     test('in one station only', () => {
         const [a, b] = lose(insertNode.apply, smooth.apply);
         inStations(b, (d) => (path(d, 'q').nodes[1].y = -30), ['M2']);
@@ -124,6 +140,43 @@ describe('a contour the lost edit changed is moved', () => {
         deliver(b, a);
         expect(offer(a)).toBeNull();
     });
+});
+
+describe('its author may go on moving it', () => {
+    test('before the edit is lost', () => {
+        const [a, b] = openPair(false);
+        inStations(a, insertNode.apply);
+        inStations(a, shift('q', 10));
+        inStations(b, smooth.apply);
+        exchange(a, b);
+        combine(a);
+        expect(insertNode.present(stored(a))).toBe(false);
+        expect(stored(a).shapes[1].nodes.map(({ x }) => x)).toEqual([
+            410, 460, 470, 460, 410
+        ]);
+    });
+
+    test('also from where somebody else had put it', () => {
+        const [a, b] = openPair(false);
+        inStations(a, insertNode.apply);
+        inStations(b, shift('q', 100));
+        receive(a, b.out.splice(0));
+        inStations(a, shift('q', 10));
+        inStations(b, smooth.apply);
+        exchange(a, b);
+        expect(reports).toHaveLength(2);
+        expect(offer(a)).not.toBeNull();
+    });
+});
+
+test('an earlier move of another contour doesn’t matter', () => {
+    const [a, b] = openPair(false);
+    inStations(a, insertNode.apply);
+    inStations(b, shift('p', 100));
+    receive(a, b.out.splice(0));
+    inStations(b, smooth.apply);
+    exchange(a, b);
+    expect(offer(a)).not.toBeNull();
 });
 
 test('other contours may move', () => {
@@ -224,6 +277,19 @@ test('in a linked window, too, only what its user saw', () => {
     inStations(other, shift('q', 100));
     receive(linked, other.out.splice(0));
     expect(offer(linked)).toBeNull();
+});
+
+test('main doesn’t know what the user of a closed linked window saw', () => {
+    const main = openWindow('main', null, 100);
+    const state = main.engine.encodeDocumentSet();
+    const linked = openWindow('linked', state, 150);
+    const other = openWindow('other', state, 900);
+    inStations(linked, insertNode.apply);
+    deliver(linked, main, FROM_LINKED);
+    inStations(other, smooth.apply);
+    deliver(other, main);
+    expect(reports).toHaveLength(2);
+    expect(offer(main)).toBeNull();
 });
 
 test('two edits made offline meet when both are online', () => {

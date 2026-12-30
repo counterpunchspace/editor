@@ -22,6 +22,9 @@ import { combineStructures } from './rust-yrs';
 import {
     drawingMap,
     readGeometry,
+    readShapes,
+    textOf,
+    touchedShapes,
     type LostStructuralEdit,
     type StoredGeometry
 } from './structural-edit-watch';
@@ -45,24 +48,6 @@ export type CombinedEdits = {
 
 const NOT_COMBINED: CombinedEdits = { drawings: null, apart: [] };
 
-type Shape = Record<string, unknown> & { id: string; n?: string[] };
-
-const readShapes = (structure: string): Shape[] =>
-    (JSON.parse(structure) as { shapes: Shape[] }).shapes;
-
-/** As text, with the keys in one order. */
-function textOf(value: unknown): string {
-    return JSON.stringify(value, (_key, entry: unknown) =>
-        isRecord(entry)
-            ? Object.fromEntries(
-                  Object.entries(entry).sort(([one], [other]) =>
-                      one < other ? -1 : 1
-                  )
-              )
-            : entry
-    );
-}
-
 /** A shape apart from its ids. */
 const contentOf = ({ id: _id, nodes, ...rest }: Record<string, unknown>) =>
     textOf({
@@ -79,32 +64,30 @@ const hasFixedPlace = ({ format_specific: extra }: Record<string, unknown>) =>
         Number(extra[GLYPHS_COMPONENT_ALIGNMENT_KEY]) === 1);
 
 /**
- * Whether the shapes that the lost edit changed or removed hold what they
- * held when it was lost. Their points may have moved since, or in the very
- * edit that replaced it; the lost edit would then bend or delete what its
- * author never saw. A sidebearing is an offset of the drawing and moves
- * nothing here.
+ * Whether the shapes that the lost edit changed or removed hold what its
+ * author saw. Somebody may have moved their points after the edit was made:
+ * before it was lost, in the very edit that replaced it, or since. The lost
+ * edit would then bend or delete what its author never saw. A sidebearing is
+ * an offset of the drawing and moves nothing here.
  */
-function isAsLost(
+function isAsSeen(
     { structures, geometry }: LostStructuralEdit,
     now: StoredGeometry
 ): boolean {
     if (!structures) return false;
-    const [base, ours] = [structures.base, structures.ours].map(readShapes);
-    const left = new Map(ours.map((shape) => [shape.id, shape]));
-    return base.every((shape) => {
-        const mine = left.get(shape.id);
-        if (textOf(mine) === textOf(shape)) return true;
-        // Not known, as after a reload.
-        if (!geometry) return false;
-        const points = [...(shape.n ?? []), ...(mine?.n ?? [])];
-        const isSame = (key: keyof StoredGeometry, id: string): boolean =>
-            textOf(geometry[key][id]) === textOf(now[key][id]);
-        return (
-            isSame('data', shape.id) &&
-            points.every((id) => isSame('positions', id))
-        );
-    });
+    return touchedShapes(structures.base, structures.ours).every(
+        ({ id: shape, points }) => {
+            // Not known, as after a reload.
+            if (!geometry) return false;
+            const isSame = (key: keyof StoredGeometry, id: string): boolean =>
+                id in geometry[key] &&
+                textOf(geometry[key][id]) === textOf(now[key][id]);
+            return (
+                isSame('data', shape) &&
+                points.every((id) => isSame('positions', id))
+            );
+        }
+    );
 }
 
 /** Whether the glyph can have the component: it exists, and makes no loop. */
@@ -154,7 +137,7 @@ function canPutBack(
 ): boolean {
     const edit = lost.find((candidate) => candidate.drawingId === drawingId);
     const now = readGeometry(doc, drawingId);
-    if (!edit?.structures || !now || !isAsLost(edit, now)) return false;
+    if (!edit?.structures || !now || !isAsSeen(edit, now)) return false;
     const inBase = new Set(
         readShapes(edit.structures.base).map(({ id }) => id)
     );

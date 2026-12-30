@@ -6445,6 +6445,46 @@ pub fn yrs_doc_structure_entries_json(handle: u32) -> Result<String, JsValue> {
     })
 }
 
+/// The structure entries `(client, clock)` builds on that the one in `before`
+/// (`client, clock`, or empty) does not, newest first and with itself.
+#[wasm_bindgen]
+pub fn yrs_doc_structure_entries_since_json(
+    handle: u32,
+    client: f64,
+    clock: u32,
+    before: &[f64],
+) -> Result<String, JsValue> {
+    let before = match before {
+        [client, clock] => Some((*client as u64, *clock as u32)),
+        _ => None,
+    };
+    with_yrs_doc(handle, |doc| {
+        let entries = counterpunch_core::structure_history::entries_since(
+            doc,
+            (client as u64, clock),
+            before,
+        )
+        .map_err(err_to_js)?;
+        serde_json::to_string(&entries).map_err(err_to_js)
+    })
+}
+
+/// Per client the newest revision clock of a glyph that the writer of
+/// `(client, clock)` had seen in that commit, or `None` when it has none.
+#[wasm_bindgen]
+pub fn yrs_doc_commits_seen_by_writer_json(
+    handle: u32,
+    client: f64,
+    clock: u32,
+) -> Result<Option<String>, JsValue> {
+    with_yrs_doc(handle, |doc| {
+        counterpunch_core::structure_history::commits_seen_by_writer(doc, (client as u64, clock))
+            .map_err(err_to_js)?
+            .map(|seen| serde_json::to_string(&seen.clocks).map_err(err_to_js))
+            .transpose()
+    })
+}
+
 /// The drawing structures and deletions an update carries.
 #[wasm_bindgen]
 pub fn yjs_structures_in_update_json(update: &[u8]) -> Result<String, JsValue> {
