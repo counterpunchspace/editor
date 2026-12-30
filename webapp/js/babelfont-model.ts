@@ -8738,14 +8738,9 @@ export class Drawing extends ArrayElementBase {
                 );
             }
             this.ensureMaterializedBackgroundDrawing();
-            const { id: _id, ...storedShape } = shape as unknown as Record<
-                string,
-                unknown
-            >;
             return this._insertShapeRecordAt(
                 this.data.shapes?.length ?? 0,
-                shape,
-                storedShape
+                shape
             );
         });
     }
@@ -8959,11 +8954,27 @@ export class Drawing extends ArrayElementBase {
             (name) => font?._componentNamesOf(name) ?? []
         );
     }
-    private _insertShapeRecordAt(
-        index: number,
-        shape: Babelfont.Shape,
-        recordedValue: unknown
-    ): Shape {
+    /**
+     * The room stores a shape and its nodes under the ids they have here, and
+     * redo brings those back. A copy of a shape in this drawing is a new one.
+     */
+    private _withOwnIds(shape: Babelfont.Shape): Babelfont.Shape {
+        const isCopy = Boolean(
+            shape.id &&
+            (this.data.shapes as Babelfont.Shape[] | undefined)?.some(
+                ({ id }) => id === shape.id
+            )
+        );
+        const own = <T extends { id?: string }>(item: T): T => ({
+            ...item,
+            id: (!isCopy && item.id) || generateStableId()
+        });
+        return 'nodes' in shape && Array.isArray(shape.nodes)
+            ? { ...own(shape), nodes: shape.nodes.map(own) }
+            : own(shape);
+    }
+    private _insertShapeRecordAt(index: number, shape: Babelfont.Shape): Shape {
+        const added = this._withOwnIds(shape);
         const hadShapes = Array.isArray(this.data.shapes);
         if (!this.data.shapes) this.data.shapes = [];
         const boundedIndex = Math.max(
@@ -8971,12 +8982,12 @@ export class Drawing extends ArrayElementBase {
             Math.min(index, this.data.shapes.length)
         );
         assertModelMutationAllowed();
-        this.data.shapes.splice(boundedIndex, 0, shape);
+        this.data.shapes.splice(boundedIndex, 0, added);
         this._shapeWrappers = null;
         try {
             recordAddAndMarkDirty(
                 [...this.getPath(), 'shapes', boundedIndex],
-                recordedValue,
+                added,
                 this
             );
         } catch (error) {
@@ -8995,7 +9006,7 @@ export class Drawing extends ArrayElementBase {
         if ('reference' in shape) this._assertNoComponentCycle(shape.reference);
         return this.withFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
-            return this._insertShapeRecordAt(index, shape, shape);
+            return this._insertShapeRecordAt(index, shape);
         });
     }
     /**
@@ -9281,6 +9292,7 @@ export class Drawing extends ArrayElementBase {
                 targetShapeIndex
             );
             const connectedShape: Babelfont.Shape = {
+                id: sourcePathData.id || generateStableId(),
                 nodes: connectedNodes.nodes,
                 closed: false
             };

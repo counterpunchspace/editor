@@ -554,8 +554,6 @@ async function play(seed) {
         expect(strip(mine)).toEqual(strip(expected));
         expect(others()).toEqual(theirs.others);
         expect(c.theirs('n')).toEqual(c.mine('n'));
-        // Without a change of its own, undo takes the collaborator’s.
-        if (isDeepStrictEqual(strip(expected), strip(theirs.drawing))) return;
         await c.engine.undo();
         expect(strip(c.mine('n'))).toEqual(strip(theirs.drawing));
         expect(others()).toEqual(theirs.others);

@@ -3085,9 +3085,16 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
                 glyphNames: new Set(['A'])
             });
             expect(bridge.endTransaction).not.toHaveBeenCalled();
-            expect(
-                editor.syncCurrentExactDrawingDataFromModel
-            ).toHaveBeenCalledTimes(1);
+            // Before the commit, which writes the canvas copy, and after it
+            // was refused.
+            const synced =
+                editor.syncCurrentExactDrawingDataFromModel.mock
+                    .invocationCallOrder;
+            const [committed] =
+                editor.commitStructuralOutlineChange.mock.invocationCallOrder;
+            expect(synced).toHaveLength(2);
+            expect(synced[0]).toBeLessThan(committed);
+            expect(synced[1]).toBeGreaterThan(committed);
             expect(editor.performHitDetection).toHaveBeenCalledWith(null);
             expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
             expect(
@@ -3222,9 +3229,14 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             expect(bridge.abortTransaction).not.toHaveBeenCalled();
             expect(bridge.endTransaction).not.toHaveBeenCalled();
             expect(reportRefusedEditSpy).not.toHaveBeenCalled();
-            expect(
-                editor.syncCurrentExactDrawingDataFromModel
-            ).not.toHaveBeenCalled();
+            // Only before the commit: recovery is the outer transaction’s.
+            const synced =
+                editor.syncCurrentExactDrawingDataFromModel.mock
+                    .invocationCallOrder;
+            const [committed] =
+                editor.commitStructuralOutlineChange.mock.invocationCallOrder;
+            expect(synced).toHaveLength(1);
+            expect(synced[0]).toBeLessThan(committed);
         } finally {
             reportRefusedEditSpy.mockRestore();
         }

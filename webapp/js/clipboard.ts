@@ -693,7 +693,11 @@ export function applyReplaceSelectedPaths(
     for (let i = 0; i < selectedPaths.length; i++) {
         const target = selectedPaths[i];
         const source = alignedSources[i];
-        target.nodes = toBabelfontNodes(source.nodes, activeDrawingOffsetX);
+        // The path stays; only its points move.
+        const ids = target.nodes.map(({ id }) => id);
+        target.nodes = toBabelfontNodes(source.nodes, activeDrawingOffsetX).map(
+            (node, index) => (ids[index] ? { ...node, id: ids[index] } : node)
+        );
         if (typeof source.closed === 'boolean') {
             target.closed = source.closed;
         }

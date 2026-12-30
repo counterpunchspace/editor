@@ -1117,6 +1117,8 @@ export type PendingAltDuplicateDrag = {
     duplicated: boolean;
     totalDeltaX: number;
     totalDeltaY: number;
+    /** Drawings linked before the copy made this one differ from them. */
+    linkedDrawingIds: string[];
 };
 
 export type PointDragModifierState =
@@ -11019,12 +11021,25 @@ export class OutlineEditor {
             queue.push(shape);
             interpolatedComponentsByReference.set(shape.reference, queue);
         }
+        const exactIds = new Set(exactShapes.map(({ id }) => id));
         return exactShapes.map((exactShape) => {
             if (!('reference' in exactShape)) return exactShape;
             const componentQueue =
                 interpolatedComponentsByReference.get(exactShape.reference) ||
                 [];
-            const interpolatedShape = componentQueue.shift();
+            // The one with its id. An interpolated result has no ids: there
+            // the order decides.
+            const sameId = componentQueue.findIndex(
+                ({ id }) => id && id === exactShape.id
+            );
+            const match =
+                sameId >= 0
+                    ? sameId
+                    : componentQueue.findIndex(
+                          ({ id }) => !id || !exactIds.has(id)
+                      );
+            const [interpolatedShape] =
+                match >= 0 ? componentQueue.splice(match, 1) : [];
             const mergedDrawingData =
                 this.mergeSelectedDrawingComponentDrawingData(
                     exactShape.layerData,
@@ -11322,6 +11337,8 @@ export class OutlineEditor {
                           (shape) => {
                               if (!shape || typeof shape !== 'object')
                                   return shape;
+                              // A commit writes the shape back under its id.
+                              const identity = shape.id ? { id: shape.id } : {};
                               if ('nodes' in shape) {
                                   if (!Array.isArray(shape.nodes)) {
                                       throw new TypeError(
@@ -11329,6 +11346,7 @@ export class OutlineEditor {
                                       );
                                   }
                                   const serializedPath: Record<string, any> = {
+                                      ...identity,
                                       nodes: this.cloneDrawingData(shape.nodes)
                                   };
                                   if (shape.closed !== undefined)
@@ -11357,6 +11375,7 @@ export class OutlineEditor {
                                       string,
                                       any
                                   > = {
+                                      ...identity,
                                       reference: shape.reference
                                   };
                                   if (
@@ -15897,7 +15916,10 @@ export class OutlineEditor {
             sourceShapeIndices: [...sourceIndices].sort((a, b) => a - b),
             duplicated: false,
             totalDeltaX: 0,
-            totalDeltaY: 0
+            totalDeltaY: 0,
+            linkedDrawingIds: (
+                this.getActiveDrawingContext()?.linkedDrawings ?? []
+            ).flatMap(({ id }) => (id ? [id] : []))
         };
     }
     /**
@@ -15984,12 +16006,15 @@ export class OutlineEditor {
     private _propagateAltDuplicateToLinkedDrawings(
         sourceShapeIndices: number[],
         deltaX: number,
-        deltaY: number
+        deltaY: number,
+        linkedDrawingIds: string[]
     ): void {
-        const ctx = this.getActiveDrawingContext();
-        if (!ctx || !ctx.linkedDrawings.length) return;
+        const glyph = this.getActiveDrawingContext()?.glyph;
+        if (!glyph) return;
         withSuppressedModelRecording(() => {
-            for (const linkedDrawing of ctx.linkedDrawings) {
+            for (const drawingId of linkedDrawingIds) {
+                const linkedDrawing = glyph.findDrawingById(drawingId);
+                if (!linkedDrawing) continue;
                 for (const sourceIndex of sourceShapeIndices) {
                     const sourceShape = linkedDrawing.shapes?.[sourceIndex];
                     if (!sourceShape) continue;
@@ -17656,7 +17681,8 @@ export class OutlineEditor {
                             this._propagateAltDuplicateToLinkedDrawings(
                                 altDuplicateDrag.sourceShapeIndices,
                                 altDuplicateDrag.totalDeltaX,
-                                altDuplicateDrag.totalDeltaY
+                                altDuplicateDrag.totalDeltaY,
+                                altDuplicateDrag.linkedDrawingIds
                             );
                             this.commitStructuralOutlineChange(
                                 'Duplicate selection',
@@ -23348,12 +23374,13 @@ export class OutlineEditor {
                         result = options.mutate(ctx, activePath, pathIndex);
                     });
                     if (!result) return;
+                    // The commit writes the canvas copy.
                     if (options.syncContourBeforeCommit) {
                         this.syncCurrentContourDataFromModel(
                             pathIndex,
                             options.contourIndex
                         );
-                    }
+                    } else this.syncCurrentExactDrawingDataFromModel();
                     const bboxCenterAnchorScreen = options.recomputeKeyedMetrics
                         ? this.getBoundingBoxCenterScreenPosition()
                         : null;
@@ -23546,6 +23573,8 @@ export class OutlineEditor {
                     runConnectLoop();
                     if (!result) return;
                     connected = true;
+                    // The commit writes the canvas copy.
+                    this.syncCurrentExactDrawingDataFromModel();
                     const completedConnection = result as {
                         shapeIndex: number;
                         boundaryNodeIndex: number;
@@ -23837,17 +23866,6 @@ export class OutlineEditor {
             if (othersInStep && this._canvasLoadedFor && isFullDrawingSnapshot)
                 this.noteCanvasFetched(exactNormalized);
         };
-        if (currentDrawingData.id !== currentDrawingModel.id) {
-            // A virtual background receives a persisted sibling ID when its
-            // first path is added. Its old canvas snapshot belongs to the
-            // virtual ID, so replace it rather than merging across identities.
-            this.replaceCanvasCopy(rawDrawingData, null, {
-                authoritativeModelSnapshot: isFullDrawingSnapshot
-            });
-            restoreRetainedVerticalMetrics();
-            noteSynced();
-            return;
-        }
         // Only automatic alignment gives the canvas transforms the model
         // does not have.
         const preferExactComponentTransforms =
@@ -23855,6 +23873,24 @@ export class OutlineEditor {
             this.shouldPreferExactSelectedDrawingComponentTransforms(
                 currentDrawingModel
             );
+        if (currentDrawingData.id !== currentDrawingModel.id) {
+            // A virtual background receives a persisted sibling ID when its
+            // first path is added. Its old canvas snapshot belongs to the
+            // virtual ID, so replace it rather than merging across identities.
+            this.replaceCanvasCopy(
+                preferExactComponentTransforms
+                    ? {
+                          ...rawDrawingData,
+                          __preferExactComponentTransforms: true
+                      }
+                    : rawDrawingData,
+                null,
+                { authoritativeModelSnapshot: isFullDrawingSnapshot }
+            );
+            restoreRetainedVerticalMetrics();
+            noteSynced();
+            return;
+        }
         if (exactNormalized.shapes && currentDrawingData.shapes?.length) {
             exactNormalized.shapes = this.mergeSelectedDrawingShapes(
                 exactNormalized.shapes,

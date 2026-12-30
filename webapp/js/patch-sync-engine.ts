@@ -87,6 +87,7 @@ import {
     mergeDrawingDeltaIntoYMap,
     settleYDrawingFromRustDoc
 } from './change-bridge-ydoc';
+import { geometryIdsMoved, settleGeometryIds } from './drawing-geometry-ids';
 import {
     assertDrawingGeometryComplete,
     DrawingGeometryIntegrityError,
@@ -12632,7 +12633,9 @@ export class PatchSyncEngine {
                 ])
             );
         };
-        return this._prepareStorageValue(normalizeShapes(value));
+        // A source file has no ids, or random ones: the caller matches its
+        // shapes with the stored ones.
+        return this._prepareStorageValue(normalizeShapes(value), true);
     }
     // ── Transactions ─────────────────────────────────────────────
     /**
@@ -13669,11 +13672,11 @@ export class PatchSyncEngine {
             }
             return operations;
         }
-        // Paths have no persisted IDs, so numeric child paths cannot safely
-        // replay a contour insertion, deletion, or structural replacement.
-        // Keep coordinate-only node edits granular. Unkeyed arrays also have
-        // no stable member identity, so a cardinality change replays as one
-        // array value.
+        // Numeric child paths cannot safely replay a contour insertion,
+        // deletion or reordering, so those replace the outline; it keeps the
+        // ids of what still exists. Coordinate-only node edits stay
+        // granular. Unkeyed arrays have no stable member identity, so a
+        // cardinality change replays as one array value.
         if (
             Array.isArray(previousValue) &&
             Array.isArray(nextValue) &&
@@ -13733,6 +13736,7 @@ export class PatchSyncEngine {
         nextShapes: unknown[]
     ): boolean {
         if (previousShapes.length !== nextShapes.length) return true;
+        if (geometryIdsMoved(previousShapes, nextShapes)) return true;
         const shapeSignature = (shape: unknown): string => {
             if (!isPlainRecord(shape)) return typeof shape;
             const record = shape;
@@ -14262,6 +14266,16 @@ export class PatchSyncEngine {
             const storageGlyphJson = this._prepareStorageValue(
                 glyphJson
             ) as Record<string, unknown>;
+            const storedDrawings = this._indexSnapshotDrawingsById(
+                yGlyphJson.layers
+            );
+            for (const [id, drawing] of this._indexSnapshotDrawingsById(
+                storageGlyphJson.layers
+            ))
+                settleGeometryIds(
+                    drawing.shapes,
+                    storedDrawings.get(id)?.shapes
+                );
             if (this._isDeepEqual(yGlyphJson, storageGlyphJson)) continue;
             const previousGlyphJson = previousGlyphSnapshots?.[glyphName]
                 ? cloneHistoryValue(previousGlyphSnapshots[glyphName])
@@ -23108,6 +23122,12 @@ export class PatchSyncEngine {
             string,
             unknown
         >;
+        settleGeometryIds(
+            prepared.shapes,
+            isPlainRecord(existingDrawingJson)
+                ? existingDrawingJson.shapes
+                : null
+        );
         if (
             existingDrawingMap instanceof Y.Map &&
             !Object.prototype.hasOwnProperty.call(prepared, 'shapes')
@@ -23122,15 +23142,18 @@ export class PatchSyncEngine {
             existingDrawingJson
         ) as Record<string, unknown>;
     }
-    private _prepareStorageValue(value: unknown): unknown {
-        const stripEditorIds = (
+    private _prepareStorageValue(
+        value: unknown,
+        dropGeometryIds = false
+    ): unknown {
+        const prepare = (
             candidate: unknown,
             isShapeEntry = false,
             isNodeEntry = false
         ): unknown => {
             if (Array.isArray(candidate)) {
                 return candidate.map((item) =>
-                    stripEditorIds(item, isShapeEntry, isNodeEntry)
+                    prepare(item, isShapeEntry, isNodeEntry)
                 );
             }
             if (!candidate || typeof candidate !== 'object') return candidate;
@@ -23142,7 +23165,7 @@ export class PatchSyncEngine {
                 (Object.prototype.hasOwnProperty.call(record, 'nodes') ||
                     Object.prototype.hasOwnProperty.call(record, 'reference'));
             const storageRecord =
-                isPathOrComponent || isNodeEntry
+                dropGeometryIds && (isPathOrComponent || isNodeEntry)
                     ? (() => {
                           const { id: _id, ...withoutId } = record;
                           return withoutId;
@@ -23158,11 +23181,11 @@ export class PatchSyncEngine {
             return Object.fromEntries(
                 Object.entries(comparableRecord).map(([key, item]) => [
                     key,
-                    stripEditorIds(item, key === 'shapes', key === 'nodes')
+                    prepare(item, key === 'shapes', key === 'nodes')
                 ])
             );
         };
-        return stripEditorIds(value);
+        return prepare(value);
     }
     private _noteCollaboratorTouches(
         paths: string[],

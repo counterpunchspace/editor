@@ -117,10 +117,12 @@ describe('PM-1: Alt-duplicate shape & node ID stripping and ensureShapeIds dedup
 
         const editor = Object.create(OutlineEditor.prototype);
         editor.getActiveDrawingContext = () => ({
-            linkedDrawings: [linkedDrawing]
+            glyph: {
+                findDrawingById: (id) => (id === 'M2' ? linkedDrawing : null)
+            }
         });
 
-        editor._propagateAltDuplicateToLinkedDrawings([0], 25, -10);
+        editor._propagateAltDuplicateToLinkedDrawings([0], 25, -10, ['M2']);
         expect(addedInputs).toHaveLength(1);
         expect(addedInputs[0].id).toBeUndefined();
         expect(addedInputs[0].nodes[0].id).toBeUndefined();

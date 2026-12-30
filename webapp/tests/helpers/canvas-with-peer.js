@@ -9,6 +9,7 @@ const { Font } = require('../../js/babelfont-model');
 const { PatchSyncEngine } = require('../../js/patch-sync-engine');
 const fontManager = require('../../js/font-manager').default;
 const bridgeInit = require('../../js/change-bridge-init');
+const { joinWindows } = require('./linked-window-pair');
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const transform = (x = 0, y = 0) => ({
@@ -45,26 +46,40 @@ const glyph = (name, codepoint, drawing) => ({
         }
     ]
 });
-const fontJson = (glyphs) => ({
+const fontJson = (glyphs, stations) => ({
     upm: 1000,
     version: [1, 0],
     axes: [],
     instances: [],
-    masters: [
-        {
-            id: 'M1',
-            name: { dflt: 'Regular' },
-            location: {},
-            guides: [],
-            metrics: {},
-            kerning: {}
-        }
-    ],
+    masters: stations.map((id) => ({
+        id,
+        name: { dflt: id },
+        location: {},
+        guides: [],
+        metrics: {},
+        kerning: {}
+    })),
     glyphs,
     features: { classes: {}, prefixes: {}, features: [] }
 });
 
-function openCanvasWithPeer(glyphs) {
+/**
+ * `clientIds` sets the Yjs client ids of the canvas’s and the peer’s document
+ * of one glyph: of two simultaneous writes the higher one wins. With
+ * `linkedWindow` the canvas is in a linked window and the peer is the same
+ * person’s main window: WindowSync carries the edits. `state` is a document
+ * set to open instead of writing one, `font` a whole font instead of `glyphs`.
+ */
+function openCanvasWithPeer(
+    glyphs,
+    {
+        stations = ['M1'],
+        clientIds = null,
+        state = null,
+        font = fontJson(glyphs, stations),
+        linkedWindow = false
+    } = {}
+) {
     const saved = {};
     for (const key of [
         'currentFontModel',
@@ -75,25 +90,54 @@ function openCanvasWithPeer(glyphs) {
     ])
         saved[key] = window[key];
     const engine = new PatchSyncEngine('win-canvas');
-    engine.initFromJson(fontJson(glyphs));
+    if (state) {
+        engine.setFontJson(clone(font));
+        engine.applyDocumentSetState(state);
+    } else engine.initFromJson(clone(font));
     const peer = new PatchSyncEngine('peer-canvas');
-    peer.setFontJson(fontJson(glyphs));
+    peer.setFontJson(clone(font));
     peer.applyDocumentSetState(engine.encodeDocumentSet());
-    // Item ids are per window; the transport prefixes them with the sender.
+    if (clientIds) {
+        const documentId = `glyph:${glyphs[0].id}`;
+        engine._docForId(documentId).clientID = clientIds.canvas;
+        peer._docForId(documentId).clientID = clientIds.peer;
+    }
+    // Packets wait here while the two are apart.
+    let held = null;
+    const post = (sender, deliver) => {
+        if (held) held.push({ sender, deliver });
+        else deliver();
+    };
+    // WindowSync sends and takes in tasks of their own.
+    const settled = () =>
+        linkedWindow
+            ? new Promise((resolve) => setTimeout(resolve, 0))
+            : undefined;
+    // As the cloud adapter does: the other person’s edit is not this
+    // window’s to undo. Item ids are per window; the transport prefixes them
+    // with the sender.
     const relay = (from, to, sender) =>
-        from.onLocalUpdate((update, message, entries, documentId) =>
-            to.applyRemoteUpdate(
-                update,
-                entries?.map((entry) => ({
-                    ...entry,
-                    historyItemId: `${sender}:${entry.historyItemId}`
-                })),
-                undefined,
-                documentId
-            )
-        );
-    relay(engine, peer, 'canvas');
-    relay(peer, engine, 'peer');
+        from.onLocalUpdate((update, message, entries, documentId) => {
+            const packet = update.slice();
+            const deliver = () =>
+                to.applyRemoteUpdate(
+                    packet,
+                    entries?.map((entry) => ({
+                        ...entry,
+                        historyItemId: `${sender}:${entry.historyItemId}`
+                    })),
+                    undefined,
+                    documentId,
+                    { captureInUndo: false, fromCollaborator: true }
+                );
+            post(sender, deliver);
+        });
+    let leave = () => {};
+    if (linkedWindow) leave = joinWindows(peer, engine, post);
+    else {
+        relay(engine, peer, 'canvas');
+        relay(peer, engine, 'peer');
+    }
     const babelfontData = engine.getDocView();
     const fontModel = Font.fromData(babelfontData);
     const opened = {
@@ -171,6 +215,27 @@ function openCanvasWithPeer(glyphs) {
             refreshRuns = true;
         },
         refreshed: () => lastRefresh,
+        /** Neither hears of the other’s edits until `meet()`. */
+        part() {
+            held = [];
+        },
+        /** `first`: whose edits arrive first, “canvas” or “peer”. */
+        async meet(first = null) {
+            await settled();
+            const packets = held;
+            held = null;
+            const mine = ({ sender }) =>
+                (sender === 'canvas' || sender === 'linked') ===
+                (first === 'canvas');
+            const inOrder = first
+                ? [
+                      ...packets.filter(mine),
+                      ...packets.filter((packet) => !mine(packet))
+                  ]
+                : packets;
+            for (const { deliver } of inOrder) deliver();
+            await settled();
+        },
         /** The collaborator changes a drawing; it reaches this model only. */
         collaborator(name, change, drawingId = 'M1') {
             const drawingJson = clone(drawingIn(peer, name, drawingId));
@@ -238,6 +303,7 @@ function openCanvasWithPeer(glyphs) {
         close() {
             editor.keyboardPreviewEditFunnel.reset();
             canvas.destroy();
+            leave();
             engine.destroy();
             peer.destroy();
             jest.restoreAllMocks();

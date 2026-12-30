@@ -288,10 +288,15 @@ describe('Mega-Round 20 sync, live-drag & cascade regression tests', () => {
         expect(prepared).not.toBe(input);
         expect(prepared.shapes).not.toBe(input.shapes);
         expect(prepared.shapes[0]).not.toBe(input.shapes[0]);
-        expect(prepared.shapes[0].id).toBeUndefined();
+        expect(prepared.shapes[0].id).toBe('s1');
         expect(prepared.shapes[0].nodes).not.toBe(input.shapes[0].nodes);
         expect(prepared.shapes[0].nodes[0]).not.toBe(input.shapes[0].nodes[0]);
-        expect(prepared.shapes[0].nodes[0].id).toBeUndefined();
+        expect(prepared.shapes[0].nodes[0].id).toBe('n1');
+        // Ids go only where the caller finds the stored ones itself.
+        const withoutIds = engine._prepareStorageValue(input, true);
+        expect(withoutIds.shapes[0].id).toBeUndefined();
+        expect(withoutIds.shapes[0].nodes[0].id).toBeUndefined();
+        expect(input.shapes[0].id).toBe('s1');
 
         // Verify _patchDrawingFromYDocInner still patches cleanly via the
         // indexed lookup + isIncomingFresh path.
