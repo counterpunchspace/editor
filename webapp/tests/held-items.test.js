@@ -14,6 +14,8 @@ const {
     use
 } = require('./helpers/structural-edits');
 const { startScript } = require('./helpers/python-script');
+const { itemMoves, noteItemMoves } = require('../js/held-items');
+const { getRustDocHandle } = require('../js/rust-doc-store');
 
 afterEach(() => {
     closeWindows();
@@ -231,4 +233,23 @@ test('nothing changes for what is held when no item moves', () => {
         expect(font.glyphs[0]).toBe(first);
     });
     script.end();
+});
+
+test('the steps to follow don’t pile up', () => {
+    const [a] = openPair(true);
+    use(a);
+    const [, old, used] = path(drawing(a.model), 'p').nodes;
+    const handle = getRustDocHandle(a.engine.getDocView());
+    const { id } = used;
+    for (let i = 0; i < 15000; i += 1) {
+        noteItemMoves(handle, {
+            places: new Map(),
+            glyphs: new Map(),
+            stationIds: []
+        });
+        if (i % 2000 === 0) expect(used.id).toBe(id);
+    }
+    expect(itemMoves.stepsByDoc.get(handle).length).toBeLessThanOrEqual(10000);
+    expect(used.id).toBe(id);
+    expect(() => old.id).toThrow('Get it from the font again.');
 });

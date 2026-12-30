@@ -1104,6 +1104,8 @@ type HistoryState = {
     itemsById: Map<string, MutableHistoryStackItem>;
     activeByScope: Map<string, string[]>;
     undoneByScope: Map<string, string[]>;
+    /** What `takeTransactionBack` took out of the items. */
+    takenBack: Set<string>;
 };
 
 function makeEmptyHistoryState(): HistoryState {
@@ -1111,7 +1113,8 @@ function makeEmptyHistoryState(): HistoryState {
         orderedItemIds: [],
         itemsById: new Map<string, MutableHistoryStackItem>(),
         activeByScope: new Map<string, string[]>(),
-        undoneByScope: new Map<string, string[]>()
+        undoneByScope: new Map<string, string[]>(),
+        takenBack: new Set<string>()
     };
 }
 
@@ -1287,35 +1290,44 @@ export const filterHistoryItem = (
     withHistoryEntries(item, (entry) => (keeps(entry) ? [entry] : []));
 
 /**
- * An undo that names a transaction is of an edit that was cancelled or
- * failed after a part of it was committed. It takes those entries out of the
- * item for good: they can’t be redone, and what else the item holds stays.
+ * An undo that names a transaction of the item is of an edit that was
+ * cancelled or failed after a part of it was committed. It takes those
+ * entries out of the item for good: they can’t be redone, and what else the
+ * item holds stays. Returns false for any other undo.
  */
-const takesTransactionBack = (entry: ChangeLogEntry): boolean =>
-    entry.historyAction === 'undo' && entry.transactionId !== null;
-
 function takeTransactionBack(
-    item: MutableHistoryStackItem,
-    { transactionId, windowId }: ChangeLogEntry,
+    item: MutableHistoryStackItem | undefined,
+    {
+        historyAction,
+        targetHistoryItemId,
+        transactionId,
+        windowId
+    }: ChangeLogEntry,
     state: HistoryState
-): void {
+): boolean {
+    if (historyAction !== 'undo' || transactionId === null) return false;
+    const key = `${targetHistoryItemId} ${windowId} ${transactionId}`;
+    // Each entry of the same undo comes here.
+    if (state.takenBack.has(key)) return true;
+    if (!item) return false;
     const { entries, entrySeqs } = withHistoryEntries(item, (entry) =>
         entry.transactionId === transactionId && entry.windowId === windowId
             ? []
             : [entry]
     );
-    // Each entry of the same undo comes here.
-    if (entries.length === item.entries.length) return;
+    if (entries.length === item.entries.length) return false;
+    state.takenBack.add(key);
     const place = state.orderedItemIds.indexOf(item.id);
     state.orderedItemIds.splice(place, 1);
     state.itemsById.delete(item.id);
     for (const scopeKey of item.scopeKeys)
         for (const stacks of [state.activeByScope, state.undoneByScope])
             removeFromStack(getStack(stacks, scopeKey), item.id);
-    if (!entries.length) return;
+    if (!entries.length) return true;
     for (const [index, entry] of entries.entries())
         processHistoryEntry(entry, state, entrySeqs[index]);
     state.orderedItemIds.splice(place, 0, state.orderedItemIds.pop()!);
+    return true;
 }
 
 function processHistoryEntry(
@@ -1525,10 +1537,7 @@ function processHistoryEntry(
     }
 
     const item = itemsById.get(targetItemId);
-    if (takesTransactionBack(entry)) {
-        if (item) takeTransactionBack(item, entry, state);
-        return;
-    }
+    if (takeTransactionBack(item, entry, state)) return;
     if (item) {
         const itemScopeKeys =
             item.scopeKeys.size > 0 ? [...item.scopeKeys] : [glyphScopeKey];

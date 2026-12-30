@@ -2,7 +2,12 @@
  * Finds out where the items of the font’s lists went when the documents
  * changed the model while a script waited (see `held-items.ts`).
  */
-import { listKey, noteItemMoves, type ItemPlaces } from './held-items';
+import {
+    listKey,
+    noteItemMoves,
+    type GlyphStep,
+    type ItemPlaces
+} from './held-items';
 import {
     clearRustDocProxies,
     closeRustDoc,
@@ -24,6 +29,12 @@ const text = (value: unknown): string =>
 
 class Places {
     readonly found = new Map<string, ItemPlaces>();
+    readonly glyphs = new Map<string, GlyphStep>();
+    stationIds: string[] = [];
+
+    get hasOtherNames(): boolean {
+        return [...this.glyphs].some(([was, { name }]) => was !== name);
+    }
 
     /** Compares one list; returns the pairs of items that are the same. */
     compare(
@@ -129,37 +140,49 @@ function itemName({ name, tag, id }: Item): string {
     return text(first) || text(tag) || text(id);
 }
 
+type PlacedGlyph = { place: number; glyph: Item };
+
+/** Finds a glyph by its stored id; by name if one of the two has none. */
+function glyphFinder(
+    among: PlacedGlyph[]
+): (was: PlacedGlyph) => PlacedGlyph | undefined {
+    const byId = new Map(among.map((is) => [text(is.glyph.id), is]));
+    const byName = new Map(among.map((is) => [text(is.glyph.name), is]));
+    return ({ glyph: { id, name } }) => {
+        const named = byName.get(text(name));
+        return (
+            (text(id) && byId.get(text(id))) ||
+            (text(id) && text(named?.glyph.id) ? undefined : named)
+        );
+    };
+}
+
 function placesBetween(before: number, after: number): Places {
     const places = new Places();
     const changed = readChangedGlyphs(before, after) ?? [];
-    const removed = new Map<string, Item>();
-    for (const { beforeIndex, afterIndex } of changed)
-        if (beforeIndex !== null && afterIndex === null) {
-            const glyph = readJson(before, ['glyphs', beforeIndex]);
-            if (isRecord(glyph) && text(glyph.id))
-                removed.set(text(glyph.id), { ...glyph, place: beforeIndex });
+    const read = (handle: number, place: number | null): PlacedGlyph[] => {
+        const glyph = place !== null && readJson(handle, ['glyphs', place]);
+        return place !== null && isRecord(glyph) ? [{ place, glyph }] : [];
+    };
+    const findNow = glyphFinder(
+        changed.flatMap(({ afterIndex }) => read(after, afterIndex))
+    );
+    for (const { beforeIndex } of changed)
+        for (const was of read(before, beforeIndex)) {
+            const is = findNow(was);
+            places.glyphs.set(text(was.glyph.name), {
+                name: is ? text(is.glyph.name) : null,
+                place: was.place,
+                drawingIds: items(was.glyph.layers).map(({ id }) => text(id))
+            });
+            if (is) places.compareGlyph(was.place, was.glyph, is.glyph);
         }
-    /** The new names of glyphs that were renamed. */
-    const renamed = new Map<string, string>();
-    for (const { name, beforeIndex, afterIndex } of changed) {
-        if (afterIndex === null) continue;
-        const id =
-            beforeIndex === null &&
-            readJson(after, ['glyphs', afterIndex, 'id']);
-        const was =
-            beforeIndex === null
-                ? removed.get(text(id))
-                : readJson(before, ['glyphs', beforeIndex]);
-        if (!isRecord(was)) continue;
-        if (beforeIndex === null) renamed.set(text(was.name), name);
-        const is = readJson(after, ['glyphs', afterIndex]);
-        if (isRecord(is))
-            places.compareGlyph(beforeIndex ?? Number(was.place), was, is);
-    }
     if (
-        getRustDocTopologyRevision(before) !== getRustDocTopologyRevision(after)
+        getRustDocTopologyRevision(before) !==
+            getRustDocTopologyRevision(after) ||
+        places.hasOtherNames
     ) {
-        const names = [before, after].map((handle) =>
+        const [names, namesNow] = [before, after].map((handle) =>
             items(
                 (
                     JSON.parse(
@@ -168,13 +191,14 @@ function placesBetween(before: number, after: number): Places {
                 ).map((name) => ({ name }))
             )
         );
+        const nameNow = (name: string): string => {
+            const glyph = places.glyphs.get(name);
+            return glyph ? (glyph.name ?? '') : name;
+        };
         places.compare(
             ['glyphs'],
-            names[0].map(({ name }) => ({
-                name,
-                now: renamed.get(text(name)) ?? name
-            })),
-            names[1].map(({ name }) => ({ name, now: name })),
+            names.map(({ name }) => ({ name, now: nameNow(text(name)) })),
+            namesNow.map(({ name }) => ({ name, now: name })),
             ({ name }) => `The glyph “${text(name)}”`,
             ({ now }) => text(now)
         );
@@ -185,14 +209,16 @@ function placesBetween(before: number, after: number): Places {
             ['instances', 'instance'],
             ['axes', 'axis']
         ]) {
+            const was = fontItems(before, list);
             const pairs = places.compare(
                 [list],
-                fontItems(before, list),
+                was,
                 fontItems(after, list),
                 (item) => `The ${kind} “${itemName(item)}”`,
                 ({ id, tag }) => text(id) || text(tag)
             );
             if (list !== 'masters') continue;
+            places.stationIds = was.map(({ id }) => text(id));
             for (const [item, place] of pairs) {
                 const now = places.found.get(list)?.[place] ?? place;
                 places.compare(
@@ -215,9 +241,13 @@ export function watchItemMoves(handle: number): () => void {
     const before = copyRustDoc(handle);
     return () => {
         try {
-            const { found } = placesBetween(before, handle);
-            if (!found.size) return;
-            noteItemMoves(handle, found);
+            const places = placesBetween(before, handle);
+            if (!places.found.size && !places.hasOtherNames) return;
+            noteItemMoves(handle, {
+                places: places.found,
+                glyphs: places.glyphs,
+                stationIds: places.stationIds
+            });
             // Views made from here on are of the places as they are now.
             clearRustDocProxies(handle);
         } finally {

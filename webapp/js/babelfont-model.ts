@@ -105,7 +105,7 @@ import {
     type RustSkillKerningGroupHint,
     type RustStationKerningPatch
 } from './rust-doc-store';
-import { followPath, itemMoves } from './held-items';
+import { followNamedItem, followPath, itemMoves } from './held-items';
 import type { Babelfont } from './babelfont';
 import type { RustBatchMetadata, RustBatchResult } from './font-manager';
 import {
@@ -3174,6 +3174,8 @@ abstract class ArrayElementBase<
     protected _parent: TData[];
     private _place: number;
     private _placeEpoch = itemMoves.epoch;
+    /** Where the list was at `_placeEpoch`, once it was looked up. */
+    private _listPath: (string | number)[] | null = null;
     private readonly _bornEpoch = itemMoves.epoch;
     constructor(
         parent: TData[],
@@ -3191,7 +3193,9 @@ abstract class ArrayElementBase<
     }
     protected _placeAt(index: number): void {
         this._place = index;
+        if (this._placeEpoch === itemMoves.epoch) return;
         this._placeEpoch = itemMoves.epoch;
+        this._listPath = null;
     }
     private _followItem(): void {
         const handle = getRustDocHandle(this._parent);
@@ -3200,18 +3204,16 @@ abstract class ArrayElementBase<
             this._placeEpoch = itemMoves.epoch;
             return;
         }
-        const list = followPath(
-            handle,
-            birth.path,
-            birth.epoch,
-            this._placeEpoch
-        );
+        const list =
+            this._listPath ??
+            followPath(handle, birth.path, birth.epoch, this._placeEpoch);
         const path = followPath(
             handle,
             [...list, this._place],
             this._placeEpoch
         );
         this._placeAt(Number(path[path.length - 1]));
+        this._listPath = path.slice(0, -1);
     }
     /**
      * Get current data (handles index changes)
@@ -12512,6 +12514,23 @@ export class Font extends ModelBase {
      */
     get docHandle(): number {
         return this._docHandle;
+    }
+    /** For the Python model, whose objects follow their items as ours do. */
+    get _itemMoves(): typeof itemMoves {
+        return itemMoves;
+    }
+    _followItem(
+        glyphName: string | null,
+        ownerId: string | null,
+        path: string,
+        epoch: number
+    ): string {
+        const item = {
+            glyphName,
+            ownerId,
+            path: JSON.parse(path) as (string | number)[]
+        };
+        return JSON.stringify(followNamedItem(this._docHandle, item, epoch));
     }
     _noteGlyphDrawingWrappersHydrated(glyph: Glyph): void {
         this._hydratedDrawingWrapperGlyphs.delete(glyph);
