@@ -10,10 +10,14 @@
  */
 const { IDBFactory } = require('fake-indexeddb');
 const {
+    FROM_COLLABORATOR,
+    FROM_LINKED,
+    FROM_MAIN,
     GLYPH,
     closeWindows,
     compacted,
     drawingOf,
+    messageFor,
     openWindow,
     receive,
     stored,
@@ -25,8 +29,6 @@ const Y = require('../js/rust-yrs');
 const SEEDS = Number(process.env.STRUCTURAL_FUZZ_SEEDS ?? 40);
 const FIRST = Number(process.env.STRUCTURAL_FUZZ_FIRST ?? 1);
 const STEPS = 45;
-const OWN = { fromLinkedWindow: true };
-const THEIRS = { captureInUndo: false, fromCollaborator: true };
 
 // jsdom has none. The copies must be of this realm, as in a browser.
 global.structuredClone ??= (value) =>
@@ -84,6 +86,7 @@ class Sequence {
         this.sent = [];
         this.windowCount = 0;
         this.deletions = 0;
+        this.refused = 0;
         const author = openWindow('main-0', null, this.clientId());
         this.room = new Map(
             author.engine.encodeDocumentSet().map(({ documentId, bytes }) => {
@@ -169,14 +172,14 @@ class Sequence {
     collect(user) {
         const own = this.take(user, user.win);
         user.pending.push(...own);
-        user.toLinked?.push(...own.map((packet) => [packet, undefined]));
+        user.toLinked?.push(...own.map((packet) => [packet, FROM_MAIN]));
     }
 
     /** Main applies its linked window’s edits and sends them on. */
     relay(user) {
         if (!user.linked) return;
         const packets = this.take(user, user.linked);
-        this.apply(user.win, packets, OWN);
+        this.apply(user.win, packets, FROM_LINKED);
         this.collect(user);
         user.pending.push(...packets);
     }
@@ -205,7 +208,7 @@ class Sequence {
         win.engine.applyRemoteUpdate(
             packets.map(({ update }) => update),
             undefined,
-            packets.map(({ message }) => JSON.parse(JSON.stringify(message))),
+            packets.map((packet) => messageFor(packet, options)),
             GLYPH,
             options
         );
@@ -220,8 +223,10 @@ class Sequence {
             (packet) => !packets.includes(packet)
         );
         this.collect(user);
-        this.apply(user.win, theirs, THEIRS, this.random() < 0.5);
-        user.toLinked?.push(...theirs.map((packet) => [packet, THEIRS]));
+        this.apply(user.win, theirs, FROM_COLLABORATOR, this.random() < 0.5);
+        user.toLinked?.push(
+            ...theirs.map((packet) => [packet, FROM_COLLABORATOR])
+        );
         this.collect(user);
     }
 
@@ -341,20 +346,25 @@ class Sequence {
         return `${name} ${station}`;
     }
 
-    /** Undo or redo; null when there was nothing to do, or it was refused. */
+    /**
+     * Undo or redo; null when there was nothing to do, or it was refused.
+     * Refused, it changed nothing, and nobody is sent anything.
+     */
     replay(win, action, station) {
         use(win);
-        try {
-            return win.engine[action]('A', station);
-        } catch (error) {
-            // Known fault of undo, not of the watch: main’s history has a
-            // linked window’s node moves by position in the shape list, and a
-            // structure that window hadn’t seen has other shapes there. Undo
-            // stops at the first node that isn’t there.
-            if (error.name !== 'MissingDrawingError') throw error;
-            expect(win.problems[win.problems.length - 1]).toMatch(/^failed:/);
-            return null;
+        const held = () => JSON.stringify(win.engine.captureYDocFontJson());
+        const before = held();
+        const [sent, told] = [win.out.length, win.problems.length];
+        const done = win.engine[action]('A', station);
+        if (!done) {
+            expect(held()).toBe(before);
+            expect(win.out).toHaveLength(sent);
         }
+        for (const problem of win.problems.slice(told)) {
+            expect(problem).toBe('blocked:collaborator-edit');
+            this.refused += 1;
+        }
+        return done;
     }
 
     /** What the canvas does: the whole drawing with the edit in it. */
@@ -412,15 +422,11 @@ class Sequence {
                 };
             },
             insertNode: (_drawing, paths) =>
-                onPath(straight(paths), (nodes, index, x, y) =>
+                onPath(paths, (nodes, index, x, y) =>
                     nodes.splice(index, 0, line(x, y))
                 ),
             removeNode: (_drawing, paths) =>
-                onPath(
-                    straight(paths),
-                    (nodes, index) => nodes.splice(index, 1),
-                    3
-                ),
+                onPath(paths, (nodes, index) => nodes.splice(index, 1), 3),
             smooth: (_drawing, paths) =>
                 onPath(paths, (nodes, index) => {
                     nodes[index].smooth = !nodes[index].smooth;
@@ -512,10 +518,6 @@ class Sequence {
             const [x, y] = [number(900), number(900)];
             return () => change(path, index, x, y);
         };
-        const straight = (paths) =>
-            paths.filter((path) =>
-                path.nodes.every(({ nodetype }) => nodetype !== 'OffCurve')
-            );
         return {
             moveNode: (_drawing, paths) =>
                 onPath(paths, (path, index, x) => {
@@ -527,18 +529,12 @@ class Sequence {
                     drawing.anchors[0].x = x;
                 };
             },
-            // Not into a curve’s handles: the engine refuses to reverse such
-            // a contour afterwards.
             insertNode: (_drawing, paths) =>
-                onPath(straight(paths), (path, index, x, y) =>
+                onPath(paths, (path, index, x, y) =>
                     path.insertNode(index, x, y, 'Line')
                 ),
             removeNode: (_drawing, paths) =>
-                onPath(
-                    straight(paths),
-                    (path, index) => path.removeNode(index),
-                    3
-                ),
+                onPath(paths, (path, index) => path.removeNode(index), 3),
             smooth: (_drawing, paths) =>
                 onPath(paths, (path, index) => {
                     path.nodes[index].smooth = !path.nodes[index].smooth;
@@ -784,6 +780,7 @@ afterEach(() => {
 });
 
 let toldInAll = 0;
+let refusedInAll = 0;
 let twinsInAll = 0;
 let twinsTold = 0;
 test.each(
@@ -823,6 +820,7 @@ test.each(
         if (problems.length) throw problems[0];
         sequence.check();
         toldInAll += sequence.told.length;
+        refusedInAll += sequence.refused;
         twinsInAll += sequence.twins.size;
         for (const key of sequence.twins.keys())
             if (
@@ -839,10 +837,54 @@ test.each(
     }
 });
 
+/** Refusing is for others’ edits: alone, everything can be taken back. */
+test.each(
+    seeds.flatMap((seed) => [
+        [seed, 'the model'],
+        [seed, 'the canvas']
+    ])
+)('one person alone undoes sequence %i through %s', (seed, way) => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const sequence = new Sequence(seed, way === 'the canvas');
+    const [user] = sequence.users;
+    const drawings = () => ['M1', 'M2'].map((id) => stored(user.win, id));
+    const share = () => {
+        sequence.relay(user);
+        sequence.toLinked(user);
+    };
+    const start = drawings();
+    for (let step = 0; step < 12; step += 1) {
+        const win = sequence.pick([user.win, user.linked]);
+        sequence.steps.push(sequence.editAsUser(user, win));
+        share();
+    }
+    const end = drawings();
+    const all = (action) => {
+        for (let count = 0; count < 40; count += 1) {
+            const win = sequence.pick([user.win, user.linked]);
+            const done = ['M1', 'M2'].some((id) =>
+                sequence.replay(win, action, id)
+            );
+            share();
+            if (!done) return;
+        }
+    };
+    const { steps } = sequence;
+    all('undo');
+    expect({ steps, drawings: drawings() }).toEqual({ steps, drawings: start });
+    all('redo');
+    // Edits undone in between come back with the others. And a deleted
+    // drawing’s redo can wait for the other drawing’s, and that for it.
+    if (!steps.some((step) => step === 'undo' || /^removeD/.test(step)))
+        expect(drawings()).toEqual(end);
+    expect(sequence.refused).toBe(0);
+});
+
 test('the sequences do lose edits', () => {
     // Forty of them lose far more; a single one may lose none.
     if (SEEDS < 40) return;
     expect(toldInAll).toBeGreaterThan(2 * SEEDS);
     expect(twinsInAll).toBeGreaterThan(SEEDS / 2);
     expect(twinsTold).toBeGreaterThan(5);
+    expect(refusedInAll).toBeGreaterThan(SEEDS);
 });
