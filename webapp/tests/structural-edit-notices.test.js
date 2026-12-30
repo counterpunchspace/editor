@@ -23,6 +23,7 @@ const {
     installStructuralEditNotices,
     lostEditMessage
 } = require('../js/structural-edit-notices');
+const { createLockManager } = require('./helpers/lock-manager');
 const { WindowSync } = require('../js/window-sync');
 
 const notices = () => [...document.querySelectorAll('.font-window-notice')];
@@ -471,11 +472,16 @@ describe('a linked window’s edit', () => {
             linked.sync.announceClose();
             main.act();
         };
+        const crash = () => {
+            linked.sync._channel.close();
+            linked.sync._releaseLinkedLock();
+            main.act();
+        };
         const destroy = () => {
             main.sync.destroy();
             linked.sync.destroy();
         };
-        return { main, linked, make, collide, close, destroy };
+        return { main, linked, make, collide, close, crash, destroy };
     }
 
     const message =
@@ -520,5 +526,47 @@ describe('a linked window’s edit', () => {
         collide()(main);
         expect(texts()).toEqual([message]);
         destroy();
+    });
+
+    describe('with Web Locks', () => {
+        beforeEach(() => (navigator.locks = createLockManager()));
+        afterEach(() => delete navigator.locks);
+        const wait = () => new Promise((resolve) => setTimeout(resolve, 1100));
+
+        test('is shown in main when that window crashes', async () => {
+            const { main, make, collide, crash, destroy } = linkedPair();
+            main.act();
+            await settle();
+            make(EDITS.deleteNode.apply);
+            await settle();
+            collide()(main);
+            expect(texts()).toEqual([]);
+            crash();
+            await wait();
+            expect(texts()).toEqual([message]);
+            expect(main.sync.peers.has('linked')).toBe(false);
+            destroy();
+        });
+
+        test('and not again when it was read before a usual close', async () => {
+            const { main, linked, make, collide, close, destroy } =
+                linkedPair();
+            main.act();
+            await settle();
+            make(EDITS.deleteNode.apply);
+            await settle();
+            const receiveIn = collide();
+            receiveIn(main);
+            receiveIn(linked);
+            dismissAll();
+            // The lock can come before the closing message.
+            linked.sync._releaseLinkedLock();
+            main.act();
+            await settle();
+            close();
+            await wait();
+            expect(texts()).toEqual([]);
+            destroy();
+        });
     });
 });

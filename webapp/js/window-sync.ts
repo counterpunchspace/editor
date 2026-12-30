@@ -84,6 +84,17 @@ function mainWindowLockName(sessionId: string, channelName: string): string {
     return `counterpunch-main:${sessionId}:${channelName}`;
 }
 
+function linkedWindowLockName(
+    sessionId: string,
+    channelName: string,
+    windowId: string
+): string {
+    return `counterpunch-linked:${sessionId}:${channelName}:${windowId}`;
+}
+
+/** Time for a closing window’s last message to come in after its lock. */
+const CLOSING_MESSAGE_MS = 1000;
+
 function lockManager(): LockManager | null {
     if (typeof navigator === 'undefined') return null;
     const locks = (navigator as Navigator & { locks?: LockManager }).locks;
@@ -331,6 +342,11 @@ interface WindowClosingMsg extends SyncMsgBase {
     readLostEdits?: string[];
 }
 
+/** From a linked window that holds its lock now. */
+interface WindowAliveMsg extends SyncMsgBase {
+    type: 'window-alive';
+}
+
 interface MainWindowClosingMsg extends SyncMsgBase {
     type: 'main-window-closing';
 }
@@ -435,6 +451,7 @@ type SyncMessage =
     | SparseResidencyMsg
     | GlyphRevisionsMsg
     | WindowClosingMsg
+    | WindowAliveMsg
     | MainWindowClosingMsg
     | CloudConnectionStatusMsg
     | CloudPersistFailedMsg
@@ -525,6 +542,7 @@ const WINDOW_SYNC_MESSAGE_TYPES = new Set([
     'sparse-residency',
     'glyph-revisions',
     'window-closing',
+    'window-alive',
     'main-window-closing',
     'cloud-connection-status',
     'cloud-persist-failed',
@@ -666,6 +684,10 @@ export class WindowSync {
     >();
     /** Main only: saves and the like that wait for linked windows’ edits. */
     private readonly _receiptWaiters = new Set<LinkedEditsWaiter>();
+    /** Main only: a wait for each linked window’s lock; see `_watchLinked`. */
+    private readonly _linkedWatches = new Map<string, AbortController>();
+    /** Linked only: lets go of this window’s own lock. */
+    private _releaseLinkedLock: (() => void) | null = null;
     private _destroyed = false;
     private _localUpdateUnsubscribe: () => void = () => {};
     private _glyphRevisionFeedUnsubscribe: () => void = () => {};
@@ -2208,6 +2230,8 @@ export class WindowSync {
         this._resetMissingGlyphHydration();
         this._glyphCatalogIndexCache = null;
         this._releaseMainLivenessTimersAndWatch();
+        for (const watch of this._linkedWatches.values()) watch.abort();
+        this._linkedWatches.clear();
         const destroyed = new Error('WindowSync destroyed');
         for (const [requestId, pending] of this._hydrationRequests) {
             clearTimeout(pending.timer);
@@ -2249,6 +2273,7 @@ export class WindowSync {
         if (window.windowRole?.isMainWindow?.() === true)
             this._send({ type: 'main-detached' });
         this.announceClose();
+        this._releaseLinkedLock?.();
         if (
             this._mainLiveness.kind === 'main' &&
             this._mainLiveness.lockRelease
@@ -3094,12 +3119,11 @@ export class WindowSync {
                 this._applySparseResidency(msg.residency, { unload: true });
                 break;
             case 'window-closing':
-                this._peers.delete(msg.windowId);
-                this._livePreviewReceiver?.endFromWindow(msg.windowId);
-                showLostEditsOfClosedWindow(
-                    msg.windowId,
-                    msg.readLostEdits ?? []
-                );
+                this._forgetWindow(msg.windowId, msg.readLostEdits ?? []);
+                break;
+            case 'window-alive':
+                if (window.windowRole?.isMainWindow?.() === true)
+                    this._watchLinked(msg.windowId);
                 break;
             case 'main-heartbeat':
                 if (window.windowRole?.isMainWindow()) return;
@@ -3194,6 +3218,71 @@ export class WindowSync {
             return;
         }
         this._enterLinkedAlive();
+        this._holdLinkedLock();
+    }
+    /**
+     * A linked window holds a lock of its own while it lives, and says so
+     * once it has it. Main queues for that lock and gets it when the window
+     * is gone, also after a crash, which sends no closing message.
+     */
+    private _holdLinkedLock(): void {
+        const locks = lockManager();
+        if (!locks) return;
+        const held = new Promise<void>((resolve) => {
+            this._releaseLinkedLock = resolve;
+        });
+        void locks
+            .request(this._linkedLockName(this._bridge.windowId), () => {
+                this._send({ type: 'window-alive' });
+                return held;
+            })
+            .catch((error: unknown) => {
+                console.warn('WindowSync: linked-window lock failed', error);
+            });
+    }
+    private _linkedLockName(windowId: string): string {
+        return linkedWindowLockName(
+            this._sessionId,
+            this._channelName,
+            windowId
+        );
+    }
+    private _watchLinked(windowId: string): void {
+        const locks = lockManager();
+        if (!locks || this._destroyed || this._linkedWatches.has(windowId))
+            return;
+        const watch = new AbortController();
+        this._linkedWatches.set(windowId, watch);
+        void locks
+            .request(
+                this._linkedLockName(windowId),
+                { signal: watch.signal },
+                () => {
+                    setTimeout(() => {
+                        // Closed in the usual way meanwhile, or main is gone.
+                        if (this._linkedWatches.get(windowId) === watch)
+                            this._forgetWindow(windowId, []);
+                    }, CLOSING_MESSAGE_MS);
+                }
+            )
+            .catch((error: unknown) => {
+                if (!isAbortError(error))
+                    console.warn(
+                        'WindowSync: linked-window lock watch failed',
+                        error
+                    );
+            });
+    }
+    private _forgetWindow(
+        windowId: string,
+        readLostEdits: readonly string[]
+    ): void {
+        const watch = this._linkedWatches.get(windowId);
+        this._linkedWatches.delete(windowId);
+        watch?.abort();
+        this._peers.delete(windowId);
+        this._livePreviewReceiver?.endFromWindow(windowId);
+        showLostEditsOfClosedWindow(windowId, readLostEdits);
     }
     private _releaseMainLivenessTimersAndWatch(): void {
         const state = this._mainLiveness;

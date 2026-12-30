@@ -285,8 +285,13 @@ describe('Mega-Round 42 sync/model/overview/font-info audit fixes', () => {
 
                 // Duplicate call while claiming-main is a no-op.
                 sync.claimMainWindow();
-                // Constructor called locks.request once (_watchMainLock) + claimMainWindow once.
-                expect(navigator.locks.request).toHaveBeenCalledTimes(2);
+                // For main’s lock: constructor once (_watchMainLock) + claimMainWindow once.
+                const requested = navigator.locks.request.mock.calls;
+                expect(
+                    requested.filter(([name]) =>
+                        name.startsWith('counterpunch-main:')
+                    )
+                ).toHaveLength(2);
 
                 // Destroying before lock grant prevents navigation.
                 sync.destroy();
