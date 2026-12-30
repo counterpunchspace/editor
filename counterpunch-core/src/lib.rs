@@ -182,6 +182,8 @@ pub use ydoc::ydoc_write;
 #[cfg(feature = "ydoc")]
 pub mod structure_history;
 #[cfg(feature = "ydoc")]
+pub mod structure_merge;
+#[cfg(feature = "ydoc")]
 pub mod yjs_utils;
 
 pub use error::{CoreError, CoreResult};
