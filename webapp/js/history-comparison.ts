@@ -157,6 +157,35 @@ export function isWhatEntriesSay(
     );
 }
 
+/**
+ * True when `value`, a whole glyph, drawing or list, has every field that
+ * entries of its path say they changed as they say it was at the start or
+ * the end of the edit. A field only one of them has says nothing: an entry
+ * may leave out what the documents add.
+ */
+export function holdsChangedFields(
+    entries: ComparedEntry[],
+    side: 'start' | 'end',
+    value: unknown
+): boolean {
+    const [start, end] = (['start', 'end'] as const).map((at) =>
+        saidBy(entries, null, at)
+    );
+    if (!start || !end) return false;
+    const said = side === 'start' ? start : end;
+    const held = fieldsOf('', value);
+    return [...said].every(([name, field]) => {
+        const other = held.get(name);
+        return (
+            name.endsWith(IDS) ||
+            field === undefined ||
+            other === undefined ||
+            isSame(start.get(name), end.get(name)) ||
+            isSame(field, other)
+        );
+    });
+}
+
 export function holdsSame(left: unknown, right: unknown): boolean {
     const [one, other] = [left, right].map((value) => fieldsOf('', value));
     return [...one.keys(), ...other.keys()].every((name) =>

@@ -231,6 +231,7 @@ import {
 import {
     drawingPart,
     holdsSame,
+    holdsChangedFields,
     isWhatEntriesSay,
     type ComparedEntry
 } from './history-comparison';
@@ -1609,6 +1610,11 @@ export class PatchSyncEngine {
      * never silently bypass author-only undo.
      */
     private _droppedCollaboratorTouchMaxSeq: number | null = null;
+    /** The step of another window that was applied last. */
+    private _relayedStep: {
+        key: string;
+        entries: Map<string, ChangeLogEntry[]>;
+    } | null = null;
     /**
      * Active undo/redo history-replay session: holds room baselines,
      * recomposed dependent targets, and rollback snapshots while replaying.
@@ -15424,23 +15430,21 @@ export class PatchSyncEngine {
         invalidateHistoryStateCache(this._changeLog);
         return true;
     }
-    /**
-     * Any window calls this before it applies an undo or redo of another
-     * window of this user; what it returns, after. It gives the paths where
-     * the step met a collaborator’s change that window didn’t know: there,
-     * the edit’s entries no longer say what the documents hold, so it can’t
-     * be undone or redone again. Null when no collaborator changed anything
-     * near it.
-     */
-    private _watchRelayedReplay(
-        [step]: ChangeLogEntry[],
-        documentId: string
-    ): (() => string[]) | null {
-        const { historyAction: direction, targetHistoryItemId } = step;
-        if (direction === 'change' || !this._collaboratorTouches.length)
-            return null;
-        // The packet has only previews of the values; this window’s own
-        // history has them. Automatic composites follow their bases.
+    /** The entries of the edit a relayed step replays, by document. */
+    private _relayedStepEntries(
+        step: ChangeLogEntry
+    ): Map<string, ChangeLogEntry[]> {
+        const { historyAction, targetHistoryItemId, windowId, timestamp } =
+            step;
+        // A step over many glyphs comes as a packet for each.
+        const key = [
+            targetHistoryItemId,
+            historyAction,
+            windowId,
+            timestamp
+        ].join('\0');
+        if (this._relayedStep?.key === key) return this._relayedStep.entries;
+        // Automatic composites follow their bases.
         const edit = this._changeLog.filter(
             (entry) =>
                 entry.historyItemId === targetHistoryItemId &&
@@ -15450,35 +15454,69 @@ export class PatchSyncEngine {
                     entry.originatingGlyphName
                 )
         );
+        const entries = new Map<string, ChangeLogEntry[]>();
         // A renamed glyph’s entries go by the name it had.
-        if (edit.some(({ glyphRenames }) => glyphRenames?.length)) return null;
+        if (!edit.some(({ glyphRenames }) => glyphRenames?.length))
+            for (const entry of edit) {
+                const documentId = this._documentIdForHistoryEntry(entry);
+                const list = entries.get(documentId);
+                if (list) list.push(entry);
+                else entries.set(documentId, [entry]);
+            }
+        this._relayedStep = { key, entries };
+        return entries;
+    }
+    /**
+     * Any window calls this before it applies an undo or redo of another
+     * window of this user; what it returns, after. Where the step met a
+     * collaborator’s change that window didn’t know, the edit’s entries no
+     * longer say what the documents hold, so they are marked: the edit is
+     * never undone or redone again. The packet has only previews of the
+     * values; this window’s own history has them. Null when no collaborator
+     * changed anything near it.
+     */
+    private _watchRelayedReplay(
+        [step]: ChangeLogEntry[],
+        documentId: string
+    ): (() => void) | null {
+        const direction = step.historyAction;
+        if (direction === 'change' || !this._collaboratorTouches.length)
+            return null;
         const read = this._historyValueReader();
         const watched = this._historyGroupsNearCollaborators(
-            edit.filter(
-                (entry) => this._documentIdForHistoryEntry(entry) === documentId
-            )
+            this._relayedStepEntries(step).get(documentId) ?? []
         ).map((group) => ({ group, before: read(group) }));
         if (!watched.length) return null;
+        const [from, to] =
+            direction === 'undo'
+                ? (['end', 'start'] as const)
+                : (['start', 'end'] as const);
         return () => {
             const readAfter = this._historyValueReader();
-            return watched.flatMap(({ group, before }) => {
+            const unknown = new Set<ChangeLogEntry>();
+            for (const { group, before } of watched) {
+                const { part, entries } = group;
+                const said = this._comparedEntries(entries);
                 const after = readAfter(group);
-                const said = this._comparedEntries(group.entries);
-                const [from, to] =
-                    direction === 'undo'
-                        ? (['end', 'start'] as const)
-                        : (['start', 'end'] as const);
-                // A whole glyph, drawing or list isn’t compared field by
-                // field: its entry may leave out what the documents add.
+                // A whole glyph, drawing or list: its entry may leave out
+                // what the documents add.
                 const isWhole =
-                    group.part === null &&
-                    typeof (after ?? before) === 'object';
+                    part === null && typeof (after ?? before) === 'object';
                 const isAsSaid = isWhole
-                    ? !holdsSame(before, after)
-                    : isWhatEntriesSay(said, group.part, from, before) &&
-                      isWhatEntriesSay(said, group.part, to, after);
-                return isAsSaid ? [] : group.entries.map(({ path }) => path);
-            });
+                    ? holdsChangedFields(said, from, before) &&
+                      holdsChangedFields(said, to, after)
+                    : isWhatEntriesSay(said, part, from, before) &&
+                      isWhatEntriesSay(said, part, to, after);
+                if (!isAsSaid) for (const entry of entries) unknown.add(entry);
+            }
+            if (!unknown.size) return;
+            for (const [index, entry] of this._changeLog.entries())
+                if (unknown.has(entry))
+                    this._changeLog[index] = {
+                        ...entry,
+                        replayLimit: 'unknown'
+                    };
+            invalidateHistoryStateCache(this._changeLog);
         };
     }
     // ── Cross-window ─────────────────────────────────────────────
@@ -15778,7 +15816,7 @@ export class PatchSyncEngine {
                 options?.fromLinkedWindow && undoableRemoteEntries.length > 0
                     ? this._watchRelayedEdit(undoableRemoteEntries)
                     : null;
-            const findReplayCollisions =
+            const settleRelayedReplay =
                 undoableRemoteEntries.length > 0
                     ? this._watchRelayedReplay(
                           undoableRemoteEntries,
@@ -16065,7 +16103,7 @@ export class PatchSyncEngine {
             const replayEntriesToAppend =
                 (filledEntries && settleRelayedEdit?.(filledEntries)) ??
                 filledEntries;
-            const replayCollisions = findReplayCollisions?.() ?? [];
+            settleRelayedReplay?.();
             if (this._yjsWorkerCallback) {
                 if (this._remoteAfterSyncBatch) {
                     for (let i = 0; i < parts.length; i += 1) {
@@ -16135,9 +16173,6 @@ export class PatchSyncEngine {
             if (replayEntriesToAppend) {
                 this._appendChangeLogEntries(replayEntriesToAppend);
                 this._lastLocalUpdateLogIndex = this._changeLog.length;
-                // After its own rows: the change is newer than the step.
-                if (replayCollisions.length)
-                    this._noteCollaboratorTouches(replayCollisions);
                 this._trimChangeLogIfNeeded();
             }
             const firstPart = parts[0];

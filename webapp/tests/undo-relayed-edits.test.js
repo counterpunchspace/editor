@@ -331,6 +331,28 @@ test('each value of a drawing can be undone near a collaborator’s edit', () =>
     expect(refused).toEqual([]);
 });
 
+test('a whole drawing’s redo doesn’t bring back a width that lost', () => {
+    const { main, linked, other } = openThree(100, 900);
+    const before = stored(linked);
+    const after = clone(before);
+    after.width = 333;
+    after.anchors[0].x = 11;
+    use(linked);
+    linked.engine.recordChange(['glyphs', 'A', 'layers'], 'M1', before, after);
+    receive(other, deliver(linked, main, FROM_LINKED));
+    const [entry] = main.engine.getChangeLog();
+    expect(entry.path).toMatch(/^glyphs.A:layers.M1:?$/);
+    edit(other, (d) => {
+        d.width = 901;
+    });
+    deliver(other, main);
+    expect(replay(linked)).not.toBeNull();
+    deliver(linked, main, FROM_LINKED);
+    expect(stored(main).width).toBe(901);
+    expect(stored(main).anchors[0].x).toBe(100);
+    expectRefused(main, 'redo');
+});
+
 test('only the own move of two is undone', () => {
     const { main, linked, other } = openThree(100, 900);
     edit(other, (d) => {
@@ -667,6 +689,37 @@ describe.each([
             expect(widths(main)).toEqual(met);
         }
     );
+
+    test('redo after the linked window’s undo met the collaborator’s', () => {
+        const { main, linked, other } = openThree();
+        for (const [win, client] of [
+            [linked, 100],
+            [other, 900]
+        ])
+            for (const name of ['A', 'b'])
+                win.engine._docForId(`glyph:id-${name}`).clientID = client;
+        step(linked, (win) => {
+            drawingOf(win, 'M1', theirs).width = 333;
+            drawingOf(win, 'M1', own).width = 444;
+        });
+        receive(other, deliver(linked, main, FROM_LINKED));
+        step(other, (win) => {
+            drawingOf(win, 'M1', theirs).width = 901;
+        });
+        deliver(other, main);
+        use(linked);
+        expect(linked.engine.undo()).not.toBeNull();
+        // One packet for each glyph: the second doesn’t hide the first.
+        expect(deliver(linked, main, FROM_LINKED)).toHaveLength(2);
+        expect(widths(main)).toEqual([901, 500]);
+        const late = openWindow('late', main.engine.encodeDocumentSet());
+        late.engine.importChangeLog(clone(main.engine.getChangeLog()));
+        for (const win of [main, late]) {
+            use(win);
+            expect(win.engine.redo()).toBeNull();
+            expect(widths(win)).toEqual([901, 500]);
+        }
+    });
 });
 
 const REDONE = {
