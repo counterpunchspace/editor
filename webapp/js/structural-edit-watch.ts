@@ -12,7 +12,11 @@
  * reaches the write it watches: it is traced and means “can’t tell”.
  */
 import { reconstructShapesFromGeometry } from './change-bridge-ydoc';
-import { canonicalDrawing, recordCollabTrace } from './collab-trace';
+import {
+    canonicalDrawing,
+    hashString,
+    recordCollabTrace
+} from './collab-trace';
 import { Logger } from './logger';
 import type * as Y from './rust-yrs';
 import {
@@ -85,7 +89,20 @@ type WatchedEdit = {
     waiting?: boolean;
     /** Whoever deleted its drawing had it before them. */
     seenByDeleter?: boolean;
+    /**
+     * Set when a simultaneous edit that did the same replaced it: its result
+     * stands as long as that one’s does.
+     */
+    twin?: {
+        item: YjsItemId;
+        /** `contentKey` of the structure that both replaced, if known. */
+        base: string | null;
+    };
 };
+
+/** The entry in the document that holds an edit’s result. */
+const standingEntry = ({ item, twin }: WatchedEdit): YjsItemId =>
+    twin?.item ?? item;
 
 export type RemoteStructureApply = {
     /**
@@ -93,7 +110,11 @@ export type RemoteStructureApply = {
      * the edits the drawing was then built on.
      */
     outlines: Map<string, Record<string, unknown>[]>;
+    /** Entries of the write with a structure that twins had replaced. */
+    restoring: RestoringEntry[];
 };
+
+type RestoringEntry = { item: YjsItemId; content: string };
 
 /** Where an own edit comes from. */
 export type OwnEditSource =
@@ -115,6 +136,38 @@ export const itemInRanges = (
         ([rangeClient, start, length]) =>
             rangeClient === client && clock >= start && clock < start + length
     );
+
+/** `itemInRanges` for many items and ranges. */
+function rangeLookup(
+    ranges: readonly YjsItemRange[]
+): (item: YjsItemId) => boolean {
+    const byClient = new Map<number, Array<[start: number, end: number]>>();
+    for (const [client, start, length] of ranges) {
+        const known = byClient.get(client);
+        if (known) known.push([start, start + length]);
+        else byClient.set(client, [[start, start + length]]);
+    }
+    for (const [client, spans] of byClient) {
+        const merged: typeof spans = [];
+        for (const span of spans.sort((left, right) => left[0] - right[0])) {
+            const last = merged[merged.length - 1];
+            if (last && span[0] <= last[1])
+                last[1] = Math.max(last[1], span[1]);
+            else merged.push(span);
+        }
+        byClient.set(client, merged);
+    }
+    return ([client, clock]) => {
+        const spans = byClient.get(client) ?? [];
+        let [low, high] = [0, spans.length];
+        while (low < high) {
+            const middle = (low + high) >> 1;
+            if (spans[middle][1] <= clock) low = middle + 1;
+            else high = middle;
+        }
+        return low < spans.length && spans[low][0] <= clock;
+    };
+}
 
 /** Bytes that don’t decode are the integrity gate’s to refuse and report. */
 function structuresIn(update: Uint8Array): UpdateStructures {
@@ -154,6 +207,12 @@ function structureContent(structure: string): string {
         unknown
     >;
     return JSON.stringify(content);
+}
+
+/** Stands for the content; small enough to keep with each twin. */
+function contentKey(structure: string): string {
+    const content = structureContent(structure);
+    return `${content.length} ${hashString(content)}`;
 }
 
 function sameStructure(
@@ -320,10 +379,10 @@ export class StructuralEditWatch {
     report(
         documentId: string,
         doc: Y.Doc,
-        { outlines }: RemoteStructureApply = { outlines: new Map() }
+        before: RemoteStructureApply = { outlines: new Map(), restoring: [] }
     ): void {
         this._guard('report', documentId, undefined, () =>
-            this._report(documentId, doc, outlines)
+            this._report(documentId, doc, before)
         );
     }
 
@@ -341,12 +400,13 @@ export class StructuralEditWatch {
             const found = parts.map(structuresIn);
             const before = this._beforeRemote(documentId, doc, found);
             if (!before) return;
-            const deleted = found.flatMap((part) => part.deleted);
+            const isDeleted = rangeLookup(
+                found.flatMap((part) => part.deleted)
+            );
             const [gone, kept] = [true, false].map((isGone) =>
                 (this._edits.get(documentId) ?? []).filter(
                     ({ drawing }) =>
-                        !!drawing?.map &&
-                        itemInRanges(drawing.map, deleted) === isGone
+                        (!!drawing?.map && isDeleted(drawing.map)) === isGone
                 )
             );
             this._settleLost(documentId, doc, [], gone, kept, before.outlines);
@@ -403,22 +463,22 @@ export class StructuralEditWatch {
         const { written, deleted } = structuresIn(update);
         for (const { item, structure } of bases)
             this._history.remember(documentId, item, structure);
+        const isDeleted = rangeLookup(deleted);
         const isLocal = source === 'local';
         if (isLocal && deleted.length) {
             // This window had seen everything in a drawing it deletes.
             const known = this._edits.get(documentId) ?? [];
             const kept = known.filter(
-                ({ drawing }) =>
-                    !drawing?.map || !itemInRanges(drawing.map, deleted)
+                ({ drawing }) => !drawing?.map || !isDeleted(drawing.map)
             );
             if (kept.length < known.length) this._setEdits(documentId, kept);
         }
         if (source === 'restored')
             // A later row of the same log: its window had seen them.
             for (const edit of this._edits.get(documentId) ?? [])
-                if (itemInRanges(edit.item, deleted)) edit.seenByDeleter = true;
+                if (isDeleted(edit.item)) edit.seenByDeleter = true;
         if (!written.length) return;
-        const edits = [...(this._edits.get(documentId) ?? [])];
+        let edits = [...(this._edits.get(documentId) ?? [])];
         const byKey = new Map(edits.map((edit) => [itemKey(edit.item), edit]));
         const doc = isLocal ? this._host.liveDoc(documentId) : undefined;
         const current = doc?.structureEntries();
@@ -435,6 +495,13 @@ export class StructuralEditWatch {
             const entry = current?.find((entry) => itemKey(entry.item) === key);
             // Overwritten or deleted again in the same update.
             if (current && !entry) continue;
+            // From here on, this user goes on from what the drawing shows.
+            if (entry)
+                edits = this._withoutTwins(
+                    documentId,
+                    edits,
+                    ({ drawing }) => drawing?.drawing === entry.drawing
+                );
             edits.push({
                 author,
                 item,
@@ -472,10 +539,11 @@ export class StructuralEditWatch {
         if (!edits) return null;
         // Moving a point deletes its old position, so nearly every update
         // deletes something; only what is watched here counts.
-        const concerns = ({ item, drawing }: WatchedEdit): boolean =>
-            !drawing?.map ||
-            itemInRanges(drawing.map, deleted) ||
-            itemInRanges(item, deleted);
+        const isDeleted = rangeLookup(deleted);
+        const concerns = (edit: WatchedEdit): boolean =>
+            !edit.drawing?.map ||
+            isDeleted(edit.drawing.map) ||
+            isDeleted(standingEntry(edit));
         if (!written.length && !(deleted.length && edits.some(concerns)))
             return null;
         const outlines: RemoteStructureApply['outlines'] = new Map();
@@ -484,7 +552,7 @@ export class StructuralEditWatch {
         const seen = [
             ...deleted,
             ...written.flatMap(({ item, base }): YjsItemRange[] =>
-                base && itemInRanges(item, deleted) ? [[...base, 1]] : []
+                base && isDeleted(item) ? [[...base, 1]] : []
             )
         ];
         const states = doc ? this._locate(doc, edits, seen) : [];
@@ -493,11 +561,10 @@ export class StructuralEditWatch {
             const state = states[index];
             const { drawing } = edit;
             if (!state || !drawing?.map || !drawing.drawing) {
-                if (itemInRanges(edit.item, deleted)) edit.seenByDeleter = true;
+                if (isDeleted(edit.item)) edit.seenByDeleter = true;
                 continue;
             }
-            if (state.seen && itemInRanges(drawing.map, deleted))
-                edit.seenByDeleter = true;
+            if (state.seen && isDeleted(drawing.map)) edit.seenByDeleter = true;
             if (!state.kept || drawing.deleted) continue;
             let outline = ofDrawing.get(drawing.drawing);
             if (outline === undefined) {
@@ -506,7 +573,96 @@ export class StructuralEditWatch {
             }
             if (outline) outlines.set(itemKey(edit.item), outline);
         }
-        return { outlines };
+        return { outlines, restoring: this._restoring(doc, edits, written) };
+    }
+
+    /** The new entries with a structure that twins of `edits` replaced. */
+    private _restoring(
+        doc: Y.Doc | null,
+        edits: readonly WatchedEdit[],
+        written: UpdateStructures['written']
+    ): RestoringEntry[] {
+        const bases = new Set(edits.flatMap(({ twin }) => twin?.base ?? []));
+        if (!doc || !bases.size) return [];
+        const found = written.flatMap(({ item, structure }) => {
+            const content = contentKey(structure);
+            return bases.has(content) ? [{ item, content }] : [];
+        });
+        if (!found.length) return [];
+        const { states } = doc.structureEntryStates(
+            found.map(({ item }) => item),
+            []
+        );
+        return found.filter((_entry, index) => states[index] === 0);
+    }
+
+    /**
+     * The twins whose result was taken back: the structure both replaced is
+     * there again, or was for a moment. `isOwn` when this user did it.
+     */
+    private _restoredTwins(
+        documentId: string,
+        doc: Y.Doc,
+        edits: readonly WatchedEdit[],
+        restoring: readonly RestoringEntry[]
+    ): Map<WatchedEdit, { isOwn: boolean }> {
+        const found = new Map<WatchedEdit, { isOwn: boolean }>();
+        const twins = edits.filter(({ twin }) => twin?.base);
+        if (!twins.length) return found;
+        const { drawings, states } = doc.structureEntryStates(
+            restoring.map(({ item }) => item),
+            []
+        );
+        const entries = [
+            ...doc.structureEntries().flatMap(({ drawing, item }) => {
+                const isWatched = twins.some(
+                    (edit) => edit.drawing?.drawing === drawing
+                );
+                const structure = isWatched && readStructure(doc, drawing);
+                return structure
+                    ? [{ drawing, item, content: contentKey(structure) }]
+                    : [];
+            }),
+            ...restoring.flatMap((entry, index) => {
+                const state = states[index];
+                return typeof state !== 'number' && state[1]
+                    ? [{ ...entry, drawing: drawings[state[0]].drawing }]
+                    : [];
+            })
+        ];
+        for (const edit of twins) {
+            const entry = entries.find(
+                ({ drawing, content }) =>
+                    drawing === edit.drawing?.drawing &&
+                    content === edit.twin!.base
+            );
+            if (entry)
+                found.set(edit, { isOwn: this._isOwn(documentId, entry.item) });
+        }
+        return found;
+    }
+
+    private _isOwn(documentId: string, item: YjsItemId): boolean {
+        const key = itemKey(item);
+        return (
+            this._settled.has(`${documentId} ${key}`) ||
+            !!this._edits
+                .get(documentId)
+                ?.some((edit) => itemKey(edit.item) === key)
+        );
+    }
+
+    /** `edits` without the twins that `isOver` picks, which are settled. */
+    private _withoutTwins(
+        documentId: string,
+        edits: WatchedEdit[],
+        isOver: (edit: WatchedEdit) => boolean
+    ): WatchedEdit[] {
+        return edits.filter((edit) => {
+            if (!edit.twin || !isOver(edit)) return true;
+            this._settle(documentId, edit.item);
+            return false;
+        });
     }
 
     /**
@@ -519,7 +675,7 @@ export class StructuralEditWatch {
         ranges: readonly YjsItemRange[] = []
     ): Array<{ kept: boolean; seen: boolean; isGone?: boolean } | null> {
         const { drawings, states } = doc.structureEntryStates(
-            edits.map(({ item }) => item),
+            edits.map(standingEntry),
             ranges
         );
         return states.map((state, index) => {
@@ -536,10 +692,17 @@ export class StructuralEditWatch {
     private _report(
         documentId: string,
         doc: Y.Doc,
-        outlines: RemoteStructureApply['outlines']
+        { outlines, restoring }: RemoteStructureApply
     ): void {
-        const edits = this._edits.get(documentId);
-        if (!edits?.length) return;
+        const known = this._edits.get(documentId);
+        if (!known?.length) return;
+        const restored = this._restoredTwins(documentId, doc, known, restoring);
+        const edits = this._withoutTwins(
+            documentId,
+            known,
+            (edit) => !!restored.get(edit)?.isOwn
+        );
+        if (edits.length < known.length) this._setEdits(documentId, edits);
         const states = this._locate(doc, edits);
         // Restored edits come back one by one. Only the last says what the
         // author was left with, so the earlier ones wait for it.
@@ -552,7 +715,7 @@ export class StructuralEditWatch {
             if (state && !state.isGone) edit.seenByDeleter = undefined;
             if (!state || (edit.restored && isRestoring)) kept.push(edit);
             else if (state.isGone) gone.push(edit);
-            else if (state.kept) kept.push(edit);
+            else if (state.kept && !restored.has(edit)) kept.push(edit);
             else replaced.push(edit);
         }
         this._settleLost(documentId, doc, replaced, gone, kept, outlines);
@@ -564,11 +727,12 @@ export class StructuralEditWatch {
         doc: Y.Doc | null,
         replaced: readonly WatchedEdit[],
         gone: readonly WatchedEdit[],
-        kept: WatchedEdit[],
+        kept: readonly WatchedEdit[],
         outlines: RemoteStructureApply['outlines']
     ): void {
         if (!replaced.length && !gone.length) return;
         const reports: LostStructuralEdit[] = [];
+        const twins: WatchedEdit[] = [];
         // An edit stands for those of its window it was built on.
         const covered = new Map<string, YjsItemRange[]>();
         const settle = (
@@ -597,9 +761,12 @@ export class StructuralEditWatch {
             }
         };
         for (const edit of [...replaced].reverse())
-            settle(edit, () =>
-                this._replaced(documentId, edit, doc!, outlines)
-            );
+            settle(edit, () => {
+                const found = this._replaced(documentId, edit, doc!, outlines);
+                edit.twin = found.twin;
+                if (edit.twin) twins.push(edit);
+                return found;
+            });
         if (gone.length) {
             const byKey = new Map(
                 gone.map((edit) => [itemKey(edit.item), edit])
@@ -627,8 +794,15 @@ export class StructuralEditWatch {
                 );
         }
         const lost = [...replaced, ...gone];
-        for (const { item } of lost) this._settle(documentId, item);
-        this._setEdits(documentId, kept);
+        const watched = new Set([...kept, ...twins]);
+        for (const edit of lost)
+            if (!watched.has(edit)) this._settle(documentId, edit.item);
+        this._setEdits(
+            documentId,
+            (this._edits.get(documentId) ?? []).filter((edit) =>
+                watched.has(edit)
+            )
+        );
         this._host.onReplaced(documentId, [
             ...new Set(lost.flatMap(({ drawing }) => drawing?.drawing ?? []))
         ]);
@@ -661,10 +835,12 @@ export class StructuralEditWatch {
         lost: YjsItemRange[];
         common: YjsItemId | null;
         outcome: LostStructuralEdit | string;
+        /** What the edit goes on as, when another did the same. */
+        twin?: WatchedEdit['twin'];
     } {
         const drawingId = edit.drawing!.drawing!;
         const relation = doc.mapEntryRelation(edit.item)!;
-        const { lost, common } = relation;
+        const { current, common, lost } = relation;
         const own = this._history.get(documentId, edit.item);
         const base = this._history.get(documentId, common);
         if (sameStructure(own, base))
@@ -678,12 +854,17 @@ export class StructuralEditWatch {
             sameStructure(own, readStructure(doc, drawingId)) ||
             sameOutline(shapes, this._outline(documentId, doc, drawingId))
         )
-            return { lost, common, outcome: 'same-result' };
-        const isOwn = (item: YjsItemId): boolean =>
-            this._settled.has(`${documentId} ${itemKey(item)}`) ||
-            !!this._edits
-                .get(documentId)
-                ?.some((other) => itemKey(other.item) === itemKey(item));
+            return {
+                lost,
+                common,
+                outcome: 'same-result',
+                twin: current
+                    ? {
+                          item: current,
+                          base: base === undefined ? null : contentKey(base)
+                      }
+                    : undefined
+            };
         return {
             lost,
             common,
@@ -691,7 +872,7 @@ export class StructuralEditWatch {
                 drawingId,
                 lost,
                 cause:
-                    relation.rival && isOwn(relation.rival)
+                    relation.rival && this._isOwn(documentId, relation.rival)
                         ? 'own-window'
                         : 'collaborator',
                 shapes
@@ -707,13 +888,14 @@ export class StructuralEditWatch {
         isLoaded: boolean,
         outlines: RemoteStructureApply['outlines']
     ): { lost: YjsItemRange[]; outcome: LostStructuralEdit | string } {
-        const lost: YjsItemRange[] = [];
+        const chain = new Set<WatchedEdit>();
         for (
             let at: WatchedEdit | undefined = edit;
-            at;
+            at && !chain.has(at);
             at = at.base ? gone.get(itemKey(at.base)) : undefined
         )
-            lost.push([...at.item, 1]);
+            chain.add(at);
+        const lost = [...chain].map(({ item }): YjsItemRange => [...item, 1]);
         if (edit.seenByDeleter) return { lost, outcome: 'seen-by-deleter' };
         if (!isLoaded) return { lost, outcome: 'glyph-not-loaded' };
         const named = edit.author.drawingIds;

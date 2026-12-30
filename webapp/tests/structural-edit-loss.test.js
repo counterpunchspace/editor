@@ -566,3 +566,130 @@ describe('the watch', () => {
         expect(stored(a)).toEqual(stored(b));
     });
 });
+
+describe.each([
+    ['the first edit wins', true],
+    ['the second edit wins', false]
+])('two people make the same edit, %s', (_title, firstWins) => {
+    const { apply, present } = EDITS.deleteNode;
+
+    /**
+     * The loser has both edits, and has lost nothing yet. The winner has not
+     * seen the other’s: undo is refused once it has.
+     */
+    function twins() {
+        const [a, b] = openPair(firstWins);
+        edit(a, apply);
+        edit(b, apply);
+        const mine = outline(stored(a).shapes);
+        const [winner, loser] = firstWins ? [a, b] : [b, a];
+        deliver(winner, loser);
+        expect(takeReports()).toEqual([]);
+        return { winner, loser, mine };
+    }
+    const told = (loser, mine) => {
+        expect(present(stored(loser))).toBe(false);
+        expect(reports).toHaveLength(1);
+        expect(reports[0]).toMatchObject({
+            windowId: loser.name,
+            seenBy: loser.name,
+            cause: 'collaborator'
+        });
+        expect(outline(reports[0].shapes)).toEqual(mine);
+    };
+
+    test('who undoes it takes it from the other, who is told once', () => {
+        const { winner, loser, mine } = twins();
+        expect(undo(winner)).not.toBeNull();
+        deliver(winner, loser);
+        told(loser, mine);
+        edit(winner, EDITS.smooth.apply);
+        deliver(winner, loser);
+        expect(reports).toHaveLength(1);
+    });
+
+    test('also when an edit follows the undo in the same batch', () => {
+        const { winner, loser, mine } = twins();
+        expect(undo(winner)).not.toBeNull();
+        edit(winner, EDITS.addContour.apply);
+        const packets = winner.out.splice(0);
+        use(loser);
+        loser.engine.applyRemoteUpdate(
+            packets.map(({ update }) => update),
+            undefined,
+            packets.map(({ message }) => JSON.parse(JSON.stringify(message))),
+            GLYPH,
+            { captureInUndo: false, fromCollaborator: true }
+        );
+        told(loser, mine);
+    });
+
+    test('an undo that is taken back tells nobody', () => {
+        const { winner, loser } = twins();
+        expect(undo(winner)).not.toBeNull();
+        use(winner);
+        winner.engine.redo('A', 'M1');
+        const packets = winner.out.splice(0);
+        use(loser);
+        loser.engine.applyRemoteUpdate(
+            packets.map(({ update }) => update),
+            undefined,
+            packets.map(({ message }) => JSON.parse(JSON.stringify(message))),
+            GLYPH,
+            { captureInUndo: false, fromCollaborator: true }
+        );
+        expect(present(stored(loser))).toBe(true);
+        expect(reports).toEqual([]);
+    });
+
+    test('an edit built on the one that stands tells nobody', () => {
+        const { winner, loser } = twins();
+        edit(winner, EDITS.addContour.apply);
+        deliver(winner, loser);
+        expect(present(stored(loser))).toBe(true);
+        expect(reports).toEqual([]);
+    });
+
+    test('a third edit that replaces the one that stands is told to both', () => {
+        const third = [];
+        const [a, b] = openPair(firstWins);
+        const c = openWindow('C', a.engine.encodeDocumentSet(), 5000);
+        edit(c, EDITS.addContour.apply);
+        third.push(...c.out.splice(0));
+        for (const win of [a, b]) edit(win, apply);
+        const packets = [a.out.splice(0), b.out.splice(0)];
+        receive(b, packets[0]);
+        receive(a, packets[1]);
+        expect(reports).toEqual([]);
+        for (const win of [a, b]) receive(win, third);
+        expect(
+            reports.map(({ windowId, seenBy }) => [windowId, seenBy])
+        ).toEqual([
+            ['A', 'A'],
+            ['B', 'B']
+        ]);
+    });
+
+    test('who goes on from it is not told of a later undo by themselves', () => {
+        const { winner, loser } = twins();
+        edit(loser, EDITS.addContour.apply);
+        expect(undo(loser)).not.toBeNull();
+        deliver(loser, winner);
+        edit(winner, EDITS.smooth.apply);
+        deliver(winner, loser);
+        expect(reports).toEqual([]);
+    });
+});
+
+test('one user’s windows make the same edit, and one takes it back', () => {
+    const main = openWindow('main', null, 100);
+    const linked = openWindow('linked', main.engine.encodeDocumentSet(), 900);
+    const own = { fromLinkedWindow: true };
+    edit(main, EDITS.deleteNode.apply);
+    edit(linked, EDITS.deleteNode.apply);
+    deliver(linked, main, own);
+    expect(undo(linked)).not.toBeNull();
+    deliver(linked, main, own);
+    expect(EDITS.deleteNode.present(stored(main))).toBe(false);
+    expect(reports).toEqual([]);
+});
