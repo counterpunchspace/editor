@@ -15,6 +15,7 @@ import {
     diffFontDataToPatchPairs,
     type FontDataPatchPair
 } from './font-data-diff';
+import { watchItemMoves } from './item-moves';
 import type { OpenTransactionParticipant } from './patch-sync-engine';
 import { serializeFontCoreWithoutGlyphs } from './python-utils';
 import {
@@ -24,7 +25,8 @@ import {
     getRustDocBackend,
     getRustDocHandle,
     getRustDocMetaRevision,
-    getRustDocRevision
+    getRustDocRevision,
+    readChangedGlyphs
 } from './rust-doc-store';
 
 export type SyntheticChangeOperation = {
@@ -388,63 +390,7 @@ export function createSyntheticOperationsFromRustDocHandles(
         return g !== undefined ? JSON.stringify(g) : null;
     };
 
-    const diffChangedGlyphNamesFn = (
-        backend as unknown as {
-            doc_diff_changed_glyph_names?: (
-                before: number,
-                after: number
-            ) => unknown;
-        }
-    ).doc_diff_changed_glyph_names;
-    let fastDiffEntries: Array<{
-        name: string;
-        beforeIndex: number | null;
-        afterIndex: number | null;
-    }> | null = null;
-    if (typeof diffChangedGlyphNamesFn === 'function') {
-        try {
-            const raw = diffChangedGlyphNamesFn.call(
-                backend,
-                beforeHandle,
-                afterHandle
-            );
-            const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-            if (Array.isArray(parsed)) {
-                fastDiffEntries = parsed
-                    .filter(
-                        (entry): entry is Record<string, unknown> =>
-                            Boolean(entry) &&
-                            typeof entry === 'object' &&
-                            typeof (entry as { name?: unknown }).name ===
-                                'string' &&
-                            (entry as { name: string }).name.length > 0
-                    )
-                    .map((entry) => {
-                        const rawBefore =
-                            entry.beforeIndex ?? entry.before_index;
-                        const rawAfter = entry.afterIndex ?? entry.after_index;
-                        return {
-                            name: String(entry.name),
-                            beforeIndex:
-                                typeof rawBefore === 'number' &&
-                                Number.isInteger(rawBefore) &&
-                                rawBefore >= 0
-                                    ? rawBefore
-                                    : null,
-                            afterIndex:
-                                typeof rawAfter === 'number' &&
-                                Number.isInteger(rawAfter) &&
-                                rawAfter >= 0
-                                    ? rawAfter
-                                    : null
-                        };
-                    });
-            }
-        } catch {
-            fastDiffEntries = null;
-        }
-    }
-
+    const fastDiffEntries = readChangedGlyphs(beforeHandle, afterHandle);
     if (fastDiffEntries !== null) {
         for (const entry of fastDiffEntries) {
             const beforeGlyphJson =
@@ -662,6 +608,14 @@ export function recordPythonEdits(
     return true;
 }
 
+/** Tells what the scripts hold where their items went. */
+let followItems: (() => void) | null = null;
+function followHeldItems(): void {
+    const follow = followItems;
+    followItems = null;
+    follow?.();
+}
+
 /** One for all scripts of the window: a transaction has it once. */
 const participant: OpenTransactionParticipant = {
     recordPending: () => {
@@ -674,7 +628,16 @@ const participant: OpenTransactionParticipant = {
         if (context && recordPythonEdits(context, font, bridge))
             context.isPartCommitted = true;
     },
-    modelSettled: () => renewBaselines()
+    beforeModelRewrite: () => {
+        const data = window.fontManager?.currentFont?.babelfontData;
+        const handle = getRustDocHandle(data);
+        followItems = handle === null ? null : watchItemMoves(handle);
+    },
+    afterModelRewrite: followHeldItems,
+    modelSettled: () => {
+        followHeldItems();
+        renewBaselines();
+    }
 };
 
 /** The context’s transaction is open and its baseline taken. */

@@ -11,9 +11,12 @@
 import * as webWasm from '../wasm-dist/babelfont_fontc_web';
 import type { Babelfont } from './babelfont';
 import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
+import { followPath, forgetItemMoves, itemMoves } from './held-items';
+import { isRecord } from './type-guards';
 
 export const RUST_DOC_HANDLE = Symbol.for('counterpunch.rustDocHandle');
 export const RUST_DOC_PATH = Symbol.for('counterpunch.rustDocPath');
+const RUST_DOC_BIRTH = Symbol.for('counterpunch.rustDocBirth');
 const proxyLifetimeRetainer = new WeakMap<object, object>();
 
 export type RustDocBackend = typeof webWasm & {
@@ -679,6 +682,11 @@ export function restoreRustDocFromHandle(
     return backend.doc_set_path_json(targetHandle, '[]', snapshotJson);
 }
 
+/** Views asked for from now on are made anew; those in use stay valid. */
+export function clearRustDocProxies(handle: number): void {
+    clearDocProxyCache(handle);
+}
+
 function clearDocProxyCache(handle: number): void {
     const cache = docProxyCaches.get(handle);
     if (!cache) return;
@@ -688,6 +696,7 @@ function clearDocProxyCache(handle: number): void {
 }
 
 export function closeRustDoc(handle: number): boolean {
+    forgetItemMoves(handle);
     const backend = getRustDocBackend();
     if (
         typeof backend.doc_is_sandbox_write_guard_active === 'function' &&
@@ -813,6 +822,60 @@ export function assertRustDocDrawingWidths(
     }
     backend.doc_assert_drawing_widths(handle, context);
     return true;
+}
+
+/** The path a view was made for, and when (see held-items.ts). */
+export function getRustDocBirth(
+    value: unknown
+): { path: (string | number)[]; epoch: number } | null {
+    if (getRustDocHandle(value) === null) return null;
+    return (
+        value as Record<symbol, { path: (string | number)[]; epoch: number }>
+    )[RUST_DOC_BIRTH];
+}
+
+export type ChangedGlyph = {
+    name: string;
+    beforeIndex: number | null;
+    afterIndex: number | null;
+};
+
+/** The glyphs that differ between two copies of a font; null if unknown. */
+export function readChangedGlyphs(
+    beforeHandle: number,
+    afterHandle: number
+): ChangedGlyph[] | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_diff_changed_glyph_names !== 'function') return null;
+    try {
+        const raw = backend.doc_diff_changed_glyph_names(
+            beforeHandle,
+            afterHandle
+        );
+        const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (!Array.isArray(parsed)) return null;
+        const placeOf = (value: unknown): number | null =>
+            typeof value === 'number' && Number.isInteger(value) && value >= 0
+                ? value
+                : null;
+        return parsed.flatMap((entry): ChangedGlyph[] =>
+            isRecord(entry) && typeof entry.name === 'string' && entry.name
+                ? [
+                      {
+                          name: entry.name,
+                          beforeIndex: placeOf(
+                              entry.beforeIndex ?? entry.before_index
+                          ),
+                          afterIndex: placeOf(
+                              entry.afterIndex ?? entry.after_index
+                          )
+                      }
+                  ]
+                : []
+        );
+    } catch {
+        return null;
+    }
 }
 
 export function getRustDocPath(value: unknown): (string | number)[] | null {
@@ -3565,11 +3628,22 @@ function createRustDocArrayProxy(
     if (cached) return cached as unknown[];
     let pJsonCache: string | null = null;
     const getPJson = (): string => (pJsonCache ??= encodePath(basePath));
+    const birth = { path: basePath, epoch: itemMoves.epoch };
+    let epoch = birth.epoch;
+    /** Goes where its item went (see held-items.ts). */
+    const settle = (): void => {
+        if (epoch === itemMoves.epoch) return;
+        basePath = followPath(handle, basePath, epoch);
+        epoch = itemMoves.epoch;
+        pJsonCache = null;
+    };
     const lifetimeToken = getOrCreateLifetimeToken(handle);
     const target: unknown[] = [];
     const proxy: unknown[] = new Proxy(target, {
         get(_t, prop, receiver) {
             if (prop === RUST_DOC_HANDLE) return handle;
+            if (prop === RUST_DOC_BIRTH) return birth;
+            settle();
             if (prop === RUST_DOC_PATH) return basePath;
             if (prop === 'length')
                 return getArrayLengthFast(backend, handle, basePath);
@@ -3776,6 +3850,7 @@ function createRustDocArrayProxy(
             return protoVal;
         },
         set(_t, prop, value) {
+            settle();
             if (prop === 'length') {
                 const targetLen = Math.max(0, Number(value) | 0);
                 const curLen = getArrayLengthFast(backend, handle, basePath);
@@ -3821,12 +3896,14 @@ function createRustDocArrayProxy(
                 prop === RUST_DOC_PATH
             )
                 return true;
+            settle();
             const idx = isArrayIndexKey(prop);
             if (idx !== null)
                 return idx < getArrayLengthFast(backend, handle, basePath);
             return prop in Array.prototype;
         },
         ownKeys() {
+            settle();
             const len = getArrayLengthFast(backend, handle, basePath);
             const keys: string[] = new Array(len + 1);
             for (let i = 0; i < len; i++) keys[i] = String(i);
@@ -3834,6 +3911,7 @@ function createRustDocArrayProxy(
             return keys;
         },
         getOwnPropertyDescriptor(_t, prop) {
+            settle();
             if (prop === 'length') {
                 return {
                     value: getArrayLengthFast(backend, handle, basePath),
@@ -3875,11 +3953,22 @@ function createRustDocObjectProxy(
     if (cached) return cached as Record<string, unknown>;
     let pJsonCache: string | null = null;
     const getPJson = (): string => (pJsonCache ??= encodePath(basePath));
+    const birth = { path: basePath, epoch: itemMoves.epoch };
+    let epoch = birth.epoch;
+    /** Goes where its item went (see held-items.ts). */
+    const settle = (): void => {
+        if (epoch === itemMoves.epoch) return;
+        basePath = followPath(handle, basePath, epoch);
+        epoch = itemMoves.epoch;
+        pJsonCache = null;
+    };
     const lifetimeToken = getOrCreateLifetimeToken(handle);
     const target: Record<string, unknown> = {};
     const proxy = new Proxy(target, {
         get(_t, prop) {
             if (prop === RUST_DOC_HANDLE) return handle;
+            if (prop === RUST_DOC_BIRTH) return birth;
+            settle();
             if (prop === RUST_DOC_PATH) return basePath;
             if (prop === 'toJSON') {
                 return () => {
@@ -3910,11 +3999,13 @@ function createRustDocObjectProxy(
             return readValueOrProxy(backend, handle, [...basePath, prop]);
         },
         set(_t, prop, value) {
+            settle();
             if (typeof prop === 'symbol') return true;
             writeValueAtPath(backend, handle, [...basePath, prop], value);
             return true;
         },
         deleteProperty(_t, prop) {
+            settle();
             if (typeof prop === 'symbol') return true;
             const childPath = [...basePath, prop];
             if (
@@ -3946,6 +4037,7 @@ function createRustDocObjectProxy(
         has(_t, prop) {
             if (prop === RUST_DOC_HANDLE || prop === RUST_DOC_PATH) return true;
             if (typeof prop === 'symbol') return false;
+            settle();
             const cached = readCachedPlainAtPath(backend, handle, basePath);
             if (cached.hit) {
                 return (
@@ -3961,6 +4053,7 @@ function createRustDocObjectProxy(
             );
         },
         ownKeys() {
+            settle();
             const cached = readCachedPlainAtPath(backend, handle, basePath);
             if (cached.hit) {
                 return cached.value && typeof cached.value === 'object'
@@ -3972,6 +4065,7 @@ function createRustDocObjectProxy(
             ) as string[];
         },
         getOwnPropertyDescriptor(_t, prop) {
+            settle();
             if (typeof prop === 'symbol') return undefined;
             const cached = readCachedPlainAtPath(backend, handle, basePath);
             if (cached.hit) {
