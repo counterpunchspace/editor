@@ -1,7 +1,8 @@
 /**
  * Tells the author of a structural edit that a simultaneous one replaced it,
  * and lets them copy the lost outline (CT-95). `structural-edit-watch.ts`
- * finds the lost edits; one notice stands for one commit.
+ * finds the lost edits; one notice stands for one commit, or for several
+ * whose losses came in together, such as after working offline.
  *
  * Main finds the lost edits of its linked windows too. The window whose user
  * made the edit shows it; main keeps it until that window closes, and shows
@@ -36,12 +37,18 @@ const MAX_NAMES = 3;
 /** Lost edits kept for linked windows, and read ones remembered. */
 const MAX_KEPT_EDITS = 200;
 const GLYPH_READY_TIMEOUT_MS = 8000;
+/** Losses that follow each other faster than this share a notice. */
+const TOGETHER_MS = 3000;
+/** Glyphs that “Show” sets in its tab. */
+const MAX_SHOWN_GLYPHS = 50;
+const COPY_LABEL = 'Copy my outline';
+const COPIED_MS = 2000;
 
 export type LostEdit = LostStructuralEdit & { stationName: string | null };
 
-type OpenNotice = { edits: LostEdit[]; notice: Notice };
+type OpenNotice = { edits: LostEdit[]; notice: Notice; addedAt: number };
 
-const openNotices = new Map<string, OpenNotice>();
+let openNotices: OpenNotice[] = [];
 let keptForLinkedWindows: LostEdit[] = [];
 let readEdits: string[] = [];
 
@@ -61,7 +68,7 @@ function listed(names: string[]): string {
     return `${shown.join(', ')} and ${names.length - shown.length} more`;
 }
 
-/** The notice for the lost edits of one commit. */
+/** The notice for lost edits that came in together. */
 export function lostEditMessage(edits: readonly LostEdit[]): string {
     const stationsByGlyph = new Map<string, Set<string>>();
     for (const { glyphName, stationName } of edits) {
@@ -72,13 +79,18 @@ export function lostEditMessage(edits: readonly LostEdit[]): string {
     const glyphs = [...stationsByGlyph].map(([name, stations]) =>
         stations.size ? `‘${name}’ (${listed([...stations])})` : `‘${name}’`
     );
-    const causes = new Set(edits.map(({ cause }) => cause));
+    const isDeleted = ({ cause }: LostEdit): boolean =>
+        cause === 'drawing-deleted' || cause === 'drawing-recreated';
     const subject = `Your change to ${listed(glyphs)}`;
-    if (causes.size === 1 && causes.has('own-window'))
+    if (edits.every(isDeleted))
+        return edits.length > 1
+            ? `${subject} was lost because the drawings were deleted at the same time.`
+            : `${subject} was lost because the drawing was deleted at the same time.`;
+    if (edits.every(({ cause }) => cause === 'own-window'))
         return `${subject} was replaced by a simultaneous edit in another of your windows.`;
-    if (causes.size === 1 && causes.has('drawing-deleted'))
-        return `${subject} was lost because a collaborator deleted the drawing at the same time.`;
-    return `${subject} was replaced by a collaborator’s simultaneous edit.`;
+    if (edits.every(({ cause }) => cause === 'collaborator'))
+        return `${subject} was replaced by a collaborator’s simultaneous edit.`;
+    return `${subject} was replaced by simultaneous edits.`;
 }
 
 function lostShapes(edit: LostEdit): {
@@ -165,11 +177,16 @@ async function copyLostEdits(
     const written =
         copied !== null &&
         (await writeClipboardDocumentAsync(copied.document, copied.paths));
-    if (written) button.textContent = 'Copied';
-    else showNotice('The outline couldn’t be copied to the clipboard.');
+    if (written) {
+        button.textContent = 'Copied';
+        setTimeout(() => (button.textContent = COPY_LABEL), COPIED_MS);
+    } else showNotice('The outline couldn’t be copied to the clipboard.');
 }
 
-/** Opens the first lost drawing in a tab that the font doesn’t keep. */
+/**
+ * Sets the glyphs in a tab that the font doesn’t keep, and opens the first
+ * lost drawing.
+ */
 async function showLostEdit(edits: readonly LostEdit[]): Promise<void> {
     const edit = edits.find((candidate) => findDrawing(candidate));
     const canvas = window.glyphCanvas;
@@ -179,7 +196,16 @@ async function showLostEdit(edits: readonly LostEdit[]): Promise<void> {
     }
     window.focusView?.('view-editor');
     if (canvas.outlineEditor.active) canvas.exitGlyphEditMode();
-    canvas.editorTabs.openTemporaryTab(`/${edit.glyphName} `);
+    const names = new Set([
+        edit.glyphName,
+        ...edits
+            .filter((other) => findDrawing(other))
+            .map(({ glyphName }) => glyphName)
+    ]);
+    const shown = [...names].slice(0, MAX_SHOWN_GLYPHS);
+    canvas.editorTabs.openTemporaryTab(
+        shown.map((name) => `/${name} `).join('')
+    );
     const isShaped = (): boolean =>
         canvas.textRunEditor?.shapedGlyphs[0]?.explicitGlyphName ===
         edit.glyphName;
@@ -194,40 +220,60 @@ function markRead(edits: readonly LostEdit[]): void {
     readEdits = [...readEdits, ...edits.map(editKey)].slice(-MAX_KEPT_EDITS);
 }
 
+function closeNotice(closed: OpenNotice): void {
+    closed.notice.close();
+    openNotices = openNotices.filter((open) => open !== closed);
+}
+
 /** A newer edit that was built on a lost one stands for it. */
 function dropSuperseded(newer: LostEdit): void {
-    for (const [commitId, open] of openNotices) {
+    for (const open of openNotices) {
         const left = open.edits.filter(
             (edit) =>
                 edit.documentId !== newer.documentId ||
                 !itemInRanges(edit.item, newer.lost)
         );
         if (left.length === open.edits.length) continue;
-        if (left.length) {
-            open.edits = left;
-            open.notice.setMessage(lostEditMessage(left));
-        } else {
-            open.notice.close();
-            openNotices.delete(commitId);
-        }
+        open.edits = left;
+        if (left.length) open.notice.setMessage(lostEditMessage(left));
+        else closeNotice(open);
     }
+}
+
+/** The notice `edit` joins: its commit’s, or one that just came up. */
+function noticeFor(edit: LostEdit): OpenNotice | undefined {
+    const sameCommit = openNotices.find(({ edits }) =>
+        edits.some(({ commitId }) => commitId === edit.commitId)
+    );
+    if (sameCommit) return sameCommit;
+    // “Copy my outline” holds one outline per drawing.
+    const hasDrawing = ({ edits }: OpenNotice): boolean =>
+        edits.some(
+            ({ documentId, drawingId }) =>
+                documentId === edit.documentId && drawingId === edit.drawingId
+        );
+    return openNotices.find(
+        (open) => Date.now() - open.addedAt < TOGETHER_MS && !hasDrawing(open)
+    );
 }
 
 function showLostEditNotice(edit: LostEdit): void {
     dropSuperseded(edit);
-    const open = openNotices.get(edit.commitId);
+    const open = noticeFor(edit);
     if (open) {
         open.edits.push(edit);
+        open.addedAt = Date.now();
         open.notice.setMessage(lostEditMessage(open.edits));
         return;
     }
     const added: OpenNotice = {
         edits: [edit],
+        addedAt: Date.now(),
         notice: showNotice(
             lostEditMessage([edit]),
             [
                 {
-                    label: 'Copy my outline',
+                    label: COPY_LABEL,
                     keepsNotice: true,
                     run: (button) => void copyLostEdits(added.edits, button)
                 },
@@ -239,11 +285,11 @@ function showLostEditNotice(edit: LostEdit): void {
             ],
             () => {
                 markRead(added.edits);
-                openNotices.delete(edit.commitId);
+                openNotices = openNotices.filter((other) => other !== added);
             }
         )
     };
-    openNotices.set(edit.commitId, added);
+    openNotices.push(added);
 }
 
 function onStructuralEditLost(event: Event): void {

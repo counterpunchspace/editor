@@ -217,6 +217,40 @@ test('a later loss of an edit built on a lost one replaces its notice', () => {
     expect(first.isConnected).toBe(false);
 });
 
+test('commits lost together share one notice, with every outline', async () => {
+    const [a, b] = openPair(false);
+    edit(a, EDITS.addContour.apply, 'M1');
+    edit(a, EDITS.deleteNode.apply, 'M2');
+    edit(b, inBoth(EDITS.insertNode.apply));
+    deliver(b, a);
+    expect(texts()).toEqual([
+        'Your change to ‘A’ (Regular, Bold) was replaced by a collaborator’s simultaneous edit.'
+    ]);
+    button('Copy my outline').click();
+    await settle();
+    const [{ layers }] = (await copiedText()).glyphs;
+    expect(
+        layers.map(({ paths }) => paths.map(({ nodes }) => nodes.length))
+    ).toEqual([
+        [5, 4, 3],
+        [5, 3]
+    ]);
+});
+
+test('commits lost at different times have a notice each', () => {
+    const [a, b] = openPair(false);
+    const now = jest.spyOn(Date, 'now');
+    edit(a, EDITS.addContour.apply, 'M1');
+    edit(b, EDITS.insertNode.apply, 'M1');
+    deliver(b, a);
+    now.mockReturnValue(Date.now() + 60 * 1000);
+    edit(a, EDITS.addContour.apply, 'M2');
+    edit(b, EDITS.insertNode.apply, 'M2');
+    deliver(b, a);
+    now.mockRestore();
+    expect(texts()).toHaveLength(2);
+});
+
 test.each([
     [
         [{ stationName: 'Bold', cause: 'own-window' }],
@@ -224,7 +258,21 @@ test.each([
     ],
     [
         [{ stationName: 'Bold', cause: 'drawing-deleted' }],
-        'Your change to ‘A’ (Bold) was lost because a collaborator deleted the drawing at the same time.'
+        'Your change to ‘A’ (Bold) was lost because the drawing was deleted at the same time.'
+    ],
+    [
+        [
+            { stationName: 'Bold', cause: 'drawing-deleted' },
+            { stationName: 'Thin', cause: 'drawing-recreated' }
+        ],
+        'Your change to ‘A’ (Bold, Thin) was lost because the drawings were deleted at the same time.'
+    ],
+    [
+        [
+            { stationName: 'Bold', cause: 'own-window' },
+            { stationName: 'Thin', cause: 'collaborator' }
+        ],
+        'Your change to ‘A’ (Bold, Thin) was replaced by simultaneous edits.'
     ],
     [
         [{ stationName: null, cause: 'collaborator' }],
