@@ -536,6 +536,13 @@ export interface ChangeLogEntry {
      * go by these. Not part of the cloud’s protocol.
      */
     itemIds?: (string | null)[];
+    /**
+     * Set by main on another window’s edit that met a collaborator’s: the
+     * collaborator’s value stands ('lost'), or the entry’s values can’t be
+     * told ('unknown'). An item with an unknown entry, or with lost ones
+     * only, is never undone or redone. Not part of the cloud’s protocol.
+     */
+    replayLimit?: 'lost' | 'unknown';
     /** Value before the change (undefined for "add" ops) */
     oldValue: unknown;
     /** Value after the change (undefined for "remove" ops) */
@@ -649,6 +656,7 @@ function buildChangeLogEntry(
         op: fields.op,
         path: fields.path,
         ...(fields.itemIds ? { itemIds: fields.itemIds } : {}),
+        ...(fields.replayLimit ? { replayLimit: fields.replayLimit } : {}),
         oldValue: fields.oldValue,
         newValue: fields.newValue,
         replayOldValue: fields.replayOldValue,

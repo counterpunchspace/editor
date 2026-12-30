@@ -228,7 +228,12 @@ import {
     type EntryPath,
     type ItemWrite
 } from './history-items';
-import { describesChange, drawingPart, holdsSame } from './relayed-history';
+import {
+    drawingPart,
+    holdsSame,
+    isWhatEntriesSay,
+    type ComparedEntry
+} from './history-comparison';
 import { windowRole } from './window-role';
 import {
     cloneJsonValue,
@@ -473,8 +478,37 @@ type GlyphNameMapsSnapshot = {
     removedNameById: Map<string, string>;
     pendingDestroyedIds: Set<string>;
 };
-/** Another window’s edit, ready for the history of this one. */
-type SettledRelayedEdit = { entries: ChangeLogEntry[]; isRefused: boolean };
+/** History entries that write one part of a drawing, or one path. */
+type HistoryGroup = {
+    /** The part’s or the entries’ own path. */
+    path: EntryPath;
+    /** Null for a path that isn’t inside a drawing. */
+    part: string | null;
+    entries: ChangeLogEntry[];
+};
+/**
+ * How main’s history holds an edit that another window of the user made, if
+ * not as that window wrote it: the others take these entries for theirs.
+ */
+export type HistoryCorrection = {
+    /** The window that made the edit, and what names it there. */
+    windowId: string;
+    historyItemId: string;
+    timestamp: number;
+    /** The entries to replace, by operation and path. */
+    replaced: string[];
+    entries: Pick<
+        ChangeLogEntry,
+        | 'op'
+        | 'path'
+        | 'itemIds'
+        | 'replayOldValue'
+        | 'replayNewValue'
+        | 'replayLimit'
+    >[];
+};
+const entryKey = ({ op, path }: Pick<ChangeLogEntry, 'op' | 'path'>): string =>
+    `${op} ${path}`;
 type OptionalDrawingField = 'anchors' | 'guides' | 'format_specific';
 
 type DrawingSnapshotSyncTarget = WorkerReplayTarget & {
@@ -1791,6 +1825,9 @@ export class PatchSyncEngine {
     private _beforeGlyphModelRebuildListeners =
         new Set<BeforeGlyphModelRebuildListener>();
     private _glyphModelRebuiltListeners = new Set<GlyphModelRebuiltListener>();
+    private _historyCorrectedListeners = new Set<
+        (correction: HistoryCorrection) => void
+    >();
     private _historyReplayProblemListeners =
         new Set<HistoryReplayProblemListener>();
     /** Finds structural edits of this user that simultaneous ones replaced. */
@@ -12296,6 +12333,7 @@ export class PatchSyncEngine {
         this._beforeGlyphModelRebuildListeners.clear();
         this._glyphModelRebuiltListeners.clear();
         this._historyReplayProblemListeners.clear();
+        this._historyCorrectedListeners.clear();
         this._destroyed = true;
         this._documentLoadedListeners.clear();
         this._documentsLoadedPendingNotice.clear();
@@ -14691,7 +14729,14 @@ export class PatchSyncEngine {
         historyItem: HistoryStackItem,
         historyAction: 'undo' | 'redo'
     ): 'ok' | 'collaborator-edit' | 'own-overlap' | 'not-replayable' {
-        if (this._historyItemOverlapsLaterCollaboratorEdit(historyItem))
+        const limits = historyItem.entries
+            .filter(isReplayableHistoryEntry)
+            .map(({ replayLimit }) => replayLimit);
+        if (
+            limits.includes('unknown') ||
+            (limits.length && limits.every((limit) => limit === 'lost')) ||
+            this._historyItemOverlapsLaterCollaboratorEdit(historyItem)
+        )
             return 'collaborator-edit';
         if (
             this._historyItemOverlapsLaterActiveOwnItem(
@@ -15142,113 +15187,130 @@ export class PatchSyncEngine {
                 (roots.has(rootOf(path.slice(0, 2))) ||
                     (path.length < 4 && roots.has(`in ${path[1]}`))));
     }
-    /** The value at a path of the font, as the documents hold it. */
-    private _readHistoryValue(path: EntryPath, entry: ChangeLogEntry): unknown {
-        if (this._isGlyphRootPath(path) || this._isDrawingRootPath(path))
-            return this._readReplaySnapshot(entry.path) ?? undefined;
-        if (path[0] === 'masters' || path[0] === 'instances')
-            return valueInFont(
-                this._readTopLevelJsonFromY(path[0]),
-                path,
-                entry.itemIds
-            );
-        const value = this.getYValue(path);
-        return value instanceof Y.Map || value instanceof Y.Array
-            ? fromYType(value)
-            : value;
+    /**
+     * What the documents hold for a group of history entries. One reader is
+     * for one state of them: it reads a drawing, and the stations with their
+     * kerning, once.
+     */
+    private _historyValueReader(): (group: HistoryGroup) => unknown {
+        const held = new Map<string, unknown>();
+        const once = (key: string, read: () => unknown): unknown => {
+            if (!held.has(key)) held.set(key, read());
+            return held.get(key);
+        };
+        return ({ path, part, entries: [entry] }) => {
+            const [root] = path;
+            if (part !== null) {
+                const at = joinPathWithGlyphSeparator(path.slice(0, 4));
+                const drawing = once(at, () => this._readReplaySnapshot(at));
+                return isPlainRecord(drawing) ? drawing[part] : undefined;
+            }
+            if (this._isGlyphRootPath(path) || this._isDrawingRootPath(path))
+                return this._readReplaySnapshot(entry.path) ?? undefined;
+            if (root === 'masters' || root === 'instances')
+                return valueInFont(
+                    once(root, () => this._readTopLevelJsonFromY(root)),
+                    path,
+                    entry.itemIds
+                );
+            const value = this.getYValue(path);
+            return value instanceof Y.Map || value instanceof Y.Array
+                ? fromYType(value)
+                : value;
+        };
     }
     /**
-     * Call before an edit of another window of this user is applied; what it
-     * returns, after. The edit’s history entries then hold what the edit
-     * changed here, whatever that window knew (see relayed-history.ts).
-     * Null when no collaborator changed anything near it.
+     * The entries near what a collaborator changed, by what they write.
+     * Elsewhere the documents can hold nothing but this user’s edits.
      */
-    private _watchRelayedEdit(
+    private _historyGroupsNearCollaborators(
         entries: ChangeLogEntry[]
-    ): ((filled: ChangeLogEntry[]) => SettledRelayedEdit) | null {
+    ): HistoryGroup[] {
+        if (
+            !this._collaboratorTouches.length &&
+            this._droppedCollaboratorTouchMaxSeq === null
+        )
+            return [];
         const isTouched = this._isTouchedByCollaborator();
-        type Group = {
-            /** Where the values are read and, corrected, written. */
-            path: EntryPath;
-            part: string | null;
-            indices: number[];
-            before: unknown;
-        };
-        const groups = new Map<string, Group>();
-        const read = (group: Pick<Group, 'path' | 'part' | 'indices'>) => {
-            const { path, part, indices } = group;
-            if (part === null)
-                return this._readHistoryValue(path, entries[indices[0]]);
-            const drawing = this._readReplaySnapshot(
-                joinPathWithGlyphSeparator(path.slice(0, 4))
-            );
-            return isPlainRecord(drawing) ? drawing[part] : undefined;
-        };
-        entries.forEach((entry, index) => {
+        const groups = new Map<string, HistoryGroup>();
+        for (const entry of entries) {
             if (entry.path === 'font' || !isReplayableHistoryEntry(entry))
-                return;
+                continue;
             const path = this._toYDocPath(this._parseEntryPath(entry.path));
-            if (!isTouched(path)) return;
+            if (!isTouched(path)) continue;
             const isInDrawing =
                 path[0] === 'glyphs' && path[2] === 'layers' && path.length > 4;
             const part = isInDrawing ? drawingPart(path) : null;
             const target = part ? [...path.slice(0, 4), part] : path;
             const key = target.join('\0');
             const group = groups.get(key);
-            if (group) group.indices.push(index);
-            else {
-                const found = { path: target, part, indices: [index] };
-                groups.set(key, { ...found, before: read(found) });
-            }
-        });
-        if (!groups.size) return null;
+            if (group) group.entries.push(entry);
+            else groups.set(key, { path: target, part, entries: [entry] });
+        }
+        return [...groups.values()];
+    }
+    private _comparedEntries(entries: ChangeLogEntry[]): ComparedEntry[] {
+        return entries.map((entry) => ({
+            entry,
+            path: this._toYDocPath(this._parseEntryPath(entry.path)),
+            oldValue: this._getHistoryReplayValue(entry, 'undo'),
+            newValue: this._getHistoryReplayValue(entry, 'redo')
+        }));
+    }
+    /**
+     * Main calls this before it applies an edit of another window of this
+     * user; what it returns, after. The edit’s entries then say what the edit
+     * changed here, whatever that window knew. Null when no collaborator
+     * changed anything near it.
+     */
+    private _watchRelayedEdit(
+        entries: ChangeLogEntry[]
+    ): ((filled: ChangeLogEntry[]) => ChangeLogEntry[]) | null {
+        const read = this._historyValueReader();
+        const places = new Map(entries.map((entry, index) => [entry, index]));
+        const groups = this._historyGroupsNearCollaborators(
+            entries.filter(({ historyAction }) => historyAction === 'change')
+        ).map((group) => ({
+            group,
+            indices: group.entries.map((entry) => places.get(entry)!),
+            before: read(group)
+        }));
+        if (!groups.length) return null;
         return (filled) => {
             const result: (ChangeLogEntry | null)[] = [...filled];
-            const asIs = { entries: filled, isRefused: true };
-            let lost = 0;
-            for (const group of groups.values()) {
-                const { path, part, indices, before } = group;
-                const after = read(group);
+            const readAfter = this._historyValueReader();
+            let isCorrected = false;
+            for (const { group, indices, before } of groups) {
+                const { path, part } = group;
+                const after = readAfter(group);
                 const own = indices.map((index) => filled[index]);
-                const [first] = own;
-                const relayed = own.map((entry) => ({
-                    entry,
-                    path: this._toYDocPath(this._parseEntryPath(entry.path)),
-                    oldValue: this._getHistoryReplayValue(entry, 'undo'),
-                    newValue: this._getHistoryReplayValue(entry, 'redo')
-                }));
+                const said = this._comparedEntries(own);
                 if (
-                    own.some(({ historyAction }) => historyAction !== 'change')
+                    isWhatEntriesSay(said, part, 'start', before) &&
+                    isWhatEntriesSay(said, part, 'end', after)
+                )
+                    continue;
+                isCorrected = true;
+                // Features are not written back whole: a collaborator’s code
+                // may be in them.
+                if (
+                    part === null &&
+                    path[0] === 'features' &&
+                    typeof (after ?? before) === 'object'
                 ) {
-                    // An undo there: a redo here would write over what is
-                    // here now. Its entries hold the values of the edit.
-                    const done = relayed.map((one) =>
-                        one.entry.historyAction === 'undo'
-                            ? { ...one, newValue: one.oldValue }
-                            : one
-                    );
-                    if (!describesChange(done, part, null, after)) return asIs;
+                    for (const index of indices)
+                        result[index] = {
+                            ...filled[index],
+                            replayLimit: 'unknown'
+                        };
                     continue;
                 }
-                if (describesChange(relayed, part, { before }, after)) continue;
-                const isWritable =
-                    part !== null ||
-                    path[0] !== 'features' ||
-                    typeof (after ?? before) !== 'object';
-                if (
-                    !isWritable ||
-                    own.some(
-                        ({ historyItemId }) =>
-                            historyItemId !== first.historyItemId
-                    )
-                )
-                    return asIs;
-                if (holdsSame(before, after)) lost += indices.length;
                 for (const index of indices) result[index] = null;
+                const [first] = own;
                 // A drawing’s entry may name only some of its fields.
                 const names =
                     this._isDrawingRootPath(path) && first.op === 'set'
-                        ? relayed.flatMap(({ oldValue, newValue }) =>
+                        ? said.flatMap(({ oldValue, newValue }) =>
                               Object.keys({
                                   ...(isPlainRecord(oldValue) ? oldValue : {}),
                                   ...(isPlainRecord(newValue) ? newValue : {})
@@ -15275,16 +15337,106 @@ export class PatchSyncEngine {
                               path: joinPathWithGlyphSeparator(path),
                               itemIds: undefined
                           }),
+                    ...(holdsSame(before, after)
+                        ? { replayLimit: 'lost' as const }
+                        : {}),
                     replayOldValue: was,
                     replayNewValue: is
                 };
             }
-            if (lost === filled.length) return asIs;
-            return {
-                entries: result.filter((entry) => entry !== null),
-                isRefused: false
-            };
+            const settled = result.filter((entry) => entry !== null);
+            if (isCorrected) this._announceHistoryCorrection(entries, settled);
+            return settled;
         };
+    }
+    /**
+     * Listen for relayed edits this window’s history holds otherwise than
+     * the window that made them. Returns the unsubscribe function.
+     */
+    onHistoryCorrected(
+        listener: (correction: HistoryCorrection) => void
+    ): () => void {
+        this._historyCorrectedListeners.add(listener);
+        return () => {
+            this._historyCorrectedListeners.delete(listener);
+        };
+    }
+    private _announceHistoryCorrection(
+        [first, ...rest]: ChangeLogEntry[],
+        settled: ChangeLogEntry[]
+    ): void {
+        const correction: HistoryCorrection = {
+            windowId: first.windowId,
+            historyItemId: resolveNamespacedHistoryItemId(
+                first.historyItemId,
+                this.windowId,
+                first.windowId
+            ),
+            timestamp: first.timestamp,
+            replaced: [first, ...rest].map(entryKey),
+            entries: settled.map((entry) => ({
+                op: entry.op,
+                path: entry.path,
+                itemIds: entry.itemIds,
+                replayOldValue: entry.replayOldValue,
+                replayNewValue: entry.replayNewValue,
+                replayLimit: entry.replayLimit
+            }))
+        };
+        for (const listener of [...this._historyCorrectedListeners])
+            listener(correction);
+    }
+    /** Takes main’s entries for its own; false when the edit isn’t here. */
+    correctHistoryEntries(correction: HistoryCorrection): boolean {
+        const { windowId, timestamp, entries } = correction;
+        const historyItemId = resolveNamespacedHistoryItemId(
+            correction.historyItemId,
+            windowId,
+            this.windowId
+        );
+        const replaced = new Set(correction.replaced);
+        const indices = this._changeLog.flatMap((entry, index) =>
+            entry.historyItemId === historyItemId &&
+            entry.windowId === windowId &&
+            entry.timestamp === timestamp &&
+            entry.historyAction === 'change' &&
+            replaced.has(entryKey(entry))
+                ? [index]
+                : []
+        );
+        if (indices.length < entries.length) return false;
+        for (const [at, entry] of entries.entries()) {
+            const index = indices[at];
+            const held = this._changeLog[index];
+            const corrected = compactChangeLogEntryForStorage(
+                normalizeChangeLogEntry({ ...held, ...entry })
+            );
+            this._changeLogApproxBytes +=
+                getChangeLogEntryApproxBytes(corrected) -
+                getChangeLogEntryApproxBytes(held);
+            this._changeLog[index] = corrected;
+        }
+        this._removeChangeLogEntriesAt(indices.slice(entries.length));
+        invalidateHistoryStateCache(this._changeLog);
+        return true;
+    }
+    /**
+     * False when the documents don’t hold what the edit (or its undo) left:
+     * a replay would write over a collaborator’s value.
+     */
+    private _isAsHistoryLeftIt(
+        entries: ChangeLogEntry[],
+        direction: 'undo' | 'redo'
+    ): boolean {
+        const read = this._historyValueReader();
+        return this._historyGroupsNearCollaborators(entries).every((group) =>
+            isWhatEntriesSay(
+                this._comparedEntries(group.entries),
+                group.part,
+                direction === 'undo' ? 'end' : 'start',
+                read(group)
+            )
+        );
     }
     // ── Cross-window ─────────────────────────────────────────────
     /**
@@ -15580,7 +15732,7 @@ export class PatchSyncEngine {
                 this._readReplaySnapshot(entry.path)
             );
             const settleRelayedEdit =
-                undoableRemoteEntries.length > 0
+                options?.fromLinkedWindow && undoableRemoteEntries.length > 0
                     ? this._watchRelayedEdit(undoableRemoteEntries)
                     : null;
             let didChange = false;
@@ -15860,8 +16012,9 @@ export class PatchSyncEngine {
                           snapshotsBefore
                       )
                     : null;
-            const settled = filledEntries && settleRelayedEdit?.(filledEntries);
-            const replayEntriesToAppend = settled?.entries ?? filledEntries;
+            const replayEntriesToAppend =
+                (filledEntries && settleRelayedEdit?.(filledEntries)) ??
+                filledEntries;
             if (this._yjsWorkerCallback) {
                 if (this._remoteAfterSyncBatch) {
                     for (let i = 0; i < parts.length; i += 1) {
@@ -15930,13 +16083,6 @@ export class PatchSyncEngine {
                 this._onDirty?.(effectiveRemoteEntries ?? []);
             if (replayEntriesToAppend) {
                 this._appendChangeLogEntries(replayEntriesToAppend);
-                // It wrote over a collaborator’s edit, or lost against it.
-                if (settled?.isRefused)
-                    this._noteCollaboratorTouches(
-                        replayEntriesToAppend.flatMap(
-                            conflictTouchPathsForEntry
-                        )
-                    );
                 this._lastLocalUpdateLogIndex = this._changeLog.length;
                 this._trimChangeLogIfNeeded();
             }
@@ -22267,7 +22413,18 @@ export class PatchSyncEngine {
         }
         for (const entry of replayEntries)
             this._assertHistoryReplayValue(entry, direction);
-        const paths = this._locateHistoryEntries(buckets, direction);
+        // Judged in the order the edit made them.
+        const isAsLeft =
+            // A renamed glyph’s entries go by the name it had.
+            itemRenames.length > 0 ||
+            this._isAsHistoryLeftIt(
+                direction === 'undo'
+                    ? [...replayEntries].reverse()
+                    : replayEntries,
+                direction
+            );
+        const paths =
+            isAsLeft && this._locateHistoryEntries(buckets, direction);
         if (!paths) {
             console.warn(
                 `Skipping ${direction}: what history item ${item.id} changed is gone or was changed since`

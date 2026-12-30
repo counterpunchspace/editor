@@ -10,6 +10,7 @@ const {
     closeWindows,
     commitDrawing,
     deliver,
+    drawingOf,
     edit,
     openWindow,
     path,
@@ -462,3 +463,212 @@ test.each(Object.keys(FONT_EDITS))(
         expect(main.problems).toEqual([]);
     }
 );
+
+/** One step that isn’t about a single drawing. */
+function step(win, change) {
+    use(win);
+    win.engine.beginTransaction('step', null, {
+        compileChangeSource: 'keyboard-outline',
+        compileEditType: null
+    });
+    change(win);
+    win.engine.endTransaction();
+}
+const setKerning = (win, pair, value) =>
+    win.engine.recordChange(
+        ['masters', 0, 'kerning'],
+        pair,
+        win.engine.captureYDocFontJson().masters[0].kerning[pair],
+        value
+    );
+
+describe.each([
+    ['A', 'b'],
+    ['b', 'A']
+])('one step over %s and %s', (theirs, own) => {
+    const widths = (win) =>
+        [theirs, own].map((name) => stored(win, 'M1', name).width);
+    test.each([
+        ['collaborator’s', 100, 900, [901, 444], [901, 500]],
+        ['linked window’s', 900, 100, [333, 444], [901, 500]]
+    ])(
+        'undo never writes over the collaborator’s width (the %s stands)',
+        (_whose, linkedClient, otherClient, met, left) => {
+            const { main, linked, other } = openThree();
+            for (const [win, client] of [
+                [linked, linkedClient],
+                [other, otherClient]
+            ])
+                for (const name of ['A', 'b'])
+                    win.engine._docForId(`glyph:id-${name}`).clientID = client;
+            step(other, (win) => {
+                drawingOf(win, 'M1', theirs).width = 901;
+            });
+            deliver(other, main);
+            step(linked, (win) => {
+                drawingOf(win, 'M1', theirs).width = 333;
+                drawingOf(win, 'M1', own).width = 444;
+            });
+            deliver(linked, main, FROM_LINKED);
+            expect(widths(main)).toEqual(met);
+            use(main);
+            expect(main.engine.undo()).not.toBeNull();
+            expect(widths(main)).toEqual(left);
+            use(main);
+            expect(main.engine.redo()).not.toBeNull();
+            expect(widths(main)).toEqual(met);
+        }
+    );
+});
+
+const REDONE = {
+    'adds a contour to every drawing': (win) =>
+        step(win, () => {
+            for (const stationId of ['M1', 'M2']) {
+                const added = drawingOf(win, stationId).addPath(true);
+                added.appendNode(210, 570);
+                added.appendNode(242, 570);
+                added.appendNode(242, 622);
+            }
+        }),
+    'makes a point smooth': (win) =>
+        edit(win, (d) => {
+            path(d, 'q').nodes[2].smooth = true;
+        }),
+    'moves the component': (win) =>
+        edit(win, (d) => {
+            d.shapes[2].asComponent().transform = {
+                ...clone(d.shapes[2].asComponent().transform),
+                translation: [9, 9]
+            };
+        }),
+    'deletes the anchor': (win) => edit(win, (d) => d.removeAnchor(0)),
+    'sets kerning': (win) => step(win, () => setKerning(win, 'A:b', -50)),
+    ...STRUCTURAL
+};
+
+describe.each(Object.keys(REDONE))('after the linked window %s', (name) => {
+    test.each([
+        ['linked', 'main'],
+        ['linked', 'linked'],
+        ['main', 'linked']
+    ])('%s undoes it and %s redoes it', (undoes, redoes) => {
+        const { main, linked, other } = openThree();
+        // Near the edit, but it is not in the way.
+        step(other, (win) => {
+            path(drawingOf(win), 'q').nodes[1].x = 901;
+            drawingOf(win).anchors[0].y = 701;
+            setKerning(win, 'b:b', -9);
+        });
+        receive(linked, deliver(other, main));
+        const wins = { main, linked };
+        const share = () => {
+            deliver(linked, main, FROM_LINKED);
+            deliver(main, linked, FROM_MAIN);
+        };
+        const before = document(main);
+        REDONE[name](linked);
+        share();
+        const after = document(main);
+        expect(after).not.toEqual(before);
+        for (const [win, action, state] of [
+            [wins[undoes], 'undo', before],
+            [wins[redoes], 'redo', after]
+        ]) {
+            use(win);
+            expect(win.engine[action]()).not.toBeNull();
+            share();
+            expect(document(main)).toEqual(state);
+            expect(document(linked)).toEqual(state);
+        }
+        expect([...main.problems, ...linked.problems]).toEqual([]);
+    });
+});
+
+describe('main’s entries take the place of the linked window’s', () => {
+    /** The linked window’s 333 replaces a 901 it didn’t know. */
+    function editUnaware(linkedClient = 900, otherClient = 100) {
+        const { main, linked, other } = openThree(linkedClient, otherClient);
+        const { set, get } = VALUES.node;
+        edit(other, (d) => set(d, 901));
+        const theirs = deliver(other, main);
+        edit(linked, (d) => set(d, 333));
+        deliver(linked, main, FROM_LINKED);
+        return { main, linked, theirs, get };
+    }
+
+    test.each(['main', 'linked'])(
+        'undo in %s brings back the collaborator’s value, redo in the linked window the own',
+        (undoes) => {
+            const { main, linked, theirs, get } = editUnaware();
+            receive(linked, theirs);
+            deliver(main, linked, FROM_MAIN);
+            const win = { main, linked }[undoes];
+            // The linked window got the 901 after its edit: refused there.
+            const isRefused = undoes === 'linked';
+            expect(replay(win) === null).toBe(isRefused);
+            deliver(win, isRefused ? main : linked, FROM_MAIN);
+            for (const one of [main, linked])
+                expect(get(one)).toBe(isRefused ? 333 : 901);
+            if (isRefused) return;
+            const redone = replay(linked, 'redo');
+            deliver(linked, main, FROM_LINKED);
+            for (const one of [main, linked])
+                expect(get(one)).toBe(redone ? 333 : 901);
+        }
+    );
+
+    test('until they arrive, the linked window refuses', () => {
+        const { main, linked, theirs, get } = editUnaware();
+        const corrections = main.corrections.splice(0);
+        expect(corrections).toHaveLength(1);
+        receive(linked, theirs);
+        expect(replay(main)).not.toBeNull();
+        deliver(main, linked, FROM_MAIN);
+        expect(get(linked)).toBe(901);
+        expectRefused(linked, 'redo');
+        expect(get(linked)).toBe(901);
+    });
+
+    test('a window without the edit doesn’t take them', () => {
+        const { main, linked } = editUnaware();
+        const [correction] = main.corrections;
+        const late = openWindow('late', main.engine.encodeDocumentSet());
+        expect(late.engine.correctHistoryEntries(correction)).toBe(false);
+        expect(linked.engine.correctHistoryEntries(correction)).toBe(true);
+        expect(linked.engine.getChangeLog()[0].replayOldValue).toEqual(
+            main.engine.getChangeLog()[0].replayOldValue
+        );
+    });
+
+    test('a window opened later refuses what main refuses', () => {
+        const { main, get } = editUnaware(100, 900);
+        const late = openWindow('late', main.engine.encodeDocumentSet());
+        late.engine.importChangeLog(clone(main.engine.getChangeLog()));
+        expect(get(late)).toBe(901);
+        expectRefused(late);
+        expectRefused(main);
+    });
+});
+
+test('main reads the kerning once for a packet, not for every pair', () => {
+    const { main, linked, other } = openThree();
+    step(other, () => setKerning(other, 'b:b', -9));
+    receive(linked, deliver(other, main));
+    const reads = jest.spyOn(main.engine, '_readTopLevelJsonFromY');
+    const readsFor = (count) => {
+        step(linked, () => {
+            for (let index = 0; index < count; index += 1)
+                linked.engine.recordChange(
+                    ['masters', 0, 'kerning'],
+                    `y${count}-${index}:b`,
+                    undefined,
+                    -50
+                );
+        });
+        reads.mockClear();
+        deliver(linked, main, FROM_LINKED);
+        return reads.mock.calls.length;
+    };
+    expect(readsFor(1000)).toBe(readsFor(2));
+});

@@ -1,9 +1,9 @@
 /**
- * What an edit from another window of this user changed here. That window may
- * not have known a collaborator’s latest edit, so the values its history
- * entries carry can be older than the ones the edit met: undoing them would
- * put the collaborator’s node back where it was before. The documents, as
- * they were before and after the edit, say what it really changed.
+ * Compares what history entries say with what the documents hold. It is done
+ * twice. When main takes an edit from another window of this user: that window
+ * may not have known a collaborator’s latest edit, so the values its entries
+ * carry can be others than the ones the edit met here. And before an undo or
+ * redo writes: it may replace only what the edit itself left there.
  */
 import type { ChangeLogEntry } from './change-log';
 import type { EntryPath, ItemIds } from './history-items';
@@ -76,45 +76,49 @@ function entryFields(
 }
 
 /** One entry, with the values its replay writes. */
-export type RelayedEntry = {
+export type ComparedEntry = {
     entry: ChangeLogEntry;
     path: EntryPath;
     oldValue: unknown;
     newValue: unknown;
 };
 
-/**
- * False when entries of one part of a drawing (or, with no part, of one path)
- * don’t begin with what it held before them, or don’t end with what it holds
- * after them. `start` is null when only the end counts.
- */
-export function describesChange(
-    entries: RelayedEntry[],
+/** The fields that entries of one part say they began or ended with. */
+function saidBy(
+    entries: ComparedEntry[],
     part: string | null,
-    start: { before: unknown } | null,
-    after: unknown
-): boolean {
-    const first: Fields = new Map();
-    const last: Fields = new Map();
+    side: 'start' | 'end'
+): Fields | null {
+    const said: Fields = new Map();
     for (const { entry, path, oldValue, newValue } of entries) {
         const [left, right] = [oldValue, newValue].map((value) =>
             part === null
                 ? fieldsOf('', value)
                 : entryFields(path, entry.itemIds, value)
         );
-        if (!left || !right) return false;
-        for (const name of [...left.keys(), ...right.keys()]) {
-            if (!first.has(name)) first.set(name, left.get(name));
-            last.set(name, right.get(name));
-        }
+        if (!left || !right) return null;
+        for (const name of [...left.keys(), ...right.keys()])
+            if (side === 'end') said.set(name, right.get(name));
+            else if (!said.has(name)) said.set(name, left.get(name));
     }
-    const agrees = (said: Fields, value: unknown) => {
-        const held = fieldsOf(part ?? '', value);
-        return [...said].every(([name, field]) =>
-            isSame(field, held.get(name))
-        );
-    };
-    return (!start || agrees(first, start.before)) && agrees(last, after);
+    return said;
+}
+
+/**
+ * True when `value` is what entries of one part of a drawing (or, with no
+ * part, of one path) say it was at the start or the end of the edit. False
+ * too when they don’t say which items they mean.
+ */
+export function isWhatEntriesSay(
+    entries: ComparedEntry[],
+    part: string | null,
+    side: 'start' | 'end',
+    value: unknown
+): boolean {
+    const said = saidBy(entries, part, side);
+    if (!said) return false;
+    const held = fieldsOf(part ?? '', value);
+    return [...said].every(([name, field]) => isSame(field, held.get(name)));
 }
 
 export function holdsSame(left: unknown, right: unknown): boolean {
