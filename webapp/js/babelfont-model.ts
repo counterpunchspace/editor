@@ -9044,6 +9044,26 @@ export class Drawing extends ArrayElementBase {
         });
     }
     /**
+     * @internal Makes the shapes those of `next`, one by one, so undo touches
+     * no others. `renewed` names those that differ; the rest stay, in order.
+     */
+    _replaceShapes(
+        next: Babelfont.Shape[],
+        renewed: ReadonlySet<string>
+    ): void {
+        const kept = new Set(next.map(({ id }) => id));
+        const shapes = this.data.shapes ?? [];
+        for (let index = shapes.length - 1; index >= 0; index -= 1) {
+            const { id } = shapes[index];
+            if (!kept.has(id) || (id && renewed.has(id)))
+                this.removeShape(index, { skipAutomaticRebuild: true });
+        }
+        for (const [index, shape] of next.entries())
+            if (this.data.shapes?.[index]?.id !== shape.id)
+                this.insertShapeAt(index, shape);
+        recomputeMetricsKeysForModelDrawing(this);
+    }
+    /**
      * PM-11a: Atomically replace the shape at `index` with `replacementShapes`
      * in a single `shapes` splice and a single change-log record.
      */

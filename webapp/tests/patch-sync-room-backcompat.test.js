@@ -35,6 +35,9 @@ const {
 } = require('../js/change-bridge-ydoc');
 const { openCanvasWithPeer } = require('./helpers/canvas-with-peer');
 const {
+    installStructuralEditNotices
+} = require('../js/structural-edit-notices');
+const {
     COMMANDS,
     insertPoint,
     menu,
@@ -49,6 +52,12 @@ const WRITERS = fs
     .readdirSync(FIXTURES)
     .filter((name) => name.endsWith('.documentset.json'))
     .map((name) => name.replace('.documentset.json', ''));
+
+beforeAll(() => installStructuralEditNotices());
+const dismissNotices = () => {
+    for (const button of document.querySelectorAll('[aria-label="Dismiss"]'))
+        button.click();
+};
 
 function readDocumentSet(writer) {
     const file = JSON.parse(
@@ -384,7 +393,10 @@ describe.each(WRITERS)('a room written by %s', (writer) => {
             });
             c.edit('A', 'm-thin');
         });
-        afterEach(() => c.close());
+        afterEach(() => {
+            dismissNotices();
+            c.close();
+        });
 
         const nodeIds = () =>
             c.mine('A', 'm-thin').shapes[0].nodes.map(({ id }) => id);
@@ -444,6 +456,43 @@ describe.each(WRITERS)('a room written by %s', (writer) => {
             expectSameRooms();
         });
 
+        test('combines two simultaneous edits, and compiles', async () => {
+            const documentId = c.engine.documentIdForPath(['glyphs', 'A']);
+            c.engine._docForId(documentId).clientID = 1;
+            c.peer._docForId(documentId).clientID = 2 ** 32 - 1;
+            const before = nodeIds();
+            c.part();
+            for (const id of ['m-thin', 'm-black'])
+                c.collaborator(
+                    'A',
+                    (d) =>
+                        d.shapes.push({
+                            closed: true,
+                            nodes: [
+                                [10, 10],
+                                [90, 10],
+                                [90, 90]
+                            ].map(([x, y]) => ({ x, y, nodetype: 'Line' }))
+                        }),
+                    id
+                );
+            await insertPoint(c, 0, 0);
+            await c.meet();
+            expect(nodeIds()).toEqual(before);
+            const [combine] = [...document.querySelectorAll('button')].filter(
+                ({ textContent }) => textContent === 'Combine'
+            );
+            expect(combine.style.display).not.toBe('none');
+            combine.click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(nodeIds()).toHaveLength(before.length + 1);
+            for (const id of ['m-thin', 'm-black'])
+                expect(c.mine('A', id).shapes.at(-1).nodes).toHaveLength(3);
+            expectSameRooms();
+            compile(c.engine.encodeDocumentSet());
+            compile(c.peer.encodeDocumentSet());
+        });
+
         test('compiles', async () => {
             await insertPoint(c, 0, 0);
             c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 1 }];
@@ -468,7 +517,10 @@ describe('v0.5.0 and this version edit one drawing at once', () => {
         bytes: new Uint8Array(Buffer.from(bytes, 'base64'))
     });
     let c;
-    afterEach(() => c.close());
+    afterEach(() => {
+        dismissNotices();
+        c.close();
+    });
 
     async function editAtOnce(command, kind, canvasWins) {
         // Of two simultaneous writes the higher client id wins.
@@ -512,6 +564,7 @@ describe('v0.5.0 and this version edit one drawing at once', () => {
                     expect(moved).toBeUndefined();
                 else if (!command.moved?.includes('square2'))
                     expect([moved.x, moved.y]).toEqual([501, 300]);
+                dismissNotices();
                 if (canvasWins) c.close();
             }
         }
@@ -538,8 +591,27 @@ describe('v0.5.0 and this version edit one drawing at once', () => {
                     expect(after).toContain(id);
                 expect(after.length).toBeGreaterThan(nodesOf(before).length);
                 expect(c.theirs('n')).toEqual(c.mine('n'));
+                dismissNotices();
                 if (canvasWins) c.close();
             }
         }
     );
+
+    // v0.5.0 gives every shape a new id when it inserts a point, so what it
+    // edited can’t be told.
+    test('they aren’t combined', async () => {
+        let lost = 0;
+        for (const command of COMMANDS) {
+            await editAtOnce(command, 'structure', false);
+            const buttons = [...document.querySelectorAll('button')].filter(
+                ({ textContent }) => textContent === 'Combine'
+            );
+            lost += buttons.length;
+            for (const { style } of buttons) expect(style.display).toBe('none');
+            dismissNotices();
+            c.close();
+        }
+        // All but one rewrite the structure or move points, which are gone.
+        expect(lost).toBe(COMMANDS.length - 1);
+    });
 });

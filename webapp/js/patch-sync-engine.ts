@@ -220,6 +220,7 @@ import {
 import {
     mayChangeStructure,
     StructuralEditWatch,
+    type DrawingVersions,
     type LostStructuralEdit,
     type OwnEditSource,
     type StructuralBase
@@ -1855,6 +1856,13 @@ export class PatchSyncEngine {
         liveDoc: (documentId) => {
             const glyphId = glyphIdFromDocumentId(documentId);
             return glyphId ? this._liveGlyphDoc(glyphId) : undefined;
+        },
+        onMovedPointsRemoved: (edit) => {
+            window.dispatchEvent(
+                new CustomEvent<LostStructuralEdit>('moved-points-removed', {
+                    detail: edit
+                })
+            );
         },
         onLost: (edit) => {
             window.dispatchEvent(
@@ -11740,6 +11748,21 @@ export class PatchSyncEngine {
     ): StructuralBase[] {
         return this._structuralEdits.basesOf(documentId, update);
     }
+    /**
+     * The glyph document lost structural edits were in, and every drawing of
+     * it with both edits; null when that can’t be told any more.
+     */
+    structuralVersionsOf(
+        lost: readonly LostStructuralEdit[]
+    ): { doc: Y.Doc; versions: DrawingVersions[] } | null {
+        const documentId = lost[0]?.documentId;
+        if (!documentId || !this.hasResidentGlyphDocument(documentId))
+            return null;
+        const doc = this._docForId(documentId);
+        const versions =
+            doc && this._structuralEdits.versionsOf(documentId, doc, lost);
+        return doc && versions ? { doc, versions } : null;
+    }
     private _noteOwnStructuralEdit(
         documentId: string,
         update: Uint8Array,
@@ -11764,7 +11787,8 @@ export class PatchSyncEngine {
                     message.windowId,
                     this.windowId
                 ),
-                drawingIds: message.metadata.changedLayerIds
+                drawingIds: message.metadata.changedLayerIds,
+                isUndo: message.metadata.historyAction === 'undo'
             },
             source,
             bases

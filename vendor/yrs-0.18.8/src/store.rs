@@ -706,6 +706,75 @@ impl Store {
         result
     }
 
+    /// The entries `id` builds on that `before` does not, newest first and
+    /// with `id` itself (Counterpunch, CT-98).
+    pub fn map_entries_since(&self, id: &ID, before: Option<&ID>) -> Vec<ID> {
+        let mut known = MapEntryAncestry::default();
+        if let Some(before) = before {
+            known.add(&self.blocks, *before);
+        }
+        let mut found = Vec::new();
+        let mut next = Some(*id);
+        while let Some((at, item)) = next.and_then(|at| Some((at, self.blocks.held_item(&at)?))) {
+            for clock in (item.id.clock..=at.clock).rev() {
+                if known.has(&item.id, clock) {
+                    return found;
+                }
+                found.push(ID::new(item.id.client, clock));
+            }
+            next = item.origin;
+        }
+        found
+    }
+
+    /// What the writer of the block `id` had seen of the root map entry
+    /// `root[key]` when they next wrote it: the newest clock per client, and
+    /// the blocks visited (Counterpunch, CT-98). `None` when they haven't
+    /// written it since. An entry's writer had seen its `origin`, whatever
+    /// they had seen before, and all of that for the writers of those.
+    pub fn map_entry_clocks_seen(
+        &self,
+        root: &str,
+        key: &str,
+        id: &ID,
+    ) -> Option<(HashMap<ClientID, u32>, usize)> {
+        let mut by_client: HashMap<ClientID, Vec<ItemPtr>> = HashMap::new();
+        let mut steps = 0;
+        // Entries that lost to a simultaneous one are neighbours as well.
+        let mut next = self.types.get(root)?.map.get(key).copied();
+        while let Some(item) = next {
+            steps += 1;
+            by_client.entry(item.id.client).or_default().push(item);
+            next = item.left;
+        }
+        for items in by_client.values_mut() {
+            items.sort_unstable_by_key(|item| item.id.clock);
+        }
+        let first = by_client
+            .get(&id.client)?
+            .iter()
+            .find(|item| item.id.clock + item.len - 1 > id.clock)?;
+        let mut todo = vec![ID::new(
+            id.client,
+            first.id.clock.max(id.clock.saturating_add(1)),
+        )];
+        let mut seen: HashMap<ClientID, u32> = HashMap::new();
+        // Per client, how many of its entries were followed.
+        let mut followed: HashMap<ClientID, usize> = HashMap::new();
+        while let Some(at) = todo.pop() {
+            let newest = seen.entry(at.client).or_insert(at.clock);
+            *newest = (*newest).max(at.clock);
+            let count = followed.entry(at.client).or_default();
+            let items = by_client.get(&at.client).map_or(&[][..], Vec::as_slice);
+            while let Some(item) = items.get(*count).filter(|item| item.id.clock <= at.clock) {
+                steps += 1;
+                *count += 1;
+                todo.extend(item.origin);
+            }
+        }
+        Some((seen, steps))
+    }
+
     /// The map and key the entry `id` was written to.
     fn map_entry_slot(&self, id: &ID) -> Option<(BranchPtr, Arc<str>)> {
         let item = self.blocks.held_item(id)?;

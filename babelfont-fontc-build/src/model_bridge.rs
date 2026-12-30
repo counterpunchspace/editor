@@ -6395,6 +6395,22 @@ pub fn yrs_map_item_id_json(
     Ok(None)
 }
 
+/// Client and clock of the item of each key, two numbers a key; -1 and -1 for
+/// a key the map lacks. One call for a drawing's points instead of one each.
+#[wasm_bindgen]
+pub fn yrs_map_item_ids(handle: u32, map_id: u32, keys: Vec<String>) -> Result<Vec<f64>, JsValue> {
+    use yrs::Transact;
+    let (doc, map) = clone_yrs_map(handle, map_id)?;
+    let _txn = doc.transact();
+    Ok(keys
+        .iter()
+        .flat_map(|key| match map.as_ref().map_entry_id(key) {
+            Some((client, clock)) => [client as f64, f64::from(clock)],
+            None => [-1.0, -1.0],
+        })
+        .collect())
+}
+
 /// How the map entry `(client, clock)` stands to its key's current entry, or
 /// `None` when this document does not hold it. See
 /// `counterpunch_core::structure_history`.
@@ -6445,11 +6461,69 @@ pub fn yrs_doc_structure_entries_json(handle: u32) -> Result<String, JsValue> {
     })
 }
 
+/// The structure entries `(client, clock)` builds on that the one in `before`
+/// (`client, clock`, or empty) does not, newest first and with itself.
+#[wasm_bindgen]
+pub fn yrs_doc_structure_entries_since_json(
+    handle: u32,
+    client: f64,
+    clock: u32,
+    before: &[f64],
+) -> Result<String, JsValue> {
+    let before = match before {
+        [client, clock] => Some((*client as u64, *clock as u32)),
+        _ => None,
+    };
+    with_yrs_doc(handle, |doc| {
+        let entries = counterpunch_core::structure_history::entries_since(
+            doc,
+            (client as u64, clock),
+            before,
+        )
+        .map_err(err_to_js)?;
+        serde_json::to_string(&entries).map_err(err_to_js)
+    })
+}
+
+/// Per client the newest revision clock of a glyph that the writer of
+/// `(client, clock)` had seen in that commit, or `None` when it has none.
+#[wasm_bindgen]
+pub fn yrs_doc_commits_seen_by_writer_json(
+    handle: u32,
+    client: f64,
+    clock: u32,
+) -> Result<Option<String>, JsValue> {
+    with_yrs_doc(handle, |doc| {
+        counterpunch_core::structure_history::commits_seen_by_writer(doc, (client as u64, clock))
+            .map_err(err_to_js)?
+            .map(|seen| serde_json::to_string(&seen.clocks).map_err(err_to_js))
+            .transpose()
+    })
+}
+
 /// The drawing structures and deletions an update carries.
 #[wasm_bindgen]
 pub fn yjs_structures_in_update_json(update: &[u8]) -> Result<String, JsValue> {
     let found = counterpunch_core::structure_history::structures_in_update(update)
         .map_err(err_to_js)?;
+    serde_json::to_string(&found).map_err(err_to_js)
+}
+
+/// Two simultaneous structure edits of a glyph: `drawings` is a list of
+/// `{base, ours, theirs}`. `combined` has every drawing with both edits, or
+/// `refusal` says why not; `apart` the drawings that don't correspond now.
+#[wasm_bindgen]
+pub fn combine_structures_json(drawings: &str, order_matters: bool) -> Result<String, JsValue> {
+    use counterpunch_core::structure_combine::{
+        combine_structures, drawings_apart, DrawingVersions,
+    };
+    let drawings: Vec<DrawingVersions> = serde_json::from_str(drawings).map_err(err_to_js)?;
+    let result = combine_structures(&drawings, order_matters);
+    let found = serde_json::json!({
+        "apart": drawings_apart(&drawings),
+        "refusal": result.as_ref().err(),
+        "combined": result.ok(),
+    });
     serde_json::to_string(&found).map_err(err_to_js)
 }
 
