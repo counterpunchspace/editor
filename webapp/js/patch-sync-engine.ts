@@ -222,6 +222,7 @@ import {
     type StructuralBase
 } from './structural-edit-watch';
 import {
+    changedStructurePaths,
     HistoryItems,
     namesItemByPlace,
     valueInFont,
@@ -15174,6 +15175,48 @@ export class PatchSyncEngine {
             return { ...entry, replayOldValue: before, replayNewValue: after };
         });
     }
+    /**
+     * Before a collaborator’s packet that changes a drawing’s structure:
+     * returns what gives, after it, the paths of all contours and flags it
+     * changed. Its entries name only what they edited, but the structure
+     * comes as one value, with everything else as they had it.
+     */
+    private _watchCollaboratorStructure(
+        entries: ChangeLogEntry[]
+    ): () => string[] {
+        const drawings = new Map<string, () => unknown>();
+        for (const { path } of entries) {
+            const segments = historyPathSegments(String(path));
+            // One for all shapes covers everything; positions, transforms and
+            // data are stored by themselves.
+            const isStructural =
+                segments[4] === 'shapes' &&
+                segments.length > 5 &&
+                !/^([xy]|transform|format_specific)$/.test(
+                    segments[segments.length > 7 ? 8 : 6] ?? ''
+                );
+            if (!isStructural) continue;
+            const [, glyphName, , drawingId] = segments;
+            drawings.set(`glyphs.${glyphName}:layers.${drawingId}`, () =>
+                this.getYValue([
+                    'glyphs',
+                    glyphName,
+                    'layers',
+                    drawingId,
+                    'geometryTopology'
+                ])
+            );
+        }
+        const before = [...drawings].map(
+            ([at, read]) => [at, read, read()] as const
+        );
+        return () =>
+            before.flatMap(([at, read, was]) =>
+                changedStructurePaths(was, read()).map(
+                    (path) => `${at}:${path}`
+                )
+            );
+    }
     /** The drawings, glyphs and font keys a collaborator changed. */
     private _isTouchedByCollaborator(): (path: EntryPath) => boolean {
         const rootOf = (path: readonly (string | number)[]) =>
@@ -15816,6 +15859,9 @@ export class PatchSyncEngine {
                 options?.fromLinkedWindow && undoableRemoteEntries.length > 0
                     ? this._watchRelayedEdit(undoableRemoteEntries)
                     : null;
+            const findStructureTouches = options?.fromCollaborator
+                ? this._watchCollaboratorStructure(describedEntries)
+                : null;
             const settleRelayedReplay =
                 undoableRemoteEntries.length > 0
                     ? this._watchRelayedReplay(
@@ -16050,6 +16096,9 @@ export class PatchSyncEngine {
                         collabTouchEntries.flatMap(conflictTouchPathsForEntry),
                         collabTouchEntries
                     );
+                    const structureTouches = findStructureTouches?.() ?? [];
+                    if (structureTouches.length)
+                        this._noteCollaboratorTouches(structureTouches);
                 }
             }
             const syncResult = effectiveRemoteEntries.length

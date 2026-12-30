@@ -353,6 +353,50 @@ test('a whole drawing’s redo doesn’t bring back a width that lost', () => {
     expectRefused(main, 'redo');
 });
 
+/** The structure is one value: theirs has the own point as it was. */
+test.each([
+    [
+        'another point of the contour',
+        (win) =>
+            commitDrawing(win, (json) => {
+                contourQ(json).nodes[1].smooth = true;
+            })
+    ],
+    [
+        'another contour',
+        (win) => edit(win, (d) => path(d, 'p').insertNode(1, 150, 9, 'Line'))
+    ]
+])('a smooth point that lost to %s isn’t redone', (_what, change) => {
+    const { main, linked, other } = openThree(100, 900);
+    edit(linked, (d) => {
+        path(d, 'p').nodes[0].x = 7;
+    });
+    receive(other, deliver(linked, main, FROM_LINKED));
+    commitDrawing(linked, (json) => {
+        contourQ(json).nodes[3].smooth = true;
+    });
+    deliver(linked, main, FROM_LINKED);
+    expect(node(main, 'q3').smooth).toBe(true);
+    change(other);
+    deliver(other, main);
+    expect(node(main, 'q3').smooth).toBe(false);
+    expectRefused(main);
+    expectRefused(main, 'redo');
+});
+
+test('a collaborator’s other contour is not in the way', () => {
+    const { main, other } = openThree(100, 900);
+    commitDrawing(main, (json) => {
+        contourQ(json).nodes[3].smooth = true;
+    });
+    deliver(main, other);
+    edit(other, (d) => path(d, 'p').insertNode(1, 150, 9, 'Line'));
+    deliver(other, main);
+    expect(replay(main)).not.toBeNull();
+    expect(node(main, 'q3').smooth).toBe(false);
+    expect(node(main, 'p1')).toBeDefined();
+});
+
 test('only the own move of two is undone', () => {
     const { main, linked, other } = openThree(100, 900);
     edit(other, (d) => {

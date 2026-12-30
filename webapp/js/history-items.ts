@@ -154,6 +154,36 @@ function shapesOf(topology: unknown): ListItem[] {
     });
 }
 
+/**
+ * Paths of the contours and flags that differ between two stored structures.
+ * A structure is stored as one value, so one that somebody else writes also
+ * replaces what a simultaneous edit did to other contours and nodes.
+ */
+export function changedStructurePaths(
+    before: unknown,
+    after: unknown
+): string[] {
+    if (before === after) return [];
+    const was = new Map(shapesOf(before).map((shape) => [shape.id, shape]));
+    return shapesOf(after).flatMap((shape, at) => {
+        const other = was.get(shape.id);
+        if (!other) return [];
+        const [nodes, others] = [items(shape.nodes), items(other.nodes)];
+        const isRebuilt =
+            nodes.length !== others.length ||
+            nodes.some((node, place) => node.id !== others[place].id);
+        if (isRebuilt) return [`shapes.${at}.nodes`];
+        const flags = nodes.flatMap((node, place) =>
+            ['nodetype', 'smooth']
+                .filter((flag) => node[flag] !== others[place][flag])
+                .map((flag) => `shapes.${at}.nodes.${place}.${flag}`)
+        );
+        return shape.closed === other.closed
+            ? flags
+            : [...flags, `shapes.${at}.closed`];
+    });
+}
+
 /** The stored ids of a list of the font. */
 function fontItems(list: unknown): ListItem[] {
     const entries: unknown[] =
