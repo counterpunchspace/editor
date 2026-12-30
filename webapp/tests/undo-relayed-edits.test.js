@@ -183,6 +183,138 @@ describe.each(Object.keys(VALUES))('both change one %s', (name) => {
     });
 });
 
+/** A stroke’s pen points have ids, but history names them by their place. */
+describe('a value of a stroke’s pen point', () => {
+    const PEN = 'com.counterpunch.pen';
+    const setPenPoint = (win, place, key, value) =>
+        commitDrawing(win, (json) => {
+            contourQ(json).format_specific[PEN].penPoints[place][key] = value;
+        });
+    const penPoint = (win, place) =>
+        contourQ(stored(win)).format_specific[PEN].penPoints[place];
+
+    /** Both know the stroke; the collaborator then moves a node near it. */
+    function openStroke() {
+        const windows = openThree();
+        const { main, linked, other } = windows;
+        commitDrawing(main, (json) => {
+            contourQ(json).format_specific = {
+                [PEN]: {
+                    defaultWidth: 40,
+                    penPoints: [
+                        { id: 'pen-0', x: 400, y: 0, tensionOut: 1.6 },
+                        { id: 'pen-1', x: 450, y: 50, tensionIn: 1.6 }
+                    ]
+                }
+            };
+        });
+        const stroke = main.out.splice(0);
+        receive(linked, stroke, FROM_MAIN);
+        receive(other, stroke);
+        edit(other, (d) => {
+            path(d, 'p').nodes[1].x = 900;
+        });
+        const move = deliver(other, main);
+        receive(linked, move);
+        return windows;
+    }
+
+    test.each(['main', 'linked'])('%s undoes and redoes its own', (name) => {
+        const windows = openStroke();
+        const { main } = windows;
+        setPenPoint(windows[name], 1, 'tensionIn', 2.2);
+        if (name === 'linked') deliver(windows.linked, main, FROM_LINKED);
+        expect(penPoint(main, 1).tensionIn).toBe(2.2);
+        expect(replay(main)).not.toBeNull();
+        expect(penPoint(main, 1).tensionIn).toBe(1.6);
+        expect(replay(main, 'redo')).not.toBeNull();
+        expect(penPoint(main, 1).tensionIn).toBe(2.2);
+        expect(main.problems).toEqual([]);
+        expect(nodes(main).find(({ id }) => id === 'p1').x).toBe(900);
+    });
+
+    test('the collaborator’s value stands', () => {
+        const { main, other } = openStroke();
+        setPenPoint(main, 1, 'tensionIn', 2.2);
+        deliver(main, other);
+        setPenPoint(other, 1, 'tensionIn', 0.8);
+        deliver(other, main);
+        expectRefused(main);
+        expect(penPoint(main, 1).tensionIn).toBe(0.8);
+    });
+});
+
+/**
+ * Every value a drawing can hold is changed in turn, near a collaborator’s
+ * edit: undo has to find each one where its history entry says it is.
+ */
+test('each value of a drawing can be undone near a collaborator’s edit', () => {
+    const extra = (id) => ({
+        'com.example.data': {
+            flag: true,
+            pair: [1, 2],
+            records: [
+                { id: `${id}-r0`, size: 1, deep: [{ id: `${id}-d`, at: 3 }] },
+                { id: `${id}-r1`, size: 2, nodes: [{ id: 'n', x: 4 }] }
+            ],
+            plain: [{ size: 5 }]
+        }
+    });
+    const { main, other } = openThree();
+    commitDrawing(main, (json) => {
+        json.format_specific = extra('drawing');
+        json.anchors[0].format_specific = extra('anchor');
+        json.guides = [
+            {
+                id: 'guide',
+                name: 'g',
+                pos: { x: 1, y: 2, angle: 3 },
+                format_specific: extra('guide')
+            }
+        ];
+        for (const shape of json.shapes)
+            shape.format_specific = extra(shape.id);
+        contourQ(json).nodes[1].format_specific = extra('node');
+    });
+    deliver(main, other);
+    edit(other, (d) => {
+        path(d, 'p').nodes[1].x = 900;
+        d.anchors[0].x = 77;
+    });
+    deliver(other, main);
+
+    const leaves = [];
+    const collect = (value, at) => {
+        if (value && typeof value === 'object')
+            for (const [key, entry] of Object.entries(value))
+                collect(entry, [...at, key]);
+        else if (typeof value === 'number' || typeof value === 'boolean')
+            leaves.push(at);
+    };
+    const start = stored(main);
+    collect(start, []);
+    expect(leaves.length).toBeGreaterThan(80);
+
+    const refused = [];
+    for (const leaf of leaves) {
+        commitDrawing(main, (json) => {
+            const holder = leaf.slice(0, -1).reduce((v, key) => v[key], json);
+            const key = leaf.at(-1);
+            holder[key] =
+                typeof holder[key] === 'number'
+                    ? holder[key] + 1
+                    : !holder[key];
+        });
+        const isChanged =
+            JSON.stringify(stored(main)) !== JSON.stringify(start);
+        if (!isChanged) refused.push(`${leaf.join('.')} not written`);
+        else if (!replay(main)) refused.push(leaf.join('.'));
+        // The next one starts from the same drawing either way.
+        else expect(stored(main)).toEqual(start);
+    }
+    expect(refused).toEqual([]);
+});
+
 test('only the own move of two is undone', () => {
     const { main, linked, other } = openThree(100, 900);
     edit(other, (d) => {

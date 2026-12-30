@@ -18,23 +18,48 @@ const isItemList = (value: unknown): value is Record<string, unknown>[] =>
     Array.isArray(value) &&
     value.every((item) => isRecord(item) && typeof item.id === 'string');
 
-function addFields(fields: Fields, name: string, value: unknown): void {
+/**
+ * What the names say has to match the names entries give (`entryFields`):
+ * by id for the items of `isStoredList`, which is a drawing’s shapes,
+ * anchors or guides, or a shape’s nodes; by place in any other list, such
+ * as a stroke’s pen points, whether its items have ids or not.
+ */
+function addFields(
+    fields: Fields,
+    name: string,
+    value: unknown,
+    isStoredList = false
+): void {
     if (value === undefined || value === null) return;
-    if (isItemList(value)) {
-        fields.set(`${name}#`, value.map(({ id }) => id).join());
-        for (const item of value) addFields(fields, String(item.id), item);
+    if (Array.isArray(value)) {
+        const isOfItems = isItemList(value);
+        fields.set(
+            `${name}#`,
+            isOfItems ? value.map(({ id }) => id).join() : value.length
+        );
+        if (isOfItems && isStoredList)
+            for (const item of value) addItem(fields, String(item.id), item);
+        else
+            for (const [at, entry] of value.entries())
+                addFields(fields, `${name}.${at}`, entry);
     } else if (isRecord(value)) {
         for (const [key, entry] of Object.entries(value))
             if (key !== 'id') addFields(fields, `${name}.${key}`, entry);
-    } else if (Array.isArray(value)) {
-        fields.set(`${name}#`, value.length);
-        for (const [at, entry] of value.entries())
-            addFields(fields, `${name}.${at}`, entry);
     } else fields.set(name, value);
 }
-function fieldsOf(name: string, value: unknown): Fields {
+/** An item of a stored list; a shape’s nodes are such a list too. */
+function addItem(
+    fields: Fields,
+    id: string,
+    item: Record<string, unknown>
+): void {
+    for (const [key, entry] of Object.entries(item))
+        if (key !== 'id')
+            addFields(fields, `${id}.${key}`, entry, key === 'nodes');
+}
+function fieldsOf(name: string, value: unknown, isStoredList = false): Fields {
     const fields: Fields = new Map();
-    addFields(fields, name, value);
+    addFields(fields, name, value, isStoredList);
     return fields;
 }
 /** A field that isn’t there is one that is off or empty. */
@@ -59,20 +84,25 @@ function entryFields(
             typeof value === 'string' ? value.split(' ').map(Number) : [];
         return fieldsOf(String(path[5]), { x, y });
     }
+    /** Whether a segment at `at` is a place in a stored list. */
+    const isItemAt = (at: number): boolean =>
+        (at === 5 && DRAWING_LISTS.includes(String(path[4]))) ||
+        (at === 7 && path[4] === 'shapes' && path[6] === 'nodes');
     let name = String(path[4]);
     let next = 0;
     for (let at = 5; at < path.length; at += 1) {
-        const isItem =
-            (at === 5 && DRAWING_LISTS.includes(name)) ||
-            (at === 7 && path[4] === 'shapes' && path[6] === 'nodes');
-        if (!isItem) name += `.${path[at]}`;
+        if (!isItemAt(at)) name += `.${path[at]}`;
         else {
             const id = typeof path[at] === 'number' ? ids?.[next++] : path[at];
             if (!id) return null;
             name = String(id);
         }
     }
-    return fieldsOf(name, value);
+    if (!isItemAt(path.length - 1) || !isRecord(value))
+        return fieldsOf(name, value, isItemAt(path.length));
+    const fields: Fields = new Map();
+    addItem(fields, name, value);
+    return fields;
 }
 
 /** One entry, with the values its replay writes. */
@@ -117,7 +147,7 @@ export function isWhatEntriesSay(
 ): boolean {
     const said = saidBy(entries, part, side);
     if (!said) return false;
-    const held = fieldsOf(part ?? '', value);
+    const held = fieldsOf(part ?? '', value, part !== null);
     return [...said].every(([name, field]) => isSame(field, held.get(name)));
 }
 
