@@ -7,8 +7,6 @@
  *               (no empty-layer commit to Y.Doc); read-only fonts leave
  *               drawings untouched in both reinterpolateDrawingById and
  *               deleteDrawingById.
- *  - SY-2 (P1): rebasePythonExecutionBaseline parses real change-log.ts paths
- *               (colon/dot format + 'font') while keeping leading-'/' support.
  *  - SY-3 (P1): OutlineEditor withSuppressedModelRecording mutators and
  *               _syncCurrentGlyphToYDoc preflight assertLocalWriteAllowed so
  *               read-only fonts abort before mutating currentFontModel or
@@ -21,9 +19,6 @@ const {
     ReadOnlyFontError
 } = require('../js/patch-sync-engine');
 const { OutlineEditor } = require('../js/glyph-canvas/outline-editor');
-const {
-    rebasePythonExecutionBaseline
-} = require('../js/python-execution-baseline');
 const fontManagerModule = require('../js/font-manager');
 const fontManager = fontManagerModule.default ?? fontManagerModule.fontManager;
 const fontInterpolationModule = require('../js/font-interpolation');
@@ -418,83 +413,6 @@ describe('Cycle 64 Sync, Model & UI Audit Fixes', () => {
             expect(font.findGlyph('A').findDrawingById('M1')).toBeTruthy();
             expect(editor.selectedDrawingId).toBe('M1');
             expect(editor.drawingData).toBeTruthy();
-        });
-    });
-
-    describe('SY-2 (P1): rebasePythonExecutionBaseline parses real change-log.ts paths', () => {
-        test('folds colon-formatted glyph/layer paths, dotted glyph names, master paths, glyph add/delete, and font-wide rebase', () => {
-            const before = {
-                upm: 1000,
-                masters: [{ id: 'M1', kerning: { 'a,b': -10 } }],
-                glyphs: [
-                    { name: 'a', layers: [{ id: 'M1', width: 500 }] },
-                    { name: 'a.ss01', layers: [{ id: 'M1', width: 510 }] },
-                    { name: 'obsolete', layers: [{ id: 'M1', width: 400 }] }
-                ]
-            };
-            const live = {
-                upm: 1000,
-                masters: [{ id: 'M1', kerning: { 'a,b': -45 } }],
-                glyphs: [
-                    { name: 'a', layers: [{ id: 'M1', width: 620 }] },
-                    { name: 'a.ss01', layers: [{ id: 'M1', width: 630 }] },
-                    { name: 'added', layers: [{ id: 'M1', width: 700 }] }
-                ]
-            };
-
-            const rebased = JSON.parse(
-                rebasePythonExecutionBaseline(JSON.stringify(before), live, [
-                    'glyphs.a:layers.M1:width',
-                    'glyphs.a.ss01:layers.M1:width',
-                    'masters.M1.kerning',
-                    'glyphs.obsolete:',
-                    'glyphs.added:'
-                ])
-            );
-
-            expect(
-                rebased.glyphs.find((g) => g.name === 'a').layers[0].width
-            ).toBe(620);
-            expect(
-                rebased.glyphs.find((g) => g.name === 'a.ss01').layers[0].width
-            ).toBe(630);
-            expect(rebased.masters[0].kerning).toEqual({ 'a,b': -45 });
-            expect(
-                rebased.glyphs.find((g) => g.name === 'obsolete')
-            ).toBeUndefined();
-            expect(
-                rebased.glyphs.find((g) => g.name === 'added').layers[0].width
-            ).toBe(700);
-        });
-
-        test("folds font-wide 'font' path into full rebase while preserving leading-'/' compatibility", () => {
-            const before = { upm: 1000, glyphs: [] };
-            const live = { upm: 2048, glyphs: [{ name: 'x', layers: [] }] };
-
-            expect(
-                JSON.parse(
-                    rebasePythonExecutionBaseline(
-                        JSON.stringify(before),
-                        live,
-                        ['font']
-                    )
-                )
-            ).toEqual(live);
-
-            const slashBefore = {
-                glyphs: [{ name: 'a', layers: [{ id: 'M1', width: 500 }] }]
-            };
-            const slashLive = {
-                glyphs: [{ name: 'a', layers: [{ id: 'M1', width: 640 }] }]
-            };
-            const slashNext = JSON.parse(
-                rebasePythonExecutionBaseline(
-                    JSON.stringify(slashBefore),
-                    slashLive,
-                    ['/glyphs/a/layers/M1/width']
-                )
-            );
-            expect(slashNext.glyphs[0].layers[0].width).toBe(640);
         });
     });
 

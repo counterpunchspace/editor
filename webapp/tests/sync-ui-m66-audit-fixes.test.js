@@ -2,9 +2,6 @@
  * @jest-environment jsdom
  *
  * Cycle 66 Sync, Model & UI Audit Fixes:
- *  - SY-1 (P1): python-execution-baseline.ts writePath (index === current.length
- *               append) and deletePath (parseArrayIndex splice) for numeric array
- *               paths such as axes.1 / axes.0 / shapes.0.
  *  - SY-2 (P1): glyph-overview.ts duplicateSelectedGlyphs (sparse hydration guard
  *               + reportRefusedEdit) & convertSelection (reportRefusedEdit +
  *               window.currentFontModel === font guard across await), plus
@@ -21,9 +18,6 @@
  *               replaceSelectedPathsInPlace).
  */
 
-const {
-    rebasePythonExecutionBaseline
-} = require('../js/python-execution-baseline');
 const { ReadOnlyFontError } = require('../js/patch-sync-engine');
 const { applyCompositionPlan } = require('../js/skills/composition-applicator');
 require('../js/glyph-overview');
@@ -37,109 +31,6 @@ const confirmDialogModule = require('../js/ui/confirm-dialog');
 const compositionConversionModule = require('../js/skills/composition-conversion');
 const fontManagerModule = require('../js/font-manager');
 const fontManager = fontManagerModule.default ?? fontManagerModule.fontManager;
-
-describe('Cycle 66 SY-1: python-execution-baseline numeric array-index rebase', () => {
-    test('appends element when remote path targets index === current.length (axes.1)', () => {
-        const before = {
-            axes: [
-                {
-                    tag: 'wght',
-                    name: { en: 'Weight' },
-                    min: 400,
-                    default: 400,
-                    max: 700
-                }
-            ]
-        };
-        const live = {
-            axes: [
-                {
-                    tag: 'wght',
-                    name: { en: 'Weight' },
-                    min: 400,
-                    default: 400,
-                    max: 700
-                },
-                {
-                    tag: 'wdth',
-                    name: { en: 'Width' },
-                    min: 75,
-                    default: 100,
-                    max: 125
-                }
-            ]
-        };
-
-        const rebased = JSON.parse(
-            rebasePythonExecutionBaseline(JSON.stringify(before), live, [
-                'axes.1'
-            ])
-        );
-
-        expect(rebased.axes).toHaveLength(2);
-        expect(rebased.axes[1].tag).toBe('wdth');
-    });
-
-    test('deletes element when remote path targets numeric index removed from array (axes.0 and axes.1)', () => {
-        const before = {
-            axes: [
-                {
-                    tag: 'wght',
-                    name: { en: 'Weight' },
-                    min: 400,
-                    default: 400,
-                    max: 700
-                }
-            ]
-        };
-        const live = { axes: [] };
-
-        const rebasedEmpty = JSON.parse(
-            rebasePythonExecutionBaseline(JSON.stringify(before), live, [
-                'axes.0'
-            ])
-        );
-        expect(rebasedEmpty.axes).toEqual([]);
-
-        const beforeTwo = {
-            axes: [
-                {
-                    tag: 'wght',
-                    name: { en: 'Weight' },
-                    min: 400,
-                    default: 400,
-                    max: 700
-                },
-                {
-                    tag: 'wdth',
-                    name: { en: 'Width' },
-                    min: 75,
-                    default: 100,
-                    max: 125
-                }
-            ]
-        };
-        const liveOne = {
-            axes: [
-                {
-                    tag: 'wght',
-                    name: { en: 'Weight' },
-                    min: 400,
-                    default: 400,
-                    max: 700
-                }
-            ]
-        };
-
-        const rebasedTail = JSON.parse(
-            rebasePythonExecutionBaseline(JSON.stringify(beforeTwo), liveOne, [
-                'axes.1'
-            ])
-        );
-        expect(rebasedTail.axes).toHaveLength(1);
-        expect(rebasedTail.axes[0].tag).toBe('wght');
-    });
-});
 
 describe('Cycle 66 SY-2: GlyphOverview duplicate/convert and applyCompositionPlan guards', () => {
     let reportSpy;

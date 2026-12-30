@@ -3,6 +3,13 @@
 
 import { getActiveAssistantPythonExecution } from './assistant-execution-context';
 import { fontWindows } from './font-windows/window-registry';
+import {
+    openPythonEdit,
+    takeBaseline,
+    type PythonEditContext
+} from './python-edit-recorder';
+export { snapshotResidentGlyphsByName } from './python-edit-recorder';
+export { serializeFontCoreWithoutGlyphs } from './python-utils';
 
 // Flag to skip dirty checks during font loading operations
 let isLoadingFont = false;
@@ -164,122 +171,6 @@ export async function ensureLocalGlyphsHydratedForPython(
     }
 }
 
-import { serializeFontCoreWithoutGlyphs } from './python-utils';
-import {
-    copyRustDoc,
-    getRustDocHandle,
-    getRustDocMetaRevision,
-    getRustDocRevision
-} from './rust-doc-store';
-export { serializeFontCoreWithoutGlyphs };
-
-export function snapshotResidentGlyphsByName(
-    glyphs: unknown
-): Map<string, string> {
-    const snapshots = new Map<string, string>();
-    if (!Array.isArray(glyphs)) {
-        return snapshots;
-    }
-    for (const glyph of glyphs) {
-        if (!glyph || typeof glyph !== 'object') {
-            continue;
-        }
-        const name = (glyph as { name?: unknown }).name;
-        if (typeof name === 'string' && name.length > 0) {
-            snapshots.set(name, JSON.stringify(glyph));
-        }
-    }
-    return snapshots;
-}
-
-function isCloudFontActive(): boolean {
-    const cloudPlugin = window.cloudPlugin as
-        { activeAssetId?: string | null } | undefined;
-    const currentFont = window.fontManager?.currentFont as
-        { isCloudBacked?: () => boolean } | undefined;
-    return Boolean(
-        cloudPlugin?.activeAssetId ||
-        currentFont?.isCloudBacked?.() ||
-        window.windowRole?.isLinkedWindow?.()
-    );
-}
-
-function createScopedOrFullFontSnapshot(): {
-    beforeFontDataJson: string | null;
-    beforeCoreJson: string | null;
-    beforeGlyphJsonByName: Map<string, string> | null;
-    beforeRustDocHandle: number | null;
-    beforeRustDocRevision: number | null;
-    beforeRustDocMetaRevision: number | null;
-} {
-    const currentFont = window.fontManager?.currentFont;
-    if (!currentFont) {
-        return {
-            beforeFontDataJson: null,
-            beforeCoreJson: null,
-            beforeGlyphJsonByName: null,
-            beforeRustDocHandle: null,
-            beforeRustDocRevision: null,
-            beforeRustDocMetaRevision: null
-        };
-    }
-
-    currentFont.syncJsonFromModel();
-
-    const fontData = currentFont.babelfontData as
-        Record<string, unknown> | undefined;
-    // PM-288: On RustDoc-backed fonts (local, cloud, or linked), take an O(1)
-    // CoW RustDoc handle snapshot instead of serializing the entire font to
-    // JSON strings before Python runs.
-    const rustDocHandle = fontData ? getRustDocHandle(fontData) : null;
-    if (rustDocHandle !== null) {
-        return {
-            beforeFontDataJson: null,
-            beforeCoreJson: null,
-            beforeGlyphJsonByName: null,
-            beforeRustDocHandle: copyRustDoc(rustDocHandle),
-            beforeRustDocRevision: getRustDocRevision(rustDocHandle),
-            beforeRustDocMetaRevision: getRustDocMetaRevision(rustDocHandle)
-        };
-    }
-
-    // For large or sparse local fonts with structured `babelfontData`, snapshot
-    // font-core + per-glyph JSON strings separately so we never allocate a
-    // single 100 MB concatenated string or JSON.parse untouched glyphs after
-    // Python runs. Small fonts keep `beforeFontDataJson` directly.
-    const isSparseLocal = Boolean(
-        getLocalSparseFontManager()?.usesLocalSparseHydration?.() ??
-        getLocalSparseFontManager()?.isLocalSparseFont?.()
-    );
-    if (
-        !isCloudFontActive() &&
-        fontData &&
-        typeof fontData === 'object' &&
-        Array.isArray(fontData.glyphs) &&
-        (isSparseLocal || fontData.glyphs.length > 64)
-    ) {
-        return {
-            beforeFontDataJson: null,
-            beforeCoreJson: serializeFontCoreWithoutGlyphs(fontData),
-            beforeGlyphJsonByName: snapshotResidentGlyphsByName(
-                fontData.glyphs
-            ),
-            beforeRustDocHandle: null,
-            beforeRustDocRevision: null,
-            beforeRustDocMetaRevision: null
-        };
-    }
-
-    return {
-        beforeFontDataJson: currentFont.babelfontJson || null,
-        beforeCoreJson: null,
-        beforeGlyphJsonByName: null,
-        beforeRustDocHandle: null,
-        beforeRustDocRevision: null,
-        beforeRustDocMetaRevision: null
-    };
-}
-
 /**
  * Called before any Python code execution begins.
  * On local sparse fonts, pre-hydrates any glyphs the script will access before
@@ -322,16 +213,10 @@ function beforePythonExecution(code?: string, options?: { sync?: boolean }) {
 export function openPythonEditContext(code?: string) {
     const assistantExecution = getActiveAssistantPythonExecution();
     const bridge = window.patchSyncEngine;
-    const snapshot = createScopedOrFullFontSnapshot();
     // Returned to the caller. A second overlapping run must not replace the
     // context the first run will close.
     const historyContext = {
-        beforeFontDataJson: snapshot.beforeFontDataJson,
-        beforeCoreJson: snapshot.beforeCoreJson,
-        beforeGlyphJsonByName: snapshot.beforeGlyphJsonByName,
-        beforeRustDocHandle: snapshot.beforeRustDocHandle,
-        beforeRustDocRevision: snapshot.beforeRustDocRevision,
-        beforeRustDocMetaRevision: snapshot.beforeRustDocMetaRevision,
+        ...takeBaseline(),
         code: code ?? null,
         label: 'Python script',
         startedAt: Date.now(),
@@ -362,6 +247,7 @@ export function openPythonEditContext(code?: string) {
             bridge.setRecordingSuppressed(true);
         }
     }
+    openPythonEdit(historyContext);
     return historyContext;
 }
 

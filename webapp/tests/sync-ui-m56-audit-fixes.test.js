@@ -3,8 +3,6 @@
  *
  * Cycle 56 Sync, Model & UI Audit Fixes:
  *  - SY-1: Local sparse hydration skips tombstoned/deleted glyphs.
- *  - SY-2: rebasePythonExecutionBaseline matches .name/.id before numeric index,
- *          and handles remote keyed add/delete.
  *  - SY-3: Unified _glyphRevisionsAwaitingFetch Map<string, Set<string>> preserves
  *          multiple late revisions and prevents own-write clobbering.
  *  - SY-4: KerningEditorDialog.rowMatchesSearch uses RTL-swapped kerning groups.
@@ -24,9 +22,6 @@ const {
     GLYPH_SYNC_MAP_KEY,
     GLYPH_SYNC_REVISION_KEY
 } = require('../js/filesystem-plugins/cloud-document-set');
-const {
-    rebasePythonExecutionBaseline
-} = require('../js/python-execution-baseline');
 const { AxesManager } = require('../js/glyph-canvas/variations');
 
 function makeTwoGlyphFontJson() {
@@ -134,101 +129,6 @@ describe('Cycle 56 Sync, Model & UI Audit Fixes', () => {
                 false
             );
             engine.destroy();
-        });
-    });
-
-    describe('SY-2: rebasePythonExecutionBaseline keyed layers/masters, numeric glyph names, add/delete', () => {
-        test('rebases remote layer edits by layer id and station edits by master id', () => {
-            const before = {
-                masters: [
-                    {
-                        id: 'm-reg',
-                        name: { en: 'Regular' },
-                        kerning: { 'A:V': -50 }
-                    }
-                ],
-                glyphs: [
-                    {
-                        name: 'A',
-                        layers: [
-                            { id: 'layer-reg', name: 'Regular', width: 600 }
-                        ]
-                    }
-                ]
-            };
-            const live = {
-                masters: [
-                    {
-                        id: 'm-reg',
-                        name: { en: 'Regular' },
-                        kerning: { 'A:V': -80 }
-                    }
-                ],
-                glyphs: [
-                    {
-                        name: 'A',
-                        layers: [
-                            { id: 'layer-reg', name: 'Regular', width: 720 }
-                        ]
-                    }
-                ]
-            };
-            const next = JSON.parse(
-                rebasePythonExecutionBaseline(JSON.stringify(before), live, [
-                    'glyphs/A/layers/layer-reg/width',
-                    'masters/m-reg/kerning/A:V'
-                ])
-            );
-            expect(next.glyphs[0].layers[0].width).toBe(720);
-            expect(next.masters[0].kerning['A:V']).toBe(-80);
-        });
-
-        test('writes glyph named "1" by name rather than clobbering glyphs[1]', () => {
-            const before = {
-                glyphs: [
-                    { name: 'zero', layers: [{ id: 'l0', width: 500 }] },
-                    { name: 'other', layers: [{ id: 'lo', width: 550 }] },
-                    { name: '1', layers: [{ id: 'l1', width: 400 }] }
-                ]
-            };
-            const live = {
-                glyphs: [
-                    { name: 'zero', layers: [{ id: 'l0', width: 500 }] },
-                    { name: 'other', layers: [{ id: 'lo', width: 550 }] },
-                    { name: '1', layers: [{ id: 'l1', width: 480 }] }
-                ]
-            };
-            const next = JSON.parse(
-                rebasePythonExecutionBaseline(JSON.stringify(before), live, [
-                    'glyphs/1'
-                ])
-            );
-            expect(next.glyphs[1].name).toBe('other');
-            expect(next.glyphs[1].layers[0].width).toBe(550);
-            expect(next.glyphs[2].name).toBe('1');
-            expect(next.glyphs[2].layers[0].width).toBe(480);
-        });
-
-        test('handles remote glyph add and delete during Python execution', () => {
-            const before = {
-                glyphs: [
-                    { name: 'A', layers: [] },
-                    { name: 'removed', layers: [] }
-                ]
-            };
-            const live = {
-                glyphs: [
-                    { name: 'A', layers: [] },
-                    { name: 'added', layers: [{ id: 'l-new', width: 500 }] }
-                ]
-            };
-            const next = JSON.parse(
-                rebasePythonExecutionBaseline(JSON.stringify(before), live, [
-                    'glyphs/added',
-                    'glyphs/removed'
-                ])
-            );
-            expect(next.glyphs.map((g) => g.name)).toEqual(['A', 'added']);
         });
     });
 

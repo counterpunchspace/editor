@@ -2,13 +2,13 @@ import { PatchSyncEngine } from '../js/patch-sync-engine';
 import {
     openRustDoc,
     closeRustDoc,
-    copyRustDoc,
     createRustDocRootView,
     hydrateCloudGlyphsBatchInRust
 } from '../js/rust-doc-store';
 import { FONT_CORE_DOCUMENT_ID } from '../js/filesystem-plugins/cloud-document-set';
 import { FONT_FEATURES_DOCUMENT_ID } from '../js/filesystem-plugins/cloud-room-layout';
-import { diffFontDataToPatchPairs } from '../js/font-data-diff';
+import { Font } from '../js/babelfont-model';
+import { startScript } from './helpers/python-script';
 import { fontCompilation } from '../js/font-compilation';
 import '../js/change-bridge-init';
 
@@ -778,184 +778,111 @@ describe('PatchSyncEngine arrival-order permutation matrix (Layout 2 & Catch-Up 
         );
     });
 
-    describe('7. Mid-Python remote catch-up (glyph:*, features, kerning:*, font-core) + writable commit & read-only revert for BOTH baselines', () => {
-        test('rebases BOTH beforeFontDataJson and beforeRustDocHandle on all 4 catch-up kinds', () => {
-            const initialFont = makeFontJson([
-                makeGlyph('g0', 'id-g0', [0x41], 500),
-                makeGlyph('g1', 'id-g1', [0x42], 501)
-            ]);
-            const src = makeLayout2Engine('src-py', initialFont);
-            const dst = makeEmptyReceiver('dst-py');
-            const originalPyCtx = window.pythonExecutionHistoryContext;
-            let beforeRustDocHandle = null;
+    describe('7. Catch-up of every kind while a Python script waits', () => {
+        const edits = {
+            'glyph:id-g0': {
+                path: ['glyphs', 'g0', 'layers', 'M1', 'width'],
+                oldValue: 500,
+                newValue: 640,
+                compileChangeSource: 'width'
+            },
+            [FONT_FEATURES_DOCUMENT_ID]: {
+                path: ['features', 'features', 0, 1, 'code'],
+                oldValue: 'sub g0 by g1;',
+                newValue: 'sub g0 by g1;\n# remote',
+                compileChangeSource: 'feature-code'
+            },
+            'kerning:0': {
+                path: ['masters', 0, 'kerning', 'g0:g1'],
+                oldValue: -42,
+                newValue: -99,
+                compileChangeSource: 'kerning'
+            },
+            [FONT_CORE_DOCUMENT_ID]: {
+                path: ['upm'],
+                oldValue: 1000,
+                newValue: 2048,
+                compileChangeSource: 'font-info'
+            }
+        };
+        const holds = (font, width) => {
+            expect(
+                font.glyphs.map(({ layers: [drawing] }) => drawing.width)
+            ).toEqual([640, width]);
+            expect(font.features.features[0][1].code).toBe(
+                'sub g0 by g1;\n# remote'
+            );
+            expect(font.masters[0].kerning['g0:g1']).toBe(-99);
+            expect(font.upm).toBe(2048);
+        };
 
+        test.each([
+            [
+                'a font that can be changed records the script’s edit alone',
+                true
+            ],
+            ['a font that can’t be changed takes back the script’s', false]
+        ])('%s', (_title, isWritable) => {
+            const src = makeLayout2Engine(
+                'src-py',
+                makeFontJson([
+                    makeGlyph('g0', 'id-g0', [0x41], 500),
+                    makeGlyph('g1', 'id-g1', [0x42], 501)
+                ])
+            );
+            const dst = makeEmptyReceiver('dst-py');
+            const { cloudPlugin } = window;
+            const before = Object.fromEntries(
+                [
+                    'alert',
+                    'changeBridge',
+                    'cloudPlugin',
+                    'currentFontModel',
+                    'fontManager',
+                    'patchSyncEngine'
+                ].map((name) => [name, window[name]])
+            );
+            window.alert = jest.fn();
             try {
                 dst.engine.applyDocumentSetState(
                     src.engine.encodeDocumentSet()
                 );
-                const liveDocView = dst.engine.getDocView();
-
-                // Snapshot BOTH baselines simultaneously before Python runs.
-                const beforeFontDataJson = JSON.stringify(liveDocView);
-                beforeRustDocHandle = copyRustDoc(dst.docHandle);
-                window.pythonExecutionHistoryContext = {
-                    bridge: dst.engine,
-                    beforeFontDataJson,
-                    beforeRustDocHandle
-                };
-
-                // 1) Remote glyph:* catch-up (g0 width 500 -> 640)
-                commitSourceOps(src.engine, [
-                    {
-                        op: 'set',
-                        path: ['glyphs', 'g0', 'layers', 'M1', 'width'],
-                        oldValue: 500,
-                        newValue: 640,
-                        compileChangeSource: 'width'
-                    }
-                ]);
-                dst.engine.applyDocumentCatchUp(
-                    'glyph:id-g0',
-                    src.engine.encodeDocumentState('glyph:id-g0')
-                );
-
-                // 2) Remote features catch-up
-                commitSourceOps(src.engine, [
-                    {
-                        op: 'set',
-                        path: ['features'],
-                        oldValue: initialFont.features,
-                        newValue: {
-                            classes: { base: { code: 'g0 g1' } },
-                            prefixes: {
-                                languagesystems: {
-                                    code: 'languagesystem DFLT dflt;'
-                                }
-                            },
-                            features: [
-                                [
-                                    'ss01',
-                                    {
-                                        code: 'sub g0 by g1;\n# remote py',
-                                        automatic: false
-                                    }
-                                ]
-                            ]
-                        },
-                        compileChangeSource: 'feature-code'
-                    }
-                ]);
-                dst.engine.applyDocumentCatchUp(
-                    FONT_FEATURES_DOCUMENT_ID,
-                    src.engine.encodeDocumentState(FONT_FEATURES_DOCUMENT_ID)
-                );
-
-                // 3) Remote kerning:* catch-up (-42 -> -99)
-                commitSourceOps(src.engine, [
-                    {
-                        op: 'set',
-                        path: ['masters', 0, 'kerning', 'g0:g1'],
-                        oldValue: -42,
-                        newValue: -99,
-                        compileChangeSource: 'kerning'
-                    }
-                ]);
-                dst.engine.applyDocumentCatchUp(
-                    'kerning:0',
-                    src.engine.encodeDocumentState('kerning:0')
-                );
-
-                // 4) Remote font-core catch-up (upm 1000 -> 2048)
-                commitSourceOps(src.engine, [
-                    {
-                        op: 'set',
-                        path: ['upm'],
-                        oldValue: 1000,
-                        newValue: 2048,
-                        compileChangeSource: 'font-info'
-                    }
-                ]);
-                dst.engine.applyDocumentCatchUp(
-                    FONT_CORE_DOCUMENT_ID,
-                    src.engine.encodeDocumentState(FONT_CORE_DOCUMENT_ID)
-                );
-
-                // Verify BOTH baselines were rebased with all 4 remote updates!
-                const rebasedJson = JSON.parse(
-                    window.pythonExecutionHistoryContext.beforeFontDataJson
-                );
-                const rebasedRustRoot = createRustDocRootView(
-                    window.pythonExecutionHistoryContext.beforeRustDocHandle
-                );
-                for (const baseline of [rebasedJson, rebasedRustRoot]) {
-                    const g0 = baseline.glyphs.find((g) => g.name === 'g0');
-                    expect(g0.layers[0].width).toBe(640);
-                    expect(baseline.features.features[0][1].code).toBe(
-                        'sub g0 by g1;\n# remote py'
+                const script = startScript({
+                    engine: dst.engine,
+                    model: Font.fromData(dst.engine.getDocView())
+                });
+                script.run((font) => {
+                    font.findGlyph('g1').drawings[0].width = 700;
+                });
+                for (const [documentId, edit] of Object.entries(edits)) {
+                    window.cloudPlugin = cloudPlugin;
+                    commitSourceOps(src.engine, [{ op: 'set', ...edit }]);
+                    window.cloudPlugin = {
+                        canMutateCurrentAsset: () => isWritable
+                    };
+                    dst.engine.applyDocumentCatchUp(
+                        documentId,
+                        src.engine.encodeDocumentState(documentId)
                     );
-                    expect(baseline.masters[0].kerning['g0:g1']).toBe(-99);
-                    expect(baseline.upm).toBe(2048);
+                    script.run((font) => {
+                        font.findGlyph('g1').drawings[0].width += 1;
+                    });
                 }
-
-                // Simulate Python script mutating ONLY g1 width (501 -> 777).
-                liveDocView.glyphs[1].layers[0].width = 777;
-
-                // Writable commit diff: ONLY Python's g1 edit appears in diff against BOTH baselines!
-                const jsonDiff = diffFontDataToPatchPairs(
-                    rebasedJson,
-                    liveDocView
+                script.end();
+                const width = isWritable ? 704 : 501;
+                holds(
+                    JSON.parse(JSON.stringify(dst.engine.getDocView())),
+                    width
                 );
-                const rustDiff = diffFontDataToPatchPairs(
-                    rebasedRustRoot,
-                    liveDocView
-                );
-                for (const diff of [jsonDiff, rustDiff]) {
-                    expect(diff.length).toBe(1);
-                    expect(diff[0].forward.path).toEqual([
-                        'glyphs',
-                        'g1',
-                        'layers',
-                        'M1',
-                        'width'
-                    ]);
-                    expect(diff[0].forward.value).toBe(777);
-                }
-
-                // Read-only revert: restoring from rebased baseline discards g1=777
-                // while preserving all 4 remote catch-ups!
-                const revertedFromJson = JSON.parse(
-                    window.pythonExecutionHistoryContext.beforeFontDataJson
-                );
-                const revertedFromRust = JSON.parse(
-                    JSON.stringify(rebasedRustRoot)
-                );
-                for (const reverted of [revertedFromJson, revertedFromRust]) {
-                    expect(
-                        reverted.glyphs.find((g) => g.name === 'g1').layers[0]
-                            .width
-                    ).toBe(501);
-                    expect(
-                        reverted.glyphs.find((g) => g.name === 'g0').layers[0]
-                            .width
-                    ).toBe(640);
-                    expect(reverted.features.features[0][1].code).toBe(
-                        'sub g0 by g1;\n# remote py'
-                    );
-                    expect(reverted.masters[0].kerning['g0:g1']).toBe(-99);
-                    expect(reverted.upm).toBe(2048);
-                }
+                holds(dst.engine.captureYDocFontJson(), width);
+                expect([
+                    ...new Set(
+                        dst.engine.getChangeLog().map(({ path }) => path)
+                    )
+                ]).toEqual(isWritable ? ['glyphs.g1:layers.M1:width'] : []);
+                expect(window.alert).toHaveBeenCalledTimes(isWritable ? 0 : 1);
             } finally {
-                if (
-                    window.pythonExecutionHistoryContext?.beforeRustDocHandle !=
-                    null
-                ) {
-                    closeRustDoc(
-                        window.pythonExecutionHistoryContext.beforeRustDocHandle
-                    );
-                } else if (beforeRustDocHandle != null) {
-                    closeRustDoc(beforeRustDocHandle);
-                }
-                window.pythonExecutionHistoryContext = originalPyCtx;
+                Object.assign(window, before);
                 src.cleanup();
                 dst.cleanup();
             }
@@ -1054,7 +981,6 @@ describe('PatchSyncEngine arrival-order permutation matrix (Layout 2 & Catch-Up 
                         layoutKeysChanged: ['features']
                     },
                     affectedGlyphNames: [],
-                    pythonRebasePaths: ['features'],
                     committedEntries: [],
                     fromCollaborator: false
                 });
@@ -1070,7 +996,6 @@ describe('PatchSyncEngine arrival-order permutation matrix (Layout 2 & Catch-Up 
                         layoutKeysChanged: ['masters']
                     },
                     affectedGlyphNames: [],
-                    pythonRebasePaths: ['masters'],
                     committedEntries: [],
                     fromCollaborator: false
                 });
@@ -1086,7 +1011,6 @@ describe('PatchSyncEngine arrival-order permutation matrix (Layout 2 & Catch-Up 
                         layoutKeysChanged: []
                     },
                     affectedGlyphNames: ['g1'],
-                    pythonRebasePaths: ['glyphs.g1'],
                     committedEntries: [],
                     fromCollaborator: false
                 });
@@ -1111,7 +1035,6 @@ describe('PatchSyncEngine arrival-order permutation matrix (Layout 2 & Catch-Up 
                         layoutKeysChanged: []
                     },
                     affectedGlyphNames: [],
-                    pythonRebasePaths: ['glyphOrder'],
                     committedEntries: [],
                     fromCollaborator: false
                 });
