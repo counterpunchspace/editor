@@ -352,9 +352,7 @@ export class StructuralEditWatch {
     private _edits = new Map<string, WatchedEdit[]>();
     private _editCount = 0;
     private _settled = new Set<string>();
-    private _movedPoints = new MovedPointsWatch(
-        () => this._host.hasUnsentEdits?.() ?? false
-    );
+    private _movedPoints = new MovedPointsWatch();
 
     constructor(
         private _host: {
@@ -363,7 +361,6 @@ export class StructuralEditWatch {
             liveDoc(documentId: string): Y.Doc | undefined;
             onLost(edit: LostStructuralEdit): void;
             onMovedPointsRemoved?(edit: LostStructuralEdit): void;
-            hasUnsentEdits?(): boolean;
         }
     ) {}
 
@@ -417,6 +414,7 @@ export class StructuralEditWatch {
         if (!doc && !this._edits.has(documentId)) return null;
         return this._guard('before', documentId, null, () => {
             const found = parts.map(structuresIn);
+            this._movedPoints.noteRemote(documentId);
             const before = this._beforeRemote(documentId, doc, found);
             const moved =
                 doc && found.some(({ written }) => written.length)
@@ -916,7 +914,9 @@ export class StructuralEditWatch {
                     ({ drawing }) =>
                         [drawing, drawingMap(doc, drawing)!] as const
                 );
-        return this._movedPoints.find(documentId, drawings).map((moved) => ({
+        const found = this._movedPoints.find(documentId, drawings);
+        this._movedPoints.noteCrossed(doc, found);
+        return found.map((moved) => ({
             ...moved,
             outline: this._outline(documentId, doc, moved.drawingId)
         }));
@@ -930,16 +930,31 @@ export class StructuralEditWatch {
         told: readonly LostStructuralEdit[]
     ): void {
         const entries = moved.length ? doc.structureEntries() : [];
-        for (const { drawingId, author, points, outline } of moved) {
+        for (const { drawingId, points, outline } of moved) {
             const entry = entries.find(({ drawing }) => drawing === drawingId);
             // The notice of a lost structural edit has the moved points too.
             const isTold = told.some((edit) => edit.drawingId === drawingId);
             if (!entry || isTold || this._isOwn(documentId, entry.item))
                 continue;
             const left = new Set(pointIds(drawingMap(doc, drawingId)!));
-            const removed = points.filter(({ id }) => !left.has(id));
+            const seen = new Map<MovedPoints['points'][0]['commit'], boolean>();
+            const removed = points.filter(({ id, commit }) => {
+                if (left.has(id)) return false;
+                if (!seen.has(commit))
+                    seen.set(
+                        commit,
+                        this._movedPoints.wasSeen(
+                            documentId,
+                            doc,
+                            commit,
+                            entry.item
+                        )
+                    );
+                return !seen.get(commit);
+            });
             if (!removed.length) continue;
             const { item } = removed[0];
+            const { author } = removed[removed.length - 1].commit;
             recordCollabTrace(
                 'moved-points-removed',
                 [this._host.glyphName(documentId)],
