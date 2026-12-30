@@ -1,9 +1,8 @@
 /**
- * Compares what history entries say with what the documents hold. It is done
- * twice. When main takes an edit from another window of this user: that window
- * may not have known a collaborator’s latest edit, so the values its entries
- * carry can be others than the ones the edit met here. And before an undo or
- * redo writes: it may replace only what the edit itself left there.
+ * Compares what history entries say with what the documents hold, when an
+ * edit, undo or redo comes from another window of this user: that window may
+ * not have known a collaborator’s latest edit, so the values its entries
+ * carry can be others than the ones the step met here.
  */
 import type { ChangeLogEntry } from './change-log';
 import type { EntryPath, ItemIds } from './history-items';
@@ -17,6 +16,10 @@ const DRAWING_LISTS = ['shapes', 'anchors', 'guides'];
 const isItemList = (value: unknown): value is Record<string, unknown>[] =>
     Array.isArray(value) &&
     value.every((item) => isRecord(item) && typeof item.id === 'string');
+
+/** An entry may hold a list without the ids the documents gave it. */
+const IDS = '#ids';
+const idOf = ({ id }: Record<string, unknown>): string => String(id);
 
 /**
  * What the names say has to match the names entries give (`entryFields`):
@@ -32,14 +35,13 @@ function addFields(
 ): void {
     if (value === undefined || value === null) return;
     if (Array.isArray(value)) {
-        const isOfItems = isItemList(value);
-        fields.set(
-            `${name}#`,
-            isOfItems ? value.map(({ id }) => id).join() : value.length
-        );
-        if (isOfItems && isStoredList)
-            for (const item of value) addItem(fields, String(item.id), item);
-        else
+        fields.set(`${name}#`, value.length);
+        if (isItemList(value)) fields.set(name + IDS, value.map(idOf).join());
+        // Without ids, nothing says which item is which.
+        if (isStoredList) {
+            if (isItemList(value))
+                for (const item of value) addItem(fields, idOf(item), item);
+        } else
             for (const [at, entry] of value.entries())
                 addFields(fields, `${name}.${at}`, entry);
     } else if (isRecord(value)) {
@@ -148,7 +150,11 @@ export function isWhatEntriesSay(
     const said = saidBy(entries, part, side);
     if (!said) return false;
     const held = fieldsOf(part ?? '', value, part !== null);
-    return [...said].every(([name, field]) => isSame(field, held.get(name)));
+    return [...said].every(
+        ([name, field]) =>
+            isSame(field, held.get(name)) ||
+            (name.endsWith(IDS) && (!field || !held.get(name)))
+    );
 }
 
 export function holdsSame(left: unknown, right: unknown): boolean {

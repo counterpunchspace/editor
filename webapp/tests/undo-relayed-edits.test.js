@@ -170,6 +170,22 @@ describe.each(Object.keys(VALUES))('both change one %s', (name) => {
         expect(get(main)).toBe(333);
     });
 
+    test('undo after the linked window’s redo, which won, is refused', () => {
+        const { main, linked, other } = openThree(900, 100);
+        edit(linked, (d) => set(d, 10));
+        receive(other, deliver(linked, main, FROM_LINKED));
+        expect(replay(linked)).not.toBeNull();
+        receive(other, deliver(linked, main, FROM_LINKED));
+        // Main has the collaborator’s value; the linked window not yet.
+        edit(other, (d) => set(d, 50));
+        deliver(other, main);
+        expect(get(main)).toBe(50);
+        expect(replay(linked, 'redo')).not.toBeNull();
+        deliver(linked, main, FROM_LINKED);
+        expect(get(main)).toBe(10);
+        expectRefused(main);
+    });
+
     test('redo after the linked window’s undo, which lost, is refused', () => {
         const { main, linked, other } = openThree(100, 900);
         edit(linked, (d) => set(d, 333));

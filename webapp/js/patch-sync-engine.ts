@@ -15425,22 +15425,61 @@ export class PatchSyncEngine {
         return true;
     }
     /**
-     * False when the documents don’t hold what the edit (or its undo) left:
-     * a replay would write over a collaborator’s value.
+     * Any window calls this before it applies an undo or redo of another
+     * window of this user; what it returns, after. It gives the paths where
+     * the step met a collaborator’s change that window didn’t know: there,
+     * the edit’s entries no longer say what the documents hold, so it can’t
+     * be undone or redone again. Null when no collaborator changed anything
+     * near it.
      */
-    private _isAsHistoryLeftIt(
-        entries: ChangeLogEntry[],
-        direction: 'undo' | 'redo'
-    ): boolean {
-        const read = this._historyValueReader();
-        return this._historyGroupsNearCollaborators(entries).every((group) =>
-            isWhatEntriesSay(
-                this._comparedEntries(group.entries),
-                group.part,
-                direction === 'undo' ? 'end' : 'start',
-                read(group)
-            )
+    private _watchRelayedReplay(
+        [step]: ChangeLogEntry[],
+        documentId: string
+    ): (() => string[]) | null {
+        const { historyAction: direction, targetHistoryItemId } = step;
+        if (direction === 'change' || !this._collaboratorTouches.length)
+            return null;
+        // The packet has only previews of the values; this window’s own
+        // history has them. Automatic composites follow their bases.
+        const edit = this._changeLog.filter(
+            (entry) =>
+                entry.historyItemId === targetHistoryItemId &&
+                entry.historyAction === 'change' &&
+                !isDerivedDrawingChangePath(
+                    entry.path,
+                    entry.originatingGlyphName
+                )
         );
+        // A renamed glyph’s entries go by the name it had.
+        if (edit.some(({ glyphRenames }) => glyphRenames?.length)) return null;
+        const read = this._historyValueReader();
+        const watched = this._historyGroupsNearCollaborators(
+            edit.filter(
+                (entry) => this._documentIdForHistoryEntry(entry) === documentId
+            )
+        ).map((group) => ({ group, before: read(group) }));
+        if (!watched.length) return null;
+        return () => {
+            const readAfter = this._historyValueReader();
+            return watched.flatMap(({ group, before }) => {
+                const after = readAfter(group);
+                const said = this._comparedEntries(group.entries);
+                const [from, to] =
+                    direction === 'undo'
+                        ? (['end', 'start'] as const)
+                        : (['start', 'end'] as const);
+                // A whole glyph, drawing or list isn’t compared field by
+                // field: its entry may leave out what the documents add.
+                const isWhole =
+                    group.part === null &&
+                    typeof (after ?? before) === 'object';
+                const isAsSaid = isWhole
+                    ? !holdsSame(before, after)
+                    : isWhatEntriesSay(said, group.part, from, before) &&
+                      isWhatEntriesSay(said, group.part, to, after);
+                return isAsSaid ? [] : group.entries.map(({ path }) => path);
+            });
+        };
     }
     // ── Cross-window ─────────────────────────────────────────────
     /**
@@ -15739,6 +15778,13 @@ export class PatchSyncEngine {
                 options?.fromLinkedWindow && undoableRemoteEntries.length > 0
                     ? this._watchRelayedEdit(undoableRemoteEntries)
                     : null;
+            const findReplayCollisions =
+                undoableRemoteEntries.length > 0
+                    ? this._watchRelayedReplay(
+                          undoableRemoteEntries,
+                          resolvedDocumentId
+                      )
+                    : null;
             let didChange = false;
             const rollbackCreatedDocs = () => {
                 if (createdGlyphRollback) {
@@ -16019,6 +16065,7 @@ export class PatchSyncEngine {
             const replayEntriesToAppend =
                 (filledEntries && settleRelayedEdit?.(filledEntries)) ??
                 filledEntries;
+            const replayCollisions = findReplayCollisions?.() ?? [];
             if (this._yjsWorkerCallback) {
                 if (this._remoteAfterSyncBatch) {
                     for (let i = 0; i < parts.length; i += 1) {
@@ -16088,6 +16135,9 @@ export class PatchSyncEngine {
             if (replayEntriesToAppend) {
                 this._appendChangeLogEntries(replayEntriesToAppend);
                 this._lastLocalUpdateLogIndex = this._changeLog.length;
+                // After its own rows: the change is newer than the step.
+                if (replayCollisions.length)
+                    this._noteCollaboratorTouches(replayCollisions);
                 this._trimChangeLogIfNeeded();
             }
             const firstPart = parts[0];
@@ -22417,18 +22467,7 @@ export class PatchSyncEngine {
         }
         for (const entry of replayEntries)
             this._assertHistoryReplayValue(entry, direction);
-        // Judged in the order the edit made them.
-        const isAsLeft =
-            // A renamed glyph’s entries go by the name it had.
-            itemRenames.length > 0 ||
-            this._isAsHistoryLeftIt(
-                direction === 'undo'
-                    ? [...replayEntries].reverse()
-                    : replayEntries,
-                direction
-            );
-        const paths =
-            isAsLeft && this._locateHistoryEntries(buckets, direction);
+        const paths = this._locateHistoryEntries(buckets, direction);
         if (!paths) {
             console.warn(
                 `Skipping ${direction}: what history item ${item.id} changed is gone or was changed since`
