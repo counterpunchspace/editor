@@ -49,6 +49,27 @@ function keyedCollectionPathsOverlap(
     return false;
 }
 
+const isPlace = (segment: string): boolean => /^\d+$/.test(segment);
+
+/** Whether segment `at` names a shape of a drawing, or a node of a shape. */
+const isShapeItemAt = (segments: string[], at: number): boolean =>
+    segments[0] === 'glyphs' &&
+    segments[4] === 'shapes' &&
+    (at === 5 || (at === 7 && segments[6] === 'nodes'));
+
+export const isShapeItemPlace = (segments: string[], at: number): boolean =>
+    isShapeItemAt(segments, at) && isPlace(segments[at]);
+
+/** One path has the item’s place, the other its id: it may be the same. */
+const mayNameSameShapeItem = (
+    left: string[],
+    right: string[],
+    at: number
+): boolean =>
+    isShapeItemAt(left, at) &&
+    isShapeItemAt(right, at) &&
+    isPlace(left[at]) !== isPlace(right[at]);
+
 /**
  * Two change paths touch the same data when one contains the other,
  * compared segment by segment: a glyph name is one segment even with dots,
@@ -74,7 +95,10 @@ export function historyPathSegmentsOverlap(
     const shared = Math.min(leftSegments.length, rightSegments.length);
     let prefixMatches = true;
     for (let index = 0; index < shared; index += 1) {
-        if (leftSegments[index] !== rightSegments[index]) {
+        if (
+            leftSegments[index] !== rightSegments[index] &&
+            !mayNameSameShapeItem(leftSegments, rightSegments, index)
+        ) {
             prefixMatches = false;
             break;
         }
@@ -248,6 +272,40 @@ export function conflictTouchPathsForEntry(entry: {
         paths.push(joinPathWithGlyphSeparator(['glyphs', rename.newName]));
     }
     return paths;
+}
+
+/** `path` with the shapes and nodes it names by place named by their ids. */
+export function nameShapeItemsByIds(
+    path: string,
+    itemIds: (string | null)[]
+): string {
+    const segments = historyPathSegments(path);
+    let next = 0;
+    return joinPathWithGlyphSeparator(
+        segments.map((segment, at) =>
+            isShapeItemPlace(segments, at)
+                ? (itemIds[next++] ?? segment)
+                : segment
+        )
+    );
+}
+
+/**
+ * `conflictTouchPathsForEntry`, with shapes and nodes named by their stored
+ * ids, to compare an edit with what collaborators changed. They can have the
+ * same item at another place: a drawing’s structure is one value, so theirs
+ * can bring back a contour that was removed before the edit.
+ */
+export function conflictPathsByIdsForEntry(
+    entry: Parameters<typeof conflictTouchPathsForEntry>[0] & {
+        itemIds?: (string | null)[];
+    }
+): string[] {
+    const paths = conflictTouchPathsForEntry(entry);
+    const { itemIds } = entry;
+    return itemIds
+        ? paths.map((path) => nameShapeItemsByIds(path, itemIds))
+        : paths;
 }
 
 /**

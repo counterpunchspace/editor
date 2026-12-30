@@ -9,6 +9,7 @@ const {
     clone,
     closeWindows,
     commitDrawing,
+    commitDrawings,
     deliver,
     drawingOf,
     edit,
@@ -382,6 +383,150 @@ test.each([
     expect(node(main, 'q3').smooth).toBe(false);
     expectRefused(main);
     expectRefused(main, 'redo');
+});
+
+test('a point is known by its id when a collaborator brings a contour back', () => {
+    const { linked, other } = openThree(100, 900);
+    commitDrawing(linked, (json) => {
+        json.shapes = json.shapes.filter(({ id }) => id !== 'p');
+    });
+    // Its contour is the first here, and the second again after theirs.
+    commitDrawing(linked, (json) => {
+        contourQ(json).nodes[0].smooth = true;
+    });
+    commitDrawing(other, (json) => {
+        json.shapes[0].nodes[4].smooth = true;
+    });
+    deliver(other, linked);
+    expect(node(linked, 'p4').smooth).toBe(true);
+    expect(node(linked, 'q0').smooth).toBe(false);
+    expectRefused(linked);
+});
+
+test('a position is one value: their y also takes back a simultaneous x', () => {
+    const { linked, other } = openThree(100, 900);
+    commitDrawing(linked, (json) => {
+        contourQ(json).nodes[1].x = 470;
+    });
+    commitDrawing(other, (json) => {
+        contourQ(json).nodes[1].y = 33;
+    });
+    deliver(other, linked);
+    expect(node(linked, 'q1')).toMatchObject({ x: 450, y: 33 });
+    expectRefused(linked);
+});
+
+test('a collaborator who doesn’t know of a rename is still in the way', () => {
+    const { linked, other } = openThree(100, 900);
+    use(linked);
+    linked.model.renameGlyphs(new Map([['A', 'AA']]));
+    const renamed = stored(linked, 'M1', 'AA');
+    renamed.shapes[1].nodes[1].x = 470;
+    commitDrawings(linked, { AA: renamed }, 'M1', 'edit');
+    edit(other, (d) => {
+        path(d, 'q').nodes[1].x = 999;
+    });
+    deliver(other, linked);
+    const x = () =>
+        stored(linked, 'M1', 'AA')
+            .shapes.flatMap(({ nodes = [] }) => nodes)
+            .find(({ id }) => id === 'q1').x;
+    expect(x()).toBe(999);
+    use(linked);
+    expect(linked.engine.undo('AA', 'M1')).toBeNull();
+    expect(x()).toBe(999);
+});
+
+test.each([
+    [
+        'scales a component I moved',
+        (d) => {
+            d.shapes[2].transform = {
+                ...d.shapes[2].transform,
+                translation: [70, 5]
+            };
+        },
+        (d) => {
+            d.shapes[2].transform = { ...d.shapes[2].transform, scale: [2, 2] };
+        },
+        (win) => stored(win).shapes[2].transform,
+        { translation: [5, 5], scale: [2, 2] }
+    ],
+    [
+        'adds data to a contour I added data to',
+        (d) => {
+            d.shapes[1].format_specific = { old: 1, a: 1 };
+        },
+        (d) => {
+            d.shapes[1].format_specific = {
+                ...d.shapes[1].format_specific,
+                b: 2
+            };
+        },
+        (win) => stored(win).shapes[1].format_specific,
+        { old: 1, b: 2 }
+    ]
+])('undo goes on when a collaborator %s', (_what, mine, theirs, read, left) => {
+    const { main, other } = openThree(100, 900);
+    commitDrawing(main, (d) => {
+        d.shapes[1].format_specific = { old: 1 };
+    });
+    commitDrawing(main, mine);
+    deliver(main, other);
+    commitDrawing(other, theirs);
+    deliver(other, main);
+    expect(replay(main)).not.toBeNull();
+    expect(read(main)).toMatchObject(left);
+});
+
+test('a move in a contour that was reordered here is not in the way', () => {
+    const { linked, other } = openThree(100, 900);
+    edit(linked, (d) => d.moveShapes([0], 'forward'));
+    commitDrawing(linked, (json) => {
+        contourQ(json).nodes[1].x = 470;
+    });
+    commitDrawing(other, (json) => {
+        json.shapes[0].nodes[4].x = 12;
+    });
+    deliver(other, linked);
+    expect(node(linked, 'p4').x).toBe(12);
+    expect(replay(linked)).not.toBeNull();
+    expect(node(linked, 'q1').x).toBe(450);
+    expect(node(linked, 'p4').x).toBe(12);
+});
+
+test('a contour that was deleted here while they moved its point stays so', () => {
+    const { linked, other } = openThree(100, 900);
+    commitDrawing(linked, (json) => {
+        json.shapes = json.shapes.filter(({ id }) => id !== 'p');
+    });
+    commitDrawing(other, (json) => {
+        json.shapes[0].nodes[4].x = 12;
+    });
+    deliver(other, linked);
+    expectRefused(linked);
+});
+
+test('whether a big edit can be undone is known quickly', () => {
+    const { main } = openThree(100, 900);
+    const nodes = Array.from({ length: 1000 }, (_, place) => ({
+        id: `n${place}`,
+        x: place,
+        y: 0,
+        nodetype: 'Line',
+        smooth: false
+    }));
+    commitDrawing(main, (json) => {
+        contourQ(json).nodes = nodes;
+    });
+    commitDrawing(main, (json) => {
+        for (const point of contourQ(json).nodes) point.y += 5;
+        for (const point of contourQ(json).nodes) point.x += 5;
+    });
+    const start = performance.now();
+    expect(main.engine.canUndo('A', 'M1')).toBe(true);
+    // Every entry once looked through all others: 4 s for 600 points.
+    expect(performance.now() - start).toBeLessThan(3000);
 });
 
 test('a collaborator’s other contour is not in the way', () => {
