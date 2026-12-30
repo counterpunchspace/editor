@@ -200,6 +200,16 @@ class Sequence {
         return known;
     }
 
+    /** What the user’s other window set to the same value is their own. */
+    noteAgreed(win, source) {
+        const sources = this.noteValues(source, false);
+        for (const [id, known] of this.values.get(win)) {
+            const same = sources.get(id);
+            if (same && !same.isTheirs && same.value === known.value)
+                known.isTheirs = false;
+        }
+    }
+
     userOf(win) {
         return win.name.startsWith('linked') ? 'main' : win.name.split('-')[0];
     }
@@ -340,7 +350,10 @@ class Sequence {
     relay(user) {
         if (!user.linked) return;
         const packets = this.take(user, user.linked);
-        this.apply(user.win, packets, FROM_LINKED);
+        for (const packet of packets) {
+            this.apply(user.win, [packet], FROM_LINKED);
+            this.noteAgreed(user.win, user.linked);
+        }
         this.collect(user);
         user.toLinked.push([null, user.win.corrections.splice(0)]);
         user.pending.push(...packets);
@@ -406,8 +419,11 @@ class Sequence {
 
     toLinked(user) {
         for (const [packet, options] of user.toLinked.splice(0))
-            if (packet) this.apply(user.linked, [packet], options);
-            else correct({ corrections: options }, user.linked);
+            if (packet) {
+                this.apply(user.linked, [packet], options);
+                if (options === FROM_MAIN)
+                    this.noteAgreed(user.linked, user.win);
+            } else correct({ corrections: options }, user.linked);
     }
 
     catchUp(user) {
@@ -813,7 +829,9 @@ class Sequence {
             if (this.random() < 0.8) this.share(user);
             const win = this.pick([user.win, user.linked]);
             const target = stored(win, station) ? station : null;
-            const isDone = this.replay(win, action, target);
+            const isDone = this.notingDeletions(win, () =>
+                this.replay(win, action, target)
+            );
             this.note(user, win);
             this.collect(user);
             if (isDone) done.push(`${action} in ${win.name}`);
@@ -833,17 +851,11 @@ class Sequence {
         this.settle();
     }
 
-    /** An edit, and what the checks need to know of it. */
-    editAsUser(user, win, wanted = null) {
+    /** Who deletes a drawing had seen what it was built on. */
+    notingDeletions(win, act) {
         const structures = () => win.engine._docForId(GLYPH).structureEntries();
         const before = structures();
-        const sent = win.out.length;
-        const did = this.edit(win, wanted);
-        this.noteValues(win, false);
-        this.noteItems(user, win);
-        this.noteCollisions(user, win, win.out.slice(sent));
-        this.note(user, win);
-        // Who deletes a drawing had seen what it was built on.
+        const done = act();
         const left = structures().map(({ map }) => keyOf(map));
         for (const { map, item } of before)
             if (!left.includes(keyOf(map))) {
@@ -853,6 +865,17 @@ class Sequence {
                     if (entry) entry.deletedKnowingly = true;
                 }
             }
+        return done;
+    }
+
+    /** An edit, and what the checks need to know of it. */
+    editAsUser(user, win, wanted = null) {
+        const sent = win.out.length;
+        const did = this.notingDeletions(win, () => this.edit(win, wanted));
+        this.noteValues(win, false);
+        this.noteItems(user, win);
+        this.noteCollisions(user, win, win.out.slice(sent));
+        this.note(user, win);
         // The window relays its edits in the order it made them.
         if (win === user.win) this.collect(user);
         return did;
