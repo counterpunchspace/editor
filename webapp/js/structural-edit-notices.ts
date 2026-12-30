@@ -155,6 +155,10 @@ function namesOf(edits: readonly LostEdit[]): string {
     );
 }
 
+/** Points moved, no structural edit: there is nothing to combine. */
+const isMove = ({ cause }: LostEdit): boolean =>
+    cause === 'moved-points-removed';
+
 /** The notice for lost edits that came in together. */
 export function lostEditMessage(edits: readonly LostEdit[]): string {
     const isDeleted = ({ cause }: LostEdit): boolean =>
@@ -164,6 +168,8 @@ export function lostEditMessage(edits: readonly LostEdit[]): string {
         return edits.length > 1
             ? `${subject} was lost because the drawings were deleted at the same time.`
             : `${subject} was lost because the drawing was deleted at the same time.`;
+    if (edits.every(isMove))
+        return `Points you moved in ${namesOf(edits)} are gone, because a collaborator changed the outline at the same time.`;
     if (edits.every(({ cause }) => cause === 'own-window'))
         return `${subject} was replaced by a simultaneous edit in another of your windows.`;
     if (edits.every(({ cause }) => cause === 'collaborator'))
@@ -171,8 +177,9 @@ export function lostEditMessage(edits: readonly LostEdit[]): string {
     return `${subject} was replaced by simultaneous edits.`;
 }
 
+/** The structural edits of one glyph. */
 const editsOf = (edits: readonly LostEdit[], documentId: string): LostEdit[] =>
-    edits.filter((edit) => edit.documentId === documentId);
+    edits.filter((edit) => edit.documentId === documentId && !isMove(edit));
 
 /** Looks again at what the lost edits of one glyph and those that stand give. */
 function assess({ edits, combined }: OpenNotice, documentId: string): void {
@@ -532,4 +539,5 @@ export function installStructuralEditNotices(): void {
     if (installed || typeof window === 'undefined') return;
     installed = true;
     window.addEventListener('structural-edit-lost', onStructuralEditLost);
+    window.addEventListener('moved-points-removed', onStructuralEditLost);
 }

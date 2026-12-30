@@ -26,11 +26,6 @@ export interface UpdateStructures {
     }>;
     deleted: YjsItemRange[];
 }
-/**
- * How a map entry stands to its key’s current entry. `lost` holds the asked
- * entry and those it builds on that the current entry does not build on;
- * `rival` is the entry that was written over `common` instead.
- */
 /** Two simultaneous structure edits of a glyph; lists follow its drawings. */
 export interface CombinedStructures {
     /** Null when they can’t be combined; `refusal` says why. */
@@ -43,6 +38,11 @@ export interface CombinedStructures {
     /** The drawings that corresponded to others and now don’t. */
     apart: number[];
 }
+/**
+ * How a map entry stands to its key’s current entry. `lost` holds the asked
+ * entry and those it builds on that the current entry does not build on;
+ * `rival` is the entry that was written over `common` instead.
+ */
 export interface MapEntryRelation {
     current: YjsItemId | null;
     common: YjsItemId | null;

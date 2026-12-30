@@ -1796,6 +1796,14 @@ export class PatchSyncEngine {
         new Set<HistoryReplayProblemListener>();
     /** Finds structural edits of this user that simultaneous ones replaced. */
     private _structuralEdits = new StructuralEditWatch({
+        hasUnsentEdits: () => {
+            const cloud = window.cloudPlugin;
+            const assetId = cloud?.activeAssetId;
+            return (
+                !!assetId &&
+                (cloud?.getAssetPendingSyncCount?.(assetId) ?? 0) > 0
+            );
+        },
         glyphName: (documentId) => {
             const glyphId = glyphIdFromDocumentId(documentId) ?? documentId;
             return (
@@ -1807,6 +1815,13 @@ export class PatchSyncEngine {
         liveDoc: (documentId) => {
             const glyphId = glyphIdFromDocumentId(documentId);
             return glyphId ? this._liveGlyphDoc(glyphId) : undefined;
+        },
+        onMovedPointsRemoved: (edit) => {
+            window.dispatchEvent(
+                new CustomEvent<LostStructuralEdit>('moved-points-removed', {
+                    detail: edit
+                })
+            );
         },
         onLost: (edit) => {
             window.dispatchEvent(
@@ -11731,7 +11746,8 @@ export class PatchSyncEngine {
                     message.windowId,
                     this.windowId
                 ),
-                drawingIds: message.metadata.changedLayerIds
+                drawingIds: message.metadata.changedLayerIds,
+                isUndo: message.metadata.historyAction === 'undo'
             },
             source,
             bases

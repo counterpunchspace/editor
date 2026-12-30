@@ -18,6 +18,11 @@ import {
     recordCollabTrace
 } from './collab-trace';
 import { Logger } from './logger';
+import {
+    MovedPointsWatch,
+    pointIds,
+    type MovedPoints
+} from './moved-points-watch';
 import type * as Y from './rust-yrs';
 import {
     structuresInUpdateV1,
@@ -48,6 +53,8 @@ export type StructuralEditAuthor = {
     commitId: string;
     /** The drawings its message names, for an edit whose drawing is gone. */
     drawingIds?: string[];
+    /** It undoes a step. */
+    isUndo?: boolean;
 };
 
 /** One drawing of one of this user’s edits that did not survive. */
@@ -68,7 +75,9 @@ export type LostStructuralEdit = {
         /** By whom isn’t known: a deletion doesn’t say who made it. */
         | 'drawing-deleted'
         /** The drawing was deleted and made again. */
-        | 'drawing-recreated';
+        | 'drawing-recreated'
+        /** Not a structural edit: points this user moved were removed. */
+        | 'moved-points-removed';
     /** The author’s outline, or null when it can’t be rebuilt any more. */
     shapes: Record<string, unknown>[] | null;
     /** The edit’s commit and those lost with it. */
@@ -132,6 +141,8 @@ export type RemoteStructureApply = {
     outlines: Map<string, Record<string, unknown>[]>;
     /** Entries of the write with a structure that twins had replaced. */
     restoring: RestoringEntry[];
+    /** What this user moved lately, with the outline it gave. */
+    moved: Array<MovedPoints & { outline: Record<string, unknown>[] | null }>;
 };
 
 type RestoringEntry = { item: YjsItemId; content: string };
@@ -341,6 +352,9 @@ export class StructuralEditWatch {
     private _edits = new Map<string, WatchedEdit[]>();
     private _editCount = 0;
     private _settled = new Set<string>();
+    private _movedPoints = new MovedPointsWatch(
+        () => this._host.hasUnsentEdits?.() ?? false
+    );
 
     constructor(
         private _host: {
@@ -348,6 +362,8 @@ export class StructuralEditWatch {
             /** The document if it is live here; it is not woken for this. */
             liveDoc(documentId: string): Y.Doc | undefined;
             onLost(edit: LostStructuralEdit): void;
+            onMovedPointsRemoved?(edit: LostStructuralEdit): void;
+            hasUnsentEdits?(): boolean;
         }
     ) {}
 
@@ -399,9 +415,16 @@ export class StructuralEditWatch {
     ): RemoteStructureApply | null {
         if (!documentId.startsWith('glyph:')) return null;
         if (!doc && !this._edits.has(documentId)) return null;
-        return this._guard('before', documentId, null, () =>
-            this._beforeRemote(documentId, doc, parts.map(structuresIn))
-        );
+        return this._guard('before', documentId, null, () => {
+            const found = parts.map(structuresIn);
+            const before = this._beforeRemote(documentId, doc, found);
+            const moved =
+                doc && found.some(({ written }) => written.length)
+                    ? this._movedLately(documentId, doc)
+                    : [];
+            if (!before && !moved.length) return null;
+            return { outlines: new Map(), restoring: [], ...before, moved };
+        });
     }
 
     /**
@@ -411,11 +434,16 @@ export class StructuralEditWatch {
     report(
         documentId: string,
         doc: Y.Doc,
-        before: RemoteStructureApply = { outlines: new Map(), restoring: [] }
+        before: RemoteStructureApply = {
+            outlines: new Map(),
+            restoring: [],
+            moved: []
+        }
     ): void {
-        this._guard('report', documentId, undefined, () =>
-            this._report(documentId, doc, before)
-        );
+        this._guard('report', documentId, undefined, () => {
+            const told = this._report(documentId, doc, before);
+            this._reportMoved(documentId, doc, before.moved, told);
+        });
     }
 
     /**
@@ -581,6 +609,12 @@ export class StructuralEditWatch {
         bases: readonly StructuralBase[]
     ): void {
         const { written, deleted } = structuresIn(update);
+        this._movedPoints.note(
+            documentId,
+            update,
+            author,
+            !written.length && !author.isUndo
+        );
         for (const { item, structure } of bases)
             this._history.remember(documentId, item, structure);
         const isDeleted = rangeLookup(deleted);
@@ -653,7 +687,7 @@ export class StructuralEditWatch {
         documentId: string,
         doc: Y.Doc | null,
         found: readonly UpdateStructures[]
-    ): RemoteStructureApply | null {
+    ): Omit<RemoteStructureApply, 'moved'> | null {
         const written = found.flatMap((part) => part.written);
         const deleted = found.flatMap((part) => part.deleted);
         if (written.length) {
@@ -836,9 +870,9 @@ export class StructuralEditWatch {
         documentId: string,
         doc: Y.Doc,
         { outlines, restoring }: RemoteStructureApply
-    ): void {
+    ): LostStructuralEdit[] {
         const known = this._edits.get(documentId);
-        if (!known?.length) return;
+        if (!known?.length) return [];
         const restored = this._restoredTwins(documentId, doc, known, restoring);
         const edits = this._withoutTwins(
             documentId,
@@ -861,7 +895,71 @@ export class StructuralEditWatch {
             else if (state.kept && !restored.has(edit)) kept.push(edit);
             else replaced.push(edit);
         }
-        this._settleLost(documentId, doc, replaced, gone, kept, outlines);
+        return this._settleLost(
+            documentId,
+            doc,
+            replaced,
+            gone,
+            kept,
+            outlines
+        );
+    }
+
+    private _movedLately(
+        documentId: string,
+        doc: Y.Doc
+    ): RemoteStructureApply['moved'] {
+        const drawings = () =>
+            doc
+                .structureEntries()
+                .map(
+                    ({ drawing }) =>
+                        [drawing, drawingMap(doc, drawing)!] as const
+                );
+        return this._movedPoints.find(documentId, drawings).map((moved) => ({
+            ...moved,
+            outline: this._outline(documentId, doc, moved.drawingId)
+        }));
+    }
+
+    /** Tell of points this user moved that a remote write removed. */
+    private _reportMoved(
+        documentId: string,
+        doc: Y.Doc,
+        moved: RemoteStructureApply['moved'],
+        told: readonly LostStructuralEdit[]
+    ): void {
+        const entries = moved.length ? doc.structureEntries() : [];
+        for (const { drawingId, author, points, outline } of moved) {
+            const entry = entries.find(({ drawing }) => drawing === drawingId);
+            // The notice of a lost structural edit has the moved points too.
+            const isTold = told.some((edit) => edit.drawingId === drawingId);
+            if (!entry || isTold || this._isOwn(documentId, entry.item))
+                continue;
+            const left = new Set(pointIds(drawingMap(doc, drawingId)!));
+            const removed = points.filter(({ id }) => !left.has(id));
+            if (!removed.length) continue;
+            const { item } = removed[0];
+            recordCollabTrace(
+                'moved-points-removed',
+                [this._host.glyphName(documentId)],
+                { drawing: drawingId, points: removed.map(({ id }) => id) }
+            );
+            this._host.onMovedPointsRemoved?.({
+                documentId,
+                glyphName: this._host.glyphName(documentId),
+                drawingId,
+                windowId: author.windowId,
+                commitId: author.commitId,
+                commitIds: [author.commitId],
+                item,
+                lost: removed.map((point) => [...point.item, 1]),
+                cause: 'moved-points-removed',
+                shapes: outline,
+                structures: null,
+                seen: null
+            });
+        }
     }
 
     /** Tell of the lost edits, once each, and stop watching them. */
@@ -872,8 +970,8 @@ export class StructuralEditWatch {
         gone: readonly WatchedEdit[],
         kept: readonly WatchedEdit[],
         outlines: RemoteStructureApply['outlines']
-    ): void {
-        if (!replaced.length && !gone.length) return;
+    ): LostStructuralEdit[] {
+        if (!replaced.length && !gone.length) return [];
         const reports: LostStructuralEdit[] = [];
         const twins: WatchedEdit[] = [];
         // An edit stands for those of its window it was built on.
@@ -963,6 +1061,7 @@ export class StructuralEditWatch {
             });
             this._host.onLost(report);
         }
+        return reports;
     }
 
     /** The loss, or why it is none to the author. */

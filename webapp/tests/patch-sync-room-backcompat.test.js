@@ -611,7 +611,7 @@ describe('v0.5.0 and this version edit one drawing at once', () => {
             dismissNotices();
             c.close();
         }
-        // All but three commands rewrite the structure.
-        expect(lost).toBe(COMMANDS.length - 3);
+        // All but one rewrite the structure or move points, which are gone.
+        expect(lost).toBe(COMMANDS.length - 1);
     });
 });
