@@ -543,11 +543,46 @@ describe('FontManager saveDrawingData', () => {
         ).not.toHaveBeenCalled();
         expect(fontManager.currentFont.markDirty).toHaveBeenCalledWith(
             'mouse-drag-outline',
-            { requestEditingCompile: false, change: ['a'] }
+            {
+                requestEditingCompile: false,
+                keepPendingCompile: true,
+                change: ['a']
+            }
         );
         expect(fontManager.lastChangeSource).toBeNull();
         expect(fontManager.lastEditType).toBeNull();
     });
+
+    // CT-110: a collaborator’s refresh waited 8 s for the compile that the
+    // save of an arrow key had called off, and all later ones behind it.
+    test.each(['keyboard-anchor', 'mouse-drag-outline'])(
+        'a save during %s keeps the compile that a collaborator’s edit asked for',
+        async (changeSource) => {
+            const font = fontManager.currentFont;
+            const { OpenedFont } = require('../js/font-manager');
+            font.documentState = { noteChange: jest.fn() };
+            font.compileRequestVersion = 25;
+            font.markDirty = OpenedFont.prototype.markDirty;
+            const [drawing] = font.babelfontData.glyphs.find(
+                ({ name }) => name === 'a'
+            ).layers;
+            const save = () =>
+                fontManager.saveDrawingData(
+                    'a',
+                    drawing.id,
+                    cloneJson(drawing),
+                    changeSource
+                );
+            font.needsRecompile = true;
+            await save();
+            expect(font.needsRecompile).toBe(true);
+            // It asks for none of its own.
+            font.needsRecompile = false;
+            await save();
+            expect(font.needsRecompile).toBe(false);
+            expect(font.compileRequestVersion).toBe(25);
+        }
+    );
 
     test('interactive anchor drag saves wait for the committed Yjs compile funnel', async () => {
         const glyph = fontManager.currentFont.babelfontData.glyphs.find(
@@ -574,7 +609,11 @@ describe('FontManager saveDrawingData', () => {
         ).not.toHaveBeenCalled();
         expect(fontManager.currentFont.markDirty).toHaveBeenCalledWith(
             'mouse-drag-anchor',
-            { requestEditingCompile: false, change: ['a'] }
+            {
+                requestEditingCompile: false,
+                keepPendingCompile: true,
+                change: ['a']
+            }
         );
         expect(fontManager.lastChangeSource).toBeNull();
         expect(fontManager.lastEditType).toBeNull();

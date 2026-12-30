@@ -296,6 +296,41 @@ describe('CompiledEditFunnel', () => {
             );
         });
 
+        // CT-110: the later request was given up, so waiting for it again
+        // without asking would take another four seconds for nothing.
+        test('the retry asks anew when a later revision is requested but nothing is pending', async () => {
+            jest.useFakeTimers();
+            const font = window.fontManager.currentFont;
+            font.requestRecompileWithoutDataChange.mockImplementation(() => {
+                font.compileRequestVersion += 1;
+                font.needsRecompile = true;
+            });
+            window.autoCompileManager.forceTrigger.mockImplementation(
+                async () => {
+                    if (font.needsRecompile && font.compileRequestVersion > 12)
+                        window.dispatchEvent(
+                            new CustomEvent('editingFontCompiled', {
+                                detail: {
+                                    fontRevisionKey: String(
+                                        font.compileRequestVersion
+                                    )
+                                }
+                            })
+                        );
+                }
+            );
+            const processed = process('keyboard-outline', 'outline', {
+                forceTrigger: true,
+                waitForCompletion: true
+            });
+            font.compileRequestVersion = 12;
+            font.needsRecompile = false;
+            await Promise.resolve();
+            jest.advanceTimersByTime(4000);
+            await expect(processed).resolves.toBeUndefined();
+            expect(font.compileRequestVersion).toBe(13);
+        });
+
         test('waitForCompletion still rejects after a timed-out committed retry', async () => {
             jest.useFakeTimers();
             window.fontManager.currentFont.requestRecompileWithoutDataChange.mockImplementation(
