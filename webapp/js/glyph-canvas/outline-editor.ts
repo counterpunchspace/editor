@@ -2687,7 +2687,8 @@ export class OutlineEditor {
      * An edit writes the whole canvas copy back, so one that starts from the
      * old copy would silently revert the remote edit (CT-89). This reloads a
      * copy that is behind and points the selection at the same items again;
-     * a copy in step costs one revision lookup per glyph it shows.
+     * a copy in step costs one revision lookup per glyph it shows. The live
+     * preview of a linked window is in the model too, and is taken back.
      *
      * Returns null when the edit must not start: its drawing is gone.
      */
@@ -2702,6 +2703,7 @@ export class OutlineEditor {
             window.patchSyncEngine?.inTransaction
         )
             return CANVAS_EDIT_BEGUN;
+        const hadPreview = !!window.windowSync?.takeBackLivePreview?.();
         this.followStationGuides();
         if (this._keyboardPreviewCommitState?.kind === 'pending')
             this.commitPendingKeyboardPreviewNow('canvas-edit');
@@ -2714,7 +2716,8 @@ export class OutlineEditor {
                       this.isPreviewEditTargetCurrent(state.guard) &&
                       this.previewEditConflicts(state.guard)
                   )
-                : this.isCanvasInStep() || this.reloadCanvasForEdit();
+                : (!hadPreview && this.isCanvasInStep()) ||
+                  this.reloadCanvasForEdit();
         return canStart ? CANVAS_EDIT_BEGUN : null;
     }
     /**

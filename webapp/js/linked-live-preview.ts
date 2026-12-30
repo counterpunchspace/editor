@@ -217,6 +217,18 @@ export class LinkedLivePreviewReceiver {
         this.transitionToIdleIfEmpty();
     }
 
+    /**
+     * This window starts an edit of its own. The preview goes back first: it
+     * is in the model, so the edit would write the other window’s older copy
+     * of the drawing as its own. Returns whether there was one.
+     */
+    takeBack(): boolean {
+        if (this.state.kind !== 'active') return false;
+        const wasShown = this.state.applied !== null;
+        this.revert();
+        return wasShown;
+    }
+
     /** The sending window closed: what it previewed goes back. */
     endFromWindow(windowId: string): void {
         if (this.state.kind !== 'active') {

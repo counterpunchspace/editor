@@ -246,6 +246,27 @@ describe('LinkedLivePreviewReceiver', () => {
         expect(host.revertModelDrawings).toHaveBeenCalledTimes(1);
     });
 
+    it('takes the preview back before an own edit, and drops the next one', async () => {
+        const { receiver, host } = makeReceiver();
+        expect(receiver.takeBack()).toBe(false);
+        receiver.receive('p1', payload());
+        await settle();
+        expect(receiver.takeBack()).toBe(true);
+        expect(host.revertModelDrawings).toHaveBeenCalledWith([
+            { glyphName: 'A', layerId: 'l1' }
+        ]);
+        expect(receiver.isPreviewing).toBe(false);
+        expect(receiver.takeBack()).toBe(false);
+
+        // One waits while another is staged: neither comes back.
+        receiver.receive('p2', payload('l2'));
+        receiver.receive('p2', payload('l3'));
+        expect(receiver.takeBack()).toBe(true);
+        await settle();
+        expect(host.applyModelDrawings).toHaveBeenCalledTimes(2);
+        expect(receiver.isPreviewing).toBe(false);
+    });
+
     it('keeps its own drag untouched', async () => {
         const { receiver, host } = makeReceiver({
             isBusyLocally: () => true
