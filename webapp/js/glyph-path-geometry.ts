@@ -2248,13 +2248,15 @@ export function reversePathNodeArray<T extends Babelfont.Node>(
     nodes: T[],
     closed: boolean
 ): T[] | null {
+    // One per run between two on-curve nodes: a run of quadratic segments has
+    // a descriptor for each, all with the same two nodes.
     const descriptors = buildPathSegmentDescriptors({
         nodes: nodes as Babelfont.Node[],
         closed
-    });
+    }).filter(({ segmentIndexInRun }) => segmentIndexInRun === 0);
     if (!descriptors.length) return null;
     const reverseControlNodes = (descriptor: PathSegmentDescriptor) =>
-        descriptor.controlNodeIndices
+        descriptor.runControlNodeIndices
             .slice()
             .reverse()
             .map((controlNodeIndex) =>
