@@ -280,6 +280,16 @@ impl BlockStore {
         }
     }
 
+    /// [Self::get_item] for an id from outside, which this document may not
+    /// hold: looking such a clock up by itself runs past the end of the list
+    /// (Counterpunch, CT-95).
+    pub(crate) fn held_item(&self, id: &ID) -> Option<ItemPtr> {
+        if !self.contains(id) {
+            return None;
+        }
+        self.get_item(id)
+    }
+
     /// Returns a block slice that represents a range of data within a particular block containing
     /// provided [ID], starting from that [ID] until the end of the block.
     ///

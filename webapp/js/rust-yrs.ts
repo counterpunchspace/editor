@@ -28,15 +28,29 @@ export interface UpdateStructures {
 }
 /**
  * How a map entry stands to its key’s current entry. `lost` holds the asked
- * entry and those it builds on that the current entry does not build on.
+ * entry and those it builds on that the current entry does not build on;
+ * `rival` is the entry that was written over `common` instead.
  */
 export interface MapEntryRelation {
-    map: YjsItemId | null;
-    mapKey: string | null;
-    mapDeleted: boolean;
     current: YjsItemId | null;
     common: YjsItemId | null;
+    rival: YjsItemId | null;
     lost: YjsItemRange[];
+}
+/** Where structure entries stand; see `structureEntryStates`. */
+export interface StructureEntryStates {
+    drawings: Array<{
+        /** The entry of the drawing’s map. */
+        map: YjsItemId | null;
+        drawing: string | null;
+        deleted: boolean;
+    }>;
+    /**
+     * Per asked entry its drawing’s index, whether the current structure
+     * builds on it, and whether an entry in the asked ranges does. 0: the
+     * document does not hold it. 1: it was collected with its drawing.
+     */
+    states: Array<0 | 1 | [drawing: number, kept: boolean, seen: boolean]>;
 }
 export type RustUnsentRowVerdict =
     | { verdict: 'integrated' }
@@ -961,7 +975,19 @@ export class RustYrsDoc {
         clk: number
     ): boolean =>
         b().yrs_doc_is_untouched_seed_entry(this.handle, r, k, c, clk);
-    /** Null when this document does not have the entry (any more). */
+    /** All in one walk per drawing; ids the document lacks are allowed. */
+    structureEntryStates = (
+        items: readonly YjsItemId[],
+        ranges: readonly YjsItemRange[]
+    ): StructureEntryStates =>
+        P(
+            b().yrs_doc_structure_entry_states_json(
+                this.handle,
+                new Float64Array(items.flat()),
+                new Float64Array(ranges.flat())
+            )
+        );
+    /** Null when this document does not hold the entry. */
     mapEntryRelation = ([c, clk]: YjsItemId): MapEntryRelation | null =>
         P(b().yrs_doc_map_entry_relation_json(this.handle, c, clk) ?? 'null');
     /** The current structure entry of every drawing of a glyph document. */

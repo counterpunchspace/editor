@@ -4628,6 +4628,7 @@ export class CloudLiveSession {
                 final,
                 stage: final ? 'replay-after-catch-up' : 'replay'
             });
+            this._options.bridge.reportReplacedStructuralEdits?.(documentId);
         } catch (error) {
             if (!final) throw error;
             // The gate refused the row and marked the glyph broken; the row

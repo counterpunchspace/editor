@@ -10,49 +10,115 @@ use crate::yjs_utils::update_integrity::{
     parse_update_structure_with_observer, UpdateStructureObserver,
 };
 use serde::Serialize;
+use yrs::block::BlockRange;
 use yrs::updates::decoder::{Decoder, DecoderV1};
-use yrs::{Doc, Map, ReadTxn, Transact, Value, ID};
+
+use yrs::{Doc, Map, MapEntryState, ReadTxn, Transact, Transaction, Value, ID};
 
 /// `(client, clock)` of a Yjs item.
 pub type EntryId = (u64, u32);
 
 const HAS_ORIGIN: u8 = 0b1000_0000;
+const CONTENT_DELETED: u8 = 1;
 const CONTENT_ANY: u8 = 8;
 
 fn entry_id(id: ID) -> EntryId {
     (id.client, id.clock)
 }
 
+/// A document in the middle of a write can't be read.
+fn read(doc: &Doc) -> Result<Transaction<'_>, String> {
+    doc.try_transact().map_err(|error| error.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct EntryRelation {
-    /// The entry's map: its own entry id, its key, and whether it was deleted.
-    pub map: Option<EntryId>,
-    pub map_key: Option<String>,
-    pub map_deleted: bool,
     pub current: Option<EntryId>,
     /// The newest entry that both sides build on.
     pub common: Option<EntryId>,
+    /// The entry written over `common` that the current one builds on.
+    pub rival: Option<EntryId>,
     /// `(client, clock, length)` of the entries up to the asked one that the
     /// current entry does not build on; empty when the asked one is an
     /// ancestor of the current entry, or is it.
     pub lost: Vec<(u64, u32, u32)>,
 }
 
-pub fn entry_relation(doc: &Doc, client: u64, clock: u32) -> Option<EntryRelation> {
-    let txn = doc.transact();
-    let relation = txn.store().map_entry_relation(&ID::new(client, clock))?;
-    Some(EntryRelation {
-        map: relation.map_id.map(entry_id),
-        map_key: relation.map_key.map(|key| key.to_string()),
-        map_deleted: relation.map_deleted,
+/// `None` when the document does not hold the entry, or it is no map entry.
+pub fn entry_relation(doc: &Doc, client: u64, clock: u32) -> Result<Option<EntryRelation>, String> {
+    let txn = read(doc)?;
+    let relation = txn.store().map_entry_relation(&ID::new(client, clock));
+    Ok(relation.map(|relation| EntryRelation {
         current: relation.current.map(entry_id),
         common: relation.common.map(entry_id),
+        rival: relation.rival.map(entry_id),
         lost: relation
             .lost
             .iter()
             .map(|range| (range.id.client, range.id.clock, range.len))
             .collect(),
+    }))
+}
+
+/// A drawing some of the asked entries belong to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DrawingSlot {
+    pub map: Option<EntryId>,
+    pub drawing: Option<String>,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryStates {
+    pub drawings: Vec<DrawingSlot>,
+    /// Per asked entry `[drawing, kept, seen]`, or a number: 0 when the
+    /// document does not hold it, 1 when it was collected with its drawing.
+    pub states: Vec<EntryState>,
+    #[serde(skip)]
+    pub steps: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum EntryState {
+    Missing(u8),
+    Held(usize, bool, bool),
+}
+
+/// Where the asked entries stand, all in one walk per drawing: whether the
+/// current structure builds on them, and whether one in `ranges` does.
+pub fn entry_states(
+    doc: &Doc,
+    ids: &[EntryId],
+    ranges: &[(u64, u32, u32)],
+) -> Result<EntryStates, String> {
+    let txn = read(doc)?;
+    let ids: Vec<ID> = ids.iter().map(|id| ID::new(id.0, id.1)).collect();
+    let ranges: Vec<BlockRange> = ranges
+        .iter()
+        .map(|range| BlockRange::new(ID::new(range.0, range.1), range.2))
+        .collect();
+    let found = txn.store().map_entry_states(&ids, &ranges);
+    Ok(EntryStates {
+        drawings: found
+            .slots
+            .into_iter()
+            .map(|slot| DrawingSlot {
+                map: slot.map_id.map(entry_id),
+                drawing: slot.map_key.map(|key| key.to_string()),
+                deleted: slot.map_deleted,
+            })
+            .collect(),
+        states: found
+            .states
+            .into_iter()
+            .map(|state| match state {
+                MapEntryState::Absent => EntryState::Missing(0),
+                MapEntryState::Collected => EntryState::Missing(1),
+                MapEntryState::Held { slot, kept, seen } => EntryState::Held(slot, kept, seen),
+            })
+            .collect(),
+        steps: found.steps,
     })
 }
 
@@ -64,15 +130,15 @@ pub struct StructureEntry {
 }
 
 /// The current structure entry of every drawing in a glyph document.
-pub fn structure_entries(doc: &Doc) -> Vec<StructureEntry> {
-    let txn = doc.transact();
+pub fn structure_entries(doc: &Doc) -> Result<Vec<StructureEntry>, String> {
+    let txn = read(doc)?;
     let Some(Value::YMap(drawings)) = txn
         .get_map("glyph")
         .and_then(|glyph| glyph.get(&txn, "layers"))
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    drawings
+    Ok(drawings
         .iter(&txn)
         .filter_map(|(id, value)| {
             let Value::YMap(drawing) = value else {
@@ -85,13 +151,14 @@ pub fn structure_entries(doc: &Doc) -> Vec<StructureEntry> {
                 item: branch.map_entry_id(DRAWING_GEOMETRY_TOPOLOGY_KEY)?,
             })
         })
-        .collect()
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WrittenStructure {
     pub item: EntryId,
-    /// The entry it was written over.
+    /// The entry it was written over; not one that the same update wrote and
+    /// overwrote, which no document ever showed.
     pub base: Option<EntryId>,
     pub structure: String,
 }
@@ -111,6 +178,8 @@ pub fn structures_in_update(update: &[u8]) -> Result<UpdateStructures, String> {
     struct Found {
         origin: Option<ID>,
         written: Vec<WrittenStructure>,
+        /// Blocks without content: id, length and origin.
+        overwritten: Vec<(ID, u32, Option<ID>)>,
     }
     impl UpdateStructureObserver for Found {
         fn on_item_start(&mut self) {
@@ -127,11 +196,17 @@ pub fn structures_in_update(update: &[u8]) -> Result<UpdateStructures, String> {
             info: u8,
             document_id: &str,
         ) -> Result<Option<u32>, String> {
-            if info & 0b0001_1111 != CONTENT_ANY {
+            let content = info & 0b0001_1111;
+            if content != CONTENT_ANY && content != CONTENT_DELETED {
                 return Ok(None);
             }
             let fail = |error| format!("{document_id}: {error:?}");
             let len = decoder.read_len().map_err(fail)?;
+            let origin = self.origin.filter(|_| info & HAS_ORIGIN != 0);
+            if content == CONTENT_DELETED {
+                self.overwritten.push((ID::new(client, clock), len, origin));
+                return Ok(Some(len));
+            }
             for offset in 0..len {
                 let value = decoder.read_any().map_err(fail)?;
                 let yrs::Any::String(text) = value else {
@@ -142,8 +217,8 @@ pub fn structures_in_update(update: &[u8]) -> Result<UpdateStructures, String> {
                     && decode_geometry_topology(&text).is_ok()
                 {
                     self.written.push(WrittenStructure {
-                        item: (client, clock + offset),
-                        base: self.origin.filter(|_| info & HAS_ORIGIN != 0).map(entry_id),
+                        item: (client, clock.saturating_add(offset)),
+                        base: origin.map(entry_id),
                         structure: text.to_string(),
                     });
                 }
@@ -157,16 +232,30 @@ pub fn structures_in_update(update: &[u8]) -> Result<UpdateStructures, String> {
     }
     let mut found = Found::default();
     let (_, _, deletions) = parse_update_structure_with_observer(update, "update", &mut found)?;
+    let base_before =
+        |mut at: EntryId| {
+            while let Some((_, _, origin)) = found.overwritten.iter().find(|(id, len, _)| {
+                id.client == at.0 && at.1 >= id.clock && at.1 - id.clock < *len
+            }) {
+                at = entry_id((*origin)?);
+            }
+            Some(at)
+        };
+    let written = found
+        .written
+        .iter()
+        .map(|structure| WrittenStructure {
+            base: structure.base.and_then(base_before),
+            ..structure.clone()
+        })
+        .collect();
     let mut deleted = Vec::new();
     for (client, ranges) in deletions.iter() {
         for range in ranges.iter() {
             deleted.push((*client, range.start, range.end - range.start));
         }
     }
-    Ok(UpdateStructures {
-        written: found.written,
-        deleted,
-    })
+    Ok(UpdateStructures { written, deleted })
 }
 
 #[cfg(test)]
@@ -220,11 +309,13 @@ mod tests {
     }
 
     fn current(doc: &Doc) -> EntryId {
-        structure_entries(doc)[0].item
+        structure_entries(doc).unwrap()[0].item
     }
 
     fn relation(doc: &Doc, id: EntryId) -> EntryRelation {
-        entry_relation(doc, id.0, id.1).expect("entry is here")
+        entry_relation(doc, id.0, id.1)
+            .unwrap()
+            .expect("entry is here")
     }
 
     /// Two documents with one common structure.
@@ -251,8 +342,15 @@ mod tests {
                 let lost = relation(doc, loser);
                 assert_eq!(lost.lost, vec![(loser.0, loser.1, 1)]);
                 assert_eq!(lost.common, Some(base));
-                assert_eq!(lost.map_key.as_deref(), Some("R"));
-                assert!(!lost.map_deleted);
+                assert_eq!(lost.rival, Some(winner));
+                let states = entry_states(doc, &[loser, winner, base], &[]).unwrap();
+                assert_eq!(states.drawings[0].drawing.as_deref(), Some("R"));
+                assert!(!states.drawings[0].deleted);
+                assert_eq!(
+                    states.states,
+                    [(false, false), (true, false), (true, false)]
+                        .map(|(kept, seen)| EntryState::Held(0, kept, seen))
+                );
                 assert!(relation(doc, winner).lost.is_empty());
                 assert!(relation(doc, base).lost.is_empty());
             }
@@ -317,11 +415,14 @@ mod tests {
         remove(&b);
         apply(&a, &state(&b));
         // The map is gone, or its entries were collected with it.
-        let deleted = entry_relation(&a, mine.0, mine.1).map_or(true, |at| at.map_deleted);
-        assert!(deleted);
+        let states = entry_states(&a, &[mine], &[]).unwrap();
+        assert!(match states.states[0] {
+            EntryState::Missing(reason) => reason == 1,
+            EntryState::Held(slot, ..) => states.drawings[slot].deleted,
+        });
         write(&b, "again");
         apply(&a, &state(&b));
-        assert_eq!(structure_entries(&a).len(), 1);
+        assert_eq!(structure_entries(&a).unwrap().len(), 1);
         assert_ne!(current(&a), mine);
     }
 
@@ -341,6 +442,117 @@ mod tests {
         assert_eq!(found.deleted, vec![(base.0, base.1, 1)]);
         let full = structures_in_update(&state(&a)).unwrap();
         assert_eq!(full.written[0].base, None);
-        assert_eq!(structures_in_update(&[]).unwrap(), UpdateStructures::default());
+        assert_eq!(
+            structures_in_update(&[]).unwrap(),
+            UpdateStructures::default()
+        );
+    }
+
+    #[test]
+    fn a_base_is_not_an_entry_the_same_update_overwrote() {
+        let (_, b, base) = pair(1, 2);
+        let before = b.transact().state_vector();
+        write(&b, "first");
+        write(&b, "second");
+        let update = b.transact().encode_state_as_update_v1(&before);
+        let found = structures_in_update(&update).unwrap();
+        assert_eq!(found.written.len(), 1);
+        assert_eq!(found.written[0].base, Some(base));
+    }
+
+    #[test]
+    fn entries_the_document_does_not_hold_yet_are_absent() {
+        let (a, b, base) = pair(1, 2);
+        let first = write(&b, "b1");
+        let held = current(&b);
+        write(&b, "b2");
+        let coming = current(&b);
+        apply(&a, &first);
+        let ids = [
+            coming,
+            (coming.0, u32::MAX),
+            (99, 0),
+            held,
+            base,
+            // The map that holds the drawings: a root map's entry.
+            (1, 0),
+        ];
+        let ranges = [
+            (coming.0, held.1, 50),
+            (99, 0, 3),
+            (coming.0, u32::MAX, u32::MAX),
+        ];
+        let states = entry_states(&a, &ids, &ranges).unwrap().states;
+        assert_eq!(states[..3], [EntryState::Missing(0); 3]);
+        assert!(matches!(states[3], EntryState::Held(_, true, true)));
+        assert!(matches!(states[4], EntryState::Held(_, true, true)));
+        for id in &ids[..3] {
+            assert_eq!(entry_relation(&a, id.0, id.1).unwrap(), None);
+        }
+        // The document still takes the rest.
+        apply(&a, &state(&b));
+        assert!(relation(&a, coming).lost.is_empty());
+    }
+
+    #[test]
+    fn a_document_being_written_is_an_error_and_no_panic() {
+        let (a, _, base) = pair(1, 2);
+        let txn = a.transact_mut();
+        assert!(entry_relation(&a, base.0, base.1).is_err());
+        assert!(entry_states(&a, &[base], &[]).is_err());
+        assert!(structure_entries(&a).is_err());
+        drop(txn);
+        assert!(entry_relation(&a, base.0, base.1).is_ok());
+    }
+
+    #[test]
+    fn who_deleted_an_entry_had_seen_what_it_builds_on() {
+        for (ca, cb) in [(1, 2), (2, 1)] {
+            let (a, b, base) = pair(ca, cb);
+            write(&a, "a1");
+            let first = current(&a);
+            apply(&b, &state(&a));
+            let before = b.transact().state_vector();
+            write(&b, "b");
+            let theirs = current(&b);
+            write(&a, "a2");
+            let unseen = current(&a);
+            apply(&a, &b.transact().encode_state_as_update_v1(&before));
+            let ranges = [(theirs.0, theirs.1, 1)];
+            let ids = [base, first, theirs, unseen];
+            let states = entry_states(&a, &ids, &ranges).unwrap().states;
+            let seen = states.map_seen();
+            assert_eq!(seen, [true, true, true, false]);
+        }
+    }
+
+    trait Seen {
+        fn map_seen(&self) -> Vec<bool>;
+    }
+    impl Seen for Vec<EntryState> {
+        fn map_seen(&self) -> Vec<bool> {
+            self.iter()
+                .map(|state| matches!(state, EntryState::Held(_, _, true)))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn many_entries_of_one_drawing_take_one_walk() {
+        let (a, b, _) = pair(1, 2);
+        let mut ids = Vec::new();
+        for turn in 0..200 {
+            // In turns, so that no two entries merge into one block.
+            let (from, to) = if turn % 2 == 0 { (&a, &b) } else { (&b, &a) };
+            let update = write(from, &format!("s{turn}"));
+            ids.push(current(from));
+            apply(to, &update);
+        }
+        let found = entry_states(&a, &ids, &[]).unwrap();
+        assert!(found
+            .states
+            .iter()
+            .all(|state| matches!(state, EntryState::Held(0, true, false))));
+        assert!(found.steps <= 201, "{} steps", found.steps);
     }
 }

@@ -9,6 +9,7 @@ const { IDBFactory } = require('fake-indexeddb');
 const {
     EDITS,
     GLYPH,
+    SUCCESSIVE_PAIRS,
     clone,
     closeWindows,
     deliver,
@@ -164,20 +165,77 @@ describe.each(ways)('offline edit, reload, reconnect %s', (_way, reopen) => {
         expect(reports).toEqual([]);
     });
 
-    test('nor is an edit that was undone before the reload', async () => {
+    test.each([
+        ['which it acknowledged', true],
+        ['whose acknowledgement was lost', false]
+    ])('one after an edit the room has, %s', async (_title, acknowledged) => {
+        const [a, b] = openPair(false);
+        const base = a.engine.encodeDocumentSet();
+        edit(a, EDITS.smooth.apply);
+        const first = a.out.slice();
+        if (acknowledged) a.out.length = 0;
+        edit(a, EDITS.addContour.apply);
+        const mine = stored(a).shapes;
+        await closeWithUnsentEdits(a);
+        a.out.push(...first);
+        deliver(a, b);
+        edit(b, EDITS.insertNode.apply);
+        const win = await reopen(base, b);
+        expect(EDITS.addContour.present(stored(win))).toBe(false);
+        expect(reports).toHaveLength(1);
+        expect(outline(reports[0].shapes)).toEqual(outline(mine));
+    });
+
+    test('every pair of edits comes back, the first acknowledged', async () => {
+        for (const [first, second] of SUCCESSIVE_PAIRS) {
+            global.indexedDB = new IDBFactory();
+            const [a, b] = openPair(true);
+            const base = a.engine.encodeDocumentSet();
+            edit(a, EDITS[first].apply);
+            deliver(a, b);
+            edit(a, EDITS[second].apply);
+            const mine = stored(a);
+            await closeWithUnsentEdits(a);
+            const win = await reopen(base, b);
+            expect(stored(win)).toEqual(mine);
+            closeWindows();
+        }
+        expect(reports).toEqual([]);
+    }, 60000);
+
+    test.each([
+        ['unsent', false],
+        ['sent, their acknowledgements lost', true]
+    ])('nor is an edit undone before the reload, %s', async (_title, sent) => {
         const [a, b] = openPair(false);
         const base = a.engine.encodeDocumentSet();
         edit(a, EDITS.insertNode.apply);
         expect(a.engine.undo('A', 'M1')).not.toBeNull();
+        const packets = sent ? a.out.slice() : [];
         await closeWithUnsentEdits(a);
         edit(b, EDITS.addContour.apply);
         const rows = await storedRows();
         // Without the structure the first was written over, this could not
         // be told from a lost edit.
         expect(rows.map((row) => row.structuralBases?.length)).toEqual([1, 1]);
+        a.out.push(...packets);
+        deliver(a, b);
+        expect(reports).toEqual([]);
         await reopen(base, b);
         expect(reports).toEqual([]);
     });
+});
+
+test('an edit in a drawing its author then deleted is not lost', async () => {
+    const [a, b] = openPair(true);
+    edit(a, EDITS.insertNode.apply, 'M2');
+    edit(a, () => a.model.findGlyph('A').removeDrawing(1));
+    const packets = a.out.slice();
+    await closeWithUnsentEdits(a);
+    a.out.push(...packets);
+    deliver(a, b);
+    await reopenOverHttp(b.engine.encodeDocumentSet());
+    expect(reports).toEqual([]);
 });
 
 test('the log keeps bases for structural edits only', async () => {

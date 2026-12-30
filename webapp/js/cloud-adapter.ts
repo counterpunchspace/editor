@@ -1811,6 +1811,7 @@ export class CloudAdapter {
                 apply: (row) => this._applyUnsentRowToBridge(row)
             }
         );
+        this._bridge?.reportReplacedStructuralEdits?.(this._documentId);
         this._emitPendingSyncCountChange();
     }
     /**

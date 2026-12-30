@@ -5,6 +5,7 @@
 const {
     EDITS,
     GLYPH,
+    SUCCESSIVE_PAIRS,
     closeWindows,
     compacted,
     deliver,
@@ -18,6 +19,7 @@ const {
     stored,
     use
 } = require('./helpers/structural-edits');
+const { MAX_WATCHED_EDITS } = require('../js/structural-edit-watch');
 const { canonicalDrawing } = require('../js/collab-trace');
 const Y = require('../js/rust-yrs');
 
@@ -361,5 +363,206 @@ describe('linked windows', () => {
         expect(main.problems).toEqual(['blocked:collaborator-edit']);
         expect(stored(main)).toEqual(before);
         expect(main.out).toEqual([]);
+    });
+
+    test('two edits in a row, in every pairing, reach main unharmed', () => {
+        for (const [first, second] of SUCCESSIVE_PAIRS) {
+            const main = openWindow('main', null, 900);
+            const linked = openWindow(
+                'linked',
+                main.engine.encodeDocumentSet(),
+                100
+            );
+            edit(linked, EDITS[first].apply);
+            deliver(linked, main, FROM_LINKED);
+            edit(linked, EDITS[second].apply);
+            deliver(linked, main, FROM_LINKED);
+            expect(stored(main)).toEqual(stored(linked));
+            edit(main, EDITS.smooth.apply);
+            closeWindows();
+        }
+        expect(reports).toEqual([]);
+    });
+
+    test('a drawing deleted in one of them blames nobody', () => {
+        const main = openWindow('main', null, 900);
+        const linked = openWindow(
+            'linked',
+            main.engine.encodeDocumentSet(),
+            100
+        );
+        edit(main, EDITS.addContour.apply);
+        edit(linked, () => linked.model.findGlyph('A').removeDrawing(0));
+        deliver(linked, main, FROM_LINKED);
+        expect(reports).toHaveLength(1);
+        expect(reports[0]).toMatchObject({
+            windowId: 'main',
+            cause: 'drawing-deleted'
+        });
+    });
+});
+
+describe('a glyph deleted by a collaborator', () => {
+    test.each([
+        ['live', 'applyRemoteUpdate'],
+        ['catch-up', 'applyDocumentCatchUp'],
+        ['checkpoint', 'applyDocumentCheckpoint']
+    ])('is reported when the catalog says so first (%s)', (_title, method) => {
+        const [a, b] = openPair(true);
+        edit(a, EDITS.addContour.apply);
+        const mine = stored(a).shapes;
+        edit(b, () => b.model.removeGlyph('A'));
+        const packet = b.out.find(({ documentId }) => documentId === GLYPH);
+        use(a);
+        a.engine._isTombstonedGlyphDocument = (id) => id === GLYPH;
+        if (method === 'applyRemoteUpdate') receive(a, [packet]);
+        else a.engine[method](GLYPH, packet.update);
+        expect(reports).toHaveLength(1);
+        expect(reports[0]).toMatchObject({
+            glyphName: 'A',
+            cause: 'drawing-deleted'
+        });
+        expect(outline(reports[0].shapes)).toEqual(outline(mine));
+    });
+
+    test('and is not when they had seen the edit', () => {
+        const [a, b] = openPair(true);
+        edit(a, EDITS.addContour.apply);
+        deliver(a, b);
+        edit(b, EDITS.insertNode.apply);
+        deliver(b, a);
+        edit(b, () => b.model.removeGlyph('A'));
+        const packet = b.out.find(({ documentId }) => documentId === GLYPH);
+        use(a);
+        a.engine._isTombstonedGlyphDocument = (id) => id === GLYPH;
+        a.engine.applyDocumentCheckpoint(GLYPH, packet.update);
+        expect(reports).toEqual([]);
+    });
+});
+
+describe('the watch', () => {
+    /** Counts what is asked of a’s glyph document. */
+    function countCalls(win) {
+        const doc = win.engine._docForId(GLYPH);
+        const calls = {};
+        for (const name of [
+            'structureEntries',
+            'structureEntryStates',
+            'mapEntryRelation'
+        ]) {
+            const ask = doc[name];
+            calls[name] = 0;
+            doc[name] = (...args) => {
+                calls[name] += 1;
+                return ask(...args);
+            };
+        }
+        return calls;
+    }
+
+    test('asks nothing on a move, and once before and after an edit', () => {
+        const [a, b] = openPair(true);
+        for (let turn = 0; turn < 60; turn += 1)
+            edit(a, (drawing) => {
+                path(drawing, 'p').nodes[4].smooth = turn % 2 === 0;
+            });
+        deliver(a, b);
+        const calls = countCalls(a);
+        for (let turn = 0; turn < 5; turn += 1) {
+            edit(b, (drawing) => {
+                path(drawing, 'p').nodes[1].x = 1000 + turn;
+            });
+            deliver(b, a);
+        }
+        expect(calls).toEqual({
+            structureEntries: 0,
+            structureEntryStates: 0,
+            mapEntryRelation: 0
+        });
+        edit(b, EDITS.insertNode.apply);
+        deliver(b, a);
+        expect(calls).toEqual({
+            structureEntries: 1,
+            structureEntryStates: 2,
+            mapEntryRelation: 0
+        });
+    });
+
+    test('holds a script’s edits of a whole font', () => {
+        const [a, b] = openPair(false);
+        edit(a, EDITS.addContour.apply);
+        const [{ update }] = a.out;
+        const author = { windowId: 'A', commitId: 'script' };
+        // 2,000 glyphs at three stations.
+        for (let index = 0; index < 6000; index += 1)
+            a.engine._structuralEdits.noteOwnEdit(
+                `glyph:other-${index}`,
+                update,
+                author,
+                'relayed'
+            );
+        edit(b, EDITS.insertNode.apply);
+        deliver(b, a);
+        expect(reports).toHaveLength(1);
+    });
+
+    test('says which edits it stops watching', () => {
+        const [a] = openPair(false);
+        edit(a, EDITS.addContour.apply);
+        const [{ update }] = a.out;
+        const author = { windowId: 'A', commitId: 'script' };
+        window.__collabTrace = { enabled: true, entries: [] };
+        try {
+            for (let index = 0; index < MAX_WATCHED_EDITS; index += 1)
+                a.engine._structuralEdits.noteOwnEdit(
+                    `glyph:other-${index}`,
+                    update,
+                    author,
+                    'relayed'
+                );
+            const dropped = window.__collabTrace.entries.filter(
+                ({ kind }) => kind === 'structural-edits-unwatched'
+            );
+            expect(dropped).toHaveLength(1);
+            expect(dropped[0].glyphs).toEqual(['A']);
+            expect(dropped[0].detail.items).toHaveLength(1);
+        } finally {
+            delete window.__collabTrace;
+        }
+    });
+
+    test('forgets an edit whose document was replaced without it', () => {
+        const [a, b] = openPair(false);
+        const room = glyphState(a);
+        edit(a, EDITS.addContour.apply);
+        use(a);
+        a.engine._teardownGlyphShard('id-A');
+        a.engine.applyDocumentCatchUp(GLYPH, room);
+        a.engine._docForId(GLYPH).clientID = 101;
+        edit(a, EDITS.insertNode.apply);
+        const mine = stored(a).shapes;
+        edit(b, EDITS.reverse.apply);
+        deliver(b, a);
+        expect(reports).toHaveLength(1);
+        expect(outline(reports[0].shapes)).toEqual(outline(mine));
+    });
+
+    test('that fails leaves the write it watched alone', () => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        const [a, b] = openPair(false);
+        edit(a, EDITS.addContour.apply);
+        a.engine._docForId(GLYPH).structureEntryStates = () => {
+            throw new Error('unreadable');
+        };
+        edit(b, EDITS.insertNode.apply);
+        deliver(b, a);
+        expect(stored(a)).toEqual(stored(b));
+        expect(reports).toEqual([]);
+        expect(
+            structuralEditWatchFailures.splice(0).map(({ stage }) => stage)
+        ).toEqual(['before']);
+        edit(a, EDITS.smooth.apply);
+        deliver(a, b);
+        expect(stored(a)).toEqual(stored(b));
     });
 });

@@ -340,9 +340,30 @@ const EDITS = {
     }
 };
 
+const NEEDS_CONTOUR_Q = [
+    'insertNode',
+    'deleteNode',
+    'deleteOtherNode',
+    'startNode',
+    'deleteContour'
+];
+/** Every two structural edits one person can make in a row. */
+const SUCCESSIVE_PAIRS = Object.keys(EDITS)
+    .filter((name) => EDITS[name].structural)
+    .flatMap((first, _index, names) =>
+        names
+            .filter(
+                (second) =>
+                    first !== 'deleteContour' ||
+                    !NEEDS_CONTOUR_Q.includes(second)
+            )
+            .map((second) => [first, second])
+    );
+
 module.exports = {
     GLYPH,
     EDITS,
+    SUCCESSIVE_PAIRS,
     clone,
     closeWindows,
     compacted,
