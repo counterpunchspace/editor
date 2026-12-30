@@ -2132,9 +2132,14 @@ function canNodeRemainSmooth(
     );
 }
 
-function expectedOnCurveNodeType(offCurveCount: number): Babelfont.NodeType {
+/** Two handles are one cubic segment or two quadratic ones: `type` says. */
+function expectedOnCurveNodeType(
+    offCurveCount: number,
+    type: Babelfont.NodeType
+): Babelfont.NodeType {
+    if (offCurveCount === 0) return 'Line' as Babelfont.NodeType;
     return (
-        offCurveCount === 0 ? 'Line' : offCurveCount === 2 ? 'Curve' : 'QCurve'
+        offCurveCount === 2 && type !== 'QCurve' ? 'Curve' : 'QCurve'
     ) as Babelfont.NodeType;
 }
 
@@ -2188,7 +2193,10 @@ export function normalizePathNodeArray<T extends Babelfont.Node>(
                 ? (((previousIndex - 1) % nodeCount) + nodeCount) % nodeCount
                 : previousIndex - 1;
         }
-        const expectedNodeType = expectedOnCurveNodeType(offCurveCount);
+        const expectedNodeType = expectedOnCurveNodeType(
+            offCurveCount,
+            node.nodetype
+        );
         if (node.nodetype !== expectedNodeType) {
             normalizedNodes[index] = cloneNodeData(node, {
                 nodetype: expectedNodeType
@@ -2264,6 +2272,17 @@ export function reversePathNodeArray<T extends Babelfont.Node>(
                     nodetype: 'OffCurve' as Babelfont.NodeType
                 } as Partial<T>)
             );
+    // The node a run began at now ends it, and says what its handles mean.
+    const endOfReversedRun = ({
+        runStartNodeIndex,
+        runEndNodeIndex,
+        runControlNodeIndices
+    }: PathSegmentDescriptor): Babelfont.Node =>
+        cloneNodeData(nodes[runStartNodeIndex], {
+            nodetype: runControlNodeIndices.length
+                ? nodes[runEndNodeIndex].nodetype
+                : 'Line'
+        } as Partial<T>);
     const reversedNodes: Babelfont.Node[] = [];
     if (closed) {
         const startDescriptorIndex = descriptors.findIndex(
@@ -2278,14 +2297,14 @@ export function reversePathNodeArray<T extends Babelfont.Node>(
                         descriptors.length
                 ]
         );
-        reversedNodes.push(cloneNodeData(nodes[0]));
+        // The path’s first node ends its last run.
+        reversedNodes.push(
+            endOfReversedRun(orderedDescriptors[orderedDescriptors.length - 1])
+        );
         orderedDescriptors.forEach((descriptor, descriptorIndex) => {
             reversedNodes.push(...reverseControlNodes(descriptor));
-            if (descriptorIndex < orderedDescriptors.length - 1) {
-                reversedNodes.push(
-                    cloneNodeData(nodes[descriptor.startNodeIndex])
-                );
-            }
+            if (descriptorIndex < orderedDescriptors.length - 1)
+                reversedNodes.push(endOfReversedRun(descriptor));
         });
     } else {
         const orderedDescriptors = descriptors.slice().reverse();
@@ -2298,7 +2317,7 @@ export function reversePathNodeArray<T extends Babelfont.Node>(
         );
         for (const descriptor of orderedDescriptors) {
             reversedNodes.push(...reverseControlNodes(descriptor));
-            reversedNodes.push(cloneNodeData(nodes[descriptor.startNodeIndex]));
+            reversedNodes.push(endOfReversedRun(descriptor));
         }
     }
     const normalizedNodes = normalizePathNodeArray(

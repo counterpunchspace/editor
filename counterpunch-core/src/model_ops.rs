@@ -893,6 +893,16 @@ pub fn delete_kerning_group_in_layer(
 
 // ── Path & Drawing geometry operations ───────────────────────────────────────
 
+/// What a node that isn’t a `QCurve` ends after `off_count` handles. Two
+/// handles before a `QCurve` are two quadratic segments and stay so.
+fn curve_type(off_count: usize) -> NodeType {
+    if off_count == 2 {
+        NodeType::Curve
+    } else {
+        NodeType::QCurve
+    }
+}
+
 /// Normalize on-curve node types based on their incoming off-curve count,
 /// preserving `QCurve` where present and setting `Move` on open-path start.
 pub fn normalize_path_nodes(path: &mut Path) {
@@ -912,10 +922,8 @@ pub fn normalize_path_nodes(path: &mut Path) {
             } else {
                 if off_count == 0 {
                     path.nodes[i].nodetype = NodeType::Line;
-                } else if off_count == 2 {
-                    path.nodes[i].nodetype = NodeType::Curve;
                 } else if path.nodes[i].nodetype != NodeType::QCurve {
-                    path.nodes[i].nodetype = NodeType::QCurve;
+                    path.nodes[i].nodetype = curve_type(off_count);
                 }
                 off_count = 0;
             }
@@ -934,10 +942,8 @@ pub fn normalize_path_nodes(path: &mut Path) {
         } else {
             if off_count == 0 {
                 path.nodes[i].nodetype = NodeType::Line;
-            } else if off_count == 2 {
-                path.nodes[i].nodetype = NodeType::Curve;
             } else if path.nodes[i].nodetype != NodeType::QCurve {
-                path.nodes[i].nodetype = NodeType::QCurve;
+                path.nodes[i].nodetype = curve_type(off_count);
             }
             off_count = 0;
         }
@@ -949,6 +955,16 @@ pub fn normalize_path_nodes(path: &mut Path) {
 pub fn reverse_path(path: &mut Path) {
     if path.nodes.len() < 2 {
         return;
+    }
+    // The node a run of handles began at now ends it, and takes over the type
+    // that says what the handles mean. The first node of an open path begins
+    // the first run; that of a closed path also ends the last one.
+    let on_curve: Vec<usize> = (0..path.nodes.len())
+        .filter(|&i| path.nodes[i].nodetype != NodeType::OffCurve)
+        .collect();
+    let types: Vec<NodeType> = on_curve.iter().map(|&i| path.nodes[i].nodetype).collect();
+    for (run, &start) in on_curve.iter().enumerate() {
+        path.nodes[start].nodetype = types[(run + 1) % types.len()];
     }
     if path.closed {
         path.nodes[1..].reverse();
@@ -1169,4 +1185,69 @@ pub fn reinterpolate_drawing_in_layer(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod reverse_tests {
+    use super::*;
+
+    fn node(x: usize, nodetype: NodeType) -> babelfont::Node {
+        babelfont::Node {
+            x: x as f64,
+            y: ((x * 37) % 50) as f64,
+            nodetype,
+            ..Default::default()
+        }
+    }
+
+    fn nodes(path: &Path) -> Vec<(f64, f64, NodeType)> {
+        path.nodes.iter().map(|n| (n.x, n.y, n.nodetype)).collect()
+    }
+
+    /// A run of `count` handles and the node that ends it.
+    fn run(at: usize, count: usize, end: NodeType) -> Vec<babelfont::Node> {
+        let mut nodes: Vec<_> = (0..count)
+            .map(|i| node(at * 100 + i * 9, NodeType::OffCurve))
+            .collect();
+        nodes.push(node(at * 100 + 90, end));
+        nodes
+    }
+
+    #[test]
+    fn a_reversed_run_keeps_what_its_handles_mean() {
+        let runs = [
+            (0, NodeType::Line),
+            (1, NodeType::QCurve),
+            (2, NodeType::Curve),
+            (2, NodeType::QCurve),
+            (3, NodeType::QCurve),
+            (4, NodeType::QCurve),
+        ];
+        for closed in [true, false] {
+            for (first, first_type) in runs {
+                for (second, second_type) in runs {
+                    let start = if closed { second_type } else { NodeType::Move };
+                    let mut all = vec![node(0, start)];
+                    all.extend(run(1, first, first_type));
+                    all.extend(run(2, 0, NodeType::Line));
+                    all.extend(run(3, second, second_type));
+                    if closed {
+                        all.pop();
+                    }
+                    let mut path = Path {
+                        nodes: all,
+                        closed,
+                        ..Default::default()
+                    };
+                    let original = nodes(&path);
+                    reverse_path(&mut path);
+                    // The first run’s handles now end at the node it began at.
+                    let begin = path.nodes.iter().position(|n| n.x == 0.0).unwrap();
+                    assert_eq!(path.nodes[begin].nodetype, first_type);
+                    reverse_path(&mut path);
+                    assert_eq!(nodes(&path), original);
+                }
+            }
+        }
+    }
 }

@@ -5176,6 +5176,8 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             const nextNodes = nodeArray
                 .slice(0, -1)
                 .map((node) => cloneNodeData(node));
+            // The first node takes over the last one’s curve.
+            nextNodes[0].nodetype = nodeArray[nodeArray.length - 1].nodetype;
             const normalizedNodes = normalizePathNodeArray(nextNodes, true);
             if (!normalizedNodes.length) return null;
             if (normalizedNodes[0].nodetype === 'Move') {
