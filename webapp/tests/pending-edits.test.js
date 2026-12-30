@@ -195,6 +195,25 @@ describe('PM-17: the focused field', () => {
     });
 });
 
+test('a field commit that fails is reported by the next save, once', async () => {
+    const font = dirtyFont();
+    useFont(font);
+    require('../js/save-button');
+    const commit = Promise.reject(new Error('glyphs didn’t load'));
+    // Left to the caller, and so to the `unhandledrejection` handlers.
+    await expect(pendingEdits.trackPendingCommit(commit)).rejects.toThrow(
+        'glyphs didn’t load'
+    );
+    expect(pendingEdits.commitPendingEditsNow()).toBe(true);
+    expect(await window.saveButton.handleSave()).toBe('failed');
+    expect(font.save).not.toHaveBeenCalled();
+    expect(document.querySelector('.font-window-notice').textContent).toContain(
+        'an edit didn’t get into the font (glyphs didn’t load)'
+    );
+    expect(pendingEdits.commitPendingEditsNow()).toBe(false);
+    expect(await window.saveButton.handleSave()).toBe('saved');
+});
+
 test('PM-17: every kind of pending edit is flushed, in order', async () => {
     const order = [];
     const later = (name) => async () => {

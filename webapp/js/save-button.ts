@@ -114,6 +114,11 @@ class SaveButton {
         return handPendingEditsToMain(main);
     }
 
+    /** For another window: say here, too, which edits the font misses. */
+    tellMissingEdits(message: string): void {
+        showNotice(`Not every change is in the font: ${message}`);
+    }
+
     /**
      * Save the font, in place or through Save As. Resolves when that has
      * ended, with how: code that then discards the font needs `saved`.
@@ -133,7 +138,7 @@ class SaveButton {
 
         // Before the font counts as changed or not.
         try {
-            await flushPendingEdits();
+            await flushPendingEdits(alsoTell !== undefined);
         } catch (error) {
             tell(
                 `Couldn’t save: ${error instanceof Error ? error.message : String(error)}`
@@ -163,6 +168,10 @@ class SaveButton {
                     tell(
                         `Couldn’t save: the main window didn’t receive your latest edits. ${arrival.hint}`
                     );
+                    mainSaveButton.tellMissingEdits?.(
+                        `a linked window’s latest edits didn’t arrive. ${arrival.hint}`
+                    );
+                    arrival.noteReported?.();
                     return;
                 }
                 outcome = await withLoadingCursor<SaveOutcome>(() =>

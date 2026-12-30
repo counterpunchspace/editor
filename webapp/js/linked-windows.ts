@@ -2,6 +2,8 @@
 // Window) reach each other. They were opened from one another with
 // window.open, so they share one thread and can call each other’s objects.
 
+import type { WindowSync } from './window-sync';
+
 /** The linked windows opened from this main window, however indirectly. */
 const linkedWindows = (window.linkedEditorWindows ??= new Set<Window>());
 
@@ -40,7 +42,6 @@ export function reachableLinkedWindows(): Window[] {
     if (!ownSync || !window.windowRole?.isMainWindow?.()) return [];
     return [...linkedWindows].filter((win) => {
         try {
-            if (win.closed) linkedWindows.delete(win);
             return (
                 !win.closed &&
                 win.windowRole?.isLinkedWindow?.() === true &&
@@ -50,4 +51,34 @@ export function reachableLinkedWindows(): Window[] {
             return false; // navigated away
         }
     });
+}
+
+/** When the document closes: no later one waits for what they sent. */
+export function forgetClosedLinkedWindows(): void {
+    for (const win of linkedWindows) if (win.closed) linkedWindows.delete(win);
+}
+
+/**
+ * In a main window: the WindowSyncs of closed linked windows whose last edits
+ * it hasn’t read yet. The other closed windows are forgotten.
+ */
+export function closedLinkedWindowsStillSending(): WindowSync[] {
+    const ownSync = window.windowSync;
+    if (!ownSync || !window.windowRole?.isMainWindow?.()) return [];
+    const sending: WindowSync[] = [];
+    for (const win of linkedWindows) {
+        try {
+            if (!win.closed) continue;
+            const sync = win.windowSync;
+            if (
+                sync?.channelName === ownSync.channelName &&
+                ownSync.hasUnreadEditsOf(sync)
+            )
+                sending.push(sync);
+            else linkedWindows.delete(win);
+        } catch {
+            linkedWindows.delete(win); // navigated away
+        }
+    }
+    return sending;
 }

@@ -713,6 +713,53 @@ describe('binary font export', () => {
                 expect.stringContaining('latest edits didn’t arrive')
             );
             expect(file.remove).toHaveBeenCalledTimes(1);
+            expect(alertSpy).toHaveBeenCalledWith(
+                expect.stringContaining('“Example.ttf” was removed')
+            );
+        });
+
+        test('a file this font was exported to before is not removed', async () => {
+            handOver.mockResolvedValue({ kind: 'incomplete', hint: '' });
+            file.kind = 'file';
+            file.isSameEntry = async (other) => other === file;
+            persistedDestinations.set('disk:///fonts/Example.babelfont', file);
+            showSaveFilePickerMock.mockResolvedValue(file);
+            const { exportBinaryFontAs } = require('../js/binary-font-export');
+            await exportBinaryFontAs();
+            expect(file.remove).not.toHaveBeenCalled();
+            expect(alertSpy).toHaveBeenCalledWith(
+                expect.stringContaining('“Example.ttf” is empty now')
+            );
+        });
+
+        test.each([
+            [
+                'an edit is known to be lost',
+                () => {
+                    window.windowSync.unreportedLostEdits = () => ({
+                        kind: 'incomplete',
+                        hint: 'Lost.',
+                        mayStillArrive: false
+                    });
+                },
+                'Lost.'
+            ],
+            [
+                'a linked window is too old',
+                () => {
+                    const [linked] = window.linkedEditorWindows;
+                    linked.saveButton = {};
+                },
+                'older version'
+            ]
+        ])('stops before the picker when %s', async (_name, prepare, text) => {
+            prepare();
+            const { exportBinaryFont } = require('../js/binary-font-export');
+            await exportBinaryFont();
+            expect(showSaveFilePickerMock).not.toHaveBeenCalled();
+            expect(alertSpy).toHaveBeenCalledWith(
+                expect.stringContaining(text)
+            );
         });
     });
 

@@ -12,7 +12,8 @@ import { getErrorMessage } from './type-guards';
 import { Logger } from './logger';
 import { toTransferableArrayBuffer } from './transferable-bytes';
 import { showProceedDialog } from './ui/confirm-dialog';
-import { flushPendingEdits } from './pending-edits';
+import { isSameEntry } from './font-windows/file-access';
+import { flushPendingEdits, requireNoKnownMissingEdits } from './pending-edits';
 
 const console = new Logger('BinaryFontExport');
 
@@ -121,17 +122,30 @@ async function canWriteToDestination(
 /**
  * The save picker creates the file, or empties the one the user chose to
  * replace, before there is a font to write. Remove what an export that then
- * stopped would leave behind: an empty file that looks like a font.
+ * stopped would leave behind: an empty file that looks like a font. A file
+ * that this font was exported to before stays. For any other, nothing tells
+ * whether it is new, so the returned text for the user says what happened.
  */
-async function removeEmptyFile(handle: FileSystemFileHandle): Promise<void> {
+async function cleanUpEmptyFile(
+    handle: FileSystemFileHandle,
+    storageKey: string | null
+): Promise<string> {
     try {
-        if ((await handle.getFile()).size === 0)
-            await (handle as WritableFileSystemHandle).remove?.();
+        if ((await handle.getFile()).size > 0) return '';
+        const earlier = storageKey
+            ? await get<FileSystemFileHandle>(storageKey)
+            : undefined;
+        const { remove } = handle as WritableFileSystemHandle;
+        if (!remove || (await isSameEntry(handle, earlier)))
+            return `“${handle.name}” is empty now, because the browser empties a file as soon as you choose it. Export again to fill it.`;
+        await remove.call(handle);
+        return `“${handle.name}” was removed, because the browser empties a file as soon as you choose it. If it held an earlier export, export again to replace it.`;
     } catch (error: unknown) {
         console.warn(
             'Could not remove the empty export:',
             getErrorMessage(error)
         );
+        return `“${handle.name}” may be empty now. Export again to fill it.`;
     }
 }
 
@@ -416,9 +430,11 @@ async function runBinaryFontExport(
     exportFeedbackReset?.();
     exportFeedbackReset = beginExportFeedback();
     let emptyFile: FileSystemFileHandle | null = null;
+    let storageKey: string | null = null;
+    let message = '';
     try {
         const currentFont = getCurrentFont();
-        const storageKey = getExportDestinationStorageKey(currentFont);
+        storageKey = getExportDestinationStorageKey(currentFont);
         const assertActiveFontUnchanged = (phase: string) => {
             const activeFont = window.fontManager?.currentFont;
             const sameFont =
@@ -441,6 +457,8 @@ async function runBinaryFontExport(
             return;
         }
         assertActiveFontUnchanged('preparing export');
+        // Choosing a file empties it, so stop before that if possible.
+        requireNoKnownMissingEdits();
         const previousDestination = alwaysChooseDestination
             ? null
             : await getExportDestinationForFont(currentFont);
@@ -497,11 +515,15 @@ async function runBinaryFontExport(
         );
         console.log('Exported binary font:', metadata.filename);
     } catch (error: unknown) {
-        const message = getErrorMessage(error);
-        console.error('Binary font export failed:', message);
-        window.alert(`Unable to export binary font: ${message}`);
+        const reason = getErrorMessage(error);
+        console.error('Binary font export failed:', reason);
+        message = `Unable to export binary font: ${reason}`;
     } finally {
-        if (emptyFile) await removeEmptyFile(emptyFile);
+        if (emptyFile)
+            message = [message, await cleanUpEmptyFile(emptyFile, storageKey)]
+                .filter(Boolean)
+                .join('\n\n');
+        if (message) window.alert(message);
         exportFeedbackReset?.();
         exportFeedbackReset = null;
         exportInProgress = false;

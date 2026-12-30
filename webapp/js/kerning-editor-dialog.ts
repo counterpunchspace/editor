@@ -1226,12 +1226,12 @@ export class KerningEditorDialog {
                 if (event.key === 'Enter') {
                     event.preventDefault();
                     element.dataset.skipNextCommit = 'true';
-                    void trackPendingCommit(this.commitCellValue(element)).then(
-                        () => {
-                            element.blur();
-                            delete element.dataset.skipNextCommit;
-                        }
-                    );
+                    void trackPendingCommit(
+                        this.commitCellValue(element)
+                    ).finally(() => {
+                        element.blur();
+                        delete element.dataset.skipNextCommit;
+                    });
                 }
             });
 

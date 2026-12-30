@@ -249,6 +249,67 @@ describe('CT-91: text typed in a linked window', () => {
         expect(
             document.querySelector('.font-window-notice').textContent
         ).toContain('the glyph “X”');
+        // The user knows now: the next save goes on, but closing still asks.
+        expect(await window.saveButton.handleSave()).toBe('saved');
+        expect(commitPendingEditsNow()).toBe(true);
+    });
+
+    test('is waited for when its window closed before the main window read it', async () => {
+        linked.type(null);
+        const { _channel: channel } = pair.main;
+        const read = channel.onmessage;
+        const unread = [];
+        channel.onmessage = (event) => unread.push(event);
+        pair.edit();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        linked.closed = true;
+        expect(commitPendingEditsNow()).toBe(true);
+        const outcome = window.saveButton.handleSave();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        unread.forEach(read);
+        expect(await outcome).toBe('saved');
+        expect(file).toEqual(['typed']);
+        expect(commitPendingEditsNow()).toBe(false);
+        expect(window.linkedEditorWindows.has(linked)).toBe(false);
+    });
+
+    test('in a window closed before the font was opened again is not waited for', async () => {
+        linked.type(null);
+        pair.edit();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        linked.closed = true;
+        pair.destroy();
+        pair = makeWindowPair();
+        window.windowSync = pair.main;
+        expect(commitPendingEditsNow()).toBe(false);
+    });
+
+    test('that failed to apply is told in both windows, once', async () => {
+        linked.type(null);
+        linked.saveButton.tellMissingEdits = jest.fn();
+        pair.main._bridge.markDocumentBroken = () => {};
+        pair.main._bridge.applyRemoteUpdate = () => {
+            throw new Error('broken');
+        };
+        pair.edit();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(await window.saveButton.handleSave()).toBe('failed');
+        expect(linked.saveButton.tellMissingEdits).toHaveBeenCalledWith(
+            expect.stringContaining('couldn’t apply an edit')
+        );
+        expect(await window.saveButton.handleSave()).toBe('saved');
+        expect(linked.saveButton.tellMissingEdits).toHaveBeenCalledTimes(1);
+    });
+
+    test('that fails to commit there fails the save here once', async () => {
+        linked.saveButton.handPendingEditsToMain = jest
+            .fn(async () => ({ kind: 'complete' }))
+            .mockRejectedValueOnce(new Error('an edit didn’t get in'));
+        expect(await window.saveButton.handleSave()).toBe('failed');
+        expect(
+            document.querySelector('.font-window-notice').textContent
+        ).toContain('an edit didn’t get in');
+        expect(await window.saveButton.handleSave()).toBe('saved');
     });
 
     test('that never arrives leaves it to the user to replace the font', async () => {

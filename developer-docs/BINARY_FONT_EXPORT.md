@@ -43,6 +43,12 @@ windows included, and the glyphs of a font from this computer that aren’t
 loaded yet follow once there is a destination, right before the compile. If
 the export then stops, the empty file the picker made is removed.
 
+The picker also empties a file that already exists, and nothing tells the two
+apart afterwards. So export stops before the picker if it already knows that
+edits are missing (`requireNoKnownMissingEdits()`). A file this font was
+exported to before stays, though empty. The alert says what happened to the
+file in both cases.
+
 Before choosing a destination (or, for a font from this computer that is still
 loading glyphs, right before the compile), export checks
 `fontManager.getGlyphResidency()`:
