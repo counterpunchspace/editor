@@ -10,6 +10,14 @@
  *
  * v0.4.4 stored a drawing without shapes (a space, an empty background
  * drawing, an empty free drawing) as its plain keys alone.
+ *
+ * v0.5.0’s canvas gave a whole drawing new ids with every change to its
+ * structure and left the old ids’ places behind. `v0.5.0-canvas-edits` is the
+ * same font after its canvas inserted two points in “A”, deleted one and moved
+ * one. `v0.5.0-mixed-session.json` has a room with the glyphs of
+ * helpers/canvas-structural-commands.js, and the packets v0.5.0’s canvas sent
+ * from it for moving square2 by 1 (`edits.move`) and, separately, for
+ * inserting a point after square1 (`edits.structure`).
  */
 
 const fs = require('fs');
@@ -25,6 +33,14 @@ const {
     ensureCoreUpdateHasGlyphsMap,
     fromYType
 } = require('../js/change-bridge-ydoc');
+const { openCanvasWithPeer } = require('./helpers/canvas-with-peer');
+const {
+    COMMANDS,
+    insertPoint,
+    menu,
+    openStructuralCanvas,
+    remove
+} = require('./helpers/canvas-structural-commands');
 
 const FIXTURES = path.join(__dirname, 'fixtures', 'legacy-rooms');
 // Jest cannot load the compiler WASM: the real worker runs in a child.
@@ -45,6 +61,38 @@ function readDocumentSet(writer) {
         documentId: document.documentId,
         bytes: new Uint8Array(Buffer.from(document.bytes, 'base64'))
     }));
+}
+
+/** The font the real compile worker makes of a document set. */
+function compile(documentSet) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-room-'));
+    try {
+        const documents = documentSet.map((document, index) => {
+            const file = `shard-${index}.bin`;
+            fs.writeFileSync(
+                path.join(dir, file),
+                document.documentId === 'font-core'
+                    ? ensureCoreUpdateHasGlyphsMap(document.bytes)
+                    : document.bytes
+            );
+            return { documentId: document.documentId, file };
+        });
+        fs.writeFileSync(
+            path.join(dir, 'seed.json'),
+            JSON.stringify({ documents, options: {} })
+        );
+        const output = path.join(dir, 'font.ttf');
+        try {
+            execFileSync(process.execPath, [COMPILE_RUNNER, dir, output], {
+                stdio: 'pipe'
+            });
+        } catch (error) {
+            throw new Error(String(error.stderr || error.message).trim());
+        }
+        return fs.readFileSync(output);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 }
 
 function sourceFont() {
@@ -324,33 +372,174 @@ describe.each(WRITERS)('a room written by %s', (writer) => {
     });
 
     test('seeds the real compile worker, which compiles it', () => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-room-'));
-        try {
-            const documents = readDocumentSet(writer).map((document, index) => {
-                const file = `shard-${index}.bin`;
-                fs.writeFileSync(
-                    path.join(dir, file),
-                    document.documentId === 'font-core'
-                        ? ensureCoreUpdateHasGlyphsMap(document.bytes)
-                        : document.bytes
-                );
-                return { documentId: document.documentId, file };
-            });
-            fs.writeFileSync(
-                path.join(dir, 'seed.json'),
-                JSON.stringify({ documents, options: {} })
-            );
-            const output = path.join(dir, 'font.ttf');
-            try {
-                execFileSync(process.execPath, [COMPILE_RUNNER, dir, output], {
-                    stdio: 'pipe'
-                });
-            } catch (error) {
-                throw new Error(String(error.stderr || error.message).trim());
-            }
-            expect(fs.statSync(output).size).toBeGreaterThan(0);
-        } finally {
-            fs.rmSync(dir, { recursive: true, force: true });
-        }
+        expect(compile(readDocumentSet(writer)).length).toBeGreaterThan(0);
     });
+
+    describe('edited on the canvas', () => {
+        let c;
+        beforeEach(() => {
+            c = openCanvasWithPeer([], {
+                state: readDocumentSet(writer),
+                font: sourceFont()
+            });
+            c.edit('A', 'm-thin');
+        });
+        afterEach(() => c.close());
+
+        const nodeIds = () =>
+            c.mine('A', 'm-thin').shapes[0].nodes.map(({ id }) => id);
+        const expectSameRooms = () => {
+            for (const id of ['m-thin', 'm-black'])
+                expect(c.theirs('A', id)).toEqual(c.mine('A', id));
+        };
+
+        test('keeps its ids, and hands the edits on', async () => {
+            const before = nodeIds();
+            const original = c.mine('A', 'm-thin');
+
+            await insertPoint(c, 0, 0);
+            const inserted = nodeIds();
+            expect(inserted).toHaveLength(before.length + 1);
+            expect(inserted.filter((id) => before.includes(id))).toEqual(
+                before
+            );
+            expectSameRooms();
+
+            await menu(c, 'reverse-path-direction', 0);
+            expect([...nodeIds()].sort()).toEqual([...inserted].sort());
+            await remove(c, { nodes: [{ contourIndex: 0, nodeIndex: 2 }] });
+            expect(nodeIds()).toHaveLength(before.length);
+            expectSameRooms();
+
+            const next = openRoom(writer, `backcompat-canvas-${writer}`);
+            next.applyDocumentSetState(c.engine.encodeDocumentSet());
+            expect(drawing(next, 'A', 'm-thin').shapes).toEqual(
+                c.mine('A', 'm-thin').shapes
+            );
+            next.destroy();
+
+            for (let step = 0; step < 3; step++) await c.engine.undo();
+            expect(c.mine('A', 'm-thin')).toEqual(original);
+            expectSameRooms();
+        });
+
+        test('takes a collaborator’s move at the same time', async () => {
+            const [moved] = nodeIds();
+            c.part();
+            c.collaborator(
+                'A',
+                (d) => {
+                    d.shapes[0].nodes[0].y -= 40;
+                },
+                'm-thin'
+            );
+            await insertPoint(c, 0, 1);
+            await c.meet();
+
+            expect(
+                c
+                    .mine('A', 'm-thin')
+                    .shapes[0].nodes.find(({ id }) => id === moved).y
+            ).toBe(-40);
+            expectSameRooms();
+        });
+
+        test('compiles', async () => {
+            await insertPoint(c, 0, 0);
+            c.editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 1 }];
+            await c.press('ArrowUp', { shiftKey: true });
+            await c.editor.flushPendingKeyboardPreviewCommit();
+            const edited = compile(c.engine.encodeDocumentSet());
+            expect(edited.equals(compile(readDocumentSet(writer)))).toBe(false);
+        });
+    });
+});
+
+describe('v0.5.0 and this version edit one drawing at once', () => {
+    const session = JSON.parse(
+        fs.readFileSync(
+            path.join(FIXTURES, 'v0.5.0-mixed-session.json'),
+            'utf8'
+        )
+    );
+    const decode = ({ documentId, bytes, message }) => ({
+        documentId,
+        message,
+        bytes: new Uint8Array(Buffer.from(bytes, 'base64'))
+    });
+    let c;
+    afterEach(() => c.close());
+
+    async function editAtOnce(command, kind, canvasWins) {
+        // Of two simultaneous writes the higher client id wins.
+        const canvas = canvasWins ? 2 ** 32 - 1 : 1;
+        c = openStructuralCanvas({
+            state: session.documents.map(decode),
+            clientIds: { canvas, peer: 2 }
+        });
+        const takeOldEdit = (engine) => {
+            for (const edit of session.edits[kind].map(decode))
+                engine.applyRemoteUpdate(
+                    edit.bytes,
+                    undefined,
+                    [edit.message],
+                    edit.documentId,
+                    { captureInUndo: false, fromCollaborator: true }
+                );
+        };
+        c.part();
+        await command.run(c);
+        await c.editor.flushPendingKeyboardPreviewCommit();
+        // One has the old version’s edit first, the other has it last.
+        takeOldEdit(c.peer);
+        await c.meet();
+        takeOldEdit(c.engine);
+        for (const id of ['M1', 'M2'])
+            expect(c.theirs('n', id)).toEqual(c.mine('n', id));
+    }
+    const nodesOf = (drawing) =>
+        drawing.shapes.flatMap(({ nodes = [] }) => nodes);
+
+    test.each(COMMANDS.map((command) => [command.name, command]))(
+        '%s, while v0.5.0 moves a point',
+        async (_name, command) => {
+            for (const canvasWins of [true, false]) {
+                await editAtOnce(command, 'move', canvasWins);
+                const moved = nodesOf(c.mine('n')).find(
+                    ({ id }) => id === 'square2'
+                );
+                if (command.gone?.includes('square2'))
+                    expect(moved).toBeUndefined();
+                else if (!command.moved?.includes('square2'))
+                    expect([moved.x, moved.y]).toEqual([501, 300]);
+                if (canvasWins) c.close();
+            }
+        }
+    );
+
+    test.each(COMMANDS.map((command) => [command.name, command]))(
+        '%s, while v0.5.0 inserts a point',
+        async (_name, command) => {
+            for (const canvasWins of [true, false]) {
+                await editAtOnce(command, 'structure', canvasWins);
+                // One of the two outlines is there, whole, and takes more
+                // edits from this version.
+                c.letRefreshRun();
+                c.edit('n');
+                const before = c.mine('n');
+                const shapeIndex = before.shapes.findIndex(
+                    ({ nodes, closed }) => nodes && closed
+                );
+                await insertPoint(c, shapeIndex, 0);
+                const after = nodesOf(c.mine('n')).map(({ id }) => id);
+                for (const { id } of nodesOf(before).filter(
+                    ({ nodetype }) => nodetype !== 'OffCurve'
+                ))
+                    expect(after).toContain(id);
+                expect(after.length).toBeGreaterThan(nodesOf(before).length);
+                expect(c.theirs('n')).toEqual(c.mine('n'));
+                if (canvasWins) c.close();
+            }
+        }
+    );
 });
