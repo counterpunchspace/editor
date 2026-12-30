@@ -76,7 +76,8 @@ export type RemoteStructureApply = {
     deleted: YjsItemRange[];
 };
 
-const itemKey = ([client, clock]: YjsItemId): string => `${client}:${clock}`;
+export const itemKey = ([client, clock]: YjsItemId): string =>
+    `${client}:${clock}`;
 
 export const itemInRanges = (
     [client, clock]: YjsItemId,

@@ -1,0 +1,358 @@
+/**
+ * The notice about a lost structural edit: one per commit, in the window
+ * whose user made the edit, with the lost outline to copy (CT-95).
+ */
+const {
+    EDITS,
+    clone,
+    closeWindows,
+    deliver,
+    drawingOf,
+    edit,
+    openPair,
+    openWindow,
+    receive,
+    stored,
+    use
+} = require('./helpers/structural-edits');
+const { canonicalDrawing } = require('../js/collab-trace');
+const {
+    installStructuralEditNotices,
+    lostEditMessage
+} = require('../js/structural-edit-notices');
+const { WindowSync } = require('../js/window-sync');
+
+const notices = () => [...document.querySelectorAll('.font-window-notice')];
+const texts = () =>
+    notices().map((notice) => notice.querySelector('span').textContent);
+const button = (label) =>
+    [...document.querySelectorAll('.font-window-notice button')].find(
+        ({ textContent }) => textContent === label
+    );
+const dismissAll = () => {
+    for (const notice of notices())
+        notice.querySelector('[aria-label="Dismiss"]').click();
+};
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+let clipboard;
+beforeAll(() => installStructuralEditNotices());
+beforeEach(() => {
+    clipboard = [];
+    global.ClipboardItem = class {
+        constructor(representations) {
+            this.representations = representations;
+        }
+    };
+    Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+            write: async ([{ representations }]) => {
+                clipboard.push(representations);
+            }
+        }
+    });
+});
+afterEach(() => {
+    dismissAll();
+    closeWindows();
+    delete window.windowRole;
+    delete window.windowSync;
+    delete window.glyphCanvas;
+});
+
+const copiedText = async () => {
+    const blob = clipboard.at(-1)['text/plain'];
+    const text = await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.readAsText(blob);
+    });
+    return JSON.parse(text).clipboardItems?.counterpunch ?? JSON.parse(text);
+};
+
+const inBoth = (change) => (drawing) => {
+    change(drawing);
+    change(drawingOf({ model: window.currentFontModel }, 'M2'));
+};
+
+test('one commit on two stations is one notice', () => {
+    const [a, b] = openPair(false);
+    edit(a, inBoth(EDITS.addContour.apply));
+    edit(b, inBoth(EDITS.insertNode.apply));
+    deliver(b, a);
+    expect(texts()).toEqual([
+        'Your change to ‘A’ (Regular, Bold) was replaced by a collaborator’s simultaneous edit.'
+    ]);
+    expect(button('Copy my outline')).toBeTruthy();
+    expect(button('Show')).toBeTruthy();
+});
+
+test('it stays until it is dismissed', () => {
+    jest.useFakeTimers();
+    try {
+        const [a, b] = openPair(false);
+        edit(a, EDITS.addContour.apply);
+        edit(b, EDITS.insertNode.apply);
+        deliver(b, a);
+        jest.advanceTimersByTime(60 * 60 * 1000);
+        expect(texts()).toHaveLength(1);
+        dismissAll();
+        expect(texts()).toEqual([]);
+    } finally {
+        jest.useRealTimers();
+    }
+});
+
+test('“Copy my outline” copies the lost outline of one drawing', async () => {
+    const [a, b] = openPair(false);
+    edit(a, EDITS.addContour.apply);
+    const mine = canonicalDrawing(stored(a)).shapes;
+    edit(b, EDITS.insertNode.apply);
+    deliver(b, a);
+    button('Copy my outline').click();
+    await settle();
+    expect(texts()).toHaveLength(1);
+    expect(button('Copied')).toBeTruthy();
+    const copied = await copiedText();
+    expect(copied).toMatchObject({
+        kind: 'selection',
+        glyph: 'A',
+        layerId: 'M1'
+    });
+    expect(copied.paths).toHaveLength(3);
+    expect(copied.components).toEqual([
+        expect.objectContaining({ reference: 'b', x: 5, y: 5 })
+    ]);
+    const sorted = (list) => list.map((entry) => JSON.stringify(entry)).sort();
+    expect(sorted(canonicalDrawing({ shapes: copied.paths }).shapes)).toEqual(
+        sorted(mine.filter((shape) => shape.nodes))
+    );
+});
+
+test('and whole glyphs when several drawings are lost', async () => {
+    const [a, b] = openPair(false);
+    edit(a, inBoth(EDITS.addContour.apply));
+    edit(b, inBoth(EDITS.insertNode.apply));
+    deliver(b, a);
+    button('Copy my outline').click();
+    await settle();
+    const copied = await copiedText();
+    expect(copied.kind).toBe('glyphs');
+    expect(copied.glyphs).toHaveLength(1);
+    for (const { paths } of copied.glyphs[0].layers) {
+        expect(paths).toHaveLength(3);
+        expect(paths[1].nodes).toHaveLength(4);
+        expect(paths[2].nodes[0]).toMatchObject({ x: 700, y: 700 });
+    }
+});
+
+test('a clipboard that refuses is said', async () => {
+    const [a, b] = openPair(false);
+    edit(a, EDITS.addContour.apply);
+    edit(b, EDITS.insertNode.apply);
+    deliver(b, a);
+    navigator.clipboard.write = async () => {
+        throw new Error('denied');
+    };
+    button('Copy my outline').click();
+    await settle();
+    expect(button('Copied')).toBeUndefined();
+    expect(texts()).toContain(
+        'The outline couldn’t be copied to the clipboard.'
+    );
+});
+
+test('“Show” opens the glyph at the drawing in a temporary tab', async () => {
+    const [a, b] = openPair(false);
+    edit(a, EDITS.addContour.apply, 'M2');
+    edit(b, EDITS.insertNode.apply, 'M2');
+    deliver(b, a);
+    const shapedGlyphs = [];
+    const outlineEditor = { active: false, selectDrawing: jest.fn() };
+    window.glyphCanvas = {
+        outlineEditor,
+        editorTabs: {
+            openTemporaryTab: jest.fn(() =>
+                shapedGlyphs.push({ explicitGlyphName: 'A' })
+            )
+        },
+        textRunEditor: {
+            shapedGlyphs,
+            selectGlyphByIndex: jest.fn(async () => {
+                outlineEditor.active = true;
+            })
+        }
+    };
+    button('Show').click();
+    await settle();
+    expect(window.glyphCanvas.editorTabs.openTemporaryTab).toHaveBeenCalledWith(
+        '/A '
+    );
+    expect(outlineEditor.selectDrawing.mock.calls[0][0].id).toBe('M2');
+    expect(texts()).toHaveLength(1);
+});
+
+test('a later loss of an edit built on a lost one replaces its notice', () => {
+    const [a, b] = openPair(false);
+    edit(a, EDITS.addContour.apply);
+    edit(b, EDITS.insertNode.apply);
+    deliver(b, a);
+    const [first] = notices();
+    const lost = { documentId: 'glyph:id-A', glyphName: 'A', drawingId: 'M1' };
+    window.dispatchEvent(
+        new CustomEvent('structural-edit-lost', {
+            detail: {
+                ...lost,
+                windowId: 'A',
+                commitId: 'later',
+                item: [100, 90],
+                lost: [[100, 0, 91]],
+                cause: 'collaborator',
+                shapes: null
+            }
+        })
+    );
+    expect(notices()).toHaveLength(1);
+    expect(first.isConnected).toBe(false);
+});
+
+test.each([
+    [
+        [{ stationName: 'Bold', cause: 'own-window' }],
+        'Your change to ‘A’ (Bold) was replaced by a simultaneous edit in another of your windows.'
+    ],
+    [
+        [{ stationName: 'Bold', cause: 'drawing-deleted' }],
+        'Your change to ‘A’ (Bold) was lost because a collaborator deleted the drawing at the same time.'
+    ],
+    [
+        [{ stationName: null, cause: 'collaborator' }],
+        'Your change to ‘A’ was replaced by a collaborator’s simultaneous edit.'
+    ],
+    [
+        ['Thin', 'Light', 'Bold', 'Black'].map((stationName) => ({
+            stationName,
+            cause: 'collaborator'
+        })),
+        'Your change to ‘A’ (Thin, Light and 2 more) was replaced by a collaborator’s simultaneous edit.'
+    ],
+    [
+        ['A', 'B', 'C', 'D', 'E'].map((glyphName) => ({
+            glyphName,
+            stationName: 'Bold',
+            cause: 'collaborator'
+        })),
+        'Your change to ‘A’ (Bold), ‘B’ (Bold) and 3 more was replaced by a collaborator’s simultaneous edit.'
+    ]
+])('wording %#', (edits, message) => {
+    expect(
+        lostEditMessage(edits.map((entry) => ({ glyphName: 'A', ...entry })))
+    ).toBe(message);
+});
+
+describe('a linked window’s edit', () => {
+    const role = (isMain) => ({
+        sessionId: 'test',
+        isMainWindow: () => isMain,
+        isLinkedWindow: () => !isMain,
+        getRoleLabel: () => (isMain ? 'main' : 'linked')
+    });
+
+    /** Both windows on one channel; the engines act as their own window. */
+    function linkedPair() {
+        const main = openWindow('main', null, 100);
+        const state = main.engine.encodeDocumentSet();
+        const linked = openWindow('linked', state, 150);
+        const other = openWindow('other', state, 900);
+        for (const win of [main, linked]) {
+            win.act = () => {
+                use(win);
+                window.windowRole = role(win === main);
+                window.windowSync = win.sync;
+            };
+            const apply = win.engine.applyRemoteUpdate.bind(win.engine);
+            win.engine.applyRemoteUpdate = (...args) => {
+                win.act();
+                return apply(...args);
+            };
+            win.act();
+            win.sync = new WindowSync(win.engine, 'structural-edits');
+        }
+        const make = (change) => {
+            linked.act();
+            // The two share one window here. Knowing a peer, the linked one
+            // sends its edits whatever the role says at that moment.
+            linked.sync._peers.add('main');
+            edit(linked, change);
+        };
+        const collide = () => {
+            edit(other, EDITS.insertNode.apply);
+            const packets = other.out.splice(0).map(clone);
+            return (win) => {
+                win.act();
+                receive(
+                    win,
+                    packets.map((packet) => ({
+                        ...packet,
+                        update: Uint8Array.from(Object.values(packet.update))
+                    }))
+                );
+            };
+        };
+        const close = () => {
+            linked.act();
+            linked.sync.announceClose();
+            main.act();
+        };
+        const destroy = () => {
+            main.sync.destroy();
+            linked.sync.destroy();
+        };
+        return { main, linked, make, collide, close, destroy };
+    }
+
+    const message =
+        'Your change to ‘A’ (Regular) was replaced by a collaborator’s simultaneous edit.';
+
+    test('is shown there, and not in main', async () => {
+        const { main, linked, make, collide, close, destroy } = linkedPair();
+        make(EDITS.addContour.apply);
+        await settle();
+        expect(EDITS.addContour.present(stored(main))).toBe(true);
+        const receiveIn = collide();
+        receiveIn(main);
+        expect(texts()).toEqual([]);
+        receiveIn(linked);
+        expect(texts()).toEqual([message]);
+        // Read there: main has nothing left to say.
+        dismissAll();
+        close();
+        await settle();
+        expect(texts()).toEqual([]);
+        destroy();
+    });
+
+    test('is shown in main when that window closes without the user reading it', async () => {
+        const { main, make, collide, close, destroy } = linkedPair();
+        make(EDITS.deleteNode.apply);
+        await settle();
+        collide()(main);
+        expect(texts()).toEqual([]);
+        close();
+        await settle();
+        expect(texts()).toEqual([message]);
+        destroy();
+    });
+
+    test('is shown in main when that window had closed before the collision', async () => {
+        const { main, make, collide, close, destroy } = linkedPair();
+        make(EDITS.reverse.apply);
+        await settle();
+        close();
+        await settle();
+        collide()(main);
+        expect(texts()).toEqual([message]);
+        destroy();
+    });
+});

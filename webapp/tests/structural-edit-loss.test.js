@@ -340,4 +340,26 @@ describe('linked windows', () => {
             cause: 'own-window'
         });
     });
+
+    // Outside of the history, the undo threw “Cannot write shapes.3.nodes”.
+    test.each([
+        ['in the shared history', FROM_LINKED],
+        ['not in the history', { captureInUndo: false }]
+    ])('undo of an edit lost to one %s is refused', (_title, options) => {
+        const main = openWindow('main', null, 100);
+        const linked = openWindow(
+            'linked',
+            main.engine.encodeDocumentSet(),
+            900
+        );
+        edit(main, EDITS.addContour.apply);
+        edit(linked, EDITS.insertNode.apply);
+        deliver(linked, main, options);
+        const before = stored(main);
+        main.out.length = 0;
+        expect(undo(main)).toBeNull();
+        expect(main.problems).toEqual(['blocked:collaborator-edit']);
+        expect(stored(main)).toEqual(before);
+        expect(main.out).toEqual([]);
+    });
 });

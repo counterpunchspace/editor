@@ -16,6 +16,10 @@ import {
     noticeReadOnlyRefusal
 } from './glyph-canvas/edit-refusal-notice';
 import { recordCollabTrace } from './collab-trace';
+import {
+    readLostStructuralEdits,
+    showLostEditsOfClosedWindow
+} from './structural-edit-notices';
 import { unwrapRustDocProxiesForStructuredClone } from './rust-doc-store';
 import { Logger } from './logger';
 import { endLoadingCursor } from './loading-cursor';
@@ -322,6 +326,8 @@ interface GlyphRevisionsMsg extends SyncMsgBase {
 
 interface WindowClosingMsg extends SyncMsgBase {
     type: 'window-closing';
+    /** Lost edits its user read about; main shows the others. */
+    readLostEdits?: string[];
 }
 
 interface MainWindowClosingMsg extends SyncMsgBase {
@@ -1009,7 +1015,10 @@ export class WindowSync {
     /** Announce that this window is closing. */
     announceClose(): void {
         this._flushOutboundBroadcast();
-        this._send({ type: 'window-closing' });
+        this._send({
+            type: 'window-closing',
+            readLostEdits: readLostStructuralEdits()
+        });
     }
     /**
      * Resolve or reject the pending full-state bootstrap promise.
@@ -3048,6 +3057,10 @@ export class WindowSync {
             case 'window-closing':
                 this._peers.delete(msg.windowId);
                 this._livePreviewReceiver?.endFromWindow(msg.windowId);
+                showLostEditsOfClosedWindow(
+                    msg.windowId,
+                    msg.readLostEdits ?? []
+                );
                 break;
             case 'main-heartbeat':
                 if (window.windowRole?.isMainWindow()) return;

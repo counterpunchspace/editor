@@ -15396,13 +15396,17 @@ export class PatchSyncEngine {
                 !createdGlyphRollback
                     ? this._readCatchUpDescription(resolvedDocumentId)
                     : null;
-            if (!options?.fromCollaborator)
-                for (const part of parts)
+            if (!options?.fromCollaborator) {
+                const messages = remoteCollaborationMessages ?? [];
+                for (const [index, part] of parts.entries())
                     this._noteOwnStructuralEdit(
                         resolvedDocumentId,
                         part,
-                        remoteCollaborationMessages?.[0]
+                        messages.length === parts.length
+                            ? messages[index]
+                            : messages[messages.length - 1]
                     );
+            }
             const reportReplacedStructures = this._watchStructures(
                 resolvedDocumentId,
                 createdGlyphRollback ? null : targetDoc,
