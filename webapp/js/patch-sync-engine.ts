@@ -8936,6 +8936,8 @@ export class PatchSyncEngine {
      */
     applySnapshotBytes(shards: EncodedShard[]): void {
         if (!shards.length) return;
+        // The model follows later; an open edit belongs before these.
+        this._commitBeforeModelRewrite('snapshot')?.settled();
         this._pushApplyKind(ApplyKind.Remote);
         try {
             this._ensureDoc();

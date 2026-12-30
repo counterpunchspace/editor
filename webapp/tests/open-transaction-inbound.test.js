@@ -5,9 +5,13 @@
  * in the history (CT-107).
  */
 const {
+    FROM_LINKED,
+    FROM_MAIN,
+    GLYPH,
     closeWindows,
     clone,
     commitDrawing,
+    compacted,
     deliver,
     edit,
     openPair,
@@ -38,6 +42,35 @@ const historyItems = (win) => [
             .map(({ historyItemId }) => historyItemId)
     )
 ];
+
+/** Every way another person’s or window’s change gets into this window. */
+const WAYS = {
+    'a live update': deliver,
+    'the user’s linked window': (b, a) => deliver(b, a, FROM_LINKED),
+    'the user’s main window': (b, a) => deliver(b, a, FROM_MAIN),
+    'a catch-up': (b, a) =>
+        a.engine.applyDocumentCatchUp(
+            GLYPH,
+            b.engine.encodeDocumentState(GLYPH)
+        ),
+    'a checkpoint': (b, a) =>
+        a.engine.applyDocumentCheckpoint(
+            GLYPH,
+            b.engine.encodeDocumentState(GLYPH)
+        ),
+    'a compacted document': (b, a) =>
+        a.engine.applyDocumentCheckpoint(
+            GLYPH,
+            compacted(b.engine.encodeDocumentState(GLYPH))
+        ),
+    'a set of documents': (b, a) =>
+        a.engine.applyDocumentSetState(b.engine.encodeDocumentSet()),
+    'a snapshot in batches': (b, a) => {
+        for (const shard of b.engine.encodeDocumentSet())
+            a.engine.applySnapshotBytes([shard]);
+        a.engine.materializeSnapshotFont();
+    }
+};
 
 /** Moves of the script (a, on “p”) and of a collaborator (b, on “q”). */
 const mine = (font, x) => {
@@ -85,6 +118,64 @@ describe('a script that waits', () => {
         expect(a.engine.redo('A', 'M1')).not.toBeNull();
         expect(document(a)).toEqual(document(b));
         expect(a.problems).toEqual([]);
+    });
+
+    test.each(Object.entries(WAYS))(
+        'keeps its edits through %s',
+        (_way, bring) => {
+            const [a, b] = openPair(true);
+            const script = startScript(a);
+            script.run((font) => mine(font, 311));
+            theirs(b, 471);
+            use(a);
+            bring(b, a);
+            b.out.length = 0;
+            expect(model(a)).toEqual(document(a));
+            expect(node(a, 'p', 'p1').x).toBe(311);
+            expect(node(a, 'q', 'q1').x).toBe(471);
+            expect(a.engine.inTransaction).toBe(true);
+            script.run((font) => {
+                font.findGlyph('A').drawings[0].width = 640;
+            });
+            script.end();
+            const own = a.engine
+                .getChangeLog()
+                .filter(({ oldValue }) => oldValue !== undefined);
+            expect(own.map(({ path: at }) => at)).toEqual([
+                'glyphs.A:layers.M1:nodePositionsById.p1',
+                'glyphs.A:layers.M1:width'
+            ]);
+            expect(new Set(own.map((e) => e.historyItemId)).size).toBe(1);
+            deliver(a, b);
+            expect(document(b)).toEqual(document(a));
+            expect(model(a)).toEqual(document(a));
+        }
+    );
+
+    test('a snapshot in batches is no change it saw', () => {
+        // Both change the structure, and the collaborator’s wins.
+        const results = ['a live update', 'a snapshot in batches'].map(
+            (way) => {
+                const [a, b] = openPair(false);
+                const script = startScript(a);
+                script.run((font) =>
+                    font.findGlyph('A').drawings[0].removeShape(1)
+                );
+                edit(b, (d) => path(d, 'p').removeNode(1));
+                use(a);
+                WAYS[way](b, a);
+                script.end();
+                return document(a);
+            }
+        );
+        expect(results[1]).toEqual(results[0]);
+        const { shapes } = results[0].glyphs.find(({ name }) => name === 'A')
+            .layers[0];
+        expect(
+            shapes
+                .find(({ id }) => id === 'p')
+                .nodes.some(({ id }) => id === 'p1')
+        ).toBe(false);
     });
 
     test('never records a collaborator’s change as its own', () => {
