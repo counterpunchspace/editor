@@ -269,9 +269,78 @@ function readOutline(
     );
 }
 
+/**
+ * A structure as it is kept: all of it, or what differs from the one it was
+ * written over. Most edits change a few characters of some thousand.
+ */
+type KeptStructure = {
+    /** Up to the generation, which differs every time. */
+    head: string;
+    over?: KeptStructure;
+    /** How many kept structures `over` leads through. */
+    depth: number;
+    /** Characters taken from the start and the end of the one before. */
+    start: number;
+    end: number;
+    middle: string;
+};
+
+/** After this many differences in a row a structure is kept whole. */
+const MAX_DIFFERENCES = 16;
+/** What an entry takes besides its characters. */
+const ENTRY_CHARACTERS = 200;
+
+/** A part of a string would keep the whole string in memory; a copy doesn’t. */
+const copyOf = (part: string): string => JSON.parse(JSON.stringify(part));
+
+const restOf = (kept: KeptStructure): string => {
+    if (!kept.over) return kept.middle;
+    const before = restOf(kept.over);
+    return (
+        before.slice(0, kept.start) +
+        kept.middle +
+        before.slice(before.length - kept.end)
+    );
+};
+
+function keepStructure(
+    structure: string,
+    written: KeptStructure | undefined
+): KeptStructure {
+    const cut = Math.max(
+        0,
+        structure.indexOf(',', Math.max(0, structure.indexOf('"g":')))
+    );
+    const rest = structure.slice(cut);
+    const kept = { head: copyOf(structure.slice(0, cut)), start: 0, end: 0 };
+    if (!written || written.depth >= MAX_DIFFERENCES)
+        return { ...kept, depth: 0, middle: copyOf(rest) };
+    const before = restOf(written);
+    const shorter = Math.min(rest.length, before.length);
+    let start = 0;
+    while (start < shorter && rest[start] === before[start]) start += 1;
+    let end = 0;
+    while (
+        end < shorter - start &&
+        rest[rest.length - 1 - end] === before[before.length - 1 - end]
+    )
+        end += 1;
+    return {
+        ...kept,
+        over: written,
+        depth: written.depth + 1,
+        start,
+        end,
+        middle: copyOf(rest.slice(start, rest.length - end))
+    };
+}
+
+const sizeOf = ({ head, middle }: KeptStructure): number =>
+    head.length + middle.length + ENTRY_CHARACTERS;
+
 /** Structures by entry id, bounded by their total length. */
-class StructureHistory {
-    private _structures = new Map<string, string>();
+export class StructureHistory {
+    private _structures = new Map<string, KeptStructure>();
     private _characters = 0;
 
     private _key(documentId: string, item: YjsItemId): string {
@@ -283,20 +352,29 @@ class StructureHistory {
     }
 
     get(documentId: string, item: YjsItemId | null): string | undefined {
-        return item
-            ? this._structures.get(this._key(documentId, item))
-            : undefined;
+        const kept = item && this._structures.get(this._key(documentId, item));
+        return kept ? kept.head + restOf(kept) : undefined;
     }
 
-    remember(documentId: string, item: YjsItemId, structure: string): void {
+    /** `base` is the entry it was written over, if known. */
+    remember(
+        documentId: string,
+        item: YjsItemId,
+        structure: string,
+        base: YjsItemId | null = null
+    ): void {
         const key = this._key(documentId, item);
         if (this._structures.has(key)) return;
-        this._structures.set(key, structure);
-        this._characters += structure.length;
+        const kept = keepStructure(
+            structure,
+            base ? this._structures.get(this._key(documentId, base)) : undefined
+        );
+        this._structures.set(key, kept);
+        this._characters += sizeOf(kept);
         for (const [oldest, dropped] of this._structures) {
             if (this._characters <= MAX_STRUCTURE_CHARACTERS) break;
             this._structures.delete(oldest);
-            this._characters -= dropped.length;
+            this._characters -= sizeOf(dropped);
         }
     }
 }
@@ -482,7 +560,7 @@ export class StructuralEditWatch {
         const current = doc?.structureEntries();
         for (const { item, base, structure } of written) {
             const key = itemKey(item);
-            this._history.remember(documentId, item, structure);
+            this._history.remember(documentId, item, structure, base);
             if (this._settled.has(`${documentId} ${key}`)) continue;
             const known = byKey.get(key);
             if (known) {
@@ -530,8 +608,8 @@ export class StructuralEditWatch {
         const deleted = found.flatMap((part) => part.deleted);
         if (written.length) {
             if (doc) this._rememberCurrent(documentId, doc);
-            for (const { item, structure } of written)
-                this._history.remember(documentId, item, structure);
+            for (const { item, base, structure } of written)
+                this._history.remember(documentId, item, structure, base);
         }
         const edits = this._edits.get(documentId);
         if (!edits) return null;
