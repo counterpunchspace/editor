@@ -4383,7 +4383,17 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             const old = this.getMutableNodeArray().map((node) =>
                 cloneNodeData(node)
             );
-            this._commitNodes(old, value);
+            const parent = this._parentObject;
+            const [drawing, index] =
+                parent instanceof Shape
+                    ? [parent.parent(), (parent as Unsafe)._index]
+                    : [parent, this._index];
+            this._commitNodes(
+                old,
+                drawing instanceof Drawing
+                    ? drawing._withOwnNodeIds(value, index)
+                    : value
+            );
         });
     }
     get closed(): boolean {
@@ -8968,13 +8978,34 @@ export class Drawing extends ArrayElementBase {
                 ({ id }) => id === shape.id
             )
         );
-        const own = <T extends { id?: string }>(item: T): T => ({
-            ...item,
-            id: (!isCopy && item.id) || generateStableId()
+        const added = {
+            ...shape,
+            id: (!isCopy && shape.id) || generateStableId()
+        };
+        return 'nodes' in added && Array.isArray(added.nodes)
+            ? { ...added, nodes: this._withOwnNodeIds(added.nodes) }
+            : added;
+    }
+    /**
+     * Nodes for a shape of this drawing. A script can copy them from another
+     * one or name one twice: whichever has its id already is a new node.
+     * @internal
+     */
+    _withOwnNodeIds(
+        nodes: readonly Babelfont.Node[],
+        replacedShape = -1
+    ): Babelfont.Node[] {
+        const taken = new Set<string>();
+        const shapes = (this.data.shapes ?? []) as Babelfont.Shape[];
+        for (const [index, shape] of shapes.entries())
+            if (index !== replacedShape && 'nodes' in shape)
+                for (const { id } of shape.nodes ?? []) if (id) taken.add(id);
+        return nodes.map((node) => {
+            const isNew = !node.id || taken.has(node.id);
+            const id = isNew ? generateStableId() : node.id!;
+            taken.add(id);
+            return isNew ? { ...node, id } : node;
         });
-        return 'nodes' in shape && Array.isArray(shape.nodes)
-            ? { ...own(shape), nodes: shape.nodes.map(own) }
-            : own(shape);
     }
     private _insertShapeRecordAt(index: number, shape: Babelfont.Shape): Shape {
         const added = this._withOwnIds(shape);
