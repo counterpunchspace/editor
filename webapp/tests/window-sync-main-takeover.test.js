@@ -119,8 +119,33 @@ function openWindow(id, role = LINKED) {
         .mockImplementation(() => {});
     const opened = { id, engine, sync, reload };
     windows.push(opened);
+    if (role === LINKED) {
+        main.sync._peers.add(id);
+        announceFontHome();
+    }
     return opened;
 }
+
+/** Main tells the linked windows where it has the font. */
+function announceFontHome(font = window.fontManager?.currentFont) {
+    const linkedFont = window.fontManager?.currentFont;
+    if (font) window.fontManager.currentFont = font;
+    main.asMain(() => main.sync.announceFontHome?.());
+    if (font) window.fontManager.currentFont = linkedFont;
+}
+
+const pluginNamed = (id) => ({ getId: () => id });
+const cloudFont = () => ({
+    path: assetId,
+    sourcePlugin: pluginNamed('cloud'),
+    isCloudBacked: () => true
+});
+const memoryFont = (path = '/A.babelfont', fields = {}) => ({
+    path,
+    sourcePlugin: pluginNamed('memory'),
+    isCloudBacked: () => false,
+    ...fields
+});
 
 /** Main takes its messages as main; it never gets those it `ignores`. */
 function openMain() {
@@ -136,6 +161,7 @@ function openMain() {
             window.windowRole = LINKED;
         }
     };
+    main.asMain = asMain;
     main.sync._handleMessage = (message) => {
         if (!main.ignores) asMain(() => handle(message));
     };
@@ -162,7 +188,8 @@ async function roomAfterTakeover(roomShards) {
     room.setFontJson(fontJson());
     room.applyDocumentSetState(roomShards);
     const wal = new CloudDurableWal();
-    const rows = await wal.load(assetId);
+    await wal.load(assetId);
+    const rows = wal.recordsFor();
     wal.close();
     for (const documentId of new Set(rows.map((row) => row.documentId))) {
         const { waiting } = applyUnsentRowsInOrder(
@@ -203,6 +230,7 @@ afterEach(() => {
         sync.destroy();
         engine.destroy();
     }
+    window.history.replaceState(null, '', '/');
     delete navigator.locks;
     Object.assign(window, saved);
     document.getElementById('linked-make-main-banner')?.remove();
@@ -220,8 +248,10 @@ describe('taking over a cloud font', () => {
             applyRelayedConnectionState: () => {}
         };
         window.fontManager = {
-            currentFont: { path: assetId, isCloudBacked: () => true }
+            currentFont: cloudFont()
         };
+        // Main gave a linked window its URL.
+        window.history.replaceState(null, '', `/?file=cloud://${assetId}`);
         room = main.engine.encodeDocumentSet();
     });
 
@@ -360,8 +390,10 @@ describe('main goes away without a takeover', () => {
             applyRelayedConnectionState: () => {}
         };
         window.fontManager = {
-            currentFont: { path: assetId, isCloudBacked: () => true }
+            currentFont: cloudFont()
         };
+        // Main gave a linked window its URL.
+        window.history.replaceState(null, '', `/?file=cloud://${assetId}`);
         room = main.engine.encodeDocumentSet();
     });
 
@@ -409,7 +441,7 @@ describe('taking over a font that isn’t in the cloud', () => {
     test('keeps the whole font, with the last edits of every window', async () => {
         window.cloudPlugin = undefined;
         window.fontManager = {
-            currentFont: { path: '/A.babelfont', isCloudBacked: () => false }
+            currentFont: memoryFont()
         };
         setWidth(main.engine, 'a', 410);
         const linked = openWindow('linked');
@@ -431,7 +463,7 @@ describe('taking over a font that isn’t in the cloud', () => {
 
         const [handoverId] = linked.reload.mock.calls[0];
         window.history.replaceState(null, '', `/?handover=${handoverId}`);
-        const handover = await loadFontHandover();
+        const handover = await loadFontHandover('memory://A.babelfont');
         window.history.replaceState(null, '', '/');
         const { fontData } = readFontHandover(handover);
         expect(
@@ -448,7 +480,7 @@ describe('taking over a font that isn’t in the cloud', () => {
 describe('two linked windows offer the takeover', () => {
     beforeEach(() => {
         window.cloudPlugin = undefined;
-        window.fontManager = undefined;
+        window.fontManager = { currentFont: memoryFont() };
     });
 
     test('one becomes main; the other stays read-only and lets go of its document', async () => {
@@ -502,4 +534,270 @@ describe('two linked windows offer the takeover', () => {
         await takeOver(second);
         expect(first.reload).not.toHaveBeenCalled();
     });
+});
+
+describe('main saves the font elsewhere, then crashes', () => {
+    const saved = {};
+
+    beforeEach(() => {
+        saved.pluginRegistry = window.pluginRegistry;
+        window.pluginRegistry = { get: pluginNamed };
+        assetId = `asset-${testCount}`;
+        window.cloudPlugin = {
+            activeAssetId: null,
+            getCurrentAssetIdForSharing: () => assetId,
+            applyRelayedConnectionState: () => {}
+        };
+    });
+
+    afterEach(() => {
+        window.pluginRegistry = saved.pluginRegistry;
+    });
+
+    test('from the cloud to a file: the takeover keeps the whole font for that file and sends nothing to the room', async () => {
+        window.fontManager = { currentFont: cloudFont() };
+        const linked = openWindow('linked');
+        setWidth(linked.engine, 'a', 410);
+        await settle();
+        announceFontHome(
+            memoryFont('/B.babelfont', { sourceFileHash: '3:saved' })
+        );
+        await settle();
+        setWidth(linked.engine, 'b', 420);
+        await settle();
+        expect(linked.sync._unconfirmedEdits).toEqual([]);
+        await crashMain(linked);
+        await takeOver(linked);
+
+        const [handoverId] = linked.reload.mock.calls[0];
+        expect(handoverId).toBeTruthy();
+        window.history.replaceState(null, '', `/?handover=${handoverId}`);
+        const handover = await loadFontHandover('memory://B.babelfont');
+        expect(handover.baseline.sourceFileHash).toBe('3:saved');
+        expect(
+            readFontHandover(handover).fontData.glyphs.map(
+                ({ layers }) => layers[0].width
+            )
+        ).toEqual([410, 420, 300]);
+        const wal = new CloudDurableWal();
+        expect(await wal.load(assetId)).toEqual([]);
+        wal.close();
+    });
+
+    test('from one file to another: linked windows name the new one', async () => {
+        window.history.replaceState(null, '', '/?file=memory://A.babelfont');
+        window.fontManager = { currentFont: memoryFont() };
+        openWindow('linked');
+        announceFontHome(memoryFont('/B.babelfont'));
+        await settle();
+        expect(new URLSearchParams(window.location.search).get('file')).toBe(
+            'memory://B.babelfont'
+        );
+        expect(window.fontManager.currentFont.path).toBe('/B.babelfont');
+    });
+});
+
+describe('what a takeover can’t keep', () => {
+    const goOn = () => document.querySelector('[data-action="go-on"]');
+
+    beforeEach(() => {
+        window.cloudPlugin = undefined;
+        window.fontManager = { currentFont: memoryFont() };
+        const wait = window.setTimeout.bind(window);
+        jest.spyOn(window, 'setTimeout').mockImplementation(
+            (run, ms, ...rest) => wait(run, ms === 11000 ? 30 : ms, ...rest)
+        );
+    });
+
+    test('a window that doesn’t answer: the user is told, and decides', async () => {
+        const linked = openWindow('linked');
+        const other = openWindow('other');
+        await crashMain(linked, other);
+        other.sync._handleMessage = () => {};
+        linked.sync.claimMainWindow();
+        await until(goOn);
+        expect(document.body.textContent).toContain('doesn’t answer');
+        expect(linked.reload).not.toHaveBeenCalled();
+        expect(linked.sync.linkedReadOnly).toBe(true);
+        goOn().click();
+        await until(() => linked.reload.mock.calls.length);
+    });
+
+    test('changes of a glyph this window hasn’t loaded: the user is told, and decides', async () => {
+        const linked = openWindow('linked');
+        let update;
+        main.engine.onLocalUpdate((bytes) => (update = bytes));
+        setWidth(main.engine, 'a', 410);
+        await settle();
+        linked.sync._handleMessage({
+            type: 'yjs-update',
+            sessionId: 'takeover',
+            windowId: 'other',
+            serial: 1,
+            updates: [{ documentId: 'glyph:id-z', update }]
+        });
+        await settle();
+        expect(linked.sync.heldUntilLoadedCount('glyph:id-z')).toBe(1);
+        await crashMain(linked);
+        linked.sync.claimMainWindow();
+        await until(goOn);
+        expect(linked.reload).not.toHaveBeenCalled();
+        goOn().click();
+        await until(() => linked.reload.mock.calls.length);
+    });
+});
+
+describe('edits of a cloud font that main hasn’t confirmed', () => {
+    let room;
+
+    beforeEach(() => {
+        assetId = `asset-${testCount}`;
+        window.cloudPlugin = {
+            activeAssetId: assetId,
+            applyRelayedConnectionState: () => {}
+        };
+        window.fontManager = { currentFont: cloudFont() };
+        window.history.replaceState(null, '', `/?file=cloud://${assetId}`);
+        room = main.engine.encodeDocumentSet();
+    });
+
+    const roomHasAll = (fields) =>
+        main.sync.broadcastCloudConnectionStatus({
+            assetId,
+            status: 'connected',
+            pendingSyncCount: 0,
+            roomHasAllEdits: true,
+            ...fields
+        });
+
+    test('main closes and they can’t be stored: the linked window stays open and says why', async () => {
+        const linked = openWindow('linked');
+        const closed = jest.fn();
+        linked.sync.onMainWindowClosing(closed);
+        main.ignores = true;
+        setWidth(linked.engine, 'a', 410);
+        await settle();
+        jest.spyOn(CloudDurableWal.prototype, 'append').mockRejectedValue(
+            new Error('The disk is full.')
+        );
+        main.sync._send({ type: 'main-window-closing' });
+        await settle(50);
+        expect(closed).not.toHaveBeenCalled();
+        expect(document.body.textContent).toContain('The disk is full.');
+    });
+
+    test('a message that didn’t go out is not taken for confirmed', async () => {
+        const linked = openWindow('linked');
+        await settle();
+        jest.spyOn(linked.sync._channel, 'postMessage').mockImplementationOnce(
+            () => {
+                throw new Error('DataCloneError');
+            }
+        );
+        setWidth(linked.engine, 'a', 410);
+        await settle();
+        setWidth(linked.engine, 'b', 420);
+        await until(() => widths(main.engine).b === 420);
+        expect(widths(main.engine).a).toBe(300);
+        roomHasAll();
+        await settle();
+        await crashMain(linked);
+        await takeOver(linked);
+
+        const after = await roomAfterTakeover(room);
+        expect(widths(after.room)).toEqual({ a: 410, b: 420, c: 300 });
+        after.room.destroy();
+    });
+
+    test.each([
+        ['the one that has them all', false],
+        ['the one that has only the last', true]
+    ])('two windows store them; first %s', async (_name, isLateFirst) => {
+        const linked = openWindow('linked');
+        main.ignores = true;
+        for (const width of [410, 420, 430]) {
+            setWidth(linked.engine, 'a', width);
+            await settle();
+        }
+        const late = openWindow('late');
+        setWidth(linked.engine, 'a', 440);
+        await settle();
+        expect(late.sync._unconfirmedEdits).toHaveLength(1);
+        const order = isLateFirst ? [late, linked] : [linked, late];
+        for (const { sync } of order) await sync._storeUnconfirmedEdits();
+
+        const after = await roomAfterTakeover(room);
+        expect(widths(after.room).a).toBe(440);
+        after.room.destroy();
+    });
+
+    test('they are stored for the account main sends them for', async () => {
+        const linked = openWindow('linked');
+        roomHasAll({ userId: 'user-1' });
+        main.ignores = true;
+        await settle();
+        setWidth(linked.engine, 'a', 410);
+        await crashMain(linked);
+        await takeOver(linked);
+
+        const after = await roomAfterTakeover(room);
+        expect(after.rows.map(({ userId }) => userId)).toEqual(['user-1']);
+        after.room.destroy();
+    });
+
+    test('a long time without an answer doesn’t pile them up', async () => {
+        const linked = openWindow('linked');
+        const other = openWindow('other');
+        main.ignores = true;
+        for (let i = 1; i <= 330; i++) {
+            setWidth(linked.engine, 'a', 300 + i);
+            setWidth(linked.engine, 'b', 400 + i);
+            if (i % 10 === 0) await settle(0);
+        }
+        await until(() => widths(other.engine).a === 630);
+        setWidth(other.engine, 'a', 700);
+        await until(() => widths(linked.engine).a === 700);
+        expect(linked.sync._unconfirmedEdits.length).toBeLessThan(200);
+
+        // Merged edits count as confirmed only once the room has the last.
+        const [merged] = linked.sync._unconfirmedEdits;
+        linked.sync._handleMessage({
+            type: 'cloud-connection-status',
+            sessionId: 'takeover',
+            windowId: 'main',
+            state: { assetId, status: 'connected' },
+            confirmed: { linked: merged.serials.linked - 1 }
+        });
+        expect(linked.sync._unconfirmedEdits[0]).toBe(merged);
+
+        await crashMain(linked, other);
+        await takeOver(linked);
+        const after = await roomAfterTakeover(room);
+        expect(widths(after.room)).toEqual({ a: 700, b: 730, c: 300 });
+        after.room.destroy();
+    }, 30000);
+});
+
+test('undo in a linked window takes back its own edit, not main’s of the same number', async () => {
+    window.cloudPlugin = undefined;
+    window.fontManager = { currentFont: memoryFont() };
+    setWidth(main.engine, 'a', 410);
+    const linked = openWindow('linked');
+    const sent = jest.spyOn(main.sync, '_send');
+    await main.asMain(() => main.sync.sendFullStateSnapshot());
+    const [begin] = sent.mock.calls.find(
+        ([{ type }]) => type === 'full-state-begin'
+    );
+    linked.engine.importChangeLog(begin.changeLog);
+    setWidth(linked.engine, 'b', 420);
+    await until(() => widths(main.engine).b === 420);
+    linked.engine.undo();
+    expect(widths(linked.engine)).toEqual({ a: 410, b: 300, c: 300 });
+    await until(() => widths(main.engine).b === 300);
+    // The next one is main’s edit, in both windows.
+    linked.engine.undo();
+    expect(widths(linked.engine).a).toBe(300);
+    await until(() => widths(main.engine).a === 300);
+    main.asMain(() => main.engine.redo());
+    expect(widths(main.engine).a).toBe(410);
 });

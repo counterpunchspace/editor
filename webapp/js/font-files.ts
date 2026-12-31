@@ -72,7 +72,13 @@ import { reloadLinkedEditorWindows } from './window-buttons';
 import { isLinkedPeerSnapshotSearch } from './window-sync';
 import { readUrlState, updateUrlState } from './url-state';
 import { fontHandoverDetail, readFontHandover } from './font-handover';
-import { loadFontHandover, type FontHandover } from './main-takeover';
+import { createFileUri, snapshotOfBaseline } from './font-home';
+import {
+    deleteOldFontHandovers,
+    forgetHandoverInUrl,
+    loadFontHandover,
+    type FontHandover
+} from './main-takeover';
 import { diskDocumentIdFromPath } from './font-windows/disk-documents';
 import { getDiskDocument } from './font-windows/document-store';
 import { TOUR_FUSTAT_PATH, TOUR_SAMPLE_TEXT } from './tour-slides';
@@ -337,37 +343,6 @@ async function handleCurrentFontDiskChanges(
     );
 }
 
-/**
- * Create a canonical two-slash file URI from plugin ID and path:
- *   `memory://Fustat.glyphs`
- *   `cloud://<assetId>`
- *   `disk://<docId>/<name>`
- *   `github://<owner>/<repo>[@<ref>]/<path>`
- */
-function createFileUri(pluginId: string, path: string): string {
-    const directUriPattern = new RegExp(`^${pluginId}:\/\/\/?`);
-    let normalizedPath = directUriPattern.test(path)
-        ? path.replace(directUriPattern, '')
-        : path;
-    normalizedPath = normalizedPath.replace(/^\/+/, '');
-
-    if (pluginId === 'memory' && normalizedPath.startsWith('user/')) {
-        normalizedPath = normalizedPath.slice('user/'.length);
-    }
-
-    // A disk font's path is `/<name>` inside its document; the URI also
-    // names the document, because browsers never reveal where files are.
-    if (pluginId === 'disk') {
-        const doc = (pluginRegistry.get('disk') as DiskPlugin | undefined)
-            ?.document;
-        if (doc) {
-            return `disk://${doc.id}/${normalizedPath}`;
-        }
-    }
-
-    return `${pluginId}://${normalizedPath}`;
-}
-
 function syncEditorFileState(fileUri: string, eventType: string): void {
     updateUrlState({ file: fileUri });
     noteDocumentIdentity(fileUri);
@@ -412,14 +387,6 @@ export function syncEditorFileStateFromCurrentFont(): void {
     }
 
     syncEditorFileState(createFileUri(pluginId, path), 'file_opened');
-}
-
-/** Whether the page’s URL names this font, in whichever way it is written. */
-function isFontOfUrl(pluginId: string, path: string): boolean {
-    const uri = readUrlState()
-        .file?.replace(/^(\w+):\/+/, '$1://')
-        .replace(/^memory:\/\/user\//, 'memory://');
-    return uri === createFileUri(pluginId, path);
 }
 
 /**
@@ -608,7 +575,7 @@ function openHandoverWithoutFile(handover: FontHandover, path: string) {
 async function openHandoverWithoutDocument(path: string): Promise<boolean> {
     const id = diskDocumentIdFromPath(path);
     if (id && (await getDiskDocument(id))) return false;
-    const handover = await loadFontHandover();
+    const handover = await loadFontHandover(createFileUri('disk', path));
     return !!handover && openHandoverWithoutFile(handover, path);
 }
 
@@ -632,8 +599,7 @@ async function openFont(
 
     try {
         const sourcePluginId = sourcePlugin.getId();
-        if (isFontOfUrl(sourcePluginId, path))
-            handover = await loadFontHandover();
+        handover = await loadFontHandover(createFileUri(sourcePluginId, path));
         const shouldHandleOpenPathEarly = shouldHandleOpenPathBeforeEditorReady(
             sourcePluginId,
             path
@@ -848,7 +814,13 @@ async function openFont(
                     sourcePlugin,
                     fileHandle: actualFileHandle,
                     directoryHandle: directoryHandle,
-                    sourceSnapshot
+                    sourceSnapshot: handover
+                        ? snapshotOfBaseline(
+                              handover.baseline,
+                              path,
+                              sourceSnapshot
+                          )
+                        : sourceSnapshot
                 }
             })
         );
@@ -1125,6 +1097,8 @@ async function saveCurrentFontAsIn(
     }
 
     syncEditorFileState(createFileUri(pluginId, path), 'file_saved_as');
+    forgetHandoverInUrl();
+    window.windowSync?.announceFontHome();
 
     await window.fontManager.updateFontDisplay();
     await window.fontManager.updateDirtyIndicator();
@@ -1165,6 +1139,9 @@ async function uploadFiles(
 // Open the font the URL names, or start the way the URL asks.
 document.addEventListener('DOMContentLoaded', () => {
     void ensureMemoryFilesystemReady();
+    void deleteOldFontHandovers().catch((error: unknown) => {
+        console.warn('Deleting old handed-over fonts failed', error);
+    });
 
     // Handle URL parameters for opening fonts in new tabs
     const urlParams = new URLSearchParams(window.location.search);

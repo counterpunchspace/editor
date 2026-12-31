@@ -223,6 +223,7 @@ export type CloudRelayConnectionState = {
     offlineLevel?: OfflineLevel;
     readOnlyReason?: string | null;
     roomHasAllEdits?: boolean;
+    userId?: string;
 };
 
 export type CloudAssetConnectionTraceEntry = {
@@ -1982,6 +1983,7 @@ export class CloudPlugin extends FilesystemPlugin {
         const pendingSyncCount = assetId
             ? this.getAssetPendingSyncCount(assetId)
             : 0;
+        const userId = this._liveSession?.userId;
         return {
             assetId,
             status,
@@ -1991,7 +1993,8 @@ export class CloudPlugin extends FilesystemPlugin {
                       roomHasAllEdits:
                           !pendingSyncCount && !this._relaysUnderway,
                       transferActivity: this.getAssetTransferActivity(assetId),
-                      walHealth: this.getAssetWalHealth(assetId)
+                      walHealth: this.getAssetWalHealth(assetId),
+                      ...(userId ? { userId } : {})
                   }
                 : {}),
             ...(assetId && assetId === this._activeAssetId

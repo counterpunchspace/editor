@@ -482,6 +482,26 @@ export function resolveNamespacedHistoryItemId(
     return id.includes(':') ? id : `${prefix}:${id}`;
 }
 
+/**
+ * A window’s history for another window to go on with. Each window numbers its
+ * own items from 1, so here they carry the window’s id, as in its messages.
+ */
+export function namespaceHistoryItems(
+    entries: readonly ChangeLogEntry[],
+    windowId: string
+): ChangeLogEntry[] {
+    const named = (id: string) => resolveNamespacedHistoryItemId(id, windowId);
+    return entries.map((entry) => ({
+        ...entry,
+        historyItemId: named(entry.historyItemId),
+        targetHistoryItemId:
+            entry.targetHistoryItemId && named(entry.targetHistoryItemId),
+        semanticChangeLogEntries:
+            entry.semanticChangeLogEntries &&
+            namespaceHistoryItems(entry.semanticChangeLogEntries, windowId)
+    }));
+}
+
 export function createChangeLogEntriesFromCollaborationMessageEnvelope(
     envelope: CollaborationMessageEnvelope,
     options: {

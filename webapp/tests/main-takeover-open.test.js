@@ -29,6 +29,7 @@ const {
     fullFontCompilation
 } = require('../js/font-compilation');
 const fontManager = require('../js/font-manager').default;
+const { namespaceHistoryItems } = require('../js/collaboration-message');
 const { OPFSAdapter } = require('../js/file-system-adapter');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
 require('../js/change-bridge-init');
@@ -105,13 +106,15 @@ function linkedEngine(source) {
     const engine = new PatchSyncEngine('linked');
     engine.setFontJson(fontJson());
     engine.applyDocumentSetState(source.encodeDocumentSet());
-    engine.importChangeLog(source.getChangeLog());
+    engine.importChangeLog(
+        namespaceHistoryItems(source.getChangeLog(), source.windowId)
+    );
     return engine;
 }
 
 /** Reload as the new main, whose URL names the font’s file and the handover. */
-async function handOver(engine, file = FILE) {
-    const id = await storeFontHandover(engine);
+async function handOver(engine, file = FILE, baseline = {}) {
+    const id = await storeFontHandover(engine, { uri: file, baseline });
     window.history.replaceState(
         null,
         '',
@@ -202,7 +205,7 @@ test('every unsaved change is there, counts as unsaved and can be undone', async
     expect(fontManager.currentFont.sourcePlugin).toBe(plugin);
     expect(fontManager.currentFont.sourceFileHash).toBeTruthy();
     expect(fontManager.currentFont.documentState.isUnsaved).toBe(true);
-    expect(await loadFontHandover()).toBeNull();
+    expect(await loadFontHandover(FILE)).toBeNull();
 
     window.patchSyncEngine.undo();
     expect(widths()).toEqual({ a: 410, b: 300 });
@@ -289,7 +292,7 @@ test('a large font takes the glyphs the windows hadn’t loaded from its file', 
     setWidth(linked, 'a', 300, 410);
     await handOver(linked);
 
-    const handover = await loadFontHandover();
+    const handover = await loadFontHandover(FILE);
     window.dispatchEvent(
         new CustomEvent('fontLoaded', {
             detail: {
@@ -324,4 +327,104 @@ test('a large font takes the glyphs the windows hadn’t loaded from its file', 
     ).toBe(true);
     window.patchSyncEngine.undo();
     expect(widths()).toEqual({ a: 300, b: 300 });
+});
+
+describe('the file changed while main was gone', () => {
+    const hashOf = (bytes) => require('../js/folder-source').hashBytes(bytes);
+    const newer = () =>
+        new Uint8Array(
+            Buffer.from(JSON.stringify({ ...fontJson(), note: 'Newer' }))
+        );
+    const DISK_FILE = 'disk://Takeover.babelfont';
+
+    async function openFromDisk(baseline, written) {
+        plugin.getId = () => 'disk';
+        plugin.afterSave = async () => {};
+        const bytes = files.get(PATH);
+        const handle = {
+            name: 'Takeover.babelfont',
+            queryPermission: async () => 'granted',
+            getFile: async () => ({
+                arrayBuffer: async () =>
+                    bytes.buffer.slice(
+                        bytes.byteOffset,
+                        bytes.byteOffset + bytes.byteLength
+                    )
+            }),
+            createWritable: async () => ({
+                write: async (content) => written.push(content),
+                close: async () => {}
+            })
+        };
+        await handOver(await editedFont(), DISK_FILE, baseline);
+        await window.openFont(PATH, handle, { sourcePluginOverride: plugin });
+        await until(isOpen);
+    }
+
+    test.each([
+        ['main knew the file', () => hashOf(files.get(PATH))],
+        ['nobody knows what main read', () => undefined]
+    ])('saving asks before it replaces it: %s', async (_name, hash) => {
+        const sourceFileHash = hash();
+        files.set(PATH, newer());
+        const written = [];
+        await openFromDisk({ sourceFileHash }, written);
+        const saving = fontManager.currentFont.save();
+        saving.catch(() => {});
+        await until(() =>
+            document.body.textContent.includes('changed on disk since')
+        );
+        expect(written).toEqual([]);
+        [...document.querySelectorAll('button')]
+            .find(({ textContent }) => textContent === 'Cancel')
+            .click();
+        await expect(saving).rejects.toThrow('Overwriting declined');
+        expect(written).toEqual([]);
+    });
+});
+
+test('a handover left in the URL is not opened as another font', async () => {
+    const id = await handOver(await editedFont(), 'memory://Other.babelfont');
+    window.history.replaceState(
+        null,
+        '',
+        `/?file=${encodeURIComponent(FILE)}&handover=${id}`
+    );
+    await openFile();
+    await until(() => fontManager.currentFont?.path === PATH);
+    await settle(30);
+    expect(widths()).toEqual({ a: 300, b: 300 });
+});
+
+test('File → New and Save As forget the handover in the URL', async () => {
+    await openFile();
+    await until(() => fontManager.currentFont?.path === PATH);
+    const { saveCurrentFontAs } = require('../js/font-files');
+    plugin.getAdapter = () => ({ writeFile: async () => {} });
+    plugin.afterSave = async () => {};
+    const inUrl = () => window.location.search.includes('handover');
+    window.history.replaceState(null, '', '/?handover=old');
+    await saveCurrentFontAs(plugin, '/B.babelfont', { exists: false });
+    expect(inUrl()).toBe(false);
+
+    window.history.replaceState(null, '', '/?handover=old');
+    await fontManager.handleNewFont();
+    expect(inUrl()).toBe(false);
+});
+
+test('a handover nobody opened is deleted only after half a year', async () => {
+    const { deleteOldFontHandovers } = require('../js/main-takeover');
+    const font = await editedFont();
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+    const isThere = async () => !!(await loadFontHandover(FILE));
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now - 170 * day);
+    await handOver(font);
+    clock.mockReturnValue(now);
+    await deleteOldFontHandovers();
+    expect(await isThere()).toBe(true);
+    clock.mockReturnValue(now + 11 * day);
+    await deleteOldFontHandovers();
+    expect(await isThere()).toBe(false);
+    clock.mockRestore();
 });

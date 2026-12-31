@@ -908,6 +908,10 @@ export class CloudLiveSession {
             return 'syncing';
         return coreStatus;
     }
+    /** The account whose edits this session sends. */
+    get userId(): string | null {
+        return this._wal.userId;
+    }
     get pendingSyncCount(): number {
         return this._wal.pendingCount;
     }

@@ -4635,8 +4635,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             window.dispatchEvent(
                 new CustomEvent('fontLoaded', {
                     detail: {
-                        path: openDetail.path,
-                        sourcePlugin: openDetail.sourcePlugin,
+                        path: sync.fontHome?.path ?? openDetail.path,
+                        sourcePlugin: sync.fontHome
+                            ? window.pluginRegistry?.get(sync.fontHome.pluginId)
+                            : openDetail.sourcePlugin,
                         residentFontData: fontData,
                         babelfontJson: '',
                         fileHandle: undefined,

@@ -5089,6 +5089,7 @@ describe('relayPeerWindowUpdateToCloud never drops a linked-window edit', () => 
         let settle;
         const plugin = fakePlugin({
             _liveSession: {
+                userId: 'user-1',
                 relayForwardedUpdate: () =>
                     new Promise((resolve) => (settle = resolve))
             },
@@ -5106,6 +5107,9 @@ describe('relayPeerWindowUpdateToCloud never drops a linked-window edit', () => 
         const roomHasAllEdits = () =>
             plugin._buildRelayConnectionState('asset-1').roomHasAllEdits;
         expect(roomHasAllEdits()).toBe(true);
+        expect(plugin._buildRelayConnectionState('asset-1').userId).toBe(
+            'user-1'
+        );
 
         const relayed = plugin.relayPeerWindowUpdateToCloud(
             new Uint8Array([1]),
