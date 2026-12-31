@@ -315,6 +315,39 @@ describe('saving folder sources file by file', () => {
         }
     );
 
+    test('a new glyph never takes the file of a glyph that wasn’t read', async () => {
+        const name = 'YanoneKaffeesatz-Bold.ufo';
+        const root = `/fonts/${name}`;
+        const tree = loadExampleTree(name, root);
+        const orphan = `${root}/glyphs/orphan.glif`;
+        const content = new TextEncoder().encode('{ damaged');
+        tree.set(orphan, content);
+        const { font, files, plugin } = await openFolderFiles(
+            name,
+            'ufo',
+            root,
+            tree
+        );
+        font.folderSource = (
+            await readFolderSource(plugin.getAdapter(), root, 'ufo')
+        ).state;
+        const { glyphs } = font.babelfontData;
+        const original = glyphs.find((g) => g.name === 'A');
+        const copy = JSON.parse(JSON.stringify(original));
+        glyphs.push({ ...copy, name: 'orphan', codepoints: [] });
+        font.documentState.changes.requireFullSave();
+        font.documentState.noteChange();
+        await font.save();
+
+        const text = (file) => new TextDecoder().decode(files.get(file));
+        expect(text(orphan)).toBe(new TextDecoder().decode(content));
+        const file = `${root}/glyphs/orphan01.glif`;
+        expect(text(file)).toContain('<glyph name="orphan"');
+        expect(text(`${root}/glyphs/contents.plist`)).toMatch(
+            /<key>orphan<\/key>\s*<string>orphan01\.glif<\/string>/
+        );
+    });
+
     test('CW-43: included files next to a UFO are read and never written', async () => {
         const name = 'YanoneKaffeesatz-Bold.ufo';
         const root = `/fonts/${name}`;

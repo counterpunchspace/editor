@@ -823,7 +823,8 @@ pub(crate) struct SourceSaveRequest {
     font_level: bool,
     /// UFO and designspace: the existing `layercontents.plist` and
     /// `contents.plist` files, whose directory and file names the save keeps,
-    /// and `features.fea`.
+    /// and `features.fea`; also the paths of `.glif` files that weren't read,
+    /// which a new glyph must not take.
     #[serde(default)]
     layout_entries: HashMap<String, String>,
     /// UFO and designspace: the font was read from there, so that features

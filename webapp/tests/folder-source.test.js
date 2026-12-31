@@ -152,6 +152,23 @@ describe('FolderSourceState', () => {
         expect(state.has('glyphs/A_.glif')).toBe(false);
     });
 
+    test('the serializer learns of glyph files that weren’t read', () => {
+        const state = new FolderSourceState('ufo', {
+            'glyphs/contents.plist': bytes('<plist/>'),
+            'glyphs/orphan.glif': bytes('<glyph/>')
+        });
+        state.unread.files = ['glyphs/orphan.glif'];
+        expect(state.layoutEntries()).toEqual({
+            'glyphs/contents.plist': '<plist/>',
+            'glyphs/orphan.glif': ''
+        });
+        // Written by a save, it is the font's.
+        state.record('glyphs/orphan.glif', '<glyph />');
+        expect(state.layoutEntries()).toEqual({
+            'glyphs/contents.plist': '<plist/>'
+        });
+    });
+
     test('hashes include the length', () => {
         expect(hashBytes(bytes('ab'))).not.toBe(hashBytes(bytes('ba')));
         expect(hashBytes(bytes(''))).toMatch(/^0:/);
