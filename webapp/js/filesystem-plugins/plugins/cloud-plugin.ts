@@ -222,6 +222,7 @@ export type CloudRelayConnectionState = {
     notice?: CloudAssetNotice;
     offlineLevel?: OfflineLevel;
     readOnlyReason?: string | null;
+    roomHasAllEdits?: boolean;
 };
 
 export type CloudAssetConnectionTraceEntry = {
@@ -478,6 +479,8 @@ export class CloudPlugin extends FilesystemPlugin {
         return this._openAssetState;
     }
     private _relayedState: RelayedCloudState = { kind: 'none' };
+    /** Edits of linked windows on their way into the write-ahead log. */
+    private _relaysUnderway = 0;
     /** Read-only view of main’s relayed cloud state in a linked window. */
     get relayedCloudState(): RelayedCloudState {
         return this._relayedState;
@@ -1976,12 +1979,17 @@ export class CloudPlugin extends FilesystemPlugin {
         const notice = assetId
             ? this._assetNoticeByAssetId.get(assetId)
             : undefined;
+        const pendingSyncCount = assetId
+            ? this.getAssetPendingSyncCount(assetId)
+            : 0;
         return {
             assetId,
             status,
             ...(assetId
                 ? {
-                      pendingSyncCount: this.getAssetPendingSyncCount(assetId),
+                      pendingSyncCount,
+                      roomHasAllEdits:
+                          !pendingSyncCount && !this._relaysUnderway,
                       transferActivity: this.getAssetTransferActivity(assetId),
                       walHealth: this.getAssetWalHealth(assetId)
                   }
@@ -2112,6 +2120,30 @@ export class CloudPlugin extends FilesystemPlugin {
      * never rejects; failures are reported here.
      */
     relayPeerWindowUpdateToCloud(
+        update: Uint8Array,
+        collaborationMessage: CloudAdapter['sendForwardedUpdate'] extends (
+            update: Uint8Array,
+            collaborationMessage?: infer T
+        ) => void
+            ? T
+            : never,
+        documentId?: string,
+        dependsOn?: string[]
+    ): Promise<boolean> {
+        this._relaysUnderway += 1;
+        const relayed = this._relayPeerWindowUpdate(
+            update,
+            collaborationMessage,
+            documentId,
+            dependsOn
+        );
+        const done = () => {
+            this._relaysUnderway -= 1;
+        };
+        relayed.then(done, done);
+        return relayed;
+    }
+    private _relayPeerWindowUpdate(
         update: Uint8Array,
         collaborationMessage: CloudAdapter['sendForwardedUpdate'] extends (
             update: Uint8Array,

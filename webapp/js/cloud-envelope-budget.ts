@@ -143,3 +143,22 @@ export function mergeEnvelopesForWire(
     ) as CollaborationMessageEnvelope | null;
     return fitEnvelopeForWire(merged, context) ?? null;
 }
+
+/** The envelope for a row in the write-ahead log. One too large is kept as it came. */
+export function fitEnvelopeForWal(
+    message: CollaborationMessageEnvelope,
+    documentId: string
+): {
+    message: CollaborationMessageEnvelope;
+    tooLarge: EnvelopeTooLargeError | null;
+} {
+    try {
+        return {
+            message: fitEnvelopeForWire(message, { documentId }),
+            tooLarge: null
+        };
+    } catch (error) {
+        if (!(error instanceof EnvelopeTooLargeError)) throw error;
+        return { message, tooLarge: error };
+    }
+}

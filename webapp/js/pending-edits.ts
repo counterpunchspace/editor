@@ -322,7 +322,7 @@ async function takePendingEditsOf(
 }
 
 /** Commit the pending edits of this window alone. */
-async function flushOwnPendingEdits(): Promise<void> {
+export async function flushOwnPendingEdits(): Promise<void> {
     if (commitActiveField()) {
         // Some fields write to the model a few promise turns later.
         await new Promise((resolve) => setTimeout(resolve, 0));

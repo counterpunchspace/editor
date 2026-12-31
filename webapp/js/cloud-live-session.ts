@@ -13,6 +13,7 @@ import {
 } from './cloud-adapter-bootstrap';
 import {
     EnvelopeTooLargeError,
+    fitEnvelopeForWal,
     fitEnvelopeForWire
 } from './cloud-envelope-budget';
 import {
@@ -387,24 +388,6 @@ const DEGRADED_BARRIER_RETRY_MAX_MS = 120_000;
 
 /** How long a freshly fetched room token is reused by reconnecting sockets. */
 const CREDENTIAL_REUSE_MS = 30_000;
-
-function fitEnvelopeForWal(
-    message: CollaborationMessageEnvelope,
-    documentId: string
-): {
-    message: CollaborationMessageEnvelope;
-    tooLarge: EnvelopeTooLargeError | null;
-} {
-    try {
-        return {
-            message: fitEnvelopeForWire(message, { documentId }),
-            tooLarge: null
-        };
-    } catch (error) {
-        if (!(error instanceof EnvelopeTooLargeError)) throw error;
-        return { message, tooLarge: error };
-    }
-}
 
 export type CatchUpBatchFailure = { documentId: string; error: Error };
 

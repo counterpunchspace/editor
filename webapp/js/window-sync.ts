@@ -27,6 +27,15 @@ import {
 } from './linked-windows';
 import { Logger } from './logger';
 import { endLoadingCursor } from './loading-cursor';
+import { escapeHtml } from './ui/escape-html';
+import {
+    HANDOVER_QUERY_PARAM,
+    storeFontHandover,
+    storeUnconfirmedEdits,
+    type UnconfirmedEdit
+} from './main-takeover';
+import { messageToShow } from './missing-edits';
+import { commitPendingEditsNow, flushOwnPendingEdits } from './pending-edits';
 import APP_SETTINGS from './settings';
 import {
     LivePreviewThrottle,
@@ -206,7 +215,8 @@ export type MainLivenessState =
           lockWatch: AbortController | null;
           pingTimer: ReturnType<typeof setInterval> | null;
       }
-    | { kind: 'linked-detached' }
+    /** `isTakenOver`: another linked window is main now. */
+    | { kind: 'linked-detached'; isTakenOver?: true }
     | {
           kind: 'claiming-main';
           probeTimer: ReturnType<typeof setTimeout> | null;
@@ -263,6 +273,8 @@ type CloudConnectionRelayState = {
      * it; absent when the message is about another font.
      */
     readOnlyReason?: string | null;
+    /** The room has every edit that main gave the cloud session. */
+    roomHasAllEdits?: boolean;
 };
 
 // ── Protocol message types ──────────────────────────────────────────
@@ -358,6 +370,8 @@ interface MainWindowClosingMsg extends SyncMsgBase {
 interface CloudConnectionStatusMsg extends SyncMsgBase {
     type: 'cloud-connection-status';
     state: CloudConnectionRelayState;
+    /** Per window, the last message whose edits the room has. */
+    confirmed?: Record<string, number>;
 }
 
 /** Main could not store an edit for the cloud; linked windows show it too. */
@@ -381,8 +395,22 @@ interface MainDetachedMsg extends SyncMsgBase {
     type: 'main-detached';
 }
 
+/** The sender is main from now on, with the edits of every other window. */
 interface ClaimMainMsg extends SyncMsgBase {
     type: 'claim-main';
+}
+
+/** A window about to become main asks the other linked windows for their edits. */
+interface HandOverEditsMsg extends SyncMsgBase {
+    type: 'hand-over-edits';
+}
+
+/** The sender’s edits are all on the channel and, for a cloud font, stored. */
+interface EditsHandedOverMsg extends SyncMsgBase {
+    type: 'edits-handed-over';
+    hasFont: boolean;
+    /** Why some edits are missing, for the user. */
+    problem?: string;
 }
 
 /**
@@ -469,7 +497,9 @@ type SyncMessage =
     | MainHeartbeatMsg
     | MainPingMsg
     | MainDetachedMsg
-    | ClaimMainMsg;
+    | ClaimMainMsg
+    | HandOverEditsMsg
+    | EditsHandedOverMsg;
 
 type SyncMessageBody<M extends SyncMessage = SyncMessage> =
     M extends SyncMessage ? Omit<M, 'windowId' | 'sessionId'> : never;
@@ -497,6 +527,8 @@ function yieldToEventLoop(): Promise<void> {
 const MAIN_PING_INTERVAL_MS = 2000;
 const MAIN_PING_MISSES_BEFORE_LATCH = 3;
 const MAIN_CLAIM_PROBE_MS = 1000;
+/** A little longer than a window waits for its own pending edits. */
+const HAND_OVER_TIMEOUT_MS = 11000;
 /** How long to wait until main has a linked window’s edits. */
 export const MAIN_RECEIPT_TIMEOUT_MS = 5000;
 /** After a long task the timer can fire ahead of messages that came first. */
@@ -561,6 +593,8 @@ const WINDOW_SYNC_MESSAGE_TYPES = new Set([
     'main-ping',
     'main-detached',
     'claim-main',
+    'hand-over-edits',
+    'edits-handed-over',
     'live-preview',
     'live-preview-end',
     'history-entry-taken-back',
@@ -709,6 +743,16 @@ export class WindowSync {
     private readonly _linkedWatches = new Map<string, AbortController>();
     /** Linked only: lets go of this window’s own lock. */
     private _releaseLinkedLock: (() => void) | null = null;
+    /** Linked only: edits of a cloud font that main hasn’t confirmed. */
+    private _unconfirmedEdits: UnconfirmedEdit[] = [];
+    /** Linked only: commits under way that belong to the time with main. */
+    private _lastCommits = 0;
+    /** While claiming main: the linked windows still to answer. */
+    private _handOver: {
+        waitingFor: Set<string>;
+        answers: EditsHandedOverMsg[];
+        finish: () => void;
+    } | null = null;
     private _destroyed = false;
     private _localUpdateUnsubscribe: () => void = () => {};
     private _glyphRevisionFeedUnsubscribe: () => void = () => {};
@@ -1001,9 +1045,9 @@ export class WindowSync {
         );
     }
     /**
-     * Reload this window as main and replay the local WAL — only once main
-     * is really gone. With Web Locks this window takes main's lock and keeps
-     * it until it unloads, so a second linked window cannot also claim.
+     * Reload this window as main, with every edit of the linked windows, once
+     * main is really gone. With Web Locks this window takes main’s lock and
+     * keeps it until it unloads, so a second linked window can’t claim too.
      */
     claimMainWindow(): void {
         if (
@@ -1031,11 +1075,13 @@ export class WindowSync {
                         )
                             return undefined;
                         if (!lock) {
-                            this._noteMainAlive();
+                            // Another window takes over; or main is there,
+                            // and answers.
+                            this._latchMainMissing();
+                            this._sendMainPing();
                             return undefined;
                         }
-                        this._becomeMainWindow();
-                        return new Promise<void>(() => {});
+                        return this._takeOver();
                     }
                 )
                 .catch((error: unknown) => {
@@ -1054,16 +1100,183 @@ export class WindowSync {
             if (this._destroyed || this._mainLiveness.kind !== 'claiming-main')
                 return;
             this._mainLiveness.probeTimer = null;
-            this._becomeMainWindow();
+            void this._takeOver();
         }, MAIN_CLAIM_PROBE_MS);
         this._mainLiveness = {
             kind: 'claiming-main',
             probeTimer
         };
     }
-    private _becomeMainWindow(): void {
+    /**
+     * Resolves only when it failed: this window is as before then, and says
+     * why. Otherwise it reloads.
+     */
+    private async _takeOver(): Promise<void> {
+        const isClaiming = () =>
+            !this._destroyed && this._mainLiveness.kind === 'claiming-main';
+        let handoverId: string | null;
+        try {
+            await this._commitLastEdits();
+            const answers = await this._collectEditsOfOthers();
+            this._flushPendingYjsUpdates({ force: true });
+            handoverId = await this._keepFontForReload(answers);
+        } catch (error) {
+            if (!isClaiming()) return;
+            console.error('Taking over as the main window failed', error);
+            this._latchMainMissing();
+            this._showMainMissingOverlay(
+                `Not every change could be kept: ${messageToShow(error)}`
+            );
+            return;
+        }
+        if (!isClaiming()) return;
+        this._becomeMainWindow(handoverId);
+        await new Promise<never>(() => {});
+    }
+    /** Put into the font, and onto the channel, what this window hasn’t yet. */
+    private async _commitLastEdits(): Promise<void> {
+        this._lastCommits += 1;
+        try {
+            await flushOwnPendingEdits();
+            this._bridge.commitOpenTransactionPart?.('main-takeover');
+        } finally {
+            this._lastCommits -= 1;
+        }
+        this._flushOutboundBroadcast();
+    }
+    private async _collectEditsOfOthers(): Promise<EditsHandedOverMsg[]> {
+        const waitingFor = await this._otherLinkedWindows();
+        if (!waitingFor.size) return [];
+        const answers: EditsHandedOverMsg[] = [];
+        await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+                console.warn(
+                    'Linked windows that didn’t hand over their edits:',
+                    [...waitingFor]
+                );
+                resolve();
+            }, HAND_OVER_TIMEOUT_MS);
+            const finish = () => {
+                clearTimeout(timer);
+                resolve();
+            };
+            this._handOver = { waitingFor, answers, finish };
+            this._send({ type: 'hand-over-edits' });
+        });
+        this._handOver = null;
+        const problems = answers.flatMap(({ problem }) => problem ?? []);
+        if (problems.length) throw new Error(problems.join(' '));
+        return answers;
+    }
+    private _noteHandedOver(
+        windowId: string,
+        answer: EditsHandedOverMsg | null
+    ): void {
+        if (!this._handOver?.waitingFor.delete(windowId)) return;
+        if (answer) this._handOver.answers.push(answer);
+        if (!this._handOver.waitingFor.size) this._handOver.finish();
+    }
+    private async _otherLinkedWindows(): Promise<Set<string>> {
+        const locks = lockManager();
+        if (!locks?.query) return new Set(this._peers);
+        const prefix = this._linkedLockName('');
+        const { held = [] } = await locks.query();
+        const windowIds = held.flatMap(({ name }) =>
+            name?.startsWith(prefix) ? name.slice(prefix.length) : []
+        );
+        return new Set(windowIds.filter((id) => id !== this._bridge.windowId));
+    }
+    private async _handOverEdits(): Promise<void> {
+        this._latchMainMissing();
+        let problem: string | undefined;
+        try {
+            await this._commitLastEdits();
+            const assetId = this._cloudAssetId();
+            if (assetId) await this._storeUnconfirmedEdits(assetId);
+        } catch (error) {
+            problem = messageToShow(error);
+        }
+        this._send({
+            type: 'edits-handed-over',
+            hasFont: this._hasFont(),
+            ...(problem ? { problem } : {})
+        });
+    }
+    /** Returns the id under which the new main finds a font not in the cloud. */
+    private async _keepFontForReload(
+        answers: readonly EditsHandedOverMsg[]
+    ): Promise<string | null> {
+        const assetId = this._cloudAssetId();
+        if (assetId) {
+            await this._storeUnconfirmedEdits(assetId);
+            return null;
+        }
+        if (this._hasFont()) return storeFontHandover(this._bridge);
+        if (answers.some(({ hasFont }) => hasFont))
+            throw new Error(
+                'This window hasn’t loaded the font yet. Make another window of the font the main window.'
+            );
+        return null;
+    }
+    private _storeUnconfirmedEdits(assetId: string): Promise<void> {
+        return storeUnconfirmedEdits(
+            assetId,
+            this._unconfirmedEdits,
+            this._bridge
+        );
+    }
+    private _hasFont(): boolean {
+        return (
+            !!window.fontManager?.currentFont &&
+            !this._isAwaitingFullState() &&
+            this._fullStateBootstrap.kind !== 'failed'
+        );
+    }
+    /** The font’s cloud asset, as main relays it or as this window opened it. */
+    private _cloudAssetId(): string | null {
+        const plugin = window.cloudPlugin;
+        return (
+            plugin?.activeAssetId ??
+            plugin?.getCurrentAssetIdForSharing?.() ??
+            null
+        );
+    }
+    /** Keep a message’s edits until main says that the room has them. */
+    private _keepUntilConfirmed(
+        windowId: string,
+        serial: number,
+        packets: readonly YjsUpdatePacket[]
+    ): void {
+        const isCloudFont =
+            this._cloudAssetId() !== null ||
+            window.fontManager?.currentFont?.isCloudBacked?.() !== false;
+        if (!isCloudFont || window.windowRole?.isLinkedWindow?.() !== true)
+            return;
+        for (const packet of packets) {
+            const envelope = packet.collaborationMessage;
+            if (
+                packet.fromCollaborator === true ||
+                !isCollaborationMessageEnvelope(envelope) ||
+                envelope.source === 'window-sync.catch-up'
+            )
+                continue;
+            this._unconfirmedEdits.push({
+                windowId,
+                serial,
+                documentId: documentIdOf(packet),
+                update: toUint8Array(packet.update).slice(),
+                envelope,
+                ...(packet.dependsOn ? { dependsOn: packet.dependsOn } : {})
+            });
+        }
+    }
+    private _becomeMainWindow(handoverId: string | null = null): void {
         this._send({ type: 'claim-main' });
         const url = new URL(window.location.href);
+        if (handoverId) url.searchParams.set(HANDOVER_QUERY_PARAM, handoverId);
+        const assetId = this._cloudAssetId();
+        // Main saved the font to the cloud after this window opened it.
+        if (assetId) url.searchParams.set('file', `cloud:///${assetId}`);
         url.searchParams.delete('linked');
         url.searchParams.delete('sync');
         url.searchParams.delete(SYNC_CHANNEL_QUERY_PARAM);
@@ -1270,9 +1483,24 @@ export class WindowSync {
         ]);
     }
     broadcastCloudConnectionStatus(state: CloudConnectionRelayState): void {
+        this._flushOutboundBroadcast();
+        const isAllConfirmed =
+            state.roomHasAllEdits === true &&
+            !this._inboundQueue.length &&
+            !this._stoppedDocuments.size &&
+            !this._bridge.hasCloudPersistInFlight &&
+            !this._bridge.hasBrokenDocuments;
         this._send({
             type: 'cloud-connection-status',
-            state
+            state,
+            ...(isAllConfirmed
+                ? {
+                      confirmed: {
+                          ...Object.fromEntries(this._receivedSerials),
+                          [this._bridge.windowId]: this._sentSerial
+                      }
+                  }
+                : {})
         });
     }
     broadcastCloudPersistFailure(
@@ -1287,9 +1515,8 @@ export class WindowSync {
     get linkedReadOnly(): boolean {
         return (
             window.windowRole?.isLinkedWindow?.() === true &&
-            (this._mainLiveness.kind === 'linked-missing' ||
-                this._mainLiveness.kind === 'linked-detached' ||
-                this._mainLiveness.kind === 'claiming-main')
+            this.mainMissingLatched &&
+            !this._lastCommits
         );
     }
     onMainWindowClosing(callback: () => void): () => void {
@@ -2506,13 +2733,11 @@ export class WindowSync {
         }
     }
     private _sendYjsUpdate(packets: YjsUpdatePacket[]): void {
-        this._send({
-            type: 'yjs-update',
-            // A message that fails to go out leaves a gap, by which main
-            // knows that it misses one.
-            serial: ++this._sentSerial,
-            updates: packets
-        });
+        // A message that fails to go out leaves a gap, by which main knows
+        // that it misses one.
+        const serial = ++this._sentSerial;
+        this._keepUntilConfirmed(this._bridge.windowId, serial, packets);
+        this._send({ type: 'yjs-update', serial, updates: packets });
     }
     private _queueYjsUpdate(msg: YjsUpdateMsg): void {
         this._inboundQueue.push(msg);
@@ -3049,6 +3274,11 @@ export class WindowSync {
             case 'yjs-update':
                 this._peers.add(msg.windowId);
                 if (msg.serial) this._noteSerial(msg.windowId, msg.serial);
+                this._keepUntilConfirmed(
+                    msg.windowId,
+                    msg.serial ?? 0,
+                    msg.updates
+                );
                 this._queueYjsUpdate(msg);
                 break;
             case 'full-state-request':
@@ -3214,15 +3444,37 @@ export class WindowSync {
                     this._sendMainHeartbeat();
                     break;
                 }
-                // Another linked window becomes main from its own copy; this
-                // window's document has no main any more, like main closing.
+                // Another linked window becomes main, with this window's
+                // edits; this one closes, like when main closes. One that
+                // stays open must not become a second main.
+                this._releaseMainLivenessTimersAndWatch();
+                this._mainLiveness = {
+                    kind: 'linked-detached',
+                    isTakenOver: true
+                };
+                this._setLinkedReadOnly(true);
+                this._showMainMissingOverlay();
                 this._notifyMainWindowClosing();
+                break;
+            case 'hand-over-edits':
+                if (window.windowRole?.isLinkedWindow?.() === true)
+                    void this._handOverEdits();
+                break;
+            case 'edits-handed-over':
+                this._noteHandedOver(msg.windowId, msg);
                 break;
             case 'main-window-closing':
                 this._notifyMainWindowClosing();
                 break;
             case 'cloud-connection-status':
                 window.cloudPlugin?.applyRelayedConnectionState?.(msg.state);
+                if (msg.confirmed) {
+                    const { confirmed } = msg;
+                    this._unconfirmedEdits = this._unconfirmedEdits.filter(
+                        ({ windowId, serial }) =>
+                            serial > (confirmed[windowId] ?? 0)
+                    );
+                }
                 break;
             case 'history-entry-taken-back':
                 this._receiveHistoryTakeBack(msg.takeBack);
@@ -3351,6 +3603,7 @@ export class WindowSync {
         this._linkedWatches.delete(windowId);
         watch?.abort();
         this._peers.delete(windowId);
+        this._noteHandedOver(windowId, null);
         this._livePreviewReceiver?.endFromWindow(windowId);
         showLostEditsOfClosedWindow(windowId, readLostEdits);
         // It says so shortly before the browser counts it as closed.
@@ -3738,6 +3991,16 @@ export class WindowSync {
             this._mainLiveness.kind === 'linked-detached'
         )
             return;
+        // Edits still in a field count as made with main: what can’t go in
+        // now goes in before the read-only state refuses it.
+        if (
+            this._mainLiveness.kind === 'linked-alive' &&
+            commitPendingEditsNow()
+        )
+            void this._commitLastEdits().catch((error: unknown) => {
+                // Whoever takes over runs into it again, and says so.
+                console.warn('Committing the last edits failed', error);
+            });
         const prev = this._mainLiveness;
         let lockWatch: AbortController | null = null;
         let pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -3774,24 +4037,40 @@ export class WindowSync {
      * document on purpose (it opened another font) there is nothing to take
      * over: main reloads or closes this window.
      */
-    private _showMainMissingOverlay(): void {
-        const detached = this._mainLiveness.kind === 'linked-detached';
-        const existing = document.getElementById('linked-make-main-banner');
-        if (existing) {
-            if (existing.dataset.detached === String(detached)) return;
-            existing.remove();
-        }
+    private _showMainMissingOverlay(problem?: string): void {
+        const state = this._mainLiveness;
+        const detached = state.kind === 'linked-detached';
+        document.getElementById('linked-make-main-banner')?.remove();
+        const [title, text] =
+            state.kind !== 'linked-detached'
+                ? [
+                      'Main window closed',
+                      'This linked window is read-only. Make it the main window to go on editing. It reloads and keeps every change, also those of the font’s other windows.'
+                  ]
+                : state.isTakenOver
+                  ? [
+                        'Another window is the main window now',
+                        'It has the changes made here. You can close this window.'
+                    ]
+                  : [
+                        'Font closed in the main window',
+                        'The main window opened another font. This linked window is read-only.'
+                    ];
         const banner = document.createElement('div');
         banner.id = 'linked-make-main-banner';
         banner.className = 'info-popup-overlay';
         banner.dataset.detached = String(detached);
-        banner.innerHTML = detached
-            ? '<div class="info-popup confirm-dialog"><div class="info-popup-header"><h2>Font closed in the main window</h2></div><div class="info-popup-content"><p>The main window opened another font. This linked window is read-only.</p></div></div>'
-            : '<div class="info-popup confirm-dialog"><div class="info-popup-header"><h2>Main window closed</h2></div><div class="info-popup-content"><p>This linked window is read-only. Make it the main window to continue editing (reloads and replays the WAL).</p><div class="dialog-actions"><button type="button" class="dialog-button dialog-button-primary" data-action="make-main">Make this the main window</button></div></div></div>';
-        banner
-            .querySelector('[data-action="make-main"]')
-            ?.addEventListener('click', () => this.claimMainWindow());
+        banner.innerHTML = `<div class="info-popup confirm-dialog"><div class="info-popup-header"><h2>${title}</h2></div><div class="info-popup-content"><p>${text}</p>${problem ? `<p>${escapeHtml(problem)}</p>` : ''}${detached ? '' : '<div class="dialog-actions"><button type="button" class="dialog-button dialog-button-primary" data-action="make-main">Make this the main window</button></div>'}</div></div>`;
         document.body.appendChild(banner);
+        const button = banner.querySelector<HTMLButtonElement>(
+            '[data-action="make-main"]'
+        );
+        button?.addEventListener('click', () => {
+            button.disabled = true;
+            this.claimMainWindow();
+        });
+        // Nothing typed from here on may go into a field behind it.
+        button?.focus();
     }
 }
 

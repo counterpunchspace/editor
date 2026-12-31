@@ -24,6 +24,7 @@ function createLockManager() {
     };
     return {
         isHeld: (name) => held.has(name),
+        query: async () => ({ held: [...held].map((name) => ({ name })) }),
         request(name, optionsOrCallback, maybeCallback) {
             const options =
                 typeof optionsOrCallback === 'function'
