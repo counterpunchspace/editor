@@ -4177,6 +4177,11 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
     private _toStoredPoint<T extends { x: number; y: number }>(point: T): T {
         return { ...point, x: toStoredX(this._drawing(), point.x) };
     }
+    /** Puts a stored x on the grid where it is shown. */
+    private _roundStoredX(x: number): number {
+        const drawing = this._drawing();
+        return toStoredX(drawing, Math.round(x + (drawing?.offset ?? 0)));
+    }
     private getMutableNodeArray(): Babelfont.Node[] {
         if (!Array.isArray(this.data.nodes))
             throw new TypeError('Path nodes must be arrays.');
@@ -4932,7 +4937,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             );
             if (roundCoordinates) {
                 for (const node of mutation.nodes) {
-                    node.x = Math.round(node.x);
+                    node.x = this._roundStoredX(node.x);
                     node.y = Math.round(node.y);
                 }
             }
@@ -4973,7 +4978,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 const dirY = anchor.y - lineEnd.y;
                 const dirLen = Math.hypot(dirX, dirY);
                 if (handleLen < 1e-4 || dirLen < 1e-4) return;
-                handle.x = Math.round(anchor.x + (dirX / dirLen) * handleLen);
+                handle.x = this._roundStoredX(
+                    anchor.x + (dirX / dirLen) * handleLen
+                );
                 handle.y = Math.round(anchor.y + (dirY / dirLen) * handleLen);
             };
             const isCollinearWithinSmoothAngle = (
@@ -5104,7 +5111,9 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 const dirY = anchor.y - newHandle.y;
                 const dirLen = Math.hypot(dirX, dirY);
                 if (oldLen < 1e-4 || dirLen < 1e-4) return;
-                oldHandle.x = Math.round(anchor.x + (dirX / dirLen) * oldLen);
+                oldHandle.x = this._roundStoredX(
+                    anchor.x + (dirX / dirLen) * oldLen
+                );
                 oldHandle.y = Math.round(anchor.y + (dirY / dirLen) * oldLen);
             };
             let nextNodes: Babelfont.Node[];
@@ -5243,7 +5252,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 const dy = anchor.y - oppositePoint.y;
                 const dLen = Math.hypot(dx, dy);
                 if (hLen < 1e-4 || dLen < 1e-4) return;
-                handle.x = Math.round(anchor.x + (dx / dLen) * hLen);
+                handle.x = this._roundStoredX(anchor.x + (dx / dLen) * hLen);
                 handle.y = Math.round(anchor.y + (dy / dLen) * hLen);
             };
             if (

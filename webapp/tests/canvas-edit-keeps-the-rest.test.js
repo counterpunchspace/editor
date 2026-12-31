@@ -231,6 +231,17 @@ describe('commands of the model give the same outline with an offset', () => {
                 nodes.map(({ x, y }) => [x, y])
             )
         );
+    /** An open path that ends in a curve, for a line in its direction. */
+    const withCurveEnd = (start = [600, 0]) => {
+        path().nodes = [
+            [...start, 'Move'],
+            [650, 0, 'OffCurve'],
+            [700, 40, 'OffCurve'],
+            [740, 90, 'Curve']
+        ].map(([x, y, nodetype]) => ({ x, y, nodetype }));
+    };
+    const smooth = { smoothPreviousCurveTip: true, smoothPreviousTip: true };
+    const fractional = { M1: 37.5, M2: -20.25 };
     const whole = { M1: 37, M2: -20 };
     for (const [name, offsets, run] of [
         [
@@ -247,6 +258,42 @@ describe('commands of the model give the same outline with an offset', () => {
             () => {
                 path().stroke.set({ width: 20, height: 20 });
                 c.model('n').expandStrokes();
+            }
+        ],
+        // Points a command puts on the grid are on it where they are shown.
+        [
+            'insert a point',
+            fractional,
+            () => c.model('n').shapes[AT.box].asPath()._addPoint(1, 0.3, true)
+        ],
+        [
+            'append a line',
+            fractional,
+            () => {
+                withCurveEnd();
+                path()._appendLine({ x: 781, y: 137 }, 'end', smooth);
+            }
+        ],
+        [
+            'append a curve',
+            fractional,
+            () => {
+                withCurveEnd();
+                path()._appendCurve(
+                    { x: 781, y: 137 },
+                    { x: 800, y: 200 },
+                    { x: 820, y: 210 },
+                    'end',
+                    smooth
+                );
+            }
+        ],
+        [
+            'close a path',
+            fractional,
+            () => {
+                withCurveEnd([781, 137]);
+                path()._closeOpenPath();
             }
         ]
     ])
