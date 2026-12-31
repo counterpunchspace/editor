@@ -2502,6 +2502,14 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
             return;
         }
 
+        if (!data?.type && data?.module) {
+            // Its start message, after something else already started it.
+            self.postMessage({
+                error: 'The compile worker was started before it got the shared memory'
+            });
+            return;
+        }
+
         console.error(
             `[Fontc Worker] Unknown message type: ${String(data?.type)} (id ${String(data?.id)})`
         );

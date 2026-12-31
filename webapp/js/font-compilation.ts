@@ -2769,6 +2769,12 @@ export class FontCompilation {
             timeoutMessage?: string;
         }
     ): Promise<any> {
+        // The worker exists before it has the shared memory. A request sent in
+        // between would start it on a memory of its own, and it would then
+        // refuse the real start message, so nothing could open any more.
+        if (this._workerRuntimeState.kind === 'initializing') {
+            await this._workerRuntimeState.promise;
+        }
         if (!this.worker) throw new Error('Worker not initialized');
         const messageType = data.type || 'unknown';
         // Rare batch station/axis/reinterpolation Yjs ops read worker Y_DOC.

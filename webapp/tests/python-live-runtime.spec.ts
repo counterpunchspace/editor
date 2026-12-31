@@ -324,10 +324,15 @@ test('Python in the live runtime: node history and model mapping access', async 
 
         expect(result.afterY).toBe(result.beforeY + 100);
         expect(result.packets, JSON.stringify(result)).toHaveLength(1);
+        // Only the moved node travels, not the drawing’s shapes.
         expect(result.packets[0]).toEqual([
             {
                 op: 'set',
-                path: `glyphs.o:layers.${result.layerId}:shapes`,
+                path: expect.stringMatching(
+                    new RegExp(
+                        `^glyphs\\.o:layers\\.${result.layerId}:nodePositionsById\\.${result.layerId}-[\\w-]+$`
+                    )
+                ),
                 workerReplayTargets: [
                     { glyphName: 'o', layerId: result.layerId }
                 ]
@@ -343,7 +348,7 @@ test('Python in the live runtime: node history and model mapping access', async 
         expect(probe.name_type).toBe('_AttrDictProxy');
         expect(probe.location_type).toBe('_AttrDictProxy');
         expect(probe.metrics_type).toBe('_AttrDictProxy');
-        expect(probe.names_type).toBe('_FontNamesProxy');
+        expect(probe.names_type).toBe('FontNames');
         expect(probe.family_name_type).toBe('_AttrDictProxy');
         expect(probe.name_to_py_type).toBe('dict');
         expect(probe.contains_object_object).toBe(false);

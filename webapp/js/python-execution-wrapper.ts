@@ -1,6 +1,8 @@
 // Python Execution Wrapper
 // Intercepts all Python code execution and logs it to the terminal
 
+import { beginUserScript } from './read-only-model-guard';
+
 (function () {
     'use strict';
 
@@ -104,6 +106,7 @@
             console.groupEnd();
 
             let succeeded = false;
+            const endUserScript = beginUserScript();
 
             // Execute the original function
             try {
@@ -119,6 +122,7 @@
             } catch (error) {
                 handlePythonExecutionError(execId, error);
             } finally {
+                endUserScript();
                 // Call after-execution hook (always, even on error)
                 if (window.afterPythonExecution) {
                     const afterHookStart = performance.now();
@@ -183,6 +187,7 @@
             console.groupEnd();
 
             let succeeded = false;
+            const endUserScript = beginUserScript();
 
             // Execute the original function
             try {
@@ -196,6 +201,7 @@
             } catch (error) {
                 handlePythonExecutionError(execId, error);
             } finally {
+                endUserScript();
                 // Call after-execution hook (always, even on error)
                 if (window.afterPythonExecution) {
                     console.log(

@@ -1,8 +1,10 @@
 const {
+    beginUserScript,
     getActiveReadOnlyModelGuardReason,
     withReadOnlyModelGuard,
     withReadOnlyModelGuardAsync
 } = require('../js/read-only-model-guard.ts');
+const guard = require('../js/read-only-model-guard.ts');
 const { Font } = require('../js/babelfont-model.ts');
 const {
     runHostPython,
@@ -127,6 +129,63 @@ describe('read-only model guard', () => {
         await other;
         pythonEdit();
         expect(drawing.width).toBe(1);
+    });
+
+    test('a script of the user’s can change the font while a plugin waits', async () => {
+        const drawing = makeTestFont().findGlyph('a').drawings[0];
+        let finishPlugin;
+        const plugin = withReadOnlyModelGuardAsync(
+            'slow plugin',
+            () => new Promise((resolve) => (finishPlugin = resolve))
+        );
+        const endUserScript = beginUserScript();
+        fromPython(() => (drawing.width = 700));
+        expect(drawing.width).toBe(700);
+        // A plugin on the stack itself is still refused.
+        expect(() =>
+            withReadOnlyModelGuard('filter', () =>
+                fromPython(() => (drawing.width = 1))
+            )
+        ).toThrow(/filter/);
+        endUserScript();
+        expect(() => fromPython(() => (drawing.width = 1))).toThrow(
+            /slow plugin/
+        );
+        finishPlugin();
+        await plugin;
+    });
+
+    test('runPython and runPythonAsync run as the user’s script', async () => {
+        const originalPyodide = window.pyodide;
+        const drawing = makeTestFont().findGlyph('a').drawings[0];
+        const edit = (width) =>
+            fromPython(() => {
+                drawing.width = width;
+            });
+        window.pyodide = {
+            runPython: () => edit(701),
+            runPythonAsync: async () => edit(702)
+        };
+        let finishPlugin;
+        const plugin = withReadOnlyModelGuardAsync(
+            'slow plugin',
+            () => new Promise((resolve) => (finishPlugin = resolve))
+        );
+        try {
+            jest.isolateModules(() => {
+                jest.doMock('../js/read-only-model-guard', () => guard);
+                require('../js/python-execution-wrapper.ts');
+            });
+            window.pyodide.runPython('');
+            expect(drawing.width).toBe(701);
+            await window.pyodide.runPythonAsync('');
+            expect(drawing.width).toBe(702);
+            expect(() => edit(1)).toThrow(/slow plugin/);
+        } finally {
+            finishPlugin();
+            await plugin;
+            window.pyodide = originalPyodide;
+        }
     });
 
     test('runHostPython and runHostPythonAsync enforce read-only by default unless allowModelMutation is true', async () => {

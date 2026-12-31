@@ -1810,4 +1810,64 @@ describe('FontCompilation worker document readiness', () => {
             }
         });
     });
+
+    test('a request made while the worker starts waits for its start message', async () => {
+        const fontCompilation = new FontCompilation({
+            connectInterpolation: false
+        });
+        const worker = { postMessage: jest.fn() };
+        let started;
+        fontCompilation._workerRuntimeState = {
+            kind: 'initializing',
+            worker,
+            promise: new Promise((resolve) => {
+                started = resolve;
+            })
+        };
+
+        const request = fontCompilation.sendMessage({
+            type: 'sourceWasmOp',
+            op: 'unread_source_files',
+            args: ['{}']
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        // The worker has no shared memory yet: this would start it alone.
+        expect(worker.postMessage).not.toHaveBeenCalled();
+
+        fontCompilation._workerRuntimeState = { kind: 'ready', worker };
+        started(true);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(worker.postMessage).toHaveBeenCalledTimes(1);
+
+        fontCompilation.handleWorkerMessage({
+            data: {
+                id: worker.postMessage.mock.calls[0][0].id,
+                type: 'sourceWasmOp',
+                result: '{}'
+            }
+        });
+        await expect(request).resolves.toEqual(
+            expect.objectContaining({ result: '{}' })
+        );
+    });
+
+    test('a request made while the worker starts fails when the start fails', async () => {
+        const fontCompilation = new FontCompilation({
+            connectInterpolation: false
+        });
+        fontCompilation._workerRuntimeState = {
+            kind: 'initializing',
+            worker: null,
+            promise: Promise.resolve(false).then((value) => {
+                fontCompilation._workerRuntimeState = {
+                    kind: 'failed',
+                    reason: new Error('no')
+                };
+                return value;
+            })
+        };
+        await expect(
+            fontCompilation.sendMessage({ type: 'sourceWasmOp' })
+        ).rejects.toThrow('Worker not initialized');
+    });
 });

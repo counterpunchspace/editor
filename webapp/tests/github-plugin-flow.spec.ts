@@ -220,20 +220,15 @@ test.describe('GitHub plugin in-browser open and save flow', () => {
             `file=github://${OWNER}/${REPO}@branch:main/${UFO_PREFIX}`
         );
 
-        // Edit glyph A's width and record it through the normal change pipeline.
+        const isUnsaved = () =>
+            (window as any).fontManager.currentFont.documentState.isUnsaved;
+
+        // The edit alone tells the font what changed.
         await page.evaluate(() => {
-            const fm = (window as any).fontManager;
             const model = (window as any).currentFontModel;
-            const glyph = model.findGlyph('A');
-            const drawing = glyph.drawings[0];
-            drawing.width = 650;
-            fm.currentFont.documentState.changes.recordEntries([
-                { path: 'glyphs:A:layers:0:width' }
-            ]);
-            fm.currentFont.documentState.noteChange();
-            fm.updateDirtyIndicator();
-            (window as any).saveButton?.updateButtonState?.();
+            model.findGlyph('A').drawings[0].width = 650;
         });
+        await page.waitForFunction(isUnsaved);
 
         // 1. Trigger save while signed out, then cancel sign-in -> edits stay unsaved.
         await page.evaluate(() => {
@@ -319,16 +314,11 @@ test.describe('GitHub plugin in-browser open and save flow', () => {
 
         // 3. Second edit + save commits immediately to fix-a-width without any dialog.
         await page.evaluate(() => {
-            const fm = (window as any).fontManager;
             const model = (window as any).currentFontModel;
-            const glyph = model.findGlyph('A');
-            glyph.drawings[0].width = 680;
-            fm.currentFont.documentState.changes.recordEntries([
-                { path: 'glyphs:A:layers:0:width' }
-            ]);
-            fm.currentFont.documentState.noteChange();
-            fm.updateDirtyIndicator();
-            (window as any).saveButton?.updateButtonState?.();
+            model.findGlyph('A').drawings[0].width = 680;
+        });
+        await page.waitForFunction(isUnsaved);
+        await page.evaluate(() => {
             void (window as any).saveButton?.handleSave?.();
         });
 
@@ -348,6 +338,12 @@ test.describe('GitHub plugin in-browser open and save flow', () => {
             path: string;
             content?: string;
         }>;
-        expect(secondEntries[0].content).toContain('width="680"');
+        expect(
+            secondEntries.find((e) => e.path.endsWith('/glyphs/A_.glif'))
+                ?.content
+        ).toContain('width="680"');
+        expect(secondEntries.map((e) => e.path)).not.toContain(
+            `${UFO_PREFIX}/glyphs/B_.glif`
+        );
     });
 });
