@@ -504,16 +504,83 @@ class RoomCostReader {
 }
 
 /**
+ * Counts what the pages send to a Worker from outside. Each of these is billed
+ * as one Worker request: an HTTP request, the preflight the browser sends
+ * before it, and the upgrade that opens a WebSocket. WebSocket messages,
+ * service-binding calls (validator, compactor), calls from a Worker to a
+ * Durable Object and alarms are not:
+ * https://developers.cloudflare.com/workers/platform/pricing/ (read 31 Dec
+ * 2026). The website’s /api routes are Pages Functions, billed the same way.
+ * Not seen here: a deployed room also reports each compaction to the website,
+ * one more request (0.03 per edit here, $0.01 per 1M edits).
+ */
+class WorkerRequestCounter {
+    private byType: Record<string, number> = {};
+    private preflightCount = 0;
+
+    async watch(page: Page): Promise<void> {
+        const session = await page.context().newCDPSession(page);
+        // Playwright’s own request events leave the preflights out.
+        session.on('Network.requestWillBeSent', ({ request, type }) =>
+            this.add(request.url, type === 'Preflight')
+        );
+        session.on('Network.webSocketCreated', ({ url }) => this.add(url));
+        await session.send('Network.enable');
+    }
+
+    private add(requestUrl: string, preflight = false): void {
+        const { host, pathname } = new URL(requestUrl);
+        let type: string;
+        if (host === new URL(LOCAL_ROOM_ORIGIN).host) {
+            // Only tests call these; an alarm starts a compaction otherwise.
+            if (/^\/room\/[^/]+\/(internal|control)\b/.test(pathname)) return;
+            type =
+                /^\/room\/[^/]+\/shards\/([^/]+)/.exec(pathname)?.[1] ?? 'hub';
+        } else if (
+            host === new URL(LOCAL_WEBSITE_ORIGIN).host &&
+            pathname.startsWith('/api/') &&
+            !pathname.startsWith('/api/dev/')
+        ) {
+            type = 'website';
+        } else {
+            return;
+        }
+        this.byType[type] = (this.byType[type] ?? 0) + 1;
+        if (preflight) this.preflightCount += 1;
+    }
+
+    reset(): void {
+        this.byType = {};
+        this.preflightCount = 0;
+    }
+
+    /** Requests so far, by the type of room they ask for. */
+    read(): {
+        total: number;
+        preflights: number;
+        byType: Record<string, number>;
+    } {
+        return {
+            total: Object.values(this.byType).reduce((sum, n) => sum + n, 0),
+            preflights: this.preflightCount,
+            byType: { ...this.byType }
+        };
+    }
+}
+
+/**
  * USD per 1M edits by billed item, at Cloudflare's published prices:
  * duration $12.50 per 1M GB-s at 128 MB, for the time a room runs or waits
  * without being able to hibernate; requests $0.15 per 1M, with 20 incoming
- * WebSocket messages to one and alarm runs included; rows written $1 per 1M,
+ * WebSocket messages to one and alarm runs included; Worker requests from
+ * outside $0.30 per 1M (`WorkerRequestCounter`); rows written $1 per 1M,
  * with key-value writes and setAlarm; rows read $0.001 per 1M; R2 class A
  * $4.50 and class B $0.36 per 1M; Worker CPU $0.02 per 1M ms.
  */
 function billedUsdPer1M(
     counts: Counts,
     edits: number,
+    workerRequests: number,
     cpuMs: Array<number | null> = []
 ) {
     const items = {
@@ -521,6 +588,7 @@ function billedUsdPer1M(
         requests:
             (counts.httpRequests + counts.alarmRuns + counts.wsMessages / 20) *
             0.15,
+        workerRequests: workerRequests * 0.3,
         rowsWritten:
             counts.rowsWritten + counts.kvRowsWritten + counts.setAlarmRows,
         rowsRead: (counts.rowsRead + counts.kvRowsRead) * 0.001,
@@ -639,6 +707,9 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
             ];
 
             const costs = new RoomCostReader(assetId, internalToken);
+            const workerRequests = new WorkerRequestCounter();
+            await workerRequests.watch(pageM);
+            await workerRequests.watch(pageO2);
             // Start browser main-thread + worker CDP profilers.
             cdpM = await ctxM.newCDPSession(pageM);
             await cdpM.send('Profiler.enable');
@@ -651,6 +722,7 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
             });
 
             await costs.reset();
+            workerRequests.reset();
 
             const TOTAL_EDITS = 120;
             const g0 = targetGlyphs.names[0]!;
@@ -857,6 +929,13 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 return settledCosts();
             };
             const roomsAfterCompaction = await compact();
+            const requestsOfBurst = workerRequests.read();
+            // Each window’s first write to a glyph needs a preflight. None
+            // counted means the browser no longer reports them.
+            expect(requestsOfBurst.preflights).toBeGreaterThan(0);
+            expect(requestsOfBurst.total).toBeGreaterThan(
+                requestsOfBurst.preflights
+            );
 
             const browserProfileRes = await cdpM.send('Profiler.stop');
             // A second round, one kind of edit at a time.
@@ -867,6 +946,7 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                 ['multiGlyph', multiGlyphEdits]
             ] as const) {
                 const start = await settledCosts();
+                const requestsAtStart = workerRequests.read().total;
                 await run(20);
                 await waitForCloudLiveIdle(pageM);
                 await waitForCloudLiveIdle(pageO2);
@@ -877,7 +957,8 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                         edits: 20,
                         usdPer1M: billedUsdPer1M(
                             countsSince(after, sumCounts(start)),
-                            20
+                            20,
+                            workerRequests.read().total - requestsAtStart
                         )
                     })}`
                 );
@@ -991,19 +1072,32 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
 
             // What Cloudflare bills for the same 120 edits.
             const all = sumCounts(roomsAfterCompaction);
+            const allCpuMs = [roomMs, validatorMs, compactorMs];
             console.log(
                 `[edit-cost] ${JSON.stringify({
                     edits: TOTAL_EDITS,
                     oldFormulaUsdPer1M: estUsdPer1M,
-                    newFormulaUsdPer1M: billedUsdPer1M(all, TOTAL_EDITS, [
-                        roomMs,
-                        validatorMs,
-                        compactorMs
-                    ]),
+                    newFormulaUsdPer1M: billedUsdPer1M(
+                        all,
+                        TOTAL_EDITS,
+                        requestsOfBurst.total,
+                        allCpuMs
+                    ),
+                    // The total as Cycles 11 to 22 had it, before the Worker
+                    // request fee was counted: compare those with this one.
+                    withoutWorkerRequestsUsdPer1M: billedUsdPer1M(
+                        all,
+                        TOTAL_EDITS,
+                        0,
+                        allCpuMs
+                    ).total,
+                    // Compaction sends nothing from the pages.
                     ofThatCompaction: billedUsdPer1M(
                         countsSince(all, sumCounts(roomsBeforeCompaction)),
-                        TOTAL_EDITS
+                        TOTAL_EDITS,
+                        0
                     ),
+                    workerRequests: requestsOfBurst,
                     perEdit: Object.fromEntries(
                         COUNTERS.map((key) => [
                             key,
@@ -1030,7 +1124,11 @@ test.describe('Normal-editing CPU & DO-cost profile', () => {
                     `[edit-cost] ${JSON.stringify({
                         roomType,
                         rooms: rooms.length,
-                        usdPer1M: billedUsdPer1M(sumCounts(rooms), TOTAL_EDITS)
+                        usdPer1M: billedUsdPer1M(
+                            sumCounts(rooms),
+                            TOTAL_EDITS,
+                            requestsOfBurst.byType[roomType] ?? 0
+                        )
                     })}`
                 );
             }
