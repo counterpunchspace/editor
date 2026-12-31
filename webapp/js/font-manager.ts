@@ -1215,6 +1215,36 @@ export class OpenedFont {
         });
     }
     /**
+     * Stops a save that would replace a glyph file that opening the package
+     * left out. The glyph's name decides its file's name in a .glyphspackage,
+     * so a new glyph can't get another file, as it does in a UFO.
+     */
+    private async assertNoUnreadGlyphFileIsReplaced(
+        state: FolderSourceState,
+        root: string,
+        entries: FolderSourceEntries
+    ): Promise<void> {
+        if (state.format !== 'glyphspackage') return;
+        const replaced: string[] = [];
+        for (const path of state.unread.files)
+            if (
+                entries.files[path] !== undefined &&
+                // Someone may have moved it away in the meantime.
+                (await readSourceFileOrNull(
+                    this.sourcePlugin,
+                    joinSourcePath(root, path)
+                ))
+            )
+                replaced.push(path);
+        if (replaced.length === 0) return;
+        const isOne = replaced.length === 1;
+        const shown = replaced.slice(0, 5).join(', ');
+        const more = replaced.length - 5;
+        throw new Error(
+            `Nothing was saved, as that would replace ${isOne ? 'a glyph file' : 'glyph files'} that the font’s glyph list doesn’t name: ${more > 0 ? `${shown} and ${more} more` : shown}. Rename the ${isOne ? 'glyph' : 'glyphs'} in Counterpunch, or move the ${isOne ? 'file' : 'files'} out of the package, then save again.`
+        );
+    }
+    /**
      * Save a folder source, writing only the files whose content changed:
      * a glyph edit rewrites that glyph's file. Files a save makes obsolete
      * (a deleted or renamed glyph's) are removed.
@@ -1347,6 +1377,7 @@ export class OpenedFont {
             stale = state.managedPaths().filter((path) => !current.has(path));
         }
         if (useCachedLocalSparse) this.assertStillCurrent();
+        await this.assertNoUnreadGlyphFileIsReplaced(state, root, entries);
         // A designspace may have gained or lost UFOs; their files belong to
         // the project from this save on.
         if (document && entries.files[document] !== undefined)

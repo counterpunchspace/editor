@@ -14,6 +14,9 @@ const {
     describeUnread,
     readFolderSource
 } = require('../js/folder-source');
+const {
+    canonicalizeImportedFontData
+} = require('../js/font-import-canonicalization');
 const confirmDialog = require('../js/ui/confirm-dialog');
 const {
     open_font_file,
@@ -346,6 +349,94 @@ describe('saving folder sources file by file', () => {
         expect(text(`${root}/glyphs/contents.plist`)).toMatch(
             /<key>orphan<\/key>\s*<string>orphan01\.glif<\/string>/
         );
+    });
+
+    test('CW-39: a glyph renamed in a room keeps its kerning’s fractions', () => {
+        const name = 'YanoneKaffeesatz-Bold.ufo';
+        const entries = Object.fromEntries(
+            [...loadExampleTree(name, '')].map(([file, bytes]) => [
+                file.slice(1),
+                new TextDecoder().decode(bytes)
+            ])
+        );
+        entries['kerning.plist'] =
+            '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
+            '<key>A</key><dict><key>T</key><real>-12.5</real></dict>' +
+            '</dict></plist>';
+        const opened = canonicalizeImportedFontData(
+            JSON.parse(open_font_file(name, JSON.stringify(entries)))
+        ).fontData;
+        const first = new ChangeBridge('first');
+        first.initFromJson(opened);
+        const second = new ChangeBridge('second');
+        second.setFontJson(JSON.parse(JSON.stringify(opened)));
+        second.applyDocumentSetState(first.encodeDocumentSet());
+
+        const savedKerning = (data) => {
+            const saved = save_font_source_entries(
+                'ufo',
+                JSON.stringify(data),
+                JSON.stringify({
+                    glyphs: null,
+                    fontLevel: true,
+                    layoutEntries: {}
+                })
+            );
+            const kerning = JSON.parse(saved).files['kerning.plist'];
+            return kerning.replace(/\s+/g, '');
+        };
+        const renamed = JSON.parse(
+            JSON.stringify(second.getFontJsonSnapshot())
+        );
+        const glyph = renamed.glyphs.find((g) => g.name === 'A');
+        expect(glyph.format_specific['norad.readName']).toBe('A');
+        glyph.name = 'Aa';
+        renamed.masters[0].kerning = { 'Aa:T': -12 };
+        expect(savedKerning(renamed)).toContain(
+            '<key>Aa</key><dict><key>T</key><real>-12.5</real>'
+        );
+
+        // A room from an earlier version doesn’t have the names. There, only
+        // the fraction is lost.
+        for (const g of renamed.glyphs)
+            delete g.format_specific?.['norad.readName'];
+        expect(savedKerning(renamed)).toContain(
+            '<key>Aa</key><dict><key>T</key><integer>-12</integer>'
+        );
+    });
+
+    test('a package isn’t saved over the file of a glyph that wasn’t read', async () => {
+        const name = 'YanoneKaffeesatz.glyphspackage';
+        const root = `/fonts/${name}`;
+        const tree = loadExampleTree(name, root);
+        const orphan = `${root}/glyphs/orphan.glyph`;
+        tree.set(orphan, new TextEncoder().encode('{ damaged'));
+        const { font, files, writes, deletions, plugin } =
+            await openFolderFiles(name, 'glyphspackage', root, tree);
+        font.folderSource = (
+            await readFolderSource(plugin.getAdapter(), root, 'glyphspackage')
+        ).state;
+        const { glyphs } = font.babelfontData;
+        const original = glyphs.find((g) => g.name === 'A');
+        const copy = JSON.parse(JSON.stringify(original));
+        glyphs.push({ ...copy, name: 'orphan', codepoints: [] });
+        font.documentState.changes.requireFullSave();
+        font.documentState.noteChange();
+        const text = (file) => new TextDecoder().decode(files.get(file));
+
+        const refusal = await font.save().catch((error) => error);
+        expect(text(orphan)).toBe('{ damaged');
+        expect(refusal.message).toContain('glyphs/orphan.glyph');
+        expect(writes).toEqual([]);
+        expect(deletions).toEqual([]);
+        expect(font.documentState.isUnsaved).toBe(true);
+
+        // Once the file is out of the way, the same save works.
+        files.delete(orphan);
+        await font.save();
+        expect(text(orphan)).toContain('glyphname = orphan;');
+        expect(text(`${root}/order.plist`)).toContain('orphan');
+        expect(font.documentState.isUnsaved).toBe(false);
     });
 
     test('CW-43: included files next to a UFO are read and never written', async () => {
