@@ -1176,6 +1176,7 @@ impl GlyphSlot {
                             .collect()
                     })
                     .unwrap_or_default();
+                round_glyph_integers(&mut norm);
                 serde_json::from_value::<babelfont::Glyph>(norm)
                     .ok()
                     .map(|mut g| {
@@ -2764,6 +2765,20 @@ impl RustDoc {
             }
         }
 
+        // CT-41: The browser stores plain numbers where Babelfont has integers,
+        // and one fraction would refuse the whole header. Rounds halves up and
+        // clamps, like `round_integers`.
+        macro_rules! round_to_integer {
+            ($($method:ident $visit:ident $int:ty),*) => {$(
+                fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                    match self.0.as_f64() {
+                        Some(f) => visitor.$visit((f + 0.5).floor() as $int),
+                        None => self.deserialize_any(visitor),
+                    }
+                }
+            )*};
+        }
+
         struct NormalizedSeqDe<'de>(std::slice::Iter<'de, Value>);
         impl<'de> SeqAccess<'de> for NormalizedSeqDe<'de> {
             type Error = serde_json::Error;
@@ -2946,8 +2961,13 @@ impl RustDoc {
                 }
             }
 
+            round_to_integer! {
+                deserialize_i8 visit_i8 i8, deserialize_i16 visit_i16 i16,
+                deserialize_i32 visit_i32 i32, deserialize_u8 visit_u8 u8,
+                deserialize_u16 visit_u16 u16, deserialize_u32 visit_u32 u32
+            }
             serde::forward_to_deserialize_any! {
-                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bool i64 i128 u64 u128 f32 f64 char str string
                 bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
                 identifier ignored_any
             }
@@ -3512,7 +3532,9 @@ impl RustDoc {
                 match slot {
                     GlyphSlot::Typed(t) => glyphs.push((*t.glyph).clone()),
                     GlyphSlot::Raw(v) => {
-                        if let Ok(mut g) = serde_json::from_value::<babelfont::Glyph>((**v).clone()) {
+                        let mut readable = (**v).clone();
+                        round_glyph_integers(&mut readable);
+                        if let Ok(mut g) = serde_json::from_value::<babelfont::Glyph>(readable) {
                             if let Some(arr) = v.get("layers").and_then(Value::as_array) {
                                 for (layer, lv) in g.layers.iter_mut().zip(arr.iter()) {
                                     if let Some(off) = lv
@@ -5973,6 +5995,48 @@ fn clone_glyph_replacing_layer_with_default(
             l.clone()
         }
     })
+}
+
+/// Round the numbers at `path` below `value` into `min..=max`; `*` stands for
+/// every item. Rounds halves up, like the browser’s `Math.round`.
+pub(crate) fn round_integers(value: &mut Value, path: &[&str], min: f64, max: f64) {
+    match (path, value) {
+        ([], number) => {
+            if let Some(v) = number.as_f64() {
+                *number = Value::from((v + 0.5).floor().clamp(min, max) as i64);
+            }
+        }
+        (["*", rest @ ..], Value::Array(items)) => {
+            items
+                .iter_mut()
+                .for_each(|item| round_integers(item, rest, min, max));
+        }
+        (["*", rest @ ..], Value::Object(fields)) => {
+            fields
+                .values_mut()
+                .for_each(|item| round_integers(item, rest, min, max));
+        }
+        ([key, rest @ ..], Value::Object(fields)) => {
+            if let Some(item) = fields.get_mut(*key) {
+                round_integers(item, rest, min, max);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// CT-41: The browser stores plain numbers where Babelfont has integers.
+pub(crate) fn round_glyph_integers(glyph: &mut Value) {
+    let (min, max) = (i32::MIN as f64, i32::MAX as f64);
+    round_integers(glyph, &["codepoints", "*"], 0.0, u32::MAX as f64);
+    round_integers(glyph, &["layers", "*", "layer_index"], min, max);
+    round_integers(glyph, &["layers", "*", "color", "*"], min, max);
+    round_integers(
+        glyph,
+        &["layers", "*", "guides", "*", "color", "*"],
+        min,
+        max,
+    );
 }
 
 pub fn hash_json_value<H: std::hash::Hasher>(val: &Value, h: &mut H) {
@@ -8782,6 +8846,54 @@ mod tests {
             "CW-12: existing must be in q's metrics_rev after set_path, got {:?}",
             q_deps2
         );
+    }
+
+    #[test]
+    fn a_fraction_in_an_integer_field_does_not_refuse_the_font() {
+        let mut doc = RustDoc::from_value(serde_json::json!({
+            "upm": 1000.4,
+            "version": [1, 0],
+            "date": "2026-01-01 00:00:00 +00:00",
+            "names": {},
+            "axes": [],
+            "masters": [{
+                "name": "Regular",
+                "id": "m1",
+                "location": {},
+                "metrics": { "Ascender": 799.5, "Descender": -200.5 },
+                "kerning": { "A:A": -20.5, "A:B": 1e6 },
+                "custom_ot_values": { "os2_us_weight_class": 400.5, "os2_fs_type": -2 }
+            }],
+            "features": { "classes": {}, "prefixes": {}, "features": [] },
+            "glyphs": [{
+                "id": "gA",
+                "name": "A",
+                "category": "Base",
+                "codepoints": [65],
+                "exported": true,
+                "layers": [{
+                    "id": "m1",
+                    "master": { "type": "DefaultForMaster", "master": "m1" },
+                    "width": 500,
+                    "layer_index": 1.5,
+                    "shapes": [],
+                    "anchors": [],
+                    "guides": []
+                }]
+            }]
+        }))
+        .expect("open doc");
+        let shared = doc.to_shared_unified().expect("compile header");
+        assert_eq!(shared.header.upm, 1000);
+        let station = &shared.header.masters[0];
+        let metrics: Vec<i32> = station.metrics.values().copied().collect();
+        assert!(metrics.contains(&800) && metrics.contains(&-200), "{metrics:?}");
+        let kerning: Vec<i16> = station.kerning.values().copied().collect();
+        assert!(kerning.contains(&-20) && kerning.contains(&i16::MAX), "{kerning:?}");
+        assert_eq!(station.custom_ot_values.os2_us_weight_class, Some(401));
+        assert_eq!(station.custom_ot_values.os2_fs_type, Some(0));
+        assert_eq!(shared.glyphs.len(), 1);
+        assert_eq!(shared.glyphs[0].layers[0].layer_index, Some(2));
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //!   exact sharded Y.Doc schema so edits pushed from Python merge cleanly with live
 //!   browser editor `PatchSyncEngine` clients.
 
+use crate::doc_store::{round_glyph_integers, round_integers};
 use crate::error::{CoreError, CoreResult};
 use babelfont::Font;
 use serde::{Deserialize, Serialize};
@@ -3679,34 +3680,6 @@ fn normalize_core_font_json(obj: &mut JsonMap<String, JsonValue>) {
     }
 }
 
-/// Round the numbers at `path` below `value` into `min..=max`; `*` stands for
-/// every item. Rounds halves up, like the browser’s `Math.round`.
-fn round_integers(value: &mut JsonValue, path: &[&str], min: f64, max: f64) {
-    match (path, value) {
-        ([], number) => {
-            if let Some(v) = number.as_f64() {
-                *number = JsonValue::from((v + 0.5).floor().clamp(min, max) as i64);
-            }
-        }
-        (["*", rest @ ..], JsonValue::Array(items)) => {
-            items
-                .iter_mut()
-                .for_each(|item| round_integers(item, rest, min, max));
-        }
-        (["*", rest @ ..], JsonValue::Object(fields)) => {
-            fields
-                .values_mut()
-                .for_each(|item| round_integers(item, rest, min, max));
-        }
-        ([key, rest @ ..], JsonValue::Object(fields)) => {
-            if let Some(item) = fields.get_mut(*key) {
-                round_integers(item, rest, min, max);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// CT-41: The browser stores plain numbers where Babelfont has integers, and
 /// one fraction would make the whole room unreadable.
 fn round_header_integers(header: &mut JsonValue) {
@@ -3752,19 +3725,6 @@ fn round_header_integers(header: &mut JsonValue) {
     ] {
         round_integers(header, path, 0.0, u8::MAX as f64);
     }
-}
-
-fn round_glyph_integers(glyph: &mut JsonValue) {
-    let (min, max) = (i32::MIN as f64, i32::MAX as f64);
-    round_integers(glyph, &["codepoints", "*"], 0.0, u32::MAX as f64);
-    round_integers(glyph, &["layers", "*", "layer_index"], min, max);
-    round_integers(glyph, &["layers", "*", "color", "*"], min, max);
-    round_integers(
-        glyph,
-        &["layers", "*", "guides", "*", "color", "*"],
-        min,
-        max,
-    );
 }
 
 /// Read a header from `stored_header` (with or without `glyphs`) into the
