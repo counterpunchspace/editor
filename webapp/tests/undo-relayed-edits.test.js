@@ -200,7 +200,6 @@ describe.each(Object.keys(VALUES))('both change one %s', (name) => {
     });
 });
 
-/** A stroke’s pen points have ids, but history names them by their place. */
 describe('a value of a stroke’s pen point', () => {
     const PEN = 'com.counterpunch.pen';
     const setPenPoint = (win, place, key, value) =>
@@ -258,6 +257,154 @@ describe('a value of a stroke’s pen point', () => {
         deliver(other, main);
         expectRefused(main);
         expect(penPoint(main, 1).tensionIn).toBe(0.8);
+    });
+});
+
+/** A pen stroke’s points have ids; those of a node go by where they are. */
+const PEN_KEY = 'com.counterpunch.pen';
+const USER_DATA_KEY = 'com.schriftgestalt.Glyphs.userData';
+const PEN_POINTS = {
+    'a pen stroke': {
+        hold: (contour, penPoints) => {
+            contour.format_specific = {
+                [PEN_KEY]: { defaultWidth: 40, penPoints }
+            };
+        },
+        read: (contour) => contour.format_specific[PEN_KEY].penPoints,
+        point: (id, t, width) => ({ id, t, width })
+    },
+    'a node': {
+        hold: (contour, penPoints) => {
+            contour.nodes[1].format_specific = {
+                [USER_DATA_KEY]: { penPoints }
+            };
+        },
+        read: (contour) =>
+            contour.nodes[1].format_specific[USER_DATA_KEY].penPoints,
+        point: (_id, t, width) => ({ t, width })
+    }
+};
+
+describe.each(Object.keys(PEN_POINTS))('the pen points of %s', (kind) => {
+    const { hold, read, point } = PEN_POINTS[kind];
+    const penPoints = (win) => read(contourQ(stored(win)));
+    const change = (win, what) =>
+        commitDrawing(win, (json) => what(read(contourQ(json))));
+    const widths = (win) => penPoints(win).map(({ width }) => width);
+
+    function openPen(linkedClient, otherClient) {
+        const windows = openThree(linkedClient, otherClient);
+        const { main, linked, other } = windows;
+        commitDrawing(main, (json) =>
+            hold(contourQ(json), [
+                point('a', 0.2, 10),
+                point('b', 0.6, 20),
+                point('c', 1, 30)
+            ])
+        );
+        const packets = main.out.splice(0);
+        receive(linked, packets, FROM_MAIN);
+        receive(other, packets);
+        return windows;
+    }
+    const insertFirst = (win) =>
+        change(win, (list) => list.unshift(point('new', 0.1, 70)));
+    const setWidth = (win) =>
+        change(win, (list) => {
+            list[1].width = 25;
+        });
+
+    describe.each([
+        [900, 100],
+        [100, 900]
+    ])('client ids %i and %i', (linkedClient, otherClient) => {
+        test('undo and redo find theirs after a collaborator’s insertion', () => {
+            const { linked, other } = openPen(linkedClient, otherClient);
+            setWidth(linked);
+            deliver(linked, other);
+            insertFirst(other);
+            deliver(other, linked);
+            expect(replay(linked)).not.toBeNull();
+            expect(widths(linked)).toEqual([70, 10, 20, 30]);
+            expect(replay(linked, 'redo')).not.toBeNull();
+            expect(widths(linked)).toEqual([70, 10, 25, 30]);
+            deliver(linked, other);
+            expect(penPoints(other)).toEqual(penPoints(linked));
+        });
+
+        test('and after a simultaneous one, in either window', () => {
+            const { main, linked, other } = openPen(linkedClient, otherClient);
+            insertFirst(other);
+            const theirs = deliver(other, main);
+            setWidth(linked);
+            deliver(linked, main, FROM_LINKED);
+            // The linked window undoes before it hears of the insertion.
+            expect(replay(linked)).not.toBeNull();
+            deliver(linked, main, FROM_LINKED);
+            receive(linked, theirs);
+            for (const win of [main, linked])
+                expect(widths(win)).toEqual([70, 10, 20, 30]);
+            expect(replay(main, 'redo')).not.toBeNull();
+            expect(widths(main)).toEqual([70, 10, 25, 30]);
+            deliver(main, linked, FROM_MAIN);
+            expect(replay(linked)).not.toBeNull();
+            expect(widths(linked)).toEqual([70, 10, 20, 30]);
+        });
+    });
+
+    test('a point moved along the segment moves back', () => {
+        const { linked, other } = openPen();
+        change(linked, (list) => {
+            list[1].t = 0.7;
+            list[1].width = 25;
+        });
+        deliver(linked, other);
+        insertFirst(other);
+        deliver(other, linked);
+        expect(replay(linked)).not.toBeNull();
+        expect(penPoints(linked)[2]).toEqual(point('b', 0.6, 20));
+        expect(replay(linked, 'redo')).not.toBeNull();
+        expect(penPoints(linked)[2]).toEqual(point('b', 0.7, 25));
+        expect(widths(linked)).toEqual([70, 10, 25, 30]);
+    });
+
+    test.each([
+        ['removed it', (list) => list.splice(1, 1)],
+        [
+            'removed it and put another there',
+            (list) => list.splice(1, 1, point('other', 0.6, 99))
+        ],
+        [
+            'changed the same value',
+            (list) => {
+                list[1].width = 26;
+            }
+        ]
+    ])('undo is refused when a collaborator %s', (_what, theirs) => {
+        const { linked, other } = openPen();
+        setWidth(linked);
+        deliver(linked, other);
+        change(other, theirs);
+        deliver(other, linked);
+        expectRefused(linked);
+    });
+
+    test('undo of an insertion leaves a collaborator’s alone', () => {
+        const { linked, other } = openPen();
+        insertFirst(linked);
+        deliver(linked, other);
+        change(other, (list) => list.push(point('theirs', 0.9, 90)));
+        deliver(other, linked);
+        expectRefused(linked);
+    });
+
+    test('each of several new pen points is stored as it is', () => {
+        const { main } = openPen();
+        const others = [point('x', 0.6, 1), point('y', 0.2, 2)];
+        change(main, (list) => list.splice(0, 2, ...others));
+        expect(penPoints(main).slice(0, 2)).toEqual(others);
+        expect(replay(main)).not.toBeNull();
+        expect(widths(main)).toEqual([10, 20, 30]);
     });
 });
 

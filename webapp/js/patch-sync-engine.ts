@@ -9,6 +9,7 @@ import {
     entryChangesDrawingSet,
     historyEntryChangesInterpolationStructure,
     historyPathSegments,
+    isPenPointList,
     isShapeItemPlace,
     nameShapeItemsByIds,
     historyPathSegmentsOverlap,
@@ -244,6 +245,8 @@ import {
     isWhatEntriesSay,
     type ComparedEntry
 } from './history-comparison';
+import { PEN_POINTS_KEY } from './path-stroke';
+import { penPointKeyWith, penPointsMoved } from './pen-point-keys';
 import { windowRole } from './window-role';
 import {
     cloneJsonValue,
@@ -472,6 +475,22 @@ type PreparedHistoryReplay = {
 /** A node of the drawing that `path` leads into. */
 const nodeKey = (path: EntryPath, nodeId: string): string =>
     [...path.slice(0, 4), nodeId].join('\u0000');
+
+/** The ids that lead to an entry’s item while the documents hold `held`. */
+function itemIdsWith(
+    { itemIds }: ChangeLogEntry,
+    path: EntryPath,
+    held: unknown
+): ItemIds | undefined {
+    const others = itemIds?.slice(0, -1) ?? [];
+    if (path[path.length - 1] === 'id' && typeof held === 'string')
+        return [...others, held];
+    if (!itemIds?.length) return itemIds;
+    return [
+        ...others,
+        penPointKeyWith(path, itemIds[itemIds.length - 1], held)
+    ];
+}
 
 function historyWrite(
     entry: ChangeLogEntry,
@@ -14353,6 +14372,10 @@ export class PatchSyncEngine {
             !(
                 lastSegment === 'shapes' &&
                 this._haveShapeStructuresChanged(previousValue, nextValue)
+            ) &&
+            !(
+                lastSegment === PEN_POINTS_KEY &&
+                penPointsMoved(previousValue, nextValue)
             )
         ) {
             const operations: TransactionBufferedOperation[] = [];
@@ -15869,7 +15892,7 @@ export class PatchSyncEngine {
                     ...entry,
                     op,
                     path: joinPathWithGlyphSeparator(at),
-                    itemIds: itemIdsIn(was, at.slice(5)),
+                    itemIds: itemIdsIn(was, at),
                     oldValue,
                     newValue,
                     replayOldValue: oldValue,
@@ -15905,7 +15928,7 @@ export class PatchSyncEngine {
             {}
         ).flatMap((operation) => {
             const at = operation.path.slice(5);
-            const [, nodeId] = itemIdsIn(was, at);
+            const [, nodeId] = itemIdsIn(was, operation.path);
             if (!nodeId || (at[3] !== 'x' && at[3] !== 'y')) return [operation];
             // A node’s position is one value.
             if (moved.has(nodeId)) return [];
@@ -23135,15 +23158,10 @@ export class PatchSyncEngine {
                     direction === 'undo' ? 'redo' : 'undo'
                 );
                 const write = historyWrite(entry, direction, value);
-                // An item whose id the entry changes goes by the other id.
-                const ids =
-                    path[path.length - 1] === 'id' && typeof left === 'string'
-                        ? [...(entry.itemIds?.slice(0, -1) ?? []), left]
-                        : entry.itemIds;
                 const found = items.find(
                     documentId,
                     path,
-                    ids,
+                    itemIdsWith(entry, path, left),
                     write,
                     value,
                     (nodeId) => {
@@ -23551,14 +23569,18 @@ export class PatchSyncEngine {
             const path = this._toYDocPath(this._parseEntryPath(entry.path));
             const value = this._getHistoryReplayValue(entry, opposite);
             const write = historyWrite(entry, opposite, value);
-            const found = this._historyItems().find(
-                documentId,
-                path,
-                entry.itemIds,
-                write,
-                value,
-                () => true
-            );
+            const items = this._historyItems();
+            const written = this._getHistoryReplayValue(entry, direction);
+            const findWith = (held: unknown) =>
+                items.find(
+                    documentId,
+                    path,
+                    itemIdsWith(entry, path, held),
+                    write,
+                    value,
+                    () => true
+                );
+            const found = findWith(written) ?? findWith(value);
             if (found)
                 this._applyHistoryReplayEntry(
                     entry,
@@ -24572,9 +24594,12 @@ export class PatchSyncEngine {
         const backgroundDrawingKeys = new Set<string>();
         const items = this._historyItems();
         const touched = new Set([
-            ...paths.map((path) =>
-                this._shapePathByIds(path, items, shapePaths ? '?' : null)
-            ),
+            ...paths
+                // `shapePaths` has the pen points of the list that changed.
+                .filter((path) => !shapePaths || !isPenPointList(path))
+                .map((path) =>
+                    this._shapePathByIds(path, items, shapePaths ? '?' : null)
+                ),
             ...(shapePaths ?? [])
         ]);
         if (entries) {
