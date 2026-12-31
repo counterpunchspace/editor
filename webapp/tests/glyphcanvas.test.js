@@ -5785,6 +5785,8 @@ describe('GlyphCanvas property panel metrics edits', () => {
         const { setupFontLoadingListener } = require('../js/glyph-canvas');
         setupFontLoadingListener();
         const order = [];
+        const originalRequestAnimationFrame = global.requestAnimationFrame;
+        global.requestAnimationFrame = (callback) => setTimeout(callback, 0);
         jest.spyOn(canvas, 'setFont').mockResolvedValue(undefined);
         jest.spyOn(canvas, 'hasPendingIdleViewLock').mockReturnValue(true);
         canvas.initialFontLoaded = true;
@@ -5801,17 +5803,21 @@ describe('GlyphCanvas property panel metrics edits', () => {
             order.push('panel');
         });
 
-        window.dispatchEvent(
-            new CustomEvent('editingFontCompiled', {
-                detail: {
-                    fontBytes: new Uint8Array([1, 2, 3]),
-                    compilationMode: 'full',
-                    dragActive: false,
-                    editType: 'outline'
-                }
-            })
-        );
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        try {
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontBytes: new Uint8Array([1, 2, 3]),
+                        compilationMode: 'full',
+                        dragActive: false,
+                        editType: 'outline'
+                    }
+                })
+            );
+            await new Promise((resolve) => setTimeout(resolve, 100));
+        } finally {
+            global.requestAnimationFrame = originalRequestAnimationFrame;
+        }
 
         expect(order.slice(0, 2)).toEqual(['shape', 'paint']);
         expect(order).toContain('panel');
