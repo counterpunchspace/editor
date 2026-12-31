@@ -1,4 +1,3 @@
-import { yieldToEventLoop } from './yield-to-ui';
 import { ensureRustKernelReady } from './rust-kernel';
 import {
     consumePendingCloudBridgeBootstrap,
@@ -2707,23 +2706,14 @@ export async function handleCommittedChangeRefresh(
         origin === 'local' &&
         isUndoRedoPacket &&
         pendingUndoRedoQueue.length > 0;
-    const refreshedFont = window.fontManager?.currentFont;
     const requestCompile =
         dependencies?.requestCompile ??
-        (async (changeSource, editType) => {
-            if (origin === 'remote') {
-                // Linked windows share one main thread. The window that made
-                // this edit waits for its compiled font there: it paints
-                // before this one starts its own compile.
-                await yieldToEventLoop();
-                if (window.fontManager?.currentFont !== refreshedFont) return;
-            }
-            await requestCommittedEditingFontCompile(changeSource, editType, {
+        ((changeSource, editType) =>
+            requestCommittedEditingFontCompile(changeSource, editType, {
                 triggerNow: !deferIntermediateUndoBurstCompile,
                 skipDeferredFull: true,
                 waitForCompletion: origin === 'remote'
-            });
-        });
+            }));
     const localCompileContext =
         origin === 'local'
             ? (dependencies?.localCompileContext ??

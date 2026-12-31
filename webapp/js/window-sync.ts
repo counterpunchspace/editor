@@ -1,4 +1,3 @@
-import { yieldToEventLoop } from './yield-to-ui';
 import type { PatchSyncEngine } from './patch-sync-engine';
 import type { ChangeLogEntry } from './change-log';
 import { assertEncodableDocumentState } from './cloud-document-encode-gate';
@@ -525,6 +524,26 @@ type SyncMessage =
 
 type SyncMessageBody<M extends SyncMessage = SyncMessage> =
     M extends SyncMessage ? Omit<M, 'windowId' | 'sessionId'> : never;
+
+/**
+ * Lets other tasks run between snapshot batches. A hidden main window
+ * throttles setTimeout to one call per second (per minute after a while),
+ * which would stretch a large snapshot past the linked window’s timeout.
+ * Message events are not throttled.
+ */
+function yieldToEventLoop(): Promise<void> {
+    if (typeof MessageChannel === 'undefined')
+        return new Promise((resolve) => setTimeout(resolve, 0));
+    return new Promise((resolve) => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {
+            channel.port1.close();
+            channel.port2.close?.();
+            resolve();
+        };
+        channel.port2.postMessage(null);
+    });
+}
 
 const MAIN_PING_INTERVAL_MS = 2000;
 const MAIN_PING_MISSES_BEFORE_LATCH = 3;
