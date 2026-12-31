@@ -16466,9 +16466,13 @@ export class OutlineEditor {
                 currentDrawingModel?.shapes?.[componentSnapshot.componentIndex];
             if (modelShape?.isComponent?.()) {
                 const comp = modelShape.asComponent();
-                if (comp.automaticAlignment)
-                    comp._setTransformInternal(decomposedTransform);
-                else comp.transform = decomposedTransform;
+                // Only the end of the drag writes to the document: a remote
+                // edit meanwhile puts the drag on top of what is there.
+                withSuppressedModelRecording(() => {
+                    if (comp.automaticAlignment)
+                        comp._setTransformInternal(decomposedTransform);
+                    else comp.transform = decomposedTransform;
+                });
             }
         }
         if (snapshot.components.length > 0) {

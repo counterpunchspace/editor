@@ -28,10 +28,7 @@ const WRONG_TODAY = {
     },
     'connect a path with a pen path': { atOnce: MOVED_NODE },
     'split an open path': { atOnce: MOVED_NODE },
-    'split a pen path': { atOnce: MOVED_NODE },
-    'scale the selection': {
-        during: 'with a component selected, any remote edit stops the scaling where it was'
-    }
+    'split a pen path': { atOnce: MOVED_NODE }
 };
 /** Items whose own data the route replaces on purpose. */
 const DATA_REPLACED = {
