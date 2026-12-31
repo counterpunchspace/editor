@@ -1476,18 +1476,24 @@ function replaceSegmentRunInNodeArray(
             clonedNodes.length -
             descriptor.runStartNodeIndex +
             descriptor.runEndNodeIndex;
+        // With one on-curve point the segment starts where it ends, and the
+        // replacement brings that point along.
+        const start =
+            descriptor.runStartNodeIndex === descriptor.runEndNodeIndex
+                ? []
+                : [rotatedNodes[0]];
         const nextNodes = [
-            rotatedNodes[0],
+            ...start,
             ...replacementNodes,
             ...rotatedNodes.slice(rotatedRunEndIndex + 1)
         ];
-        const restoredStartIndex = replacementNodes.length;
+        const restoredStartIndex = start.length + replacementNodes.length - 1;
         const restoredNodes = [
             ...nextNodes.slice(restoredStartIndex),
             ...nextNodes.slice(0, restoredStartIndex)
         ];
         const insertedNodeIndex =
-            (((1 + insertedNodeOffset - restoredStartIndex) %
+            (((start.length + insertedNodeOffset - restoredStartIndex) %
                 restoredNodes.length) +
                 restoredNodes.length) %
             restoredNodes.length;

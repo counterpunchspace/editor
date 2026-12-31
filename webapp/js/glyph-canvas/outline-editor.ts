@@ -515,6 +515,8 @@ type PathSegmentHit = {
 type PendingCommandPathEdit = {
     didDraw: boolean;
     didConvertLine: boolean;
+    /** Drawings it changed that may no longer match, by id. */
+    drawingIds?: Set<string>;
 };
 
 type ActivePathDrawingSession = {
@@ -23648,6 +23650,9 @@ export class OutlineEditor {
         const currentDrawingModel = ctx.drawing;
         const currentGlyphModel = ctx.glyph;
         const linkedDrawings = ctx.linkedDrawings;
+        // Ends that meet in one drawing only are merged there only. The
+        // outlines no longer match then, but all of them have changed.
+        const drawingTargets = this.getCurrentGlyphStructuralDrawingTargets();
         let result: {
             shapeIndex: number;
             boundaryNodeIndex: number;
@@ -23720,8 +23725,7 @@ export class OutlineEditor {
                                 : 'Connect path'),
                         {
                             reuseTransaction: true,
-                            layerTargets:
-                                this.getCurrentGlyphStructuralDrawingTargets()
+                            layerTargets: drawingTargets
                         }
                     );
                 },
@@ -23737,7 +23741,7 @@ export class OutlineEditor {
         };
         this.syncCurrentExactDrawingDataFromModel();
         if (options.pendingCommandEdit) {
-            this.notePendingCommandPathEdit('draw');
+            this.notePendingCommandPathEdit('draw', drawingTargets);
             this.resetPathDrawingState({
                 clearPendingEdit: false,
                 suppressEndpointSeedUntilCmdUp:
@@ -23804,7 +23808,10 @@ export class OutlineEditor {
             getSelectedPoint: () => ({ contourIndex, nodeIndex: 0 })
         });
     }
-    private notePendingCommandPathEdit(kind: 'draw' | 'convert'): void {
+    private notePendingCommandPathEdit(
+        kind: 'draw' | 'convert',
+        changed: Array<{ layerId: string }> = []
+    ): void {
         this.ensureGlyphModelRebuildSubscription();
         const state = this.pathDrawingState;
         const pendingEdit: PendingCommandPathEdit = state.pendingCommandEdit
@@ -23812,6 +23819,10 @@ export class OutlineEditor {
             : { didDraw: false, didConvertLine: false };
         if (kind === 'draw') pendingEdit.didDraw = true;
         else pendingEdit.didConvertLine = true;
+        pendingEdit.drawingIds = new Set([
+            ...(pendingEdit.drawingIds ?? []),
+            ...changed.map(({ layerId }) => layerId)
+        ]);
         this._pathDrawingState = {
             ...state,
             pendingCommandEdit: pendingEdit
@@ -23860,6 +23871,15 @@ export class OutlineEditor {
         const bboxCenterAnchorScreen =
             this.getBoundingBoxCenterScreenPosition();
         const drawingTargets = this.getCurrentGlyphStructuralDrawingTargets();
+        for (const layerId of pendingEdit.drawingIds ?? [])
+            if (
+                currentGlyphModel?.name &&
+                !drawingTargets.some((target) => target.layerId === layerId)
+            )
+                drawingTargets.push({
+                    glyphName: currentGlyphModel.name,
+                    layerId
+                });
         let affectedGlyphNames: Set<string>;
         try {
             affectedGlyphNames = this.withSyncTransaction(label, () => {
