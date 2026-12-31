@@ -1935,9 +1935,45 @@ type PublishCloudDocumentUpdateOptions = {
     envelopeFitted?: boolean;
     signal?: AbortSignal;
     fetchTimeoutMs?: number;
-    /** Optional callback invoked with the room’s ack `lastLogId` and part count on durable HTTP publish. */
-    onAck?: (ack: { lastLogId: number | null; partCount: number }) => void;
+    /** Called once the whole update is durable, with the log rows it took. */
+    onAck?: (ack: CloudPublishAck) => void;
 };
+
+export type CloudPublishAck = {
+    lastLogId: number | null;
+    partCount: number;
+    /**
+     * The log id of each part, in order. Other people’s rows can lie between
+     * them. Missing: one unbroken run ending at `lastLogId`.
+     */
+    partLogIds?: Array<number | null>;
+};
+
+/**
+ * The cursor after this window’s own acknowledged rows, or null when a row
+ * between the cursor and them is somebody else’s and has to be fetched.
+ */
+export function cursorAfterOwnRows(
+    cursor: number,
+    ack: CloudPublishAck
+): number | null {
+    const last = ack.lastLogId;
+    if (last === null) return cursor;
+    const ownIds =
+        ack.partLogIds ??
+        Array.from(
+            { length: ack.partCount },
+            (_, index) => last - ack.partCount + 1 + index
+        );
+    let reached = cursor;
+    for (const logId of ownIds) {
+        if (logId === null) return null;
+        if (logId <= reached) continue;
+        if (logId !== reached + 1) return null;
+        reached = logId;
+    }
+    return reached;
+}
 
 const CLOUD_GLYPH_PUBLISH_FETCH_TIMEOUT_MS = 30_000;
 
@@ -1981,7 +2017,10 @@ function requirePartSeqs(
 }
 
 /** Acknowledged parts per large HTTP edit, so a retried publish resumes. */
-const httpPartProgress = new Map<string, number>();
+const httpPartProgress = new Map<
+    string,
+    { nextIndex: number; partLogIds: Array<number | null> }
+>();
 const MAX_HTTP_PART_PROGRESS_ENTRIES = 200;
 /** Delays before sending a part again while the room’s tail is full. */
 export const HTTP_PART_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
@@ -2093,17 +2132,17 @@ export async function publishCloudDocumentUpdate(
     // earlier one it has not committed.
     const seqs = requirePartSeqs(options, parts.length);
     const progressKey = `${options.assetId}\0${options.documentId}\0${clientTransactionId}`;
+    const resumed = httpPartProgress.get(progressKey);
+    const partLogIds: Array<number | null> =
+        resumed?.partLogIds ?? parts.map(() => null);
     const noteProgress = (nextIndex: number): void => {
         if (httpPartProgress.size >= MAX_HTTP_PART_PROGRESS_ENTRIES) {
             const oldest = httpPartProgress.keys().next().value;
             if (oldest !== undefined) httpPartProgress.delete(oldest);
         }
-        httpPartProgress.set(progressKey, nextIndex);
+        httpPartProgress.set(progressKey, { nextIndex, partLogIds });
     };
-    let index = Math.min(
-        httpPartProgress.get(progressKey) ?? 0,
-        parts.length - 1
-    );
+    let index = Math.min(resumed?.nextIndex ?? 0, parts.length - 1);
     let attempt = 0;
     while (index < parts.length) {
         const part = parts[index];
@@ -2116,13 +2155,15 @@ export async function publishCloudDocumentUpdate(
                 seq: seqs[index],
                 clientTransactionId:
                     part.clientTransactionId || clientTransactionId,
-                onAck: isFinalPart
-                    ? ({ lastLogId }) =>
-                          options.onAck?.({
-                              lastLogId,
-                              partCount: parts.length
-                          })
-                    : undefined
+                onAck: ({ lastLogId }) => {
+                    partLogIds[index] = lastLogId;
+                    if (isFinalPart)
+                        options.onAck?.({
+                            lastLogId,
+                            partCount: parts.length,
+                            partLogIds: [...partLogIds]
+                        });
+                }
             });
             if (!durable) return false;
         } catch (error) {

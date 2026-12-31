@@ -36,7 +36,9 @@ import {
 } from './cloud-adapter';
 import {
     glyphLogCursorFor,
-    rememberGlyphLogCursor
+    rememberGlyphLogCursor,
+    cursorAfterOwnRows,
+    type CloudPublishAck
 } from './cloud-adapter-support';
 import {
     CloudDurableWal,
@@ -443,6 +445,8 @@ export class CloudLiveSession {
     private _httpPublishActive = 0;
     private readonly _httpPublishInFlight = new Set<Promise<void>>();
     private readonly _httpPublishedGlyphIdsNeedingCatchUp = new Set<string>();
+    /** Glyphs `_fetchRowsBeforeOwn` works on; true asks for one more run. */
+    private readonly _fetchingRowsBeforeOwn = new Map<string, boolean>();
     private readonly _httpEnqueueInFlight = new Set<Promise<void>>();
     private readonly _httpFlushWaiters = new Set<() => void>();
     private readonly _transportSyncWaiters = new Set<() => void>();
@@ -1560,6 +1564,14 @@ export class CloudLiveSession {
             const failures: Error[] = [];
             const failed: CatchUpBatchFailure[] = [];
             const resolveGlyphRevision = createMicrotaskRevisionLookup(bridge);
+            // A glyph with unsent rows is brought to the room's tail, also
+            // when it has the revision the feed names: a row can build on
+            // one the room took and the feed has not named yet.
+            const toTail = new Set(
+                pending
+                    .map((target) => target.documentId)
+                    .filter((documentId) => this._hasUnsentRows(documentId))
+            );
             const runCatchUp = async (
                 target: GlyphCatchUpTarget
             ): Promise<boolean> =>
@@ -1570,11 +1582,14 @@ export class CloudLiveSession {
                     websiteBaseUrl,
                     assetId,
                     documentId: target.documentId,
-                    expectedRevision: target.expectedRevision,
+                    expectedRevision: toTail.has(target.documentId)
+                        ? undefined
+                        : target.expectedRevision,
                     ...(target.forceBody ? { forceBody: true } : {}),
                     signal: this._abortSignal,
                     resolveExpectedRevision:
-                        options?.matchCoreRevision === false
+                        options?.matchCoreRevision === false ||
+                        toTail.has(target.documentId)
                             ? undefined
                             : () => {
                                   const glyphId = target.documentId.startsWith(
@@ -1627,11 +1642,14 @@ export class CloudLiveSession {
                     documentId
                 )?.applyUnsentRowsAwaitingRoomState?.();
                 try {
+                    // Only the room's tail makes a row that doesn't fit a
+                    // gap; a matching revision alone does not.
+                    const final = toTail.has(documentId);
                     this._applyWalRowsAwaitingState(documentId, {
-                        final: true,
+                        final,
                         stage: 'catch-up'
                     });
-                    this._caughtUpForWalReplay?.add(documentId);
+                    if (final) this._caughtUpForWalReplay?.add(documentId);
                 } catch (error) {
                     const failure =
                         error instanceof Error
@@ -3203,8 +3221,7 @@ export class CloudLiveSession {
         if (head.seq === null) head.seq = ++this._httpPublishSeq;
         const seq = head.seq;
         const usedToken = this._token;
-        let ackInfo: { lastLogId: number | null; partCount: number } | null =
-            null;
+        let ackInfo: CloudPublishAck | null = null;
         try {
             const durable = await publishCloudDocumentUpdate({
                 token: usedToken,
@@ -3273,14 +3290,12 @@ export class CloudLiveSession {
             if (!this._isDisconnected()) {
                 this._emitPendingSyncCount();
                 // An HTTP publish to a non-socket glyph overwrites the room’s
-                // latest glyphRevisionFeed entry with our own revision. If the
-                // room’s ack lastLogId jumped ahead of our cursor + partCount,
-                // a collaborator committed an unseen row before ours and we
-                // would otherwise skip it as “own” — pull it immediately.
-                const acked = ackInfo as {
-                    lastLogId: number | null;
-                    partCount: number;
-                } | null;
+                // latest glyphRevisionFeed entry with our own revision. If
+                // our rows do not follow our cursor without a hole, a
+                // collaborator committed an unseen row before ours or between
+                // our parts, and we would otherwise skip it as “own” — pull
+                // it immediately.
+                const acked = ackInfo as CloudPublishAck | null;
                 if (
                     documentId.startsWith('glyph:') &&
                     acked?.lastLogId != null &&
@@ -3291,44 +3306,24 @@ export class CloudLiveSession {
                         this._options.bridge,
                         documentId
                     );
-                    const expectedLogId = cursor + acked.partCount;
-                    if (acked.lastLogId === expectedLogId) {
+                    const reached = cursorAfterOwnRows(cursor, acked);
+                    if (reached !== null) {
                         rememberGlyphLogCursor(
                             this._options.bridge,
                             documentId,
-                            acked.lastLogId
+                            reached
                         );
-                    } else if (acked.lastLogId > expectedLogId) {
+                    } else {
+                        recordCollabTrace('own-rows-after-unseen-row', [], {
+                            document: documentId,
+                            cursor,
+                            lastLogId: acked.lastLogId,
+                            parts: acked.partLogIds ?? acked.partCount
+                        });
                         this._httpPublishedGlyphIdsNeedingCatchUp.add(
                             documentId
                         );
-                        const glyphId = documentId.startsWith('glyph:')
-                            ? documentId.slice('glyph:'.length)
-                            : null;
-                        const expectedRevision = glyphId
-                            ? this._options.bridge
-                                  .listGlyphRevisionTokens?.()
-                                  ?.find((t) => t?.glyphId === glyphId)
-                                  ?.revision
-                            : undefined;
-                        void this.catchUpDocuments([{ documentId }], {
-                            includeLiveDocuments: false,
-                            matchCoreRevision: false
-                        })
-                            .then((succeeded) => {
-                                if (succeeded.includes(documentId)) {
-                                    this._httpPublishedGlyphIdsNeedingCatchUp.delete(
-                                        documentId
-                                    );
-                                    if (glyphId && expectedRevision) {
-                                        this._options.bridge.noteGlyphRevisionFetched?.(
-                                            glyphId,
-                                            expectedRevision
-                                        );
-                                    }
-                                }
-                            })
-                            .catch(() => undefined);
+                        void this._fetchRowsBeforeOwn(documentId);
                     }
                 }
             }
@@ -3467,6 +3462,77 @@ export class CloudLiveSession {
                     timer: retryTimer
                 });
             }
+        }
+    }
+    /**
+     * Fetch the rows other people wrote before this window's own. The
+     * revision feed may name only our newer write, so nothing else asks for
+     * them: a failed try is repeated until one succeeds, a reconnect or the
+     * glyph's own socket brings them, or the document turns out broken.
+     */
+    private async _fetchRowsBeforeOwn(documentId: string): Promise<void> {
+        if (this._fetchingRowsBeforeOwn.has(documentId)) {
+            // A try is waiting or running; it may have read the log before
+            // this newest row, so it runs once more.
+            this._fetchingRowsBeforeOwn.set(documentId, true);
+            return;
+        }
+        const glyphId = documentId.slice('glyph:'.length);
+        try {
+            for (let attempt = 0; ;) {
+                this._fetchingRowsBeforeOwn.set(documentId, false);
+                const expectedRevision = this._options.bridge
+                    .listGlyphRevisionTokens?.()
+                    ?.find((token) => token?.glyphId === glyphId)?.revision;
+                let failure: unknown = null;
+                try {
+                    const succeeded = await this.catchUpDocuments(
+                        [{ documentId }],
+                        {
+                            includeLiveDocuments: false,
+                            matchCoreRevision: false
+                        }
+                    );
+                    if (succeeded.includes(documentId)) {
+                        if (expectedRevision)
+                            this._options.bridge.noteGlyphRevisionFetched?.(
+                                glyphId,
+                                expectedRevision
+                            );
+                        if (this._fetchingRowsBeforeOwn.get(documentId)) {
+                            attempt = 0;
+                            continue;
+                        }
+                        this._httpPublishedGlyphIdsNeedingCatchUp.delete(
+                            documentId
+                        );
+                    }
+                } catch (error) {
+                    failure = error;
+                }
+                // Without a failure, a socket of the glyph took over.
+                if (!failure || isTerminalDocumentError(failure)) return;
+                const delayMs = Math.min(60_000, 1_000 * 2 ** attempt);
+                attempt = Math.min(attempt + 1, 6);
+                recordCollabTrace('rows-before-own-wait', [], {
+                    document: documentId,
+                    delayMs,
+                    reason: String((failure as Error)?.message ?? failure)
+                });
+                if (
+                    !(await this._sleep(delayMs)) ||
+                    this._isSessionHalted() ||
+                    // Another catch-up settled the glyph. It may have read
+                    // the log before a row that asked for one more run.
+                    (!this._httpPublishedGlyphIdsNeedingCatchUp.has(
+                        documentId
+                    ) &&
+                        !this._fetchingRowsBeforeOwn.get(documentId))
+                )
+                    return;
+            }
+        } finally {
+            this._fetchingRowsBeforeOwn.delete(documentId);
         }
     }
     /** The writer name `documentId`'s HTTP publishes carry in this session. */
@@ -4626,6 +4692,12 @@ export class CloudLiveSession {
                 error
             );
         }
+    }
+    private _hasUnsentRows(documentId: string): boolean {
+        return (
+            this._walRowsAwaitingState.has(documentId) ||
+            (this._wal.pendingCountFor?.(documentId) ?? 0) > 0
+        );
     }
     /** Unsent HTTP rows per glyph waiting for the glyph's room state. */
     walRowsAwaitingState(): Map<string, number> {
