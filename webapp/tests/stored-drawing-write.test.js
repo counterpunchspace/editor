@@ -5,6 +5,7 @@
 const { Font } = require('../js/babelfont-model');
 const {
     getRustDocBackend,
+    getRustDocHandle,
     writeStoredDrawing
 } = require('../js/rust-doc-store');
 
@@ -141,4 +142,45 @@ test('writes one changed entry of format_specific alone', () => {
         '["glyphs",0,"layers",0,"format_specific","b"]'
     ]);
     expect(font.glyphs[0].layers[0].format_specific.b).toBe(2);
+});
+
+test('writes an object that was changed since it was written or read', () => {
+    const start = {
+        id: 'M1',
+        master,
+        width: 500,
+        shapes: [box(0, 0, 100, 100)],
+        anchors: [{ name: 'top', x: 1, y: 0 }],
+        format_specific: { a: { deep: [0, 2] } }
+    };
+    const font = fontWith(start);
+    const { layers } = font.glyphs[0];
+    // Past the views and what they cache.
+    const stored = () => {
+        const [drawing] = JSON.parse(
+            getRustDocBackend().doc_to_json(getRustDocHandle(font))
+        ).glyphs[0].layers;
+        return [
+            drawing.shapes[0].nodes[0].x,
+            drawing.anchors[0].y,
+            drawing.format_specific.a.deep[0]
+        ];
+    };
+    const setAll = (drawing, value) => {
+        drawing.shapes[0].nodes[0].x = value;
+        drawing.anchors[0].y = value;
+        drawing.format_specific.a.deep[0] = value;
+    };
+    const held = clone(start);
+    for (const value of [5, 6]) {
+        setAll(held, value);
+        writeStoredDrawing(layers, 0, held);
+        expect(stored()).toEqual([value, value, value]);
+    }
+    const read = { ...clone(layers[0]) };
+    for (const part of ['shapes', 'anchors', 'format_specific'])
+        read[part] = layers[0][part].toJSON();
+    setAll(read, 7);
+    writeStoredDrawing(layers, 0, read);
+    expect(stored()).toEqual([7, 7, 7]);
 });

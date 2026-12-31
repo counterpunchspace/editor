@@ -3795,7 +3795,8 @@ class RustDocArrayView extends RustDocView implements ProxyHandler<unknown[]> {
                     handle,
                     this.path
                 );
-                if (cached.hit) return cached.value ?? [];
+                if (cached.hit)
+                    return clonePlainSnapshotValue(cached.value) ?? [];
                 return (
                     parseJsonOrUndefined(
                         backend.doc_get_path_json(handle, this.pathJson())
@@ -4098,7 +4099,8 @@ class RustDocObjectView
                     handle,
                     this.path
                 );
-                if (cached.hit) return cached.value ?? {};
+                if (cached.hit)
+                    return clonePlainSnapshotValue(cached.value) ?? {};
                 return (
                     parseJsonOrUndefined(
                         this.path.length === 0
