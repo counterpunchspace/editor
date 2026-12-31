@@ -11207,7 +11207,7 @@ export class PatchSyncEngine {
      * gets the burst once, merged, after the gesture pauses. Local consumers
      * (worker, UI, linked windows) still see every tick at once. Work that
      * `fn` awaits afterwards is not part of the burst, so an unrelated edit
-     * made meanwhile never joins it.
+     * made meanwhile never joins it (`bindEditBurst` lets one commit join).
      *
      * `shareHistory: false` keeps the commits' own history items and holds
      * only the cloud send.
@@ -11217,7 +11217,24 @@ export class PatchSyncEngine {
         fn: () => T,
         options?: { shareHistory?: boolean }
     ): T {
-        const burst = this._editBursts.tick(key, options);
+        return this._insideBurst(this._editBursts.tick(key, options), fn);
+    }
+    /**
+     * For an edit that awaits before it commits: call this in the synchronous
+     * part, and begin the transaction inside the function it returns. That
+     * transaction alone joins the burst that was open at the call.
+     */
+    bindEditBurst(): <T>(begin: () => T) => T {
+        const burst = this._ambientBursts[this._ambientBursts.length - 1];
+        if (!burst) return (begin) => begin();
+        return (begin) =>
+            this._editBursts.get(burst.key) === burst
+                ? this._insideBurst(burst, begin)
+                : this.runInEditBurst(burst.key, begin, {
+                      shareHistory: burst.historyItemId !== null
+                  });
+    }
+    private _insideBurst<T>(burst: EditBurst, fn: () => T): T {
         this._ambientBursts.push(burst);
         try {
             return fn();
