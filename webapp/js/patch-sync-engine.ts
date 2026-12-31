@@ -15239,6 +15239,17 @@ export class PatchSyncEngine {
             surface
         );
     }
+    /** Undo this one history item, whatever came after it, or nothing. */
+    undoHistoryItem(itemId: string): UndoRedoResult | null {
+        return this._replayHistoryAction(
+            'undo',
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            itemId
+        );
+    }
     /** Redo the most recently undone history item on the given surface. */
     redo(
         glyphName?: string,

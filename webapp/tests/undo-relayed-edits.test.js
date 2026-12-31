@@ -1473,6 +1473,32 @@ describe('an edit that lost to a collaborator’s', () => {
         expect(main.problems).toHaveLength(4);
     });
 
+    test('undone by its id leaves older edits alone', () => {
+        const windows = openThree(100, 900);
+        const { main, linked, other } = windows;
+        edit(main, (d) => {
+            d.anchors[0].x = 7;
+        });
+        const mine = main.out.splice(0);
+        receive(linked, mine, FROM_MAIN);
+        receive(other, mine);
+        const itemIds = () =>
+            main.engine
+                .getChangeLog()
+                .map(({ historyItemId }) => historyItemId);
+        const anchorItem = itemIds().at(-1);
+        lose(windows);
+        const lostItem = itemIds().at(-1);
+        use(main);
+        const before = document(main);
+        expect(main.engine.undoHistoryItem(lostItem)).toBeNull();
+        expect(document(main)).toEqual(before);
+        expect(main.engine.undoHistoryItem(anchorItem)).not.toBeNull();
+        expect(anchorX(main)).toBe(100);
+        expect(main.engine.undoHistoryItem(anchorItem)).toBeNull();
+        expect(anchorX(main)).toBe(100);
+    });
+
     test('doesn’t uncover an older edit of the same value', () => {
         const windows = openThree(100, 900);
         const { main, linked, other } = windows;
