@@ -696,13 +696,20 @@ export class FolderSourceState {
         );
     }
 
-    /** Each UFO's layout file texts, see `isLayoutFile` (UFO, designspace). */
+    /**
+     * Each UFO's layout file texts, see `isLayoutFile` (UFO, designspace), and
+     * the `.glif` files that opening left out, without their text: a new glyph
+     * must not take the name of one.
+     */
     layoutEntries(): Record<string, string> {
-        return Object.fromEntries(
-            [...this.layoutTexts].filter(
-                ([path]) => path !== this.layout.document
-            )
+        const texts = [...this.layoutTexts].filter(
+            ([path]) => path !== this.layout.document
         );
+        const unread = this.unread.files.filter((f) => f.endsWith('.glif'));
+        return Object.fromEntries([
+            ...unread.map((path) => [path, '']),
+            ...texts
+        ]);
     }
 
     /** The package's `fontinfo.plist` text (.glyphspackage). */
