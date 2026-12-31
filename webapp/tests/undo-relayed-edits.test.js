@@ -1462,3 +1462,105 @@ describe('an edit that lost to a collaborator’s', () => {
         expect(document(main)).toEqual(before);
     });
 });
+
+describe('the work an undo or a packet takes', () => {
+    const move = (win, delta) =>
+        commitDrawing(win, (json) => {
+            for (const point of contourQ(json).nodes) {
+                point.x += delta;
+                point.y += delta / 4;
+            }
+        });
+
+    test('moved points are written together, and as they would be alone', () => {
+        const { main, other } = openThree(100, 900);
+        const start = stored(main);
+        move(main, 10);
+        move(main, 0.5);
+        deliver(main, other);
+        const moved = stored(main);
+        const write = jest.spyOn(main.engine, '_setRoutedYPath');
+        expect(replay(main)).not.toBeNull();
+        expect(replay(main)).not.toBeNull();
+        expect(stored(main)).toEqual(start);
+        expect(replay(main, 'redo')).not.toBeNull();
+        expect(replay(main, 'redo')).not.toBeNull();
+        expect(stored(main)).toEqual(moved);
+        expect(write).not.toHaveBeenCalled();
+        deliver(main, other);
+        expect(stored(other)).toEqual(moved);
+    });
+
+    test('undo of one coordinate leaves the other as it is', () => {
+        const { main } = openThree();
+        for (const key of ['x', 'y'])
+            commitDrawing(main, (json) => {
+                for (const point of contourQ(json).nodes) point[key] += 7;
+            });
+        expect(replay(main)).not.toBeNull();
+        expect(node(main, 'q2')).toMatchObject({ x: 457, y: 50 });
+        expect(replay(main)).not.toBeNull();
+        expect(node(main, 'q2')).toMatchObject({ x: 450, y: 50 });
+    });
+
+    test('a background drawing is not looked up for every point', () => {
+        const { main, other } = openThree();
+        move(main, 10);
+        deliver(main, other);
+        edit(other, (d) => {
+            d.anchors[0].x = 77;
+        });
+        deliver(other, main);
+        const lookUp = jest.spyOn(main.engine, '_isBackgroundDrawing');
+        expect(replay(main)).not.toBeNull();
+        expect(lookUp).not.toHaveBeenCalled();
+    });
+
+    test('what collaborators touched is gone through once, not per packet', () => {
+        const { main, linked, other } = openThree(900, 100);
+        const touch = (x) => {
+            edit(other, (d) => {
+                d.anchors[0].x = x;
+            });
+            receive(linked, deliver(other, main));
+        };
+        for (let x = 0; x < 20; x += 1) touch(x);
+        let reads = 0;
+        for (const entry of main.engine._collaboratorTouches) {
+            const { segments } = entry;
+            Object.defineProperty(entry, 'segments', {
+                get: () => {
+                    reads += 1;
+                    return segments;
+                }
+            });
+        }
+        const send = () => {
+            edit(linked, (d) => {
+                d.width += 1;
+            });
+            deliver(linked, main, FROM_LINKED);
+        };
+        for (let count = 0; count < 10; count += 1) send();
+        expect(reads).toBeLessThanOrEqual(20);
+
+        // A touch that comes later counts as well.
+        edit(
+            other,
+            (d) => {
+                path(d, 'q').nodes[1].x = 900;
+            },
+            'M2'
+        );
+        deliver(other, main);
+        use(linked);
+        const mine = stored(linked, 'M2');
+        contourQ(mine).nodes[1].x = 1;
+        commitDrawings(linked, { A: mine }, 'M2', 'edit');
+        deliver(linked, main, FROM_LINKED);
+        expect(contourQ(stored(main, 'M2')).nodes[1].x).toBe(1);
+        use(main);
+        expect(main.engine.undo('A', 'M2')).not.toBeNull();
+        expect(contourQ(stored(main, 'M2')).nodes[1].x).toBe(900);
+    });
+});

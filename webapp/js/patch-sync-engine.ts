@@ -518,6 +518,13 @@ type GlyphNameMapsSnapshot = {
     removedNameById: Map<string, string>;
     pendingDestroyedIds: Set<string>;
 };
+/** A node’s new position, or that on one axis. */
+type NodeMove = {
+    drawingId: string;
+    nodeId: string;
+    axis?: 'x' | 'y';
+    value: unknown;
+};
 /** History entries that write one part of a drawing, or one path. */
 type HistoryGroup = {
     /** The part’s or the entries’ own path. */
@@ -1926,6 +1933,11 @@ export class PatchSyncEngine {
         null;
     /** Flat log of local and remote collaboration messages */
     private _collaborationLog: CollaborationLogItem[] = [];
+    /** An item is not changed once it is in the log. */
+    private readonly _collaborationLogItemBytes = new WeakMap<
+        CollaborationLogItem,
+        number
+    >();
     /** Callback when the Y.Doc is updated locally (for broadcasting) */
     private _localUpdateListeners: Set<LocalUpdateListener> = new Set();
     /** Callbacks for committed local/remote changes after Yjs apply */
@@ -19767,9 +19779,13 @@ export class PatchSyncEngine {
         let retainedBytes = 0;
         let cutoff = 0;
         for (let i = this._collaborationLog.length - 1; i >= 0; i -= 1) {
-            retainedBytes += estimateValueApproxBytes(
-                this._collaborationLog[i]
-            );
+            const item = this._collaborationLog[i];
+            let bytes = this._collaborationLogItemBytes.get(item);
+            if (bytes === undefined) {
+                bytes = estimateValueApproxBytes(item);
+                this._collaborationLogItemBytes.set(item, bytes);
+            }
+            retainedBytes += bytes;
             if (
                 retainedBytes > MAX_COLLABORATION_LOG_BYTES &&
                 i < this._collaborationLog.length - 1
@@ -23751,41 +23767,29 @@ export class PatchSyncEngine {
                 const glyphRootMap = glyphIdForDoc ? doc.getMap('glyph') : null;
                 while (entryIdx < entries.length) {
                     if (glyphRootMap && glyphIdForDoc) {
-                        const first =
-                            this._extractHistoryReplayNodePositionSetOp(
-                                entries[entryIdx],
-                                direction,
-                                itemRenames,
-                                paths,
-                                glyphIdForDoc
-                            );
-                        if (first) {
-                            let runEnd = entryIdx + 1;
-                            const pairs: Array<[string, unknown]> = [
-                                [first.nodeId, first.value]
-                            ];
-                            while (runEnd < entries.length) {
-                                const next =
-                                    this._extractHistoryReplayNodePositionSetOp(
-                                        entries[runEnd],
-                                        direction,
-                                        itemRenames,
-                                        paths,
-                                        glyphIdForDoc
-                                    );
-                                if (!next || next.drawingId !== first.drawingId)
-                                    break;
-                                pairs.push([next.nodeId, next.value]);
-                                runEnd += 1;
-                            }
+                        const run = this._nodePositionRun(
+                            entries,
+                            entryIdx,
+                            glyphRootMap,
+                            (entry) =>
+                                this._extractHistoryReplayNodePositionSetOp(
+                                    entry,
+                                    direction,
+                                    itemRenames,
+                                    paths,
+                                    glyphIdForDoc
+                                )
+                        );
+                        if (run) {
+                            const { drawingId, positions, end: runEnd } = run;
                             reached = runEnd;
-                            if (pairs.length >= 2) {
+                            if (runEnd - entryIdx >= 2) {
                                 let batched = false;
                                 try {
                                     batched = setYDrawingNodePositionsBatch(
                                         glyphRootMap,
-                                        first.drawingId,
-                                        pairs
+                                        drawingId,
+                                        [...positions]
                                     );
                                 } catch {
                                     batched = false;
@@ -23884,13 +23888,57 @@ export class PatchSyncEngine {
         if (direction === 'redo')
             this._applyGlyphNameRemapsFromEntries(replayEntries, direction);
     }
+    /**
+     * The entries from `start` on that only move nodes of one drawing, as the
+     * positions they leave. Written one by one, each of them reads the
+     * drawing’s whole structure to find its node.
+     */
+    private _nodePositionRun(
+        entries: ChangeLogEntry[],
+        start: number,
+        glyphMap: Y.Map<unknown>,
+        moveOf: (entry: ChangeLogEntry) => NodeMove | null
+    ): {
+        drawingId: string;
+        positions: Map<string, unknown>;
+        end: number;
+    } | null {
+        const drawingId = moveOf(entries[start])?.drawingId;
+        if (!drawingId) return null;
+        const stored = getYPath(glyphMap, [
+            'layers',
+            drawingId,
+            DRAWING_NODE_POSITIONS_KEY
+        ]);
+        const positions = new Map<string, unknown>();
+        let end = start;
+        for (; end < entries.length; end += 1) {
+            const move = moveOf(entries[end]);
+            if (move?.drawingId !== drawingId) break;
+            const { nodeId, axis, value } = move;
+            if (!axis) {
+                positions.set(nodeId, value);
+                continue;
+            }
+            const held =
+                positions.get(nodeId) ??
+                (stored instanceof Y.Map ? stored.get(nodeId) : null);
+            const [x, y] = typeof held === 'string' ? held.split(' ') : [];
+            if (y === undefined) break;
+            positions.set(
+                nodeId,
+                axis === 'x' ? `${value} ${y}` : `${x} ${value}`
+            );
+        }
+        return end > start ? { drawingId, positions, end } : null;
+    }
     private _extractHistoryReplayNodePositionSetOp(
         entry: ChangeLogEntry,
         direction: 'undo' | 'redo',
         itemRenames: GlyphRename[],
         paths: PreparedHistoryReplay['paths'],
         expectedGlyphId: string
-    ): { drawingId: string; nodeId: string; value: unknown } | null {
+    ): NodeMove | null {
         if (entry.op !== 'set' || entry.path === 'font') return null;
         const replayValue = this._getHistoryReplayValue(entry, direction);
         if (replayValue === undefined) return null;
@@ -23915,6 +23963,24 @@ export class PatchSyncEngine {
                 value: replayValue
             };
         }
+        const axis = path[8];
+        const nodeId = entry.itemIds?.[1];
+        if (
+            path.length === 9 &&
+            path[0] === 'glyphs' &&
+            path[4] === 'shapes' &&
+            path[6] === 'nodes' &&
+            (axis === 'x' || axis === 'y') &&
+            nodeId &&
+            Number.isFinite(replayValue) &&
+            this._glyphIdByName.get(String(path[1])) === expectedGlyphId
+        )
+            return {
+                drawingId: String(path[3]),
+                nodeId,
+                axis,
+                value: replayValue
+            };
         if (
             path.length === 4 &&
             path[0] === 'layers' &&
@@ -24878,19 +24944,24 @@ export class PatchSyncEngine {
         structurallyChangedGlyphs: Set<string>;
         drawingSetChangedGlyphs: Set<string>;
     } {
-        const interpolatingEntries = entries.filter(
-            (entry) => !this._isEntryOnBackgroundDrawing(entry, item)
-        );
-        const structurallyChangedGlyphs = new Set(
-            interpolatingEntries
-                .filter(historyEntryChangesInterpolationStructure)
-                .map((entry) => historyPathSegments(String(entry.path))[1])
-        );
-        const drawingSetChangedGlyphs = new Set(
-            interpolatingEntries
-                .map((entry) => entryChangesDrawingSet(entry))
-                .filter((name): name is string => Boolean(name))
-        );
+        const structurallyChangedGlyphs = new Set<string>();
+        const drawingSetChangedGlyphs = new Set<string>();
+        for (const entry of entries) {
+            const isStructural =
+                historyEntryChangesInterpolationStructure(entry);
+            const drawingSetGlyph = entryChangesDrawingSet(entry);
+            // Looking the drawing up costs most, and few entries need it.
+            if (
+                (!isStructural && !drawingSetGlyph) ||
+                this._isEntryOnBackgroundDrawing(entry, item)
+            )
+                continue;
+            if (isStructural)
+                structurallyChangedGlyphs.add(
+                    historyPathSegments(String(entry.path))[1]
+                );
+            if (drawingSetGlyph) drawingSetChangedGlyphs.add(drawingSetGlyph);
+        }
         return { structurallyChangedGlyphs, drawingSetChangedGlyphs };
     }
     /**
