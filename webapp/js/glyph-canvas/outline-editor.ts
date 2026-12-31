@@ -2820,6 +2820,42 @@ export class OutlineEditor {
         if (copy)
             this._dragBase = this.cloneDrawingData(toLogicalDrawingPatch(copy));
     }
+    /**
+     * Whether the drag left everything where it was, or null if unknown. A
+     * description can’t tell: it’s rounded and names the first item only.
+     */
+    private isDragBackWhereItBegan(): boolean | null {
+        const copy = this.getCurrentDrawingDataFromStack();
+        if (!this._dragBase || !copy) return null;
+        const numbers = ({
+            width,
+            shapes,
+            anchors,
+            guides
+        }: Babelfont.Layer): number[] => [
+            width,
+            ...(shapes ?? []).flatMap((shape) => {
+                const nodes = getPathShapeData(shape)?.nodes;
+                return Array.isArray(nodes)
+                    ? nodes.flatMap(({ x, y }: Babelfont.Node) => [x, y])
+                    : normalizeAffineTransform(
+                          getComponentShapeData(shape)?.transform
+                      );
+            }),
+            ...(anchors ?? []).flatMap(({ x, y }) => [x, y]),
+            ...(guides ?? []).flatMap(({ pos }) => [
+                pos.x,
+                pos.y,
+                pos.angle ?? 0
+            ])
+        ];
+        const before = numbers(this._dragBase);
+        const after = numbers(toLogicalDrawingPatch(copy));
+        return (
+            before.length === after.length &&
+            before.every((value, i) => Math.abs(value - after[i]) < 1e-6)
+        );
+    }
     private endDragMerging(): void {
         this._dragBase = null;
         this._dragMerges = 0;
@@ -17710,10 +17746,15 @@ export class OutlineEditor {
                                 return value.slice(colonIndex + 2);
                             return value;
                         };
-                        const isNoOpDragByDescription =
-                            normalizeDragDesc(preDragDesc) !== null &&
-                            normalizeDragDesc(preDragDesc) ===
-                                normalizeDragDesc(postDragDesc);
+                        const isBack =
+                            dragType === 'guide'
+                                ? null
+                                : this.isDragBackWhereItBegan();
+                        const isNoOpDrag =
+                            isBack ??
+                            (normalizeDragDesc(preDragDesc) !== null &&
+                                normalizeDragDesc(preDragDesc) ===
+                                    normalizeDragDesc(postDragDesc));
                         const hasLeftMetricsKeyPointDragDelta =
                             dragType === 'point' &&
                             Math.abs(this._pointDragDeltaX) > 0.01 &&
@@ -17764,7 +17805,7 @@ export class OutlineEditor {
                             );
                             syncedToYDoc = true;
                         } else if (
-                            isNoOpDragByDescription &&
+                            isNoOpDrag &&
                             // A remote edit may have moved it back again.
                             this._dragMerges === 0 &&
                             !hasMetricsKeySideChange

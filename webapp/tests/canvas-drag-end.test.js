@@ -1,7 +1,7 @@
 /**
  * The end of a drag. Everything the drag moved has to be in the model, the
  * document, the collaborator’s document and on the canvas, also when it was
- * released before the next throttled save.
+ * released before the next throttled save or the change is tiny.
  */
 const {
     AT,
@@ -92,5 +92,49 @@ describe('the end of a drag', () => {
         expect(after.square1).toEqual([600, 200]);
         expect(after.square2).toEqual([600, 400]);
         await undone();
+    });
+
+    const scale = async (by, selection, [x, y]) => {
+        select(c, selection);
+        await c.drag([x, y], by, {
+            hover: () => {
+                c.editor.hoveredResizeHandle = {
+                    key: 'right',
+                    x,
+                    y,
+                    actualX: x,
+                    actualY: y,
+                    xRole: 1,
+                    yRole: 0,
+                    cursor: 'ew-resize'
+                };
+            }
+        });
+        await c.editor._activeDragCommitPromise;
+    };
+    test.each([
+        ['a component', { nodes: [], components: [AT.dot] }, [110, 60]],
+        ['points', { nodes: points(AT.square, 0, 1, 2, 3) }, [500, 200]]
+    ])('scaling %s by less than a unit', async (_, selection, handle) => {
+        await scale([0.3, 0], selection, handle);
+        expect(everywhere()).not.toEqual(before[0]);
+        await undone();
+    });
+
+    test('a point dragged out and back again leaves no undo step', async () => {
+        const steps = jest.spyOn(c.engine, 'syncDrawingSnapshotsFromJson');
+        select(c, { nodes: points(AT.square, 1) });
+        await c.drag([500, 100], [40, 30], {
+            hover: () => {
+                [c.editor.hoveredPointIndex] = points(AT.square, 1);
+            },
+            beforeRelease: () => {
+                Object.assign(c.canvas, { mouseX: 500, mouseY: 100 });
+                c.editor.onMouseMove(c.mouse(500, 100));
+            }
+        });
+        await c.editor._activeDragCommitPromise;
+        expect(everywhere()).toEqual(before[0]);
+        expect(steps).not.toHaveBeenCalled();
     });
 });
