@@ -1,0 +1,255 @@
+/**
+ * A collaborator’s edit of a glyph without a socket always arrives, also when
+ * it reaches the room in the middle of something this window does: sending an
+ * edit in parts, or loading the glyph. Real engines, a real live session and
+ * a room log kept as the room worker keeps it.
+ */
+jest.mock('../js/generated/collab-protocol-limits', () => ({
+    ...jest.requireActual('../js/generated/collab-protocol-limits'),
+    // Small edits go out in parts here, as edits over 1 MiB do in the app.
+    MAX_YJS_PACKET_BYTES: 8192
+}));
+// The test setup has loaded modules with the real limit.
+jest.resetModules();
+
+const { webcrypto } = require('crypto');
+const { IDBFactory } = require('fake-indexeddb');
+Object.defineProperty(global, 'crypto', {
+    value: webcrypto,
+    configurable: true
+});
+const {
+    GLYPH,
+    closeWindows,
+    compacted,
+    edit,
+    openPair,
+    openWindow,
+    path,
+    stored
+} = require('./helpers/structural-edits');
+const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const { CloudLiveSession } = require('../js/cloud-live-session');
+const {
+    loadedDocumentLogCursor,
+    rememberLoadedDocumentLogCursor,
+    resetGlyphLogCursors
+} = require('../js/cloud-adapter-support');
+const {
+    cloudPluginCatchUpMethods
+} = require('../js/filesystem-plugins/plugins/cloud-plugin-catch-up');
+const Y = require('../js/rust-yrs');
+
+global.structuredClone ??= (value) =>
+    value instanceof Uint8Array
+        ? value.slice()
+        : Array.isArray(value)
+          ? value.map(global.structuredClone)
+          : value && typeof value === 'object'
+            ? Object.fromEntries(
+                  Object.entries(value).map(([key, entry]) => [
+                      key,
+                      global.structuredClone(entry)
+                  ])
+              )
+            : value;
+
+const frame = (type, logId, payload = new Uint8Array()) => {
+    const out = new Uint8Array(16 + payload.byteLength);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, type);
+    view.setUint32(8, logId);
+    view.setUint32(12, payload.byteLength);
+    out.set(payload, 16);
+    return out;
+};
+
+const rowFrame = (logId, update) => {
+    const payload = new Uint8Array(12 + update.byteLength);
+    new DataView(payload.buffer).setUint32(4, 1);
+    payload.set(update, 12);
+    return frame(2, logId, payload);
+};
+
+const answer = (status, headers, body) => ({
+    ok: status < 300,
+    status,
+    headers: new Headers(headers),
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+    clone() {
+        return this;
+    },
+    arrayBuffer: async () => new Uint8Array(body).buffer
+});
+const json = (status, body) =>
+    answer(status, { 'content-type': 'application/json' }, body);
+const binary = (bytes, headers) =>
+    answer(
+        200,
+        { 'content-type': 'application/octet-stream', ...headers },
+        bytes
+    );
+
+/** One glyph room: its log, its receipts and its HTTP answers. */
+class GlyphRoom {
+    constructor(state) {
+        this.rows = [state];
+        this.receipts = new Map();
+        this.onPost = async () => null;
+        this.onGet = async () => null;
+    }
+    append(update) {
+        this.rows.push(update.slice());
+        return this.rows.length;
+    }
+    state() {
+        const doc = new Y.Doc();
+        for (const row of this.rows) Y.applyUpdate(doc, row);
+        const bytes = Y.encodeStateAsUpdate(doc);
+        doc.destroy();
+        return binary(bytes, {
+            'X-Checkpoint-Log-Id': String(this.rows.length)
+        });
+    }
+    async fetch(url, options) {
+        if (options?.method === 'POST') {
+            const body = JSON.parse(options.body);
+            const refusal = await this.onPost(body);
+            if (refusal) return refusal;
+            const id = body.clientTransactionId;
+            if (!this.receipts.has(id))
+                this.receipts.set(
+                    id,
+                    this.append(
+                        Uint8Array.from(Buffer.from(body.update, 'base64'))
+                    )
+                );
+            // A resent transaction names the row it took the first time.
+            return json(200, {
+                ok: true,
+                durable: true,
+                clientTransactionId: id,
+                seq: body.seq,
+                lastLogId: this.receipts.get(id)
+            });
+        }
+        const refusal = await this.onGet(url);
+        if (refusal) return refusal;
+        const { pathname, searchParams } = new URL(url);
+        if (!pathname.endsWith('/live')) return this.state();
+        const after = Number(searchParams.get('afterLogId') || 0);
+        const through = this.rows.length;
+        return binary(
+            Buffer.concat([
+                frame(
+                    1,
+                    0,
+                    Uint8Array.from(
+                        Buffer.from(
+                            JSON.stringify({
+                                hasMore: false,
+                                throughLogId: through,
+                                lastLogId: through
+                            })
+                        )
+                    )
+                ),
+                ...this.rows
+                    .slice(after)
+                    .map((update, index) =>
+                        rowFrame(after + index + 1, update)
+                    ),
+                frame(3, through)
+            ])
+        );
+    }
+}
+
+const originalFetch = global.fetch;
+const originalIndexedDb = global.indexedDB;
+let sessions;
+
+beforeEach(() => {
+    sessions = [];
+    global.indexedDB = new IDBFactory();
+    resetGlyphLogCursors();
+});
+afterEach(() => {
+    for (const session of sessions) session.disconnect();
+    closeWindows();
+    global.fetch = originalFetch;
+    global.indexedDB = originalIndexedDb;
+});
+
+function sessionFor(win) {
+    const session = new CloudLiveSession({
+        assetId: 'asset-1',
+        websiteBaseUrl: 'https://editor.example',
+        token: 'token',
+        roomUrl: 'https://rooms.example/room/asset-1',
+        bridge: win.engine,
+        bootstrapMode: 'skip'
+    });
+    session._bindDependentPublishHook();
+    sessions.push(session);
+    return session;
+}
+
+const nodeX = (win, id) =>
+    stored(win)
+        .shapes.flatMap(({ nodes = [] }) => nodes)
+        .find((node) => node.id === id).x;
+
+const moveNode = (win, index, x) => {
+    edit(win, (drawing) => {
+        path(drawing, 'q').nodes[index].x = x;
+    });
+    return win.out.splice(0).map(({ update }) => update);
+};
+
+/** Enough new points for several parts. */
+const largeEdit = (win) =>
+    edit(win, (drawing) => {
+        const contour = path(drawing, 'p');
+        for (let index = 0; index < 85; index += 1)
+            contour.insertNode(1, 10 + index, 7 * index, 'Line');
+    });
+
+describe('a collaborator’s row between the parts of this window’s edit', () => {
+    test.each([
+        ['mine wins', true],
+        ['theirs wins', false]
+    ])(
+        'arrives (%s)',
+        async (_title, mineWins) => {
+            const [mine, theirs] = openPair(mineWins);
+            const room = new GlyphRoom(mine.engine.encodeDocumentState(GLYPH));
+            global.fetch = (url, options) => room.fetch(url, options);
+            rememberLoadedDocumentLogCursor(mine.engine, GLYPH, 1, 'test');
+            const session = sessionFor(mine);
+
+            let posts = 0;
+            room.onPost = async () => {
+                posts += 1;
+                if (posts !== 2) return null;
+                // The room is busy after the first part. Meanwhile the glyph is
+                // caught up, as after a reconnect, and then a collaborator moves
+                // a point.
+                await session.catchUpDocuments([GLYPH], {
+                    matchCoreRevision: false
+                });
+                expect(loadedDocumentLogCursor(mine.engine, GLYPH)).toBe(2);
+                for (const update of moveNode(theirs, 1, 477))
+                    room.append(update);
+                return json(503, { code: 'spool_busy', retryable: true });
+            };
+            largeEdit(mine);
+            await session.flushPendingHttpPublishes();
+            expect(posts).toBeGreaterThan(2);
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            expect(nodeX(mine, 'q1')).toBe(477);
+        },
+        30000
+    );
+});

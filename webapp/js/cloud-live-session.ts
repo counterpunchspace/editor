@@ -36,7 +36,9 @@ import {
 } from './cloud-adapter';
 import {
     glyphLogCursorFor,
-    rememberGlyphLogCursor
+    rememberGlyphLogCursor,
+    cursorAfterOwnRows,
+    type CloudPublishAck
 } from './cloud-adapter-support';
 import {
     CloudDurableWal,
@@ -3203,8 +3205,7 @@ export class CloudLiveSession {
         if (head.seq === null) head.seq = ++this._httpPublishSeq;
         const seq = head.seq;
         const usedToken = this._token;
-        let ackInfo: { lastLogId: number | null; partCount: number } | null =
-            null;
+        let ackInfo: CloudPublishAck | null = null;
         try {
             const durable = await publishCloudDocumentUpdate({
                 token: usedToken,
@@ -3273,14 +3274,12 @@ export class CloudLiveSession {
             if (!this._isDisconnected()) {
                 this._emitPendingSyncCount();
                 // An HTTP publish to a non-socket glyph overwrites the room’s
-                // latest glyphRevisionFeed entry with our own revision. If the
-                // room’s ack lastLogId jumped ahead of our cursor + partCount,
-                // a collaborator committed an unseen row before ours and we
-                // would otherwise skip it as “own” — pull it immediately.
-                const acked = ackInfo as {
-                    lastLogId: number | null;
-                    partCount: number;
-                } | null;
+                // latest glyphRevisionFeed entry with our own revision. If
+                // our rows do not follow our cursor without a hole, a
+                // collaborator committed an unseen row before ours or between
+                // our parts, and we would otherwise skip it as “own” — pull
+                // it immediately.
+                const acked = ackInfo as CloudPublishAck | null;
                 if (
                     documentId.startsWith('glyph:') &&
                     acked?.lastLogId != null &&
@@ -3291,14 +3290,20 @@ export class CloudLiveSession {
                         this._options.bridge,
                         documentId
                     );
-                    const expectedLogId = cursor + acked.partCount;
-                    if (acked.lastLogId === expectedLogId) {
+                    const reached = cursorAfterOwnRows(cursor, acked);
+                    if (reached !== null) {
                         rememberGlyphLogCursor(
                             this._options.bridge,
                             documentId,
-                            acked.lastLogId
+                            reached
                         );
-                    } else if (acked.lastLogId > expectedLogId) {
+                    } else {
+                        recordCollabTrace('own-rows-after-unseen-row', [], {
+                            document: documentId,
+                            cursor,
+                            lastLogId: acked.lastLogId,
+                            parts: acked.partLogIds ?? acked.partCount
+                        });
                         this._httpPublishedGlyphIdsNeedingCatchUp.add(
                             documentId
                         );

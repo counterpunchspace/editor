@@ -162,6 +162,7 @@ Do it in the same change. Never hand-edit generated docs.
     - `socket-close-requested`: the client asked a socket to close, with its reason (`disconnect`, `browser-offline`, `browser-online`, `superseded-socket` for the older of two overlapping connects, `undurable-update`, `document-not-loaded` and the room’s refusals).
     - `session-ready-barrier`: the live session waits for every transport to sync before it reports ready, on open or reconnect (`cloud-live-session.ts`).
     - `log-fetch`: a glyph’s rows are fetched from the room log after a cursor, and whether the document was loaded (`cloud-adapter-support.ts`).
+    - `own-rows-after-unseen-row`: the room put this window’s own HTTP rows after a row it hasn’t seen, before or between them, so the glyph is caught up instead of moving its log cursor over that row (`cloud-live-session.ts`).
     - `unsent-rows-await-room-state`: unsent rows from the write-ahead log wait until their document’s room state has loaded; none are dropped.
     - `wal-restore-waits`: a restored unsent edit waits because its document’s room state isn’t loaded, so it can’t create the document ahead of it (`patch-sync-engine.ts`).
     - `drawing-child-map-created-late`: a keyed child map (anchors, guides, node positions, shape data) was created inside a drawing that already existed; two collaborators doing this at once lose the entries in the losing map (`drawing-geometry-ydoc.ts`).
